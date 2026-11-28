@@ -53,7 +53,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
-use crate::bus::{Bus, Push, StreamSession};
+use crate::bus::{Bus, PushFrame, StreamSession};
 use crate::errors::MailboxError;
 use crate::names::AgentName;
 use crate::rest::MAX_BATCH_BODY_BYTES;
@@ -122,12 +122,17 @@ pub(crate) async fn close(mut socket: WebSocket, ending: Ending) {
     }
 }
 
+/// The shortest gap between two pushes to one stream: what arrives inside it
+/// rides the next frame.
+const COALESCE: Duration = Duration::from_millis(2);
+
 /// Push mail and handle frames until something ends the stream.
 async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> Ending {
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
     let mut last_heard = Instant::now();
+    let mut last_push = Instant::now() - COALESCE;
     loop {
         // Both are enabled before the inbox is looked at: a send, or a newer
         // stream, that lands in between is not missed.
@@ -140,8 +145,18 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
         if let Some(ending) = stop_reason(bus, session) {
             return ending;
         }
+        // A stream pushed to a moment ago waits out the rest of the window
+        // first, so a busy room's messages leave in one frame instead of one
+        // frame (one syscall, one wakeup) each. An idle stream never waits.
+        let since = last_push.elapsed();
+        if since < COALESCE {
+            tokio::time::sleep(COALESCE - since).await;
+        }
         match push_mail(bus, session, socket).await {
-            Ok(true) => continue,
+            Ok(true) => {
+                last_push = Instant::now();
+                continue;
+            }
             Ok(false) => {}
             Err(ending) => return ending,
         }
@@ -182,7 +197,7 @@ async fn push_mail(
     session: &StreamSession,
     socket: &mut WebSocket,
 ) -> Result<bool, Ending> {
-    match bus.stream_push(session) {
+    match bus.stream_push_frame(session) {
         Ok(Some(push)) => send_push(socket, push)
             .await
             .map(|()| true)
@@ -242,13 +257,12 @@ async fn send_json(socket: &mut WebSocket, value: Value) -> Result<(), ()> {
 }
 
 /// The frames for one push: `skipped` first, then the messages.
-async fn send_push(socket: &mut WebSocket, push: Push) -> Result<(), ()> {
+async fn send_push(socket: &mut WebSocket, push: PushFrame) -> Result<(), ()> {
     if push.skipped > 0 {
         send_json(socket, json!({"type": "skipped", "count": push.skipped})).await?;
     }
-    if !push.messages.is_empty() {
-        let messages = serde_json::to_value(&push.messages).map_err(|_| ())?;
-        send_json(socket, json!({"type": "messages", "messages": messages})).await?;
+    if push.count > 0 {
+        send_frame(socket, Frame::Text(push.json.into())).await?;
     }
     Ok(())
 }

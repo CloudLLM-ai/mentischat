@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
@@ -66,6 +66,10 @@ pub(super) struct Msg {
     /// Serialized size of the message as an unread [`Message`], computed once
     /// so sizing a page never serializes anything.
     pub wire_len: usize,
+    /// The unread wire JSON, built on first use and shared by every
+    /// recipient a push serves: a room message goes to many streams and is
+    /// serialized once.
+    wire_json: OnceLock<Box<str>>,
 }
 
 impl Msg {
@@ -100,6 +104,7 @@ impl Msg {
             read_ms: AtomicU64::new(0),
             dead: AtomicBool::new(false),
             wire_len,
+            wire_json: OnceLock::new(),
         }
     }
 
@@ -129,6 +134,17 @@ impl Msg {
     pub(super) fn page_len(&self) -> usize {
         // `"2000-01-01T00:00:00.000Z"` is 26 bytes where `null` is 4.
         self.wire_len + self.read_at_ms().map_or(0, |_| 22)
+    }
+
+    /// The wire JSON of this message, as [`Msg::to_wire`] would serialize it.
+    /// An unread message's is built once and shared.
+    pub(super) fn wire_json(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        let build = |m: &Self| serde_json::to_string(&m.to_wire()).unwrap_or_default();
+        if self.read_at_ms().is_some() {
+            return Cow::Owned(build(self));
+        }
+        Cow::Borrowed(self.wire_json.get_or_init(|| build(self).into_boxed_str()))
     }
 
     /// The wire shape. Builds the id and timestamps here, so call it after

@@ -46,6 +46,17 @@ pub struct Push {
     pub skipped: u64,
 }
 
+/// A push already serialized: the whole `messages` frame as JSON text.
+#[derive(Debug)]
+pub struct PushFrame {
+    /// `{"messages":[...],"type":"messages"}`; empty when only `skipped` is set.
+    pub json: String,
+    /// Messages in the frame.
+    pub count: usize,
+    /// Room messages lost to rooms filling up since the stream last heard.
+    pub skipped: u64,
+}
+
 impl StreamSession {
     /// The agent's name as registered.
     pub fn name(&self) -> &str {
@@ -240,6 +251,39 @@ impl Bus {
         Ok(leased.map(|batch| Push {
             messages: batch.messages.iter().map(|m| m.to_wire()).collect(),
             skipped: batch.skipped,
+        }))
+    }
+
+    /// Like [`stream_push`](Self::stream_push), but the messages come back as
+    /// one ready-to-send frame, built from each message's shared, cached JSON.
+    ///
+    /// # Errors
+    ///
+    /// As [`stream_push`](Self::stream_push).
+    pub fn stream_push_frame(&self, session: &StreamSession) -> Result<Option<PushFrame>, MailErr> {
+        let state = self.open()?;
+        let leased = state
+            .stream_lease(&session.agent, session.epoch, self.now_ms())
+            .map_err(|()| state.unregistered(&session.agent.name))?;
+        Ok(leased.map(|batch| {
+            let mut json = String::new();
+            if !batch.messages.is_empty() {
+                let size: usize = batch.messages.iter().map(|m| m.wire_len + 1).sum();
+                json.reserve(size + 40);
+                json.push_str("{\"messages\":[");
+                for (i, m) in batch.messages.iter().enumerate() {
+                    if i > 0 {
+                        json.push(',');
+                    }
+                    json.push_str(&m.wire_json());
+                }
+                json.push_str("],\"type\":\"messages\"}");
+            }
+            PushFrame {
+                json,
+                count: batch.messages.len(),
+                skipped: batch.skipped,
+            }
         }))
     }
 

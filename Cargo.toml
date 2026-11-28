@@ -28,7 +28,7 @@ axum = { version = "0.8", features = ["ws"] }
 cloudllm_mcp = { version = "=0.4.1", features = ["server"] }
 # Ed25519 for signed rooms: the same scheme and raw key bytes as MentisDB. 2.x
 # (not 3.x) so the OpenMLS stack of phase 2 shares one copy.
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast"] }
 # MLS (RFC 9420) for end-to-end encrypted rooms. Client only (feature `e2e`).
 # 0.9 / 0.6: the 0.8 / 0.5 stack locked hpke-rs 0.6, whose optional libcrux
 # backend pinned libcrux-chacha20poly1305 0.0.7 (GHSA-hc3c-63hc-2r9f). It was

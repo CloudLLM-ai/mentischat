@@ -13,7 +13,7 @@
 //! ```
 //!
 //! Options: `--addr 127.0.0.1:9480`, `--agents 50`, `--seconds 10`,
-//! `--pipeline 1` (requests in flight per connection), `--body-bytes 256` (the text of each message; at least 20), `--pid N` (the
+//! `--pipeline 1` (requests in flight per connection), `--batch 1` (signed sends per request, as a JSON array), `--body-bytes 256` (the text of each message; at least 20), `--pid N` (the
 //! daemon, to report its CPU time).
 //!
 //! It reports what was accepted (messages/s and MB/s of body text), what was
@@ -43,6 +43,7 @@ struct Config {
     body_bytes: usize,
     pid: Option<u32>,
     pipeline: usize,
+    batch: usize,
 }
 
 fn parse_args() -> Config {
@@ -53,6 +54,7 @@ fn parse_args() -> Config {
         body_bytes: 256,
         pid: None,
         pipeline: 1,
+        batch: 1,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -62,6 +64,7 @@ fn parse_args() -> Config {
             "--agents" => cfg.agents = value.parse().expect("--agents N"),
             "--seconds" => cfg.seconds = value.parse().expect("--seconds N"),
             "--body-bytes" => cfg.body_bytes = value.parse().expect("--body-bytes N"),
+            "--batch" => cfg.batch = value.parse().expect("--batch N"),
             "--pipeline" => cfg.pipeline = value.parse().expect("--pipeline N"),
             "--pid" => cfg.pid = Some(value.parse().expect("--pid N")),
             other => panic!("unknown option {other}"),
@@ -375,20 +378,44 @@ async fn main() {
                 let mut bodies = Vec::with_capacity(cfg.pipeline);
                 let mut texts = 0u64;
                 for _ in 0..cfg.pipeline {
-                    // A stamp, then padding up to the body size.
-                    let mut text = micros(epoch).to_string();
-                    text.push_str(&"x".repeat(cfg.body_bytes.saturating_sub(text.len())));
-                    texts = text.len() as u64;
-                    let op = SignedOp::Send { body: text.clone() };
-                    bodies.push(agent.op(&room, &op, &format!(r#","body":"{text}""#)));
+                    let mut ops = Vec::with_capacity(cfg.batch);
+                    for _ in 0..cfg.batch {
+                        // A stamp, then padding up to the body size.
+                        let mut text = micros(epoch).to_string();
+                        text.push_str(&"x".repeat(cfg.body_bytes.saturating_sub(text.len())));
+                        texts = text.len() as u64;
+                        let op = SignedOp::Send { body: text.clone() };
+                        ops.push(agent.op(&room, &op, &format!(r#","body":"{text}""#)));
+                    }
+                    bodies.push(if cfg.batch == 1 {
+                        ops.remove(0)
+                    } else {
+                        format!("[{}]", ops.join(","))
+                    });
                 }
                 match conn.pipelined("/signed/ops", &bodies).await {
                     Ok(replies) => {
                         for reply in replies {
                             match reply {
-                                (200, _) => {
+                                (200, b) if cfg.batch == 1 => {
+                                    let _ = b;
                                     sent += 1;
                                     bytes += texts;
+                                }
+                                (200, b) => {
+                                    // One result per send: an error object
+                                    // has an `error` key.
+                                    let failed = b.matches(r#""error":"#).count() as u64;
+                                    for code in b
+                                        .split(r#""error":""#)
+                                        .skip(1)
+                                        .filter_map(|r| r.split('"').next())
+                                    {
+                                        *failures.entry(code.to_string()).or_default() += 1;
+                                    }
+                                    let ok = cfg.batch as u64 - failed.min(cfg.batch as u64);
+                                    sent += ok;
+                                    bytes += ok * texts;
                                 }
                                 (_, b) => *failures.entry(code_of(&b)).or_default() += 1,
                             }

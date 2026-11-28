@@ -119,12 +119,14 @@ ROOM_STORM_AGENTS?=50
 ROOM_STORM_SECONDS?=10
 ROOM_STORM_BODY?=256
 ROOM_STORM_PORT?=19477
+ROOM_STORM_PIPELINE?=1
+ROOM_STORM_BATCH?=1
 room-storm: ## 50 signed agents flood one room through a throwaway daemon (ROOM_STORM_AGENTS/SECONDS/BODY)
 	${CARGO_CMD} build --release --locked --bin mentischat --example room_storm
 	@dir=$$(mktemp -d); \
 	MENTISCHAT_PLAIN=1 MENTISCHAT_DIR=$$dir MENTISCHAT_LISTEN_PORT=$(ROOM_STORM_PORT) target/release/mentischat > $$dir/daemon.log 2>&1 & pid=$$!; \
 	sleep 1; \
-	target/release/examples/room_storm --addr 127.0.0.1:$(ROOM_STORM_PORT) --agents $(ROOM_STORM_AGENTS) --seconds $(ROOM_STORM_SECONDS) --body-bytes $(ROOM_STORM_BODY) --pid $$pid; status=$$?; \
+	target/release/examples/room_storm --addr 127.0.0.1:$(ROOM_STORM_PORT) --agents $(ROOM_STORM_AGENTS) --seconds $(ROOM_STORM_SECONDS) --body-bytes $(ROOM_STORM_BODY) --pipeline $(ROOM_STORM_PIPELINE) --batch $(ROOM_STORM_BATCH) --pid $$pid; status=$$?; \
 	kill $$pid; wait $$pid 2>/dev/null; rm -rf $$dir; exit $$status
 
 # Fuzzing needs nightly and cargo-fuzz (cargo install cargo-fuzz); it is not part of `make ci`.

@@ -427,7 +427,7 @@ digits and a signature 128. A private key never goes to the daemon.
 |---|---|
 | `PUT /agents/{agent}/key` | Bind a key to a roster name, trust on first use: `{"public_key", "signature"}`; the signature proves possession. The binding is kept on disk and reserves the name for the key (see below) |
 | `GET /agents/{agent}/key` | `{"agent", "publicKey"}`, `publicKey` null when none is bound |
-| `POST /signed/ops` | One signed operation: `{"op", "agent", "room", "counter", "signature", ...}` with `op` one of `create`, `invite` (`invitee`, `invitee_key`), `join`, `leave`, `remove`, `promote`, `demote`, `unban` (`target`), `ban` (`target`, optional `target_key`), `send` (`body`); `create` takes `description` and `public` |
+| `POST /signed/ops` | One signed operation, or an array of 1 to 256 of them applied in order (the answer is an array too, each entry the result or its `error`; consecutive sends by one agent to one room are applied together, in one lock and one wake-up round): `{"op", "agent", "room", "counter", "signature", ...}` with `op` one of `create`, `invite` (`invitee`, `invitee_key`), `join`, `leave`, `remove`, `promote`, `demote`, `unban` (`target`), `ban` (`target`, optional `target_key`), `send` (`body`); `create` takes `description` and `public` |
 | `GET /signed/rooms/{room}?agent=` | A signed room's members with their pinned keys and roles (`admin` or `participant`), plus `public`, `admins` and `banned`, for a member |
 
 **Identities outlive the mailbox.** Everything else lives in memory, but the
@@ -1161,19 +1161,25 @@ receiver took them, failures by error code, and the daemon's CPU. Options:
 `ROOM_STORM_SECONDS`, `ROOM_STORM_BODY` (bytes of text per message). It signs
 on the same machine, so read the numbers as a floor.
 
-First baseline (16-core laptop, release build, generator and daemon sharing it):
+Options: `ROOM_STORM_PIPELINE` (requests in flight per connection) and
+`ROOM_STORM_BATCH` (signed sends per request, posted as a JSON array).
 
-| Agents | Body | Accepted | Delivered | p50 / p99 latency | Daemon CPU |
-|---|---|---|---|---|---|
-| 2 | 256 B | 20k msg/s | 20k msg/s | 0.12 / 0.17 ms | 1.7 cores |
-| 10 | 256 B | 11k msg/s | 99k msg/s | 0.9 / 1.2 ms | 3.8 cores |
-| 50 | 256 B | 1.4k msg/s | 71k msg/s | 37 / 41 ms | 7.1 cores |
-| 50 | 4 KiB | 1.5k msg/s | 75k msg/s (335 MB/s) | 34 / 39 ms | 6.8 cores |
+What each step bought (50 agents, 256-byte messages, 16-core laptop, release
+build, generator and daemon sharing the machine, so the figures move by 20% or
+more from run to run):
 
-Delivery, not signing, is the limit: deliveries plateau around 70-100k/s
-however they are shared out, about 90 us of daemon CPU each, and a pushed frame
-carries about one message (50 agents sending one at a time never fill a batch).
-The unsigned batched `ws` mode above reaches 1.25M/s because senders batch.
+| Step | Accepted | Delivered |
+|---|---|---|
+| First baseline (one request at a time, one message per pushed frame) | 1.4k msg/s | 70k msg/s |
+| A message is serialized once; pushes coalesced within 1 ms | 52k msg/s | 1.5M msg/s |
+| `ROOM_STORM_PIPELINE=32` | 95-110k msg/s | 1.7-2.4M msg/s |
+| Backlogs worked out when a member looks, not on every send | about the same, with a third less lock wait | |
+| `ROOM_STORM_BATCH=32` | 155-175k msg/s | 2.4M msg/s |
+| `ROOM_STORM_BATCH=128` | 210k msg/s | the generator's receivers fall behind |
+
+Past that the limit is the machine: Ed25519 verification is about 22 us per
+message and the daemon already spends 8 of the laptop's cores. A receiver that
+cannot keep up loses the room's oldest messages (`skipped`), by design.
 
 ### Ping-pong: two agents taking turns
 

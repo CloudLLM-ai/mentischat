@@ -116,6 +116,15 @@ impl Members {
     }
 }
 
+/// One message for [`State::send_room_many`].
+pub(super) struct RoomSend<'a> {
+    pub body: Box<str>,
+    /// The body's JSON-escaped size.
+    pub body_json_len: usize,
+    /// What the message must prove to enter the room.
+    pub gate: SendGate<'a>,
+}
+
 /// What [`Room::digest`] saw: one member's unread mail in one room.
 #[derive(Debug)]
 pub(super) struct RoomDigest {
@@ -789,38 +798,76 @@ impl State {
         now_ms: u64,
         gate: SendGate<'_>,
     ) -> Result<(Arc<Msg>, usize), MailErr> {
+        let item = RoomSend {
+            body,
+            body_json_len,
+            gate,
+        };
+        let (mut sent, heard) = self.send_room_many(sender, room, vec![item], now_ms)?;
+        sent.remove(0).map(|msg| (msg, heard))
+    }
+
+    /// Append several messages from `sender` to `room`, in order, in one
+    /// critical section and one round of wake-ups: the members are woken once
+    /// for the lot, not once per message. Each message is admitted on its own
+    /// (a failure leaves the rest to be tried), and the result of each comes
+    /// back in order. `heard` is how many members were listening afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The whole call fails when the room is gone or the sender is not in it.
+    pub(super) fn send_room_many(
+        &self,
+        sender: &Arc<Agent>,
+        room: &RoomName,
+        items: Vec<RoomSend<'_>>,
+        now_ms: u64,
+    ) -> Result<(Vec<Result<Arc<Msg>, MailErr>>, usize), MailErr> {
         let found = self.live_room(room)?;
-        let (msg, signals) = {
+        let key = Key::fold(&sender.name);
+        let (results, signals) = {
             let mut st = found.inner.lock();
-            if st.retired || st.member(sender).is_none() {
+            if st.retired || st.members.get(key.as_str()).is_none() {
                 return Err(not_in_room(&found, &st, sender, room));
             }
-            if matches!(gate, SendGate::Unsigned) {
-                self.refuse_when_required(room)?;
-            }
-            st.admit_send(&found, sender, &gate)?;
-            self.make_room(&mut st, body.len() + super::MESSAGE_OVERHEAD_BYTES)?;
-            st.record_send(&gate);
-            // Under the room's lock, so the log stays sorted by id.
-            let id = self.next_id.0.fetch_add(1, Relaxed);
-            let msg = Arc::new(Msg::new(
-                id,
-                sender.name.clone(),
-                Target {
-                    to: self.no_agent.clone(),
-                    to_gen: 0,
-                    room: Some(found.name.clone()),
-                },
-                body,
-                body_json_len,
-                now_ms,
-            ));
-            let signals = st.append(msg.clone(), Key::fold(&sender.name).as_str());
-            (msg, signals)
+            let mut signals = None;
+            let results: Vec<_> = items
+                .into_iter()
+                .map(|item| {
+                    if matches!(item.gate, SendGate::Unsigned) {
+                        self.refuse_when_required(room)?;
+                    }
+                    st.admit_send(&found, sender, &item.gate)?;
+                    self.make_room(&mut st, item.body.len() + super::MESSAGE_OVERHEAD_BYTES)?;
+                    st.record_send(&item.gate);
+                    // Under the room's lock, so the log stays sorted by id.
+                    let id = self.next_id.0.fetch_add(1, Relaxed);
+                    let msg = Arc::new(Msg::new(
+                        id,
+                        sender.name.clone(),
+                        Target {
+                            to: self.no_agent.clone(),
+                            to_gen: 0,
+                            room: Some(found.name.clone()),
+                        },
+                        item.body,
+                        item.body_json_len,
+                        now_ms,
+                    ));
+                    signals = Some(st.append(msg.clone(), key.as_str()));
+                    Ok(msg)
+                })
+                .collect();
+            (results, signals)
         };
-        let heard = wake_members(&signals, &sender.signal, &found.name);
-        self.note_sent(sender, now_ms);
-        Ok((msg, heard))
+        let sent = results.iter().filter(|r| r.is_ok()).count();
+        let heard = signals.map_or(0, |signals| {
+            wake_members(&signals, &sender.signal, &found.name)
+        });
+        if sent > 0 {
+            self.note_sent(sender, now_ms, sent as u64);
+        }
+        Ok((results, heard))
     }
 
     /// The rooms `agent` can see: every public room, and the private ones it

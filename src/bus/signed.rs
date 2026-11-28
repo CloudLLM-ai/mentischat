@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::rooms::{not_in_room, Room, RoomState};
+use super::rooms::{not_in_room, Room, RoomSend, RoomState};
 use super::signed_persist::OpRec;
 use super::state::{Agent, Key, State};
 use super::{
@@ -1002,6 +1002,123 @@ impl Bus {
                 )))
             }
         }
+    }
+
+    /// Apply signed room operations in order, each as [`signed_op`](Self::signed_op)
+    /// would, and return one result per request. Consecutive sends by one
+    /// agent to one room are applied together: one critical section and one
+    /// round of wake-ups for the run, which is what makes a stream of small
+    /// signed messages cheap for the room they go to.
+    pub async fn signed_ops(
+        &self,
+        reqs: Vec<SignedRequest>,
+    ) -> Vec<Result<SignedOutcome, MailErr>> {
+        let mut results = Vec::with_capacity(reqs.len());
+        let mut reqs = reqs.into_iter().peekable();
+        while let Some(first) = reqs.next() {
+            if !matches!(first.op, SignedOp::Send { .. }) {
+                results.push(self.signed_op(first).await);
+                continue;
+            }
+            let mut run = vec![first];
+            while let Some(next) = reqs.next_if(|n| {
+                matches!(n.op, SignedOp::Send { .. })
+                    && n.agent == run[0].agent
+                    && n.room == run[0].room
+            }) {
+                run.push(next);
+            }
+            results.extend(self.signed_sends(run));
+        }
+        results
+    }
+
+    /// A run of signed sends by one agent to one room, applied together.
+    fn signed_sends(&self, run: Vec<SignedRequest>) -> Vec<Result<SignedOutcome, MailErr>> {
+        let count = run.len();
+        let fail_all = |e: MailErr| (0..count).map(|_| Err(e.clone())).collect::<Vec<_>>();
+        let (state, agent) = match self.active(&run[0].agent) {
+            Ok(found) => found,
+            Err(e) => return fail_all(e),
+        };
+        let Some(key) = agent.inner.lock().key else {
+            return fail_all(MailErr::KeyRequired {
+                agent: agent.name.to_string(),
+            });
+        };
+        let now_ms = self.now_ms();
+        let room = run[0].room.clone();
+        // Verified and encoded with no lock held; a request that fails here
+        // keeps its error and is left out of the batch.
+        let mut slots: Vec<Option<Result<SignedOutcome, MailErr>>> = Vec::with_capacity(count);
+        let mut items = Vec::with_capacity(count);
+        for req in &run {
+            let SignedOp::Send { body } = &req.op else {
+                unreachable!("a run holds sends only")
+            };
+            let prepared = (|| {
+                let payload = req
+                    .op
+                    .payload(req.room.as_str(), req.agent.as_str(), req.counter);
+                key.verify(&payload, &req.signature)
+                    .map_err(|_| MailErr::InvalidSignature)?;
+                validate_body(body)?;
+                let envelope = Envelope::encode(req.counter, &key, &req.signature, body);
+                let json_len = super::log::json_len(&envelope);
+                let commit_epoch = crate::signed::mls_commit_epoch(body);
+                let entry = commit_epoch.map(|_| {
+                    Box::new(OpRec::new(
+                        req.agent.as_str(),
+                        &key,
+                        req.counter,
+                        &req.signature,
+                        &req.op,
+                    ))
+                });
+                Ok(RoomSend {
+                    body: envelope.into_boxed_str(),
+                    body_json_len: json_len,
+                    gate: SendGate::Signed {
+                        key: &key,
+                        counter: req.counter,
+                        commit_epoch,
+                        entry,
+                        now_ms,
+                    },
+                })
+            })();
+            match prepared {
+                Ok(item) => {
+                    slots.push(None);
+                    items.push(item);
+                }
+                Err(e) => slots.push(Some(Err(e))),
+            }
+        }
+        let sent = match state.send_room_many(&agent, &room, items, now_ms) {
+            Ok(sent) => sent,
+            Err(e) => {
+                let mut failed = fail_all(e);
+                for (slot, out) in slots.iter_mut().zip(failed.drain(..)) {
+                    slot.get_or_insert(out);
+                }
+                return slots.into_iter().flatten().collect();
+            }
+        };
+        let (mut outcomes, heard) = sent;
+        outcomes.reverse();
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    let sent = outcomes.pop().expect("one outcome per prepared send");
+                    sent.map(|msg| {
+                        self.traffic.sent(&msg, super::traffic::Body::Signed);
+                        SignedOutcome::Sent(SendReceipt::new(&msg, Reach::Room(heard)))
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Offer `packages` (serialized MLS KeyPackages, opaque here) and

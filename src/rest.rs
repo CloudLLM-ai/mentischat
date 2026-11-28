@@ -365,11 +365,13 @@ async fn signed_welcome(
 }
 
 /// `POST /signed/ops` — one signed room operation (create, invite, join,
-/// leave, remove, send).
+/// leave, remove, send), or an array of them applied in order.
 async fn signed_op(State(bus): State<Ctx>, body: Result<Json<Value>, JsonRejection>) -> Reply {
-    Ok(Json(
-        crate::signed_api::signed_op(&bus, &json_body(body)?).await?,
-    ))
+    let body = json_body(body)?;
+    Ok(Json(match &body {
+        Value::Array(items) => crate::signed_api::signed_ops(&bus, items).await?,
+        one => crate::signed_api::signed_op(&bus, one).await?,
+    }))
 }
 
 /// `GET /signed/rooms/{room}?agent=` — a signed room's members and their keys.

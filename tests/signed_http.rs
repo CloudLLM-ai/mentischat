@@ -249,8 +249,11 @@ async fn malformed_signed_requests_are_client_errors() {
     let mut bad = good.clone();
     bad["counter"] = json!("12abc");
     assert_eq!(call(&app, "POST", "/signed/ops", Some(bad)).await.0, 400);
+    // An array is a batch: a bad entry fails alone, in its place.
+    let (s, v) = call(&app, "POST", "/signed/ops", Some(json!([1]))).await;
+    assert_eq!((s, v[0]["error"].as_str()), (200, Some("invalid_body")));
     assert_eq!(
-        call(&app, "POST", "/signed/ops", Some(json!([1]))).await.0,
+        call(&app, "POST", "/signed/ops", Some(json!("op"))).await.0,
         400
     );
 
@@ -510,5 +513,84 @@ async fn malformed_role_and_rotation_requests_are_refused() {
     ] {
         let (_, v) = rotate(body.clone()).await;
         assert_eq!(v["error"], want, "{body}");
+    }
+}
+
+/// An array posted to `/signed/ops` applies its operations in order and
+/// answers one result each: sends land in order and verify, and one bad
+/// operation (a replayed counter, a forged signature, a malformed entry)
+/// fails alone.
+#[tokio::test]
+async fn an_array_of_signed_ops_is_applied_in_order_and_fails_one_by_one() {
+    let (_d, app) = app();
+    let (ak, bk) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    enroll(&app, "alice", &ak).await;
+    enroll(&app, "bob", &bk).await;
+    let create = SignedOp::Create {
+        description: "batch".into(),
+        public: false,
+    };
+    let invite = SignedOp::Invite {
+        invitee: "bob".into(),
+        invitee_key: bk.public(),
+    };
+    // Control ops and sends mix in one array: the run of sends after the
+    // invite is applied together.
+    let send = |n: u64| SignedOp::Send {
+        body: format!("No reply needed: m{n}"),
+    };
+    let mut forged = op_body(&ak, "alice", "ops", 6, &send(6));
+    forged["body"] = json!("No reply needed: something else");
+    let batch = json!([
+        op_body(&ak, "alice", "ops", 1, &create),
+        op_body(&ak, "alice", "ops", 2, &invite),
+        op_body(&bk, "bob", "ops", 1, &SignedOp::Join),
+        op_body(&ak, "alice", "ops", 3, &send(3)),
+        op_body(&ak, "alice", "ops", 4, &send(4)),
+        op_body(&ak, "alice", "ops", 4, &send(4)),
+        op_body(&ak, "alice", "ops", 5, &send(5)),
+        forged,
+        json!({ "op": "send" }),
+    ]);
+    let (s, v) = call(&app, "POST", "/signed/ops", Some(batch)).await;
+    assert_eq!(s, 200, "{v}");
+    let results = v.as_array().unwrap();
+    assert_eq!(results.len(), 9);
+    assert_eq!(results[0]["private"], true, "{v}");
+    assert_eq!(results[2]["members"].as_array().map(Vec::len), Some(2));
+    for i in [3, 4, 6] {
+        assert_eq!(results[i]["room"], "ops", "send {i}: {v}");
+    }
+    assert_eq!(results[5]["error"], "stale_counter", "{v}");
+    assert_eq!(results[7]["error"], "invalid_signature", "{v}");
+    assert_eq!(results[8]["error"], "invalid_body", "{v}");
+
+    let (_, inbox) = call(&app, "GET", "/inboxes/bob?limit=10", None).await;
+    let bodies: Vec<String> = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            Envelope::parse(m["body"].as_str().unwrap())
+                .unwrap()
+                .body
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            "No reply needed: m3",
+            "No reply needed: m4",
+            "No reply needed: m5"
+        ]
+    );
+
+    for bad in [
+        json!([]),
+        Value::Array((0..300).map(|_| json!({})).collect()),
+    ] {
+        let (s, v) = call(&app, "POST", "/signed/ops", Some(bad)).await;
+        assert_eq!((s, v["error"].as_str()), (400, Some("invalid_body")));
     }
 }

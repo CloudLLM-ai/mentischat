@@ -665,20 +665,20 @@ impl State {
         }
         // Sending is activity: an agent that only sends must not age off the
         // roster.
-        self.note_sent(&sender, now_ms);
+        self.note_sent(&sender, now_ms, 1);
         Ok((msg, heard))
     }
 
     /// Count a send against `sender` and mark it seen: sending is activity.
     /// A sender that left the roster meanwhile is counted in `sent_by_gone`
     /// so [`State::messages_sent`] stays exact.
-    pub(super) fn note_sent(&self, sender: &Agent, now_ms: u64) {
+    pub(super) fn note_sent(&self, sender: &Agent, now_ms: u64, count: u64) {
         let mut from_state = sender.inner.lock();
         if from_state.removed {
-            self.sent_by_gone.fetch_add(1, Relaxed);
+            self.sent_by_gone.fetch_add(count, Relaxed);
         } else {
             from_state.last_seen_ms = now_ms;
-            from_state.sent += 1;
+            from_state.sent += count;
         }
     }
 

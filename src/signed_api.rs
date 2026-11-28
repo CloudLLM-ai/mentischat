@@ -223,21 +223,62 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
 /// `invalid_body`, `invalid_key` and `invalid_signature` for parameters that
 /// do not parse.
 pub async fn signed_op(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
+    Ok(to_wire(bus.signed_op(signed_request(params)?).await?))
+}
+
+/// The [`SignedRequest`] in a `POST /signed/ops` object.
+fn signed_request(params: &Value) -> Result<SignedRequest, MailboxError> {
     let agent = AgentName::parse(text(params, "agent")?)?;
     let room = RoomName::parse(text(params, "room")?)?;
     let counter = params
         .get("counter")
         .and_then(uint)
         .ok_or(MailboxError::InvalidBody)?;
-    let request = SignedRequest {
+    Ok(SignedRequest {
         agent,
         room,
         counter,
         op: parse_op(params)?,
         signature: signature(params)?,
-    };
-    Ok(to_wire(bus.signed_op(request).await?))
+    })
 }
+
+/// `POST /signed/ops` with an array: 1 to [`MAX_SIGNED_BATCH`] signed
+/// operations applied in order, each as [`signed_op`] would. Answers with an
+/// array of the same length: each entry is the operation's result, or the
+/// error it failed with (an object with `error`), so one bad operation does
+/// not fail the rest. Consecutive sends by one agent to one room are applied
+/// together (see [`Bus::signed_ops`]).
+///
+/// # Errors
+///
+/// `invalid_body` for an empty array or one over [`MAX_SIGNED_BATCH`].
+pub async fn signed_ops(bus: &Bus, items: &[Value]) -> Result<Value, MailboxError> {
+    if !(1..=MAX_SIGNED_BATCH).contains(&items.len()) {
+        return Err(MailboxError::InvalidBody);
+    }
+    let mut out = vec![Value::Null; items.len()];
+    let (mut good, mut order) = (Vec::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        match signed_request(item) {
+            Ok(request) => {
+                good.push(request);
+                order.push(i);
+            }
+            Err(e) => out[i] = e.to_json(),
+        }
+    }
+    for (i, result) in order.into_iter().zip(bus.signed_ops(good).await) {
+        out[i] = match result {
+            Ok(outcome) => to_wire(outcome),
+            Err(e) => e.to_json(),
+        };
+    }
+    Ok(Value::Array(out))
+}
+
+/// Most operations one `POST /signed/ops` array may carry.
+pub const MAX_SIGNED_BATCH: usize = 256;
 
 /// `PUT /agents/{agent}/keypackages` `{ "counter", "key_packages": [hex], "last_resort"?: hex, "signature" }`:
 /// offer MLS KeyPackages (opaque bytes) for others to add the agent with.

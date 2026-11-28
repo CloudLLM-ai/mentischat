@@ -116,6 +116,10 @@ impl Members {
     }
 }
 
+/// What [`State::send_room_many`] answers: the result of each message, in
+/// order, and how many members were listening afterwards.
+pub(super) type RoomSent = (Vec<Result<Arc<Msg>, MailErr>>, usize);
+
 /// One message for [`State::send_room_many`].
 pub(super) struct RoomSend<'a> {
     pub body: Box<str>,
@@ -822,7 +826,7 @@ impl State {
         room: &RoomName,
         items: Vec<RoomSend<'_>>,
         now_ms: u64,
-    ) -> Result<(Vec<Result<Arc<Msg>, MailErr>>, usize), MailErr> {
+    ) -> Result<RoomSent, MailErr> {
         let found = self.live_room(room)?;
         let key = Key::fold(&sender.name);
         let (results, signals) = {

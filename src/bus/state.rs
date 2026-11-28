@@ -933,7 +933,7 @@ impl State {
     ) -> Option<Batch> {
         let rooms = self.hot_rooms(st, hot);
         let rooms = rooms.as_slice();
-        let waiting: Vec<_> = rooms
+        let mut waiting: Vec<_> = rooms
             .iter()
             .enumerate()
             .filter_map(|(i, room)| room.waiting(agent, page.items).map(|w| (i, w)))
@@ -950,14 +950,20 @@ impl State {
             .iter()
             .take(page.items)
             .map(|m| (m.clone(), None))
-            .chain(
-                waiting
-                    .iter()
-                    .flat_map(|(i, w)| w.messages.iter().map(move |m| (m.clone(), Some(*i)))),
-            )
             .collect();
+        // Each room's messages move in, not clone: a room message is shared by
+        // every member it goes to, so each reference count touched is a cache
+        // line the other members' pulls are fighting for.
+        for (i, w) in &mut waiting {
+            candidates.extend(
+                std::mem::take(&mut w.messages)
+                    .into_iter()
+                    .map(|m| (m, Some(*i))),
+            );
+        }
         candidates.sort_unstable_by_key(|(m, _)| m.id);
         let take = fitting(candidates.iter().map(|(m, _)| m.page_len()), page);
+        candidates.truncate(take);
         if take == 0 && waiting.iter().all(|(_, w)| w.skipped == 0) {
             for (i, w) in &waiting {
                 if w.unread > 0 {
@@ -966,7 +972,7 @@ impl State {
             }
             return None;
         }
-        let chosen = &candidates[..take];
+        let chosen = &candidates[..];
         let direct = chosen.iter().filter(|(_, room)| room.is_none()).count();
         match how {
             Take::Read(now_ms) => {
@@ -994,7 +1000,7 @@ impl State {
             remaining += left;
         }
         Some(Batch {
-            messages: chosen.iter().map(|(m, _)| m.clone()).collect(),
+            messages: candidates.into_iter().map(|(m, _)| m).collect(),
             remaining,
             skipped,
         })

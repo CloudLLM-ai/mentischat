@@ -1,6 +1,6 @@
 # Makefile
 # Sections below: build and verify, dependencies and coverage, fuzzing, benchmarks, soak, run.
-.PHONY: build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
+.PHONY: build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong room-storm fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -111,6 +111,20 @@ ping-pong: ## Two agents count to PING_PONG_TO through a throwaway daemon; per-m
 	MENTISCHAT_UNSIGNED=1 MENTISCHAT_PLAIN=1 MENTISCHAT_DIR=$$dir MENTISCHAT_LISTEN_PORT=$(PING_PONG_PORT) target/release/mentischat > $$dir/daemon.log 2>&1 & pid=$$!; \
 	sleep 1; \
 	target/release/examples/ping_pong --addr 127.0.0.1:$(PING_PONG_PORT) --to $(PING_PONG_TO) --mode $(PING_PONG_MODE); status=$$?; \
+	kill $$pid; wait $$pid 2>/dev/null; rm -rf $$dir; exit $$status
+
+# Room storm: ROOM_STORM_AGENTS signed agents in one private room, all sending
+# non-stop, through a throwaway strict daemon on ROOM_STORM_PORT (never 9480).
+ROOM_STORM_AGENTS?=50
+ROOM_STORM_SECONDS?=10
+ROOM_STORM_BODY?=256
+ROOM_STORM_PORT?=19477
+room-storm: ## 50 signed agents flood one room through a throwaway daemon (ROOM_STORM_AGENTS/SECONDS/BODY)
+	${CARGO_CMD} build --release --locked --bin mentischat --example room_storm
+	@dir=$$(mktemp -d); \
+	MENTISCHAT_PLAIN=1 MENTISCHAT_DIR=$$dir MENTISCHAT_LISTEN_PORT=$(ROOM_STORM_PORT) target/release/mentischat > $$dir/daemon.log 2>&1 & pid=$$!; \
+	sleep 1; \
+	target/release/examples/room_storm --addr 127.0.0.1:$(ROOM_STORM_PORT) --agents $(ROOM_STORM_AGENTS) --seconds $(ROOM_STORM_SECONDS) --body-bytes $(ROOM_STORM_BODY) --pid $$pid; status=$$?; \
 	kill $$pid; wait $$pid 2>/dev/null; rm -rf $$dir; exit $$status
 
 # Fuzzing needs nightly and cargo-fuzz (cargo install cargo-fuzz); it is not part of `make ci`.

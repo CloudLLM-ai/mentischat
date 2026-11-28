@@ -134,8 +134,26 @@ pub fn hex_decode_vec(s: &str) -> Result<Vec<u8>, ParseKeyError> {
 }
 
 /// A validated Ed25519 public key: 32 bytes that decode to a curve point.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PublicKey([u8; 32]);
+///
+/// The point is decompressed once, when the key is made: decompression costs a
+/// field square root, a large part of a verification, and a key verifies many
+/// signatures.
+#[derive(Clone, Copy)]
+pub struct PublicKey([u8; 32], VerifyingKey);
+
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for PublicKey {}
+
+impl std::hash::Hash for PublicKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl PublicKey {
     /// The key for these raw bytes.
@@ -149,7 +167,7 @@ impl PublicKey {
         VerifyingKey::from_bytes(&bytes)
             .ok()
             .filter(|key| !key.is_weak())
-            .map(|_| Self(bytes))
+            .map(|key| Self(bytes, key))
             .ok_or(ParseKeyError::NotAPoint)
     }
 
@@ -169,7 +187,7 @@ impl PublicKey {
     ///
     /// [`BadSignature`] when it does not verify.
     pub fn verify(&self, payload: &[u8], signature: &Signature) -> Result<(), BadSignature> {
-        let key = VerifyingKey::from_bytes(&self.0).map_err(|_| BadSignature)?;
+        let key = &self.1;
         // Strict: also rejects non-canonical encodings, as OpenMLS does for the
         // same key inside a group.
         key.verify_strict(payload, &DalekSignature::from_bytes(&signature.0))
@@ -292,7 +310,8 @@ impl Keypair {
 
     /// The public half.
     pub fn public(&self) -> PublicKey {
-        PublicKey(self.0.verifying_key().to_bytes())
+        let key = self.0.verifying_key();
+        PublicKey(key.to_bytes(), key)
     }
 
     /// Sign `payload`.

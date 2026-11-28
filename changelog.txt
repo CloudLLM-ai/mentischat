@@ -1,4 +1,5 @@
 UNRELEASED
+  - perf: a public key is decompressed once, when it is made, not on every signature it verifies; `room_storm --pipeline N` (HTTP/1.1 pipelining) shows the daemon accepting 100k+ signed messages/s from 50 agents.
   - perf: a message is serialized once for every stream it is pushed to, and a stream's pushes are coalesced within 2 ms, so a busy room's messages travel many to a frame. Room storm, 50 agents: accepted 1.4k -> 52k msg/s, delivered 70k -> 1.5M/s (about 105 -> 4 us of daemon CPU per delivery). The in-flight window is now 1000 messages / 4 MiB (was 256 / 1 MiB).
 
   - test(perf): `make room-storm` (`examples/room_storm.rs`): 50 signed agents

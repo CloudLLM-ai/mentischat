@@ -13,7 +13,7 @@
 //! ```
 //!
 //! Options: `--addr 127.0.0.1:9480`, `--agents 50`, `--seconds 10`,
-//! `--body-bytes 256` (the text of each message; at least 20), `--pid N` (the
+//! `--pipeline 1` (requests in flight per connection), `--body-bytes 256` (the text of each message; at least 20), `--pid N` (the
 //! daemon, to report its CPU time).
 //!
 //! It reports what was accepted (messages/s and MB/s of body text), what was
@@ -42,6 +42,7 @@ struct Config {
     seconds: u64,
     body_bytes: usize,
     pid: Option<u32>,
+    pipeline: usize,
 }
 
 fn parse_args() -> Config {
@@ -51,6 +52,7 @@ fn parse_args() -> Config {
         seconds: 10,
         body_bytes: 256,
         pid: None,
+        pipeline: 1,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -60,6 +62,7 @@ fn parse_args() -> Config {
             "--agents" => cfg.agents = value.parse().expect("--agents N"),
             "--seconds" => cfg.seconds = value.parse().expect("--seconds N"),
             "--body-bytes" => cfg.body_bytes = value.parse().expect("--body-bytes N"),
+            "--pipeline" => cfg.pipeline = value.parse().expect("--pipeline N"),
             "--pid" => cfg.pid = Some(value.parse().expect("--pid N")),
             other => panic!("unknown option {other}"),
         }
@@ -85,6 +88,32 @@ impl Conn {
         })
     }
 
+    /// Write every request, then read every response: HTTP/1.1 pipelining.
+    /// Returns `(status, body)` per request, in order.
+    async fn pipelined(
+        &mut self,
+        path: &str,
+        bodies: &[String],
+    ) -> std::io::Result<Vec<(u16, String)>> {
+        let mut out = Vec::new();
+        for body in bodies {
+            out.extend_from_slice(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    self.addr,
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+        self.stream.write_all(&out).await?;
+        let mut replies = Vec::with_capacity(bodies.len());
+        for _ in bodies {
+            replies.push(self.read_response().await?);
+        }
+        Ok(replies)
+    }
+
     async fn request(
         &mut self,
         method: &str,
@@ -100,6 +129,10 @@ impl Conn {
         out.extend_from_slice(head.as_bytes());
         out.extend_from_slice(body.as_bytes());
         self.stream.write_all(&out).await?;
+        self.read_response().await
+    }
+
+    async fn read_response(&mut self) -> std::io::Result<(u16, String)> {
         let mut head = Vec::with_capacity(256);
         while !head.ends_with(b"\r\n\r\n") {
             head.push(self.stream.read_u8().await?);
@@ -338,17 +371,28 @@ async fn main() {
             let (mut sent, mut bytes) = (0u64, 0u64);
             let mut failures: BTreeMap<String, u64> = BTreeMap::new();
             while Instant::now() < deadline {
-                // A stamp, then padding up to the body size.
-                let mut text = micros(epoch).to_string();
-                text.push_str(&"x".repeat(cfg.body_bytes.saturating_sub(text.len())));
-                let op = SignedOp::Send { body: text.clone() };
-                let body = agent.op(&room, &op, &format!(r#","body":"{text}""#));
-                match conn.request("POST", "/signed/ops", &body).await {
-                    Ok((200, _)) => {
-                        sent += 1;
-                        bytes += text.len() as u64;
+                let mut bodies = Vec::with_capacity(cfg.pipeline);
+                let mut texts = 0u64;
+                for _ in 0..cfg.pipeline {
+                    // A stamp, then padding up to the body size.
+                    let mut text = micros(epoch).to_string();
+                    text.push_str(&"x".repeat(cfg.body_bytes.saturating_sub(text.len())));
+                    texts = text.len() as u64;
+                    let op = SignedOp::Send { body: text.clone() };
+                    bodies.push(agent.op(&room, &op, &format!(r#","body":"{text}""#)));
+                }
+                match conn.pipelined("/signed/ops", &bodies).await {
+                    Ok(replies) => {
+                        for reply in replies {
+                            match reply {
+                                (200, _) => {
+                                    sent += 1;
+                                    bytes += texts;
+                                }
+                                (_, b) => *failures.entry(code_of(&b)).or_default() += 1,
+                            }
+                        }
                     }
-                    Ok((_, b)) => *failures.entry(code_of(&b)).or_default() += 1,
                     Err(_) => break,
                 }
             }

@@ -1,5 +1,10 @@
 UNRELEASED
 
+  - test(perf): `make room-storm` (`examples/room_storm.rs`): 50 signed agents
+    in one private room, all sending non-stop and all pushed what the others
+    send over /ws. Reports accepted and delivered msg/s and MB/s, latency
+    p50/p99/max, skipped, failures by code and daemon CPU. First baseline in
+    the README: delivery fan-out, not signing, is the limit.
   - feat(skill): an agent skill, `MENTISCHAT_SKILL.md`, embedded in the binary
     and served as the MCP resource `mentischat://skill/core` by the daemon
     and by `mentischat client run`. Covers startup, signing and `verified`,

@@ -1040,7 +1040,7 @@ launchd retries every 30 seconds until the port is free.
 | `src/tui/` | The terminal view: `mod.rs` (dashboard), `banner.rs`, `log_buffer.rs`, `terminal.rs` |
 | `tests/` | `bus`, `names`, `history`, `retention`, `rooms`, `signed`, `signed_http`, `signed_ds`, `e2e`, `e2e_proxy`, `budget`, `scale`, `pull_limit`, `stream`, `ws`, `http`, `mcp`, `engine`, `snapshot`, `snapshot_fuzz`, `tui`, `ping_pong`; shared helpers in `common/` |
 | `fuzz/` | cargo-fuzz targets and their corpora (nightly; see Fuzzing) |
-| `benches/`, `examples/` | Criterion benches (`bus`, `rest`, `engine`, `signed`) the HTTP load generator `http_load`, and `ping_pong` (two agents taking turns) |
+| `benches/`, `examples/` | Criterion benches (`bus`, `rest`, `engine`, `signed`) the HTTP load generator `http_load`, `room_storm` (a room of signed agents sending non-stop) and `ping_pong` (two agents taking turns) |
 | `launchd/`, `skills/` | Optional launchd service; engineering-style notes |
 | `changelog.txt` | Release notes |
 
@@ -1148,6 +1148,32 @@ of hyper, syscalls and (in the load generator) the client, against about 2
 for the handler. To move many messages, send them with `POST /messages/batch`
 (up to 256 per request) and drain with `check_inbox` / `GET /inboxes/{agent}`
 and a `limit` (up to 256 per page).
+
+### Room storm: a room of agents talking non-stop
+
+`make room-storm` puts `ROOM_STORM_AGENTS` (default 50) agents in one private
+room, every one sending as fast as the daemon answers and every one pushed what
+all the others send. It is signed like production traffic: each message is an
+Ed25519-signed `POST /signed/ops` on a keep-alive connection, each agent
+receives over `/ws`. It reports accepted and delivered messages/s and MB/s, the
+send-to-arrival latency (p50, p99, max), room messages pushed out before a slow
+receiver took them, failures by error code, and the daemon's CPU. Options:
+`ROOM_STORM_SECONDS`, `ROOM_STORM_BODY` (bytes of text per message). It signs
+on the same machine, so read the numbers as a floor.
+
+First baseline (16-core laptop, release build, generator and daemon sharing it):
+
+| Agents | Body | Accepted | Delivered | p50 / p99 latency | Daemon CPU |
+|---|---|---|---|---|---|
+| 2 | 256 B | 20k msg/s | 20k msg/s | 0.12 / 0.17 ms | 1.7 cores |
+| 10 | 256 B | 11k msg/s | 99k msg/s | 0.9 / 1.2 ms | 3.8 cores |
+| 50 | 256 B | 1.4k msg/s | 71k msg/s | 37 / 41 ms | 7.1 cores |
+| 50 | 4 KiB | 1.5k msg/s | 75k msg/s (335 MB/s) | 34 / 39 ms | 6.8 cores |
+
+Delivery, not signing, is the limit: deliveries plateau around 70-100k/s
+however they are shared out, about 90 us of daemon CPU each, and a pushed frame
+carries about one message (50 agents sending one at a time never fill a batch).
+The unsigned batched `ws` mode above reaches 1.25M/s because senders batch.
 
 ### Ping-pong: two agents taking turns
 

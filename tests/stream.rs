@@ -141,7 +141,8 @@ async fn at_most_the_window_is_in_flight_until_acknowledged() {
     let (_d, bus) = fresh_bus("window");
     pair(&bus).await;
     let stream = open(&bus, "b");
-    for i in 0..300 {
+    let total = MAX_STREAM_IN_FLIGHT + 24;
+    for i in 0..total {
         bus.send(&name("a"), &name("b"), format!("m{i}"))
             .await
             .unwrap();
@@ -161,11 +162,11 @@ async fn at_most_the_window_is_in_flight_until_acknowledged() {
         10,
         "acks free exactly that much window"
     );
-    assert_eq!(next.messages[0].body, "m256");
+    assert_eq!(next.messages[0].body, format!("m{MAX_STREAM_IN_FLIGHT}"));
     assert!(bus.stream_push(&stream).unwrap().is_none());
     bus.stream_ack(&stream, u64::MAX).unwrap();
     let rest = bus.stream_push(&stream).unwrap().unwrap();
-    assert_eq!(rest.messages.len(), 300 - 266);
+    assert_eq!(rest.messages.len(), total - MAX_STREAM_IN_FLIGHT - 10);
 }
 
 #[tokio::test]
@@ -174,12 +175,12 @@ async fn the_window_is_also_a_byte_budget() {
     pair(&bus).await;
     let stream = open(&bus, "b");
     let big = "x".repeat(60 * 1024);
-    for _ in 0..30 {
+    for _ in 0..100 {
         bus.send(&name("a"), &name("b"), big.clone()).await.unwrap();
     }
     let push = bus.stream_push(&stream).unwrap().unwrap();
     assert!(
-        push.messages.len() >= 16 && push.messages.len() <= 18,
+        push.messages.len() >= 68 && push.messages.len() <= 70,
         "{}",
         push.messages.len()
     );

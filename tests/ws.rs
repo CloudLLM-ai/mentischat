@@ -181,7 +181,8 @@ async fn unacknowledged_mail_comes_back_by_pull_and_by_a_new_stream() {
 #[tokio::test]
 async fn pushing_pauses_at_the_window_until_acks_free_it() {
     let s = server().await;
-    for i in 0..300 {
+    let window = mentischat::bus::MAX_STREAM_IN_FLIGHT;
+    for i in 0..window + 44 - 20 {
         s.bus
             .send(&name("a"), &name("b"), format!("m{i}"))
             .await
@@ -189,21 +190,21 @@ async fn pushing_pauses_at_the_window_until_acks_free_it() {
     }
     let mut ws = connect(&s, "b").await;
     let first = next(&mut ws).await.unwrap();
-    assert_eq!(first["messages"].as_array().unwrap().len(), 256);
+    assert_eq!(first["messages"].as_array().unwrap().len(), window);
     assert!(
         tokio::time::timeout(Duration::from_millis(300), ws.next())
             .await
             .is_err(),
-        "nothing more while 256 are unacknowledged"
+        "nothing more while the window is unacknowledged"
     );
-    let last = first["messages"][255]["id"]
+    let last = first["messages"][window - 1]["id"]
         .as_str()
         .unwrap()
         .parse::<u64>()
         .unwrap();
     say(&mut ws, json!({"type": "ack", "upTo": last})).await;
     let rest = next(&mut ws).await.unwrap();
-    assert_eq!(rest["messages"].as_array().unwrap().len(), 44);
+    assert_eq!(rest["messages"].as_array().unwrap().len(), 24);
 }
 
 #[tokio::test]

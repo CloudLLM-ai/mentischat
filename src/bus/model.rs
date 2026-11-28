@@ -45,7 +45,7 @@ pub const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
 /// million tiny messages would cost far more than the budget says.
 pub const MESSAGE_OVERHEAD_BYTES: usize = 160;
 /// Most messages a stream may have pushed and not yet acknowledged.
-pub const MAX_STREAM_IN_FLIGHT: usize = 256;
+pub const MAX_STREAM_IN_FLIGHT: usize = 1000;
 /// Notify sockets one agent may hold open at once (`GET /notify`); one more
 /// is refused `too_many_waiters`. A harness re-arms its watch before the old
 /// one is gone and a few tools may watch the same name, so more than one is
@@ -56,7 +56,7 @@ pub const MAX_NOTIFY_PER_AGENT: usize = 4;
 pub const MAX_DIGEST_NAMES: usize = 8;
 /// Most message-JSON bytes a stream may have in flight (the first message of a
 /// push always fits).
-pub const MAX_STREAM_BYTES: usize = 1024 * 1024;
+pub const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
 /// Default number of messages a room keeps. When a room is full a new message
 /// pushes out the oldest; a member that had not read it is told how many it
 /// missed (`skipped`).

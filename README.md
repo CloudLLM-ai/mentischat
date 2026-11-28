@@ -679,7 +679,7 @@ unacknowledged messages return to the front of the inbox, or wind the room
 cursor back, in order, for `check_inbox` or the next stream. So a stream
 delivers at least once until you ack; ack what you have processed.
 
-- **Flow control.** At most 256 messages / 1 MiB are in flight unacknowledged
+- **Flow control.** At most 1000 messages / 4 MiB are in flight unacknowledged
   (the first message of a push always fits); pushing pauses until acks free
   the window, so a slow client costs a bounded amount of memory.
 - **`/ws` leases, `/notify` does not.** While a stream is open, `check_inbox`
@@ -999,7 +999,7 @@ Source of truth: `src/bus/model.rs`.
 | Blocking pull (`wait_ms`) | 0–30000 ms |
 | Parked pulls per name | 8 |
 | Notify sockets per name | 4 |
-| Stream in flight | 256 messages / 1 MiB unacknowledged (one stream per agent) |
+| Stream in flight | 1000 messages / 4 MiB unacknowledged (one stream per agent) |
 
 ## launchd (optional)
 

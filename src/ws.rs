@@ -25,7 +25,7 @@
 //!
 //! Client to server:
 //! - `{"type":"ack","upTo":ID}`: everything pushed with an id up to `ID` is
-//!   now read. Cumulative. At most 256 messages / 1 MiB are in flight; pushing
+//!   now read. Cumulative. At most 1000 messages / 4 MiB are in flight; pushing
 //!   pauses until acks free the window.
 //! - `{"type":"send","ref":..,"to":NAME|"room":NAME,"body":TEXT}`: like
 //!   `POST /messages`, from this stream's agent (a `from` is ignored).

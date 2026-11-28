@@ -74,7 +74,10 @@ impl Default for Signal {
 impl Signal {
     /// Note that `room` has something waiting for this agent.
     pub(super) fn mark_room(&self, room: &Arc<str>) {
-        self.hot.lock().rooms.push(room.clone());
+        let mut hot = self.hot.lock();
+        if !hot.rooms.iter().any(|r| Arc::ptr_eq(r, room)) {
+            hot.rooms.push(room.clone());
+        }
     }
 
     /// Take the set of rooms to look at, leaving it empty.

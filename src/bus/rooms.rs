@@ -4,11 +4,16 @@
 //! [`State::room_capacity`] of them, oldest pushed out first) and a cursor
 //! per member: the id of the last room message that member has taken. What a
 //! member has not read is the room's messages past its cursor that others
-//! sent, kept as a count so a pull never scans to size its answer. A send is
-//! one append and one `notify_one` per other member; a member that fell
-//! behind far enough to lose messages is told how many (`skipped`) on its
-//! next pull. New members start at the head of the log: they see what comes
-//! next, and `history` shows the retained past.
+//! sent. A send touches no member: it appends, and counts itself in the room's
+//! total and in its sender's own count. Everything about a member's backlog is
+//! worked out when the member looks: its unread messages are those retained
+//! past its cursor that others sent, and the ones it lost are the others'
+//! messages the room has counted for it (`appended - own - settled`) that are
+//! no longer retained, reported as `skipped` on its next pull. So a send costs
+//! the same in a room of two members and a room of a thousand, and a member
+//! that never pulls costs the room nothing. The members' wake-ups run after
+//! the room's lock is released. New members start at the head of the log:
+//! they see what comes next, and `history` shows the retained past.
 //!
 //! Locks: a room has one `Mutex`, taken after an agent's (a pull reads and
 //! advances its cursors under its own agent lock) and before the
@@ -23,6 +28,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -48,34 +54,65 @@ pub(super) struct Member {
     /// Id of the last room message this member has taken, or the log's head
     /// when it joined.
     pub cursor: u64,
-    /// Room messages past the cursor that others sent.
-    pub unread: usize,
-    /// Messages pushed out of the room before this member took them, not yet
-    /// reported.
-    pub skipped: u64,
+    /// Messages this member has sent to the room since it joined.
+    pub own: u64,
+    /// The ids of those the room may still retain, ascending: what lets the
+    /// room count a member's unread messages without looking at them.
+    pub own_ids: VecDeque<u64>,
+    /// How many of the room's messages from others (`appended - own`) the
+    /// member has settled: taken, reported lost, or sent before it joined.
+    /// What is left over is its backlog, retained or lost.
+    pub settled: u64,
 }
 
-/// A member to wake after a send, once the room's lock is released.
-pub(super) struct Wake {
-    signal: Arc<Signal>,
-    /// The room had nothing for the member before this message: tell it where
-    /// to look.
-    mark: bool,
+/// The members of a room by folded name, and the signals a send wakes.
+///
+/// Reads go through [`Deref`]; adding and removing members rebuilds
+/// [`Members::signals`], so a send can hand the list to the wake-up it runs
+/// after the room's lock is released without touching any member.
+#[derive(Debug, Default)]
+pub(super) struct Members {
+    map: HashMap<String, Member>,
+    signals: Arc<[Arc<Signal>]>,
 }
 
-impl Wake {
-    /// Hint the room to the member, wake a pull parked on it and ring its
-    /// notify sockets. The message is already in the room, so a member that
-    /// took it meanwhile only gets a hint that finds nothing, and one that
-    /// parks meanwhile is left a permit by `notify_one`: no wake-up is lost.
-    pub(super) fn deliver(self, room: &Arc<str>) {
-        if self.mark {
-            self.signal.mark_room(room);
+impl Deref for Members {
+    type Target = HashMap<String, Member>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Members {
+    /// Seat `member` under the folded name `key`.
+    pub(super) fn insert(&mut self, key: String, member: Member) -> Option<Member> {
+        let old = self.map.insert(key, member);
+        self.rebuild();
+        old
+    }
+
+    /// Take the member under `key` out.
+    pub(super) fn remove(&mut self, key: &str) -> Option<Member> {
+        let old = self.map.remove(key);
+        if old.is_some() {
+            self.rebuild();
         }
-        if self.signal.parked() > 0 {
-            self.signal.notify.notify_one();
-        }
-        self.signal.ring();
+        old
+    }
+
+    /// The member under `key`, to change its cursor or counts.
+    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Member> {
+        self.map.get_mut(key)
+    }
+
+    /// The signal of every member, shared: cloning it is one reference count.
+    pub(super) fn signals(&self) -> Arc<[Arc<Signal>]> {
+        self.signals.clone()
+    }
+
+    fn rebuild(&mut self) {
+        self.signals = self.map.values().map(|m| m.signal.clone()).collect();
     }
 }
 
@@ -96,7 +133,9 @@ pub(super) struct RoomState {
     /// The retained messages, sorted by id.
     pub log: VecDeque<Arc<Msg>>,
     /// Members by folded name.
-    pub members: HashMap<String, Member>,
+    pub members: Members,
+    /// Messages ever appended to the room, for the members' backlog counts.
+    pub appended: u64,
     /// Folded names invited to a private room and not yet joined.
     pub invited: HashSet<String>,
     /// Id of the oldest retained message ([`NO_MESSAGE`] when empty),
@@ -130,7 +169,8 @@ impl Default for RoomState {
     fn default() -> Self {
         Self {
             log: VecDeque::new(),
-            members: HashMap::new(),
+            members: Members::default(),
+            appended: 0,
             invited: HashSet::new(),
             oldest: Arc::new(AtomicU64::new(NO_MESSAGE)),
             retired: false,
@@ -155,59 +195,85 @@ impl RoomState {
         self.members.get(Key::fold(&agent.name).as_str())
     }
 
-    /// A new member at the head of the log.
+    /// A new member at the head of the log: nothing of the room's past is
+    /// its backlog.
     pub(super) fn member_for(&self, agent: &Agent) -> Member {
         Member {
             name: agent.name.clone(),
             signal: agent.signal.clone(),
             cursor: self.head(),
-            unread: 0,
-            skipped: 0,
+            own: 0,
+            own_ids: VecDeque::new(),
+            settled: self.appended,
         }
     }
 
-    /// Push the oldest message out, telling every member that had not taken
-    /// it that it missed one. Returns the bytes freed; `None` when the log is
-    /// empty.
+    /// The room's messages from others that `member` has not settled.
+    fn outstanding(&self, member: &Member) -> u64 {
+        (self.appended - member.own).saturating_sub(member.settled)
+    }
+
+    /// The retained messages past `cursor` that were not sent by `name`.
+    fn unread_after<'a>(
+        &'a self,
+        name: &'a str,
+        cursor: u64,
+    ) -> impl Iterator<Item = &'a Arc<Msg>> {
+        let start = self.log.partition_point(|m| m.id <= cursor);
+        self.log
+            .range(start..)
+            .filter(move |m| !m.from.eq_ignore_ascii_case(name))
+    }
+
+    /// How many retained messages past `cursor` `member` did not send: the
+    /// retained ones past the cursor, less its own among them, both found by
+    /// binary search.
+    fn unread_count(&self, member: &Member, cursor: u64) -> usize {
+        let past = self.log.len() - self.log.partition_point(|m| m.id <= cursor);
+        let from = self
+            .log
+            .front()
+            .map_or(u64::MAX, |m| m.id)
+            .max(cursor.saturating_add(1));
+        let own = member.own_ids.len() - member.own_ids.partition_point(|&id| id < from);
+        past.saturating_sub(own)
+    }
+
+    /// How many messages `member` has unread, and how many it lost to the
+    /// room filling up that it has not been told of.
+    pub(super) fn backlog(&self, member: &Member) -> (usize, u64) {
+        let unread = self.unread_count(member, member.cursor);
+        (
+            unread,
+            self.outstanding(member).saturating_sub(unread as u64),
+        )
+    }
+
+    /// Push the oldest message out. Returns the bytes freed; `None` when the
+    /// log is empty. Members that had not taken it find it lost when they
+    /// look (see [`backlog`](Self::backlog)); none is touched here.
     fn evict_oldest(&mut self) -> Option<usize> {
         let oldest = self.log.pop_front()?;
-        for member in self.members.values_mut() {
-            if oldest.id > member.cursor && !oldest.from.eq_ignore_ascii_case(&member.name) {
-                member.unread -= 1;
-                member.skipped += 1;
-            }
-        }
         self.publish_oldest();
         Some(oldest.cost())
     }
 
-    /// Append `msg` (its id exceeds every id in the log; the caller has made
-    /// room) and count it unread for every member but its sender. Returns how
-    /// many members were listening (a parked pull, a stream or a notify
-    /// socket), the `notified` count of the sender's receipt, and the members
-    /// to wake once the room's lock is released: waking is a lock, a
-    /// futex call or a task wake-up each, and doing it for every member under
-    /// the lock made every sender to a busy room wait behind all of them.
-    fn append(&mut self, msg: Arc<Msg>) -> (usize, Vec<Wake>) {
-        let mut heard = 0;
-        let mut wakes = Vec::with_capacity(self.members.len());
-        for member in self.members.values_mut() {
-            if msg.from.eq_ignore_ascii_case(&member.name) {
-                continue;
+    /// Append `msg`, sent by the member under `sender` (its id exceeds every
+    /// id in the log; the caller has made room). Returns the signals of the
+    /// room's members, to be woken once the room's lock is released.
+    fn append(&mut self, msg: Arc<Msg>, sender: &str) -> Arc<[Arc<Signal>]> {
+        let front = self.log.front().map_or(msg.id, |m| m.id);
+        if let Some(member) = self.members.get_mut(sender) {
+            member.own += 1;
+            while member.own_ids.front().is_some_and(|&id| id < front) {
+                member.own_ids.pop_front();
             }
-            let mark = member.unread == 0 && member.skipped == 0;
-            member.unread += 1;
-            heard += usize::from(member.signal.listening());
-            if mark || member.signal.parked() > 0 || member.signal.watching() > 0 {
-                wakes.push(Wake {
-                    signal: member.signal.clone(),
-                    mark,
-                });
-            }
+            member.own_ids.push_back(msg.id);
         }
+        self.appended += 1;
         self.log.push_back(msg);
         self.publish_oldest();
-        (heard, wakes)
+        self.members.signals()
     }
 
     /// The room as it goes on the wire.
@@ -221,6 +287,31 @@ impl RoomState {
             members: names.into_iter().map(|(_, m)| m.name.to_string()).collect(),
         }
     }
+}
+
+/// Tell the members of a room (all but the sender, whose signal is `sender`)
+/// that a message landed: point each at the room, wake a pull parked on it and
+/// ring its notify sockets. Returns how many were listening (a parked pull, a
+/// stream or a notify socket), the `notified` count of the sender's receipt.
+///
+/// Runs after the room's lock is released, with the message already in the
+/// room: a member that took it meanwhile is only pointed at a room with
+/// nothing new, and one that parks meanwhile is left a permit by
+/// `notify_one`, so no wake-up is lost.
+fn wake_members(signals: &[Arc<Signal>], sender: &Arc<Signal>, room: &Arc<str>) -> usize {
+    let mut heard = 0;
+    for signal in signals {
+        if Arc::ptr_eq(signal, sender) {
+            continue;
+        }
+        heard += usize::from(signal.listening());
+        signal.mark_room(room);
+        if signal.parked() > 0 {
+            signal.notify.notify_one();
+        }
+        signal.ring();
+    }
+    heard
 }
 
 /// The error for `agent` using a room it is not in. A private room answers
@@ -255,20 +346,17 @@ impl Room {
     /// What `me` has waiting in this room (up to `limit` messages); `None` when it is not a member.
     pub(super) fn waiting(&self, me: &Agent, limit: usize) -> Option<Waiting> {
         let st = self.inner.lock();
-        let key = Key::fold(&me.name);
-        let member = st.members.get(key.as_str())?;
-        let start = st.log.partition_point(|m| m.id <= member.cursor);
-        let messages = st
-            .log
-            .range(start..)
-            .filter(|m| !m.from.eq_ignore_ascii_case(&me.name))
+        let member = st.members.get(Key::fold(&me.name).as_str())?;
+        let messages: Vec<_> = st
+            .unread_after(&member.name, member.cursor)
             .take(limit)
             .cloned()
             .collect();
+        let (unread, skipped) = st.backlog(member);
         Some(Waiting {
             messages,
-            unread: member.unread,
-            skipped: member.skipped,
+            unread,
+            skipped,
         })
     }
 
@@ -278,24 +366,19 @@ impl Room {
     /// has nothing unread. Costs one pass over the room's retained log.
     pub(super) fn digest(&self, me: &Agent) -> Option<RoomDigest> {
         let st = self.inner.lock();
-        let key = Key::fold(&me.name);
-        let member = st.members.get(key.as_str())?;
-        let start = st.log.partition_point(|m| m.id <= member.cursor);
-        let mine = st
-            .log
-            .range(start..)
-            .filter(|m| !m.from.eq_ignore_ascii_case(&me.name));
-        let (mut senders, mut newest): (Vec<Arc<str>>, u64) = (Vec::new(), 0);
-        for msg in mine {
+        let member = st.members.get(Key::fold(&me.name).as_str())?;
+        let (mut senders, mut newest, mut unread): (Vec<Arc<str>>, u64, usize) = (Vec::new(), 0, 0);
+        for msg in st.unread_after(&member.name, member.cursor) {
             newest = msg.id;
+            unread += 1;
             if senders.len() < MAX_DIGEST_NAMES
                 && !senders.iter().any(|s| s.eq_ignore_ascii_case(&msg.from))
             {
                 senders.push(msg.from.clone());
             }
         }
-        (member.unread > 0 && newest > 0).then_some(RoomDigest {
-            unread: member.unread,
+        (unread > 0 && newest > 0).then_some(RoomDigest {
+            unread,
             senders,
             newest,
         })
@@ -308,18 +391,24 @@ impl Room {
     /// A message pushed out between the pull's look and this call was already
     /// counted as skipped, so it is not taken off the unread count again.
     pub(super) fn commit(&self, me: &Agent, ids: &[u64]) -> (usize, u64) {
-        let mut st = self.inner.lock();
-        let front = st.log.front().map_or(u64::MAX, |m| m.id);
-        let key = Key::fold(&me.name);
-        let Some(member) = st.members.get_mut(key.as_str()) else {
+        let mut guard = self.inner.lock();
+        let st = &mut *guard;
+        let Some(member) = st.members.get(Key::fold(&me.name).as_str()) else {
             return (0, 0);
         };
-        let kept = ids.iter().filter(|&&id| id >= front).count();
-        member.unread = member.unread.saturating_sub(kept);
-        if let Some(&last) = ids.last() {
-            member.cursor = member.cursor.max(last);
-        }
-        (member.unread, std::mem::take(&mut member.skipped))
+        let (_, skipped) = st.backlog(member);
+        let cursor = ids
+            .last()
+            .map_or(member.cursor, |&last| member.cursor.max(last));
+        let left = st.unread_count(member, cursor);
+        let settled = (st.appended - member.own).saturating_sub(left as u64);
+        let member = st
+            .members
+            .get_mut(Key::fold(&me.name).as_str())
+            .expect("the member was just found");
+        member.cursor = cursor;
+        member.settled = settled;
+        (left, skipped)
     }
 }
 
@@ -330,17 +419,13 @@ impl Room {
     /// out of the room meanwhile, which are reported as skipped instead.
     pub(super) fn rewind(&self, me: &Agent, ids: &[u64]) {
         let mut st = self.inner.lock();
-        let front = st.log.front().map_or(u64::MAX, |m| m.id);
-        let key = Key::fold(&me.name);
-        let Some(member) = st.members.get_mut(key.as_str()) else {
+        let Some(member) = st.members.get_mut(Key::fold(&me.name).as_str()) else {
             return;
         };
         let Some(&first) = ids.first() else { return };
-        let retained = ids.iter().filter(|&&id| id >= front).count();
         member.cursor = member.cursor.min(first.saturating_sub(1));
+        member.settled = member.settled.saturating_sub(ids.len() as u64);
         me.signal.mark_room(&self.name);
-        member.unread += retained;
-        member.skipped += (ids.len() - retained) as u64;
     }
 }
 
@@ -705,7 +790,7 @@ impl State {
         gate: SendGate<'_>,
     ) -> Result<(Arc<Msg>, usize), MailErr> {
         let found = self.live_room(room)?;
-        let (msg, heard, wakes) = {
+        let (msg, signals) = {
             let mut st = found.inner.lock();
             if st.retired || st.member(sender).is_none() {
                 return Err(not_in_room(&found, &st, sender, room));
@@ -730,12 +815,10 @@ impl State {
                 body_json_len,
                 now_ms,
             ));
-            let (heard, wakes) = st.append(msg.clone());
-            (msg, heard, wakes)
+            let signals = st.append(msg.clone(), Key::fold(&sender.name).as_str());
+            (msg, signals)
         };
-        for wake in wakes {
-            wake.deliver(&found.name);
-        }
+        let heard = wake_members(&signals, &sender.signal, &found.name);
         self.note_sent(sender, now_ms);
         Ok((msg, heard))
     }
@@ -830,7 +913,10 @@ impl State {
         let key = Key::fold(&agent.name);
         rooms
             .iter()
-            .filter_map(|r| r.inner.lock().members.get(key.as_str()).map(|m| m.unread))
+            .filter_map(|r| {
+                let st = r.inner.lock();
+                st.members.get(key.as_str()).map(|m| st.backlog(m).0)
+            })
             .sum()
     }
 }
@@ -861,6 +947,6 @@ fn visible_entry(room: &Room, key: &str) -> Option<RoomEntry> {
         private: room.private,
         members: st.members.len(),
         joined: member.is_some(),
-        unread: member.map_or(0, |m| m.unread),
+        unread: member.map_or(0, |m| st.backlog(m).0),
     })
 }

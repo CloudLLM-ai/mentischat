@@ -539,3 +539,43 @@ async fn a_private_room_answers_room_not_found_to_outsiders() {
         Err(MailboxError::NotAMember { .. })
     ));
 }
+
+#[tokio::test]
+async fn a_members_own_messages_are_never_its_backlog_or_its_losses() {
+    // Capacity 4; b sends among a's messages, so what b lost and what b has
+    // unread must leave b's own out of both counts.
+    let (_dir, bus) = room_of(4, &["a", "b"]).await;
+    for (who, body) in [
+        ("a", "a0"),
+        ("a", "a1"),
+        ("b", "b0"),
+        ("a", "a2"),
+        ("a", "a3"),
+        ("b", "b1"),
+        ("a", "a4"),
+    ] {
+        say(&bus, who, "lobby", body).await;
+    }
+    let page = pull(&bus, "b").await;
+    assert_eq!(
+        bodies(&page),
+        ["a2", "a3", "a4"],
+        "b's own b1 is skipped over"
+    );
+    assert_eq!(
+        page.skipped, 2,
+        "a0 and a1 were pushed out unread; b0 is b's own"
+    );
+    assert_eq!(page.remaining, 0);
+
+    // Once b has caught up, only what arrives next is unread, and a message
+    // of b's own pushed out later is not a loss.
+    say(&bus, "b", "lobby", "b2").await;
+    for i in 5..9 {
+        say(&bus, "a", "lobby", &format!("a{i}")).await;
+    }
+    let page = pull(&bus, "b").await;
+    assert_eq!(bodies(&page), ["a5", "a6", "a7", "a8"]);
+    assert_eq!(page.skipped, 0);
+    assert_eq!(page.remaining, 0);
+}

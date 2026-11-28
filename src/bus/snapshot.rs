@@ -305,7 +305,7 @@ fn room_rec(room: &Room) -> Option<RoomRec> {
             .map(|m| MemberRec {
                 name: m.name.to_string(),
                 cursor: m.cursor,
-                skipped: m.skipped,
+                skipped: st.backlog(m).1,
             })
             .collect(),
         invited: st.invited.iter().cloned().collect(),
@@ -667,6 +667,7 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         mut skipped,
     } = restore_room_log(state, ids, &name, rec.messages);
     let mut st = RoomState {
+        appended: log.len() as u64,
         log,
         ..RoomState::default()
     };
@@ -825,14 +826,24 @@ fn restore_members(
             .iter()
             .filter(|msg| msg.id > m.cursor && !msg.from.eq_ignore_ascii_case(&agent.name))
             .count();
+        let own_ids: VecDeque<u64> = st
+            .log
+            .iter()
+            .filter(|msg| msg.from.eq_ignore_ascii_case(&agent.name))
+            .map(|msg| msg.id)
+            .collect();
+        let own = own_ids.len() as u64;
         st.members.insert(
             key,
             Member {
                 name: agent.name.clone(),
                 signal: agent.signal.clone(),
                 cursor: m.cursor,
-                unread,
-                skipped: m.skipped,
+                own,
+                own_ids,
+                // The backlog the cursor implies plus what it had already
+                // lost: the rest of the room's past is settled.
+                settled: (st.appended - own).saturating_sub(unread as u64 + m.skipped),
             },
         );
         joined.push(agent);

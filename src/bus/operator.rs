@@ -142,7 +142,7 @@ impl Bus {
                         fingerprint: signed
                             .and_then(|s| s.pins.get(folded))
                             .map(|k| k.fingerprint()),
-                        unread: m.unread,
+                        unread: st.backlog(m).0,
                     })
                     .collect();
                 members.sort_by_key(|m| Key::fold(&m.agent).as_str().to_string());

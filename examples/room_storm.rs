@@ -308,6 +308,7 @@ async fn main() {
     drop(conn);
 
     let cpu_before = cfg.pid.and_then(cpu_seconds);
+    let own_before = cpu_seconds(std::process::id());
     let started = Instant::now();
     let deadline = started + Duration::from_secs(cfg.seconds);
     let stop = deadline + Duration::from_secs(2);
@@ -414,6 +415,7 @@ async fn main() {
         .as_secs_f64()
         .min(cfg.seconds as f64 + 1.0);
     let cpu_after = cfg.pid.and_then(cpu_seconds);
+    let own_after = cpu_seconds(std::process::id());
 
     let mut all = Received::default();
     for task in receivers {
@@ -461,6 +463,12 @@ async fn main() {
         println!("  failures   none");
     } else {
         println!("  failures   {failures:?}");
+    }
+    if let (Some(a), Some(b)) = (own_before, own_after) {
+        println!(
+            "  load generator cpu {:.2} s/s (it shares the machine with the daemon)",
+            (b - a) / send_secs
+        );
     }
     if let (Some(a), Some(b)) = (cpu_before, cpu_after) {
         println!(

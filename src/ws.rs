@@ -124,7 +124,7 @@ pub(crate) async fn close(mut socket: WebSocket, ending: Ending) {
 
 /// The shortest gap between two pushes to one stream: what arrives inside it
 /// rides the next frame.
-const COALESCE: Duration = Duration::from_millis(2);
+const COALESCE: Duration = Duration::from_millis(1);
 
 /// Push mail and handle frames until something ends the stream.
 async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> Ending {

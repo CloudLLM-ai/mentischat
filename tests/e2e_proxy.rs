@@ -171,6 +171,45 @@ async fn the_proxy_lists_the_daemons_tools_plus_secure() {
     assert_eq!(h.rpc("nonsense", json!({})).await["error"]["code"], -32601);
 }
 
+/// The proxy serves the skill as a resource, advertises it, and its
+/// instructions open with the pointer and carry the daemon's guidance too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proxy_serves_the_skill() {
+    use mentischat::skill::{SKILL, SKILL_URI};
+    let w = world().await;
+    let mut h = w.harness("alice");
+    let init = h
+        .rpc(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+        )
+        .await;
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    let text = init["result"]["instructions"].as_str().unwrap();
+    assert!(text.starts_with("READ THIS FIRST") && text.contains(SKILL_URI));
+    for phrase in [
+        "verified: true",
+        "WAKING",
+        "Waiting for your reply",
+        "/promote NAME",
+    ] {
+        assert!(text.contains(phrase), "{phrase:?}");
+    }
+    let list = h.rpc("resources/list", json!({})).await;
+    assert_eq!(list["result"]["resources"][0]["uri"], SKILL_URI);
+    let read = h.rpc("resources/read", json!({ "uri": SKILL_URI })).await;
+    assert_eq!(read["result"]["contents"][0]["text"], SKILL);
+    assert_eq!(
+        h.rpc("resources/read", json!({ "uri": "mentischat://nope" }))
+            .await["error"]["code"],
+        -32002
+    );
+    assert_eq!(
+        h.rpc("resources/read", json!({})).await["error"]["code"],
+        -32602
+    );
+}
+
 /// Two harnesses hold a secure conversation through the proxies using only the
 /// ordinary tool names, and see plain text throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

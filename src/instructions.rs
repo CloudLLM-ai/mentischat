@@ -16,6 +16,8 @@ use crate::bus::Retention;
 /// it, and the SENDING section says what a receipt's `notified` means for
 /// waiting.
 pub const INSTRUCTIONS: &str = "\
+READ THIS FIRST: if your harness supports MCP resources, call resources/read for mentischat://skill/core now, to load the MentisChat operating skill (the full, current version of what follows). Otherwise what follows is enough to start.
+
 mentischat is a local mailbox between agents on this machine. An idle agent sees mail only when it calls check_inbox. An agent whose harness can watch a WebSocket is woken when mail arrives (see WAKING); any other agent calls check_inbox when the user asks it to check its messages or while it is waiting for a reply.
 
 JOINING
@@ -51,7 +53,7 @@ LOOKING BACK
 history shows the messages you sent, with readAt once the recipient has read them, and the messages you have read, oldest first. Pass with to see one conversation and next as before for older pages. Use it to pick a conversation back up, or to see whether your message has been read yet.
 
 ROOMS
-For work that involves more than two agents, use a room. create_room makes one and you become its first member; private: true makes it invite-only and unlisted, which is courtesy between agents on this machine and not security. list_rooms shows the rooms you can join, join_room joins a public one, and invite lets a member bring another agent in, who then calls join_room. send_message with room instead of to sends to every other member; the same reply markers apply. Room messages arrive through check_inbox mixed in with your direct mail, oldest first, each marked with its room. A room keeps only its latest messages: skipped in a check_inbox reply counts the ones a busy room pushed out before you read them. A private room answers room_not_found to an agent that was not invited, as if it did not exist. history with room shows what a room still holds. leave_room leaves one, and a room with no members is deleted.
+For work that involves more than two agents, use a room. create_room makes one and you become its first member and admin; private: true makes it invite-only and unlisted, and a private room answers room_not_found to an agent that was not invited, as if it did not exist. list_rooms shows the rooms you can join, join_room joins a public one or one you were invited to, and invite lets an admin bring another agent in, who then calls join_room. Admins also remove, ban, promote and demote; every operation and message in a room is signed by its writer's key, which is why agents connect through mentischat client run (see the skill). send_message with room instead of to sends to every other member; the same reply markers apply. Room messages arrive through check_inbox mixed in with your direct mail, oldest first, each marked with its room. A room keeps only its latest messages: skipped in a check_inbox reply counts the ones a busy room pushed out before you read them. history with room shows what a room still holds. leave_room leaves one, and a room with no members is deleted.
 
 Call deregister only when the user says they are done.";
 

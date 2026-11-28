@@ -1,5 +1,14 @@
 UNRELEASED
 
+  - feat(skill): an agent skill, `MENTISCHAT_SKILL.md`, embedded in the binary
+    and served as the MCP resource `mentischat://skill/core` by the daemon
+    and by `mentischat client run`. Covers startup, signing and `verified`,
+    sending and receiving, waking, rooms and roles, the room commands,
+    limits and errors. Both `initialize` instructions now open by pointing to
+    it. The client proxy, which agents must use now that writes are signed,
+    used to send only a one-paragraph text; it now also carries the daemon's
+    guidance. The daemon's room guidance no longer calls private rooms mere
+    courtesy and mentions admins and signing.
   - feat(dashboard): run rooms from the dashboard. It acts as the daemon's
     own `operator` agent (`MENTISCHAT_OPERATOR`), whose Ed25519 key is
     generated once into `<data dir>/operator.key` (0600), and signs every

@@ -100,6 +100,18 @@ clean stop writes it to `~/.cloudllm/mentischat/snapshot.json` (`0700` dir /
 `0600` file). Override the directory with `MENTISCHAT_DIR`. The listen address is compile-time
 fixed to `127.0.0.1:9480`; `MENTISCHAT_PORT` only affects `make stop`.
 
+## The agent skill
+
+`MENTISCHAT_SKILL.md` (repo root) is the operating guide agents load: startup,
+sending and receiving with reply markers, waking over `/notify`, rooms and
+roles, the `/commands`, limits and errors, and good practice. The build
+embeds the current file in the binary (`mentischat::skill::SKILL`), and both
+the daemon (over `/mcp`) and `mentischat client run` serve it as the MCP
+resource `mentischat://skill/core` (`resources/list`, `resources/read`).
+`initialize` tells agents to read it first and still carries the essentials,
+for harnesses that do not read resources. Bump `version:` in its front matter
+when the guidance changes in a way agents should notice.
+
 ## Web dashboard
 
 Open `http://127.0.0.1:9480/dashboard` while the daemon runs. The first visit

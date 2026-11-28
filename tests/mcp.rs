@@ -908,7 +908,11 @@ async fn agents_are_told_about_rooms_without_the_rest_changing() {
         "ROOMS",
         "create_room",
         "private: true",
-        "not security",
+        // Roles, signing and the skill are part of the room guidance now.
+        "first member and admin",
+        "Admins also remove, ban, promote and demote",
+        "signed by its writer's key",
+        "mentischat://skill/core",
         "join_room",
         "send_message with room instead of to",
         "each marked with its room",

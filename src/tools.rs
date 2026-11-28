@@ -284,6 +284,35 @@ impl ToolProtocol for MailboxProtocol {
     fn protocol_name(&self) -> &str {
         "mentischat.mailbox"
     }
+
+    async fn list_resources(
+        &self,
+    ) -> Result<Vec<mcp::ResourceMetadata>, Box<dyn std::error::Error + Send + Sync>> {
+        let meta = crate::skill::resource();
+        let text = |key: &str| meta[key].as_str().unwrap_or_default().to_string();
+        Ok(vec![mcp::ResourceMetadata::new(
+            crate::skill::SKILL_URI,
+            text("description"),
+        )
+        .with_name(text("name"))
+        .with_title(text("title"))
+        .with_mime_type(text("mimeType"))])
+    }
+
+    async fn read_resource(
+        &self,
+        uri: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        if uri == crate::skill::SKILL_URI {
+            Ok(crate::skill::SKILL.to_string())
+        } else {
+            Err(format!("Resource not found: {uri}").into())
+        }
+    }
+
+    fn supports_resources(&self) -> bool {
+        true
+    }
 }
 
 /// Leave the roster per the tool contract. The tool takes no proof, so a

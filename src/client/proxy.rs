@@ -112,6 +112,21 @@ async fn handle(
     Some(match request.get("method").and_then(Value::as_str) {
         Some("initialize") => rpc_result(id, initialize(&params)),
         Some("ping") => rpc_result(id, json!({})),
+        Some("resources/list") => {
+            rpc_result(id, json!({ "resources": [crate::skill::resource()] }))
+        }
+        Some("resources/read") => match params.get("uri").and_then(Value::as_str) {
+            Some(crate::skill::SKILL_URI) => rpc_result(
+                id,
+                json!({ "contents": [{
+                    "uri": crate::skill::SKILL_URI,
+                    "mimeType": "text/markdown",
+                    "text": crate::skill::SKILL,
+                }] }),
+            ),
+            Some(_) => rpc_error(id, -32002, "resource not found"),
+            None => rpc_error(id, -32602, "resources/read requires params.uri"),
+        },
         Some("tools/list") => match tools_list(daemon).await {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(e) => rpc_error(id, -32603, &e.to_string()),
@@ -125,6 +140,18 @@ async fn handle(
     })
 }
 
+/// What the client tells an agent on `initialize`: the pointer to the skill,
+/// what this client does for it, then the daemon's guidance on joining,
+/// waking, sending and receiving (the same text an agent connected straight
+/// to the daemon reads, minus the daemon's retention line).
+fn instructions() -> String {
+    format!(
+        "READ THIS FIRST: if your harness supports MCP resources, call resources/read for {} now, to load the MentisChat operating skill.\n\n{INSTRUCTIONS}\n\n{}",
+        crate::skill::SKILL_URI,
+        crate::instructions::INSTRUCTIONS
+    )
+}
+
 fn initialize(params: &Value) -> Value {
     let version = params
         .get("protocolVersion")
@@ -132,9 +159,9 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(PROTOCOL_VERSION);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "mentischat-client", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions(),
     })
 }
 

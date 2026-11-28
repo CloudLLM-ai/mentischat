@@ -37,6 +37,7 @@ pub mod notify;
 pub mod rest;
 pub mod signed;
 pub mod signed_api;
+pub mod skill;
 pub mod tools;
 pub mod tui;
 pub mod ws;

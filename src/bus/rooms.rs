@@ -55,6 +55,30 @@ pub(super) struct Member {
     pub skipped: u64,
 }
 
+/// A member to wake after a send, once the room's lock is released.
+pub(super) struct Wake {
+    signal: Arc<Signal>,
+    /// The room had nothing for the member before this message: tell it where
+    /// to look.
+    mark: bool,
+}
+
+impl Wake {
+    /// Hint the room to the member, wake a pull parked on it and ring its
+    /// notify sockets. The message is already in the room, so a member that
+    /// took it meanwhile only gets a hint that finds nothing, and one that
+    /// parks meanwhile is left a permit by `notify_one`: no wake-up is lost.
+    pub(super) fn deliver(self, room: &Arc<str>) {
+        if self.mark {
+            self.signal.mark_room(room);
+        }
+        if self.signal.parked() > 0 {
+            self.signal.notify.notify_one();
+        }
+        self.signal.ring();
+    }
+}
+
 /// What [`Room::digest`] saw: one member's unread mail in one room.
 #[derive(Debug)]
 pub(super) struct RoomDigest {
@@ -158,29 +182,32 @@ impl RoomState {
     }
 
     /// Append `msg` (its id exceeds every id in the log; the caller has made
-    /// room), and count it unread for every member but its sender, waking a
-    /// pull parked on each and ringing the notify sockets. Returns how many
-    /// members were listening (a parked pull, a stream or a notify socket),
-    /// the `notified` count of the sender's receipt.
-    fn append(&mut self, msg: Arc<Msg>, room: &Arc<str>) -> usize {
+    /// room) and count it unread for every member but its sender. Returns how
+    /// many members were listening (a parked pull, a stream or a notify
+    /// socket), the `notified` count of the sender's receipt, and the members
+    /// to wake once the room's lock is released: waking is a lock, a
+    /// futex call or a task wake-up each, and doing it for every member under
+    /// the lock made every sender to a busy room wait behind all of them.
+    fn append(&mut self, msg: Arc<Msg>) -> (usize, Vec<Wake>) {
         let mut heard = 0;
+        let mut wakes = Vec::with_capacity(self.members.len());
         for member in self.members.values_mut() {
             if msg.from.eq_ignore_ascii_case(&member.name) {
                 continue;
             }
-            if member.unread == 0 && member.skipped == 0 {
-                member.signal.mark_room(room);
-            }
+            let mark = member.unread == 0 && member.skipped == 0;
             member.unread += 1;
             heard += usize::from(member.signal.listening());
-            if member.signal.parked() > 0 {
-                member.signal.notify.notify_one();
+            if mark || member.signal.parked() > 0 || member.signal.watching() > 0 {
+                wakes.push(Wake {
+                    signal: member.signal.clone(),
+                    mark,
+                });
             }
-            member.signal.ring();
         }
         self.log.push_back(msg);
         self.publish_oldest();
-        heard
+        (heard, wakes)
     }
 
     /// The room as it goes on the wire.
@@ -678,7 +705,7 @@ impl State {
         gate: SendGate<'_>,
     ) -> Result<(Arc<Msg>, usize), MailErr> {
         let found = self.live_room(room)?;
-        let (msg, heard) = {
+        let (msg, heard, wakes) = {
             let mut st = found.inner.lock();
             if st.retired || st.member(sender).is_none() {
                 return Err(not_in_room(&found, &st, sender, room));
@@ -703,9 +730,12 @@ impl State {
                 body_json_len,
                 now_ms,
             ));
-            let heard = st.append(msg.clone(), &found.name);
-            (msg, heard)
+            let (heard, wakes) = st.append(msg.clone());
+            (msg, heard, wakes)
         };
+        for wake in wakes {
+            wake.deliver(&found.name);
+        }
         self.note_sent(sender, now_ms);
         Ok((msg, heard))
     }

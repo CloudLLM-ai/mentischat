@@ -1413,4 +1413,40 @@ async fn an_invite_token_lets_an_agent_into_a_private_room() {
         )
         .await;
     assert!(!err, "{ok}");
+
+    // The /token room command makes one too, bound or not.
+    let (err, cmd) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "room": "den", "body": "/token" }),
+        )
+        .await;
+    assert!(!err, "{cmd}");
+    let shown = cmd.to_string();
+    assert!(shown.contains("mci1."), "{shown}");
+    let (err, cmd) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "room": "den", "body": "/token carol" }),
+        )
+        .await;
+    assert!(!err && cmd.to_string().contains("carol"), "{cmd}");
+
+    // Bad requests.
+    for args in [
+        json!({ "agent": "alice", "room": "den", "token": true, "expires_in_secs": 0 }),
+        json!({ "agent": "alice", "room": "den", "token": true, "expires_in_secs": "soon" }),
+        json!({ "agent": "alice", "token": true }),
+        json!({ "agent": "alice", "room": "den", "token": true, "invitee": "ghost" }),
+    ] {
+        let (err, v) = alice.tool("invite", args.clone()).await;
+        assert!(err, "{args}: {v}");
+    }
+    let (err, v) = bob
+        .tool(
+            "join_room",
+            json!({ "agent": "bob", "invite": "not-a-token" }),
+        )
+        .await;
+    assert!(err, "{v}");
 }

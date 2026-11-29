@@ -165,6 +165,9 @@ private `create` signs exactly what it signed before rooms could be public),
 `invite` invitee name then the invitee's 32-byte key, `remove`, `promote`,
 `demote` and `unban` the target name, `ban` the target name then `0`, or `1`
 followed by the target's 32-byte key, `send` body. `join` and `leave` have none.
+`redeem` signs the whole invite token (its binary form, length-prefixed) and
+`revoke_invite` the invite's 16-byte id; the token's own format and signature
+are in README "Invite tokens".
 `register_key` signs name then key with counter 0. `welcome` (phase 2) signs
 the target name then the Welcome bytes; `key_packages` signs the signer's own
 counter, then the package count (4 bytes) and each package, length-prefixed, with
@@ -405,7 +408,8 @@ reads it on the next start. For signed rooms the snapshot holds **the signed
 records, not the state they produce**:
 
 - per room, a **journal** of the signed operations in order (`create`, `invite`,
-  `join`, `leave`, `remove`, `welcome`, and the `send`s that are Commits), each
+  `join`, `leave`, `remove`, `welcome`, `redeem`, `revoke_invite`, and the
+  `send`s that are Commits), each
   with the signer, key, counter and signature; and the counter watermarks;
 - per agent, the bound key with its proof-of-possession signature, the KeyPackage
   counter, the KeyPackages and the last-resort package.

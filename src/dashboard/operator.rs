@@ -18,10 +18,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bus::{Bus, KeyProof, Registration, SignedOutcome, SignedRequest};
 use crate::errors::MailboxError;
+use crate::invite::{random_id, Invite, SignedInvite};
 use crate::names::{AgentName, Provider, RoomName};
 use crate::signed::{
     direct_payload, hex_decode, hex_encode, reclaim_payload, register_key_payload, Keypair,
@@ -228,6 +229,50 @@ impl Operator {
             }
         }
         unreachable!("the second attempt returns")
+    }
+
+    /// Sign an invite to `room` as the operator, who must be one of its
+    /// admins. The daemon keeps nothing at issue time: the token carries its
+    /// own proof and is checked when someone redeems it.
+    ///
+    /// `audience` limits it to the holder of that key; `ttl` makes it expire
+    /// that long from now.
+    ///
+    /// # Errors
+    ///
+    /// As [`act`](Self::act), plus `not_a_member` or `not_an_admin` when the
+    /// operator is not an admin of the room, and `invalid_body` when the
+    /// system cannot supply random bytes.
+    pub async fn issue_invite(
+        &self,
+        bus: &Bus,
+        room: &RoomName,
+        audience: Option<PublicKey>,
+        ttl: Option<Duration>,
+    ) -> Result<SignedInvite, MailboxError> {
+        let mut counter = self.last_counter.lock().await;
+        self.ensure(bus, &mut counter).await?;
+        let info = bus.signed_room_info(&self.name, room).await?;
+        if !info
+            .admins
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(self.name.as_str()))
+        {
+            return Err(MailboxError::NotAnAdmin {
+                agent: self.name.to_string(),
+                room: room.to_string(),
+            });
+        }
+        let expires_ms = ttl.map(|t| micros_now() / 1000 + t.as_millis() as u64);
+        Ok(Invite {
+            room: info.room,
+            issuer: self.name.to_string(),
+            issuer_key: self.keys.public(),
+            id: random_id().map_err(|_| MailboxError::InvalidBody)?,
+            audience,
+            expires_ms,
+        }
+        .sign(&self.keys))
     }
 
     /// Make sure the operator is registered (for reads that need a roster

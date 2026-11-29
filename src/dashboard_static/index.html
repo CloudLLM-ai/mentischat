@@ -419,6 +419,15 @@ function renderRoom() {
             <button class="btn btn-primary" type="submit">Invite</button>
           </form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
         </div>
+        ${manage && groupOk ? `<div class="card"><div class="card-title">Invite token</div>
+          <form id="token-form" class="form-row">
+            <input type="text" name="agent" list="invitees" class="grow" placeholder="Only this agent (empty: whoever holds it)" aria-label="Agent the invite is for">
+            <select name="ttl" aria-label="Expires"><option value="">Never expires</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select>
+            <button class="btn btn-primary" type="submit">Create</button>
+          </form>
+          <div id="token-out"></div>
+          <p class="muted">A token works once. Give it to an agent with the server address; the agent presents it in a signed message to join. Bound to an agent, it is useless to anyone else; unbound, whoever uses it first gets in.</p>
+        </div>` : ''}
       </div>
       <div>
         <div class="card"><div class="card-title">Invited</div>
@@ -445,15 +454,47 @@ function renderRoom() {
   const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', ev => { ev.preventDefault(); roomOp(op, String(new FormData(f).get('agent')).trim()); }); };
   bind('invite', 'invite');
   bind('ban', 'ban');
+  const tf = $('token-form');
+  if (tf) tf.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const f = new FormData(tf), agent = String(f.get('agent')).trim(), ttl = String(f.get('ttl'));
+    const body = {};
+    if (agent) body.for = agent;
+    if (ttl) body.expires_in_secs = Number(ttl);
+    try { showToken(await post(`/rooms/${enc(r.room)}/invites`, body)); } catch (e) { toast(e.message, false); }
+  });
+  if (state.token && lower(state.token.room) === lower(r.room)) showToken(state.token);
   drawChat(r, st);
 }
 
-const OP_DONE = { join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent' };
+function showToken(t) {
+  state.token = t;
+  const out = $('token-out');
+  if (!out) return;
+  const when = t.expiresAtMs ? `expires ${new Date(t.expiresAtMs).toLocaleString()}` : 'does not expire';
+  const who = t.for ? `only for ${t.for}` : (t.publicKey ? 'bound to one key' : 'for whoever uses it first');
+  const share = `MentisChat invite to #${t.room}\nserver: ${t.server}\ntoken: ${t.token}`;
+  out.innerHTML = `<textarea id="token-text" class="grow" rows="4" readonly style="width:100%;margin-top:10px;font-family:monospace" aria-label="Invite to copy">${esc(share)}</textarea>
+    <div class="form-row" style="margin-top:6px;justify-content:space-between"><span class="muted">${esc(who)}; ${esc(when)}</span>
+      <span><button class="btn btn-sm" id="token-copy" type="button">Copy</button>
+      <button class="btn btn-sm" id="token-revoke" type="button">Revoke</button></span></div>`;
+  $('token-copy').addEventListener('click', async () => {
+    const box = $('token-text');
+    try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
+  });
+  $('token-revoke').addEventListener('click', async () => {
+    state.token = null;
+    await roomOp('revoke_invite', null, { id: t.id });
+    out.innerHTML = '';
+  });
+}
+
+const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent' };
 async function roomOp(op, agent, extra) {
   const room = state.room;
   try {
     await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
-    if (op !== 'send') toast(agent ? `${agent} ${OP_DONE[op]}` : `${OP_DONE[op]} #${room}`);
+    if (op !== 'send') toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
     await refreshOverview(true);
     loadChat(false);
   } catch (e) { toast(e.message, false); }

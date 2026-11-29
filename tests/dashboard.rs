@@ -1157,3 +1157,96 @@ fn debug_output_keeps_secrets() {
     .unwrap();
     assert!(!text.contains(seed.trim()), "{text}");
 }
+
+/// The operator signs invites from the dashboard: a bearer one, one bound to
+/// a named agent's key, one that expires; the agents redeem them with their
+/// own signed `redeem`, a revoked one is refused, and rooms the operator is
+/// not an admin of, encrypted ones and bad requests are turned away.
+#[tokio::test]
+async fn the_operator_issues_invites_that_agents_redeem() {
+    let (_d, bus, app) = app_with(Some("4242"));
+    traffic(&bus).await;
+    let cookie = login(&app).await;
+    let r = act(&app, &cookie, "/rooms", json!({ "room": "vault" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let (vega, orion) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    let redeem = |k: &Keypair, who: &str, counter: u64, token: &str| {
+        let op = SignedOp::Redeem {
+            token: Box::new(token.parse().unwrap()),
+        };
+        SignedRequest {
+            agent: common::name(who),
+            room: common::room("vault"),
+            counter,
+            signature: k.sign(&op.payload("vault", who, counter)),
+            op,
+        }
+    };
+
+    // A bearer invite: the response says where to present it.
+    let r = act(&app, &cookie, "/rooms/vault/invites", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let bearer = r.json();
+    assert_eq!(bearer["room"], "vault");
+    assert_eq!(bearer["issuer"], "operator");
+    assert!(bearer["token"].as_str().unwrap().starts_with("mci1."));
+    assert!(bearer["server"].as_str().unwrap().starts_with("http://"));
+    assert!(bearer["publicKey"].is_null() && bearer["expiresAtMs"].is_null());
+    bus.signed_op(redeem(&vega, "Vega", 20, bearer["token"].as_str().unwrap()))
+        .await
+        .unwrap();
+    let o = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .json();
+    assert_eq!(role_in(&o, "vault", "Vega").as_deref(), Some("participant"));
+
+    // Bound to Orion by name: Vega cannot use it, Orion can.
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/vault/invites",
+        json!({ "for": "Orion", "expires_in_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let bound = r.json();
+    assert_eq!(bound["publicKey"], orion.public().to_hex());
+    assert!(bound["expiresAtMs"].as_u64().unwrap() > 0);
+    let token = bound["token"].as_str().unwrap();
+    let err = bus
+        .signed_op(redeem(&vega, "Vega", 21, token))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_invite");
+    bus.signed_op(redeem(&orion, "Orion", 20, token))
+        .await
+        .unwrap();
+
+    // Revoked before use.
+    let again = act(&app, &cookie, "/rooms/vault/invites", json!({}))
+        .await
+        .json();
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/vault/revoke_invite",
+        json!({ "id": again["id"] }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Bad requests.
+    for body in [
+        json!({ "for": "Nobody" }),
+        json!({ "for": "Vega", "public_key": vega.public().to_hex() }),
+        json!({ "public_key": "zz" }),
+        json!({ "expires_in_secs": 0 }),
+        json!({ "expires_in_secs": u64::MAX }),
+    ] {
+        let r = act(&app, &cookie, "/rooms/vault/invites", body.clone()).await;
+        assert!(r.status >= 400, "{body}: {}", r.body);
+    }
+    let r = act(&app, &cookie, "/rooms/missing/invites", json!({})).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+}

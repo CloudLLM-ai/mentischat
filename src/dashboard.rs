@@ -55,7 +55,7 @@ use serde_json::{json, Value};
 use crate::bus::{Bus, Message};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, RoomName};
-use crate::signed::{Envelope, PublicKey, SignedOp};
+use crate::signed::{hex_decode, hex_encode, Envelope, PublicKey, SignedOp};
 
 use operator::{Operator, DEFAULT_OPERATOR};
 use pin::{Pin, PinRefused, PinSource};
@@ -325,6 +325,7 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
         .route("/pin", post(api_pin))
         .route("/rooms", post(api_create_room))
         .route("/rooms/{room}/messages", get(api_room_messages))
+        .route("/rooms/{room}/invites", post(api_create_invite))
         .route("/rooms/{room}/{action}", post(api_room_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
@@ -789,6 +790,104 @@ fn target(body: &Value) -> Result<AgentName, MailboxError> {
     )
 }
 
+#[derive(Deserialize)]
+struct InviteBody {
+    /// An agent whose bound key may redeem it; anyone when neither this nor
+    /// `public_key` is given.
+    #[serde(rename = "for")]
+    agent: Option<String>,
+    /// A key (64 hex digits) that may redeem it.
+    public_key: Option<String>,
+    /// Seconds until it expires; never when absent.
+    expires_in_secs: Option<u64>,
+}
+
+/// Longest an invite may live: a year.
+const MAX_INVITE_SECS: u64 = 366 * 24 * 3600;
+
+/// `POST /dashboard/api/rooms/{room}/invites {"for"?, "public_key"?,
+/// "expires_in_secs"?}`: sign an invite to the room as the operator and hand
+/// back the token to copy, with the server to present it to. Nothing is
+/// stored; revoke it with the `revoke_invite` action and its `id`.
+async fn api_create_invite(
+    State(ctx): State<Ctx>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<InviteBody>,
+) -> Response {
+    let op = match ctx.operator() {
+        Ok(op) => op,
+        Err(r) => return *r,
+    };
+    let room = match RoomName::parse(&room) {
+        Ok(room) => room,
+        Err(e) => return error(&e),
+    };
+    match ctx.bus.room_encrypted(&room) {
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => {
+            return refuse(
+                StatusCode::CONFLICT,
+                "secure_room",
+                "an end-to-end encrypted room's group is run by its members' clients",
+            )
+        }
+        Ok(None) => {
+            return error(&MailboxError::RoomNotFound {
+                room: room.to_string(),
+            })
+        }
+        Err(e) => return error(&e),
+    }
+    let audience = match (&body.agent, &body.public_key) {
+        (Some(_), Some(_)) => return error(&MailboxError::InvalidBody),
+        (Some(agent), None) => {
+            let agent = match AgentName::parse(agent) {
+                Ok(a) => a,
+                Err(e) => return error(&e),
+            };
+            match bound_key(&ctx.bus, &agent).await {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => {
+                    return error(&MailboxError::KeyRequired {
+                        agent: agent.to_string(),
+                    })
+                }
+                Err(e) => return error(&e),
+            }
+        }
+        (None, Some(hex)) => match hex.parse::<PublicKey>() {
+            Ok(key) => Some(key),
+            Err(_) => return error(&MailboxError::InvalidKey),
+        },
+        (None, None) => None,
+    };
+    if body.expires_in_secs == Some(0) || body.expires_in_secs > Some(MAX_INVITE_SECS) {
+        return error(&MailboxError::InvalidBody);
+    }
+    let ttl = body.expires_in_secs.map(Duration::from_secs);
+    match op.issue_invite(&ctx.bus, &room, audience, ttl).await {
+        Ok(token) => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("127.0.0.1:9480");
+            Json(json!({
+                "room": token.invite.room,
+                "token": token.to_token(),
+                "id": hex_encode(&token.invite.id),
+                "issuer": token.invite.issuer,
+                "for": body.agent,
+                "publicKey": token.invite.audience.map(|k| k.to_hex()),
+                "expiresAtMs": token.invite.expires_ms,
+                "server": format!("http://{host}"),
+            }))
+            .into_response()
+        }
+        Err(e) => error(&e),
+    }
+}
+
 /// `POST /dashboard/api/rooms/{room}/{action}`: one room action as the
 /// operator. `join`, `leave`; `send` with `{"text"}`; `invite`, `kick`,
 /// `ban`, `unban`, `promote`, `demote` with `{"agent"}`. In an end-to-end
@@ -871,6 +970,14 @@ async fn api_room_action(
             },
             "demote" => SignedOp::Demote {
                 target: named()?.to_string(),
+            },
+            "revoke_invite" => SignedOp::RevokeInvite {
+                id: hex_decode(
+                    body.get("id")
+                        .and_then(Value::as_str)
+                        .ok_or(MailboxError::InvalidBody)?,
+                )
+                .map_err(|_| MailboxError::InvalidBody)?,
             },
             _ => return Err(MailboxError::NotFound),
         })

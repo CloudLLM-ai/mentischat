@@ -268,6 +268,12 @@ impl Signature {
     pub fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }
+
+    /// A signature from its raw 64 bytes. Whether it verifies is a separate
+    /// question, answered by [`PublicKey::verify`].
+    pub fn from_bytes(bytes: [u8; 64]) -> Self {
+        Self(bytes)
+    }
 }
 
 impl fmt::Debug for Signature {

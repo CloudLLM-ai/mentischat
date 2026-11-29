@@ -32,6 +32,7 @@ pub mod client;
 pub mod dashboard;
 pub mod errors;
 pub mod instructions;
+pub mod invite;
 pub mod names;
 pub mod notify;
 pub mod rest;

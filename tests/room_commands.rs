@@ -28,6 +28,8 @@ fn every_command_parses() {
         ("/leave", RoomCommand::Leave),
         ("/whois Mallory", RoomCommand::Whois(n())),
         ("/invite Mallory", RoomCommand::Invite(n())),
+        ("/token", RoomCommand::Token(None)),
+        ("/token Mallory", RoomCommand::Token(Some(n()))),
         ("/kick Mallory", RoomCommand::Kick(n())),
         ("/remove Mallory", RoomCommand::Kick(n())),
         ("/ban Mallory", RoomCommand::Ban(n())),
@@ -58,6 +60,7 @@ fn text_and_escapes_are_messages() {
 #[test]
 fn malformed_commands_say_why() {
     assert!(refused("/ban").contains("needs a NAME"));
+    assert!(refused("/token bad!name").contains("not a valid agent name"));
     assert!(refused("/members bob").contains("takes no name"));
     assert!(refused("/ban a b").contains("at most one name"));
     assert!(refused("/ban bad!name").contains("not a valid agent name"));

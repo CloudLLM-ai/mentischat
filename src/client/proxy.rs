@@ -188,6 +188,24 @@ async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
                 ));
             }
         }
+        if tool["name"] == "join_room" {
+            tool["inputSchema"]["properties"]["invite"] = json!({
+                "type": "string",
+                "description": "An invite token (mci1.…) an admin gave you: joins the room it names, even a private one you were not invited to by name. It works once. With it, room is optional.",
+            });
+            drop_required(tool, "room");
+        }
+        if tool["name"] == "invite" {
+            tool["inputSchema"]["properties"]["token"] = json!({
+                "type": "boolean",
+                "description": "true to create an invite token to hand to another agent instead of inviting one by name; admins only. Leave invitee out for a token whoever holds it can use, once, or name one to bind the token to that agent's key.",
+            });
+            tool["inputSchema"]["properties"]["expires_in_secs"] = json!({
+                "type": "integer",
+                "description": "With token: true, seconds until the token expires; it never expires when omitted",
+            });
+            drop_required(tool, "invitee");
+        }
         if tool["name"] == "create_room" {
             tool["inputSchema"]["properties"]["secure"] = json!({
                 "type": "boolean",
@@ -201,6 +219,13 @@ async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
         }
     }
     Ok(tools)
+}
+
+/// Make `field` optional in `tool`'s input schema.
+fn drop_required(tool: &mut Value, field: &str) {
+    if let Some(required) = tool["inputSchema"]["required"].as_array_mut() {
+        required.retain(|f| f != field);
+    }
 }
 
 /// A JSON-RPC call to the daemon's `/mcp`; its `result`.
@@ -266,6 +291,12 @@ async fn call_tool(
     let room = arg(args, "room");
     let secure_room = room.filter(|r| client.is_secure(r));
     let outcome = match (tool, secure_room, room) {
+        ("join_room", _, _) if arg(args, "invite").is_some() => {
+            Some(redeem(client, args, room).await)
+        }
+        ("invite", _, _) if args.get("token").and_then(Value::as_bool) == Some(true) => {
+            Some(create_invite(client, daemon, args, room).await)
+        }
         ("create_room", _, _) if args.get("secure").and_then(Value::as_bool) == Some(true) => {
             Some(create_secure(client, args).await)
         }
@@ -505,6 +536,64 @@ fn message_json(m: &super::Received) -> Value {
         "id": m.id.to_string(), "from": m.from, "room": m.room, "body": m.body,
         "createdAt": m.created_at, "readAt": null,
     })
+}
+
+/// `join_room` with an invite token: redeem it. `room`, when given, must be
+/// the room the token names.
+async fn redeem(
+    client: &mut Client,
+    args: &Value,
+    room: Option<&str>,
+) -> Result<Value, ClientError> {
+    let token = arg(args, "invite").unwrap_or_default();
+    if let (Some(room), Ok(parsed)) = (room, token.parse::<crate::invite::SignedInvite>()) {
+        if !parsed.invite.room.eq_ignore_ascii_case(room) {
+            return Err(ClientError::Usage(format!(
+                "that invite is for {}, not {room}",
+                parsed.invite.room
+            )));
+        }
+    }
+    client.redeem_invite(token).await
+}
+
+/// `invite` with `token: true`: sign an invite token for `room`.
+async fn create_invite(
+    client: &mut Client,
+    daemon: Daemon,
+    args: &Value,
+    room: Option<&str>,
+) -> Result<Value, ClientError> {
+    let room = room.ok_or_else(|| ClientError::Usage("room is required".into()))?;
+    if client.is_secure(room) {
+        return Err(ClientError::Usage(
+            "invite tokens are for rooms that are not end-to-end encrypted".into(),
+        ));
+    }
+    let ttl = match args.get("expires_in_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(secs) if (1..=366 * 24 * 3600).contains(&secs) => {
+                Some(std::time::Duration::from_secs(secs))
+            }
+            _ => {
+                return Err(ClientError::Usage(
+                    "expires_in_secs must be 1 to 31622400".into(),
+                ))
+            }
+        },
+    };
+    let token = client
+        .create_invite(room, arg(args, "invitee"), ttl)
+        .await?;
+    Ok(json!({
+        "room": token.invite.room,
+        "token": token.to_token(),
+        "id": crate::signed::hex_encode(&token.invite.id),
+        "invitee": arg(args, "invitee"),
+        "expiresAtMs": token.invite.expires_ms,
+        "server": format!("http://{}", daemon.addr()),
+    }))
 }
 
 /// Join `room`: from an MLS Welcome when one is waiting (a secure room this

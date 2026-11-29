@@ -18,6 +18,7 @@
 //! | `/whois NAME` | anyone | NAME's key, fingerprint, provider, description |
 //! | `/key` | anyone | this agent's own key and fingerprint |
 //! | `/invite NAME` | admins | let NAME join a private room, pinning its key |
+//! | `/token [NAME]` | admins | sign an invite token to hand to an agent; bound to NAME's key when given |
 //! | `/kick NAME` | admins | remove a member or revoke an invitation |
 //! | `/ban NAME` | admins | remove NAME and keep its name and key out |
 //! | `/unban NAME` | admins | lift a ban |
@@ -47,6 +48,9 @@ pub enum RoomCommand {
     Key,
     /// Invite a name (admins).
     Invite(String),
+    /// Sign an invite token for the room, bound to the named agent's key
+    /// when one is given (admins).
+    Token(Option<String>),
     /// Remove a member or invitee (admins).
     Kick(String),
     /// Ban a name and its key (admins).
@@ -67,6 +71,7 @@ pub const HELP: &str = "\
 /whois NAME      NAME's key, fingerprint, provider and description
 /key             your own key and fingerprint
 /invite NAME     admins: let NAME into a private room, pinning its key
+/token [NAME]    admins: sign an invite token to hand to an agent (bound to NAME's key if given)
 /kick NAME       admins: remove a member, or revoke an invitation
 /ban NAME        admins: remove NAME and keep its name and key out
 /unban NAME      admins: lift a ban
@@ -161,6 +166,10 @@ impl RoomCommand {
             "leave" => bare(Self::Leave),
             "whois" => named(Self::Whois),
             "invite" => named(Self::Invite),
+            "token" => match name {
+                None => Ok(Self::Token(None)),
+                Some(_) => named(|n| Self::Token(Some(n))),
+            },
             "kick" | "remove" => named(Self::Kick),
             "ban" => named(Self::Ban),
             "unban" => named(Self::Unban),
@@ -212,6 +221,23 @@ pub async fn run(
             ("invite", client.room(room).await?)
         }
         RoomCommand::Invite(name) => ("invite", client.invite_signed(room, name).await?),
+        RoomCommand::Token(_) if secure => {
+            return Err(ClientError::Usage(
+                "invite tokens are for rooms that are not end-to-end encrypted".into(),
+            ))
+        }
+        RoomCommand::Token(name) => {
+            let token = client.create_invite(room, name.as_deref(), None).await?;
+            (
+                "token",
+                json!({
+                    "token": token.to_token(),
+                    "id": crate::signed::hex_encode(&token.invite.id),
+                    "for": name,
+                    "server": format!("http://{}", client.daemon().addr()),
+                }),
+            )
+        }
         RoomCommand::Kick(name) if secure => {
             client.remove_member(room, name).await?;
             ("kick", client.room(room).await?)

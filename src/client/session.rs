@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 use super::http::query_escape;
 use super::identity::write_private;
 use super::{ClientError, Daemon, Identity};
+use crate::invite::{random_id, Invite, SignedInvite};
 use crate::signed::{
     deregister_payload, hex_decode_vec, hex_encode, key_packages_payload, reclaim_payload,
     register_key_payload, PublicKey, Signature, SignedOp,
@@ -1088,6 +1089,79 @@ impl Client {
     /// [`ClientError::Daemon`] (`room_not_found`, `banned`, `rate_limited`).
     pub async fn join_signed(&mut self, room: &str) -> Result<Value, ClientError> {
         self.post_op(room, SignedOp::Join).await
+    }
+
+    /// Join the room a token names by presenting it in a signed `redeem`. The
+    /// token is what lets an agent into a private room it was never invited
+    /// to by name; it works once.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Usage`] when `token` does not parse;
+    /// [`ClientError::Daemon`] (`room_not_found` for a forged or stale token,
+    /// `invalid_invite` with a `reason`, `banned`).
+    pub async fn redeem_invite(&mut self, token: &str) -> Result<Value, ClientError> {
+        let token: SignedInvite = token
+            .parse()
+            .map_err(|e| ClientError::Usage(format!("not an invite token: {e}")))?;
+        let room = token.invite.room.clone();
+        self.post_op(
+            &room,
+            SignedOp::Redeem {
+                token: Box::new(token),
+            },
+        )
+        .await
+    }
+
+    /// The daemon this client talks to.
+    pub fn daemon(&self) -> Daemon {
+        self.daemon
+    }
+
+    /// Sign an invite to `room`, which this client must administer. For
+    /// anyone who holds it, or only for `agent`'s registered key; it expires
+    /// `ttl` from now when one is given. The daemon stores nothing: give the
+    /// token to whoever should join.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Usage`] when this client is not an admin of the room, or
+    /// `agent` has no key; [`ClientError::Daemon`] (`room_not_found`,
+    /// `not_a_member`).
+    pub async fn create_invite(
+        &self,
+        room: &str,
+        agent: Option<&str>,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<SignedInvite, ClientError> {
+        let info = self.room_info(room).await?;
+        let admin = info["admins"].as_array().into_iter().flatten().any(|a| {
+            a.as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(self.agent()))
+        });
+        if !admin {
+            return Err(ClientError::Usage(format!(
+                "only an admin of {room} can create invites"
+            )));
+        }
+        let audience = match agent {
+            Some(agent) => Some(self.registered_key(agent).await?),
+            None => None,
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let keys = self.identity.keypair();
+        Ok(Invite {
+            room: info["room"].as_str().unwrap_or(room).to_string(),
+            issuer: self.agent().to_string(),
+            issuer_key: keys.public(),
+            id: random_id().map_err(|e| ClientError::Usage(format!("no random bytes: {e}")))?,
+            audience,
+            expires_ms: ttl.map(|t| now_ms + t.as_millis() as u64),
+        }
+        .sign(keys))
     }
 
     /// Leave a signed room that is not end-to-end encrypted.

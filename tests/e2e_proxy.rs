@@ -1296,3 +1296,121 @@ async fn the_proxy_never_signs_as_someone_else() {
         .await;
     assert!(err, "no recipient: {v}");
 }
+
+/// An admin creates an invite token with the `invite` tool and hands it to
+/// another agent, which joins a private room it was never invited to with
+/// `join_room`; the token works once, can be bound to one agent, and the
+/// schemas say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invite_token_lets_an_agent_into_a_private_room() {
+    let w = world().await;
+    let (mut alice, mut bob, mut carol) =
+        (w.harness("alice"), w.harness("bob"), w.harness("carol"));
+    for (h, name) in [
+        (&mut alice, "alice"),
+        (&mut bob, "bob"),
+        (&mut carol, "carol"),
+    ] {
+        let (err, body) = h.tool("register", json!({ "agent": name })).await;
+        assert!(!err, "{body}");
+    }
+    let list = alice.rpc("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11, "no new tools");
+    let join = tools.iter().find(|t| t["name"] == "join_room").unwrap();
+    assert_eq!(
+        join["inputSchema"]["properties"]["invite"]["type"],
+        "string"
+    );
+    assert!(!join["inputSchema"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "room"));
+
+    let (err, room) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "den", "private": true }),
+        )
+        .await;
+    assert!(!err, "{room}");
+
+    // Only an admin can make one.
+    let (err, refused) = bob
+        .tool(
+            "invite",
+            json!({ "agent": "bob", "room": "den", "token": true }),
+        )
+        .await;
+    assert!(err, "{refused}");
+
+    let (err, made) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "token": true, "expires_in_secs": 3600 }),
+        )
+        .await;
+    assert!(!err, "{made}");
+    let token = made["token"].as_str().unwrap();
+    assert!(token.starts_with("mci1.") && made["server"].as_str().unwrap().starts_with("http://"));
+    assert!(made["expiresAtMs"].as_u64().unwrap() > 0);
+
+    // The wrong room name is refused before anything is sent.
+    let (err, wrong) = bob
+        .tool(
+            "join_room",
+            json!({ "agent": "bob", "room": "elsewhere", "invite": token }),
+        )
+        .await;
+    assert!(err, "{wrong}");
+
+    // The room is private: without the token it does not exist for bob.
+    let (err, hidden) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "den" }))
+        .await;
+    assert!(err && hidden["error"] == "room_not_found", "{hidden}");
+
+    let (err, joined) = bob
+        .tool("join_room", json!({ "agent": "bob", "invite": token }))
+        .await;
+    assert!(!err, "{joined}");
+    let (err, sent) = bob
+        .tool(
+            "send_message",
+            json!({ "from": "bob", "room": "den", "body": "No reply needed: hi" }),
+        )
+        .await;
+    assert!(!err, "{sent}");
+
+    // Used once.
+    let (err, used) = carol
+        .tool("join_room", json!({ "agent": "carol", "invite": token }))
+        .await;
+    assert!(err, "{used}");
+    assert_eq!(used["error"], "invalid_invite");
+    assert_eq!(used["reason"], "used");
+
+    // A token bound to carol's key admits carol, not anyone else.
+    let (err, bound) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "token": true, "invitee": "carol" }),
+        )
+        .await;
+    assert!(!err, "{bound}");
+    let (err, other) = bob
+        .tool(
+            "join_room",
+            json!({ "agent": "bob", "invite": bound["token"] }),
+        )
+        .await;
+    assert!(err, "{other}");
+    let (err, ok) = carol
+        .tool(
+            "join_room",
+            json!({ "agent": "carol", "invite": bound["token"] }),
+        )
+        .await;
+    assert!(!err, "{ok}");
+}

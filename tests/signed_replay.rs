@@ -65,6 +65,8 @@ impl Actor {
                 record["welcome"] = json!(hex_encode(welcome));
             }
             SignedOp::Send { body } => record["body"] = json!(body),
+            SignedOp::Redeem { token } => record["token"] = json!(token.to_token()),
+            SignedOp::RevokeInvite { id } => record["invite_id"] = json!(hex_encode(id)),
         }
         record
     }
@@ -380,4 +382,64 @@ fn test_stray_fields_on_a_record_are_refused() {
             "{field} on record {index}"
         );
     }
+}
+
+/// A token `issuer` signs for `ROOM`, id `id`.
+fn token(issuer: &Actor, id: u8) -> mentischat::invite::SignedInvite {
+    mentischat::invite::Invite {
+        room: ROOM.into(),
+        issuer: issuer.name.into(),
+        issuer_key: issuer.keys.public(),
+        id: [id; 16],
+        audience: None,
+        expires_ms: None,
+    }
+    .sign(&issuer.keys)
+}
+
+fn redeem(token: mentischat::invite::SignedInvite) -> SignedOp {
+    SignedOp::Redeem {
+        token: Box::new(token),
+    }
+}
+
+/// Redeeming an admin's token seats the redeemer; a token cannot be used
+/// twice, after a revoke, when its issuer was never an admin, or by a member.
+#[test]
+fn test_redeemed_invites_replay_and_cannot_be_reused() {
+    let (alice, bob, carol) = (actor("alice", 1), actor("bob", 2), actor("carol", 3));
+    let first = || alice.rec(1, &create(""));
+    let summary = verify(vec![first(), bob.rec(1, &redeem(token(&alice, 1)))]).expect("replays");
+    assert_eq!(summary.members, ["alice", "bob"]);
+
+    let reuse = "redeem of an invite that does not admit";
+    assert_eq!(
+        rejected(vec![
+            first(),
+            bob.rec(1, &redeem(token(&alice, 1))),
+            carol.rec(1, &redeem(token(&alice, 1))),
+        ]),
+        reuse
+    );
+    let revoke = SignedOp::RevokeInvite { id: [1; 16] };
+    assert_eq!(
+        rejected(vec![
+            first(),
+            alice.rec(2, &revoke),
+            bob.rec(1, &redeem(token(&alice, 1))),
+        ]),
+        reuse
+    );
+    assert_eq!(
+        rejected(vec![first(), bob.rec(1, &redeem(token(&carol, 2)))]),
+        reuse
+    );
+    assert_eq!(
+        rejected(vec![first(), alice.rec(2, &redeem(token(&alice, 3)))]),
+        reuse
+    );
+    assert_eq!(
+        rejected(vec![first(), bob.rec(1, &revoke)]),
+        "revoke by a non-admin"
+    );
 }

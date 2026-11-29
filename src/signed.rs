@@ -370,6 +370,10 @@ pub enum OpKind {
     RotateKey,
     /// Send a direct message to one agent.
     Direct,
+    /// Join a room by presenting an invite token its admin signed.
+    Redeem,
+    /// An admin cancels an invite token before it is used.
+    RevokeInvite,
 }
 
 /// An `op` name that is not one of the known operations.
@@ -405,6 +409,8 @@ impl OpKind {
             Self::Deregister => "deregister",
             Self::RotateKey => "rotate_key",
             Self::Direct => "direct",
+            Self::Redeem => "redeem",
+            Self::RevokeInvite => "revoke_invite",
         }
     }
 }
@@ -437,6 +443,8 @@ impl FromStr for OpKind {
             "deregister" => Self::Deregister,
             "rotate_key" => Self::RotateKey,
             "direct" => Self::Direct,
+            "redeem" => Self::Redeem,
+            "revoke_invite" => Self::RevokeInvite,
             _ => return Err(UnknownOp),
         })
     }
@@ -505,6 +513,18 @@ pub enum SignedOp {
         /// The serialized MLS Welcome.
         welcome: Vec<u8>,
     },
+    /// Join by presenting an invite an admin signed (see
+    /// [`crate::invite`]). The redeemer signs the whole token, so it is bound
+    /// to this room, this name and this counter.
+    Redeem {
+        /// The token presented.
+        token: Box<crate::invite::SignedInvite>,
+    },
+    /// An admin revokes the invite `id` so it can no longer be redeemed.
+    RevokeInvite {
+        /// The invite's id.
+        id: [u8; crate::invite::ID_LEN],
+    },
 }
 
 impl SignedOp {
@@ -522,6 +542,8 @@ impl SignedOp {
             Self::Unban { .. } => OpKind::Unban,
             Self::Send { .. } => OpKind::Send,
             Self::Welcome { .. } => OpKind::Welcome,
+            Self::Redeem { .. } => OpKind::Redeem,
+            Self::RevokeInvite { .. } => OpKind::RevokeInvite,
         }
     }
 
@@ -583,6 +605,8 @@ impl SignedOp {
                 put(&mut out, target.to_ascii_lowercase().as_bytes());
                 put(&mut out, welcome);
             }
+            Self::Redeem { token } => put(&mut out, &token.to_bytes()),
+            Self::RevokeInvite { id } => out.extend_from_slice(id),
         }
         out
     }
@@ -597,7 +621,12 @@ impl SignedOp {
             | Self::Unban { target }
             | Self::Welcome { target, .. } => Some(target),
             Self::Invite { invitee, .. } => Some(invitee),
-            Self::Create { .. } | Self::Join | Self::Leave | Self::Send { .. } => None,
+            Self::Create { .. }
+            | Self::Join
+            | Self::Leave
+            | Self::Send { .. }
+            | Self::Redeem { .. }
+            | Self::RevokeInvite { .. } => None,
         }
     }
 
@@ -613,6 +642,8 @@ impl SignedOp {
             Self::Ban { target, .. } => target.len() + 37,
             Self::Send { body } => body.len(),
             Self::Welcome { target, welcome } => target.len() + welcome.len() + 8,
+            Self::Redeem { token } => token.to_bytes().len() + 4,
+            Self::RevokeInvite { .. } => crate::invite::ID_LEN,
         }
     }
 }

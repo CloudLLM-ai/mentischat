@@ -25,6 +25,7 @@ use super::{
     validate_body, validate_description, Bus, LeaveOutcome, MailErr, Reach, RoomInfo, SendReceipt,
     MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
 };
+use crate::invite::{InviteError, SignedInvite};
 use crate::names::{AgentName, RoomName};
 use crate::signed::{register_key_payload, Envelope, PublicKey, Signature, SignedOp};
 
@@ -164,12 +165,29 @@ pub(super) struct SignedState {
     pub(super) epoch: u64,
     /// MLS Welcomes waiting for invitees, by folded name.
     pub(super) welcomes: HashMap<String, Vec<u8>>,
+    /// Ids of invite tokens redeemed or revoked: each works once. Rebuilt
+    /// from the journal, which keeps the records that set them.
+    pub(super) spent: HashSet<[u8; crate::invite::ID_LEN]>,
     /// The signed operations that built the room, in order, for the snapshot.
     pub(super) journal: Vec<OpRec>,
     /// Set when the journal outgrew its cap: the room is not saved.
     pub(super) overflow: bool,
     /// Public-room rate limits; unused in a private room.
     limits: Limits,
+}
+
+/// Why [`SignedState::token_admits`] refused an invite token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenFault {
+    /// Forged, for another room, or from someone who is not an admin (any
+    /// more): to the holder the room does not exist.
+    Forged,
+    /// Redeemed or revoked already.
+    Spent,
+    /// The redeemer is a member already.
+    Member,
+    /// The redeemer, or its key, is banned.
+    Banned,
 }
 
 /// Why [`SignedState::manage`] refused an operation, before it is put in
@@ -224,6 +242,48 @@ impl SignedState {
         state
     }
 
+    /// Whether `token` admits the agent `name` (folded) under `key` to the
+    /// room `room`: its issuer's signature verifies, it is for this room, its
+    /// issuer is an admin still holding the key it signed with, it is unspent
+    /// and the redeemer is neither a member nor banned. Expiry and audience
+    /// are the caller's to check (a replay does not repeat them: the
+    /// redemption was accepted in time and by the right key).
+    pub(super) fn token_admits(
+        &self,
+        room: &str,
+        token: &SignedInvite,
+        name: &str,
+        key: PublicKey,
+    ) -> Result<(), TokenFault> {
+        let invite = &token.invite;
+        let issuer = invite.issuer.to_ascii_lowercase();
+        if token.verify().is_err()
+            || !invite.room.eq_ignore_ascii_case(room)
+            || self.pins.get(&issuer) != Some(&invite.issuer_key)
+            || !self.is_admin(&issuer)
+        {
+            return Err(TokenFault::Forged);
+        }
+        if self.spent.contains(&invite.id) {
+            return Err(TokenFault::Spent);
+        }
+        if self.pins.contains_key(name) {
+            return Err(TokenFault::Member);
+        }
+        if self.is_banned(name, Some(key)) {
+            return Err(TokenFault::Banned);
+        }
+        Ok(())
+    }
+
+    /// Seat `name` under `key` on the strength of `token`, and spend it.
+    pub(super) fn redeem(&mut self, token: &SignedInvite, name: &str, key: PublicKey) {
+        self.spent.insert(token.invite.id);
+        self.invitations.remove(name);
+        self.welcomes.remove(name);
+        self.seat(name, key);
+    }
+
     /// A room with nothing in it, the starting point of a replay.
     pub(super) fn empty() -> Self {
         Self {
@@ -237,6 +297,7 @@ impl SignedState {
             watermarks: HashMap::new(),
             epoch: 0,
             welcomes: HashMap::new(),
+            spent: HashSet::new(),
             journal: Vec::new(),
             overflow: false,
             limits: Limits::default(),
@@ -946,6 +1007,12 @@ impl Bus {
             SignedOp::Leave => state
                 .signed_leave(&agent, room, key, counter, need()?)
                 .map(SignedOutcome::Left),
+            SignedOp::Redeem { token } => state
+                .signed_redeem(&agent, room, (key, counter), &token, self.now_ms(), need()?)
+                .map(SignedOutcome::Room),
+            SignedOp::RevokeInvite { id } => state
+                .signed_revoke_invite(&agent, room, (key, counter), id, need()?)
+                .map(SignedOutcome::Room),
             SignedOp::Remove { .. }
             | SignedOp::Promote { .. }
             | SignedOp::Demote { .. }
@@ -1481,6 +1548,93 @@ impl State {
         };
         self.remember_room(agent, &found);
         Ok(info)
+    }
+
+    /// Join by invite token (see [`SignedState::token_admits`]).
+    fn signed_redeem(
+        &self,
+        agent: &Arc<Agent>,
+        room: &RoomName,
+        (key, counter): (PublicKey, u64),
+        token: &SignedInvite,
+        now_ms: u64,
+        entry: &OpRec,
+    ) -> Result<RoomInfo, MailErr> {
+        let found = self.signed_room(room)?;
+        if agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT {
+            return Err(MailErr::TooManyRooms {
+                agent: agent.name.to_string(),
+                rooms: MAX_ROOMS_PER_AGENT as i64,
+            });
+        }
+        let name = Key::fold(&agent.name);
+        let refused = |reason| MailErr::InvalidInvite {
+            room: found.name.to_string(),
+            reason,
+        };
+        let info = {
+            let mut st = found.inner.lock();
+            let member = st.member_for(agent);
+            if st.retired || st.signed.is_none() {
+                return Err(not_a_signed_room(room));
+            }
+            let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
+            match signed.token_admits(room.as_str(), token, name.as_str(), key) {
+                Ok(()) => {}
+                Err(TokenFault::Forged) => return Err(not_a_signed_room(room)),
+                Err(TokenFault::Spent) => return Err(refused("used")),
+                Err(TokenFault::Member) => return Err(refused("already_member")),
+                Err(TokenFault::Banned) => {
+                    return Err(MailErr::Banned {
+                        agent: agent.name.to_string(),
+                        room: found.name.to_string(),
+                    })
+                }
+            }
+            match token.check(now_ms, &key) {
+                Ok(()) | Err(InviteError::Malformed) => {}
+                Err(InviteError::BadSignature) => return Err(not_a_signed_room(room)),
+                Err(InviteError::Expired) => return Err(refused("expired")),
+                Err(InviteError::WrongKey) => return Err(refused("not_for_you")),
+            }
+            if st.members.len() >= MAX_ROOM_MEMBERS {
+                return Err(MailErr::RoomFull {
+                    room: found.name.to_string(),
+                    members: st.members.len() as i64,
+                });
+            }
+            let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            signed.check(&found, key, counter)?;
+            signed.bump(&found, key, counter)?;
+            signed.record(entry);
+            signed.forget_welcomes(name.as_str());
+            signed.redeem(token, name.as_str(), key);
+            st.invited.remove(name.as_str());
+            st.members.insert(name.as_str().to_string(), member);
+            st.info(&found)
+        };
+        self.remember_room(agent, &found);
+        Ok(info)
+    }
+
+    /// An admin cancels the invite `id`.
+    fn signed_revoke_invite(
+        &self,
+        agent: &Arc<Agent>,
+        room: &RoomName,
+        (key, counter): (PublicKey, u64),
+        id: [u8; crate::invite::ID_LEN],
+        entry: &OpRec,
+    ) -> Result<RoomInfo, MailErr> {
+        let found = self.signed_room(room)?;
+        let mut st = found.inner.lock();
+        st.require_signed_member(&found, agent, room, key)?;
+        st.require_admin(&found, agent)?;
+        let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+        signed.bump(&found, key, counter)?;
+        signed.record(entry);
+        signed.spent.insert(id);
+        Ok(st.info(&found))
     }
 
     fn signed_leave(

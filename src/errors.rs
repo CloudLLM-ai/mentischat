@@ -139,6 +139,17 @@ pub enum MailboxError {
         /// The room.
         room: String,
     },
+    /// A genuine invite for the room was refused. `reason` is `expired`,
+    /// `not_for_you` (it is bound to another key) or `used` (redeemed or
+    /// revoked already). A token that is forged, for another room or from
+    /// someone who is no longer an admin is answered `room_not_found`, so a
+    /// private room never admits it exists to a bad token.
+    InvalidInvite {
+        /// The room.
+        room: String,
+        /// Why it was refused.
+        reason: &'static str,
+    },
     /// The daemon already holds [`crate::bus::MAX_ROOMS`] rooms.
     RoomsFull {
         /// How many rooms the daemon holds.
@@ -259,6 +270,7 @@ impl MailboxError {
             Self::NotAMember { .. } => "not_a_member",
             Self::NotAnAdmin { .. } => "not_an_admin",
             Self::Banned { .. } => "banned",
+            Self::InvalidInvite { .. } => "invalid_invite",
             Self::RoomsFull { .. } => "rooms_full",
             Self::TooManyRooms { .. } => "too_many_rooms",
             Self::RoomFull { .. } => "room_full",
@@ -300,9 +312,10 @@ impl MailboxError {
             | Self::RoomNotFound { .. }
             | Self::NoKeyPackage { .. }
             | Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NotAMember { .. } | Self::NotAnAdmin { .. } | Self::Banned { .. } => {
-                StatusCode::FORBIDDEN
-            }
+            Self::NotAMember { .. }
+            | Self::NotAnAdmin { .. }
+            | Self::Banned { .. }
+            | Self::InvalidInvite { .. } => StatusCode::FORBIDDEN,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::QueueFull { .. }
             | Self::TooManyWaiters { .. }
@@ -396,6 +409,9 @@ impl MailboxError {
             | Self::NotAnAdmin { agent, room }
             | Self::Banned { agent, room } => {
                 json!({ "error": self.code(), "agent": agent, "room": room })
+            }
+            Self::InvalidInvite { room, reason } => {
+                json!({ "error": self.code(), "room": room, "reason": reason })
             }
             Self::RoomsFull { rooms } => json!({ "error": self.code(), "rooms": rooms }),
             Self::TooManyRooms { agent, rooms } => {

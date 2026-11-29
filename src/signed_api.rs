@@ -165,6 +165,17 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
         | OpKind::Deregister
         | OpKind::RotateKey
         | OpKind::Direct => return Err(MailboxError::InvalidBody),
+        OpKind::Redeem => SignedOp::Redeem {
+            token: Box::new(
+                text(params, "token")?
+                    .parse()
+                    .map_err(|_| MailboxError::InvalidBody)?,
+            ),
+        },
+        OpKind::RevokeInvite => SignedOp::RevokeInvite {
+            id: crate::signed::hex_decode(text(params, "id")?)
+                .map_err(|_| MailboxError::InvalidBody)?,
+        },
         OpKind::Create => SignedOp::Create {
             description: match params.get("description") {
                 None | Some(Value::Null) => String::new(),
@@ -215,7 +226,8 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
 /// `counter` and `signature` are required, plus the fields the op signs:
 /// `description` and `public` (create, both optional), `invitee` and
 /// `invitee_key` (invite), `target` (remove, promote, demote, ban, unban),
-/// `target_key` (ban, optional), `body` (send).
+/// `target_key` (ban, optional), `body` (send), `token` (redeem: an invite's
+/// text form), `id` (revoke_invite: the invite id, 32 hex digits).
 ///
 /// # Errors
 ///

@@ -537,6 +537,8 @@ impl Client {
                     body["target"] = json!(target);
                     body["welcome"] = json!(hex_encode(welcome));
                 }
+                SignedOp::Redeem { token } => body["token"] = json!(token.to_token()),
+                SignedOp::RevokeInvite { id } => body["id"] = json!(hex_encode(id)),
                 SignedOp::Join | SignedOp::Leave => {}
             }
             match self.daemon.call("POST", "/signed/ops", Some(&body)).await {

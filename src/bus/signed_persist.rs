@@ -32,7 +32,8 @@ use super::signed::{SignedState, MAX_WATERMARKS};
 use super::{validate_description, MAX_BODY_BYTES, MAX_ROOM_MEMBERS};
 use crate::names::AgentName;
 use crate::signed::{
-    hex_decode_vec, hex_encode, mls_commit_epoch, Envelope, OpKind, PublicKey, Signature, SignedOp,
+    hex_decode, hex_decode_vec, hex_encode, mls_commit_epoch, Envelope, OpKind, PublicKey,
+    Signature, SignedOp,
 };
 
 /// The `kind` of [`OpRec::dropped`].
@@ -75,6 +76,12 @@ pub(super) struct OpRec {
     pub welcome: Option<String>,
     /// A Commit message body.
     pub body: Option<String>,
+    /// `redeem`: the invite token presented, in its text form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// `revoke_invite`: the invite's id, hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
 }
 
 impl OpRec {
@@ -100,6 +107,8 @@ impl OpRec {
             target_key: None,
             welcome: None,
             body: None,
+            token: None,
+            invite_id: None,
         };
         match op {
             SignedOp::Create {
@@ -130,6 +139,8 @@ impl OpRec {
                 rec.welcome = Some(hex_encode(welcome));
             }
             SignedOp::Send { body } => rec.body = Some(body.clone()),
+            SignedOp::Redeem { token } => rec.token = Some(token.to_token()),
+            SignedOp::RevokeInvite { id } => rec.invite_id = Some(hex_encode(id)),
         }
         rec
     }
@@ -153,6 +164,8 @@ impl OpRec {
             target_key: None,
             welcome: None,
             body: None,
+            token: None,
+            invite_id: None,
         }
     }
 
@@ -176,6 +189,8 @@ impl OpRec {
             target_key: Some(rotation.new.to_hex()),
             welcome: None,
             body: None,
+            token: None,
+            invite_id: None,
         }
     }
 
@@ -204,6 +219,8 @@ impl OpRec {
             && allowed(kind == OpKind::Ban, self.target_key.is_some())
             && allowed(kind == OpKind::Welcome, self.welcome.is_some())
             && allowed(kind == OpKind::Send, self.body.is_some())
+            && allowed(kind == OpKind::Redeem, self.token.is_some())
+            && allowed(kind == OpKind::RevokeInvite, self.invite_id.is_some())
             // Only `Some(true)` is ever written: a private room has no flag.
             && self.public != Some(false)
     }
@@ -254,6 +271,12 @@ impl OpRec {
             },
             OpKind::Send => SignedOp::Send {
                 body: text(&self.body)?,
+            },
+            OpKind::Redeem => SignedOp::Redeem {
+                token: Box::new(self.token.as_deref()?.parse().ok()?),
+            },
+            OpKind::RevokeInvite => SignedOp::RevokeInvite {
+                id: hex_decode(self.invite_id.as_deref()?).ok()?,
             },
             OpKind::RegisterKey
             | OpKind::PublishKeyPackages
@@ -382,7 +405,7 @@ pub(super) fn replay(
         } else if index == 0 {
             return Err("first record is not create");
         } else {
-            apply(&mut state, &name, &op, key)?;
+            apply(&mut state, room, &name, &op, key)?;
         }
         state.watermarks.insert(key, record.counter);
         seen_keys.insert(key);
@@ -487,6 +510,7 @@ fn replay_dropped(state: &mut SignedState, record: &OpRec) -> Result<(), &'stati
 /// The rules of each operation after the first, as the live daemon applies them.
 fn apply(
     state: &mut SignedState,
+    room: &str,
     name: &str,
     op: &SignedOp,
     key: PublicKey,
@@ -522,6 +546,23 @@ fn apply(
             state.invitations.remove(name);
             state.welcomes.remove(name);
             state.seat(name, key);
+            Ok(())
+        }
+        SignedOp::Redeem { token } => {
+            if state.pins.len() + state.invitations.len() >= MAX_ROOM_MEMBERS {
+                return Err("room over its limits");
+            }
+            state
+                .token_admits(room, token, name, key)
+                .map_err(|_| "redeem of an invite that does not admit")?;
+            state.redeem(token, name, key);
+            Ok(())
+        }
+        SignedOp::RevokeInvite { id } => {
+            if !pinned || !state.is_admin(name) {
+                return Err("revoke by a non-admin");
+            }
+            state.spent.insert(*id);
             Ok(())
         }
         SignedOp::Leave => {

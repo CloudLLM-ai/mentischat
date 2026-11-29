@@ -92,6 +92,8 @@ fn op_body(keys: &Keypair, agent: &str, room: &str, counter: u64, op: &SignedOp)
             v["target"] = json!(target);
             v["welcome"] = json!(mentischat::signed::hex_encode(welcome));
         }
+        SignedOp::Redeem { token } => v["token"] = json!(token.to_token()),
+        SignedOp::RevokeInvite { id } => v["id"] = json!(mentischat::signed::hex_encode(id)),
         SignedOp::Join | SignedOp::Leave => {}
     }
     v

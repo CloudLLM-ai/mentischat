@@ -35,6 +35,7 @@ pub mod instructions;
 pub mod invite;
 pub mod names;
 pub mod notify;
+pub mod remote;
 pub mod rest;
 pub mod signed;
 pub mod signed_api;
@@ -184,10 +185,6 @@ pub fn build_router_with(
     bus: Arc<bus::Bus>,
     dashboard: dashboard::DashboardConfig,
 ) -> axum::Router {
-    let transport = StreamableHttpConfig::new(SERVER_NAME, SERVER_VERSION)
-        .with_endpoint_path("/")
-        .with_instructions(instructions::instructions(&bus.retention()));
-
     // These two entries are the whole allowlist. Swallowing a rejection here
     // would silently ship a filter that does not say what we think it says,
     // so treat it as the build-time bug it would be.
@@ -197,9 +194,32 @@ pub fn build_router_with(
             .allow(loopback)
             .unwrap_or_else(|e| panic!("mentischat: IP filter rejected {loopback}: {e}"));
     }
+    app(bus.clone(), BIND_ADDR, ip_filter)
+        .merge(dashboard::router(bus, dashboard))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(middleware::from_fn(loopback_headers))
+        .layer(middleware::from_fn(loopback_only))
+}
+
+/// The application for the remote listener (see [`remote`]): the agent
+/// routes and `/mcp` behind [`remote::guard`], which signs nobody in and
+/// serves nothing else. No dashboard, no loopback trust.
+pub fn build_remote_router(bus: Arc<bus::Bus>, addr: SocketAddr) -> axum::Router {
+    let guard = Arc::new(remote::Guard::new(bus.clone()));
+    app(bus, addr, mcp::IpFilter::new())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(middleware::from_fn_with_state(guard, remote::guard))
+}
+
+/// REST with the upstream MCP router nested at [`MCP_ENDPOINT_PATH`], before
+/// either listener's body limit and access rules are layered on.
+fn app(bus: Arc<bus::Bus>, addr: SocketAddr, ip_filter: mcp::IpFilter) -> axum::Router {
+    let transport = StreamableHttpConfig::new(SERVER_NAME, SERVER_VERSION)
+        .with_endpoint_path("/")
+        .with_instructions(instructions::instructions(&bus.retention()));
 
     let http_config = HttpServerConfig {
-        addr: BIND_ADDR,
+        addr,
         bearer_token: None,
         bearer_authorizer: None,
         ip_filter,
@@ -209,13 +229,11 @@ pub fn build_router_with(
     let mailbox = Arc::new(tools::MailboxProtocol::new(bus.clone()));
     let mcp_router = streamable_http_router(&http_config, &transport, mailbox as _);
 
-    rest::router(bus.clone())
-        .merge(dashboard::router(bus, dashboard))
-        .nest(MCP_ENDPOINT_PATH, mcp_router)
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(middleware::from_fn(loopback_headers))
-        .layer(middleware::from_fn(loopback_only))
+    rest::router(bus).nest(MCP_ENDPOINT_PATH, mcp_router)
 }
+
+/// The most any request may carry on the main listener.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// Reject anything whose peer address is not loopback. Bind is already
 /// 127.0.0.1; this is defense in depth so a mis-bind cannot serve off-box on

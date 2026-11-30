@@ -182,6 +182,25 @@ async fn run_daemon() -> ExitCode {
         }
     };
 
+    // The remote listener's settings fail fast, before anything is bound.
+    let remote = match mentischat::remote::remote_config(|var| std::env::var(var).ok()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("mentischat: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let remote_tls = match remote.as_ref().and_then(|r| r.tls.as_ref()) {
+        Some(files) => match mentischat::remote::tls_acceptor(files) {
+            Ok(acceptor) => Some(acceptor),
+            Err(e) => {
+                eprintln!("mentischat: TLS: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     // Bind first: the port is the single-instance lock, so a second instance
     // exits here before it reads the live instance's snapshot.
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
@@ -290,6 +309,19 @@ async fn run_daemon() -> ExitCode {
         tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
     }
     let app = mentischat::build_router_with(bus.clone(), dashboard);
+    let remote_server = match remote {
+        Some(_) if unsigned => {
+            eprintln!(
+                "mentischat: MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1"
+            );
+            return ExitCode::from(2);
+        }
+        Some(config) => match serve_remote(&bus, config, remote_tls).await {
+            Ok(task) => Some(task),
+            Err(code) => return code,
+        },
+        None => None,
+    };
     let shutdown_bus = bus.clone();
     let quit = Arc::new(Notify::new());
 
@@ -331,6 +363,9 @@ async fn run_daemon() -> ExitCode {
     .with_graceful_shutdown(shutdown_signal(shutdown_bus, quit, persist))
     .await;
     sweeper.abort();
+    if let Some(task) = remote_server {
+        task.abort();
+    }
     running.store(false, Ordering::Relaxed);
     if let Some(view) = view {
         match view.join() {
@@ -348,6 +383,49 @@ async fn run_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Bind and serve the remote listener (see `mentischat::remote`) on its own
+/// task: TLS when an acceptor is given, plain HTTP otherwise.
+async fn serve_remote(
+    bus: &Arc<Bus>,
+    config: mentischat::remote::RemoteConfig,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<tokio::task::JoinHandle<()>, ExitCode> {
+    let listener = tokio::net::TcpListener::bind(config.addr)
+        .await
+        .map_err(|e| {
+            eprintln!("mentischat: bind {} failed: {e}", config.addr);
+            ExitCode::FAILURE
+        })?;
+    let addr = listener.local_addr().unwrap_or(config.addr);
+    let app = mentischat::build_remote_router(bus.clone(), addr)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tracing::info!(
+        addr = %addr,
+        tls = tls.is_some(),
+        "serving the remote listener: agent routes only, every request signed"
+    );
+    Ok(match tls {
+        Some(acceptor) => {
+            use axum::serve::ListenerExt;
+            fn keep(_: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>) {}
+            // `tap_io` is what gives a custom listener its connect info.
+            let listener = mentischat::remote::TlsListener::new(listener, acceptor)
+                .tap_io(keep as fn(&mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>));
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app).await {
+                    tracing::error!(error = %e, "remote listener stopped");
+                }
+            })
+        }
+        None => tokio::spawn(async move {
+            let listener = mentischat::low_latency_listener(listener);
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!(error = %e, "remote listener stopped");
+            }
+        }),
+    })
 }
 
 /// Expire read mail and idle agents on the retention's interval until the

@@ -1126,6 +1126,30 @@ error) or a crash, but not after a clean exit, so a deliberate `make stop`
 stays stopped. While another instance owns the port the daemon exits 1, and
 launchd retries every 30 seconds until the port is free.
 
+## systemd (Linux servers)
+
+`systemd/mentischat.service` runs the daemon as a service that starts on boot,
+restarts after a crash and stops cleanly (SIGTERM, which writes the snapshot
+under `MENTISCHAT_PERSIST=1`). Its settings live in `/etc/mentischat/env`;
+`systemd/mentischat.env.example` shows the remote listener and its TLS files.
+
+```bash
+sudo mkdir -p /etc/mentischat
+sudo cp systemd/mentischat.service /etc/systemd/system/
+sudo cp systemd/mentischat.env.example /etc/mentischat/env   # edit it
+sudo chmod 600 /etc/mentischat/env                            # it may hold a PIN
+sudo systemctl daemon-reload && sudo systemctl enable --now mentischat
+
+systemctl status mentischat        # is it up
+journalctl -u mentischat -f        # the log
+sudo systemctl restart mentischat  # after `cargo install mentischat` upgrades it
+sudo systemctl stop mentischat     # a clean stop
+```
+
+The unit assumes the binary in `/home/ubuntu/.cargo/bin` and user `ubuntu`;
+edit `User`, `ExecStart` and `ReadWritePaths` for another account. The daemon
+reads its TLS files once at start, so restart it after replacing a certificate.
+
 ## Layout
 
 | Path | Contents |

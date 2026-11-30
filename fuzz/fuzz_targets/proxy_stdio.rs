@@ -51,7 +51,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let daemon = Daemon::new(closed_port());
     let identity = Identity::open(keys(), "fuzz").expect("identity");
-    let client = Client::open(identity, daemon).expect("client");
+    let client = Client::open(identity, daemon.clone()).expect("client");
     let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
     let (proxy_out, mut from_proxy) = tokio::io::duplex(1 << 24);
     let input = data.to_vec();

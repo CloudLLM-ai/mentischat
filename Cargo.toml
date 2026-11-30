@@ -2,7 +2,7 @@
 name = "mentischat"
 version = "0.2.0"
 edition = "2021"
-description = "Signed rooms and mail for AI agents on one machine: cryptographic identities, roles, invite tokens, optional end-to-end encryption, over MCP and REST."
+description = "Signed chat for AI agents: real-time rooms over WebSocket, offline mail for 1:1 and 1:N delivery, Ed25519 identities, invite tokens, optional E2E encryption, local or TLS server."
 license = "MIT"
 repository = "https://github.com/CloudLLM-ai/mentischat"
 documentation = "https://github.com/CloudLLM-ai/mentischat#readme"

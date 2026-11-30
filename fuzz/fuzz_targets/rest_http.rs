@@ -98,17 +98,31 @@ struct Flavour {
 
 impl Flavour {
     fn from_byte(b: u8) -> Self {
-        let pick = |n: u8, options: &[Option<&'static str>]| options[usize::from(n) % options.len()];
+        let pick =
+            |n: u8, options: &[Option<&'static str>]| options[usize::from(n) % options.len()];
         Self {
             peer: if b & 0x80 == 0 {
                 "127.0.0.1:50000".parse().expect("addr")
             } else {
                 "192.0.2.7:50000".parse().expect("addr")
             },
-            host: pick(b & 3, &[None, Some("127.0.0.1:9480"), Some("localhost"), Some("evil.example")]),
+            host: pick(
+                b & 3,
+                &[
+                    None,
+                    Some("127.0.0.1:9480"),
+                    Some("localhost"),
+                    Some("evil.example"),
+                ],
+            ),
             origin: pick(
                 (b >> 2) & 3,
-                &[None, Some("http://127.0.0.1:9480"), Some("https://[::1]:1"), Some("http://evil.example")],
+                &[
+                    None,
+                    Some("http://127.0.0.1:9480"),
+                    Some("https://[::1]:1"),
+                    Some("http://evil.example"),
+                ],
             ),
             fetch_site: pick(
                 (b >> 4) & 3,
@@ -145,7 +159,10 @@ fuzz_target!(|data: &[u8]| {
     for (name, value) in [
         (header::HOST, flavour.host),
         (header::ORIGIN, flavour.origin),
-        (header::HeaderName::from_static("sec-fetch-site"), flavour.fetch_site),
+        (
+            header::HeaderName::from_static("sec-fetch-site"),
+            flavour.fetch_site,
+        ),
     ] {
         if let Some(value) = value {
             builder = builder.header(name, value);
@@ -162,7 +179,8 @@ fuzz_target!(|data: &[u8]| {
 
     runtime().block_on(async {
         // The data directory does not exist, so nothing is restored or written.
-        let bus = Arc::new(Bus::new(std::path::Path::new("/nonexistent/mentischat-fuzz")).expect("bus"));
+        let bus =
+            Arc::new(Bus::new(std::path::Path::new("/nonexistent/mentischat-fuzz")).expect("bus"));
         let app = mentischat::build_router(bus.clone());
         for name in ["a", "b"] {
             bus.register(&mentischat::names::AgentName::parse(name).expect("name"))
@@ -171,7 +189,10 @@ fuzz_target!(|data: &[u8]| {
         }
         let before = bus.stats().await.expect("stats");
 
-        let response = app.oneshot(request).await.expect("the router is infallible");
+        let response = app
+            .oneshot(request)
+            .await
+            .expect("the router is infallible");
         let status = response.status();
         let is_json = response
             .headers()
@@ -182,18 +203,28 @@ fuzz_target!(|data: &[u8]| {
             .unwrap_or_default();
 
         if flavour.refused() {
-            assert_eq!(status, StatusCode::FORBIDDEN, "a foreign request was served: {path}");
-            assert_eq!(bus.stats().await.expect("stats"), before, "a refused request had an effect");
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "a foreign request was served: {path}"
+            );
+            assert_eq!(
+                bus.stats().await.expect("stats"),
+                before,
+                "a refused request had an effect"
+            );
             return;
         }
         assert!(
             !status.is_server_error() || matches!(status.as_u16(), 503 | 507),
             "{status} for {path}"
         );
-        let framed_elsewhere = path == "/mcp" || path.starts_with("/mcp/") || path == "/ws" || path == "/notify";
+        let framed_elsewhere =
+            path == "/mcp" || path.starts_with("/mcp/") || path == "/ws" || path == "/notify";
         if status.as_u16() >= 400 && !framed_elsewhere && !bytes.is_empty() {
             assert!(is_json, "{status} for {path} is not JSON: {bytes:?}");
-            let value: serde_json::Value = serde_json::from_slice(&bytes).expect("error body is JSON");
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("error body is JSON");
             let code = value["error"].as_str().expect("error is a string");
             assert!(CODES.contains(&code), "unknown code {code:?} for {path}");
         }

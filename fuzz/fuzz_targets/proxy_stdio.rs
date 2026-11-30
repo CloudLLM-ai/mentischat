@@ -33,7 +33,8 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// daemon to talk to.
 fn keys() -> &'static std::path::Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| tempfile::tempdir().expect("tempdir")).path()
+    DIR.get_or_init(|| tempfile::tempdir().expect("tempdir"))
+        .path()
 }
 
 /// A loopback address with nothing listening on it.
@@ -61,9 +62,15 @@ fuzz_target!(|data: &[u8]| {
         let mut to_proxy = to_proxy;
         to_proxy.write_all(&input).await.expect("feed stdin");
         drop(to_proxy); // EOF: the proxy must now finish
-        proxy::serve(client, daemon, UpdatePolicy::default(), BufReader::new(proxy_in), proxy_out)
-            .await
-            .expect("serve ends cleanly at EOF");
+        proxy::serve(
+            client,
+            daemon,
+            UpdatePolicy::default(),
+            BufReader::new(proxy_in),
+            proxy_out,
+        )
+        .await
+        .expect("serve ends cleanly at EOF");
         let mut out = String::new();
         from_proxy.read_to_string(&mut out).await.expect("replies");
         out
@@ -75,16 +82,26 @@ fuzz_target!(|data: &[u8]| {
         .collect();
     for reply in &replies {
         assert_eq!(reply["jsonrpc"], "2.0");
-        assert!(reply["result"].is_object() ^ reply["error"].is_object(), "result xor error: {reply}");
+        assert!(
+            reply["result"].is_object() ^ reply["error"].is_object(),
+            "result xor error: {reply}"
+        );
     }
 
     // The expected number of replies, read independently from the input.
     let mut expected = 0;
-    for line in String::from_utf8_lossy(data).lines().filter(|l| !l.trim().is_empty()) {
+    for line in String::from_utf8_lossy(data)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
         match serde_json::from_str::<Value>(line) {
             Err(_) => expected += 1,
             Ok(v) => expected += usize::from(v.get("id").is_some()),
         }
     }
-    assert_eq!(replies.len(), expected, "one reply per request, none per notification");
+    assert_eq!(
+        replies.len(),
+        expected,
+        "one reply per request, none per notification"
+    );
 });

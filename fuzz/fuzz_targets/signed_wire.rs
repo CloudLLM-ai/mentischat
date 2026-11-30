@@ -55,7 +55,9 @@ fn check_parsers(s: &str) {
         let _ = env.verify("r", "a");
     }
     if let Some(epoch) = mls_commit_epoch(s) {
-        let rest = s.strip_prefix(MLS_COMMIT_PREFIX).expect("a Commit has the prefix");
+        let rest = s
+            .strip_prefix(MLS_COMMIT_PREFIX)
+            .expect("a Commit has the prefix");
         assert!(rest.starts_with(&epoch.to_string()));
     }
     if let Ok(bytes) = hex_decode_vec(s) {
@@ -71,7 +73,10 @@ fn check_parsers(s: &str) {
 
 async fn primed(keys: &Keypair) -> Arc<Bus> {
     let bus = Arc::new(Bus::new(std::path::Path::new("/nonexistent/mentischat-fuzz")).unwrap());
-    let (a, b) = (AgentName::parse("a").unwrap(), AgentName::parse("b").unwrap());
+    let (a, b) = (
+        AgentName::parse("a").unwrap(),
+        AgentName::parse("b").unwrap(),
+    );
     bus.register(&a).await.unwrap();
     bus.register(&b).await.unwrap();
     let key = keys.public();

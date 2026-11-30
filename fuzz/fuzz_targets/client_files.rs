@@ -41,7 +41,11 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let opened = Identity::open(root.path(), "fuzz");
-    assert_eq!(std::fs::read(&key_file).expect("key file stays"), key_bytes, "the key file was rewritten");
+    assert_eq!(
+        std::fs::read(&key_file).expect("key file stays"),
+        key_bytes,
+        "the key file was rewritten"
+    );
     let valid = std::str::from_utf8(key_bytes).is_ok_and(|t| is_seed(t.trim()));
     let identity = match opened {
         Ok(identity) => {
@@ -50,7 +54,10 @@ fuzz_target!(|data: &[u8]| {
         }
         Err(e) => {
             assert!(!valid, "refused a well-formed key file: {e}");
-            assert!(matches!(e, ClientError::Storage(_)), "key errors are Storage: {e}");
+            assert!(
+                matches!(e, ClientError::Storage(_)),
+                "key errors are Storage: {e}"
+            );
             return;
         }
     };
@@ -60,9 +67,16 @@ fuzz_target!(|data: &[u8]| {
     let daemon = Daemon::local();
     let first = Client::open(identity, daemon.clone());
     let second = Client::open(again, daemon);
-    assert_eq!(first.is_ok(), second.is_ok(), "opening is not deterministic");
+    assert_eq!(
+        first.is_ok(),
+        second.is_ok(),
+        "opening is not deterministic"
+    );
     match first {
-        Err(e) => assert!(matches!(e, ClientError::Storage(_)), "state errors are Storage: {e}"),
+        Err(e) => assert!(
+            matches!(e, ClientError::Storage(_)),
+            "state errors are Storage: {e}"
+        ),
         Ok(client) => {
             let rooms = client.secure_rooms();
             let _ = client.unread_counts();

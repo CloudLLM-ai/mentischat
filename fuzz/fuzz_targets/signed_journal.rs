@@ -50,14 +50,20 @@ fuzz_target!(|data: &[u8]| {
         let mut forged = input.clone();
         let sig = journal[i]["signature"].as_str().unwrap_or("").to_string();
         forged["journal"][i]["signature"] = Value::String(flip(&sig));
-        assert!(verify(&forged).is_err(), "signature of record {i} not checked");
+        assert!(
+            verify(&forged).is_err(),
+            "signature of record {i} not checked"
+        );
 
         let mut repeated = input.clone();
         repeated["journal"]
             .as_array_mut()
             .expect("journal is an array")
             .insert(i, journal[i].clone());
-        assert!(verify(&repeated).is_err(), "record {i} repeated and accepted");
+        assert!(
+            verify(&repeated).is_err(),
+            "record {i} repeated and accepted"
+        );
 
         // Only the fields an operation of this kind signs: a stray field on a
         // record of another kind is ignored by decode, so editing it changes
@@ -71,10 +77,15 @@ fuzz_target!(|data: &[u8]| {
             _ => &["agent"],
         };
         for field in signed.iter().copied() {
-            let Some(old) = journal[i][field].as_str() else { continue };
+            let Some(old) = journal[i][field].as_str() else {
+                continue;
+            };
             let mut edited = input.clone();
             edited["journal"][i][field] = Value::String(format!("{old}x"));
-            assert!(verify(&edited).is_err(), "field {field} of record {i} not signed");
+            assert!(
+                verify(&edited).is_err(),
+                "field {field} of record {i} not signed"
+            );
         }
     }
 
@@ -86,7 +97,10 @@ fuzz_target!(|data: &[u8]| {
         let Ok(p) = verify(&prefix) else {
             panic!("a prefix of {keep} records of a valid journal was rejected");
         };
-        assert!(p.epoch >= last_epoch && p.epoch <= summary.epoch, "epoch not monotone");
+        assert!(
+            p.epoch >= last_epoch && p.epoch <= summary.epoch,
+            "epoch not monotone"
+        );
         last_epoch = p.epoch;
     }
 });

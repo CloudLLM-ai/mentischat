@@ -9,6 +9,14 @@ use mentischat::client::cli::{parse, Command};
 use mentischat::client::http::parse_reply;
 use mentischat::names::AgentName;
 
+/// A local endpoint is always a loopback address; a remote one is a URL.
+fn loopback_if_local(endpoint: &mentischat::client::Endpoint) -> bool {
+    match endpoint {
+        mentischat::client::Endpoint::Local(addr) => addr.ip().is_loopback(),
+        mentischat::client::Endpoint::Remote { .. } => true,
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if let Ok((status, _)) = parse_reply(data) {
         // A status line carries three digits; parsing keeps what u16 holds.
@@ -19,9 +27,11 @@ fuzz_target!(|data: &[u8]| {
     };
     let args: Vec<String> = text.split(' ').map(str::to_string).collect();
     match parse(&args) {
-        Ok(Command::Run { agent, addr, .. }) => {
+        Ok(Command::Run {
+            agent, endpoint, ..
+        }) => {
             assert!(AgentName::parse(&agent).is_ok());
-            assert!(addr.ip().is_loopback());
+            assert!(loopback_if_local(&endpoint));
         }
         Ok(Command::KeyInit { agent } | Command::KeyShow { agent }) => {
             assert!(AgentName::parse(&agent).is_ok());
@@ -36,9 +46,9 @@ fuzz_target!(|data: &[u8]| {
                 .windows(2)
                 .any(|w| w[0] == "--seed-file" && std::path::Path::new(&w[1]) == seed_file));
         }
-        Ok(Command::KeyRotate { agent, addr }) => {
+        Ok(Command::KeyRotate { agent, endpoint } | Command::NotifyUrl { agent, endpoint }) => {
             assert!(AgentName::parse(&agent).is_ok());
-            assert!(addr.ip().is_loopback());
+            assert!(loopback_if_local(&endpoint));
         }
         Ok(Command::Whois { agent, target, .. }) => {
             assert!(AgentName::parse(&agent).is_ok());

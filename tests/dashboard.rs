@@ -39,6 +39,7 @@ fn router_over(bus: &Arc<Bus>, dir: &std::path::Path, pin: Option<&str>) -> Rout
         pin: pin.map(str::to_string),
         dir: Some(dir.join("dash")),
         operator: None,
+        secure_cookies: false,
     };
     mentischat::build_router_with(bus.clone(), config)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
@@ -1007,6 +1008,7 @@ async fn operator_trouble_is_reported() {
         pin: Some("4242".into()),
         dir: None,
         operator: Some("not a name!".into()),
+        secure_cookies: false,
     };
     assert!(config.operator_name().is_err());
     let bad = mentischat::build_router_with(bus.clone(), config)
@@ -1029,6 +1031,7 @@ async fn operator_trouble_is_reported() {
         pin: Some("4242".into()),
         dir: None,
         operator: None,
+        secure_cookies: false,
     };
     let taken = mentischat::build_router_with(bus.clone(), config)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
@@ -1145,6 +1148,7 @@ fn debug_output_keeps_secrets() {
         pin: Some("sekrit-pin".into()),
         dir: Some(dir.path().join("dash")),
         operator: None,
+        secure_cookies: false,
     };
     let text = format!("{:?}", mentischat::dashboard::Dashboard::new(bus, config));
     assert!(text.contains("Env") && text.contains("operator"), "{text}");

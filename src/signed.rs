@@ -326,6 +326,14 @@ impl Keypair {
     }
 }
 
+impl Clone for Keypair {
+    /// A second handle on the same key, for a client that signs requests
+    /// from two places.
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 impl fmt::Debug for Keypair {
     /// Never prints the seed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -60,7 +60,7 @@ impl Harness {
     }
 
     fn open(&self, name: &str) -> Client {
-        open_at(&self.clients, name, self.daemon)
+        open_at(&self.clients, name, self.daemon.clone())
     }
 
     /// Every message body the room still holds, as the daemon stores it,
@@ -365,7 +365,7 @@ async fn a_drained_agent_is_still_added_by_its_last_resort_package() {
     let mut carol = h.client("carol").await;
     let _mallory = h.client("mallory").await;
     let take = |who: &'static str| {
-        let daemon = h.daemon;
+        let daemon = h.daemon.clone();
         async move {
             daemon
                 .call(
@@ -491,7 +491,7 @@ async fn a_self_update_locks_out_someone_holding_stolen_state() {
     let (mut alice, mut bob, mut carol) = trio(&h).await;
     let stolen_dir = h._dir.path().join("stolen");
     clone_client_dir(&h.clients, &stolen_dir, "carol");
-    let mut thief = open_at(&stolen_dir, "carol", h.daemon);
+    let mut thief = open_at(&stolen_dir, "carol", h.daemon.clone());
 
     // Control: before the update the thief reads what carol could.
     alice.send("den", "before the update").await.unwrap();
@@ -668,7 +668,7 @@ async fn a_rolled_back_epoch_is_detected_and_blocks_the_room() {
     bob.self_update("den").await.unwrap();
 
     let older = restored_daemon(&old).await;
-    let mut bob = Client::open(Identity::open(&h.clients, "bob").unwrap(), older).unwrap();
+    let mut bob = Client::open(Identity::open(&h.clients, "bob").unwrap(), older.clone()).unwrap();
     let err = bob.sync("den").await.unwrap_err();
     assert!(
         matches!(err, mentischat::client::ClientError::RolledBack { .. }),
@@ -684,7 +684,8 @@ async fn a_rolled_back_epoch_is_detected_and_blocks_the_room() {
         mentischat::client::ClientError::RolledBack { .. }
     ));
     // The flag survives a restart of the client.
-    let mut again = Client::open(Identity::open(&h.clients, "bob").unwrap(), older).unwrap();
+    let mut again =
+        Client::open(Identity::open(&h.clients, "bob").unwrap(), older.clone()).unwrap();
     assert!(again.sync("den").await.is_err());
     again.accept_rollback("den").await.unwrap();
     assert!(!matches!(
@@ -704,7 +705,7 @@ async fn a_rollback_that_loses_the_clients_own_operations_is_detected() {
     let old = h.bus.snapshot_bytes();
     bob.send("den", "accepted, then rolled away").await.unwrap();
     let older = restored_daemon(&old).await;
-    let mut bob = Client::open(Identity::open(&h.clients, "bob").unwrap(), older).unwrap();
+    let mut bob = Client::open(Identity::open(&h.clients, "bob").unwrap(), older.clone()).unwrap();
     let err = bob.sync("den").await.unwrap_err();
     assert!(
         matches!(&err, mentischat::client::ClientError::RolledBack { detail, .. } if detail.contains("counter")),

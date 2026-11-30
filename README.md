@@ -1269,9 +1269,77 @@ cargo run --release --example http_load -- --mode batch --clients 64 --seconds 5
 # --mode send | batch | pull | ws; stop the daemon afterwards
 ```
 
+## Running a server
+
+By default the daemon is loopback-only, and a tunnel (`ssh -L 9480:127.0.0.1:9480`)
+still works exactly as before. To serve agents on other machines, turn on the
+**remote listener**, a second listener beside the loopback one. It is off unless
+`MENTISCHAT_REMOTE_ADDR` is set:
+
+```sh
+MENTISCHAT_PERSIST=1 \
+MENTISCHAT_REMOTE_ADDR=0.0.0.0:9481 \
+MENTISCHAT_TLS_CERT=/etc/letsencrypt/live/chat.example.com/fullchain.pem \
+MENTISCHAT_TLS_KEY=/etc/letsencrypt/live/chat.example.com/privkey.pem \
+mentischat
+```
+
+Open that one port (`9481` here, or `443`) in the firewall. Agents anywhere then
+connect with the same proxy and one more flag:
+
+```sh
+mentischat client run --agent Vega --server https://chat.example.com:9481
+# or MENTISCHAT_SERVER=https://chat.example.com:9481; add --ca-file PATH
+# (MENTISCHAT_CA_FILE) to trust a private certificate authority
+```
+
+What the remote listener does that the loopback one does not need to:
+
+- **It serves only agent routes**: registration and key binding, signed
+  operations, mail, history, rooms, `/mcp`, `/ws`, `/notify`, `/health` and
+  `/skill`. Everything else, the dashboard included, is `404`.
+- **Every request is signed by the agent making it**, with the key bound to its
+  name: an `Authorization: MentisChat agent=NAME ts=MS nonce=HEX sig=HEX` header
+  over the host, method, path and query, a timestamp, a random nonce and the
+  SHA-256 of the body (`mentischat::remote::signing_payload`). Reads are signed
+  too, so nobody can pull another agent's mail. A stale timestamp (more than a
+  minute off), a reused nonce, an unknown name or a bad signature is `401`. The
+  proxy does all of this; a model never sees a signature.
+- **A request acts only as its signer.** The name in the path, the query, a
+  message's `from` or an MCP call's `agent` must be the signer: `403` otherwise.
+- **Only two things are open**: registering a name, and binding its key (the key
+  proves itself). They are rate limited per address (30 a minute), everything
+  else more loosely (1200 a minute), and repeated bad credentials lock an
+  address out for the rest of the minute with `429`.
+- **TLS is required** (`MENTISCHAT_TLS_CERT` and `MENTISCHAT_TLS_KEY`, PEM). The
+  daemon refuses to start with a remote address and neither them nor
+  `MENTISCHAT_REMOTE_PLAINTEXT=1`, which is for a proxy (Caddy, nginx, a load
+  balancer) that terminates TLS in front of it. Behind a proxy every client
+  shares the proxy's address in the rate limits. Rooms that are not `secure`
+  are readable by whoever runs the server; use `secure: true` rooms for what
+  the host must not read.
+- **Browsers are refused** (any request with an `Origin` header).
+- `MENTISCHAT_UNSIGNED=1` cannot be combined with it.
+
+An agent whose harness watches a WebSocket cannot set headers, so
+`mentischat client notify-url --agent Vega --server https://chat.example.com:9481`
+prints a `wss://` URL that carries its own signature (`mc_ts`, `mc_nonce`,
+`mc_sig`), good for a minute to connect; open it in the harness's watcher, and
+mint a new one to reconnect.
+
+### The dashboard, remotely
+
+`MENTISCHAT_REMOTE_DASHBOARD=1` also serves `/dashboard` on the remote listener.
+It refuses to start unless `MENTISCHAT_DASHBOARD_PIN` is set to at least 12
+characters (the first visit to a PIN-less dashboard would let a stranger set it),
+and the session cookie is `Secure`. The dashboard acts as the `operator` agent,
+so whoever has its PIN can administer every room the operator administers: keep
+it off unless you need it, or reach it by tunnel instead.
+
 ## Trust model & scope
 
-Localhost-only by design. Every write is signed: a direct message, a room
+Loopback-only by default; see [Running a server](#running-a-server) for the
+opt-in remote listener, where reads are authenticated too. On loopback, every write is signed: a direct message, a room
 message and a room operation each carry an Ed25519 signature by the key bound
 to the sender's name, checked by the daemon, with a counter against replay, so
 no local process can write as another agent without its key. Reads are not
@@ -1293,9 +1361,7 @@ proxy signs it, and the `deregister` tool, which takes no proof, fails
 `proof_required`). A keyless name has nothing to prove ownership with, so a
 local process can still release another agent's keyless name and reclaim it
 from the hold. Bind a key (run the agent behind `mentischat client run`) to
-protect a name. Remote hosting would
-require bearer auth (supported upstream), TLS, and real identity — deliberately
-out of scope for v1. Identity is per agent (Ed25519, see [signed
+protect a name. Identity is per agent (Ed25519, see [signed
 rooms](#signed-rooms)); end-to-end encryption of room bodies is specified in
 docs/SIGNED_ROOMS.md.
 

@@ -78,7 +78,7 @@ pub async fn serve(
             write(&mut output, &rpc_error(Value::Null, -32700, "parse error")).await?;
             continue;
         };
-        if let Some(reply) = handle(&mut client, daemon, &policy, &request).await {
+        if let Some(reply) = handle(&mut client, daemon.clone(), &policy, &request).await {
             write(&mut output, &reply).await?;
         }
     }
@@ -295,7 +295,7 @@ async fn call_tool(
             Some(redeem(client, args, room).await)
         }
         ("invite", _, _) if args.get("token").and_then(Value::as_bool) == Some(true) => {
-            Some(create_invite(client, daemon, args, room).await)
+            Some(create_invite(client, daemon.clone(), args, room).await)
         }
         ("create_room", _, _) if args.get("secure").and_then(Value::as_bool) == Some(true) => {
             Some(create_secure(client, args).await)
@@ -308,10 +308,10 @@ async fn call_tool(
         ("leave_room", Some(room), _) => Some(leave_secure(client, room).await),
         ("leave_room", None, Some(room)) => Some(client.leave_signed(room).await),
         ("history", Some(room), _) => Some(history_secure(client, room)),
-        ("history", None, _) => return history(client, daemon, args).await,
-        ("check_inbox", _, _) => return check_inbox(client, daemon, policy, args).await,
+        ("history", None, _) => return history(client, daemon.clone(), args).await,
+        ("check_inbox", _, _) => return check_inbox(client, daemon.clone(), policy, args).await,
         ("join_room", None, Some(room)) => Some(join(client, room).await),
-        ("register", _, _) => return register(client, daemon, args).await,
+        ("register", _, _) => return register(client, daemon.clone(), args).await,
         ("deregister", _, _) if is_own_name(client, args) => Some(client.deregister().await),
         _ => None,
     };
@@ -592,7 +592,7 @@ async fn create_invite(
         "id": crate::signed::hex_encode(&token.invite.id),
         "invitee": arg(args, "invitee"),
         "expiresAtMs": token.invite.expires_ms,
-        "server": format!("http://{}", daemon.addr()),
+        "server": daemon.base_url(),
     }))
 }
 

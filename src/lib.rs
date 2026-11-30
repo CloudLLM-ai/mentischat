@@ -203,11 +203,26 @@ pub fn build_router_with(
 
 /// The application for the remote listener (see [`remote`]): the agent
 /// routes and `/mcp` behind [`remote::guard`], which signs nobody in and
-/// serves nothing else. No dashboard, no loopback trust.
-pub fn build_remote_router(bus: Arc<bus::Bus>, addr: SocketAddr) -> axum::Router {
-    let guard = Arc::new(remote::Guard::new(bus.clone()));
-    app(bus, addr, mcp::IpFilter::new())
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+/// serves nothing else, and no loopback trust. With a `dashboard` setup the
+/// web dashboard is served too, behind its PIN and with `Secure` cookies.
+pub fn build_remote_router(
+    bus: Arc<bus::Bus>,
+    addr: SocketAddr,
+    dashboard: Option<dashboard::DashboardConfig>,
+) -> axum::Router {
+    let guard = Arc::new(remote::Guard::new(bus.clone(), dashboard.is_some()));
+    let base = app(bus.clone(), addr, mcp::IpFilter::new());
+    let base = match dashboard {
+        Some(config) => base.merge(dashboard::router(
+            bus,
+            dashboard::DashboardConfig {
+                secure_cookies: true,
+                ..config
+            },
+        )),
+        None => base,
+    };
+    base.layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(guard, remote::guard))
 }
 

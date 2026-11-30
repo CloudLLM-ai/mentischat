@@ -1,3 +1,4 @@
+#![cfg(feature = "e2e")]
 //! The remote listener's guard through the real remote router: what is served,
 //! who may call it as whom, and what it refuses. No sockets: the connection's
 //! address is attached to each request by hand.
@@ -32,7 +33,7 @@ fn server() -> Server {
     let addr: SocketAddr = "0.0.0.0:9481".parse().unwrap();
     Server {
         _dir: dir,
-        app: mentischat::build_remote_router(bus, addr),
+        app: mentischat::build_remote_router(bus, addr, None),
     }
 }
 
@@ -455,4 +456,538 @@ async fn bad_credentials_get_an_address_locked_out() {
         }
     }
     assert!(locked, "guessing credentials is rate limited");
+}
+
+// ---------------------------------------------------------------------------
+// Settings, the command line and TLS files
+// ---------------------------------------------------------------------------
+
+use mentischat::client::cli::{parse_with, Command};
+use mentischat::client::Endpoint;
+use mentischat::remote::{remote_config, tls_acceptor, TlsFiles};
+
+fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    }
+}
+
+#[test]
+fn the_remote_listener_is_configured_from_the_environment() {
+    assert_eq!(remote_config(env(&[])).unwrap(), None);
+    assert_eq!(
+        remote_config(env(&[("MENTISCHAT_REMOTE_ADDR", "")])).unwrap(),
+        None
+    );
+    let tls = remote_config(env(&[
+        ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:443"),
+        ("MENTISCHAT_TLS_CERT", "/c.pem"),
+        ("MENTISCHAT_TLS_KEY", "/k.pem"),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(tls.addr, "0.0.0.0:443".parse().unwrap());
+    assert_eq!(
+        tls.tls,
+        Some(TlsFiles {
+            cert: "/c.pem".into(),
+            key: "/k.pem".into()
+        })
+    );
+    let plain = remote_config(env(&[
+        ("MENTISCHAT_REMOTE_ADDR", "[::]:9481"),
+        ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(plain.tls.is_none());
+
+    for (why, pairs) in [
+        ("a bad address", vec![("MENTISCHAT_REMOTE_ADDR", "nowhere")]),
+        (
+            "no TLS and no opt-out",
+            vec![("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:1")],
+        ),
+        (
+            "a certificate without its key",
+            vec![
+                ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:1"),
+                ("MENTISCHAT_TLS_CERT", "/c.pem"),
+            ],
+        ),
+        (
+            "TLS and plaintext together",
+            vec![
+                ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:1"),
+                ("MENTISCHAT_TLS_CERT", "/c.pem"),
+                ("MENTISCHAT_TLS_KEY", "/k.pem"),
+                ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ],
+        ),
+        (
+            "a bad plaintext flag",
+            vec![
+                ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:1"),
+                ("MENTISCHAT_REMOTE_PLAINTEXT", "yes"),
+            ],
+        ),
+    ] {
+        assert!(remote_config(env(&pairs)).is_err(), "{why}");
+    }
+}
+
+#[test]
+fn tls_files_that_are_missing_or_wrong_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = |cert: &str, key: &str| TlsFiles {
+        cert: dir.path().join(cert),
+        key: dir.path().join(key),
+    };
+    let err = tls_acceptor(&files("nope.pem", "nope.key")).err().unwrap();
+    assert!(err.contains("nope.pem"), "{err}");
+
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.path().join("c.pem"), made.cert.pem()).unwrap();
+    let err = tls_acceptor(&files("c.pem", "nope.key")).err().unwrap();
+    assert!(err.contains("nope.key"), "{err}");
+
+    std::fs::write(dir.path().join("empty.pem"), "").unwrap();
+    let err = tls_acceptor(&files("empty.pem", "nope.key")).err().unwrap();
+    assert!(err.contains("no certificate"), "{err}");
+
+    // A key from another certificate does not match.
+    let other = rcgen::generate_simple_self_signed(vec!["other".to_string()]).unwrap();
+    std::fs::write(dir.path().join("k.pem"), other.signing_key.serialize_pem()).unwrap();
+    let err = tls_acceptor(&files("c.pem", "k.pem")).err().unwrap();
+    assert!(err.contains("do not match"), "{err}");
+
+    std::fs::write(
+        dir.path().join("good.pem"),
+        made.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    assert!(tls_acceptor(&files("c.pem", "good.pem")).is_ok());
+}
+
+fn args(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_client_command_line_names_a_remote_server() {
+    let run = |a: &[&str], pairs: &[(&str, &str)]| parse_with(&args(a), env(pairs));
+    let endpoint = |c| match c {
+        Ok(Command::Run { endpoint, .. }) => endpoint,
+        other => panic!("{other:?}"),
+    };
+
+    assert_eq!(
+        endpoint(run(&["run", "--agent", "a"], &[])),
+        Endpoint::Local(mentischat::BIND_ADDR)
+    );
+    assert_eq!(
+        endpoint(run(
+            &[
+                "run",
+                "--agent",
+                "a",
+                "--server",
+                "https://chat.example.com",
+                "--ca-file",
+                "/ca.pem"
+            ],
+            &[]
+        )),
+        Endpoint::Remote {
+            url: "https://chat.example.com".into(),
+            ca_file: Some("/ca.pem".into())
+        }
+    );
+    // The environment is the default; a flag overrides it.
+    let from_env = [("MENTISCHAT_SERVER", "https://env.example.com")];
+    assert_eq!(
+        endpoint(run(&["run", "--agent", "a"], &from_env)),
+        Endpoint::Remote {
+            url: "https://env.example.com".into(),
+            ca_file: None
+        }
+    );
+    assert_eq!(
+        endpoint(run(
+            &["run", "--agent", "a", "--addr", "127.0.0.1:9999"],
+            &from_env
+        )),
+        Endpoint::Local("127.0.0.1:9999".parse().unwrap()),
+        "an explicit loopback address beats the environment"
+    );
+    // Both on the command line is a mistake; a non-loopback --addr points at --server.
+    assert!(run(
+        &[
+            "run",
+            "--agent",
+            "a",
+            "--addr",
+            "127.0.0.1:1",
+            "--server",
+            "https://x.example"
+        ],
+        &[]
+    )
+    .is_err());
+    let err = run(&["run", "--agent", "a", "--addr", "10.0.0.5:9480"], &[]).unwrap_err();
+    assert!(err.0.contains("--server"), "{err}");
+
+    assert_eq!(
+        run(
+            &[
+                "notify-url",
+                "--agent",
+                "a",
+                "--server",
+                "https://x.example"
+            ],
+            &[]
+        ),
+        Ok(Command::NotifyUrl {
+            agent: "a".into(),
+            endpoint: Endpoint::Remote {
+                url: "https://x.example".into(),
+                ca_file: None
+            }
+        })
+    );
+}
+
+#[test]
+fn a_socket_url_signs_in_its_query_for_a_remote_server() {
+    use mentischat::client::Daemon;
+    let keys = Keypair::from_seed([1; 32]);
+    let local = Daemon::new("127.0.0.1:9480".parse().unwrap());
+    assert_eq!(
+        local.socket_url("/notify", "alice").unwrap(),
+        "ws://127.0.0.1:9480/notify?agent=alice"
+    );
+    let remote = Daemon::remote("https://chat.example.com:9481", None).unwrap();
+    assert!(
+        remote.socket_url("/notify", "alice").is_err(),
+        "not signing"
+    );
+    let url = remote
+        .signing_as("alice", keys)
+        .socket_url("/notify", "alice")
+        .unwrap();
+    assert!(
+        url.starts_with("wss://chat.example.com:9481/notify?agent=alice&mc_ts="),
+        "{url}"
+    );
+    assert!(
+        url.contains("&mc_nonce=") && url.contains("&mc_sig="),
+        "{url}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The opt-in dashboard
+// ---------------------------------------------------------------------------
+
+fn dashboard_server(pin: &str) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("remote-dash"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let config = mentischat::dashboard::DashboardConfig {
+        pin: Some(pin.to_string()),
+        ..Default::default()
+    };
+    let addr: SocketAddr = "0.0.0.0:9481".parse().unwrap();
+    Server {
+        _dir: dir,
+        app: mentischat::build_remote_router(bus, addr, Some(config)),
+    }
+}
+
+async fn raw(
+    s: &Server,
+    request: http::Request<axum::body::Body>,
+) -> http::Response<axum::body::Body> {
+    let mut request = request;
+    let peer: SocketAddr = "203.0.113.9:50000".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    s.app.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_dashboard_is_served_remotely_only_when_asked_for_and_behind_its_pin() {
+    // Not asked for: not there.
+    let off = server();
+    let r = raw(
+        &off,
+        http::Request::builder()
+            .uri("/dashboard/login")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 404);
+
+    let on = dashboard_server("a-long-enough-pin");
+    // The page needs no agent signature, and a browser's Origin is fine here.
+    let r = raw(
+        &on,
+        http::Request::builder()
+            .uri("/dashboard/login")
+            .header("host", HOST)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().contains_key("content-security-policy"));
+    // The page is behind the PIN.
+    let r = raw(
+        &on,
+        http::Request::builder()
+            .uri("/dashboard")
+            .header("host", HOST)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 303);
+
+    let login = |pin: &str, origin: &str| {
+        http::Request::builder()
+            .method("POST")
+            .uri("/dashboard/login")
+            .header("host", HOST)
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("pin={pin}")))
+            .unwrap()
+    };
+    // A post from another site is refused; a wrong PIN too.
+    let r = raw(&on, login("a-long-enough-pin", "https://evil.example")).await;
+    assert_eq!(r.status(), 403);
+    let r = raw(&on, login("wrong-pin-wrong", &format!("https://{HOST}"))).await;
+    assert!(
+        !r.headers().contains_key("set-cookie"),
+        "a wrong PIN logs nobody in"
+    );
+    // The right PIN from its own page logs in, with a cookie only TLS carries.
+    let r = raw(&on, login("a-long-enough-pin", &format!("https://{HOST}"))).await;
+    assert_eq!(r.status(), 303);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(
+        cookie.contains("HttpOnly")
+            && cookie.contains("Secure")
+            && cookie.contains("SameSite=Strict"),
+        "{cookie}"
+    );
+
+    // Everything else still wants a signature.
+    let (status, _) = send(&on, call("GET", "/inboxes/alice")).await;
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn a_remote_dashboard_needs_a_strong_fixed_pin() {
+    let base = [
+        ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:443"),
+        ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+        ("MENTISCHAT_REMOTE_DASHBOARD", "1"),
+    ];
+    assert!(
+        remote_config(env(&base)).is_err(),
+        "no PIN: a stranger could set it"
+    );
+    let mut short = base.to_vec();
+    short.push(("MENTISCHAT_DASHBOARD_PIN", "1234"));
+    assert!(remote_config(env(&short)).is_err(), "a short PIN");
+    let mut ok = base.to_vec();
+    ok.push(("MENTISCHAT_DASHBOARD_PIN", "twelve-chars!"));
+    assert!(remote_config(env(&ok)).unwrap().unwrap().dashboard);
+    let mut bad = base.to_vec();
+    bad[2] = ("MENTISCHAT_REMOTE_DASHBOARD", "maybe");
+    assert!(remote_config(env(&bad)).is_err());
+    // Off by default.
+    let off = [
+        ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:443"),
+        ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+    ];
+    assert!(!remote_config(env(&off)).unwrap().unwrap().dashboard);
+}
+
+// ---------------------------------------------------------------------------
+// Edges
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn malformed_credentials_and_bodies_are_turned_away() {
+    let s = server();
+    let alice = Keypair::from_seed([1; 32]);
+    enroll(&s, "alice", &alice).await;
+    let ts = now_ms();
+
+    // Headers that are not a well-formed MentisChat credential.
+    for junk in [
+        "Bearer abc",
+        "MentisChat agent=alice",
+        "MentisChat agent=alice ts=x nonce=00 sig=00",
+        "MentisChat agent=alice ts=1 nonce=00 sig=00 extra=1",
+        "MentisChat agentalice",
+    ] {
+        let (status, _) = send(
+            &s,
+            call("GET", "/inboxes/alice")
+                .header("authorization", junk)
+                .from("192.0.2.1"),
+        )
+        .await;
+        assert_eq!(status, 401, "{junk}");
+    }
+    // A name that cannot be a name.
+    let bad = authorization(
+        "no spaces!",
+        &alice,
+        (HOST, "GET", "/inboxes/alice"),
+        b"",
+        (ts, [1; 16]),
+    );
+    let (status, _) = send(
+        &s,
+        call("GET", "/inboxes/alice").header("authorization", &bad),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // A message body that is not JSON, and one that is too large.
+    let signed = |body: &str| {
+        let value = authorization(
+            "alice",
+            &alice,
+            (HOST, "POST", "/messages"),
+            body.as_bytes(),
+            (ts, [2; 16]),
+        );
+        (body.to_string(), value)
+    };
+    let (body, value) = signed("not json");
+    let mut request = http::Request::builder()
+        .method("POST")
+        .uri("/messages")
+        .header("host", HOST)
+        .header("authorization", value)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.7:1".parse::<SocketAddr>().unwrap()));
+    let response = s.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 400);
+
+    let big = "x".repeat(1024 * 1024 + 1);
+    let mut request = http::Request::builder()
+        .method("POST")
+        .uri("/messages")
+        .header("host", HOST)
+        .body(axum::body::Body::from(big))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.7:1".parse::<SocketAddr>().unwrap()));
+    let response = s.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 413);
+
+    // A path that names no agent.
+    let (status, _) = send(&s, call("GET", "/inboxes/").signed("alice", &alice, ts, 3)).await;
+    assert_eq!(status, 404);
+    // Query names are percent-decoded before they are compared.
+    let (status, _) = send(
+        &s,
+        call("GET", "/rooms?agent=al%69ce").signed("alice", &alice, ts, 4),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // A send with no `from` acts as nobody.
+    let (status, _) = send(
+        &s,
+        call("POST", "/messages")
+            .body(json!({ "to": "bob", "body": "x" }))
+            .signed("alice", &alice, ts, 5),
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn mcp_calls_that_need_no_signature_and_those_that_do() {
+    let s = server();
+    let ts = now_ms();
+    for method in ["initialize", "ping", "resources/list", "prompts/list"] {
+        let (status, _) = send(&s, call("POST", "/mcp").body(rpc(method, json!({})))).await;
+        assert_ne!(status, 401, "{method}");
+        assert_ne!(status, 403, "{method}");
+    }
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let (status, _) = send(&s, call("POST", "/mcp").body(note)).await;
+    assert_ne!(status, 401);
+    // An unknown method is not waved through.
+    let (status, _) = send(
+        &s,
+        call("POST", "/mcp").body(rpc("admin/everything", json!({}))),
+    )
+    .await;
+    assert_eq!(status, 401);
+    // A call with no method is not JSON-RPC.
+    let (status, _) = send(&s, call("POST", "/mcp").body(json!({ "id": 1 }))).await;
+    assert_eq!(status, 400);
+    // A websocket URL with no signature at all.
+    let (status, _) = send(&s, call("GET", "/ws?agent=alice")).await;
+    assert_eq!(status, 401);
+    let _ = ts;
+}
+
+#[test]
+fn a_server_url_is_checked_before_anything_is_sent() {
+    use mentischat::client::Daemon;
+    for bad in [
+        "not a url",
+        "https://",
+        "ftp://chat.example.com",
+        "https://chat.example.com/path",
+        "https://chat.example.com/?q=1",
+    ] {
+        assert!(Daemon::remote(bad, None).is_err(), "{bad}");
+    }
+    let remote = Daemon::remote("https://chat.example.com:8443", None).unwrap();
+    assert!(remote.is_remote());
+    assert_eq!(remote.base_url(), "https://chat.example.com:8443");
+    assert_eq!(remote.addr(), None);
+    let plain = Daemon::remote("http://localhost:9481", None).unwrap();
+    assert_eq!(plain.base_url(), "http://localhost:9481");
+    let local = Daemon::local();
+    assert!(!local.is_remote());
+    assert_eq!(format!("{local:?}"), "Daemon(http://127.0.0.1:9480)");
+    // Signing changes nothing on loopback.
+    let still_local = local.signing_as("a", Keypair::from_seed([1; 32]));
+    assert!(still_local
+        .socket_url("/notify", "a")
+        .unwrap()
+        .starts_with("ws://"));
+    assert!(mentischat::client::Endpoint::Local(mentischat::BIND_ADDR)
+        .daemon()
+        .is_ok());
+    assert!(mentischat::client::Endpoint::Remote {
+        url: "https://x.example".into(),
+        ca_file: None
+    }
+    .daemon()
+    .is_ok());
+    let missing = Daemon::remote("https://x.example", Some(std::path::Path::new("/no/ca")));
+    assert!(missing.is_err());
 }

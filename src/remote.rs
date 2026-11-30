@@ -25,7 +25,10 @@
 //!   unencrypted listener on the internet leaks every message that is not in
 //!   a `secure` room.
 //! - **Browsers are refused** (a request with an `Origin` header): this
-//!   surface is for agents.
+//!   surface is for agents. The one exception is the dashboard, which is not
+//!   served at all unless `MENTISCHAT_REMOTE_DASHBOARD=1`, and then only with
+//!   a `MENTISCHAT_DASHBOARD_PIN` of at least [`MIN_REMOTE_PIN`] characters, a
+//!   `Secure` session cookie and its own login rate limit.
 //!
 //! The WebSocket routes (`/ws`, `/notify`), which a harness opens from a URL
 //! alone, take the same signature as query parameters (`mc_ts`, `mc_nonce`,
@@ -237,7 +240,14 @@ pub struct RemoteConfig {
     pub addr: SocketAddr,
     /// TLS files, or `None` for plain HTTP behind a TLS-terminating proxy.
     pub tls: Option<TlsFiles>,
+    /// Serve the web dashboard on this listener too
+    /// (`MENTISCHAT_REMOTE_DASHBOARD=1`).
+    pub dashboard: bool,
 }
+
+/// Shortest dashboard PIN a remote dashboard accepts: on the internet a PIN
+/// is a password.
+pub const MIN_REMOTE_PIN: usize = 12;
 
 /// Why the remote settings were refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,7 +327,31 @@ pub fn remote_config(
              MENTISCHAT_REMOTE_PLAINTEXT=1 behind a proxy that terminates it"
                 .into(),
         )),
-        _ => Ok(Some(RemoteConfig { addr, tls })),
+        _ => {
+            let dashboard = match get("MENTISCHAT_REMOTE_DASHBOARD").as_deref() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(_) => {
+                    return Err(RemoteConfigError(
+                        "MENTISCHAT_REMOTE_DASHBOARD must be 0 or 1".into(),
+                    ))
+                }
+            };
+            if dashboard
+                && !get("MENTISCHAT_DASHBOARD_PIN")
+                    .is_some_and(|p| p.trim().chars().count() >= MIN_REMOTE_PIN)
+            {
+                return Err(RemoteConfigError(format!(
+                    "a remote dashboard needs MENTISCHAT_DASHBOARD_PIN of at least {MIN_REMOTE_PIN} characters: \
+                     the first visit to a PIN-less dashboard would let a stranger set it"
+                )));
+            }
+            Ok(Some(RemoteConfig {
+                addr,
+                tls,
+                dashboard,
+            }))
+        }
     }
 }
 
@@ -529,6 +563,7 @@ impl Limiter {
 /// seen inside the window and the per-address limits.
 pub struct Guard {
     bus: Arc<Bus>,
+    dashboard: bool,
     nonces: Mutex<HashMap<[u8; 16], u64>>,
     general: Limiter,
     open: Limiter,
@@ -536,10 +571,13 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// A guard over `bus`.
-    pub fn new(bus: Arc<Bus>) -> Self {
+    /// A guard over `bus`; `dashboard` lets the web dashboard's own routes
+    /// through unsigned (they have their PIN and session), else they are not
+    /// served.
+    pub fn new(bus: Arc<Bus>, dashboard: bool) -> Self {
         Self {
             bus,
+            dashboard,
             nonces: Mutex::new(HashMap::new()),
             general: Limiter::new(GENERAL_PER_MINUTE),
             open: Limiter::new(OPEN_PER_MINUTE),
@@ -592,6 +630,16 @@ pub async fn guard(
     let ip = peer.ip();
     if let Err(retry) = guard.general.hit(ip, now) {
         return limited(retry);
+    }
+    let path = request.uri().path();
+    if path == "/dashboard" || path.starts_with("/dashboard/") {
+        // A browser's own routes: the dashboard checks its PIN, its session
+        // and the origin of every post. The general limit above still counts.
+        return if guard.dashboard {
+            next.run(request).await
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
     }
     if request.headers().contains_key(header::ORIGIN) {
         return deny(StatusCode::FORBIDDEN, "forbidden", "not for browsers");

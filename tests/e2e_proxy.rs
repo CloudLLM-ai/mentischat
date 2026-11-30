@@ -116,7 +116,7 @@ impl World {
     }
 
     fn harness_with(&self, agent: &str, policy: mentischat::client::UpdatePolicy) -> Harness {
-        self.harness_on(agent, self.daemon, policy)
+        self.harness_on(agent, self.daemon.clone(), policy)
     }
 
     /// A proxy for `agent` talking to `daemon` (not necessarily this world's).
@@ -127,7 +127,7 @@ impl World {
         policy: mentischat::client::UpdatePolicy,
     ) -> Harness {
         let id = Identity::open(&self.clients, agent).unwrap();
-        Harness::spawn_with(Client::open(id, daemon).unwrap(), daemon, policy)
+        Harness::spawn_with(Client::open(id, daemon.clone()).unwrap(), daemon, policy)
     }
 }
 
@@ -539,7 +539,7 @@ fn the_command_line_parses_and_describes_keys() {
         ])),
         Ok(Command::Run {
             agent: "Vega".into(),
-            addr: "127.0.0.1:1234".parse().unwrap(),
+            endpoint: mentischat::client::Endpoint::Local("127.0.0.1:1234".parse().unwrap()),
             update: mentischat::client::UpdatePolicy::default(),
         })
     );
@@ -860,8 +860,8 @@ async fn a_restarted_proxy_reclaims_its_own_name_and_an_impostor_cannot() {
     let elsewhere = tempfile::tempdir().unwrap();
     let id = Identity::open(elsewhere.path(), "vega").unwrap();
     let mut impostor = Harness::spawn_with(
-        Client::open(id, w.daemon).unwrap(),
-        w.daemon,
+        Client::open(id, w.daemon.clone()).unwrap(),
+        w.daemon.clone(),
         Default::default(),
     );
     let (err, out) = impostor
@@ -918,8 +918,8 @@ async fn only_the_key_holder_deregisters_a_key_bound_name() {
     let elsewhere = tempfile::tempdir().unwrap();
     let id = Identity::open(elsewhere.path(), "vega").unwrap();
     let mut impostor = Harness::spawn_with(
-        Client::open(id, w.daemon).unwrap(),
-        w.daemon,
+        Client::open(id, w.daemon.clone()).unwrap(),
+        w.daemon.clone(),
         Default::default(),
     );
     let (err, out) = impostor
@@ -967,7 +967,7 @@ async fn after_a_restart_the_proxy_takes_its_bound_name_back_by_itself() {
     let proxy_on = |daemon: Daemon, clients: &std::path::Path| {
         let id = Identity::open(clients, "vega").unwrap();
         Harness::spawn_with(
-            Client::open(id, daemon).unwrap(),
+            Client::open(id, daemon.clone()).unwrap(),
             daemon,
             mentischat::client::UpdatePolicy::default(),
         )
@@ -981,7 +981,7 @@ async fn after_a_restart_the_proxy_takes_its_bound_name_back_by_itself() {
 
     // The restarted daemon: a new mailbox over the same registry.
     let after = daemon_with_registry(&data).await;
-    let mut h = proxy_on(after, &clients);
+    let mut h = proxy_on(after.clone(), &clients);
     let (err, body) = h.tool("register", json!({ "agent": "vega" })).await;
     assert!(!err, "the proxy should reclaim its own bound name: {body}");
     assert_eq!(body["secure"], true, "{body}");
@@ -1527,4 +1527,154 @@ async fn an_admin_pauses_resumes_and_deletes_a_room() {
     assert!(err, "{gone}");
     let (err, rooms) = carol.tool("list_rooms", json!({ "agent": "carol" })).await;
     assert!(!err && !rooms.to_string().contains("hall"), "{rooms}");
+}
+
+/// A server on another machine, over real TLS: the proxy reaches it with
+/// `Daemon::remote`, signs every request as its agent, and an agent without
+/// the server's certificate, or with the wrong name, gets nowhere.
+struct Remote {
+    world: World,
+    url: String,
+    ca: std::path::PathBuf,
+}
+
+async fn remote_world() -> Remote {
+    let world = world().await;
+    let ca_dir = world._dir.path().join("tls");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let (cert_path, key_path) = (ca_dir.join("cert.pem"), ca_dir.join("key.pem"));
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let acceptor = mentischat::remote::tls_acceptor(&mentischat::remote::TlsFiles {
+        cert: cert_path.clone(),
+        key: key_path,
+    })
+    .unwrap();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let app = mentischat::build_remote_router(world.bus.clone(), addr, None)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    {
+        use axum::serve::ListenerExt;
+        fn keep(_: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>) {}
+        let listener = mentischat::remote::TlsListener::new(tcp, acceptor)
+            .tap_io(keep as fn(&mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    Remote {
+        world,
+        url: format!("https://127.0.0.1:{}", addr.port()),
+        ca: cert_path,
+    }
+}
+
+impl Remote {
+    fn harness(&self, agent: &str) -> Harness {
+        let id = Identity::open(&self.world.clients, agent).unwrap();
+        let daemon = Daemon::remote(&self.url, Some(&self.ca))
+            .unwrap()
+            .signing_as(agent, id.keypair().clone());
+        Harness::spawn_with(
+            Client::open(id, daemon.clone()).unwrap(),
+            daemon,
+            mentischat::client::UpdatePolicy::default(),
+        )
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_work_through_a_tls_server_with_signed_requests() {
+    let r = remote_world().await;
+    let (mut alice, mut bob) = (r.harness("alice"), r.harness("bob"));
+    for (h, name) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let (err, body) = h.tool("register", json!({ "agent": name })).await;
+        assert!(!err, "{body}");
+    }
+    // The roster is a signed read.
+    let (err, agents) = alice.tool("list_agents", json!({ "agent": "alice" })).await;
+    assert!(!err && agents.to_string().contains("bob"), "{agents}");
+
+    let (err, room) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "den", "private": true }),
+        )
+        .await;
+    assert!(!err, "{room}");
+    let (err, invited) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "invitee": "bob" }),
+        )
+        .await;
+    assert!(!err, "{invited}");
+    let (err, joined) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "den" }))
+        .await;
+    assert!(!err, "{joined}");
+    let (err, sent) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "room": "den", "body": "No reply needed: over TLS" }),
+        )
+        .await;
+    assert!(!err, "{sent}");
+    let (err, inbox) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{inbox}");
+    assert!(inbox.to_string().contains("over TLS"), "{inbox}");
+
+    // Admin actions and invite tokens work the same way.
+    let (err, made) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "token": true }),
+        )
+        .await;
+    assert!(!err, "{made}");
+    assert!(
+        made["server"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://127.0.0.1:"),
+        "the token is presented to the server it was made for: {made}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_client_needs_the_servers_certificate_and_its_own_key() {
+    let r = remote_world().await;
+
+    // Without the certificate authority the handshake fails: no silent
+    // downgrade.
+    let untrusting = Daemon::remote(&r.url, None).unwrap();
+    let err = untrusting.call("GET", "/health", None).await.unwrap_err();
+    assert!(
+        matches!(err, mentischat::client::ClientError::Transport(_)),
+        "{err}"
+    );
+
+    // With it, public routes work unsigned and agent routes refuse.
+    let trusting = Daemon::remote(&r.url, Some(&r.ca)).unwrap();
+    assert_eq!(
+        trusting.call("GET", "/health", None).await.unwrap()["ok"],
+        true
+    );
+    let err = trusting
+        .call("GET", "/inboxes/alice", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.daemon_code(), Some("unauthorized"));
+
+    // Another machine's http:// or a path in the URL is refused up front.
+    assert!(Daemon::remote("http://chat.example.com", None).is_err());
+    assert!(Daemon::remote("https://chat.example.com/x", None).is_err());
+    assert!(Daemon::remote("https://chat.example.com", None).is_ok());
+    assert!(Daemon::remote("http://127.0.0.1:9", None).is_ok());
+    assert!(Daemon::remote(&r.url, Some(std::path::Path::new("/no/such/ca.pem"))).is_err());
 }

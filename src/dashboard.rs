@@ -98,6 +98,9 @@ pub struct DashboardConfig {
     pub dir: Option<PathBuf>,
     /// The operator agent's name; `None` for [`DEFAULT_OPERATOR`].
     pub operator: Option<String>,
+    /// Mark the session cookie `Secure`: for a dashboard reached over TLS
+    /// from another machine, where the browser must never send it in clear.
+    pub secure_cookies: bool,
 }
 
 impl DashboardConfig {
@@ -114,6 +117,7 @@ impl DashboardConfig {
             pin: set("MENTISCHAT_DASHBOARD_PIN"),
             dir: None,
             operator: set("MENTISCHAT_OPERATOR"),
+            secure_cookies: false,
         }
     }
 
@@ -197,6 +201,8 @@ pub struct Dashboard {
     sessions: Mutex<HashMap<String, Instant>>,
     limiter: Mutex<Limiter>,
     previews: AtomicBool,
+    /// `"; Secure"` or `""`, appended to the session cookie.
+    cookie_secure: &'static str,
 }
 
 impl std::fmt::Debug for Dashboard {
@@ -235,6 +241,11 @@ impl Dashboard {
             operator,
             sessions: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::default()),
+            cookie_secure: if config.secure_cookies {
+                "; Secure"
+            } else {
+                ""
+            },
         }
     }
 
@@ -459,7 +470,8 @@ async fn setup_page(State(ctx): State<Ctx>) -> Response {
 fn session_response(ctx: &Dashboard, location: &str) -> Response {
     let token = ctx.new_session();
     let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict; Max-Age={}",
+        "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
+        ctx.cookie_secure,
         SESSION_TTL.as_secs()
     );
     (
@@ -560,8 +572,10 @@ async fn logout(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if let Some(token) = session_token(&headers) {
         ctx.sessions.lock().remove(&token);
     }
-    let cookie =
-        format!("{SESSION_COOKIE}=; Path=/dashboard; HttpOnly; SameSite=Strict; Max-Age=0");
+    let cookie = format!(
+        "{SESSION_COOKIE}=; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age=0",
+        ctx.cookie_secure
+    );
     (
         StatusCode::SEE_OTHER,
         [
@@ -712,7 +726,8 @@ async fn api_pin(
             tracing::info!("dashboard PIN changed; other sessions ended");
             let token = ctx.new_session();
             let cookie = format!(
-                "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict; Max-Age={}",
+                "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
+                ctx.cookie_secure,
                 SESSION_TTL.as_secs()
             );
             (

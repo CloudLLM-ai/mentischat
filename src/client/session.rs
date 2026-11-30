@@ -1120,7 +1120,7 @@ impl Client {
 
     /// The daemon this client talks to.
     pub fn daemon(&self) -> Daemon {
-        self.daemon
+        self.daemon.clone()
     }
 
     /// Sign an invite to `room`, which this client must administer. For

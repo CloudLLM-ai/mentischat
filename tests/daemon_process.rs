@@ -565,3 +565,223 @@ fn test_client_room_and_whois_commands() {
     assert_eq!(out.status.code(), Some(1), "no identity: {out:?}");
     assert_eq!(daemon.terminate().code(), Some(0));
 }
+
+/// The remote listener's address from the daemon's startup log.
+fn remote_addr(log: &[String]) -> SocketAddr {
+    let line = log
+        .iter()
+        .find(|l| l.contains("serving the remote listener"))
+        .unwrap_or_else(|| panic!("no remote listener line in {log:?}"));
+    line.split("addr=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse().ok())
+        .unwrap_or_else(|| panic!("no address in {line}"))
+}
+
+/// `MENTISCHAT_REMOTE_ADDR` starts a second listener that serves agent routes
+/// only and wants signatures, while loopback is exactly as it was.
+#[test]
+fn test_the_remote_listener_serves_agents_beside_loopback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    let mut daemon = Running::start(cmd);
+    let remote = remote_addr(&daemon.drain_log());
+    assert_ne!(remote, daemon.addr);
+
+    assert_eq!(http(remote, "GET", "/health", None).0, 200);
+    assert_eq!(http(remote, "GET", "/dashboard", None).0, 404);
+    assert_eq!(http(remote, "GET", "/inboxes/alice", None).0, 401);
+    // Loopback keeps its dashboard (a redirect to the login) and its trust.
+    assert_eq!(http(daemon.addr, "GET", "/dashboard", None).0, 303);
+    assert_eq!(http(daemon.addr, "GET", "/inboxes/alice", None).0, 404);
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// With TLS files the remote listener speaks TLS, and a client that trusts the
+/// certificate reaches it.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_remote_listener_terminates_tls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, made.cert.pem()).unwrap();
+    std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_TLS_CERT", &cert)
+        .env("MENTISCHAT_TLS_KEY", &key);
+    let mut daemon = Running::start(cmd);
+    let remote = remote_addr(&daemon.drain_log());
+
+    // Plain HTTP to the TLS port gets nothing useful.
+    assert!(
+        !matches!(try_plain(remote), Ok((200, _))),
+        "the TLS port must not answer plain HTTP"
+    );
+    let url = format!("https://{remote}");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let health = runtime.block_on(async {
+        mentischat::client::Daemon::remote(&url, Some(&cert))
+            .unwrap()
+            .call("GET", "/health", None)
+            .await
+    });
+    assert_eq!(health.unwrap()["ok"], true);
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+#[cfg(feature = "e2e")]
+fn try_plain(addr: SocketAddr) -> std::io::Result<(u16, String)> {
+    common::process::try_http(addr, "GET", "/health", None)
+}
+
+/// The remote settings that cannot work stop the daemon before it serves.
+#[test]
+fn test_bad_remote_configuration_exits_before_serving() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let refused = |envs: &[(&str, &str)], code: i32, needle: &str| {
+        let mut cmd = command(dir.path());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let (got, stderr) = run_to_exit(cmd);
+        assert_eq!(got, Some(code), "{envs:?}: {stderr}");
+        assert!(stderr.contains(needle), "{envs:?}: {stderr}");
+    };
+    // No TLS and no opt-out for plain HTTP.
+    refused(&[("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")], 2, "needs TLS");
+    // TLS files that are not there.
+    refused(
+        &[
+            ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
+            ("MENTISCHAT_TLS_CERT", "/no/cert.pem"),
+            ("MENTISCHAT_TLS_KEY", "/no/key.pem"),
+        ],
+        2,
+        "TLS:",
+    );
+    // Unsigned mode and a remote listener cannot go together.
+    refused(
+        &[
+            ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
+            ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ("MENTISCHAT_UNSIGNED", "1"),
+        ],
+        2,
+        "needs signatures",
+    );
+    // A remote dashboard without a strong PIN.
+    refused(
+        &[
+            ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
+            ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ("MENTISCHAT_REMOTE_DASHBOARD", "1"),
+            ("MENTISCHAT_DASHBOARD_PIN", "short"),
+        ],
+        2,
+        "MENTISCHAT_DASHBOARD_PIN",
+    );
+    // An address that is taken.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    refused(
+        &[
+            ("MENTISCHAT_REMOTE_ADDR", &addr),
+            ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+        ],
+        1,
+        "failed",
+    );
+}
+
+/// The client commands reach a server by `--server`, signing every request:
+/// register through the proxy, then whois, a notify URL, a room command and a
+/// key rotation, all against the remote listener (plain HTTP to a loopback
+/// host, which `--server` allows).
+#[cfg(feature = "e2e")]
+#[test]
+fn test_client_commands_reach_a_remote_listener() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let keys = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(data.path());
+    cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    let mut daemon = Running::start(cmd);
+    let remote = remote_addr(&daemon.drain_log());
+    let server = format!("http://{remote}");
+
+    let register = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"register","arguments":{"agent":"Vega"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_room","arguments":{"agent":"Vega","room":"den"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check_inbox","arguments":{"agent":"Vega","wait_ms":0}}}"#,
+        "\n",
+    );
+    let (code, out, err) = run_client(
+        keys.path(),
+        &["run", "--agent", "Vega", "--server", &server],
+        register,
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Vega"), "{out}");
+    assert!(
+        !out.contains("\"isError\":true"),
+        "every call went through signed: {out}"
+    );
+
+    let (code, out, err) = run_client(
+        keys.path(),
+        &["whois", "Vega", "--agent", "Vega", "--server", &server],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("publicKey"), "{out}");
+
+    let (code, out, err) = run_client(
+        keys.path(),
+        &["notify-url", "--agent", "Vega", "--server", &server],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.starts_with(&format!("ws://{remote}/notify?agent=Vega&mc_ts=")),
+        "{out}"
+    );
+
+    let (code, out, err) = run_client(
+        keys.path(),
+        &[
+            "room", "members", "den", "--agent", "Vega", "--server", &server,
+        ],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("Vega"), "{out}");
+
+    let (code, _, err) = run_client(
+        keys.path(),
+        &["key", "rotate", "--agent", "Vega", "--server", &server],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+
+    // Without the key the same server refuses: another machine's identity dir.
+    let stranger = tempfile::tempdir().expect("tempdir");
+    let (code, _, _) = run_client(stranger.path(), &["key", "init", "--agent", "Vega"], "");
+    assert_eq!(code, Some(0));
+    let (code, _, err) = run_client(
+        stranger.path(),
+        &["whois", "Vega", "--agent", "Vega", "--server", &server],
+        "",
+    );
+    assert_eq!(code, Some(1), "a stranger signing as Vega is refused");
+    assert!(err.contains("unauthorized"), "{err}");
+}

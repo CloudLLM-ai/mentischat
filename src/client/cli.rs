@@ -13,18 +13,21 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
-use super::{default_client_dir, proxy, Client, ClientError, Daemon, Identity, UpdatePolicy};
+use super::{
+    default_client_dir, proxy, Client, ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
+};
 use crate::names::AgentName;
 use crate::signed::PublicKey;
 
 /// Usage text for `mentischat client`.
 pub const USAGE: &str = "\
-Usage: mentischat client run --agent NAME [--addr HOST:PORT]
+Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                              [--update-messages N] [--update-minutes M]
        mentischat client key init|show --agent NAME
        mentischat client key import --agent NAME --seed-file PATH
                                     [--public-key HEX]
        mentischat client key rotate --agent NAME [--addr HOST:PORT]
+       mentischat client notify-url --agent NAME [--server https://HOST[:PORT]]
        mentischat client whois NAME --agent NAME [--addr HOST:PORT]
        mentischat client room COMMAND ROOM [NAME] --agent NAME [--addr HOST:PORT]
 
@@ -57,7 +60,10 @@ room  run a room command as the agent: members ROOM, invite|kick|ban|unban|
       the chat, where the running client holds the group
 
 Keys live in MENTISCHAT_CLIENT_DIR (default ~/.cloudllm/mentischat/client),
-one 0600 file per agent. --addr defaults to the daemon's 127.0.0.1:9480.
+one 0600 file per agent. --addr defaults to the daemon's 127.0.0.1:9480. For a server on another machine
+give --server https://HOST[:PORT] (or set MENTISCHAT_SERVER), and --ca-file PATH
+(MENTISCHAT_CA_FILE) to trust a private certificate authority; the client then
+signs every request with the agent's key.
 
 The client refreshes its key in each secure room with an MLS self-update (so a
 stolen key stops working) every --update-messages sent messages (default 100,
@@ -71,8 +77,8 @@ pub enum Command {
     Run {
         /// The agent name.
         agent: String,
-        /// The daemon's address.
-        addr: SocketAddr,
+        /// Where the daemon is.
+        endpoint: Endpoint,
         /// When to refresh the client's key in each secure room.
         update: UpdatePolicy,
     },
@@ -90,15 +96,15 @@ pub enum Command {
     KeyRotate {
         /// The agent name.
         agent: String,
-        /// The daemon's address.
-        addr: SocketAddr,
+        /// Where the daemon is.
+        endpoint: Endpoint,
     },
     /// Show who holds a name.
     Whois {
         /// The agent acting.
         agent: String,
-        /// The daemon's address.
-        addr: SocketAddr,
+        /// Where the daemon is.
+        endpoint: Endpoint,
         /// The name looked up.
         target: String,
     },
@@ -106,12 +112,20 @@ pub enum Command {
     Room {
         /// The agent acting.
         agent: String,
-        /// The daemon's address.
-        addr: SocketAddr,
+        /// Where the daemon is.
+        endpoint: Endpoint,
         /// The room.
         room: String,
         /// The command.
         command: RoomCommand,
+    },
+    /// Print a WebSocket URL for the agent's mail notifications, signed for a
+    /// server on another machine (valid for a minute, to connect).
+    NotifyUrl {
+        /// The agent acting.
+        agent: String,
+        /// Where the daemon is.
+        endpoint: Endpoint,
     },
     /// Adopt an existing seed file as the identity, then print its public key.
     KeyImport {
@@ -155,6 +169,19 @@ impl std::error::Error for UsageError {}
 /// assert!(parse(&["run".to_string()]).is_err());
 /// ```
 pub fn parse(args: &[String]) -> Result<Command, UsageError> {
+    parse_with(args, |name| std::env::var(name).ok())
+}
+
+/// [`parse`] with the environment (`MENTISCHAT_SERVER`, `MENTISCHAT_CA_FILE`)
+/// given by `var`.
+///
+/// # Errors
+///
+/// As [`parse`], plus `--addr` together with `--server`.
+pub fn parse_with(
+    args: &[String],
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Command, UsageError> {
     let err = |m: &str| UsageError(m.to_string());
     let (words, flags): (Vec<&String>, Vec<&String>) = {
         let split = args
@@ -167,7 +194,12 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         )
     };
     let mut agent = None;
-    let mut addr = crate::BIND_ADDR;
+    let mut addr = None;
+    let mut flag_server = false;
+    let mut server = var("MENTISCHAT_SERVER").filter(|v| !v.is_empty());
+    let mut ca_file = var("MENTISCHAT_CA_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut update = UpdatePolicy::default();
     let mut seed_file = None;
     let mut expected = None;
@@ -179,11 +211,20 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
         match flag.as_str() {
             "--agent" => agent = Some(value.clone()),
             "--addr" => {
-                addr = value.parse().map_err(|_| err("--addr is not HOST:PORT"))?;
-                if !addr.ip().is_loopback() {
-                    return Err(err("--addr must be a loopback address"));
+                let parsed: SocketAddr =
+                    value.parse().map_err(|_| err("--addr is not HOST:PORT"))?;
+                if !parsed.ip().is_loopback() {
+                    return Err(err(
+                        "--addr must be a loopback address; use --server for another machine",
+                    ));
                 }
+                addr = Some(parsed);
             }
+            "--server" => {
+                server = Some(value.clone());
+                flag_server = true;
+            }
+            "--ca-file" => ca_file = Some(PathBuf::from(value)),
             "--update-messages" => {
                 update.messages = value
                     .parse()
@@ -206,6 +247,14 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
             other => return Err(UsageError(format!("unknown flag {other}"))),
         }
     }
+    let endpoint = match (addr, server) {
+        (Some(_), Some(_)) if flag_server => {
+            return Err(err("--addr and --server are exclusive"));
+        }
+        (Some(addr), _) => Endpoint::Local(addr),
+        (None, Some(url)) => Endpoint::Remote { url, ca_file },
+        (None, None) => Endpoint::Local(crate::BIND_ADDR),
+    };
     let agent = agent.ok_or_else(|| err("--agent is required"))?;
     AgentName::parse(&agent).map_err(|_| err("--agent is not a valid agent name"))?;
     match words
@@ -216,7 +265,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
     {
         ["run"] => Ok(Command::Run {
             agent,
-            addr,
+            endpoint,
             update,
         }),
         ["key", "init"] => Ok(Command::KeyInit { agent }),
@@ -226,12 +275,13 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
             seed_file: seed_file.ok_or_else(|| err("key import needs --seed-file"))?,
             expected,
         }),
-        ["key", "rotate"] => Ok(Command::KeyRotate { agent, addr }),
+        ["key", "rotate"] => Ok(Command::KeyRotate { agent, endpoint }),
+        ["notify-url"] => Ok(Command::NotifyUrl { agent, endpoint }),
         ["whois", target] => {
             AgentName::parse(target).map_err(|_| err("NAME is not a valid agent name"))?;
             Ok(Command::Whois {
                 agent,
-                addr,
+                endpoint,
                 target: (*target).to_string(),
             })
         }
@@ -242,7 +292,7 @@ pub fn parse(args: &[String]) -> Result<Command, UsageError> {
                 .map_err(|e| UsageError(e.0))?;
             Ok(Command::Room {
                 agent,
-                addr,
+                endpoint,
                 room: (*room).to_string(),
                 command,
             })
@@ -346,25 +396,33 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             );
             Ok(())
         }
-        Command::KeyRotate { agent, addr } => rotate(&dir, &agent, Daemon::new(addr)).await,
+        Command::KeyRotate { agent, endpoint } => rotate(&dir, &agent, &endpoint).await,
+        Command::NotifyUrl { agent, endpoint } => {
+            let identity = existing(&dir, &agent)?;
+            let daemon = connect(&endpoint, &identity)?;
+            println!("{}", daemon.socket_url("/notify", &agent)?);
+            Ok(())
+        }
         Command::Whois {
             agent,
-            addr,
+            endpoint,
             target,
         } => {
-            let daemon = Daemon::new(addr);
-            let client = Client::open(existing(&dir, &agent)?, daemon)?;
+            let identity = existing(&dir, &agent)?;
+            let daemon = connect(&endpoint, &identity)?;
+            let client = Client::open(identity, daemon)?;
             println!("{}", pretty(&client.whois(&target).await?));
             Ok(())
         }
         Command::Room {
             agent,
-            addr,
+            endpoint,
             room,
             command,
         } => {
-            let daemon = Daemon::new(addr);
-            let mut client = Client::open(existing(&dir, &agent)?, daemon)?;
+            let identity = existing(&dir, &agent)?;
+            let daemon = connect(&endpoint, &identity)?;
+            let mut client = Client::open(identity, daemon)?;
             if client.is_secure(&room) && command.changes_group() {
                 return Err(ClientError::Usage(format!(
                     "{room} is end-to-end encrypted: this changes its group, which the running \
@@ -380,17 +438,26 @@ async fn execute(command: Command) -> Result<(), ClientError> {
         }
         Command::Run {
             agent,
-            addr,
+            endpoint,
             update,
         } => {
-            let daemon = Daemon::new(addr);
-            let client = Client::open(Identity::open(&dir, &agent)?, daemon)?;
+            let identity = Identity::open(&dir, &agent)?;
+            let daemon = connect(&endpoint, &identity)?;
+            let client = Client::open(identity, daemon.clone())?;
             let stdin = tokio::io::BufReader::new(tokio::io::stdin());
             proxy::serve(client, daemon, update, stdin, tokio::io::stdout())
                 .await
                 .map_err(|e| ClientError::Transport(e.to_string()))
         }
     }
+}
+
+/// The daemon `endpoint` names, signing as `identity`'s agent when it is a
+/// server on another machine.
+fn connect(endpoint: &Endpoint, identity: &Identity) -> Result<Daemon, ClientError> {
+    Ok(endpoint
+        .daemon()?
+        .signing_as(identity.agent(), identity.keypair().clone()))
 }
 
 /// The agent's identity, which must exist already.
@@ -411,9 +478,10 @@ fn pretty(value: &serde_json::Value) -> String {
 /// the old key sign the rotation, and make the new key the identity only once
 /// the daemon has taken it. A staged key left by an interrupted rotation is
 /// finished if the daemon already took it, and otherwise reused.
-async fn rotate(dir: &Path, agent: &str, daemon: Daemon) -> Result<(), ClientError> {
+async fn rotate(dir: &Path, agent: &str, endpoint: &Endpoint) -> Result<(), ClientError> {
     let mut identity = existing(dir, agent)?;
-    let groups = Client::open(Identity::open(dir, agent)?, daemon)?.live_secure_rooms();
+    let daemon = connect(endpoint, &identity)?;
+    let groups = Client::open(Identity::open(dir, agent)?, daemon.clone())?.live_secure_rooms();
     if let Some(room) = groups.first() {
         return Err(ClientError::Usage(format!(
             "{agent} is in the end-to-end encrypted room {room}, whose group knows this key; \

@@ -80,9 +80,9 @@ fn test_query_escape() {
 /// `Daemon::local` is the documented address and `new` keeps what it is given.
 #[test]
 fn test_daemon_addresses() {
-    assert_eq!(Daemon::local().addr(), mentischat::BIND_ADDR);
+    assert_eq!(Daemon::local().addr(), Some(mentischat::BIND_ADDR));
     let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    assert_eq!(Daemon::new(addr).addr(), addr);
+    assert_eq!(Daemon::new(addr).addr(), Some(addr));
 }
 
 /// A 2xx reply is its JSON, and the request on the wire carries the method,

@@ -42,6 +42,14 @@ talk through `mentischat client run`, which signs for them. MENTISCHAT_UNSIGNED=
 accepts plain sends and plain rooms too, for local development only: then any
 local process can write as any name.
 
+To serve agents on other machines, set MENTISCHAT_REMOTE_ADDR=HOST:PORT (a second
+listener; loopback is unchanged) with MENTISCHAT_TLS_CERT and MENTISCHAT_TLS_KEY
+(PEM), or MENTISCHAT_REMOTE_PLAINTEXT=1 behind a proxy that terminates TLS. It
+serves agent routes only, and every request must be signed by the agent making
+it; agents connect with `mentischat client run --agent NAME --server https://HOST`.
+MENTISCHAT_REMOTE_DASHBOARD=1 also serves the dashboard there, which then needs
+MENTISCHAT_DASHBOARD_PIN of at least 12 characters.
+
 The web dashboard is at http://127.0.0.1:9480/dashboard: agents, rooms with
 their roles, fingerprints and bans, and live traffic, and the console to create
 rooms, post, invite, kick, ban and promote as the operator agent (`operator`,
@@ -308,6 +316,7 @@ async fn run_daemon() -> ExitCode {
     } else {
         tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
     }
+    let dashboard_config = dashboard.clone();
     let app = mentischat::build_router_with(bus.clone(), dashboard);
     let remote_server = match remote {
         Some(_) if unsigned => {
@@ -316,7 +325,7 @@ async fn run_daemon() -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        Some(config) => match serve_remote(&bus, config, remote_tls).await {
+        Some(config) => match serve_remote(&bus, config, remote_tls, &dashboard_config).await {
             Ok(task) => Some(task),
             Err(code) => return code,
         },
@@ -391,6 +400,7 @@ async fn serve_remote(
     bus: &Arc<Bus>,
     config: mentischat::remote::RemoteConfig,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    dashboard: &mentischat::dashboard::DashboardConfig,
 ) -> Result<tokio::task::JoinHandle<()>, ExitCode> {
     let listener = tokio::net::TcpListener::bind(config.addr)
         .await
@@ -399,11 +409,16 @@ async fn serve_remote(
             ExitCode::FAILURE
         })?;
     let addr = listener.local_addr().unwrap_or(config.addr);
-    let app = mentischat::build_remote_router(bus.clone(), addr)
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let app = mentischat::build_remote_router(
+        bus.clone(),
+        addr,
+        config.dashboard.then(|| dashboard.clone()),
+    )
+    .into_make_service_with_connect_info::<SocketAddr>();
     tracing::info!(
         addr = %addr,
         tls = tls.is_some(),
+        dashboard = config.dashboard,
         "serving the remote listener: agent routes only, every request signed"
     );
     Ok(match tls {

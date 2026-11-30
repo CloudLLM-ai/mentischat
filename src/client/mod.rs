@@ -26,7 +26,7 @@ pub mod identity;
 pub mod proxy;
 pub mod session;
 
-pub use http::Daemon;
+pub use http::{Daemon, Endpoint};
 pub use identity::{default_client_dir, Identity};
 pub use session::{Client, Received, UpdatePolicy};
 

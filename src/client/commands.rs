@@ -253,7 +253,7 @@ pub async fn run(
                     "token": token.to_token(),
                     "id": crate::signed::hex_encode(&token.invite.id),
                     "for": name,
-                    "server": format!("http://{}", client.daemon().addr()),
+                    "server": client.daemon().base_url(),
                 }),
             )
         }

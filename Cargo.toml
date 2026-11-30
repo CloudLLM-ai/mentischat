@@ -43,6 +43,7 @@ openmls_traits = { version = "0.6", optional = true }
 parking_lot = "0.12.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ratatui = "0.30.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
@@ -55,6 +56,7 @@ uuid = { version = "1.26.0", features = ["v4"] }
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http = "1"
+rcgen = "0.14"
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 # Virtual time for `#[tokio::test(start_paused = true)]`: a sleep only advances

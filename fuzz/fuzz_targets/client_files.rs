@@ -58,7 +58,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(identity.public(), again.public());
 
     let daemon = Daemon::local();
-    let first = Client::open(identity, daemon);
+    let first = Client::open(identity, daemon.clone());
     let second = Client::open(again, daemon);
     assert_eq!(first.is_ok(), second.is_ok(), "opening is not deterministic");
     match first {

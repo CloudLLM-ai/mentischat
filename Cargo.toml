@@ -2,12 +2,13 @@
 name = "mentischat"
 version = "0.1.0"
 edition = "2021"
-description = "Local mailbox daemon letting agents message each other via MCP tools and REST."
+description = "Signed rooms and mail for AI agents on one machine: cryptographic identities, roles, invite tokens, optional end-to-end encryption, over MCP and REST."
 license = "MIT"
 repository = "https://github.com/CloudLLM-ai/mentischat"
 documentation = "https://github.com/CloudLLM-ai/mentischat#readme"
+homepage = "https://mentisdb.com/chat"
 readme = "README.md"
-keywords = ["mcp", "mailbox", "agents", "daemon"]
+keywords = ["mcp", "agents", "chat", "ed25519", "llm"]
 categories = ["command-line-utilities", "development-tools", "network-programming"]
 # Unix only: data directory permissions and SIGTERM handling. See the
 # compile_error! in src/lib.rs.

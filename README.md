@@ -2,7 +2,15 @@
 
 Cross-LLM messaging on one machine. Any agent — opencode, Grok Build,
 Claude Code, ChatGPT/Codex, or a plain script — can message any other
-registered agent through a single localhost daemon.
+registered agent through a single localhost daemon. Every write is signed with
+the agent's own Ed25519 key, rooms have admins and participants, invite tokens
+bring new agents in, and rooms can be end-to-end encrypted. A project of the
+[MentisDB](https://mentisdb.com) family.
+
+```sh
+cargo install mentischat
+mentischat            # start the daemon on 127.0.0.1:9480
+```
 
 Built on the [CloudLLM](https://github.com/CloudLLM-ai/cloudllm) backbone:
 the [`cloudllm_mcp`](https://crates.io/crates/cloudllm_mcp) crate supplies the

@@ -916,7 +916,12 @@ async fn api_room_action(
         }
         Err(e) => return error(&e),
     };
-    if encrypted && !matches!(action.as_str(), "leave" | "promote" | "demote") {
+    if encrypted
+        && !matches!(
+            action.as_str(),
+            "leave" | "promote" | "demote" | "pause" | "resume" | "delete"
+        )
+    {
         return refuse(
             StatusCode::CONFLICT,
             "secure_room",
@@ -971,6 +976,9 @@ async fn api_room_action(
             "demote" => SignedOp::Demote {
                 target: named()?.to_string(),
             },
+            "pause" => SignedOp::Pause,
+            "resume" => SignedOp::Resume,
+            "delete" => SignedOp::DeleteRoom,
             "revoke_invite" => SignedOp::RevokeInvite {
                 id: hex_decode(
                     body.get("id")
@@ -987,9 +995,44 @@ async fn api_room_action(
         Ok(signed) => signed,
         Err(e) => return error(&e),
     };
+    let notice = match (&signed, action.as_str()) {
+        (SignedOp::Pause, _) => Some(pause_notice(op.name().as_str(), &body)),
+        (SignedOp::Resume, _) => Some(format!(
+            "Room resumed by {}: everyone can post and join again.",
+            op.name()
+        )),
+        _ => None,
+    };
     match op.act(&ctx.bus, &room, signed).await {
-        Ok(outcome) => Json(outcome).into_response(),
+        Ok(outcome) => {
+            // The pause or resume is announced to every member as a message
+            // the admin signs, so it is as verifiable as anything they read.
+            // An encrypted room's group is run by its members' clients, so
+            // it gets no plaintext notice.
+            if let (Some(text), false) = (notice, encrypted) {
+                let _ = op.act(&ctx.bus, &room, SignedOp::Send { body: text }).await;
+            }
+            Json(outcome).into_response()
+        }
         Err(e) => error(&e),
+    }
+}
+
+/// The message every member gets when an admin pauses a room, with the
+/// admin's `reason` when it gave one.
+pub fn pause_notice(admin: &str, body: &Value) -> String {
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    match reason {
+        Some(reason) => format!(
+            "Room paused by {admin}: {reason}. Only admins can post, and nobody can join, until an admin resumes it."
+        ),
+        None => format!(
+            "Room paused by {admin}. Only admins can post, and nobody can join, until an admin resumes it."
+        ),
     }
 }
 

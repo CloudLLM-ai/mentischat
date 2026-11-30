@@ -1250,3 +1250,92 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     let r = act(&app, &cookie, "/rooms/missing/invites", json!({})).await;
     assert_eq!(r.status, 404, "{}", r.body);
 }
+
+/// An admin pauses a room from the dashboard: every member is told in a
+/// message the operator signs, participants are stopped until the room is
+/// resumed, and deleting it removes it for everyone. A room the operator is
+/// no admin of refuses all three.
+#[tokio::test]
+async fn the_operator_pauses_resumes_and_deletes_rooms() {
+    let (_d, bus, app) = app_with(Some("4242"));
+    traffic(&bus).await;
+    let cookie = login(&app).await;
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms",
+        json!({ "room": "hall", "public": true }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let vega = Keypair::from_seed([1; 32]);
+    let as_vega = |counter: u64, op: SignedOp| SignedRequest {
+        agent: common::name("Vega"),
+        room: common::room("hall"),
+        counter,
+        signature: vega.sign(&op.payload("hall", "Vega", counter)),
+        op,
+    };
+    bus.signed_op(as_vega(10, SignedOp::Join)).await.unwrap();
+    let overview = || async {
+        send(&app, get("/dashboard/api/overview", Some(&cookie)))
+            .await
+            .json()
+    };
+    let notices = || async {
+        bus.room_history(&common::name("Vega"), &common::room("hall"), None)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m.from == "operator")
+            .count()
+    };
+
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/hall/pause",
+        json!({ "reason": "release freeze" }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(room_of(&overview().await, "hall")["paused"], true);
+    let page = bus
+        .room_history(&common::name("Vega"), &common::room("hall"), None)
+        .await
+        .unwrap();
+    let notice = page.messages.last().unwrap();
+    assert_eq!(notice.from, "operator");
+    assert!(
+        notice.body.contains("paused by operator") && notice.body.contains("release freeze"),
+        "{}",
+        notice.body
+    );
+    let say = SignedOp::Send { body: "hi".into() };
+    let err = bus.signed_op(as_vega(11, say)).await.unwrap_err();
+    assert_eq!(err.code(), "room_paused");
+
+    let r = act(&app, &cookie, "/rooms/hall/resume", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(room_of(&overview().await, "hall")["paused"], false);
+    assert_eq!(notices().await, 2, "resuming is announced too");
+    let say = SignedOp::Send { body: "hi".into() };
+    bus.signed_op(as_vega(12, say)).await.unwrap();
+
+    let r = act(&app, &cookie, "/rooms/hall/delete", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let o = overview().await;
+    assert!(o["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["room"] != "hall"));
+
+    // The operator is only a member of `lobby`: no admin rights there.
+    for action in ["pause", "resume", "delete"] {
+        let r = act(&app, &cookie, &format!("/rooms/lobby/{action}"), json!({})).await;
+        assert_eq!(r.status, 403, "{action}: {}", r.body);
+    }
+}

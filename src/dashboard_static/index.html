@@ -245,7 +245,17 @@ function role(r) {
 }
 function roomBadges(r) {
   return (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
-    + (r.encrypted ? '<span class="badge badge-green">encrypted</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>');
+    + (r.encrypted ? '<span class="badge badge-green">encrypted</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>')
+    + (r.paused ? ' <span class="badge badge-yellow">paused</span>' : '');
+}
+// Pause, resume and delete, for an admin of room `r` (admins only: the
+// daemon refuses anyone else).
+function roomAdminButtons(r) {
+  const n = esc(r.room);
+  return (r.paused
+    ? `<button class="btn btn-sm" data-act="roomact" data-op="resume" data-room="${n}">Resume</button>`
+    : `<button class="btn btn-sm" data-act="roomact" data-op="pause" data-room="${n}">Pause</button>`)
+    + ` <button class="btn btn-sm btn-danger" data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone.">Delete</button>`;
 }
 const lower = s => String(s || '').toLowerCase();
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
@@ -338,7 +348,7 @@ function renderRooms() {
       </form>
       <p class="muted">You create it as <span class="you">${esc(me() || 'the operator')}</span> and are its first admin. Every operation is signed with the operator's key.</p>
     </div>` + (rooms.length ? `<div class="table-wrap"><table>
-    <thead><tr><th>Room</th><th>Kind</th><th>Members</th><th>Admins</th><th>Messages</th><th>Bans</th><th>You</th></tr></thead>
+    <thead><tr><th>Room</th><th>Kind</th><th>Members</th><th>Admins</th><th>Messages</th><th>Bans</th><th>You</th><th></th></tr></thead>
     <tbody>${rooms.map(r => {
       const st = standing(r);
       return `
@@ -350,6 +360,7 @@ function renderRooms() {
         <td>${r.messages}</td>
         <td>${r.banned.length || ''}</td>
         <td>${st === 'admin' ? role('admin') : st === 'member' ? role('participant') : st === 'invited' ? '<span class="badge badge-yellow">invited</span>' : st === 'banned' ? '<span class="badge badge-red">banned</span>' : ''}</td>
+        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td>
       </tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
   $('create-room').addEventListener('submit', async ev => {
     ev.preventDefault();
@@ -404,6 +415,9 @@ function renderRoom() {
       ${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}
       ${st === 'admin' || st === 'member' ? `<button class="btn btn-sm" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
     </div>
+    ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
+    ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
+      <p class="muted">Pausing locks the room down and tells every member so; any admin can resume it. Deleting removes it for everyone.</p></div>` : ''}
     ${r.encrypted ? '<div class="notice notice-warn">This room is end-to-end encrypted. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
     ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator cannot manage it.</div>' : ''}
     <div class="two-col">
@@ -489,9 +503,9 @@ function showToken(t) {
   });
 }
 
-const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent' };
-async function roomOp(op, agent, extra) {
-  const room = state.room;
+const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent', pause: 'paused', resume: 'resumed', delete: 'deleted' };
+async function roomOp(op, agent, extra, inRoom) {
+  const room = inRoom || state.room;
   try {
     await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
     if (op !== 'send') toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
@@ -752,6 +766,20 @@ const ACTIONS = {
     ev.stopPropagation();
     if (el.dataset.confirm && !window.confirm(el.dataset.confirm)) return;
     roomOp(el.dataset.op, el.dataset.agent || null);
+  },
+  // Pause, resume or delete the room named on the button (an admin's).
+  roomact(el, ev) {
+    ev.stopPropagation();
+    if (el.dataset.confirm && !window.confirm(el.dataset.confirm)) return;
+    let extra = null;
+    if (el.dataset.op === 'pause') {
+      const reason = window.prompt('Why is #' + el.dataset.room + ' being paused? Members are told (optional).', '');
+      if (reason === null) return;
+      extra = { reason };
+    }
+    roomOp(el.dataset.op, null, extra, el.dataset.room).then(() => {
+      if (el.dataset.op === 'delete' && lower(state.room) === lower(el.dataset.room)) location.hash = 'rooms';
+    });
   },
   pause(el) { state.paused = !state.paused; el.textContent = state.paused ? '▶ Resume' : '⏸ Pause'; },
   clear() { state.feed = []; drawFeed(); },

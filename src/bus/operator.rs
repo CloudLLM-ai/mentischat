@@ -67,6 +67,8 @@ pub struct OperatorRoom {
     pub banned: Vec<Ban>,
     /// Messages the room still holds.
     pub messages: usize,
+    /// An admin paused it: only admins can speak and nobody can join.
+    pub paused: bool,
 }
 
 /// Everything the dashboard's overview shows, in one read.
@@ -168,6 +170,7 @@ impl Bus {
                         })
                         .unwrap_or_default(),
                     messages: st.log.len(),
+                    paused: signed.is_some_and(|s| s.paused),
                 })
             })
             .collect();

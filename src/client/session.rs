@@ -540,7 +540,11 @@ impl Client {
                 }
                 SignedOp::Redeem { token } => body["token"] = json!(token.to_token()),
                 SignedOp::RevokeInvite { id } => body["id"] = json!(hex_encode(id)),
-                SignedOp::Join | SignedOp::Leave => {}
+                SignedOp::Join
+                | SignedOp::Leave
+                | SignedOp::Pause
+                | SignedOp::Resume
+                | SignedOp::DeleteRoom => {}
             }
             match self.daemon.call("POST", "/signed/ops", Some(&body)).await {
                 Err(ClientError::Daemon { code, body, .. })
@@ -1162,6 +1166,54 @@ impl Client {
             expires_ms: ttl.map(|t| now_ms + t.as_millis() as u64),
         }
         .sign(keys))
+    }
+
+    /// Pause the room (admins only): until a resume only admins can post and
+    /// nobody can join. Every member is told by a message this admin signs,
+    /// with `why` when given; an end-to-end encrypted room gets no plaintext
+    /// notice.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`] (`not_an_admin`, `not_a_member`).
+    pub async fn pause_room(
+        &mut self,
+        room: &str,
+        why: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let info = self.post_op(room, SignedOp::Pause).await?;
+        if !self.is_secure(room) {
+            let admin = self.agent().to_string();
+            let text = crate::dashboard::pause_notice(&admin, &json!({ "reason": why }));
+            self.send_signed(room, &text).await?;
+        }
+        Ok(info)
+    }
+
+    /// Lift a pause (any admin), telling the members.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`] (`not_an_admin`, `not_a_member`).
+    pub async fn resume_room(&mut self, room: &str) -> Result<Value, ClientError> {
+        let info = self.post_op(room, SignedOp::Resume).await?;
+        if !self.is_secure(room) {
+            let text = format!(
+                "Room resumed by {}: everyone can post and join again.",
+                self.agent()
+            );
+            self.send_signed(room, &text).await?;
+        }
+        Ok(info)
+    }
+
+    /// Delete the room for everyone in it (admins only).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`] (`not_an_admin`, `not_a_member`).
+    pub async fn delete_room(&mut self, room: &str) -> Result<Value, ClientError> {
+        self.post_op(room, SignedOp::DeleteRoom).await
     }
 
     /// Leave a signed room that is not end-to-end encrypted.

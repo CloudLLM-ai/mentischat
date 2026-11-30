@@ -36,6 +36,13 @@ fn every_command_parses() {
         ("/unban Mallory", RoomCommand::Unban(n())),
         ("/promote Mallory", RoomCommand::Promote(n())),
         ("/demote Mallory", RoomCommand::Demote(n())),
+        ("/pause", RoomCommand::Pause(None)),
+        (
+            "/pause  release freeze, back at noon ",
+            RoomCommand::Pause(Some("release freeze, back at noon".into())),
+        ),
+        ("/resume", RoomCommand::Resume),
+        ("/delete", RoomCommand::Delete),
         ("  /BAN   Mallory  ", RoomCommand::Ban(n())),
     ];
     for (text, want) in cases {
@@ -62,6 +69,8 @@ fn malformed_commands_say_why() {
     assert!(refused("/ban").contains("needs a NAME"));
     assert!(refused("/token bad!name").contains("not a valid agent name"));
     assert!(refused("/members bob").contains("takes no name"));
+    assert!(refused("/resume now").contains("takes no name"));
+    assert!(refused("/delete it").contains("takes no name"));
     assert!(refused("/ban a b").contains("at most one name"));
     assert!(refused("/ban bad!name").contains("not a valid agent name"));
     assert!(refused("/frob").contains("not a command"));

@@ -49,7 +49,11 @@ impl Actor {
                 record["invitee"] = json!(invitee);
                 record["invitee_key"] = json!(invitee_key.to_hex());
             }
-            SignedOp::Join | SignedOp::Leave => {}
+            SignedOp::Join
+            | SignedOp::Leave
+            | SignedOp::Pause
+            | SignedOp::Resume
+            | SignedOp::DeleteRoom => {}
             SignedOp::Remove { target }
             | SignedOp::Promote { target }
             | SignedOp::Demote { target }

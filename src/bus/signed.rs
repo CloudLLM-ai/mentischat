@@ -172,6 +172,8 @@ pub(super) struct SignedState {
     pub(super) journal: Vec<OpRec>,
     /// Set when the journal outgrew its cap: the room is not saved.
     pub(super) overflow: bool,
+    /// Paused by an admin: only admins can send, and nobody can join.
+    pub(super) paused: bool,
     /// Public-room rate limits; unused in a private room.
     limits: Limits,
 }
@@ -300,6 +302,7 @@ impl SignedState {
             spent: HashSet::new(),
             journal: Vec::new(),
             overflow: false,
+            paused: false,
             limits: Limits::default(),
         }
     }
@@ -487,6 +490,11 @@ impl RoomState {
                 if signed.pins.get(name.as_str()) != Some(*key) {
                     return Err(MailErr::InvalidSignature);
                 }
+                if signed.paused && !signed.is_admin(name.as_str()) {
+                    return Err(MailErr::RoomPaused {
+                        room: room.name.to_string(),
+                    });
+                }
                 signed.check(room, **key, *counter)?;
                 if signed.public && !signed.is_admin(name.as_str()) {
                     signed.limits.check_send(**key, *now_ms)?;
@@ -527,6 +535,16 @@ impl RoomState {
                 }
             }
         }
+    }
+
+    /// `room_paused` when an admin has paused the room.
+    fn require_unpaused(&self, room: &Room) -> Result<(), MailErr> {
+        if self.signed.as_ref().is_some_and(|s| s.paused) {
+            return Err(MailErr::RoomPaused {
+                room: room.name.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// The room must be live and signed, and `agent` a member whose pinned
@@ -691,6 +709,9 @@ pub struct SignedRoomInfo {
     /// in this room. A client remembers the highest counter the daemon accepted
     /// from it; a lower answer means the room was rolled back.
     pub your_counter: Option<u64>,
+    /// An admin paused the room: only admins can speak and nobody can join.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// Most KeyPackages the daemon keeps for one agent; publishing more drops the
@@ -1013,6 +1034,12 @@ impl Bus {
             SignedOp::RevokeInvite { id } => state
                 .signed_revoke_invite(&agent, room, (key, counter), id, need()?)
                 .map(SignedOutcome::Room),
+            SignedOp::Pause | SignedOp::Resume => state
+                .signed_pause(&agent, room, (key, counter), &req.op, need()?)
+                .map(SignedOutcome::Room),
+            SignedOp::DeleteRoom => state
+                .signed_delete(&agent, room, (key, counter))
+                .map(SignedOutcome::Left),
             SignedOp::Remove { .. }
             | SignedOp::Promote { .. }
             | SignedOp::Demote { .. }
@@ -1428,6 +1455,7 @@ impl State {
         let invitee_name = Key::fold(&invitee.name);
         st.require_signed_member(&found, agent, room, key)?;
         st.require_admin(&found, agent)?;
+        st.require_unpaused(&found)?;
         if st
             .signed
             .as_ref()
@@ -1485,6 +1513,9 @@ impl State {
             let member = st.member_for(agent);
             if st.retired || st.signed.is_none() {
                 return Err(not_a_signed_room(room));
+            }
+            if !st.members.contains_key(name.as_str()) {
+                st.require_unpaused(&found)?;
             }
             if st.members.contains_key(name.as_str()) {
                 // A member picking up a Welcome (a re-add) is done with it.
@@ -1579,6 +1610,13 @@ impl State {
                 return Err(not_a_signed_room(room));
             }
             let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
+            let forged = signed
+                .token_admits(room.as_str(), token, name.as_str(), key)
+                .is_err_and(|f| f == TokenFault::Forged);
+            if !forged {
+                st.require_unpaused(&found)?;
+            }
+            let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
             match signed.token_admits(room.as_str(), token, name.as_str(), key) {
                 Ok(()) => {}
                 Err(TokenFault::Forged) => return Err(not_a_signed_room(room)),
@@ -1664,6 +1702,67 @@ impl State {
         Ok(LeaveOutcome {
             room: found.name.to_string(),
             deleted: emptied,
+        })
+    }
+
+    /// An admin pauses or resumes the room.
+    fn signed_pause(
+        &self,
+        agent: &Arc<Agent>,
+        room: &RoomName,
+        (key, counter): (PublicKey, u64),
+        op: &SignedOp,
+        entry: &OpRec,
+    ) -> Result<RoomInfo, MailErr> {
+        let found = self.signed_room(room)?;
+        let mut st = found.inner.lock();
+        st.require_signed_member(&found, agent, room, key)?;
+        st.require_admin(&found, agent)?;
+        let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+        signed.bump(&found, key, counter)?;
+        signed.paused = matches!(op, SignedOp::Pause);
+        signed.record(entry);
+        Ok(st.info(&found))
+    }
+
+    /// An admin deletes the room: every member is taken out, its messages
+    /// are given back and it leaves the maps, so the name is free again.
+    fn signed_delete(
+        &self,
+        agent: &Arc<Agent>,
+        room: &RoomName,
+        (key, counter): (PublicKey, u64),
+    ) -> Result<LeaveOutcome, MailErr> {
+        let found = self.signed_room(room)?;
+        let members: Vec<Arc<Agent>> = {
+            let mut st = found.inner.lock();
+            st.require_signed_member(&found, agent, room, key)?;
+            st.require_admin(&found, agent)?;
+            let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            signed.bump(&found, key, counter)?;
+            st.retired = true;
+            self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
+            let names: Vec<String> = st.members.keys().cloned().collect();
+            for name in &names {
+                st.members.remove(name);
+            }
+            st.invited.clear();
+            names.iter().filter_map(|n| self.agent(n, n).ok()).collect()
+        };
+        let key = Key::fold(&found.name);
+        self.rooms
+            .remove_if(key.as_str(), |r| Arc::ptr_eq(r, &found));
+        self.public_names.write().remove(key.as_str());
+        for member in members {
+            let mut gone = member.inner.lock();
+            gone.rooms.retain(|r| !Arc::ptr_eq(r, &found));
+            gone.invited_to.remove(key.as_str());
+            drop(gone);
+            member.signal.notify.notify_waiters();
+        }
+        Ok(LeaveOutcome {
+            room: found.name.to_string(),
+            deleted: true,
         })
     }
 
@@ -1823,6 +1922,7 @@ impl State {
                 .pins
                 .get(Key::fold(&agent.name).as_str())
                 .and_then(|k| signed.watermarks.get(k).copied()),
+            paused: signed.paused,
         })
     }
 }

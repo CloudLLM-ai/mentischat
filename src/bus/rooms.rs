@@ -298,6 +298,7 @@ impl RoomState {
             description: room.description.clone(),
             private: room.private,
             members: names.into_iter().map(|(_, m)| m.name.to_string()).collect(),
+            paused: self.signed.as_ref().is_some_and(|s| s.paused),
         }
     }
 }

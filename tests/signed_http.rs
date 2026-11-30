@@ -94,7 +94,11 @@ fn op_body(keys: &Keypair, agent: &str, room: &str, counter: u64, op: &SignedOp)
         }
         SignedOp::Redeem { token } => v["token"] = json!(token.to_token()),
         SignedOp::RevokeInvite { id } => v["id"] = json!(mentischat::signed::hex_encode(id)),
-        SignedOp::Join | SignedOp::Leave => {}
+        SignedOp::Join
+        | SignedOp::Leave
+        | SignedOp::Pause
+        | SignedOp::Resume
+        | SignedOp::DeleteRoom => {}
     }
     v
 }

@@ -195,6 +195,9 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
             invitee_key: public_key(params, "invitee_key")?,
         },
         OpKind::Join => SignedOp::Join,
+        OpKind::Pause => SignedOp::Pause,
+        OpKind::Resume => SignedOp::Resume,
+        OpKind::DeleteRoom => SignedOp::DeleteRoom,
         OpKind::Leave => SignedOp::Leave,
         OpKind::Remove => SignedOp::Remove {
             target: own("target")?,

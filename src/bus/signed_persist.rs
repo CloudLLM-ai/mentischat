@@ -59,7 +59,7 @@ pub(super) struct OpRec {
     /// The signature, hex.
     pub signature: String,
     /// The operation: `create`, `invite`, `join`, `leave`, `remove`,
-    /// `promote`, `demote`, `ban`, `unban`, `welcome` or `send` (a Commit); or
+    /// `promote`, `demote`, `ban`, `unban`, `pause`, `resume`, `welcome` or `send` (a Commit); or
     /// `drop`, the daemon's own unsigned record that `target` left the roster.
     pub kind: String,
     pub description: Option<String>,
@@ -125,7 +125,11 @@ impl OpRec {
                 rec.invitee = Some(invitee.clone());
                 rec.invitee_key = Some(invitee_key.to_hex());
             }
-            SignedOp::Join | SignedOp::Leave => {}
+            SignedOp::Join
+            | SignedOp::Leave
+            | SignedOp::Pause
+            | SignedOp::Resume
+            | SignedOp::DeleteRoom => {}
             SignedOp::Remove { target }
             | SignedOp::Promote { target }
             | SignedOp::Demote { target }
@@ -245,6 +249,8 @@ impl OpRec {
                 invitee_key: self.invitee_key.as_deref()?.parse().ok()?,
             },
             OpKind::Join => SignedOp::Join,
+            OpKind::Pause => SignedOp::Pause,
+            OpKind::Resume => SignedOp::Resume,
             OpKind::Leave => SignedOp::Leave,
             OpKind::Remove => SignedOp::Remove {
                 target: text(&self.target)?,
@@ -283,6 +289,7 @@ impl OpRec {
             | OpKind::Reclaim
             | OpKind::Deregister
             | OpKind::RotateKey
+            | OpKind::DeleteRoom
             | OpKind::Direct => return None,
         };
         Some((op, key, signature))
@@ -598,6 +605,14 @@ fn apply(
             }
             Ok(())
         }
+        SignedOp::Pause | SignedOp::Resume => {
+            if !pinned || !state.is_admin(name) {
+                return Err("pause or resume by a non-admin");
+            }
+            state.paused = matches!(op, SignedOp::Pause);
+            Ok(())
+        }
+        SignedOp::DeleteRoom => Err("a deleted room has no journal"),
         SignedOp::Send { body } => {
             let epoch = mls_commit_epoch(body);
             if !pinned || epoch != Some(state.epoch) || body.len() > MAX_BODY_BYTES {

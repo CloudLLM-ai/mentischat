@@ -367,6 +367,9 @@ pub struct RoomInfo {
     pub private: bool,
     /// Members, sorted by name.
     pub members: Vec<String>,
+    /// An admin paused the room: only admins can speak and nobody can join.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// One row of `list_rooms`.

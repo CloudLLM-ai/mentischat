@@ -61,6 +61,12 @@ pub enum RoomCommand {
     Promote(String),
     /// Make an admin a participant (admins).
     Demote(String),
+    /// Pause the room, with a reason members are told (admins).
+    Pause(Option<String>),
+    /// Lift a pause (admins).
+    Resume,
+    /// Delete the room for everyone (admins).
+    Delete,
     /// Leave the room.
     Leave,
 }
@@ -77,6 +83,9 @@ pub const HELP: &str = "\
 /unban NAME      admins: lift a ban
 /promote NAME    admins: make a member an admin
 /demote NAME     admins: make an admin a participant
+/pause [WHY]     admins: lock the room (only admins post, nobody joins) and tell every member
+/resume          admins: lift a pause
+/delete          admins: delete the room for everyone in it
 /leave           leave the room
 //text           send \"/text\" as a message";
 
@@ -136,6 +145,13 @@ impl RoomCommand {
         };
         let mut words = rest.split_whitespace();
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+        if verb == "pause" {
+            // The rest of the line is the reason members are told.
+            let why = rest.trim_start()[verb.len()..].trim();
+            return Ok(Parsed::Command(Self::Pause(
+                (!why.is_empty()).then(|| why.to_string()),
+            )));
+        }
         let name = words.next();
         if words.next().is_some() {
             return Err(CommandError(format!("/{verb} takes at most one name")));
@@ -164,6 +180,9 @@ impl RoomCommand {
             "members" => bare(Self::Members),
             "key" => bare(Self::Key),
             "leave" => bare(Self::Leave),
+            "resume" => bare(Self::Resume),
+            "delete" => bare(Self::Delete),
+            "pause" => Ok(Self::Pause(name.map(str::to_string))),
             "whois" => named(Self::Whois),
             "invite" => named(Self::Invite),
             "token" => match name {
@@ -247,6 +266,9 @@ pub async fn run(
         RoomCommand::Unban(name) => ("unban", client.unban(room, name).await?),
         RoomCommand::Promote(name) => ("promote", client.promote(room, name).await?),
         RoomCommand::Demote(name) => ("demote", client.demote(room, name).await?),
+        RoomCommand::Pause(why) => ("pause", client.pause_room(room, why.as_deref()).await?),
+        RoomCommand::Resume => ("resume", client.resume_room(room).await?),
+        RoomCommand::Delete => ("delete", client.delete_room(room).await?),
         RoomCommand::Leave if secure => {
             client.leave_room(room).await?;
             ("leave", json!({ "room": room, "deleted": false }))

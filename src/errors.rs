@@ -150,6 +150,12 @@ pub enum MailboxError {
         /// Why it was refused.
         reason: &'static str,
     },
+    /// The room is paused: only admins can speak and nobody can join until
+    /// an admin resumes it.
+    RoomPaused {
+        /// The room.
+        room: String,
+    },
     /// The daemon already holds [`crate::bus::MAX_ROOMS`] rooms.
     RoomsFull {
         /// How many rooms the daemon holds.
@@ -271,6 +277,7 @@ impl MailboxError {
             Self::NotAnAdmin { .. } => "not_an_admin",
             Self::Banned { .. } => "banned",
             Self::InvalidInvite { .. } => "invalid_invite",
+            Self::RoomPaused { .. } => "room_paused",
             Self::RoomsFull { .. } => "rooms_full",
             Self::TooManyRooms { .. } => "too_many_rooms",
             Self::RoomFull { .. } => "room_full",
@@ -315,7 +322,8 @@ impl MailboxError {
             Self::NotAMember { .. }
             | Self::NotAnAdmin { .. }
             | Self::Banned { .. }
-            | Self::InvalidInvite { .. } => StatusCode::FORBIDDEN,
+            | Self::InvalidInvite { .. }
+            | Self::RoomPaused { .. } => StatusCode::FORBIDDEN,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::QueueFull { .. }
             | Self::TooManyWaiters { .. }
@@ -403,7 +411,8 @@ impl MailboxError {
             Self::InvalidRoom { room }
             | Self::SignatureRequired { room }
             | Self::RoomNotFound { room }
-            | Self::RoomExists { room } => json!({ "error": self.code(), "room": room }),
+            | Self::RoomExists { room }
+            | Self::RoomPaused { room } => json!({ "error": self.code(), "room": room }),
             Self::NotAMember { agent, room }
             | Self::KeyInUse { agent, room }
             | Self::NotAnAdmin { agent, room }

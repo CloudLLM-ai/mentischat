@@ -358,6 +358,12 @@ pub enum OpKind {
     Unban,
     /// Send a message to the room.
     Send,
+    /// An admin pauses the room: only admins can speak and nobody can join.
+    Pause,
+    /// An admin lifts a pause.
+    Resume,
+    /// An admin deletes the room.
+    DeleteRoom,
     /// Hand an invited agent its MLS Welcome (end-to-end encrypted rooms).
     Welcome,
     /// Publish MLS KeyPackages for others to add this agent with.
@@ -401,6 +407,9 @@ impl OpKind {
             Self::Promote => "promote",
             Self::Demote => "demote",
             Self::Ban => "ban",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::DeleteRoom => "delete_room",
             Self::Unban => "unban",
             Self::Send => "send",
             Self::Welcome => "welcome",
@@ -435,6 +444,9 @@ impl FromStr for OpKind {
             "promote" => Self::Promote,
             "demote" => Self::Demote,
             "ban" => Self::Ban,
+            "pause" => Self::Pause,
+            "resume" => Self::Resume,
+            "delete_room" => Self::DeleteRoom,
             "unban" => Self::Unban,
             "send" => Self::Send,
             "welcome" => Self::Welcome,
@@ -520,6 +532,13 @@ pub enum SignedOp {
         /// The token presented.
         token: Box<crate::invite::SignedInvite>,
     },
+    /// An admin pauses the room: until a `resume`, only admins can send and
+    /// nobody can join, redeem or be invited.
+    Pause,
+    /// An admin lifts a pause.
+    Resume,
+    /// An admin deletes the room, for everyone in it.
+    DeleteRoom,
     /// An admin revokes the invite `id` so it can no longer be redeemed.
     RevokeInvite {
         /// The invite's id.
@@ -544,6 +563,9 @@ impl SignedOp {
             Self::Welcome { .. } => OpKind::Welcome,
             Self::Redeem { .. } => OpKind::Redeem,
             Self::RevokeInvite { .. } => OpKind::RevokeInvite,
+            Self::Pause => OpKind::Pause,
+            Self::Resume => OpKind::Resume,
+            Self::DeleteRoom => OpKind::DeleteRoom,
         }
     }
 
@@ -585,7 +607,7 @@ impl SignedOp {
                 put(&mut out, invitee.to_ascii_lowercase().as_bytes());
                 out.extend_from_slice(invitee_key.as_bytes());
             }
-            Self::Join | Self::Leave => {}
+            Self::Join | Self::Leave | Self::Pause | Self::Resume | Self::DeleteRoom => {}
             Self::Remove { target }
             | Self::Promote { target }
             | Self::Demote { target }
@@ -625,6 +647,9 @@ impl SignedOp {
             | Self::Join
             | Self::Leave
             | Self::Send { .. }
+            | Self::Pause
+            | Self::Resume
+            | Self::DeleteRoom
             | Self::Redeem { .. }
             | Self::RevokeInvite { .. } => None,
         }
@@ -634,7 +659,7 @@ impl SignedOp {
         match self {
             Self::Create { description, .. } => description.len() + 1,
             Self::Invite { invitee, .. } => invitee.len() + 36,
-            Self::Join | Self::Leave => 0,
+            Self::Join | Self::Leave | Self::Pause | Self::Resume | Self::DeleteRoom => 0,
             Self::Remove { target }
             | Self::Promote { target }
             | Self::Demote { target }

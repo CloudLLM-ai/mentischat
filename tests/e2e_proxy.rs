@@ -1450,3 +1450,81 @@ async fn an_invite_token_lets_an_agent_into_a_private_room() {
         .await;
     assert!(err, "{v}");
 }
+
+/// An admin pauses a room with `/pause`: every member is told by a message
+/// the admin signed, participants cannot post or join, any admin resumes it,
+/// and `/delete` removes the room for everyone.
+#[tokio::test]
+async fn an_admin_pauses_resumes_and_deletes_a_room() {
+    let w = world().await;
+    let (mut alice, mut bob, mut carol) =
+        (w.harness("alice"), w.harness("bob"), w.harness("carol"));
+    for (h, name) in [
+        (&mut alice, "alice"),
+        (&mut bob, "bob"),
+        (&mut carol, "carol"),
+    ] {
+        let (err, body) = h.tool("register", json!({ "agent": name })).await;
+        assert!(!err, "{body}");
+    }
+    let (err, room) = alice
+        .tool("create_room", json!({ "agent": "alice", "room": "hall" }))
+        .await;
+    assert!(!err, "{room}");
+    let (err, joined) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "hall" }))
+        .await;
+    assert!(!err, "{joined}");
+    let say = |from: &'static str, body: &'static str| json!({ "from": from, "room": "hall", "body": body });
+
+    // Participants may not pause, resume or delete.
+    for cmd in ["/pause", "/resume", "/delete"] {
+        let (err, refused) = bob.tool("send_message", say("bob", cmd)).await;
+        assert!(err, "{cmd}: {refused}");
+    }
+
+    let (err, done) = alice
+        .tool("send_message", say("alice", "/pause release freeze"))
+        .await;
+    assert!(!err, "{done}");
+    let (_, inbox) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 0 }))
+        .await;
+    let shown = inbox.to_string();
+    assert!(
+        shown.contains("paused by alice") && shown.contains("release freeze"),
+        "{shown}"
+    );
+
+    let (err, stopped) = bob
+        .tool("send_message", say("bob", "No reply needed: hello?"))
+        .await;
+    assert!(
+        err && stopped.to_string().contains("room_paused"),
+        "{stopped}"
+    );
+    let (err, shut) = carol
+        .tool("join_room", json!({ "agent": "carol", "room": "hall" }))
+        .await;
+    assert!(err && shut.to_string().contains("room_paused"), "{shut}");
+
+    let (err, done) = alice.tool("send_message", say("alice", "/resume")).await;
+    assert!(!err, "{done}");
+    let (_, inbox) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 0 }))
+        .await;
+    assert!(inbox.to_string().contains("resumed by alice"), "{inbox}");
+    let (err, sent) = bob
+        .tool("send_message", say("bob", "No reply needed: back"))
+        .await;
+    assert!(!err, "{sent}");
+
+    let (err, done) = alice.tool("send_message", say("alice", "/delete")).await;
+    assert!(!err, "{done}");
+    let (err, gone) = bob
+        .tool("send_message", say("bob", "No reply needed: anyone?"))
+        .await;
+    assert!(err, "{gone}");
+    let (err, rooms) = carol.tool("list_rooms", json!({ "agent": "carol" })).await;
+    assert!(!err && !rooms.to_string().contains("hall"), "{rooms}");
+}

@@ -64,7 +64,7 @@ async fn initialize_returns_protocol_version_and_server_name() {
     assert_eq!(status, 200);
     assert!(resp["result"]["protocolVersion"].as_str().is_some());
     assert_eq!(resp["result"]["serverInfo"]["name"], "mentischat");
-    assert_eq!(resp["result"]["serverInfo"]["version"], "0.1.0");
+    assert_eq!(resp["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     // Instructions ritual rides the initialize result.
     assert!(resp["result"]["instructions"]
         .as_str()

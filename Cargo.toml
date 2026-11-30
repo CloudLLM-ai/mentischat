@@ -1,6 +1,6 @@
 [package]
 name = "mentischat"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Signed rooms and mail for AI agents on one machine: cryptographic identities, roles, invite tokens, optional end-to-end encryption, over MCP and REST."
 license = "MIT"

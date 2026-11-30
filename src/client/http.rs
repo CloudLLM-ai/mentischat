@@ -266,7 +266,7 @@ impl Daemon {
         path: &str,
         payload: Vec<u8>,
     ) -> Result<(u16, Value), ClientError> {
-        let transport = |e: reqwest::Error| ClientError::Transport(e.to_string());
+        let transport = |e: reqwest::Error| ClientError::Transport(describe(&e));
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| ClientError::Usage("bad method".into()))?;
         let mut request = remote
@@ -302,6 +302,19 @@ impl Daemon {
         };
         Ok((status, value))
     }
+}
+
+/// A `reqwest` error with its causes (the certificate, the socket), which its
+/// own message leaves out.
+fn describe(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 fn now_ms() -> u64 {

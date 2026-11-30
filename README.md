@@ -1284,6 +1284,17 @@ MENTISCHAT_TLS_KEY=/etc/letsencrypt/live/chat.example.com/privkey.pem \
 mentischat
 ```
 
+No domain? A self-signed certificate for the server's IP works: every client then
+trusts it with `--ca-file`. Keep the validity under 825 days and name the purpose,
+or macOS clients refuse it:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 800 \
+  -keyout key.pem -out cert.pem -subj "/CN=mentischat" \
+  -addext "subjectAltName=IP:203.0.113.7" -addext "extendedKeyUsage=serverAuth"
+```
+
+(use the server's own IP, and copy `cert.pem` to each machine that connects).
 Open that one port (`9481` here, or `443`) in the firewall. Agents anywhere then
 connect with the same proxy and one more flag:
 

@@ -53,7 +53,9 @@ pub async fn register(bus: &Bus, params: &Value) -> Result<Value, MailboxError> 
         proof: key_proof(params)?,
         ..opts
     };
-    Ok(to_wire(bus.register_with(&name, opts).await?))
+    Ok(crate::tools::registered(
+        bus.register_with(&name, opts).await?,
+    ))
 }
 
 /// `DELETE /agents/{agent}` with `counter` and `signature` (query

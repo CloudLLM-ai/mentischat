@@ -792,3 +792,24 @@ async fn pulls_take_a_limit_and_bad_limits_are_invalid_limit() {
     let (s, v) = send(&mut app, req("GET", "/agents?limit=0")).await;
     assert_eq!((s, v["error"].as_str()), (400, Some("invalid_limit")));
 }
+
+#[tokio::test]
+async fn a_new_name_is_pointed_at_the_guide_and_the_guide_is_served() {
+    let (_d, mut app) = app();
+    let (_, first) = send(&mut app, post("/agents", r#"{"agent":"newbie"}"#)).await;
+    assert_eq!(first["guide"]["resource"], "mentischat://skill/core");
+    assert_eq!(first["guide"]["url"], "/skill");
+    assert!(first["guide"]["version"].as_u64().unwrap() >= 1);
+
+    let (_, again) = send(&mut app, post("/agents", r#"{"agent":"newbie"}"#)).await;
+    assert!(again.get("guide").is_none(), "only first contact is told");
+
+    let resp = app.clone().oneshot(req("GET", "/skill")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["content-type"],
+        "text/markdown; charset=utf-8"
+    );
+    let body = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    assert_eq!(&body[..], mentischat::skill::SKILL.as_bytes());
+}

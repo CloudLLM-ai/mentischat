@@ -45,3 +45,15 @@ pub fn resource() -> serde_json::Value {
         "mimeType": "text/markdown",
     })
 }
+
+/// Where a new agent finds the guide, added to the `register` reply when the
+/// name is new: the resource to read, the same text over HTTP on this
+/// server, its version, and a one-line reason to read it.
+pub fn guide() -> serde_json::Value {
+    serde_json::json!({
+        "resource": SKILL_URI,
+        "url": "/skill",
+        "version": skill_version(),
+        "note": "Read this once: it covers every tool, rooms and roles, invites, limits and errors. Use the resource if you can read MCP resources, otherwise GET the url on this server.",
+    })
+}

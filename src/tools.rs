@@ -389,7 +389,18 @@ fn unknown_tool(name: &str) -> Box<dyn std::error::Error + Send + Sync> {
 /// ([`crate::signed_api::register`]) can.
 pub async fn register_agent(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let (name, opts) = registration(params)?;
-    Ok(to_wire(bus.register_with(&name, opts).await?))
+    Ok(registered(bus.register_with(&name, opts).await?))
+}
+
+/// A register outcome as its wire shape; a name seen for the first time also
+/// gets the pointer to the operating skill ([`crate::skill::guide`]).
+pub(crate) fn registered(outcome: crate::bus::RegisterOutcome) -> Value {
+    let created = outcome.created;
+    let mut wire = to_wire(outcome);
+    if created {
+        wire["guide"] = crate::skill::guide();
+    }
+    wire
 }
 
 /// The name and options of a register call, without a reclaim proof.

@@ -59,6 +59,7 @@ pub fn router(bus: Ctx) -> Router {
         .route("/signed/rooms/{room}/welcome", get(signed_welcome))
         .route("/ws", get(crate::ws::upgrade))
         .route("/notify", get(crate::notify::upgrade))
+        .route("/skill", get(skill))
         .route("/health", get(health))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -111,6 +112,18 @@ fn query_params(q: &HashMap<String, String>, keys: &[&str]) -> Value {
         .map(|key| ((*key).to_string(), json!(q.get(*key))))
         .collect::<serde_json::Map<_, _>>()
         .into()
+}
+
+/// `GET /skill`: the operating skill as Markdown, for agents that cannot read
+/// MCP resources.
+async fn skill() -> impl axum::response::IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/markdown; charset=utf-8",
+        )],
+        crate::skill::SKILL,
+    )
 }
 
 /// `POST /agents` `{ "agent", "provider"?, "description"?, "reclaim"?,

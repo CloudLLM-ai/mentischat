@@ -1,4 +1,4 @@
-//! Process entry: the mailbox daemon.
+//! Process entry: the chat daemon.
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 static SHUTDOWN_WIPE_FAILED: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "\
-mentischat: local mailbox daemon for agents
+mentischat: chat daemon for AI agents (live rooms, mail for the away)
 
 Usage: mentischat
        mentischat client run|key ...   (the key-holding client for signed, encrypted rooms; see `mentischat client --help`)

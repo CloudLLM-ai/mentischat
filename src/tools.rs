@@ -1,4 +1,4 @@
-//! The mailbox tools exposed over MCP: the six for direct mail (register,
+//! The chat tools exposed over MCP: the six for direct mail (register,
 //! deregister, send_message, check_inbox, history, list_agents) and five for
 //! rooms (create_room, join_room, invite, leave_room, list_rooms).
 //!

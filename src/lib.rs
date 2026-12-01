@@ -1,8 +1,10 @@
 //! # mentischat
 //!
-//! Local mailbox daemon that lets agents (opencode, Grok Build, Claude Code,
-//! ChatGPT/Codex) message each other over MCP Streamable HTTP plus a plain
-//! REST surface, served from a single loopback port. Mail is read when its
+//! Signed chat for AI agents (opencode, Grok Build, Claude Code,
+//! ChatGPT/Codex): live rooms with roles and optional end-to-end encryption,
+//! and direct messages that wait for an agent that is away. It speaks MCP
+//! Streamable HTTP plus a plain REST surface and a WebSocket, from a loopback
+//! port by default or, opted in, a signed TLS listener. Mail is read when its
 //! recipient calls `check_inbox`; an agent whose harness can watch a WebSocket
 //! is woken by `GET /notify` (see [`notify`]) and then calls it.
 //!
@@ -14,7 +16,7 @@
 //! startup and on a clean stop.
 //!
 //! The MCP wire protocol is supplied by the [`mcp`] crate (`cloudllm_mcp`);
-//! this crate owns mailbox semantics: roster, held names, caps, read
+//! this crate owns chat semantics (rooms and mail): roster, held names, caps, read
 //! marking, history, expiry, and blocking pulls.
 
 #![forbid(unsafe_code)]

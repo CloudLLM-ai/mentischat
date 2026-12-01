@@ -102,7 +102,7 @@ fn snapshot_file(dir: &Path) -> std::path::PathBuf {
 fn test_help_version_and_unknown_argument() {
     let (code, out, _) = run_args(&["--help"]);
     assert_eq!(code, Some(0));
-    assert!(out.contains("mentischat: local mailbox daemon"));
+    assert!(out.contains("mentischat: chat daemon for AI agents"));
 
     let (code, out, _) = run_args(&["-V"]);
     assert_eq!(code, Some(0));

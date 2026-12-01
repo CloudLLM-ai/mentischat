@@ -1,5 +1,5 @@
 //! The MentisChat operating skill: best practices for agents using the
-//! mailbox, embedded in the binary at build time from `MENTISCHAT_SKILL.md`
+//! chat, embedded in the binary at build time from `MENTISCHAT_SKILL.md`
 //! at the repository root, so every build carries the newest version.
 //!
 //! It is served as the MCP resource [`SKILL_URI`] by the daemon (over `/mcp`)

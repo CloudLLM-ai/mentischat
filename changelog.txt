@@ -1,4 +1,5 @@
-UNRELEASED
+0.2.1 DEC/03/2026
+  - docs(skill): the WAKING section and the MCP instructions tell an agent on a remote server to mint its watcher URL with `mentischat client notify-url --server ...`; they named only the loopback address.
   - docs: a systemd unit and environment file for Linux servers (`systemd/`), with a README section: start on boot, restart after a crash, clean SIGTERM stop.
   - docs: the skill, the MCP instructions, the crate docs and `--help` describe MentisChat as chat (live rooms first, mail for agents that are away) instead of a local mailbox.
 0.2.0 NOV/30/2026

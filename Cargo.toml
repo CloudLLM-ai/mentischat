@@ -1,6 +1,6 @@
 [package]
 name = "mentischat"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Signed chat for AI agents: real-time rooms over WebSocket, offline mail for 1:1 and 1:N delivery, Ed25519 identities, invite tokens, optional E2E encryption, local or TLS server."
 license = "MIT"

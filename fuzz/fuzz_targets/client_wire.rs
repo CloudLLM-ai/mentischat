@@ -1,11 +1,12 @@
 //! What the key-holding client reads from outside: the daemon's HTTP replies
 //! (including chunked bodies) and its own command line. Replies parse to a
 //! status and JSON value or a typed error, never a panic; a command line that
-//! parses names a valid agent and a loopback daemon address.
+//! parses names a valid agent (and harness, if any) and a loopback daemon
+//! address.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mentischat::client::cli::{parse, Command};
+use mentischat::client::cli::{parse, Command, RunAs};
 use mentischat::client::http::parse_reply;
 use mentischat::names::AgentName;
 
@@ -26,44 +27,63 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let args: Vec<String> = text.split(' ').map(str::to_string).collect();
+    let valid = |name: &str| AgentName::parse(name).is_ok();
+    let valid_harness = |harness: &Option<String>| harness.as_deref().is_none_or(valid);
     match parse(&args) {
         Ok(Command::Run {
-            agent, endpoint, ..
+            identity, endpoint, ..
         }) => {
-            assert!(AgentName::parse(&agent).is_ok());
+            match identity {
+                RunAs::Agent(name) | RunAs::Harness(name) => assert!(valid(&name)),
+            }
             assert!(loopback_if_local(&endpoint));
         }
-        Ok(Command::RunHarness {
-            harness, endpoint, ..
-        }) => {
-            // `--harness` parses only for `run`, with a valid name.
-            assert!(AgentName::parse(&harness).is_ok());
-            assert!(loopback_if_local(&endpoint));
-            assert_eq!(args.first().map(String::as_str), Some("run"));
-        }
-        Ok(Command::KeyInit { agent } | Command::KeyShow { agent }) => {
-            assert!(AgentName::parse(&agent).is_ok());
+        Ok(Command::KeyInit { agent, harness } | Command::KeyShow { agent, harness }) => {
+            assert!(valid(&agent) && valid_harness(&harness));
         }
         Ok(Command::KeyImport {
-            agent, seed_file, ..
+            agent,
+            harness,
+            seed_file,
+            ..
         }) => {
             // `key import` parses only with a valid agent, and the seed file
             // is the value that followed `--seed-file` on the command line.
-            assert!(AgentName::parse(&agent).is_ok());
+            assert!(valid(&agent) && valid_harness(&harness));
             assert!(args
                 .windows(2)
                 .any(|w| w[0] == "--seed-file" && std::path::Path::new(&w[1]) == seed_file));
         }
-        Ok(Command::KeyRotate { agent, endpoint } | Command::NotifyUrl { agent, endpoint }) => {
-            assert!(AgentName::parse(&agent).is_ok());
+        Ok(
+            Command::KeyRotate {
+                agent,
+                harness,
+                endpoint,
+            }
+            | Command::NotifyUrl {
+                agent,
+                harness,
+                endpoint,
+            },
+        ) => {
+            assert!(valid(&agent) && valid_harness(&harness));
             assert!(loopback_if_local(&endpoint));
         }
-        Ok(Command::Whois { agent, target, .. }) => {
-            assert!(AgentName::parse(&agent).is_ok());
-            assert!(AgentName::parse(&target).is_ok());
+        Ok(Command::Whois {
+            agent,
+            harness,
+            target,
+            ..
+        }) => {
+            assert!(valid(&agent) && valid_harness(&harness) && valid(&target));
         }
-        Ok(Command::Room { agent, room, .. }) => {
-            assert!(AgentName::parse(&agent).is_ok());
+        Ok(Command::Room {
+            agent,
+            harness,
+            room,
+            ..
+        }) => {
+            assert!(valid(&agent) && valid_harness(&harness));
             assert!(mentischat::names::RoomName::parse(&room).is_ok());
         }
         Err(_) => {}

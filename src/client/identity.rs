@@ -8,7 +8,11 @@
 //! <dir>/<agent>/identity.key   64 hex digits: the 32-byte Ed25519 seed, 0600
 //! <dir>/<agent>/state.json     MLS storage and the room plaintext log, 0600
 //! <dir>/<agent>/session.lock   held by the session using the agent, 0600
+//! <dir>/.harness/<harness>/<agent>/...   the same files, for a harness's agents
 //! ```
+//!
+//! A harness's agents live in [`harness_dir`]. Its `.harness` folder starts
+//! with a dot, which no agent name does, so it never meets an agent's folder.
 //!
 //! The directory is `0700`. Files are written to a temporary name with
 //! `0600` and renamed over the old one, so a crash never leaves a half-written
@@ -38,6 +42,78 @@ pub fn default_client_dir() -> Result<PathBuf, ClientError> {
             .map(|h| PathBuf::from(h).join(".cloudllm/mentischat/client"))
             .ok_or_else(|| ClientError::Storage("HOME is not set".into())),
     }
+}
+
+/// The folder under a client directory that holds the harnesses' key
+/// folders. No agent name starts with a dot, so no agent's folder is this one.
+pub const HARNESS_FOLDER: &str = ".harness";
+
+/// The key folder of `harness` under the client directory `client_dir`:
+/// `<client_dir>/.harness/<harness>`, lowercased like agent folders. It holds
+/// one folder per agent, laid out as the client directory's own.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::harness_dir;
+/// use std::path::Path;
+///
+/// assert_eq!(
+///     harness_dir(Path::new("/keys"), "Claude_Code"),
+///     Path::new("/keys/.harness/claude_code")
+/// );
+/// ```
+pub fn harness_dir(client_dir: &Path, harness: &str) -> PathBuf {
+    client_dir
+        .join(HARNESS_FOLDER)
+        .join(harness.to_ascii_lowercase())
+}
+
+/// Whether `agent` has a key under `client_dir`.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::{has_identity, Identity};
+///
+/// let dir = tempfile::tempdir()?;
+/// assert!(!has_identity(dir.path(), "Vega"));
+/// Identity::open(dir.path(), "Vega")?;
+/// assert!(has_identity(dir.path(), "vega"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn has_identity(client_dir: &Path, agent: &str) -> bool {
+    client_dir
+        .join(agent.to_ascii_lowercase())
+        .join("identity.key")
+        .exists()
+}
+
+/// The harnesses under `client_dir` that hold a key for `agent`, by folder
+/// name, sorted.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::{harness_dir, harnesses_holding, Identity};
+///
+/// let dir = tempfile::tempdir()?;
+/// Identity::open(&harness_dir(dir.path(), "grok"), "Vega")?;
+/// assert_eq!(harnesses_holding(dir.path(), "Vega"), ["grok"]);
+/// assert!(harnesses_holding(dir.path(), "Orion").is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn harnesses_holding(client_dir: &Path, agent: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(client_dir.join(HARNESS_FOLDER)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .flatten()
+        .filter(|e| has_identity(&e.path(), agent))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    found
 }
 
 /// One agent's signing identity, loaded from or created in its key file.

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mentischat::bus::Bus;
-use mentischat::client::cli::{describe_key, parse, Command};
+use mentischat::client::cli::{describe_key, parse, Command, RunAs};
 use mentischat::client::{proxy, Client, Daemon, Identity};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -41,17 +41,23 @@ impl Harness {
         }
     }
 
-    /// A proxy with no agent yet, keeping its keys under `dir`.
-    fn spawn_unbound(dir: std::path::PathBuf, daemon: Daemon) -> Self {
+    /// A proxy with no agent yet for `harness`, keeping its keys in the
+    /// harness's folder under the client directory `clients`.
+    fn spawn_unbound(clients: &std::path::Path, harness: &str, daemon: Daemon) -> Self {
         let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
         let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
-        tokio::spawn(proxy::serve_unbound(
-            dir,
-            daemon,
-            Default::default(),
-            BufReader::new(proxy_in),
-            proxy_out,
-        ));
+        let (clients, harness) = (clients.to_path_buf(), harness.to_string());
+        tokio::spawn(async move {
+            proxy::serve_unbound(
+                &clients,
+                &harness,
+                daemon,
+                Default::default(),
+                BufReader::new(proxy_in),
+                proxy_out,
+            )
+            .await
+        });
         Self {
             writer: to_proxy,
             reader: BufReader::new(from_proxy),
@@ -139,10 +145,7 @@ impl World {
 
     /// An unbound proxy for `harness`, with that harness's own key folder.
     fn unbound(&self, harness: &str) -> Harness {
-        Harness::spawn_unbound(
-            self.clients.join("harness").join(harness),
-            self.daemon.clone(),
-        )
+        Harness::spawn_unbound(&self.clients, harness, self.daemon.clone())
     }
 
     /// A proxy for `agent` talking to `daemon` (not necessarily this world's).
@@ -564,7 +567,7 @@ fn the_command_line_parses_and_describes_keys() {
             "127.0.0.1:1234"
         ])),
         Ok(Command::Run {
-            agent: "Vega".into(),
+            identity: RunAs::Agent("Vega".into()),
             endpoint: mentischat::client::Endpoint::Local("127.0.0.1:1234".parse().unwrap()),
             update: mentischat::client::UpdatePolicy::default(),
         })
@@ -591,7 +594,8 @@ fn the_command_line_parses_and_describes_keys() {
     assert_eq!(
         parse(&args(&["key", "init", "--agent", "Vega"])),
         Ok(Command::KeyInit {
-            agent: "Vega".into()
+            agent: "Vega".into(),
+            harness: None,
         })
     );
     for bad in [
@@ -1741,7 +1745,7 @@ async fn an_unbound_proxy_takes_the_name_the_agent_registers() {
     let (err, v) = red.tool("register", json!({ "agent": "Red" })).await;
     assert!(!err, "{v}");
     assert_eq!(v["secure"], true, "{v}");
-    let key = w.clients.join("harness/claude_code/red/identity.key");
+    let key = w.clients.join(".harness/claude_code/red/identity.key");
     assert!(key.exists());
 
     let mut vega = w.harness("vega");
@@ -1866,7 +1870,7 @@ async fn a_session_switches_names_only_after_deregistering() {
     assert!(err, "invalid name: {v}");
     let (err, v) = s.tool("register", json!({ "agent": "vega" })).await;
     assert!(err && v["error"] == "name_taken", "{v}");
-    let harness_dir = w.clients.join("harness/claude_code");
+    let harness_dir = mentischat::client::harness_dir(&w.clients, "claude_code");
     let folders: Vec<String> = std::fs::read_dir(&harness_dir)
         .map(|d| {
             d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1921,7 +1925,8 @@ async fn an_unbound_proxy_registers_and_signs_on_a_remote_server() {
     let r = remote_world().await;
     let unbound = |harness: &str| {
         Harness::spawn_unbound(
-            r.world.clients.join("harness").join(harness),
+            &r.world.clients,
+            harness,
             Daemon::remote(&r.url, Some(&r.ca)).unwrap(),
         )
     };
@@ -1950,12 +1955,14 @@ async fn an_unbound_proxy_registers_and_signs_on_a_remote_server() {
     assert_eq!(inbox["messages"][0]["verified"], true, "{inbox}");
 }
 
-/// `run --harness NAME` parses to a proxy for that harness, alone or with
-/// an endpoint; it is refused with `--agent`, on other commands, and with an
-/// invalid name. The harness's key folder is under `harness/`, lowercased.
+/// `run --harness NAME` parses to a proxy for that harness, and every other
+/// command takes `--harness` beside `--agent`. `run` refuses both together
+/// and needs one; the others need `--agent`. The harness's key folder is
+/// under `.harness/`, lowercased, where no agent's folder can be.
 #[test]
 fn the_command_line_runs_a_harness() {
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let local = mentischat::client::Endpoint::Local("127.0.0.1:1234".parse().unwrap());
     assert_eq!(
         parse(&args(&[
             "run",
@@ -1964,32 +1971,87 @@ fn the_command_line_runs_a_harness() {
             "--addr",
             "127.0.0.1:1234"
         ])),
-        Ok(Command::RunHarness {
-            harness: "claude_code".into(),
-            endpoint: mentischat::client::Endpoint::Local("127.0.0.1:1234".parse().unwrap()),
+        Ok(Command::Run {
+            identity: RunAs::Harness("claude_code".into()),
+            endpoint: local.clone(),
             update: mentischat::client::UpdatePolicy::default(),
         })
     );
+    let grok = Some("grok".to_string());
+    let with = |a: &[&str]| {
+        let mut a = args(a);
+        a.extend(args(&[
+            "--harness",
+            "grok",
+            "--agent",
+            "Red",
+            "--addr",
+            "127.0.0.1:1234",
+        ]));
+        parse(&a)
+    };
+    assert_eq!(
+        with(&["key", "show"]),
+        Ok(Command::KeyShow {
+            agent: "Red".into(),
+            harness: grok.clone()
+        })
+    );
+    assert_eq!(
+        with(&["key", "init"]),
+        Ok(Command::KeyInit {
+            agent: "Red".into(),
+            harness: grok.clone()
+        })
+    );
+    assert_eq!(
+        with(&["key", "rotate"]),
+        Ok(Command::KeyRotate {
+            agent: "Red".into(),
+            harness: grok.clone(),
+            endpoint: local.clone()
+        })
+    );
+    assert_eq!(
+        with(&["notify-url"]),
+        Ok(Command::NotifyUrl {
+            agent: "Red".into(),
+            harness: grok.clone(),
+            endpoint: local.clone()
+        })
+    );
+    assert!(matches!(
+        with(&["whois", "Vega"]),
+        Ok(Command::Whois { ref harness, ref target, .. }) if *harness == grok && target == "Vega"
+    ));
+    assert!(matches!(
+        with(&["room", "members", "lobby"]),
+        Ok(Command::Room { ref harness, .. }) if *harness == grok
+    ));
     let refused = |a: &[&str], why: &str| {
         let got = parse(&args(a));
-        assert!(
-            matches!(&got, Err(e) if e.0.contains(why)),
-            "{a:?}: {got:?}"
-        );
+        assert!(matches!(&got, Err(e) if e.0 == why), "{a:?}: {got:?}");
     };
-    refused(&["run", "--harness", "grok", "--agent", "Red"], "exclusive");
     refused(
-        &["key", "show", "--harness", "grok", "--agent", "Red"],
-        "--harness is for run",
+        &["run", "--harness", "grok", "--agent", "Red"],
+        "run takes --agent or --harness, not both",
     );
     refused(
         &["whois", "Red", "--harness", "grok"],
-        "--harness is for run",
+        "--agent is required",
     );
-    refused(&["run", "--harness", "no spaces"], "not a valid name");
-    refused(&["run"], "--agent is required");
+    refused(&["key", "show", "--harness", "grok"], "--agent is required");
+    refused(
+        &["run", "--harness", "no spaces"],
+        "--harness is not a valid name",
+    );
+    refused(
+        &["key", "show", "--harness", "a/b", "--agent", "Red"],
+        "--harness is not a valid name",
+    );
+    refused(&["run"], "--agent or --harness is required");
     assert_eq!(
-        mentischat::client::cli::harness_dir(std::path::Path::new("/k"), "Grok"),
-        std::path::Path::new("/k/harness/grok")
+        mentischat::client::harness_dir(std::path::Path::new("/k"), "Grok"),
+        std::path::Path::new("/k/.harness/grok")
     );
 }

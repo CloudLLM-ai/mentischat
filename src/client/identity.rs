@@ -7,6 +7,7 @@
 //! ```text
 //! <dir>/<agent>/identity.key   64 hex digits: the 32-byte Ed25519 seed, 0600
 //! <dir>/<agent>/state.json     MLS storage and the room plaintext log, 0600
+//! <dir>/<agent>/session.lock   held by the session using the agent, 0600
 //! ```
 //!
 //! The directory is `0700`. Files are written to a temporary name with
@@ -85,6 +86,42 @@ impl Identity {
             seed,
             dir,
         })
+    }
+
+    /// Lock `agent`'s folder under `client_dir` for this session, then load or
+    /// create its identity as [`open`](Self::open) does.
+    ///
+    /// The lock comes first, so two sessions starting at once cannot both
+    /// create a key for the same agent. It is held until the returned
+    /// [`SessionLock`] is dropped, or the process ends.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InUse`] when another session holds the folder, and
+    /// [`ClientError::Storage`] as for [`open`](Self::open) or when the lock
+    /// file cannot be opened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::client::{ClientError, Identity};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let (identity, lock) = Identity::open_locked(dir.path(), "Vega")?;
+    /// assert!(matches!(
+    ///     Identity::open_locked(dir.path(), "vega"),
+    ///     Err(ClientError::InUse { .. })
+    /// ));
+    /// drop(lock);
+    /// let (again, _lock) = Identity::open_locked(dir.path(), "Vega")?;
+    /// assert_eq!(again.public(), identity.public());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_locked(client_dir: &Path, agent: &str) -> Result<(Self, SessionLock), ClientError> {
+        let dir = client_dir.join(agent.to_ascii_lowercase());
+        make_private_dir(&dir)?;
+        let lock = SessionLock::take(&dir, agent)?;
+        Ok((Self::open(client_dir, agent)?, lock))
     }
 
     /// Adopt an existing Ed25519 key as `agent`'s identity under `client_dir`,
@@ -245,6 +282,35 @@ impl Identity {
     /// The directory holding this agent's files.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+/// An exclusive hold on one agent's folder for the life of a session, taken
+/// by [`Identity::open_locked`]. Dropping it releases the folder; so does the
+/// process ending, however it ends.
+#[derive(Debug)]
+pub struct SessionLock {
+    _file: fs::File,
+}
+
+impl SessionLock {
+    fn take(dir: &Path, agent: &str) -> Result<Self, ClientError> {
+        let path = dir.join("session.lock");
+        let io = |e: std::io::Error| ClientError::Storage(format!("{}: {e}", path.display()));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(ClientError::InUse {
+                agent: agent.to_string(),
+            }),
+            Err(fs::TryLockError::Error(e)) => Err(io(e)),
+        }
     }
 }
 

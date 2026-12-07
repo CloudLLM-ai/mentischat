@@ -27,7 +27,7 @@ pub mod proxy;
 pub mod session;
 
 pub use http::{Daemon, Endpoint};
-pub use identity::{default_client_dir, Identity};
+pub use identity::{default_client_dir, Identity, SessionLock};
 pub use session::{Client, Received, UpdatePolicy};
 
 /// Why a client operation failed.
@@ -67,6 +67,12 @@ pub enum ClientError {
     Mls(String),
     /// Key or state files could not be read, written or parsed.
     Storage(String),
+    /// Another session on this machine holds the agent's folder (see
+    /// [`Identity::open_locked`]).
+    InUse {
+        /// The agent whose folder is held.
+        agent: String,
+    },
     /// A precondition of the operation does not hold (not a secure room, not
     /// an admin, a peer whose identity does not match).
     Usage(String),
@@ -99,6 +105,7 @@ impl fmt::Display for ClientError {
             }
             Self::Mls(m) => write!(f, "mls: {m}"),
             Self::Storage(m) => write!(f, "storage: {m}"),
+            Self::InUse { agent } => write!(f, "another session is using {agent}"),
             Self::Usage(m) => f.write_str(m),
         }
     }

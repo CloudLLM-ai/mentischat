@@ -342,12 +342,13 @@ fn a_staged_rotation_is_kept_finished_or_abandoned() {
 /// One session at a time holds an agent's folder: a second `open_locked`
 /// for the same agent, in any case, is refused `InUse` until the first lock
 /// is dropped, and the identity it then loads is the same key. The lock file
-/// is private like the key.
+/// is private like the key, and the lock says which session created the key.
 #[test]
 fn a_locked_identity_refuses_a_second_session_until_released() {
     let root = tempfile::tempdir().expect("tempdir");
     let (first, lock) = Identity::open_locked(root.path(), "Red").expect("first");
     assert_eq!(mode(&root.path().join("red").join("session.lock")), 0o600);
+    assert!(lock.created_key(), "the first session made the key");
 
     let refused = Identity::open_locked(root.path(), "RED");
     assert!(
@@ -358,8 +359,9 @@ fn a_locked_identity_refuses_a_second_session_until_released() {
     assert!(other.is_ok(), "another agent's folder is free: {other:?}");
 
     drop(lock);
-    let (again, _lock) = Identity::open_locked(root.path(), "red").expect("after release");
+    let (again, lock) = Identity::open_locked(root.path(), "red").expect("after release");
     assert_eq!(again.public(), first.public());
+    assert!(!lock.created_key(), "the next session loaded it");
 }
 
 /// A lock file that cannot be opened is a storage error naming the file, not

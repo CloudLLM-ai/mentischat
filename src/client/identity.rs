@@ -169,7 +169,8 @@ impl Identity {
     ///
     /// The lock comes first, so two sessions starting at once cannot both
     /// create a key for the same agent. It is held until the returned
-    /// [`SessionLock`] is dropped, or the process ends.
+    /// [`SessionLock`] is dropped, or the process ends, and records whether
+    /// this call created the key ([`SessionLock::created_key`]).
     ///
     /// # Errors
     ///
@@ -196,7 +197,8 @@ impl Identity {
     pub fn open_locked(client_dir: &Path, agent: &str) -> Result<(Self, SessionLock), ClientError> {
         let dir = client_dir.join(agent.to_ascii_lowercase());
         make_private_dir(&dir)?;
-        let lock = SessionLock::take(&dir, agent)?;
+        let mut lock = SessionLock::take(&dir, agent)?;
+        lock.created = !has_identity(client_dir, agent);
         Ok((Self::open(client_dir, agent)?, lock))
     }
 
@@ -367,9 +369,16 @@ impl Identity {
 #[derive(Debug)]
 pub struct SessionLock {
     _file: fs::File,
+    created: bool,
 }
 
 impl SessionLock {
+    /// Whether [`Identity::open_locked`] created the agent's key, under this
+    /// lock, rather than loading one that existed.
+    pub fn created_key(&self) -> bool {
+        self.created
+    }
+
     fn take(dir: &Path, agent: &str) -> Result<Self, ClientError> {
         let path = dir.join("session.lock");
         let io = |e: std::io::Error| ClientError::Storage(format!("{}: {e}", path.display()));
@@ -381,7 +390,10 @@ impl SessionLock {
             .open(&path)
             .map_err(io)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self {
+                _file: file,
+                created: false,
+            }),
             Err(fs::TryLockError::WouldBlock) => Err(ClientError::InUse {
                 agent: agent.to_string(),
             }),

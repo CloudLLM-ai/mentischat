@@ -273,7 +273,9 @@ async fn call_unbound(home: &Unbound, tool: &str, args: &Value) -> (Option<Sessi
 /// key, and register as today. On success the proxy is bound to the name; on
 /// failure the lock is released and the proxy stays unbound, so the agent can
 /// try another name. A missing or invalid name goes to the daemon unchanged,
-/// which refuses it, so no folder is made for it.
+/// which refuses it, so no folder is made for it; a folder made here for a
+/// name the daemon then refuses is removed, so a refused name leaves no key
+/// behind.
 ///
 /// A name still on the roster (`name_taken`, reason `registered`) after an
 /// earlier session of this harness ended is taken back with a signed
@@ -289,13 +291,23 @@ async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
         Ok(opened) => opened,
         Err(e) => return (None, failure(&e)),
     };
+    let folder = identity.dir().to_path_buf();
+    let fresh = lock.created_key();
+    let refused = |result: Value| {
+        if fresh {
+            // Still under the lock, so no other session of the harness is
+            // using the folder; the lock goes with it.
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+        (None, result)
+    };
     let daemon = home
         .daemon
         .clone()
         .signing_as(identity.agent(), identity.keypair().clone());
     let mut client = match Client::open(identity, daemon.clone()) {
         Ok(client) => client,
-        Err(e) => return (None, failure(&e)),
+        Err(e) => return refused(failure(&e)),
     };
     let mut result = register(&mut client, daemon.clone(), args).await;
     if still_registered(&result) && !wants_reclaim(args) {
@@ -307,7 +319,8 @@ async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
         }
     }
     if result["isError"] == true {
-        return (None, result);
+        drop(client);
+        return refused(result);
     }
     let claim = Some(Claim {
         _lock: lock,

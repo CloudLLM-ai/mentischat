@@ -337,3 +337,47 @@ fn a_staged_rotation_is_kept_finished_or_abandoned() {
     assert!(!staged.exists());
     assert_eq!(Identity::open(dir.path(), "Vega").unwrap().public(), want);
 }
+
+/// One session at a time holds an agent's folder: a second `open_locked`
+/// for the same agent, in any case, is refused `InUse` until the first lock
+/// is dropped, and the identity it then loads is the same key. The lock file
+/// is private like the key.
+#[test]
+fn a_locked_identity_refuses_a_second_session_until_released() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (first, lock) = Identity::open_locked(root.path(), "Red").expect("first");
+    assert_eq!(mode(&root.path().join("red").join("session.lock")), 0o600);
+
+    let refused = Identity::open_locked(root.path(), "RED");
+    assert!(
+        matches!(&refused, Err(ClientError::InUse { agent }) if agent == "RED"),
+        "{refused:?}"
+    );
+    let other = Identity::open_locked(root.path(), "Vega");
+    assert!(other.is_ok(), "another agent's folder is free: {other:?}");
+
+    drop(lock);
+    let (again, _lock) = Identity::open_locked(root.path(), "red").expect("after release");
+    assert_eq!(again.public(), first.public());
+}
+
+/// A lock file that cannot be opened is a storage error naming the file, not
+/// a session conflict.
+#[test]
+fn an_unopenable_lock_file_is_a_storage_error() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("red").join("session.lock")).expect("dir");
+    let err = Identity::open_locked(root.path(), "Red").expect_err("a directory is not a lock");
+    assert!(
+        matches!(&err, ClientError::Storage(m) if m.contains("session.lock")),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string().split(':').next(), Some("storage"));
+    assert_eq!(
+        ClientError::InUse {
+            agent: "Red".into()
+        }
+        .to_string(),
+        "another session is using Red"
+    );
+}

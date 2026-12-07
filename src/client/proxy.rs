@@ -26,12 +26,24 @@
 //! signature or ciphertext, and has no tool that returns one. The proxy signs
 //! only as its own agent: a write naming another `from` or `agent` is refused.
 //! Reads and `list_*` calls go to the daemon unchanged.
+//!
+//! A proxy started with [`serve_unbound`] (`mentischat client run --harness
+//! NAME`) has no agent yet: the agent picks its name with `register`, and the
+//! proxy then loads or creates that name's key in the harness's folder and
+//! signs as it. Until then only `register`, `list_agents` and `list_rooms`
+//! work; every other tool answers `register_first`. One session at a time
+//! holds a name ([`Identity::open_locked`]); another asking for it gets
+//! `name_in_use`. After a `deregister` of its name the proxy has no agent
+//! again, and the agent can register another name.
+
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::commands::{self, Parsed, RoomCommand};
-use super::{Client, ClientError, Daemon, UpdatePolicy};
+use super::{Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
+use crate::names::AgentName;
 use crate::signed::Envelope;
 
 /// How often a client that fell behind asks an admin to re-add it.
@@ -44,6 +56,9 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// What the proxy tells the harness about itself.
 const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys and signs everything you send, so nobody can write as you. Use the tools as usual. Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
+
+/// What an unbound proxy ([`serve_unbound`]) adds to its instructions.
+const UNBOUND_INSTRUCTIONS: &str = "This client starts with no agent name. Call register with the name you want before anything else; the client then keeps a key for that name and signs as it for the rest of the session. If register fails name_in_use, another session is using that name: pick another. To change names, deregister your name first (that deletes mail waiting for it and gives the name up); to keep a name for later, end the session instead.";
 
 /// Serve MCP over `input`/`output` (newline-delimited JSON-RPC, as the MCP
 /// stdio transport specifies) until `input` ends.
@@ -63,8 +78,85 @@ const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local clien
 /// Only I/O failures on `input` or `output`; a failing call is a JSON-RPC or
 /// `isError` reply, not an error here.
 pub async fn serve(
-    mut client: Client,
+    client: Client,
     daemon: Daemon,
+    policy: UpdatePolicy,
+    input: impl AsyncBufRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let session = Session::Bound(Box::new(Bound {
+        client,
+        daemon,
+        claim: None,
+    }));
+    run(session, policy, input, output).await
+}
+
+/// Serve MCP as [`serve`] does, for an agent not chosen yet: the agent's
+/// `register` picks its name, and the proxy then opens that name's identity
+/// under `client_dir` (one harness's key folder) and signs as it.
+///
+/// `daemon` is the daemon to talk to, unsigned; the proxy signs as the agent
+/// once it has one. See the [module documentation](self) for what works
+/// before `register` and how a `deregister` frees the session for another
+/// name.
+///
+/// # Errors
+///
+/// Only I/O failures on `input` or `output`.
+pub async fn serve_unbound(
+    client_dir: PathBuf,
+    daemon: Daemon,
+    policy: UpdatePolicy,
+    input: impl AsyncBufRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let session = Session::Unbound(Unbound {
+        dir: client_dir,
+        daemon,
+    });
+    run(session, policy, input, output).await
+}
+
+/// What the proxy acts as: no agent yet, or one agent.
+enum Session {
+    Unbound(Unbound),
+    Bound(Box<Bound>),
+}
+
+/// A proxy waiting for `register`: the harness's key folder and the daemon,
+/// unsigned.
+#[derive(Clone)]
+struct Unbound {
+    dir: PathBuf,
+    daemon: Daemon,
+}
+
+/// A proxy acting as one agent. `claim` is set when the agent chose its name
+/// at `register`: it holds the name's session lock and the state to return
+/// to after a `deregister`.
+struct Bound {
+    client: Client,
+    daemon: Daemon,
+    claim: Option<Claim>,
+}
+
+struct Claim {
+    _lock: SessionLock,
+    home: Unbound,
+}
+
+impl Session {
+    fn daemon(&self) -> Daemon {
+        match self {
+            Self::Unbound(u) => u.daemon.clone(),
+            Self::Bound(b) => b.daemon.clone(),
+        }
+    }
+}
+
+async fn run(
+    mut session: Session,
     policy: UpdatePolicy,
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
@@ -78,7 +170,7 @@ pub async fn serve(
             write(&mut output, &rpc_error(Value::Null, -32700, "parse error")).await?;
             continue;
         };
-        if let Some(reply) = handle(&mut client, daemon.clone(), &policy, &request).await {
+        if let Some(reply) = handle(&mut session, &policy, &request).await {
             write(&mut output, &reply).await?;
         }
     }
@@ -101,16 +193,11 @@ fn rpc_result(id: Value, result: Value) -> Value {
 }
 
 /// One request; `None` for a notification, which has no reply.
-async fn handle(
-    client: &mut Client,
-    daemon: Daemon,
-    policy: &UpdatePolicy,
-    request: &Value,
-) -> Option<Value> {
+async fn handle(session: &mut Session, policy: &UpdatePolicy, request: &Value) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     Some(match request.get("method").and_then(Value::as_str) {
-        Some("initialize") => rpc_result(id, initialize(&params)),
+        Some("initialize") => rpc_result(id, initialize(&params, session)),
         Some("ping") => rpc_result(id, json!({})),
         Some("resources/list") => {
             rpc_result(id, json!({ "resources": [crate::skill::resource()] }))
@@ -127,17 +214,131 @@ async fn handle(
             Some(_) => rpc_error(id, -32002, "resource not found"),
             None => rpc_error(id, -32602, "resources/read requires params.uri"),
         },
-        Some("tools/list") => match tools_list(daemon).await {
+        Some("tools/list") => match tools_list(session.daemon()).await {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(e) => rpc_error(id, -32603, &e.to_string()),
         },
         Some("tools/call") => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            rpc_result(id, call_tool(client, daemon, policy, name, &args).await)
+            rpc_result(id, call(session, policy, name, &args).await)
         }
         _ => rpc_error(id, -32601, "method not found"),
     })
+}
+
+/// Run a tool call in the session's current state, and move to the state it
+/// leads to: bound after a successful `register`, unbound again after the
+/// chosen name's `deregister`.
+async fn call(session: &mut Session, policy: &UpdatePolicy, tool: &str, args: &Value) -> Value {
+    let (next, result) = match session {
+        Session::Unbound(home) => call_unbound(home, tool, args).await,
+        Session::Bound(bound) => call_bound(bound, policy, tool, args).await,
+    };
+    if let Some(next) = next {
+        *session = next;
+    }
+    result
+}
+
+/// A tool call before the agent has a name: `register` binds one, the
+/// listings are forwarded, and everything else needs a name first.
+async fn call_unbound(home: &Unbound, tool: &str, args: &Value) -> (Option<Session>, Value) {
+    match tool {
+        "register" => bind(home, args).await,
+        "list_agents" | "list_rooms" => (None, forward(home.daemon.clone(), tool, args).await),
+        _ => (
+            None,
+            tool_result(
+                &json!({
+                    "error": "register_first",
+                    "message": "this client has no agent yet: call register with the name you want first",
+                }),
+                true,
+            ),
+        ),
+    }
+}
+
+/// `register` on an unbound proxy: lock the name's folder, open or create its
+/// key, and register as today. On success the proxy is bound to the name; on
+/// failure the lock is released and the proxy stays unbound, so the agent can
+/// try another name. A missing or invalid name goes to the daemon unchanged,
+/// which refuses it, so no folder is made for it.
+///
+/// A name still on the roster (`name_taken`, reason `registered`) after an
+/// earlier session of this harness ended is taken back with a signed
+/// reclaim. Holding the folder's lock means no other session of this harness
+/// is using the name, and the daemon accepts the reclaim only when the name is
+/// bound to this folder's key; when it does not, the agent gets the original
+/// `name_taken`.
+async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
+    let Some(agent) = arg(args, "agent").filter(|a| AgentName::parse(a).is_ok()) else {
+        return (None, forward(home.daemon.clone(), "register", args).await);
+    };
+    let (identity, lock) = match Identity::open_locked(&home.dir, agent) {
+        Ok(opened) => opened,
+        Err(e) => return (None, failure(&e)),
+    };
+    let daemon = home
+        .daemon
+        .clone()
+        .signing_as(identity.agent(), identity.keypair().clone());
+    let mut client = match Client::open(identity, daemon.clone()) {
+        Ok(client) => client,
+        Err(e) => return (None, failure(&e)),
+    };
+    let mut result = register(&mut client, daemon.clone(), args).await;
+    if still_registered(&result) && !wants_reclaim(args) {
+        let mut reclaim = args.clone();
+        reclaim["reclaim"] = json!(true);
+        let taken_back = register(&mut client, daemon.clone(), &reclaim).await;
+        if taken_back["isError"] != true {
+            result = taken_back;
+        }
+    }
+    if result["isError"] == true {
+        return (None, result);
+    }
+    let claim = Some(Claim {
+        _lock: lock,
+        home: home.clone(),
+    });
+    let bound = Bound {
+        client,
+        daemon,
+        claim,
+    };
+    (Some(Session::Bound(Box::new(bound))), result)
+}
+
+/// A tool call as the bound agent. A proxy whose agent chose its name refuses
+/// to `register` a second one, and returns to unbound once its name is
+/// deregistered.
+async fn call_bound(
+    bound: &mut Bound,
+    policy: &UpdatePolicy,
+    tool: &str,
+    args: &Value,
+) -> (Option<Session>, Value) {
+    if bound.claim.is_some() && tool == "register" && !is_own_name(&bound.client, args) {
+        if let Some(other) = arg(args, "agent") {
+            let current = bound.client.agent();
+            let body = json!({
+                "error": "already_registered",
+                "message": format!("this session is {current}, not {other}; deregister {current} first"),
+                "agent": current,
+            });
+            return (None, tool_result(&body, true));
+        }
+    }
+    let result = call_tool(&mut bound.client, bound.daemon.clone(), policy, tool, args).await;
+    let released =
+        tool == "deregister" && result["isError"] != true && is_own_name(&bound.client, args);
+    match &bound.claim {
+        Some(claim) if released => (Some(Session::Unbound(claim.home.clone())), result),
+        _ => (None, result),
+    }
 }
 
 /// What the client tells an agent on `initialize`: the pointer to the skill,
@@ -152,16 +353,20 @@ fn instructions() -> String {
     )
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, session: &Session) -> Value {
     let version = params
         .get("protocolVersion")
         .and_then(Value::as_str)
         .unwrap_or(PROTOCOL_VERSION);
+    let instructions = match session {
+        Session::Unbound(_) => format!("{UNBOUND_INSTRUCTIONS}\n\n{}", instructions()),
+        Session::Bound(_) => instructions(),
+    };
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "mentischat-client", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": instructions(),
+        "instructions": instructions,
     })
 }
 
@@ -246,6 +451,10 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
 fn failure(e: &ClientError) -> Value {
     let body = match e {
         ClientError::Daemon { body, .. } => body.clone(),
+        ClientError::InUse { agent } => json!({
+            "error": "name_in_use",
+            "message": format!("another session of this harness is using {agent}; register with another name"),
+        }),
         other => json!({ "error": "client_error", "message": other.to_string() }),
     };
     tool_result(&body, true)
@@ -424,6 +633,13 @@ async fn forward(daemon: Daemon, tool: &str, args: &Value) -> Value {
 fn result_json(result: &Value) -> Option<Value> {
     let text = result["content"][0]["text"].as_str()?;
     serde_json::from_str(text).ok()
+}
+
+/// Whether a failed register says the name is on the roster now
+/// (`name_taken`, reason `registered`).
+fn still_registered(result: &Value) -> bool {
+    result_json(result)
+        .is_some_and(|body| body["error"] == "name_taken" && body["reason"] == "registered")
 }
 
 /// Whether a failed register says the name is reserved (`name_taken`, reason

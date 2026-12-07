@@ -33,6 +33,14 @@ fuzz_target!(|data: &[u8]| {
             assert!(AgentName::parse(&agent).is_ok());
             assert!(loopback_if_local(&endpoint));
         }
+        Ok(Command::RunHarness {
+            harness, endpoint, ..
+        }) => {
+            // `--harness` parses only for `run`, with a valid name.
+            assert!(AgentName::parse(&harness).is_ok());
+            assert!(loopback_if_local(&endpoint));
+            assert_eq!(args.first().map(String::as_str), Some("run"));
+        }
         Ok(Command::KeyInit { agent } | Command::KeyShow { agent }) => {
             assert!(AgentName::parse(&agent).is_ok());
         }

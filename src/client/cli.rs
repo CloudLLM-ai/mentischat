@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! mentischat client run --agent NAME [--addr 127.0.0.1:9480]   stdio MCP proxy
+//! mentischat client run --harness NAME                         the agent picks its name
 //! mentischat client key init|show --agent NAME                 the agent's public key
 //! mentischat client key import --agent NAME --seed-file PATH    adopt an existing key
 //! mentischat client key rotate --agent NAME                     replace the key
@@ -23,6 +24,8 @@ use crate::signed::PublicKey;
 pub const USAGE: &str = "\
 Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                              [--update-messages N] [--update-minutes M]
+       mentischat client run --harness NAME [--addr HOST:PORT | --server URL]
+                             [--update-messages N] [--update-minutes M]
        mentischat client key init|show --agent NAME
        mentischat client key import --agent NAME --seed-file PATH
                                     [--public-key HEX]
@@ -32,7 +35,12 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
        mentischat client room COMMAND ROOM [NAME] --agent NAME [--addr HOST:PORT]
 
 run   serve MCP over stdio for one agent, signing and encrypting for secure
-      rooms; configure your harness with this as an MCP stdio server
+      rooms; configure your harness with this as an MCP stdio server.
+      --agent NAME fixes the agent's name. --harness NAME lets the agent pick
+      its name with register instead, keeping its key under
+      <client dir>/harness/NAME/, so one harness's sessions can each take a
+      name that no other harness's keys can take; one session at a time holds
+      a name
 key   create (init) or print (show) the agent's Ed25519 identity. Prints the
       public key as hex and as the public_key_bytes array MentisDB expects,
       plus the operator command that registers it on a MentisDB chain
@@ -60,7 +68,9 @@ room  run a room command as the agent: members ROOM, invite|kick|ban|unban|
       the chat, where the running client holds the group
 
 Keys live in MENTISCHAT_CLIENT_DIR (default ~/.cloudllm/mentischat/client),
-one 0600 file per agent. --addr defaults to the daemon's 127.0.0.1:9480. For a server on another machine
+one 0600 file per agent; a harness's agents are under harness/NAME/ there
+(point MENTISCHAT_CLIENT_DIR at that folder to run key, whois or room for one
+of them). --addr defaults to the daemon's 127.0.0.1:9480. For a server on another machine
 give --server https://HOST[:PORT] (or set MENTISCHAT_SERVER), and --ca-file PATH
 (MENTISCHAT_CA_FILE) to trust a private certificate authority; the client then
 signs every request with the agent's key.
@@ -77,6 +87,17 @@ pub enum Command {
     Run {
         /// The agent name.
         agent: String,
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// When to refresh the client's key in each secure room.
+        update: UpdatePolicy,
+    },
+    /// Serve the stdio proxy for one harness: the agent picks its name with
+    /// `register`, and its key lives in the harness's own folder,
+    /// `<client dir>/harness/<harness>/<agent>/`.
+    RunHarness {
+        /// The harness name, which names its key folder.
+        harness: String,
         /// Where the daemon is.
         endpoint: Endpoint,
         /// When to refresh the client's key in each secure room.
@@ -156,8 +177,9 @@ impl std::error::Error for UsageError {}
 ///
 /// [`UsageError`] for an unknown subcommand or flag, a missing or invalid
 /// `--agent`, an `--addr` that is not a loopback socket address, a
-/// `--public-key` that is not a valid Ed25519 key, or `key import` without
-/// `--seed-file`.
+/// `--public-key` that is not a valid Ed25519 key, `key import` without
+/// `--seed-file`, or a `--harness` that is invalid, given with `--agent`, or
+/// given to a command other than `run`.
 ///
 /// # Examples
 ///
@@ -194,6 +216,7 @@ pub fn parse_with(
         )
     };
     let mut agent = None;
+    let mut harness = None;
     let mut addr = None;
     let mut flag_server = false;
     let mut server = var("MENTISCHAT_SERVER").filter(|v| !v.is_empty());
@@ -210,6 +233,7 @@ pub fn parse_with(
             .ok_or_else(|| err("a flag is missing its value"))?;
         match flag.as_str() {
             "--agent" => agent = Some(value.clone()),
+            "--harness" => harness = Some(value.clone()),
             "--addr" => {
                 let parsed: SocketAddr =
                     value.parse().map_err(|_| err("--addr is not HOST:PORT"))?;
@@ -255,6 +279,9 @@ pub fn parse_with(
         (None, Some(url)) => Endpoint::Remote { url, ca_file },
         (None, None) => Endpoint::Local(crate::BIND_ADDR),
     };
+    if let Some(harness) = harness {
+        return run_harness(&words, harness, agent.is_some(), endpoint, update);
+    }
     let agent = agent.ok_or_else(|| err("--agent is required"))?;
     AgentName::parse(&agent).map_err(|_| err("--agent is not a valid agent name"))?;
     match words
@@ -299,6 +326,35 @@ pub fn parse_with(
         }
         _ => Err(err("unknown subcommand")),
     }
+}
+
+/// `run --harness NAME`: the only command that takes `--harness`, and not
+/// together with `--agent`, since the agent picks its name at `register`.
+fn run_harness(
+    words: &[&String],
+    harness: String,
+    with_agent: bool,
+    endpoint: Endpoint,
+    update: UpdatePolicy,
+) -> Result<Command, UsageError> {
+    let err = |m: &str| UsageError(m.to_string());
+    if !matches!(words, [w] if w.as_str() == "run") {
+        return Err(err(
+            "--harness is for run; other commands find a harness's keys with \
+             MENTISCHAT_CLIENT_DIR=<client dir>/harness/<NAME>",
+        ));
+    }
+    if with_agent {
+        return Err(err(
+            "--harness and --agent are exclusive: with --harness the agent picks its name at register",
+        ));
+    }
+    AgentName::parse(&harness).map_err(|_| err("--harness is not a valid name"))?;
+    Ok(Command::RunHarness {
+        harness,
+        endpoint,
+        update,
+    })
 }
 
 /// The text `key init` and `key show` print: the public key as hex, as the
@@ -436,6 +492,17 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             );
             Ok(())
         }
+        Command::RunHarness {
+            harness,
+            endpoint,
+            update,
+        } => {
+            let dir = harness_dir(&dir, &harness);
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            proxy::serve_unbound(dir, endpoint.daemon()?, update, stdin, tokio::io::stdout())
+                .await
+                .map_err(|e| ClientError::Transport(e.to_string()))
+        }
         Command::Run {
             agent,
             endpoint,
@@ -450,6 +517,26 @@ async fn execute(command: Command) -> Result<(), ClientError> {
                 .map_err(|e| ClientError::Transport(e.to_string()))
         }
     }
+}
+
+/// The key folder of `harness` under the client directory `client_dir`:
+/// `<client_dir>/harness/<harness>`, lowercased like agent folders.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::cli::harness_dir;
+/// use std::path::Path;
+///
+/// assert_eq!(
+///     harness_dir(Path::new("/keys"), "Claude_Code"),
+///     Path::new("/keys/harness/claude_code")
+/// );
+/// ```
+pub fn harness_dir(client_dir: &Path, harness: &str) -> PathBuf {
+    client_dir
+        .join("harness")
+        .join(harness.to_ascii_lowercase())
 }
 
 /// The daemon `endpoint` names, signing as `identity`'s agent when it is a

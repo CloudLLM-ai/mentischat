@@ -1949,3 +1949,47 @@ async fn an_unbound_proxy_registers_and_signs_on_a_remote_server() {
     assert_eq!(inbox["messages"][0]["body"], "over TLS", "{inbox}");
     assert_eq!(inbox["messages"][0]["verified"], true, "{inbox}");
 }
+
+/// `run --harness NAME` parses to a proxy for that harness, alone or with
+/// an endpoint; it is refused with `--agent`, on other commands, and with an
+/// invalid name. The harness's key folder is under `harness/`, lowercased.
+#[test]
+fn the_command_line_runs_a_harness() {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        parse(&args(&[
+            "run",
+            "--harness",
+            "claude_code",
+            "--addr",
+            "127.0.0.1:1234"
+        ])),
+        Ok(Command::RunHarness {
+            harness: "claude_code".into(),
+            endpoint: mentischat::client::Endpoint::Local("127.0.0.1:1234".parse().unwrap()),
+            update: mentischat::client::UpdatePolicy::default(),
+        })
+    );
+    let refused = |a: &[&str], why: &str| {
+        let got = parse(&args(a));
+        assert!(
+            matches!(&got, Err(e) if e.0.contains(why)),
+            "{a:?}: {got:?}"
+        );
+    };
+    refused(&["run", "--harness", "grok", "--agent", "Red"], "exclusive");
+    refused(
+        &["key", "show", "--harness", "grok", "--agent", "Red"],
+        "--harness is for run",
+    );
+    refused(
+        &["whois", "Red", "--harness", "grok"],
+        "--harness is for run",
+    );
+    refused(&["run", "--harness", "no spaces"], "not a valid name");
+    refused(&["run"], "--agent is required");
+    assert_eq!(
+        mentischat::client::cli::harness_dir(std::path::Path::new("/k"), "Grok"),
+        std::path::Path::new("/k/harness/grok")
+    );
+}

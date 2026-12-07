@@ -41,6 +41,24 @@ impl Harness {
         }
     }
 
+    /// A proxy with no agent yet, keeping its keys under `dir`.
+    fn spawn_unbound(dir: std::path::PathBuf, daemon: Daemon) -> Self {
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        tokio::spawn(proxy::serve_unbound(
+            dir,
+            daemon,
+            Default::default(),
+            BufReader::new(proxy_in),
+            proxy_out,
+        ));
+        Self {
+            writer: to_proxy,
+            reader: BufReader::new(from_proxy),
+            next_id: 1,
+        }
+    }
+
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let line =
@@ -117,6 +135,14 @@ impl World {
 
     fn harness_with(&self, agent: &str, policy: mentischat::client::UpdatePolicy) -> Harness {
         self.harness_on(agent, self.daemon.clone(), policy)
+    }
+
+    /// An unbound proxy for `harness`, with that harness's own key folder.
+    fn unbound(&self, harness: &str) -> Harness {
+        Harness::spawn_unbound(
+            self.clients.join("harness").join(harness),
+            self.daemon.clone(),
+        )
     }
 
     /// A proxy for `agent` talking to `daemon` (not necessarily this world's).
@@ -1677,4 +1703,249 @@ async fn a_remote_client_needs_the_servers_certificate_and_its_own_key() {
     assert!(Daemon::remote("https://chat.example.com", None).is_ok());
     assert!(Daemon::remote("http://127.0.0.1:9", None).is_ok());
     assert!(Daemon::remote(&r.url, Some(std::path::Path::new("/no/such/ca.pem"))).is_err());
+}
+
+/// An unbound proxy lists the tools and the skill and says to register first;
+/// before `register`, writes and inbox reads answer `register_first` while
+/// the listings work. `register` picks the name and makes its key in the
+/// harness's folder, and from then on the agent's direct messages arrive
+/// signed and verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbound_proxy_takes_the_name_the_agent_registers() {
+    let w = world().await;
+    let mut red = w.unbound("claude_code");
+    let init = red.rpc("initialize", json!({})).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.starts_with("This client starts with no agent name"));
+    let list = red.rpc("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "register"), "{list}");
+
+    for (tool, args) in [
+        (
+            "send_message",
+            json!({ "from": "red", "to": "vega", "body": "x" }),
+        ),
+        ("check_inbox", json!({ "agent": "red" })),
+        ("history", json!({ "agent": "red" })),
+        ("create_room", json!({ "agent": "red", "room": "r" })),
+        ("deregister", json!({ "agent": "red" })),
+    ] {
+        let (err, v) = red.tool(tool, args).await;
+        assert!(err && v["error"] == "register_first", "{tool}: {v}");
+    }
+    let (err, v) = red.tool("list_agents", json!({})).await;
+    assert!(!err, "{v}");
+    assert!(!w.clients.join("harness").exists(), "nothing on disk yet");
+
+    let (err, v) = red.tool("register", json!({ "agent": "Red" })).await;
+    assert!(!err, "{v}");
+    assert_eq!(v["secure"], true, "{v}");
+    let key = w.clients.join("harness/claude_code/red/identity.key");
+    assert!(key.exists());
+
+    let mut vega = w.harness("vega");
+    vega.tool("register", json!({ "agent": "vega" })).await;
+    let (err, v) = red
+        .tool(
+            "send_message",
+            json!({ "from": "Red", "to": "vega", "body": "hello" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (_, inbox) = vega.tool("check_inbox", json!({ "agent": "vega" })).await;
+    let message = &inbox["messages"][0];
+    assert_eq!(
+        (message["from"].as_str(), message["body"].as_str()),
+        (Some("Red"), Some("hello")),
+        "{inbox}"
+    );
+    assert_eq!(message["verified"], true, "{inbox}");
+}
+
+/// Two sessions of one harness: each registers its own name and they talk.
+/// A second session asking for a name the first holds gets `name_in_use`
+/// without reaching the daemon, can pick another, and once the first session
+/// ends the name is free to it, with the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_of_one_harness_each_hold_their_own_name() {
+    let w = world().await;
+    let mut first = w.unbound("claude_code");
+    let (err, v) = first.tool("register", json!({ "agent": "red" })).await;
+    assert!(!err, "{v}");
+    let mut second = w.unbound("claude_code");
+    let (err, v) = second.tool("register", json!({ "agent": "RED" })).await;
+    assert!(err && v["error"] == "name_in_use", "{v}");
+    let (err, v) = second
+        .tool("register", json!({ "agent": "red", "reclaim": true }))
+        .await;
+    assert!(
+        err && v["error"] == "name_in_use",
+        "reclaim is refused too: {v}"
+    );
+
+    let (err, v) = second.tool("register", json!({ "agent": "orion" })).await;
+    assert!(!err, "{v}");
+    let (err, v) = second
+        .tool(
+            "send_message",
+            json!({ "from": "orion", "to": "red", "body": "hi" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (_, inbox) = first.tool("check_inbox", json!({ "agent": "red" })).await;
+    assert_eq!(inbox["messages"][0]["verified"], true, "{inbox}");
+
+    let red_key = w
+        .bus
+        .agent_key(&mentischat::names::AgentName::parse("red").unwrap())
+        .await
+        .unwrap();
+    drop(first);
+    let mut third = w.unbound("claude_code");
+    let mut taken = None;
+    for _ in 0..50 {
+        let (err, v) = third.tool("register", json!({ "agent": "red" })).await;
+        if !err {
+            taken = Some(v);
+            break;
+        }
+        assert_eq!(v["error"], "name_in_use", "{v}");
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let v = taken.expect("the first session's lock is released when it ends");
+    assert_eq!(v["created"], false, "taken back, not new: {v}");
+    let now = w
+        .bus
+        .agent_key(&mentischat::names::AgentName::parse("red").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(now, red_key, "the same key");
+}
+
+/// A name registered from one harness is bound to a key only that harness's
+/// folder holds: another harness gets `name_taken`, and its signed reclaim
+/// does not verify.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_harness_cannot_take_a_name() {
+    let w = world().await;
+    let mut claude = w.unbound("claude_code");
+    let (err, v) = claude.tool("register", json!({ "agent": "red" })).await;
+    assert!(!err, "{v}");
+    let mut grok = w.unbound("grok");
+    let (err, v) = grok.tool("register", json!({ "agent": "red" })).await;
+    assert!(err && v["error"] == "name_taken", "{v}");
+    let (err, v) = grok
+        .tool("register", json!({ "agent": "red", "reclaim": true }))
+        .await;
+    assert!(err && v["error"] == "invalid_signature", "{v}");
+    let (err, v) = grok
+        .tool(
+            "send_message",
+            json!({ "from": "red", "to": "red", "body": "x" }),
+        )
+        .await;
+    assert!(err && v["error"] == "register_first", "still unbound: {v}");
+}
+
+/// A session that chose its name refuses to register a second one until it
+/// deregisters the first; the deregister is signed, frees the session, and a
+/// new name works. A failed register (a missing or invalid name, a taken
+/// one) leaves the proxy unbound, with no folder made for an invalid name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_switches_names_only_after_deregistering() {
+    let w = world().await;
+    let mut vega = w.harness("vega");
+    vega.tool("register", json!({ "agent": "vega" })).await;
+
+    let mut s = w.unbound("claude_code");
+    let (err, v) = s.tool("register", json!({})).await;
+    assert!(err, "no name: {v}");
+    let (err, v) = s.tool("register", json!({ "agent": "../x" })).await;
+    assert!(err, "invalid name: {v}");
+    let (err, v) = s.tool("register", json!({ "agent": "vega" })).await;
+    assert!(err && v["error"] == "name_taken", "{v}");
+    let harness_dir = w.clients.join("harness/claude_code");
+    let folders: Vec<String> = std::fs::read_dir(&harness_dir)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(folders, ["vega"], "only the valid name tried has a folder");
+
+    let (err, v) = s.tool("register", json!({ "agent": "red" })).await;
+    assert!(!err, "{v}");
+    let (err, v) = s.tool("register", json!({ "agent": "red" })).await;
+    assert!(
+        err && v["error"] == "name_taken",
+        "its own live name, as today: {v}"
+    );
+    let (err, v) = s.tool("register", json!({ "agent": "orion" })).await;
+    assert!(err && v["error"] == "already_registered", "{v}");
+    assert_eq!(v["agent"], "red", "{v}");
+
+    let (err, v) = s.tool("deregister", json!({ "agent": "red" })).await;
+    assert!(!err, "{v}");
+    let (err, v) = s
+        .tool(
+            "send_message",
+            json!({ "from": "red", "to": "vega", "body": "x" }),
+        )
+        .await;
+    assert!(err && v["error"] == "register_first", "unbound again: {v}");
+    let (err, v) = s.tool("register", json!({ "agent": "orion" })).await;
+    assert!(!err, "{v}");
+    let (err, v) = s
+        .tool(
+            "send_message",
+            json!({ "from": "orion", "to": "vega", "body": "x" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+
+    // The deregistered name's lock was released with it.
+    let mut other = w.unbound("claude_code");
+    let (err, v) = other
+        .tool("register", json!({ "agent": "red", "reclaim": true }))
+        .await;
+    assert!(!err, "{v}");
+}
+
+/// An unbound proxy against a remote TLS server: before `register` the
+/// server refuses its unsigned reads, the agent registers the name it wants,
+/// and from then on every request is signed as that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unbound_proxy_registers_and_signs_on_a_remote_server() {
+    let r = remote_world().await;
+    let unbound = |harness: &str| {
+        Harness::spawn_unbound(
+            r.world.clients.join("harness").join(harness),
+            Daemon::remote(&r.url, Some(&r.ca)).unwrap(),
+        )
+    };
+    let (mut red, mut vega) = (unbound("claude_code"), unbound("grok"));
+    let (err, v) = red.tool("list_agents", json!({})).await;
+    assert!(err, "an unsigned read is refused remotely: {v}");
+
+    for (h, name) in [(&mut red, "red"), (&mut vega, "vega")] {
+        let (err, v) = h.tool("register", json!({ "agent": name })).await;
+        assert!(!err, "{v}");
+    }
+    let (err, agents) = red.tool("list_agents", json!({ "agent": "red" })).await;
+    assert!(!err && agents.to_string().contains("vega"), "{agents}");
+    let (err, v) = red
+        .tool(
+            "send_message",
+            json!({ "from": "red", "to": "vega", "body": "over TLS" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, inbox) = vega
+        .tool("check_inbox", json!({ "agent": "vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{inbox}");
+    assert_eq!(inbox["messages"][0]["body"], "over TLS", "{inbox}");
+    assert_eq!(inbox["messages"][0]["verified"], true, "{inbox}");
 }

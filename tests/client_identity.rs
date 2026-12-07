@@ -296,6 +296,7 @@ fn test_key_import_command_line() {
         ])),
         Ok(Command::KeyImport {
             agent: "Instinct".into(),
+            harness: None,
             seed_file: "/k".into(),
             expected: Some(RFC8032_PUBLIC.parse().unwrap()),
         })

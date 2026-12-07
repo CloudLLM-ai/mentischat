@@ -470,8 +470,64 @@ fn test_client_run_for_a_harness_takes_the_registered_name() {
     assert_ne!(replies[1]["result"]["isError"], true, "{out}");
     assert!(keys
         .path()
-        .join("harness/claude_code/red/identity.key")
+        .join(".harness/claude_code/red/identity.key")
         .exists());
+
+    let client = |a: &[&str]| run_client(keys.path(), a, "");
+    let (code, shown, err) = client(&["key", "show", "--harness", "claude_code", "--agent", "Red"]);
+    assert_eq!(code, Some(0), "{err}");
+    let hex = shown
+        .lines()
+        .find_map(|l| l.strip_prefix("public key (hex): "))
+        .expect("key show prints the key");
+    let (code, out, err) = client(&[
+        "whois",
+        "Red",
+        "--harness",
+        "claude_code",
+        "--agent",
+        "Red",
+        "--addr",
+        &addr,
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains(hex), "whois signs as the harness's key: {out}");
+    for without in [
+        &["key", "show", "--agent", "Red"][..],
+        &["key", "init", "--agent", "Red"],
+        &["notify-url", "--agent", "Red"],
+        &["whois", "Red", "--agent", "Red", "--addr", &addr],
+    ] {
+        let (code, _, err) = client(without);
+        assert_eq!(code, Some(1), "{without:?}");
+        assert!(
+            err.contains("harness claude_code holds the key for Red: add --harness claude_code"),
+            "{without:?}: {err}"
+        );
+    }
+    assert!(
+        !keys.path().join("red").exists(),
+        "no key is made outside the harness"
+    );
+
+    let harness = mentischat::client::harness_dir(keys.path(), "claude_code");
+    let session = mentischat::client::Identity::open_locked(&harness, "Red").expect("lock");
+    let (code, _, err) = client(&[
+        "key",
+        "rotate",
+        "--harness",
+        "claude_code",
+        "--agent",
+        "Red",
+        "--addr",
+        &addr,
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("another session is using Red"),
+        "a session holding the name refuses the rotation: {err}"
+    );
+    drop(session);
 }
 
 /// A `--addr` that is not loopback is refused before anything connects.

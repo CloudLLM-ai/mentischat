@@ -653,6 +653,7 @@ fn the_client_command_line_names_a_remote_server() {
         ),
         Ok(Command::NotifyUrl {
             agent: "a".into(),
+            harness: None,
             endpoint: Endpoint::Remote {
                 url: "https://x.example".into(),
                 ca_file: None

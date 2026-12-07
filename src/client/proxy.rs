@@ -36,13 +36,13 @@
 //! `name_in_use`. After a `deregister` of its name the proxy has no agent
 //! again, and the agent can register another name.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::commands::{self, Parsed, RoomCommand};
-use super::{Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
+use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
 use crate::names::AgentName;
 use crate::signed::Envelope;
 
@@ -57,8 +57,13 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 /// What the proxy tells the harness about itself.
 const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys and signs everything you send, so nobody can write as you. Use the tools as usual. Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
 
-/// What an unbound proxy ([`serve_unbound`]) adds to its instructions.
-const UNBOUND_INSTRUCTIONS: &str = "This client starts with no agent name. Call register with the name you want before anything else; the client then keeps a key for that name and signs as it for the rest of the session. If register fails name_in_use, another session is using that name: pick another. To change names, deregister your name first (that deletes mail waiting for it and gives the name up); to keep a name for later, end the session instead.";
+/// What an unbound proxy ([`serve_unbound`]) for `harness` adds to its
+/// instructions.
+fn unbound_instructions(harness: &str) -> String {
+    format!(
+        "This client starts with no agent name. Call register with the name you want before anything else; the client then keeps a key for that name, in the folder of harness {harness}, and signs as it for the rest of the session. If register fails name_in_use, another session is using that name: pick another. To change names, deregister your name first (that deletes mail waiting for it and gives the name up); to keep a name for later, end the session instead. A mentischat client command you run yourself for this name (notify-url, whois, room, key) takes --harness {harness} --agent <your name>."
+    )
+}
 
 /// Serve MCP over `input`/`output` (newline-delimited JSON-RPC, as the MCP
 /// stdio transport specifies) until `input` ends.
@@ -94,7 +99,8 @@ pub async fn serve(
 
 /// Serve MCP as [`serve`] does, for an agent not chosen yet: the agent's
 /// `register` picks its name, and the proxy then opens that name's identity
-/// under `client_dir` (one harness's key folder) and signs as it.
+/// in `harness`'s key folder under the client directory `client_dir`
+/// ([`harness_dir`]) and signs as it.
 ///
 /// `daemon` is the daemon to talk to, unsigned; the proxy signs as the agent
 /// once it has one. See the [module documentation](self) for what works
@@ -105,14 +111,16 @@ pub async fn serve(
 ///
 /// Only I/O failures on `input` or `output`.
 pub async fn serve_unbound(
-    client_dir: PathBuf,
+    client_dir: &Path,
+    harness: &str,
     daemon: Daemon,
     policy: UpdatePolicy,
     input: impl AsyncBufRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
     let session = Session::Unbound(Unbound {
-        dir: client_dir,
+        dir: harness_dir(client_dir, harness),
+        harness: harness.to_string(),
         daemon,
     });
     run(session, policy, input, output).await
@@ -124,11 +132,12 @@ enum Session {
     Bound(Box<Bound>),
 }
 
-/// A proxy waiting for `register`: the harness's key folder and the daemon,
-/// unsigned.
+/// A proxy waiting for `register`: the harness, its key folder and the
+/// daemon, unsigned.
 #[derive(Clone)]
 struct Unbound {
     dir: PathBuf,
+    harness: String,
     daemon: Daemon,
 }
 
@@ -359,7 +368,11 @@ fn initialize(params: &Value, session: &Session) -> Value {
         .and_then(Value::as_str)
         .unwrap_or(PROTOCOL_VERSION);
     let instructions = match session {
-        Session::Unbound(_) => format!("{UNBOUND_INSTRUCTIONS}\n\n{}", instructions()),
+        Session::Unbound(home) => format!(
+            "{}\n\n{}",
+            unbound_instructions(&home.harness),
+            instructions()
+        ),
         Session::Bound(_) => instructions(),
     };
     json!({

@@ -27,7 +27,9 @@ pub mod proxy;
 pub mod session;
 
 pub use http::{Daemon, Endpoint};
-pub use identity::{default_client_dir, Identity, SessionLock};
+pub use identity::{
+    default_client_dir, harness_dir, harnesses_holding, has_identity, Identity, SessionLock,
+};
 pub use session::{Client, Received, UpdatePolicy};
 
 /// Why a client operation failed.

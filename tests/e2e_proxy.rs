@@ -1877,7 +1877,10 @@ async fn a_session_switches_names_only_after_deregistering() {
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(folders, ["vega"], "only the valid name tried has a folder");
+    assert!(
+        folders.is_empty(),
+        "a refused name leaves no key: {folders:?}"
+    );
 
     let (err, v) = s.tool("register", json!({ "agent": "red" })).await;
     assert!(!err, "{v}");

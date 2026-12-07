@@ -440,6 +440,40 @@ fn test_client_run_serves_mcp_over_stdio() {
     );
 }
 
+/// `client run --harness NAME` serves an unbound proxy: the agent's
+/// `register` picks the name, and its key is made in the harness's folder.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_client_run_for_a_harness_takes_the_registered_name() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let keys = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(command(data.path()));
+    let addr = daemon.addr.to_string();
+
+    let requests = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"register","arguments":{"agent":"Red"}}}"#,
+        "\n",
+    );
+    let (code, out, err) = run_client(
+        keys.path(),
+        &["run", "--harness", "claude_code", "--addr", &addr],
+        requests,
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let replies: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("one JSON reply per line"))
+        .collect();
+    assert_eq!(replies.len(), 2, "{out}");
+    assert_ne!(replies[1]["result"]["isError"], true, "{out}");
+    assert!(keys
+        .path()
+        .join("harness/claude_code/red/identity.key")
+        .exists());
+}
+
 /// A `--addr` that is not loopback is refused before anything connects.
 #[cfg(feature = "e2e")]
 #[test]

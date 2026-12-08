@@ -561,10 +561,10 @@ fn key_guide_is_white_keys_and_gray_descriptions_with_no_bar() {
 
     for key in [
         "↑↓",
+        "←→",
         "PgUp/PgDn",
         "Home",
         "Enter",
-        "2 rooms",
         "Tab",
         "e env",
         "q quit",
@@ -573,10 +573,10 @@ fn key_guide_is_white_keys_and_gray_descriptions_with_no_bar() {
     }
     for description in [
         "scroll",
+        "tab",
         "page",
         "top",
         "open",
-        "rooms",
         "next pane",
         "env",
         "quit",
@@ -1442,6 +1442,52 @@ async fn operator_room_messages_and_execute_room_action_work_against_real_bus() 
     let view = bus.operator_view().await.unwrap();
     let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
     assert!(vault_view.banned.is_empty());
+}
+
+/// Left/Right arrow keys switch between the `Logs` and `Rooms` tabs (and step
+/// through the `Rooms` split when rooms exist), and the tab border displays
+/// the `←→ switch tab` hint.
+#[test]
+fn left_and_right_arrows_switch_between_logs_and_rooms_tabs() {
+    let mut dash = dashboard();
+    let none = KeyModifiers::NONE;
+
+    // Tab border shows the keyboard hint right next to `Logs | Rooms`.
+    let out = rendered(&mut dash, 110, 32);
+    assert!(out.contains("←→ switch tab"), "{out}");
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    // With 0 rooms, Right switches Logs -> Rooms and Left switches Rooms -> Logs.
+    dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Left, none);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    // Left on Logs also switches to Rooms, and Right with 0 rooms returns to Logs.
+    dash.on_key(KeyCode::Left, none);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    // With rooms present, Right steps Logs -> Rooms (list) -> Rooms (messages) -> Logs,
+    // and Left steps back Messages -> List -> Logs.
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("lobby".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Right, none); // list -> messages
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Left, none); // messages -> list
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Left, none); // list -> logs
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    dash.on_key(KeyCode::Right, none); // logs -> list
+    dash.on_key(KeyCode::Right, none); // list -> messages
+    dash.on_key(KeyCode::Right, none); // messages -> logs
+    assert_eq!(dash.main_tab(), MainTab::Logs);
 }
 
 /// The AGENTS tile shows the roster's size, not how many rows the view holds.

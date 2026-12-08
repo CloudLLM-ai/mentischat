@@ -749,7 +749,19 @@ impl Dashboard {
                 },
             ),
         ]);
-        panel(focused).title(title)
+        let tab_hint = Line::from(vec![
+            Span::styled(
+                " ←→ ",
+                if focused {
+                    Style::new().fg(Color::White)
+                } else {
+                    secondary()
+                },
+            ),
+            Span::styled("switch tab ", secondary()),
+        ])
+        .right_aligned();
+        panel(focused).title(title).title_top(tab_hint)
     }
 
     fn draw_main_panel(&mut self, f: &mut Frame, area: Rect) {
@@ -1468,19 +1480,18 @@ impl Dashboard {
             match (self.focus, self.main_tab) {
                 (Focus::Logs, MainTab::Logs) => vec![
                     hint("↑↓", "scroll"),
+                    hint("←→", "tab"),
                     hint("PgUp/PgDn", "page"),
                     hint("Home", "top"),
                     hint("Enter", "open"),
-                    hint("2", "rooms"),
                 ],
                 (Focus::Logs, MainTab::Rooms) => vec![
-                    hint("↑↓", "select/scroll"),
-                    hint("←→", "split"),
+                    hint("↑↓", "scroll"),
+                    hint("←→", "tab/split"),
                     hint("i", "invite"),
                     hint("t", "token"),
                     hint("x", "revoke"),
                     hint("n", "new"),
-                    hint("1", "logs"),
                 ],
                 (Focus::Agents, _) => vec![hint("↑↓", "select row")],
                 (Focus::Env, _) => vec![
@@ -2192,15 +2203,33 @@ impl Dashboard {
                     (Focus::Agents, _) => Focus::Logs,
                 };
             }
-            KeyCode::Left | KeyCode::Char('h')
-                if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms =>
-            {
-                self.rooms_subfocus = RoomsSubFocus::List;
+            KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Logs => {
+                match self.main_tab {
+                    MainTab::Logs => {
+                        self.main_tab = MainTab::Rooms;
+                        self.rooms_subfocus = RoomsSubFocus::List;
+                    }
+                    MainTab::Rooms => match self.rooms_subfocus {
+                        RoomsSubFocus::Messages => self.rooms_subfocus = RoomsSubFocus::List,
+                        RoomsSubFocus::List => self.main_tab = MainTab::Logs,
+                    },
+                }
             }
-            KeyCode::Right | KeyCode::Char('l')
-                if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms =>
-            {
-                self.rooms_subfocus = RoomsSubFocus::Messages;
+            KeyCode::Right | KeyCode::Char('l') if self.focus == Focus::Logs => {
+                match self.main_tab {
+                    MainTab::Logs => {
+                        self.main_tab = MainTab::Rooms;
+                        self.rooms_subfocus = RoomsSubFocus::List;
+                    }
+                    MainTab::Rooms => match self.rooms_subfocus {
+                        RoomsSubFocus::List if !self.rooms.is_empty() => {
+                            self.rooms_subfocus = RoomsSubFocus::Messages;
+                        }
+                        RoomsSubFocus::List | RoomsSubFocus::Messages => {
+                            self.main_tab = MainTab::Logs;
+                        }
+                    },
+                }
             }
             KeyCode::Char('i') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_room_invite_prompt();

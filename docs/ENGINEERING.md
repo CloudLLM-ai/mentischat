@@ -74,6 +74,7 @@ hurt us. Today there are two:
 | Advisory | Crate | Why it is ignored |
 |---|---|---|
 | RUSTSEC-2026-0387 | `crypto-bigint 0.5.5` (timing) | Reached only through `p256` inside `openmls_rust_crypto`. The one MLS ciphersuite mentischat uses is X25519, AES-128-GCM, SHA-256, Ed25519 (`src/client/session.rs`, `SUITE`), so no P-256 operation ever runs. The fix is `crypto-bigint 0.7`, which `p256 0.13` does not allow, and `openmls_rust_crypto 0.6` (the OpenMLS 0.9 line) still uses `p256 0.13`. |
+| RUSTSEC-2026-0620 | `curve25519-dalek 4.1.3` (scalar multiplication, AVX-512 backend only) | Reached through `ed25519-dalek 2.x`, which the OpenMLS stack pins. The bug is in the AVX-512 backend, which is built only with `--cfg curve25519_dalek_backend="unstable_avx512"` on nightly; nothing here, CI or `cargo install`, sets it. The fix is in 5.1, which `ed25519-dalek 2.x` does not allow. Revisit when OpenMLS moves to `ed25519-dalek 3`. |
 | RUSTSEC-2026-0173 | `proc-macro-error2` | Unmaintained, and a compile-time proc-macro dependency of ratatui's macros; it is not in the shipped binary. |
 
 The move to OpenMLS 0.9 cleared RUSTSEC-2026-0207, -0208 and -0212
@@ -92,7 +93,7 @@ visible.
 
 **Dependabot** (`.github/dependabot.yml`) opens weekly pull requests for Cargo
 (the crate and `fuzz/`) and for GitHub Actions, grouping minor and patch
-updates. `cloudllm_mcp` (pinned `=0.4.0`, unstable between minors) is excluded
+updates. `cloudllm_mcp` (pinned `=0.4.1`, unstable between minors) is excluded
 on purpose, `parking_lot` is held below 0.13 (it needs Rust 1.95, above the
 1.91 MSRV) and `tokio-tungstenite` follows the version axum uses. Every Dependabot
 pull request runs the full CI before anyone merges it.

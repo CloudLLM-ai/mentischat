@@ -873,6 +873,164 @@ fn clicking_a_log_entry_opens_full_popup_that_closes_cleanly() {
     rendered(&mut dash, 20, 6);
 }
 
+/// Clicking the Dashboard URL, Listen URL, Data folder, environment variable
+/// names/values, or an open log entry (`[Copy]` or body) auto-selects the
+/// clicked item, sends its value to the clipboard sink, and shows a centered
+/// bottom toast notification. Secret PIN values are never copied.
+#[test]
+fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
+    use std::sync::Mutex;
+
+    let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = copied.clone();
+    let cfg = Arc::new(RuntimeConfig::from_env(
+        |k| match k {
+            "MENTISCHAT_DASHBOARD_PIN" => Some("top-secret-9999".into()),
+            _ => None,
+        },
+        true,
+    ));
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+            data_path: "/tmp/mentischat".into(),
+        },
+        cfg,
+    )
+    .with_clipboard(move |text| {
+        sink.lock().unwrap().push(text.to_string());
+        Ok(())
+    });
+
+    let mut logs = LogBuffer::new();
+    let full_entry = format!(" INFO full payload {}", "x".repeat(120));
+    writeln!(logs, "{full_entry}").unwrap();
+    dash.update(logs.lines(), Overview::default());
+
+    let buf = painted(&mut dash, 120, 40);
+
+    // 1. Click Dashboard URL on banner bottom-left.
+    let (dx, dy) = find(&buf, "http://127.0.0.1:9480/dashboard");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), dx, dy);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("Dashboard URL", "http://127.0.0.1:9480/dashboard"))
+    );
+    let after_dash = painted(&mut dash, 120, 40);
+    assert!(
+        after_dash[(dx, dy)].modifier.contains(Modifier::REVERSED),
+        "clicked Dashboard URL auto-selects"
+    );
+    let toast_row = row_text(&after_dash, 38);
+    assert!(
+        toast_row.contains("Dashboard URL copied to clipboard"),
+        "center-bottom toast missing: {toast_row:?}"
+    );
+    let (tx, _) = find(&after_dash, "Dashboard URL copied to clipboard");
+    assert!(
+        tx > 20 && tx < 70,
+        "toast should be horizontally centered (x={tx})"
+    );
+    for cell in &after_dash.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // 2. Click Listen URL tile.
+    let (lx, ly) = find(&buf, "● http://127.0.0.1:9480");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), lx + 2, ly);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("Listen URL", "http://127.0.0.1:9480"))
+    );
+    let after_listen = rendered(&mut dash, 120, 40);
+    assert!(
+        after_listen.contains("Listen URL copied to clipboard"),
+        "{after_listen}"
+    );
+
+    // 3. Click Data folder on banner bottom-right.
+    let (px, py) = find(&buf, "/tmp/mentischat");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), px, py);
+    assert_eq!(dash.last_copied(), Some(("Data folder", "/tmp/mentischat")));
+    let after_path = rendered(&mut dash, 120, 40);
+    assert!(
+        after_path.contains("Data folder copied to clipboard"),
+        "{after_path}"
+    );
+
+    // 4. Open Env panel and click a variable name, then its value column.
+    dash.on_key(KeyCode::Char('e'), KeyModifiers::NONE);
+    let env_buf = painted(&mut dash, 120, 46);
+    let (vx, vy) = find(&env_buf, "MENTISCHAT_READ_TTL");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), vx, vy);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("MENTISCHAT_READ_TTL", "MENTISCHAT_READ_TTL"))
+    );
+    assert!(rendered(&mut dash, 120, 46).contains("MENTISCHAT_READ_TTL copied to clipboard"));
+
+    // Click VALUE column on the same row -> copies effective value ("24h").
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), vx + 42, vy);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("MENTISCHAT_READ_TTL value", "24h"))
+    );
+    assert!(rendered(&mut dash, 120, 46).contains("MENTISCHAT_READ_TTL value copied to clipboard"));
+
+    // Clicking a secret variable's value column never copies the secret PIN.
+    let (sx, sy) = find(&env_buf, "MENTISCHAT_DASHBOARD_PIN");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), sx + 42, sy);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("MENTISCHAT_DASHBOARD_PIN", "MENTISCHAT_DASHBOARD_PIN"))
+    );
+    assert!(
+        !copied
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("top-secret-9999")),
+        "secret PIN must never be copied"
+    );
+
+    // 5. Close Env, open log entry popup, copy via [Copy] button and via body click, then close via [×].
+    dash.on_key(KeyCode::Char('e'), KeyModifiers::NONE);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(dash.log_popup_open());
+    let pop_buf = painted(&mut dash, 120, 40);
+    let (cx, cy) = find(&pop_buf, "[Copy]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), cx + 1, cy);
+    assert!(dash.log_popup_open(), "clicking [Copy] keeps popup open");
+    let (label, val) = dash.last_copied().expect("log copied");
+    assert_eq!(label, "Log entry");
+    assert!(
+        val.contains(&"x".repeat(120)),
+        "full log entry copied: {val}"
+    );
+    assert!(rendered(&mut dash, 120, 40).contains("Log entry copied to clipboard"));
+
+    // Keyboard 'c' also copies; clicking [×] closes the popup.
+    assert!(!dash.on_key(KeyCode::Char('c'), KeyModifiers::NONE));
+    let (xx, xy) = find(&pop_buf, "[×]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), xx + 1, xy);
+    assert!(!dash.log_popup_open(), "clicking [×] closes popup");
+}
+
+/// A failing clipboard command reports an error toast without panicking.
+#[test]
+fn clipboard_failure_shows_error_toast() {
+    let mut dash = dashboard().with_clipboard(|_| Err("pbcopy missing".into()));
+    let buf = painted(&mut dash, 100, 30);
+    let (dx, dy) = find(&buf, "http://127.0.0.1:9480/dashboard");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), dx, dy);
+    assert_eq!(dash.last_copied(), None);
+    let out = rendered(&mut dash, 100, 30);
+    assert!(out.contains("Copy failed: pbcopy missing"), "{out}");
+}
+
 /// The AGENTS tile shows the roster's size, not how many rows the view holds.
 #[test]
 fn the_agents_tile_counts_the_whole_roster_past_the_rows_it_reads() {

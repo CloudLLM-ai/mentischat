@@ -5,7 +5,8 @@
 //! exactly this file; see docs/ENGINEERING.md.
 
 use std::{
-    io,
+    io::{self, Write},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -70,6 +71,51 @@ impl Drop for MouseCapture {
     }
 }
 
+fn copy_to_system_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        run_clipboard_helper("pbcopy", &[], text)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let helpers: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        let mut last_err = String::from("no clipboard command found");
+        for (prog, args) in helpers {
+            match run_clipboard_helper(prog, args, text) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+}
+
+fn run_clipboard_helper(program: &str, args: &[&str], text: &str) -> Result<(), String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("{program}: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
+}
+
 /// Like [`run`], backed by a shared [`RuntimeConfig`] so environment edits
 /// take effect live or trigger a daemon restart.
 ///
@@ -83,7 +129,7 @@ pub fn run_with_config(
     running: &AtomicBool,
     config: Arc<RuntimeConfig>,
 ) -> io::Result<bool> {
-    let mut dash = Dashboard::with_config(info, config);
+    let mut dash = Dashboard::with_config(info, config).with_clipboard(copy_to_system_clipboard);
     // ratatui's hook restores the terminal on a panic on *any* thread; the
     // view keeps drawing after a request handler panics, so scope it to this
     // thread and give every other thread the hook that was there before.

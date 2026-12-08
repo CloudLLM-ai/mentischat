@@ -139,6 +139,34 @@ fn scrollbar() -> Scrollbar<'static> {
         .end_symbol(Some("↓"))
 }
 
+/// How long a copy highlight and center-bottom toast stay on screen.
+const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
+
+/// Width of the VARIABLE column in the Environment table (plus 2-col marker).
+const ENV_VAR_COL_END: u16 = 30;
+
+/// Callback invoked when the user clicks a copyable value in the TUI.
+pub type ClipboardSink = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyTarget {
+    DashboardUrl,
+    ListenUrl,
+    DataPath,
+    EnvKey(EnvKey),
+    EnvValue(EnvKey),
+    LogPopup,
+}
+
+#[derive(Debug, Clone)]
+struct CopyFeedback {
+    target: CopyTarget,
+    label: String,
+    value: String,
+    error: Option<String>,
+    at: Instant,
+}
+
 #[derive(Debug, Clone)]
 struct EnvEditor {
     key: EnvKey,
@@ -180,10 +208,24 @@ pub struct Dashboard {
     log_scroll: usize,
     /// Last rendered inner rectangle of the Logs pane, for mouse click lookup.
     logs_inner: Rect,
+    /// Last rendered clickable rectangles for banner and tile values.
+    dashboard_url_rect: Rect,
+    data_path_rect: Rect,
+    listen_url_rect: Rect,
+    /// Last rendered Environment table rectangle and top-row offset.
+    env_table_area: Rect,
+    env_table_offset: usize,
     /// Full log entry popup opened by clicking a log row or pressing Enter.
     log_popup: Option<LogPopup>,
-    /// Last rendered outer rectangle of the log popup, for outside-click close.
+    /// Last rendered outer/inner/button rectangles of the log popup.
     popup_area: Option<Rect>,
+    popup_inner_rect: Rect,
+    popup_copy_rect: Rect,
+    popup_close_rect: Rect,
+    /// Optional host clipboard sink (wired by `painter`; tests leave `None` or inject a spy).
+    clipboard: Option<ClipboardSink>,
+    /// Most recent copy highlight and center-bottom toast notification.
+    copy_feedback: Option<CopyFeedback>,
     table: TableState,
     config: Arc<RuntimeConfig>,
     show_env: bool,
@@ -212,8 +254,18 @@ impl Dashboard {
             focus: Focus::Logs,
             log_scroll: 0,
             logs_inner: Rect::default(),
+            dashboard_url_rect: Rect::default(),
+            data_path_rect: Rect::default(),
+            listen_url_rect: Rect::default(),
+            env_table_area: Rect::default(),
+            env_table_offset: 0,
             log_popup: None,
             popup_area: None,
+            popup_inner_rect: Rect::default(),
+            popup_copy_rect: Rect::default(),
+            popup_close_rect: Rect::default(),
+            clipboard: None,
+            copy_feedback: None,
             table: TableState::default(),
             config,
             show_env: false,
@@ -221,6 +273,25 @@ impl Dashboard {
             env_edit: None,
             env_status: None,
         }
+    }
+
+    /// Attach a clipboard sink called whenever the user clicks a copyable
+    /// value.
+    #[must_use]
+    pub fn with_clipboard(
+        mut self,
+        sink: impl FnMut(&str) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        self.clipboard = Some(Box::new(sink));
+        self
+    }
+
+    /// Label and value of the last successful click-to-copy action, if any.
+    pub fn last_copied(&self) -> Option<(&str, &str)> {
+        self.copy_feedback
+            .as_ref()
+            .filter(|fb| fb.error.is_none())
+            .map(|fb| (fb.label.as_str(), fb.value.as_str()))
     }
 
     /// Whether the environment-variables panel is currently visible.
@@ -282,16 +353,42 @@ impl Dashboard {
             self.draw_tiles(f, tiles);
             self.draw_logs(f, logs);
             self.draw_agents(f, agents);
+            self.env_table_area = Rect::default();
             self.draw_hints(f, footer);
         }
         if self.log_popup.is_some() {
             self.draw_log_popup(f, f.area());
         } else {
             self.popup_area = None;
+            self.popup_inner_rect = Rect::default();
+            self.popup_copy_rect = Rect::default();
+            self.popup_close_rect = Rect::default();
         }
+        self.draw_copy_toast(f, f.area());
     }
 
-    fn draw_banner(&self, f: &mut Frame, area: Rect, big: bool) {
+    fn is_copy_selected(&self, target: &CopyTarget) -> bool {
+        self.copy_feedback.as_ref().is_some_and(|fb| {
+            fb.error.is_none() && fb.at.elapsed() < COPY_TOAST_TTL && &fb.target == target
+        })
+    }
+
+    fn copy_value(&mut self, target: CopyTarget, label: impl Into<String>, value: String) {
+        let label = label.into();
+        let error = match self.clipboard.as_mut() {
+            Some(sink) => sink(&value).err(),
+            None => None,
+        };
+        self.copy_feedback = Some(CopyFeedback {
+            target,
+            label,
+            value,
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn draw_banner(&mut self, f: &mut Frame, area: Rect, big: bool) {
         let lines: Vec<Line> = if big {
             MENTIS_PART
                 .iter()
@@ -312,6 +409,47 @@ impl Dashboard {
                 Span::styled(spaced(chat), bold(Color::Cyan)),
             ])]
         };
+        let dash_url = self.info.dashboard_url();
+        let dash_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
+            bold(Color::Cyan).add_modifier(Modifier::REVERSED)
+        } else {
+            bold(Color::Cyan)
+        };
+        let path_style = if self.is_copy_selected(&CopyTarget::DataPath) {
+            Style::new()
+                .fg(Color::White)
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            secondary()
+        };
+
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        let inner_w = area.width.saturating_sub(2);
+        let dash_prefix = " Dashboard: ";
+        let dash_text_w = (dash_prefix.chars().count() + dash_url.chars().count() + 1) as u16;
+        let dash_w = dash_text_w.min(inner_w);
+        self.dashboard_url_rect = if area.height > 0 && dash_w > 0 {
+            Rect::new(area.x.saturating_add(1), bottom_y, dash_w, 1)
+        } else {
+            Rect::default()
+        };
+
+        let path_text_w = (self.info.data_path.chars().count() + 2) as u16;
+        let path_w = path_text_w.min(inner_w);
+        let path_x = area
+            .x
+            .saturating_add(area.width.saturating_sub(1))
+            .saturating_sub(path_w);
+        let dash_end = self
+            .dashboard_url_rect
+            .x
+            .saturating_add(self.dashboard_url_rect.width);
+        self.data_path_rect = if area.height > 0 && path_w > 0 && path_x >= dash_end {
+            Rect::new(path_x, bottom_y, path_w, 1)
+        } else {
+            Rect::default()
+        };
+
         let block = panel(false)
             .title_top(
                 Line::from(Span::styled(
@@ -322,15 +460,15 @@ impl Dashboard {
             )
             .title_bottom(
                 Line::from(vec![
-                    Span::styled(" Dashboard: ", secondary()),
-                    Span::styled(format!("{} ", self.info.dashboard_url()), bold(Color::Cyan)),
+                    Span::styled(dash_prefix, secondary()),
+                    Span::styled(format!("{dash_url} "), dash_style),
                 ])
                 .left_aligned(),
             )
             .title_bottom(
                 Line::from(Span::styled(
                     format!(" {} ", self.info.data_path),
-                    secondary(),
+                    path_style,
                 ))
                 .right_aligned(),
             );
@@ -342,7 +480,7 @@ impl Dashboard {
         );
     }
 
-    fn draw_tiles(&self, f: &mut Frame, area: Rect) {
+    fn draw_tiles(&mut self, f: &mut Frame, area: Rect) {
         let tiles = [
             ("LISTEN", self.info.url.clone()),
             ("MESSAGES SENT", self.overview.messages_sent.to_string()),
@@ -356,11 +494,17 @@ impl Dashboard {
             Constraint::Fill(3),
         ])
         .areas(area);
+        self.listen_url_rect = areas[0];
+        let listen_style = if self.is_copy_selected(&CopyTarget::ListenUrl) {
+            Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
         for ((label, value), area) in tiles.into_iter().zip(areas) {
             let value = if label == "LISTEN" {
                 Line::from(vec![
                     Span::styled("● ", bold(Color::Green)),
-                    Span::styled(value, Style::new().add_modifier(Modifier::BOLD)),
+                    Span::styled(value, listen_style),
                 ])
             } else {
                 Line::from(Span::styled(
@@ -504,19 +648,42 @@ impl Dashboard {
             .min(count.saturating_sub(1));
         self.env_table.select(Some(selected));
 
-        let rows = entries.iter().map(|entry| {
+        let rows = entries.iter().enumerate().map(|(idx, entry)| {
+            let key_enum = EnvKey::ALL.get(idx).copied();
             let style = env_row_style(entry);
+            let key_style =
+                if key_enum.is_some_and(|k| self.is_copy_selected(&CopyTarget::EnvKey(k))) {
+                    style.add_modifier(Modifier::REVERSED)
+                } else {
+                    style
+                };
+            let val_selected =
+                key_enum.is_some_and(|k| self.is_copy_selected(&CopyTarget::EnvValue(k)));
             let mode_label = match (entry.apply_mode, entry.pending_restart) {
                 (ApplyMode::Live, _) => "live",
                 (ApplyMode::Restart, false) => "restart",
                 (ApplyMode::Restart, true) => "restart*",
             };
             let value_span = match &entry.current {
-                Some(v) => Span::styled(plain(v), style),
-                None => Span::styled("(default)", secondary()),
+                Some(v) => Span::styled(
+                    plain(v),
+                    if val_selected {
+                        style.add_modifier(Modifier::REVERSED)
+                    } else {
+                        style
+                    },
+                ),
+                None => Span::styled(
+                    "(default)",
+                    if val_selected {
+                        secondary().add_modifier(Modifier::REVERSED)
+                    } else {
+                        secondary()
+                    },
+                ),
             };
             Row::new([
-                Cell::from(Span::styled(entry.key.clone(), style)),
+                Cell::from(Span::styled(entry.key.clone(), key_style)),
                 Cell::from(Span::styled(mode_label, style)),
                 Cell::from(value_span),
                 Cell::from(Span::styled(entry.default.clone(), secondary())),
@@ -542,6 +709,8 @@ impl Dashboard {
             table.highlight_symbol(NO_MARKER)
         };
         f.render_stateful_widget(table, table_area, &mut self.env_table);
+        self.env_table_area = table_area;
+        self.env_table_offset = self.env_table.offset();
 
         let visible = table_area.height.saturating_sub(1) as usize;
         if count > visible && visible > 0 {
@@ -584,18 +753,83 @@ impl Dashboard {
         let popup_rect = centered_popup(area);
         self.popup_area = Some(popup_rect);
         f.render_widget(Clear, popup_rect);
+
+        let copy_label = " [Copy] ";
+        let close_label = "[×] ";
+        let controls_w = (copy_label.chars().count() + close_label.chars().count()) as u16;
+        let close_w = close_label.chars().count() as u16;
+        let copy_w = copy_label.chars().count() as u16;
+        let right_edge = popup_rect
+            .x
+            .saturating_add(popup_rect.width.saturating_sub(1));
+        self.popup_close_rect =
+            Rect::new(right_edge.saturating_sub(close_w), popup_rect.y, close_w, 1);
+        self.popup_copy_rect = Rect::new(
+            right_edge.saturating_sub(controls_w),
+            popup_rect.y,
+            copy_w,
+            1,
+        );
+
+        let copied = self.is_copy_selected(&CopyTarget::LogPopup);
+        let copy_btn_style = if copied {
+            bold(Color::Green).add_modifier(Modifier::REVERSED)
+        } else {
+            bold(Color::Cyan)
+        };
         let block = panel(true)
             .title_top(Line::from(Span::styled(" Log entry ", bold(Color::Yellow))).left_aligned())
             .title_top(
-                Line::from(Span::styled(" [×] Esc/Click close ", secondary())).right_aligned(),
+                Line::from(vec![
+                    Span::styled(copy_label, copy_btn_style),
+                    Span::styled(close_label, bold(Color::Yellow)),
+                ])
+                .right_aligned(),
             );
-        let style = popup_log_style(&popup.text);
+        self.popup_inner_rect = block.inner(popup_rect);
+        let style = if copied {
+            popup_log_style(&popup.text).add_modifier(Modifier::REVERSED)
+        } else {
+            popup_log_style(&popup.text)
+        };
         let body = Paragraph::new(popup.text.as_str())
             .style(style)
             .wrap(Wrap { trim: false })
             .scroll((popup.scroll, 0))
             .block(block);
         f.render_widget(body, popup_rect);
+    }
+
+    fn draw_copy_toast(&self, f: &mut Frame, area: Rect) {
+        let Some(fb) = &self.copy_feedback else {
+            return;
+        };
+        if fb.at.elapsed() >= COPY_TOAST_TTL || area.width == 0 || area.height == 0 {
+            return;
+        }
+        let (text, style) = match &fb.error {
+            None => (
+                format!(" ✓ {} copied to clipboard ", fb.label),
+                bold(Color::Green).add_modifier(Modifier::REVERSED),
+            ),
+            Some(err) => (
+                format!(" ✗ Copy failed: {} ", plain(err)),
+                bold(Color::Red).add_modifier(Modifier::REVERSED),
+            ),
+        };
+        let width = (text.chars().count() as u16).min(area.width);
+        let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+        let y = if area.height >= 3 {
+            area.y.saturating_add(area.height.saturating_sub(2))
+        } else {
+            area.y.saturating_add(area.height.saturating_sub(1))
+        };
+        let toast_rect = Rect::new(x, y, width, 1);
+        f.render_widget(Clear, toast_rect);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, style))).alignment(Alignment::Center),
+            toast_rect,
+        );
     }
 
     /// The footer: the focused pane's keys in white, each followed by its
@@ -614,7 +848,8 @@ impl Dashboard {
             vec![
                 hint("↑↓", "scroll"),
                 hint("PgUp/PgDn", "page"),
-                hint("Esc/Enter/Click", "close"),
+                hint("Click/c", "copy"),
+                hint("Esc/Enter", "close"),
             ]
         } else if self.env_edit.is_some() {
             vec![hint("Enter", "save"), hint("Esc", "cancel")]
@@ -804,6 +1039,11 @@ impl Dashboard {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') => {
                 self.log_popup = None;
             }
+            KeyCode::Char('c') | KeyCode::Char('y') => {
+                if let Some(text) = self.log_popup.as_ref().map(|p| p.text.clone()) {
+                    self.copy_value(CopyTarget::LogPopup, "Log entry", text);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(p) = &mut self.log_popup {
                     p.scroll = p.scroll.saturating_sub(1);
@@ -834,18 +1074,26 @@ impl Dashboard {
         false
     }
 
-    /// Applies one mouse event: left-clicking a visible log row opens that
-    /// entry in a popup window; clicking outside the popup or on its top
-    /// border closes it; scroll wheel scrolls the popup or focused pane.
+    /// Applies one mouse event: clicking copyable values (Dashboard URL,
+    /// Listen URL, Data folder, environment variable names/values, or an open
+    /// log entry / `[Copy]`) auto-selects and copies them to the clipboard;
+    /// clicking a visible log row opens its full popup; clicking `[×]` or
+    /// outside the popup closes it; scroll wheel scrolls the popup or pane.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
         if self.log_popup.is_some() {
             match kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let close = match self.popup_area {
-                        Some(rect) => !rect_contains(rect, column, row) || row == rect.y,
-                        None => true,
-                    };
-                    if close {
+                    if rect_contains(self.popup_copy_rect, column, row)
+                        || rect_contains(self.popup_inner_rect, column, row)
+                    {
+                        if let Some(text) = self.log_popup.as_ref().map(|p| p.text.clone()) {
+                            self.copy_value(CopyTarget::LogPopup, "Log entry", text);
+                        }
+                    } else if rect_contains(self.popup_close_rect, column, row)
+                        || !self
+                            .popup_area
+                            .is_some_and(|rect| rect_contains(rect, column, row))
+                    {
                         self.log_popup = None;
                     }
                 }
@@ -865,10 +1113,47 @@ impl Dashboard {
         }
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if rect_contains(self.logs_inner, column, row) {
+                if rect_contains(self.dashboard_url_rect, column, row) {
+                    let url = self.info.dashboard_url();
+                    self.copy_value(CopyTarget::DashboardUrl, "Dashboard URL", url);
+                } else if rect_contains(self.data_path_rect, column, row) {
+                    let path = self.info.data_path.clone();
+                    self.copy_value(CopyTarget::DataPath, "Data folder", path);
+                } else if rect_contains(self.listen_url_rect, column, row) {
+                    let url = self.info.url.clone();
+                    self.copy_value(CopyTarget::ListenUrl, "Listen URL", url);
+                } else if rect_contains(self.logs_inner, column, row) {
                     let offset = (row - self.logs_inner.y) as usize;
                     self.focus = Focus::Logs;
                     self.open_log_popup(self.log_scroll.saturating_add(offset));
+                } else if self.show_env
+                    && rect_contains(self.env_table_area, column, row)
+                    && row > self.env_table_area.y
+                {
+                    let idx = self
+                        .env_table_offset
+                        .saturating_add((row - self.env_table_area.y - 1) as usize);
+                    if let Some(&key) = EnvKey::ALL.get(idx) {
+                        self.focus = Focus::Env;
+                        self.env_table.select(Some(idx));
+                        self.env_status = None;
+                        let on_var_col =
+                            column < self.env_table_area.x.saturating_add(ENV_VAR_COL_END);
+                        if on_var_col || key.is_secret() {
+                            self.copy_value(
+                                CopyTarget::EnvKey(key),
+                                key.as_str(),
+                                key.as_str().to_string(),
+                            );
+                        } else {
+                            let entry = self.config.entry(key);
+                            self.copy_value(
+                                CopyTarget::EnvValue(key),
+                                format!("{} value", key.as_str()),
+                                entry.effective,
+                            );
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollUp => self.scroll(true, 3),

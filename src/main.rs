@@ -9,10 +9,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use mentischat::bus::{Bus, Retention, SnapshotError, TrafficLog};
+use mentischat::bus::{Bus, Retention, SnapshotError};
+use mentischat::config::{plain_mode_enabled, traffic_log, RuntimeConfig};
 use mentischat::listen_addr;
 use mentischat::tui::{self, LogBuffer};
 use tokio::sync::Notify;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 /// Set when graceful shutdown could not wipe the mailbox on disk.
 static SHUTDOWN_WIPE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -102,36 +104,11 @@ async fn run_client(_args: Vec<String>) -> ExitCode {
 }
 
 /// The live view needs a terminal on both ends; under launchd, a pipe, or with
-/// `MENTISCHAT_PLAIN` set, the daemon logs plain lines instead.
+/// `MENTISCHAT_PLAIN=1` set, the daemon logs plain lines instead.
 fn wants_terminal_view() -> bool {
-    std::env::var_os("MENTISCHAT_PLAIN").is_none()
+    !plain_mode_enabled(std::env::var("MENTISCHAT_PLAIN").ok().as_deref())
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
-}
-
-/// What the log shows of traffic, from `MENTISCHAT_OBSERVE` (`0`, `1` or
-/// unset). The live view shows traffic with previews unless it is `0`, which
-/// keeps it to names, ids and sizes. Plain logs end up in files (launchd, a
-/// pipe), which a line per message would grow without bound and where a body
-/// would outlive the mailbox: they carry traffic only when it is `1`, and
-/// never previews.
-fn traffic_log(use_view: bool, observe: Option<&str>) -> Result<TrafficLog, String> {
-    let observe = match observe {
-        None => None,
-        Some("0") => Some(false),
-        Some("1") => Some(true),
-        Some(other) => {
-            return Err(format!(
-                "MENTISCHAT_OBSERVE must be 0 or 1, not {:?}",
-                other.chars().take(32).collect::<String>()
-            ))
-        }
-    };
-    Ok(match (use_view, observe) {
-        (true, None | Some(true)) => TrafficLog::WithPreviews,
-        (true, Some(false)) | (false, Some(true)) => TrafficLog::Metadata,
-        (false, None | Some(false)) => TrafficLog::Off,
-    })
 }
 
 async fn run_daemon() -> ExitCode {
@@ -147,10 +124,17 @@ async fn run_daemon() -> ExitCode {
             .init();
     } else {
         tracing_subscriber::fmt()
+            .with_ansi(false)
             .with_target(false)
             .compact()
+            .with_writer(logs.clone().and(std::io::stdout))
             .init();
     }
+
+    let runtime_config = Arc::new(RuntimeConfig::from_env(
+        |var| std::env::var(var).ok(),
+        use_view,
+    ));
 
     let observe = std::env::var("MENTISCHAT_OBSERVE").ok();
     let traffic = match traffic_log(use_view, observe.as_deref()) {
@@ -298,10 +282,18 @@ async fn run_daemon() -> ExitCode {
             }
         }
     }
+    runtime_config.attach_bus(bus.clone());
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
 
+    let quit = Arc::new(Notify::new());
+    runtime_config.attach_daemon(quit.clone(), bound_addr);
+
+    let dashboard_url = format!("http://{bound_addr}/dashboard");
     let dashboard = mentischat::dashboard::DashboardConfig::from_env(|v| std::env::var(v).ok())
-        .with_dir(&data_dir);
+        .with_dir(&data_dir)
+        .with_logs(logs.clone())
+        .with_config(runtime_config.clone())
+        .with_url(dashboard_url);
     let operator = match dashboard.operator_name() {
         Ok(name) => name,
         Err(_) => {
@@ -332,7 +324,6 @@ async fn run_daemon() -> ExitCode {
         None => None,
     };
     let shutdown_bus = bus.clone();
-    let quit = Arc::new(Notify::new());
 
     tracing::info!(
         addr = %bound_addr,
@@ -342,7 +333,13 @@ async fn run_daemon() -> ExitCode {
 
     let running = Arc::new(AtomicBool::new(true));
     let view = use_view.then(|| {
-        let (bus, logs, running, quit) = (bus.clone(), logs, running.clone(), quit.clone());
+        let (bus, logs, running, quit, cfg) = (
+            bus.clone(),
+            logs,
+            running.clone(),
+            quit.clone(),
+            runtime_config.clone(),
+        );
         let handle = tokio::runtime::Handle::current();
         let info = tui::Info {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -353,11 +350,12 @@ async fn run_daemon() -> ExitCode {
         std::thread::spawn(move || {
             tui::run_guarded(
                 || {
-                    tui::run(
+                    tui::run_with_config(
                         || handle.block_on(bus.overview()).ok(),
                         &logs,
                         info,
                         &running,
+                        cfg,
                     )
                 },
                 &quit,
@@ -369,11 +367,16 @@ async fn run_daemon() -> ExitCode {
         mentischat::low_latency_listener(listener),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_bus, quit, persist))
+    .with_graceful_shutdown(shutdown_signal(
+        shutdown_bus,
+        quit,
+        runtime_config.persist_flag(),
+    ))
     .await;
     sweeper.abort();
     if let Some(task) = remote_server {
         task.abort();
+        let _ = task.await;
     }
     running.store(false, Ordering::Relaxed);
     if let Some(view) = view {
@@ -391,7 +394,39 @@ async fn run_daemon() -> ExitCode {
         eprintln!("mentischat: shutdown could not discard mailbox on disk");
         return ExitCode::FAILURE;
     }
+    if runtime_config.restart_requested() {
+        return exec_restart(&runtime_config);
+    }
     ExitCode::SUCCESS
+}
+
+/// Replace the current daemon process in place with the staged environment
+/// overrides from `config`.
+fn exec_restart(config: &RuntimeConfig) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("mentischat: restart failed (current_exe): {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    for (key, value) in config.restart_env_overrides() {
+        match value {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    let err = cmd.exec();
+    eprintln!("mentischat: restart failed (exec): {err}");
+    ExitCode::FAILURE
 }
 
 /// Bind and serve the remote listener (see `mentischat::remote`) on its own
@@ -444,12 +479,17 @@ async fn serve_remote(
 }
 
 /// Expire read mail and idle agents on the retention's interval until the
-/// bus closes.
+/// bus closes, waking early if retention settings are updated live.
 async fn sweep_forever(bus: Arc<Bus>) {
-    let mut tick = tokio::time::interval(bus.retention().sweep_interval());
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        let changed = bus.retention_changed();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let interval = bus.retention().sweep_interval();
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = changed => continue,
+        }
         match bus.sweep().await {
             Ok(out) if out.is_empty() => {}
             Ok(out) => tracing::info!(
@@ -464,7 +504,7 @@ async fn sweep_forever(bus: Arc<Bus>) {
     }
 }
 
-async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: bool) {
+async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBool>) {
     use tokio::signal::unix::{signal, SignalKind};
     let terminate = async {
         match signal(SignalKind::terminate()) {
@@ -480,7 +520,7 @@ async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: bool) {
         _ = quit.notified() => {}
     }
     tracing::info!("shutting down");
-    if persist {
+    if persist.load(Ordering::Relaxed) {
         bus.close().await;
     } else if let Err(e) = bus.shutdown().await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");

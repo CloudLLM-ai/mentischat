@@ -881,3 +881,118 @@ fn test_client_commands_reach_a_remote_listener() {
     assert_eq!(code, Some(1), "a stranger signing as Vega is refused");
     assert!(err.contains("unauthorized"), "{err}");
 }
+
+/// Updating a restart-required variable via `/dashboard/api/env` and calling
+/// `/dashboard/api/restart` replaces the daemon process in place (same PID)
+/// with the new environment active, and `GET /dashboard/api/logs` returns
+/// captured daemon logs newest-first even in plain mode.
+#[test]
+fn test_dashboard_live_env_update_and_in_place_restart() {
+    use std::net::TcpListener;
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string())
+        .env("MENTISCHAT_DASHBOARD_PIN", "testpin123456")
+        .env("MENTISCHAT_PERSIST", "1");
+
+    let daemon = Running::start(cmd);
+    let addr = daemon.addr;
+    assert_eq!(addr.port(), port);
+    let pid_before = daemon.child.id();
+
+    let raw_http = |req: &str| -> (u16, String, String) {
+        let mut s = std::net::TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(common::process::STARTUP)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").expect("http split");
+        let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head.to_string(), body.to_string())
+    };
+
+    let login = || -> String {
+        let body = "pin=testpin123456";
+        let req = format!(
+            "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, head, _) = raw_http(&req);
+        assert_eq!(status, 303, "{head}");
+        head.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.trim().split(';').next().unwrap_or("").to_string())
+            })
+            .expect("session cookie")
+    };
+
+    let cookie = login();
+
+    // Logs endpoint works in plain mode and returns newest line first.
+    let (status, _, logs_body) = raw_http(&format!(
+        "GET /dashboard/api/logs HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(status, 200, "{logs_body}");
+    let logs_json: serde_json::Value = serde_json::from_str(&logs_body).unwrap();
+    let lines = logs_json["lines"].as_array().unwrap();
+    assert!(
+        !lines.is_empty(),
+        "plain mode also captures logs for dashboard"
+    );
+    assert!(
+        lines[0].as_str().unwrap().contains("serving MCP"),
+        "newest startup line is on top: {lines:?}"
+    );
+
+    // Stage a restart-required variable (MENTISCHAT_OPERATOR) and restart in place.
+    let payload = r#"{"key":"MENTISCHAT_OPERATOR","value":"ops_restarted"}"#;
+    let (status, _, body) = raw_http(&format!(
+        "POST /dashboard/api/env HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nX-MentisChat-Dashboard: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    ));
+    assert_eq!(status, 200, "{body}");
+
+    let (status, _, body) = raw_http(&format!(
+        "POST /dashboard/api/restart HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nX-MentisChat-Dashboard: 1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    ));
+    assert_eq!(status, 200, "{body}");
+
+    // Wait for the re-exec'd daemon (same PID!) to come back up with the new operator.
+    daemon.wait_for_log("operator=ops_restarted");
+    assert_eq!(
+        daemon.child.id(),
+        pid_before,
+        "in-place exec keeps the exact same PID"
+    );
+
+    // Log in again and confirm the new operator is active on the restarted daemon.
+    let mut verified = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok((200, _)) = common::process::try_http(addr, "GET", "/health", None) {
+            let new_cookie = login();
+            let (st, _, ov) = raw_http(&format!(
+                "GET /dashboard/api/overview HTTP/1.1\r\nHost: {addr}\r\nCookie: {new_cookie}\r\nConnection: close\r\n\r\n"
+            ));
+            if st == 200 {
+                let j: serde_json::Value = serde_json::from_str(&ov).unwrap();
+                assert_eq!(j["dashboard"]["operator"]["name"], "ops_restarted");
+                assert_eq!(j["dashboard"]["needsRestart"], false);
+                verified = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(verified, "restarted daemon did not serve updated operator");
+
+    let status = daemon.terminate();
+    assert!(status.success(), "clean shutdown after restart: {status:?}");
+}

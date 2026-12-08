@@ -19,13 +19,15 @@ use ratatui::crossterm::{
     execute,
 };
 
+use super::rooms::{RoomAction, RoomActionOutcome};
 use super::terminal::{forward, scoped_panic_hook, PanicHook};
-use super::{Dashboard, Info, LogBuffer};
-use crate::bus::Overview;
+use super::{Dashboard, Info, LogBuffer, MainTab};
+use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview};
 use crate::config::RuntimeConfig;
 
 const REFRESH: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(200);
+const ROOMS_REFRESH: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_millis(120);
 
 /// Runs the terminal view until the user quits or `running` is cleared.
 ///
@@ -116,6 +118,12 @@ fn run_clipboard_helper(program: &str, args: &[&str], text: &str) -> Result<(), 
     }
 }
 
+/// Snapshot of live chatrooms and the currently selected room's messages.
+pub type LiveRoomsSnapshot = (
+    Vec<OperatorRoom>,
+    Option<(String, Vec<OperatorRoomMessage>)>,
+);
+
 /// Like [`run`], backed by a shared [`RuntimeConfig`] so environment edits
 /// take effect live or trigger a daemon restart.
 ///
@@ -123,13 +131,41 @@ fn run_clipboard_helper(program: &str, args: &[&str], text: &str) -> Result<(), 
 ///
 /// Any terminal I/O failure.
 pub fn run_with_config(
-    mut overview: impl FnMut() -> Option<Overview>,
+    overview: impl FnMut() -> Option<Overview>,
     logs: &LogBuffer,
     info: Info,
     running: &AtomicBool,
     config: Arc<RuntimeConfig>,
 ) -> io::Result<bool> {
-    let mut dash = Dashboard::with_config(info, config).with_clipboard(copy_to_system_clipboard);
+    run_live(
+        overview,
+        |_| None,
+        |_| Err("room management is unavailable in this view".into()),
+        logs,
+        info,
+        running,
+        config,
+    )
+}
+
+/// Full interactive terminal view with live chatroom streaming and signed
+/// operator room actions (invite, token mint, kick/ban/unban, create room).
+///
+/// # Errors
+///
+/// Any terminal I/O failure.
+pub fn run_live(
+    mut overview: impl FnMut() -> Option<Overview>,
+    mut live_rooms: impl FnMut(Option<&str>) -> Option<LiveRoomsSnapshot>,
+    on_room_action: impl FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
+    logs: &LogBuffer,
+    info: Info,
+    running: &AtomicBool,
+    config: Arc<RuntimeConfig>,
+) -> io::Result<bool> {
+    let mut dash = Dashboard::with_config(info, config)
+        .with_clipboard(copy_to_system_clipboard)
+        .with_room_handler(on_room_action);
     // ratatui's hook restores the terminal on a panic on *any* thread; the
     // view keeps drawing after a request handler panics, so scope it to this
     // thread and give every other thread the hook that was there before.
@@ -146,23 +182,44 @@ pub fn run_with_config(
         let mut latest = Overview::default();
         let mut last_refresh: Option<Instant> = None;
         while running.load(Ordering::Relaxed) {
-            if last_refresh.is_none_or(|t| t.elapsed() >= REFRESH) {
+            let cadence = if dash.main_tab() == MainTab::Rooms {
+                ROOMS_REFRESH
+            } else {
+                REFRESH
+            };
+            if last_refresh.is_none_or(|t| t.elapsed() >= cadence) {
                 if let Some(fresh) = overview() {
                     latest = fresh;
                 }
                 dash.update(logs.lines(), latest.clone());
+                let sel = dash.selected_room().map(str::to_string);
+                if let Some((rooms, msgs)) = live_rooms(sel.as_deref()) {
+                    dash.update_rooms(rooms, msgs);
+                }
                 last_refresh = Some(Instant::now());
             }
             terminal.draw(|f| dash.render(f))?;
             if event::poll(POLL)? {
+                let prev_tab = dash.main_tab();
+                let prev_room = dash.selected_room().map(str::to_string);
+                let mut needs_refresh = false;
                 match event::read()? {
-                    Event::Key(k)
-                        if k.kind == KeyEventKind::Press && dash.on_key(k.code, k.modifiers) =>
-                    {
-                        return Ok(true);
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        if dash.on_key(k.code, k.modifiers) {
+                            return Ok(true);
+                        }
+                        if k.code == ratatui::crossterm::event::KeyCode::Enter {
+                            needs_refresh = true;
+                        }
                     }
                     Event::Mouse(m) => dash.on_mouse(m.kind, m.column, m.row),
                     _ => {}
+                }
+                if needs_refresh
+                    || dash.main_tab() != prev_tab
+                    || dash.selected_room().map(str::to_string) != prev_room
+                {
+                    last_refresh = None;
                 }
             }
         }

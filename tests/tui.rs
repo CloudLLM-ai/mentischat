@@ -6,9 +6,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mentischat::bus::{AgentOverview, Bus, Overview, TrafficLog};
+use mentischat::bus::{
+    AgentOverview, Ban, Bus, OperatorMember, OperatorRoom, OperatorRoomMessage, Overview, Role,
+    SignedRequest, TrafficLog,
+};
 use mentischat::config::{EnvKey, RuntimeConfig};
-use mentischat::tui::{run_guarded, Dashboard, Focus, Info, LogBuffer};
+use mentischat::dashboard::operator::Operator;
+use mentischat::names::{AgentName, RoomName};
+use mentischat::signed::{register_key_payload, Keypair, SignedOp};
+use mentischat::tui::{
+    execute_room_action, run_guarded, Dashboard, Focus, Info, LogBuffer, MainTab, RoomAction,
+    RoomActionOutcome,
+};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
@@ -554,14 +563,24 @@ fn key_guide_is_white_keys_and_gray_descriptions_with_no_bar() {
         "↑↓",
         "PgUp/PgDn",
         "Home",
-        "Click/Enter",
+        "Enter",
+        "2 rooms",
         "Tab",
         "e env",
         "q quit",
     ] {
         assert_eq!(buf[(col(key), y)].fg, Color::White, "key {key:?}");
     }
-    for description in ["scroll", "page", "top", "open", "next pane", "env", "quit"] {
+    for description in [
+        "scroll",
+        "page",
+        "top",
+        "open",
+        "rooms",
+        "next pane",
+        "env",
+        "quit",
+    ] {
         assert_eq!(
             buf[(col(description), y)].fg,
             Color::DarkGray,
@@ -1029,6 +1048,400 @@ fn clipboard_failure_shows_error_toast() {
     assert_eq!(dash.last_copied(), None);
     let out = rendered(&mut dash, 100, 30);
     assert!(out.contains("Copy failed: pbcopy missing"), "{out}");
+}
+
+fn sample_rooms() -> Vec<OperatorRoom> {
+    vec![
+        OperatorRoom {
+            room: "lobby".into(),
+            description: Some("General lobby".into()),
+            public: true,
+            signed: true,
+            encrypted: false,
+            members: vec![
+                OperatorMember {
+                    agent: "Agy".into(),
+                    role: Some(Role::Admin),
+                    fingerprint: Some("aaaa".into()),
+                    unread: 0,
+                },
+                OperatorMember {
+                    agent: "Orion".into(),
+                    role: Some(Role::Participant),
+                    fingerprint: Some("bbbb".into()),
+                    unread: 0,
+                },
+            ],
+            invited: vec![],
+            banned: vec![],
+            messages: 2,
+            paused: false,
+        },
+        OperatorRoom {
+            room: "secret".into(),
+            description: Some("Private ops".into()),
+            public: false,
+            signed: true,
+            encrypted: false,
+            members: vec![
+                OperatorMember {
+                    agent: "operator".into(),
+                    role: Some(Role::Admin),
+                    fingerprint: Some("cccc".into()),
+                    unread: 0,
+                },
+                OperatorMember {
+                    agent: "Vega".into(),
+                    role: Some(Role::Participant),
+                    fingerprint: Some("dddd".into()),
+                    unread: 1,
+                },
+            ],
+            invited: vec!["Orion".into()],
+            banned: vec![Ban {
+                agent: "Mallory".into(),
+                public_key: None,
+            }],
+            messages: 2,
+            paused: false,
+        },
+    ]
+}
+
+fn sample_room_messages() -> Vec<OperatorRoomMessage> {
+    vec![
+        OperatorRoomMessage {
+            id: 1,
+            from: "Agy".into(),
+            created_at: "2026-12-08T15:10:00.000Z".into(),
+            text: Some("Hello from Agy in #secret".into()),
+            signed: true,
+            verified: true,
+            encrypted: false,
+        },
+        OperatorRoomMessage {
+            id: 2,
+            from: "Vega".into(),
+            created_at: "2026-12-08T15:10:05.000Z".into(),
+            text: Some("Reply from Vega — streaming live!".into()),
+            signed: true,
+            verified: true,
+            encrypted: false,
+        },
+    ]
+}
+
+/// The top main panel offers clickable `Logs | Rooms` tabs; clicking `Rooms`
+/// opens a split chatroom viewer with public/private badges on the left and
+/// live messages on the right, using only terminal palette colors.
+#[test]
+fn rooms_tab_switches_by_click_and_key_and_streams_live_messages() {
+    let mut dash = dashboard();
+    dash.update_rooms(sample_rooms(), None);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    let buf = painted(&mut dash, 120, 34);
+    let (rx, ry) = find(&buf, "Rooms (2)");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), rx, ry);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    assert_eq!(dash.selected_room(), Some("lobby"));
+
+    let rooms_buf = painted(&mut dash, 120, 34);
+    let rooms_text = rendered(&mut dash, 120, 34);
+    assert!(rooms_text.contains("pub #lobby"), "{rooms_text}");
+    assert!(rooms_text.contains("prv #secret"), "{rooms_text}");
+    assert!(rooms_text.contains("[PUBLIC]"), "{rooms_text}");
+    let (pub_x, pub_y) = find(&rooms_buf, "pub ");
+    assert_eq!(rooms_buf[(pub_x, pub_y)].fg, Color::Cyan);
+    let (prv_x, prv_y) = find(&rooms_buf, "prv ");
+    assert_eq!(rooms_buf[(prv_x, prv_y)].fg, Color::Magenta);
+
+    // Click `#secret` on the left to select it and stream its live messages.
+    let (sx, sy) = find(&rooms_buf, "#secret");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), sx, sy);
+    assert_eq!(dash.selected_room(), Some("secret"));
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+
+    let live_buf = painted(&mut dash, 120, 34);
+    let live = rendered(&mut dash, 120, 34);
+    assert!(live.contains("[PRIVATE]"), "{live}");
+    assert!(live.contains("Hello from Agy in #secret"), "{live}");
+    assert!(live.contains("Reply from Vega — streaming live!"), "{live}");
+    assert!(live.contains("Invited: Orion"), "{live}");
+    assert!(live.contains("Banned: Mallory"), "{live}");
+    for cell in &live_buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // Clicking a room message opens the full popup (with one-click copy).
+    let (mx, my) = find(&live_buf, "Reply from Vega");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), mx, my);
+    assert!(dash.log_popup_open());
+    dash.on_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!dash.log_popup_open());
+
+    // Keyboard '1' returns to Logs tab, '2' switches back to Rooms.
+    dash.on_key(KeyCode::Char('1'), KeyModifiers::NONE);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+    dash.on_key(KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+}
+
+/// From the Chatrooms tab, the operator can create invites, mint & auto-copy
+/// invite tokens, revoke peer access (kick/ban/unban), and create new rooms.
+#[test]
+fn rooms_tab_creates_invites_mints_tokens_and_revokes_peer_access() {
+    use std::sync::Mutex;
+
+    let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = actions.clone();
+    let mut dash = dashboard().with_room_handler(move |act| {
+        recorded.lock().unwrap().push(act.clone());
+        match act {
+            RoomAction::CreateInviteToken { room, .. } => Ok(RoomActionOutcome::InviteToken {
+                message: format!("minted #{room} token"),
+                token: "mci1.demo-token-xyz".into(),
+            }),
+            other => Ok(RoomActionOutcome::Message(format!("ok: {other:?}"))),
+        }
+    });
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.set_main_tab(MainTab::Rooms);
+    // Select `#secret`.
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("secret"));
+
+    let buf = painted(&mut dash, 120, 34);
+
+    // 1. Click [+Invite], type "Orion", Enter -> InviteAgent.
+    let (ix, iy) = find(&buf, "[+Invite]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), ix + 1, iy);
+    for ch in "Orion".chars() {
+        dash.on_key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+
+    // 2. Click [Token], Enter (blank = bearer) -> CreateInviteToken + auto-copy to clipboard.
+    let (tx, ty) = find(&buf, "[Token]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), tx + 1, ty);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        dash.last_copied(),
+        Some(("Invite token", "mci1.demo-token-xyz"))
+    );
+    let with_token = rendered(&mut dash, 120, 34);
+    assert!(with_token.contains("mci1.demo-token-xyz"), "{with_token}");
+    assert!(
+        with_token.contains("Invite token copied to clipboard"),
+        "{with_token}"
+    );
+
+    // 3. Click [Revoke], pick peer with Down ("Vega"), Tab to Ban, Enter -> BanPeer.
+    let (rx, ry) = find(&buf, "[Revoke]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), rx + 1, ry);
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE); // Kick -> Ban
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE); // operator -> Vega
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+
+    // 4. Press 'x', Tab twice (Kick -> Ban -> Unban, pre-picks "Mallory"), Enter -> UnbanPeer.
+    dash.on_key(KeyCode::Char('x'), KeyModifiers::NONE);
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+
+    // 5. Press 'n' to create a new private room "vault".
+    dash.on_key(KeyCode::Char('n'), KeyModifiers::NONE);
+    for ch in "vault".chars() {
+        dash.on_key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+
+    let got = actions.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            RoomAction::InviteAgent {
+                room: "secret".into(),
+                agent: "Orion".into(),
+            },
+            RoomAction::CreateInviteToken {
+                room: "secret".into(),
+                agent: None,
+            },
+            RoomAction::BanPeer {
+                room: "secret".into(),
+                agent: "Vega".into(),
+            },
+            RoomAction::UnbanPeer {
+                room: "secret".into(),
+                agent: "Mallory".into(),
+            },
+            RoomAction::CreateRoom {
+                room: "vault".into(),
+                public: false,
+            },
+        ]
+    );
+}
+
+/// Real end-to-end check against `Bus` + `Operator`: creating a private room,
+/// minting an invite token, inviting a keyed peer, streaming messages via
+/// `Bus::operator_room_messages`, and revoking access (kick, ban, unban).
+#[tokio::test]
+async fn operator_room_messages_and_execute_room_action_work_against_real_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+
+    // Register a keyed peer Vega.
+    let vega_keys = Keypair::from_seed([7; 32]);
+    let vega = AgentName::parse("Vega").unwrap();
+    bus.register(&vega).await.unwrap();
+    bus.register_key(
+        &vega,
+        vega_keys.public(),
+        &vega_keys.sign(&register_key_payload("Vega", &vega_keys.public())),
+    )
+    .await
+    .unwrap();
+
+    // 1. Create private room `#vault`.
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateRoom {
+            room: "vault".into(),
+            public: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Mint a one-time invite token.
+    let tok = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateInviteToken {
+            room: "vault".into(),
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    match tok {
+        RoomActionOutcome::InviteToken { token, .. } => {
+            assert!(token.starts_with("mci1."), "{token}");
+        }
+        other => panic!("expected InviteToken, got {other:?}"),
+    }
+
+    // 3. Invite Vega directly; Vega joins and posts a signed message + an encrypted one.
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::InviteAgent {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let vault = RoomName::parse("vault").unwrap();
+    let sign_vega = |counter: u64, op_body: SignedOp| SignedRequest {
+        agent: vega.clone(),
+        room: vault.clone(),
+        counter,
+        signature: vega_keys.sign(&op_body.payload("vault", "Vega", counter)),
+        op: op_body,
+    };
+    bus.signed_op(sign_vega(1, SignedOp::Join)).await.unwrap();
+    bus.signed_op(sign_vega(
+        2,
+        SignedOp::Send {
+            body: "hello live viewer".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    bus.signed_op(sign_vega(
+        3,
+        SignedOp::Send {
+            body: "mls/1 app 0 deadbeef".into(),
+        },
+    ))
+    .await
+    .unwrap();
+
+    // 4. Read live messages via Bus::operator_room_messages.
+    let msgs = bus.operator_room_messages(&vault, 50).await.unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].from, "Vega");
+    assert_eq!(msgs[0].text.as_deref(), Some("hello live viewer"));
+    assert!(msgs[0].signed && msgs[0].verified && !msgs[0].encrypted);
+    assert!(msgs[1].encrypted && msgs[1].text.is_none());
+
+    // 5. Kick Vega, then Ban Vega, then Unban Vega.
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::KickPeer {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
+    assert!(!vault_view.public);
+    assert!(vault_view.members.iter().all(|m| m.agent != "Vega"));
+
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::BanPeer {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
+    assert!(
+        vault_view
+            .banned
+            .iter()
+            .any(|b| b.agent.eq_ignore_ascii_case("Vega")),
+        "{:?}",
+        vault_view.banned
+    );
+
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::UnbanPeer {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
+    assert!(vault_view.banned.is_empty());
 }
 
 /// The AGENTS tile shows the roster's size, not how many rows the view holds.

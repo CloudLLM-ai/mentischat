@@ -26,16 +26,18 @@ use ratatui::{
     Frame,
 };
 
-use crate::bus::Overview;
+use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview, Role};
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 
 mod banner;
 mod log_buffer;
 mod painter;
+pub mod rooms;
 mod terminal;
 
 pub use log_buffer::LogBuffer;
-pub use painter::{run, run_with_config};
+pub use painter::{run, run_live, run_with_config};
+pub use rooms::{execute_room_action, RoomAction, RoomActionOutcome};
 pub use terminal::{run_guarded, scoped_panic_hook, PanicHook};
 
 use banner::{banner_width, BANNER_ROWS, CHAT_PART, MENTIS_PART, TITLE};
@@ -145,8 +147,74 @@ const COPY_TOAST_TTL: Duration = Duration::from_secs(3);
 /// Width of the VARIABLE column in the Environment table (plus 2-col marker).
 const ENV_VAR_COL_END: u16 = 30;
 
+/// Active tab shown inside the main top panel (`Logs` or `Rooms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainTab {
+    /// Daemon log stream (newest on top).
+    Logs,
+    /// Split-pane live chatroom viewer and access controls.
+    Rooms,
+}
+
 /// Callback invoked when the user clicks a copyable value in the TUI.
 pub type ClipboardSink = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
+/// Callback invoked when the user performs a room action (invite, token,
+/// kick, ban, unban, or create room) from the Chatrooms tab.
+pub type RoomActionHandler = Box<dyn FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomsSubFocus {
+    List,
+    Messages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevokeMode {
+    Kick,
+    Ban,
+    Unban,
+}
+
+impl RevokeMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Kick => Self::Ban,
+            Self::Ban => Self::Unban,
+            Self::Unban => Self::Kick,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Kick => "Kick",
+            Self::Ban => "Ban",
+            Self::Unban => "Unban",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RoomPrompt {
+    Invite {
+        room: String,
+        input: String,
+    },
+    Token {
+        room: String,
+        input: String,
+    },
+    Revoke {
+        room: String,
+        mode: RevokeMode,
+        input: String,
+        pick_idx: usize,
+    },
+    CreateRoom {
+        public: bool,
+        input: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyTarget {
@@ -156,6 +224,7 @@ enum CopyTarget {
     EnvKey(EnvKey),
     EnvValue(EnvKey),
     LogPopup,
+    InviteToken,
 }
 
 #[derive(Debug, Clone)]
@@ -206,8 +275,38 @@ pub struct Dashboard {
     focus: Focus,
     /// Lines scrolled down from the newest log line at the top; 0 follows top.
     log_scroll: usize,
+    /// Active tab in the top main panel (`Logs` or `Rooms`).
+    main_tab: MainTab,
+    /// Clickable hit rects for the `Logs` and `Rooms` tabs on the panel border.
+    tab_logs_rect: Rect,
+    tab_rooms_rect: Rect,
     /// Last rendered inner rectangle of the Logs pane, for mouse click lookup.
     logs_inner: Rect,
+    /// Live snapshot of rooms for the Chatrooms tab.
+    rooms: Vec<OperatorRoom>,
+    /// Currently selected room name (case-preserved) in the Chatrooms tab.
+    selected_room: Option<String>,
+    /// Room list scroll offset and subfocus in the Chatrooms tab.
+    room_list_offset: usize,
+    rooms_subfocus: RoomsSubFocus,
+    /// Messages currently loaded for `room_messages_for`.
+    room_messages_for: Option<String>,
+    room_messages: Vec<OperatorRoomMessage>,
+    /// Lines scrolled back from the newest bottom room message; 0 follows live.
+    room_msg_scroll: usize,
+    /// Hit rectangles for the Chatrooms tab split pane & action buttons.
+    room_list_area: Rect,
+    room_msgs_area: Rect,
+    room_btn_invite: Rect,
+    room_btn_token: Rect,
+    room_btn_revoke: Rect,
+    room_token_rect: Rect,
+    /// Inline prompt / feedback / minted token for the Chatrooms tab.
+    room_prompt: Option<RoomPrompt>,
+    room_status: Option<(bool, String)>,
+    last_invite_token: Option<(String, String)>,
+    /// Optional handler executing room actions (`Operator` in the daemon).
+    room_handler: Option<RoomActionHandler>,
     /// Last rendered clickable rectangles for banner and tile values.
     dashboard_url_rect: Rect,
     data_path_rect: Rect,
@@ -253,7 +352,27 @@ impl Dashboard {
             overview: Overview::default(),
             focus: Focus::Logs,
             log_scroll: 0,
+            main_tab: MainTab::Logs,
+            tab_logs_rect: Rect::default(),
+            tab_rooms_rect: Rect::default(),
             logs_inner: Rect::default(),
+            rooms: Vec::new(),
+            selected_room: None,
+            room_list_offset: 0,
+            rooms_subfocus: RoomsSubFocus::List,
+            room_messages_for: None,
+            room_messages: Vec::new(),
+            room_msg_scroll: 0,
+            room_list_area: Rect::default(),
+            room_msgs_area: Rect::default(),
+            room_btn_invite: Rect::default(),
+            room_btn_token: Rect::default(),
+            room_btn_revoke: Rect::default(),
+            room_token_rect: Rect::default(),
+            room_prompt: None,
+            room_status: None,
+            last_invite_token: None,
+            room_handler: None,
             dashboard_url_rect: Rect::default(),
             data_path_rect: Rect::default(),
             listen_url_rect: Rect::default(),
@@ -284,6 +403,63 @@ impl Dashboard {
     ) -> Self {
         self.clipboard = Some(Box::new(sink));
         self
+    }
+
+    /// Attach a handler that executes signed room-management actions (invite,
+    /// token mint, kick, ban, unban, create room) from the Chatrooms tab.
+    #[must_use]
+    pub fn with_room_handler(
+        mut self,
+        handler: impl FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
+    ) -> Self {
+        self.room_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Which tab is active in the top main panel (`Logs` or `Rooms`).
+    pub fn main_tab(&self) -> MainTab {
+        self.main_tab
+    }
+
+    /// Switch the active main tab (`Logs` or `Rooms`).
+    pub fn set_main_tab(&mut self, tab: MainTab) {
+        self.main_tab = tab;
+        self.focus = Focus::Logs;
+    }
+
+    /// Name of the room currently selected in the Chatrooms tab, if any.
+    pub fn selected_room(&self) -> Option<&str> {
+        self.selected_room.as_deref()
+    }
+
+    /// Update the live chatroom list and (optionally) the messages for the
+    /// currently selected room.
+    pub fn update_rooms(
+        &mut self,
+        rooms: Vec<OperatorRoom>,
+        messages: Option<(String, Vec<OperatorRoomMessage>)>,
+    ) {
+        self.rooms = rooms;
+        let still_exists = self
+            .selected_room
+            .as_deref()
+            .is_some_and(|sel| self.rooms.iter().any(|r| r.room.eq_ignore_ascii_case(sel)));
+        if !still_exists {
+            self.selected_room = self.rooms.first().map(|r| r.room.clone());
+            self.room_msg_scroll = 0;
+            self.room_messages_for = None;
+            self.room_messages.clear();
+        }
+        if let Some((room_name, msgs)) = messages {
+            if self
+                .selected_room
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&room_name))
+            {
+                self.room_messages_for = Some(room_name);
+                self.room_messages = msgs;
+            }
+        }
     }
 
     /// Label and value of the last successful click-to-copy action, if any.
@@ -336,7 +512,7 @@ impl Dashboard {
             .areas(f.area());
             self.draw_banner(f, banner, big);
             self.draw_tiles(f, tiles);
-            self.draw_logs(f, logs);
+            self.draw_main_panel(f, logs);
             self.draw_agents(f, agents);
             self.draw_env(f, env);
             self.draw_hints(f, footer);
@@ -351,7 +527,7 @@ impl Dashboard {
             .areas(f.area());
             self.draw_banner(f, banner, big);
             self.draw_tiles(f, tiles);
-            self.draw_logs(f, logs);
+            self.draw_main_panel(f, logs);
             self.draw_agents(f, agents);
             self.env_table_area = Rect::default();
             self.draw_hints(f, footer);
@@ -521,13 +697,81 @@ impl Dashboard {
         }
     }
 
-    fn draw_logs(&mut self, f: &mut Frame, area: Rect) {
-        let title = if self.log_scroll == 0 {
-            " Logs ".to_string()
-        } else {
+    fn main_panel_block(&mut self, area: Rect) -> Block<'static> {
+        let logs_label = if self.main_tab == MainTab::Logs && self.log_scroll > 0 {
             format!(" Logs (scrolled {}) ", self.log_scroll)
+        } else {
+            " Logs ".to_string()
         };
-        let block = panel(self.focus == Focus::Logs).title(title);
+        let rooms_label = format!(" Rooms ({}) ", self.rooms.len());
+        let focused = self.focus == Focus::Logs;
+        let active_style = if focused {
+            bold(Color::Yellow)
+        } else {
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
+        };
+        let logs_w = logs_label.chars().count() as u16;
+        let rooms_w = rooms_label.chars().count() as u16;
+        let tab_x = area.x.saturating_add(1);
+        self.tab_logs_rect = if area.height > 0 && area.width > 2 {
+            Rect::new(tab_x, area.y, logs_w.min(area.width.saturating_sub(2)), 1)
+        } else {
+            Rect::default()
+        };
+        let rooms_x = tab_x.saturating_add(logs_w).saturating_add(1);
+        let right_edge = area.x.saturating_add(area.width.saturating_sub(1));
+        self.tab_rooms_rect = if area.height > 0 && rooms_x < right_edge {
+            Rect::new(
+                rooms_x,
+                area.y,
+                rooms_w.min(right_edge.saturating_sub(rooms_x)),
+                1,
+            )
+        } else {
+            Rect::default()
+        };
+        let title = Line::from(vec![
+            Span::styled(
+                logs_label,
+                if self.main_tab == MainTab::Logs {
+                    active_style
+                } else {
+                    secondary()
+                },
+            ),
+            Span::styled("│", secondary()),
+            Span::styled(
+                rooms_label,
+                if self.main_tab == MainTab::Rooms {
+                    active_style
+                } else {
+                    secondary()
+                },
+            ),
+        ]);
+        panel(focused).title(title)
+    }
+
+    fn draw_main_panel(&mut self, f: &mut Frame, area: Rect) {
+        match self.main_tab {
+            MainTab::Logs => {
+                self.room_list_area = Rect::default();
+                self.room_msgs_area = Rect::default();
+                self.room_btn_invite = Rect::default();
+                self.room_btn_token = Rect::default();
+                self.room_btn_revoke = Rect::default();
+                self.room_token_rect = Rect::default();
+                self.draw_logs(f, area);
+            }
+            MainTab::Rooms => {
+                self.logs_inner = Rect::default();
+                self.draw_rooms(f, area);
+            }
+        }
+    }
+
+    fn draw_logs(&mut self, f: &mut Frame, area: Rect) {
+        let block = self.main_panel_block(area);
         let inner = block.inner(area);
         self.logs_inner = inner;
         let height = inner.height as usize;
@@ -547,6 +791,367 @@ impl Dashboard {
             let mut bar = ScrollbarState::new(max_scroll).position(self.log_scroll);
             f.render_stateful_widget(scrollbar(), area, &mut bar);
         }
+    }
+
+    fn draw_rooms(&mut self, f: &mut Frame, area: Rect) {
+        let block = self.main_panel_block(area);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.room_btn_invite = Rect::default();
+        self.room_btn_token = Rect::default();
+        self.room_btn_revoke = Rect::default();
+        self.room_token_rect = Rect::default();
+        if inner.height == 0 || inner.width == 0 {
+            self.room_list_area = Rect::default();
+            self.room_msgs_area = Rect::default();
+            return;
+        }
+        let left_w = ((u32::from(inner.width) * 32) / 100) as u16;
+        let left_w = left_w.clamp(22.min(inner.width), 32.min(inner.width));
+        let [left_area, right_area] =
+            Layout::horizontal([Constraint::Length(left_w), Constraint::Fill(1)]).areas(inner);
+
+        // Left: vertical chatroom list with public/private badge.
+        let list_block = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::new().fg(Color::DarkGray));
+        let list_inner = list_block.inner(left_area);
+        f.render_widget(list_block, left_area);
+        self.room_list_area = list_inner;
+
+        let selected_idx = self.selected_room_index();
+        let visible_rooms = list_inner.height as usize;
+        if let Some(idx) = selected_idx {
+            if idx < self.room_list_offset {
+                self.room_list_offset = idx;
+            } else if visible_rooms > 0 && idx >= self.room_list_offset + visible_rooms {
+                self.room_list_offset = idx.saturating_sub(visible_rooms.saturating_sub(1));
+            }
+        } else {
+            self.room_list_offset = 0;
+        }
+
+        if self.rooms.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled("no rooms yet (n=new)", secondary())),
+                list_inner,
+            );
+        } else {
+            let lines: Vec<Line> = self
+                .rooms
+                .iter()
+                .enumerate()
+                .skip(self.room_list_offset)
+                .take(visible_rooms)
+                .map(|(i, r)| {
+                    let is_sel = selected_idx == Some(i);
+                    let marker = if is_sel {
+                        Span::styled(MARKER, bold(Color::Yellow))
+                    } else {
+                        Span::raw(NO_MARKER)
+                    };
+                    let vis = if r.public {
+                        Span::styled("pub ", Style::new().fg(Color::Cyan))
+                    } else {
+                        Span::styled("prv ", Style::new().fg(Color::Magenta))
+                    };
+                    let name_style = if is_sel {
+                        Style::new().fg(Color::White).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(Color::White)
+                    };
+                    let suffix = format!(
+                        " ({}){}{}",
+                        r.members.len(),
+                        if r.encrypted { " e2e" } else { "" },
+                        if r.paused { " ⏸" } else { "" }
+                    );
+                    Line::from(vec![
+                        marker,
+                        vis,
+                        Span::styled(format!("#{}", plain(&r.room)), name_style),
+                        Span::styled(suffix, secondary()),
+                    ])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), list_inner);
+        }
+
+        // Right: selected room header, members, live streaming messages, and action bar.
+        if right_area.width == 0 || right_area.height == 0 {
+            self.room_msgs_area = Rect::default();
+            return;
+        }
+        let Some(room) = selected_idx.and_then(|i| self.rooms.get(i)).cloned() else {
+            self.room_msgs_area = Rect::default();
+            let [msg_area, bar_area] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(right_area);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    " No chatroom selected. Create one with 'n'.",
+                    secondary(),
+                )),
+                msg_area,
+            );
+            self.draw_room_bottom_bar(f, bar_area, None);
+            return;
+        };
+
+        let [head_area, members_area, msgs_area, bar_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(right_area);
+
+        // Header line with visibility badge + clickable action controls on the right.
+        let can_manage = room.signed && !room.encrypted;
+        let btn_invite = " [+Invite]";
+        let btn_token = " [Token]";
+        let btn_revoke = " [Revoke]";
+        let controls_w = if can_manage {
+            (btn_invite.chars().count() + btn_token.chars().count() + btn_revoke.chars().count())
+                as u16
+        } else {
+            0
+        };
+        let [head_left, head_right] = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(controls_w.min(head_area.width)),
+        ])
+        .areas(head_area);
+
+        let mut head_spans = vec![
+            Span::styled(format!(" #{}", plain(&room.room)), bold(Color::White)),
+            Span::raw(" "),
+            if room.public {
+                Span::styled("[PUBLIC]", bold(Color::Cyan))
+            } else {
+                Span::styled("[PRIVATE]", bold(Color::Magenta))
+            },
+        ];
+        if room.encrypted {
+            head_spans.push(Span::raw(" "));
+            head_spans.push(Span::styled("[E2E]", bold(Color::Green)));
+        } else if !room.signed {
+            head_spans.push(Span::raw(" "));
+            head_spans.push(Span::styled("[UNSIGNED]", bold(Color::Red)));
+        }
+        if room.paused {
+            head_spans.push(Span::raw(" "));
+            head_spans.push(Span::styled("[PAUSED]", bold(Color::Yellow)));
+        }
+        head_spans.push(Span::styled(
+            format!(" · {} msg", room.messages),
+            secondary(),
+        ));
+        if let Some(desc) = room.description.as_deref().filter(|d| !d.is_empty()) {
+            head_spans.push(Span::styled(format!(" · {}", plain(desc)), secondary()));
+        }
+        f.render_widget(Paragraph::new(Line::from(head_spans)), head_left);
+
+        if can_manage && head_right.width >= controls_w {
+            let iw = btn_invite.chars().count() as u16;
+            let tw = btn_token.chars().count() as u16;
+            let rw = btn_revoke.chars().count() as u16;
+            self.room_btn_invite = Rect::new(head_right.x, head_right.y, iw, 1);
+            self.room_btn_token = Rect::new(head_right.x.saturating_add(iw), head_right.y, tw, 1);
+            self.room_btn_revoke = Rect::new(
+                head_right.x.saturating_add(iw).saturating_add(tw),
+                head_right.y,
+                rw,
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(btn_invite, bold(Color::Cyan)),
+                    Span::styled(btn_token, bold(Color::Green)),
+                    Span::styled(btn_revoke, bold(Color::Red)),
+                ])),
+                head_right,
+            );
+        }
+
+        // Members / invited / banned summary line.
+        let mut access_spans = vec![Span::styled(" Members: ", secondary())];
+        if room.members.is_empty() {
+            access_spans.push(Span::styled("none", secondary()));
+        } else {
+            for (idx, m) in room.members.iter().enumerate() {
+                if idx > 0 {
+                    access_spans.push(Span::styled(", ", secondary()));
+                }
+                let style = if m.role == Some(Role::Admin) {
+                    bold(Color::Yellow)
+                } else {
+                    Style::new().fg(Color::White)
+                };
+                let label = if m.role == Some(Role::Admin) {
+                    format!("{}*", plain(&m.agent))
+                } else {
+                    plain(&m.agent)
+                };
+                access_spans.push(Span::styled(label, style));
+            }
+        }
+        if !room.invited.is_empty() {
+            access_spans.push(Span::styled("  Invited: ", secondary()));
+            access_spans.push(Span::styled(
+                plain(&room.invited.join(", ")),
+                Style::new().fg(Color::Cyan),
+            ));
+        }
+        if !room.banned.is_empty() {
+            let names: Vec<&str> = room.banned.iter().map(|b| b.agent.as_str()).collect();
+            access_spans.push(Span::styled("  Banned: ", secondary()));
+            access_spans.push(Span::styled(
+                plain(&names.join(", ")),
+                Style::new().fg(Color::Red),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(access_spans)), members_area);
+
+        // Live streaming message pane (chronological, auto-following newest at bottom).
+        self.room_msgs_area = msgs_area;
+        let height = msgs_area.height as usize;
+        let total = self.room_messages.len();
+        let max_scroll = total.saturating_sub(height);
+        self.room_msg_scroll = self.room_msg_scroll.min(max_scroll);
+        if total == 0 {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    " No messages in this room yet — live messages will stream here.",
+                    secondary(),
+                )),
+                msgs_area,
+            );
+        } else {
+            let end = total.saturating_sub(self.room_msg_scroll);
+            let start = end.saturating_sub(height);
+            let lines: Vec<Line> = self.room_messages[start..end]
+                .iter()
+                .map(|m| {
+                    let ts = short_clock(&m.created_at);
+                    let sender_color = sender_palette_color(&m.from);
+                    let mut spans = vec![
+                        Span::styled(format!(" {ts} "), secondary()),
+                        Span::styled(format!("{}: ", plain(&m.from)), bold(sender_color)),
+                    ];
+                    if m.signed && !m.verified {
+                        spans.push(Span::styled("[unverified] ", bold(Color::Red)));
+                    } else if !m.signed {
+                        spans.push(Span::styled("[unsigned] ", Style::new().fg(Color::Red)));
+                    }
+                    if m.encrypted {
+                        spans.push(Span::styled("<end-to-end encrypted>", secondary()));
+                    } else {
+                        let first = m.text.as_deref().unwrap_or("").lines().next().unwrap_or("");
+                        spans.push(Span::raw(plain(first)));
+                    }
+                    Line::from(spans)
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), msgs_area);
+            if total > height {
+                let mut bar = ScrollbarState::new(max_scroll).position(start);
+                f.render_stateful_widget(scrollbar(), msgs_area, &mut bar);
+            }
+        }
+
+        self.draw_room_bottom_bar(f, bar_area, Some(&room));
+    }
+
+    fn draw_room_bottom_bar(&mut self, f: &mut Frame, area: Rect, room: Option<&OperatorRoom>) {
+        if let Some(prompt) = &self.room_prompt {
+            let line = match prompt {
+                RoomPrompt::Invite { room, input } => Line::from(vec![
+                    Span::styled(
+                        format!(" Invite to #{room} (blank=token): "),
+                        bold(Color::Cyan),
+                    ),
+                    Span::styled(plain(input), Style::new().fg(Color::White)),
+                    Span::styled("█  ", bold(Color::Yellow)),
+                    Span::styled("(Enter send · Esc cancel)", secondary()),
+                ]),
+                RoomPrompt::Token { room, input } => Line::from(vec![
+                    Span::styled(
+                        format!(" Mint token for #{room} (optional agent): "),
+                        bold(Color::Green),
+                    ),
+                    Span::styled(plain(input), Style::new().fg(Color::White)),
+                    Span::styled("█  ", bold(Color::Yellow)),
+                    Span::styled("(Enter mint · Esc cancel)", secondary()),
+                ]),
+                RoomPrompt::Revoke {
+                    room, mode, input, ..
+                } => Line::from(vec![
+                    Span::styled(
+                        format!(" [{}] peer in #{room}: ", mode.label()),
+                        bold(Color::Red),
+                    ),
+                    Span::styled(plain(input), Style::new().fg(Color::White)),
+                    Span::styled("█  ", bold(Color::Yellow)),
+                    Span::styled("(Tab mode · ↑↓ pick · Enter run · Esc cancel)", secondary()),
+                ]),
+                RoomPrompt::CreateRoom { public, input } => Line::from(vec![
+                    Span::styled(
+                        format!(
+                            " New [{}] room: ",
+                            if *public { "public" } else { "private" }
+                        ),
+                        bold(Color::Magenta),
+                    ),
+                    Span::styled(plain(input), Style::new().fg(Color::White)),
+                    Span::styled("█  ", bold(Color::Yellow)),
+                    Span::styled("(Tab pub/prv · Enter create · Esc cancel)", secondary()),
+                ]),
+            };
+            f.render_widget(Paragraph::new(line), area);
+            return;
+        }
+        if let Some((tok_room, token)) = &self.last_invite_token {
+            if room.is_some_and(|r| r.room.eq_ignore_ascii_case(tok_room)) {
+                self.room_token_rect = area;
+                let style = if self.is_copy_selected(&CopyTarget::InviteToken) {
+                    bold(Color::Green).add_modifier(Modifier::REVERSED)
+                } else {
+                    bold(Color::Green)
+                };
+                let line = Line::from(vec![
+                    Span::styled(" ✓ Token (click to copy): ", secondary()),
+                    Span::styled(plain(token), style),
+                ]);
+                f.render_widget(Paragraph::new(line), area);
+                return;
+            }
+        }
+        if let Some((ok, msg)) = &self.room_status {
+            let color = if *ok { Color::Green } else { Color::Red };
+            let prefix = if *ok { " ✓ " } else { " ✗ " };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("{prefix}{}", plain(msg)),
+                    Style::new().fg(color),
+                ))),
+                area,
+            );
+            return;
+        }
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                " i invite · t token · x revoke peer · n new room · Click msg to view/copy",
+                secondary(),
+            )),
+            area,
+        );
+    }
+
+    fn selected_room_index(&self) -> Option<usize> {
+        let sel = self.selected_room.as_deref()?;
+        self.rooms
+            .iter()
+            .position(|r| r.room.eq_ignore_ascii_case(sel))
     }
 
     fn draw_agents(&mut self, f: &mut Frame, area: Rect) {
@@ -853,16 +1458,32 @@ impl Dashboard {
             ]
         } else if self.env_edit.is_some() {
             vec![hint("Enter", "save"), hint("Esc", "cancel")]
+        } else if self.room_prompt.is_some() {
+            vec![
+                hint("Enter", "submit"),
+                hint("Tab", "mode"),
+                hint("Esc", "cancel"),
+            ]
         } else {
-            match self.focus {
-                Focus::Logs => vec![
+            match (self.focus, self.main_tab) {
+                (Focus::Logs, MainTab::Logs) => vec![
                     hint("↑↓", "scroll"),
                     hint("PgUp/PgDn", "page"),
                     hint("Home", "top"),
-                    hint("Click/Enter", "open"),
+                    hint("Enter", "open"),
+                    hint("2", "rooms"),
                 ],
-                Focus::Agents => vec![hint("↑↓", "select row")],
-                Focus::Env => vec![
+                (Focus::Logs, MainTab::Rooms) => vec![
+                    hint("↑↓", "select/scroll"),
+                    hint("←→", "split"),
+                    hint("i", "invite"),
+                    hint("t", "token"),
+                    hint("x", "revoke"),
+                    hint("n", "new"),
+                    hint("1", "logs"),
+                ],
+                (Focus::Agents, _) => vec![hint("↑↓", "select row")],
+                (Focus::Env, _) => vec![
                     hint("↑↓", "select"),
                     hint("Enter", "edit"),
                     hint("Space", "toggle"),
@@ -871,7 +1492,7 @@ impl Dashboard {
             }
         };
         let mut common = Vec::new();
-        if self.env_edit.is_none() && self.log_popup.is_none() {
+        if self.env_edit.is_none() && self.log_popup.is_none() && self.room_prompt.is_none() {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
             if needs_restart {
@@ -893,8 +1514,8 @@ impl Dashboard {
     }
 
     fn scroll(&mut self, up: bool, by: usize) {
-        match self.focus {
-            Focus::Logs => {
+        match (self.focus, self.main_tab) {
+            (Focus::Logs, MainTab::Logs) => {
                 // Newest lines are at the top (log_scroll == 0): Down moves
                 // down into older entries, Up moves back toward newest.
                 self.log_scroll = if up {
@@ -903,7 +1524,33 @@ impl Dashboard {
                     self.log_scroll.saturating_add(by)
                 };
             }
-            Focus::Agents => {
+            (Focus::Logs, MainTab::Rooms) => match self.rooms_subfocus {
+                RoomsSubFocus::List => {
+                    if self.rooms.is_empty() {
+                        return;
+                    }
+                    let cur = self.selected_room_index().unwrap_or(0);
+                    let last = self.rooms.len().saturating_sub(1);
+                    let next = if up {
+                        cur.saturating_sub(by)
+                    } else {
+                        (cur + by).min(last)
+                    };
+                    if let Some(r) = self.rooms.get(next) {
+                        self.select_room(r.room.clone());
+                    }
+                }
+                RoomsSubFocus::Messages => {
+                    // Chronological (newest at bottom): Up scrolls back into
+                    // older messages, Down moves toward the live bottom.
+                    self.room_msg_scroll = if up {
+                        self.room_msg_scroll.saturating_add(by)
+                    } else {
+                        self.room_msg_scroll.saturating_sub(by)
+                    };
+                }
+            },
+            (Focus::Agents, _) => {
                 let last = self.overview.agents.len().saturating_sub(1);
                 let cur = self.table.selected().unwrap_or(0);
                 let next = if up {
@@ -913,7 +1560,7 @@ impl Dashboard {
                 };
                 self.table.select(Some(next));
             }
-            Focus::Env => {
+            (Focus::Env, _) => {
                 let last = EnvKey::ALL.len().saturating_sub(1);
                 let cur = self.env_table.selected().unwrap_or(0);
                 let next = if up {
@@ -925,6 +1572,268 @@ impl Dashboard {
                 self.env_status = None;
             }
         }
+    }
+
+    fn select_room(&mut self, room: String) {
+        let changed = self
+            .selected_room
+            .as_deref()
+            .is_none_or(|cur| !cur.eq_ignore_ascii_case(&room));
+        self.selected_room = Some(room);
+        if changed {
+            self.room_msg_scroll = 0;
+            self.room_status = None;
+        }
+    }
+
+    fn open_room_invite_prompt(&mut self) {
+        let Some(room) = self.selected_room.clone() else {
+            self.room_status = Some((false, "select a room first".into()));
+            return;
+        };
+        self.room_status = None;
+        self.room_prompt = Some(RoomPrompt::Invite {
+            room,
+            input: String::new(),
+        });
+    }
+
+    fn open_room_token_prompt(&mut self) {
+        let Some(room) = self.selected_room.clone() else {
+            self.room_status = Some((false, "select a room first".into()));
+            return;
+        };
+        self.room_status = None;
+        self.room_prompt = Some(RoomPrompt::Token {
+            room,
+            input: String::new(),
+        });
+    }
+
+    fn open_room_revoke_prompt(&mut self) {
+        let Some(room) = self.selected_room.clone() else {
+            self.room_status = Some((false, "select a room first".into()));
+            return;
+        };
+        let peers = self.revoke_candidates(&room, RevokeMode::Kick);
+        let initial = peers.first().cloned().unwrap_or_default();
+        self.room_status = None;
+        self.room_prompt = Some(RoomPrompt::Revoke {
+            room,
+            mode: RevokeMode::Kick,
+            input: initial,
+            pick_idx: 0,
+        });
+    }
+
+    fn open_create_room_prompt(&mut self) {
+        self.room_status = None;
+        self.room_prompt = Some(RoomPrompt::CreateRoom {
+            public: false,
+            input: String::new(),
+        });
+    }
+
+    fn revoke_candidates(&self, room_name: &str, mode: RevokeMode) -> Vec<String> {
+        let Some(room) = self
+            .rooms
+            .iter()
+            .find(|r| r.room.eq_ignore_ascii_case(room_name))
+        else {
+            return Vec::new();
+        };
+        match mode {
+            RevokeMode::Kick | RevokeMode::Ban => {
+                room.members.iter().map(|m| m.agent.clone()).collect()
+            }
+            RevokeMode::Unban => room.banned.iter().map(|b| b.agent.clone()).collect(),
+        }
+    }
+
+    fn dispatch_room_action(&mut self, action: RoomAction) {
+        let target_room = match &action {
+            RoomAction::InviteAgent { room, .. }
+            | RoomAction::CreateInviteToken { room, .. }
+            | RoomAction::KickPeer { room, .. }
+            | RoomAction::BanPeer { room, .. }
+            | RoomAction::UnbanPeer { room, .. }
+            | RoomAction::CreateRoom { room, .. } => room.clone(),
+        };
+        let is_create = matches!(&action, RoomAction::CreateRoom { .. });
+        let result = match self.room_handler.as_mut() {
+            Some(handler) => handler(action),
+            None => Err("room management is unavailable in this view".into()),
+        };
+        match result {
+            Ok(RoomActionOutcome::Message(msg)) => {
+                self.room_status = Some((true, msg));
+                if is_create {
+                    self.select_room(target_room);
+                }
+            }
+            Ok(RoomActionOutcome::InviteToken { message, token }) => {
+                self.room_status = Some((true, message));
+                self.last_invite_token = Some((target_room, token.clone()));
+                self.copy_value(CopyTarget::InviteToken, "Invite token", token);
+            }
+            Err(err) => {
+                self.room_status = Some((false, err));
+            }
+        }
+    }
+
+    fn on_room_prompt_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        match code {
+            KeyCode::Esc => {
+                self.room_prompt = None;
+            }
+            KeyCode::Tab => {
+                let next_revoke = match &self.room_prompt {
+                    Some(RoomPrompt::Revoke { room, mode, .. }) => {
+                        let next_mode = mode.next();
+                        let peers = self.revoke_candidates(room, next_mode);
+                        Some((next_mode, peers.into_iter().next().unwrap_or_default()))
+                    }
+                    _ => None,
+                };
+                if let Some(prompt) = &mut self.room_prompt {
+                    match prompt {
+                        RoomPrompt::Revoke {
+                            mode,
+                            input,
+                            pick_idx,
+                            ..
+                        } => {
+                            if let Some((next_mode, first)) = next_revoke {
+                                *mode = next_mode;
+                                *pick_idx = 0;
+                                *input = first;
+                            }
+                        }
+                        RoomPrompt::CreateRoom { public, .. } => {
+                            *public = !*public;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let info = match &self.room_prompt {
+                    Some(RoomPrompt::Revoke {
+                        room,
+                        mode,
+                        pick_idx,
+                        ..
+                    }) => Some((room.clone(), *mode, *pick_idx)),
+                    _ => None,
+                };
+                if let Some((room_name, mode, cur)) = info {
+                    let peers = self.revoke_candidates(&room_name, mode);
+                    if !peers.is_empty() {
+                        let next = if code == KeyCode::Up {
+                            cur.checked_sub(1).unwrap_or(peers.len() - 1)
+                        } else {
+                            (cur + 1) % peers.len()
+                        };
+                        if let Some(RoomPrompt::Revoke {
+                            input, pick_idx, ..
+                        }) = &mut self.room_prompt
+                        {
+                            *pick_idx = next;
+                            if let Some(name) = peers.get(next) {
+                                *input = name.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(prompt) = self.room_prompt.take() {
+                    let action = match prompt {
+                        RoomPrompt::Invite { room, input } => {
+                            let trimmed = input.trim().to_string();
+                            if trimmed.is_empty() {
+                                Some(RoomAction::CreateInviteToken { room, agent: None })
+                            } else {
+                                Some(RoomAction::InviteAgent {
+                                    room,
+                                    agent: trimmed,
+                                })
+                            }
+                        }
+                        RoomPrompt::Token { room, input } => {
+                            let agent = Some(input.trim().to_string()).filter(|s| !s.is_empty());
+                            Some(RoomAction::CreateInviteToken { room, agent })
+                        }
+                        RoomPrompt::Revoke {
+                            room, mode, input, ..
+                        } => {
+                            let target = input.trim().to_string();
+                            if target.is_empty() {
+                                self.room_status = Some((false, "enter a peer name".into()));
+                                None
+                            } else {
+                                Some(match mode {
+                                    RevokeMode::Kick => RoomAction::KickPeer {
+                                        room,
+                                        agent: target,
+                                    },
+                                    RevokeMode::Ban => RoomAction::BanPeer {
+                                        room,
+                                        agent: target,
+                                    },
+                                    RevokeMode::Unban => RoomAction::UnbanPeer {
+                                        room,
+                                        agent: target,
+                                    },
+                                })
+                            }
+                        }
+                        RoomPrompt::CreateRoom { public, input } => {
+                            let name = input.trim().to_string();
+                            if name.is_empty() {
+                                self.room_status = Some((false, "enter a room name".into()));
+                                None
+                            } else {
+                                Some(RoomAction::CreateRoom { room: name, public })
+                            }
+                        }
+                    };
+                    if let Some(action) = action {
+                        self.dispatch_room_action(action);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(prompt) = &mut self.room_prompt {
+                    match prompt {
+                        RoomPrompt::Invite { input, .. }
+                        | RoomPrompt::Token { input, .. }
+                        | RoomPrompt::Revoke { input, .. }
+                        | RoomPrompt::CreateRoom { input, .. } => {
+                            input.pop();
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+                if let Some(prompt) = &mut self.room_prompt {
+                    match prompt {
+                        RoomPrompt::Invite { input, .. }
+                        | RoomPrompt::Token { input, .. }
+                        | RoomPrompt::Revoke { input, .. }
+                        | RoomPrompt::CreateRoom { input, .. } => {
+                            input.push(c);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
     }
 
     fn selected_env_key(&self) -> Option<EnvKey> {
@@ -1122,10 +2031,66 @@ impl Dashboard {
                 } else if rect_contains(self.listen_url_rect, column, row) {
                     let url = self.info.url.clone();
                     self.copy_value(CopyTarget::ListenUrl, "Listen URL", url);
-                } else if rect_contains(self.logs_inner, column, row) {
+                } else if rect_contains(self.tab_logs_rect, column, row) {
+                    self.main_tab = MainTab::Logs;
+                    self.focus = Focus::Logs;
+                } else if rect_contains(self.tab_rooms_rect, column, row) {
+                    self.main_tab = MainTab::Rooms;
+                    self.focus = Focus::Logs;
+                } else if self.main_tab == MainTab::Logs
+                    && rect_contains(self.logs_inner, column, row)
+                {
                     let offset = (row - self.logs_inner.y) as usize;
                     self.focus = Focus::Logs;
                     self.open_log_popup(self.log_scroll.saturating_add(offset));
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_invite, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.open_room_invite_prompt();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_token, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.open_room_token_prompt();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_revoke, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.open_room_revoke_prompt();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_token_rect, column, row)
+                {
+                    if let Some((_, token)) = self.last_invite_token.clone() {
+                        self.copy_value(CopyTarget::InviteToken, "Invite token", token);
+                    }
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_list_area, column, row)
+                {
+                    let idx = self
+                        .room_list_offset
+                        .saturating_add((row - self.room_list_area.y) as usize);
+                    if let Some(r) = self.rooms.get(idx) {
+                        self.focus = Focus::Logs;
+                        self.rooms_subfocus = RoomsSubFocus::List;
+                        self.select_room(r.room.clone());
+                    }
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_msgs_area, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Messages;
+                    let height = self.room_msgs_area.height as usize;
+                    let total = self.room_messages.len();
+                    let end = total.saturating_sub(self.room_msg_scroll);
+                    let start = end.saturating_sub(height);
+                    let offset = (row - self.room_msgs_area.y) as usize;
+                    if let Some(m) = self.room_messages.get(start.saturating_add(offset)) {
+                        self.log_popup = Some(LogPopup {
+                            text: format_room_message_full(m),
+                            scroll: 0,
+                        });
+                    }
                 } else if self.show_env
                     && rect_contains(self.env_table_area, column, row)
                     && row > self.env_table_area.y
@@ -1171,6 +2136,9 @@ impl Dashboard {
         if self.env_edit.is_some() {
             return self.on_editor_key(code, mods);
         }
+        if self.room_prompt.is_some() {
+            return self.on_room_prompt_key(code, mods);
+        }
         match code {
             KeyCode::Char('q') => return true,
             KeyCode::Esc => {
@@ -1184,6 +2152,14 @@ impl Dashboard {
                 return true;
             }
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Char('1') => {
+                self.main_tab = MainTab::Logs;
+                self.focus = Focus::Logs;
+            }
+            KeyCode::Char('2') => {
+                self.main_tab = MainTab::Rooms;
+                self.focus = Focus::Logs;
+            }
             KeyCode::Char('e') => {
                 self.show_env = !self.show_env;
                 if self.show_env {
@@ -1216,21 +2192,56 @@ impl Dashboard {
                     (Focus::Agents, _) => Focus::Logs,
                 };
             }
+            KeyCode::Left | KeyCode::Char('h')
+                if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms =>
+            {
+                self.rooms_subfocus = RoomsSubFocus::List;
+            }
+            KeyCode::Right | KeyCode::Char('l')
+                if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms =>
+            {
+                self.rooms_subfocus = RoomsSubFocus::Messages;
+            }
+            KeyCode::Char('i') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_room_invite_prompt();
+            }
+            KeyCode::Char('t') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_room_token_prompt();
+            }
+            KeyCode::Char('x') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_room_revoke_prompt();
+            }
+            KeyCode::Char('n') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_create_room_prompt();
+            }
             KeyCode::Up | KeyCode::Char('k') => self.scroll(true, 1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll(false, 1),
             KeyCode::PageUp => self.scroll(true, 10),
             KeyCode::PageDown => self.scroll(false, 10),
             KeyCode::Home => {
-                if self.focus == Focus::Logs {
+                if self.focus == Focus::Logs && self.main_tab == MainTab::Logs {
                     self.log_scroll = 0;
                 }
             }
             KeyCode::End => {
                 if self.focus == Focus::Logs {
-                    self.log_scroll = self.logs.len();
+                    match self.main_tab {
+                        MainTab::Logs => self.log_scroll = self.logs.len(),
+                        MainTab::Rooms => self.room_msg_scroll = 0,
+                    }
                 }
             }
-            KeyCode::Enter if self.focus == Focus::Logs => self.open_log_popup(self.log_scroll),
+            KeyCode::Enter if self.focus == Focus::Logs && self.main_tab == MainTab::Logs => {
+                self.open_log_popup(self.log_scroll);
+            }
+            KeyCode::Enter if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                if let Some(m) = self.room_messages.last() {
+                    self.log_popup = Some(LogPopup {
+                        text: format_room_message_full(m),
+                        scroll: 0,
+                    });
+                }
+            }
             KeyCode::Enter if self.focus == Focus::Env => self.open_env_editor(),
             KeyCode::Char(' ') if self.focus == Focus::Env => self.cycle_selected_env(),
             KeyCode::Char('d') | KeyCode::Backspace if self.focus == Focus::Env => {
@@ -1278,4 +2289,42 @@ fn centered_popup(area: Rect) -> Rect {
         .y
         .saturating_add(area.height.saturating_sub(height) / 2);
     Rect::new(x, y, width, height)
+}
+
+fn short_clock(rfc3339: &str) -> &str {
+    rfc3339.get(11..19).unwrap_or(rfc3339)
+}
+
+fn sender_palette_color(name: &str) -> Color {
+    let hash: usize = name.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    });
+    match hash % 4 {
+        0 => Color::Cyan,
+        1 => Color::Green,
+        2 => Color::Yellow,
+        _ => Color::Magenta,
+    }
+}
+
+fn format_room_message_full(m: &OperatorRoomMessage) -> String {
+    let body = if m.encrypted {
+        "<end-to-end encrypted>"
+    } else {
+        m.text.as_deref().unwrap_or("")
+    };
+    let flag = if m.signed && !m.verified {
+        " [unverified]"
+    } else if !m.signed {
+        " [unsigned]"
+    } else {
+        ""
+    };
+    format!(
+        "[{} #{id}] {from}{flag}: {body}",
+        short_clock(&m.created_at),
+        id = m.id,
+        from = plain(&m.from),
+        body = plain(body),
+    )
 }

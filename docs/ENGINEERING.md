@@ -324,3 +324,10 @@ To copy the pipeline to `cloudllm-dht` or `mentisdb`:
    not all start in the same minute.
 6. Run each job once by hand (`workflow_dispatch`) and fix it until it is
    green before relying on it.
+
+## Releasing
+
+The full sequence, from the gates through the tag, crates.io, the dbtc3 install and the
+announcement, is `skills/release-pipeline.md`. MentisChat announces on the MentisDB Blog (the
+`docs/` folder of the `mentisdb` repository), and the post is written from the packet
+`make release-data VERSION=X.Y.Z` builds out of the release's commits and `changelog.txt`.

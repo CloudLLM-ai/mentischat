@@ -1,6 +1,6 @@
 # Makefile
 # Sections below: build and verify, dependencies and coverage, fuzzing, benchmarks, soak, run.
-.PHONY: build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong room-storm fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
+.PHONY: release-data build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong room-storm fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -170,6 +170,10 @@ test: ## Run all tests using cargo test --release
 # Generate documentation. Broken intra-doc links fail the build.
 doc: ## Generate project documentation using cargo doc --release
 	RUSTDOCFLAGS="-D warnings" ${CARGO_CMD} doc --release --all-features --no-deps --locked
+
+# The packet a release's notes and blog post are written from
+release-data: ## Collect the commits, changelog block and contributors since the last tag (VERSION=X.Y.Z)
+	python3 -I scripts/release_data.py $(if $(VERSION),--version $(VERSION))
 
 # Publish to crates.io
 publish: ## Publish mentischat to crates.io

@@ -101,6 +101,38 @@
   .feed .meta { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
   .feed .room { color: var(--purple); }
 
+  .log-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-family: var(--mono); font-size: 0.82rem; }
+  .log-list li { padding: 5px 12px; border-bottom: 1px solid var(--surface-hover); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); cursor: pointer; }
+  .log-list li:hover { background: var(--surface-hover); }
+  .log-list li.empty { cursor: default; white-space: normal; }
+  .log-list li.empty:hover { background: transparent; }
+  .log-list li:last-child { border-bottom: 0; }
+  .log-list li.log-warn { color: var(--warn); }
+  .log-list li.log-error { color: var(--err); }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .modal-backdrop[hidden] { display: none; }
+  .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; max-width: 860px; width: 100%; max-height: 80vh; display: flex; flex-direction: column; box-shadow: 0 12px 32px rgba(0,0,0,.5); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .modal-head strong { color: var(--text); }
+  .modal-body { padding: 16px; overflow: auto; font-family: var(--mono); font-size: 0.85rem; white-space: pre-wrap; word-break: break-word; color: var(--text); margin: 0; }
+
+  .url-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 16px; }
+  .url-bar .label { text-transform: uppercase; letter-spacing: 0.5px; font-size: 0.78rem; color: var(--muted); }
+  .url-bar code { color: var(--code); font-size: 0.9rem; }
+
+  .env-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; background: transparent; border: 0; color: var(--text); font-family: inherit; font-size: 0.95rem; font-weight: 600; cursor: pointer; padding: 0; text-align: left; }
+  .env-legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 12px 0; font-size: 0.82rem; color: var(--muted); }
+  .env-row-live td:first-child { border-left: 3px solid var(--ok); }
+  .env-row-restart td:first-child { border-left: 3px solid var(--accent); }
+  .env-row-pending td:first-child { border-left: 3px solid var(--warn); }
+  .env-row-pending td { background: rgba(227,179,65,.06); }
+  .env-input { width: 100%; min-width: 150px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 0.85rem; font-family: var(--mono); }
+  .env-input:focus { outline: none; border-color: var(--accent); }
+  .env-desc { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+  .restart-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 6px; margin: 12px 0; color: var(--warn); background: rgba(227,179,65,.12); border: 1px solid rgba(227,179,65,.35); }
+  .pill-btn { cursor: pointer; background: rgba(227,179,65,.15); color: var(--warn); border: 1px solid rgba(227,179,65,.4); border-radius: 12px; padding: 2px 10px; font-size: 0.78rem; font-weight: 600; font-family: inherit; }
+  .pill-btn:hover { background: rgba(227,179,65,.25); }
+
   .notice { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; }
   .notice-warn { color: var(--warn); background: rgba(227,179,65,.1); border: 1px solid rgba(227,179,65,.3); }
   .notice-err { color: var(--err); background: rgba(248,81,73,.1); border: 1px solid rgba(248,81,73,.3); }
@@ -161,14 +193,28 @@
   <a class="link" href="#rooms" data-view="rooms">Rooms</a>
   <a class="link" href="#mail" data-view="mail">Mail</a>
   <a class="link" href="#activity" data-view="activity">Activity</a>
+  <a class="link" href="#logs" data-view="logs">Logs</a>
   <a class="link" href="#settings" data-view="settings">Settings</a>
   <span class="spacer"></span>
+  <span id="restart-pill"></span>
   <span id="signing"></span>
   <form id="logout" method="POST" action="/dashboard/logout" hidden>
     <button class="btn btn-sm" type="submit">Log out</button>
   </form>
 </nav>
 <main id="app"></main>
+<div id="log-modal" class="modal-backdrop" hidden data-act="closemodal">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Full log entry">
+    <div class="modal-head">
+      <strong>Log entry</strong>
+      <span>
+        <button class="btn btn-sm" type="button" data-act="copymodal">Copy</button>
+        <button class="btn btn-sm" type="button" data-act="closemodal">Close</button>
+      </span>
+    </div>
+    <pre id="log-modal-body" class="modal-body"></pre>
+  </div>
+</div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 'use strict';
@@ -215,6 +261,10 @@ const state = {
   mailTo: '',
   chat: { room: null, messages: [], error: null },
   mail: { messages: [], error: null },
+  logs: { lines: [], filter: '', level: 'all', paused: false, error: null },
+  env: null,
+  envOpen: false,
+  envDrafts: {},
   drafts: {},
 };
 let renderSeq = 0;
@@ -274,7 +324,7 @@ function setNav() {
   document.querySelectorAll('nav a.link').forEach(a => a.classList.toggle('active', a.dataset.view === state.view));
 }
 
-const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'settings'];
+const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'logs', 'settings'];
 function route() {
   renderSeq++;
   const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
@@ -285,10 +335,13 @@ function route() {
   render();
   if (state.room) loadChat(true);
   if (state.view === 'mail') loadMail(true);
+  if (state.view === 'logs') loadLogs();
+  if (state.view === 'settings' && state.envOpen) loadEnv();
 }
 
 function render() {
   if (state.view === 'activity') return renderActivity();
+  if (state.view === 'logs') return renderLogs();
   if (!state.overview) { app.innerHTML = '<p class="muted">Loading…</p>'; return; }
   if (state.view === 'rooms') return state.room ? renderRoom() : renderRooms();
   if (state.view === 'mail') return renderMail();
@@ -316,8 +369,14 @@ function renderOverview() {
         ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>`}
       </td>
     </tr>`).join('');
+  const dashUrl = (o.dashboard && o.dashboard.url) || location.origin + '/dashboard';
   app.innerHTML = `
     <h1>Overview</h1>
+    <div class="url-bar">
+      <span class="label">Dashboard URL</span>
+      <code id="dash-url">${esc(dashUrl)}</code>
+      <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button>
+    </div>
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
       <div class="stat"><div class="label">Agents</div><div class="value">${o.agentsTotal}</div></div>
@@ -689,10 +748,178 @@ function drawFeed(freshFrom = Infinity) {
   if (note) note.textContent = state.previews ? '' : 'Previews are off (Settings).';
 }
 
+function logLevel(line) {
+  const parts = String(line || '').trim().split(/\s+/);
+  const lvl = parts[1] || '';
+  if (lvl === 'ERROR') return 'error';
+  if (lvl === 'WARN') return 'warn';
+  return 'info';
+}
+
+function renderLogs() {
+  const l = state.logs;
+  app.innerHTML = `
+    <h1>Logs <span class="muted" style="font-size:.85rem;font-weight:400">(newest first)</span></h1>
+    <div class="toolbar">
+      <input id="log-filter" type="search" placeholder="Filter daemon log lines" value="${esc(l.filter)}" aria-label="Filter logs">
+      <select id="log-level" aria-label="Level">
+        <option value="all">All levels</option><option value="info">INFO</option><option value="warn">WARN</option><option value="error">ERROR</option>
+      </select>
+      <button class="btn" data-act="logpause">${l.paused ? '▶ Resume' : '⏸ Pause'}</button>
+      <button class="btn" data-act="logrefresh">Refresh</button>
+      <span class="muted" id="log-count"></span>
+    </div>
+    <ul class="log-list" id="log-list"></ul>`;
+  $('log-level').value = l.level;
+  $('log-filter').addEventListener('input', ev => { state.logs.filter = ev.target.value; drawLogs(); });
+  $('log-level').addEventListener('change', ev => { state.logs.level = ev.target.value; drawLogs(); });
+  drawLogs();
+}
+
+function drawLogs() {
+  const ul = $('log-list');
+  if (!ul) return;
+  const l = state.logs;
+  if (l.error) { ul.innerHTML = `<li class="empty">${esc(l.error)}</li>`; return; }
+  const q = l.filter.trim().toLowerCase();
+  const shown = l.lines.filter(line => {
+    const lvl = logLevel(line);
+    if (l.level !== 'all' && lvl !== l.level) return false;
+    return !q || line.toLowerCase().includes(q);
+  });
+  ul.innerHTML = shown.length
+    ? shown.map((line, i) => `<li class="log-${logLevel(line)}" data-act="openlog" data-idx="${i}" title="Click to view full entry">${esc(line)}</li>`).join('')
+    : '<li class="empty">No daemon log lines captured yet.</li>';
+  state.logs.shown = shown;
+  const count = $('log-count');
+  if (count) count.textContent = `${shown.length} of ${l.lines.length} line(s) · click any row to inspect`;
+}
+
+async function loadLogs() {
+  if (state.logs.paused) return;
+  try {
+    const r = await api('/logs');
+    state.logs.lines = r.lines || [];
+    state.logs.error = null;
+  } catch (e) { state.logs.error = e.message; }
+  if (state.view === 'logs') drawLogs();
+}
+
+function envInputControl(entry) {
+  const k = esc(entry.key);
+  const draft = Object.prototype.hasOwnProperty.call(state.envDrafts, entry.key)
+    ? state.envDrafts[entry.key]
+    : (entry.secret ? '' : (entry.current ?? ''));
+  if (entry.valueKind === 'bool') {
+    return `<select class="env-input" data-env-input="${k}" aria-label="${k}">
+      <option value="" ${draft === '' ? 'selected' : ''}>(default: ${esc(entry.default)})</option>
+      <option value="0" ${draft === '0' ? 'selected' : ''}>0 (off)</option>
+      <option value="1" ${draft === '1' ? 'selected' : ''}>1 (on)</option>
+    </select>`;
+  }
+  if (entry.valueKind === 'observe') {
+    return `<select class="env-input" data-env-input="${k}" aria-label="${k}">
+      <option value="" ${draft === '' ? 'selected' : ''}>(default: auto)</option>
+      <option value="0" ${draft === '0' ? 'selected' : ''}>0 (metadata / off)</option>
+      <option value="1" ${draft === '1' ? 'selected' : ''}>1 (previews / metadata)</option>
+    </select>`;
+  }
+  if (entry.secret) {
+    const ph = entry.isSet ? '•••••••• (set — enter new PIN)' : '(unset — enter PIN)';
+    return `<input type="password" class="env-input" data-env-input="${k}" value="${esc(draft)}" placeholder="${esc(ph)}" autocomplete="new-password" aria-label="${k}">`;
+  }
+  return `<input type="text" class="env-input" data-env-input="${k}" value="${esc(draft)}" placeholder="${esc(entry.default)}" aria-label="${k}">`;
+}
+
+function drawEnvSection() {
+  const slot = $('env-slot');
+  if (!slot) return;
+  if (!state.envOpen) { slot.innerHTML = ''; return; }
+  if (!state.env) { slot.innerHTML = '<p class="muted" style="margin-top:12px">Loading environment variables…</p>'; return; }
+  const env = state.env;
+  const rows = env.entries.map(e => {
+    const rowCls = e.applyMode === 'live' ? 'env-row-live' : (e.pendingRestart ? 'env-row-pending' : 'env-row-restart');
+    const badge = e.applyMode === 'live'
+      ? '<span class="badge badge-green">live</span>'
+      : e.pendingRestart
+        ? '<span class="badge badge-yellow">restart*</span>'
+        : '<span class="badge badge-blue">restart</span>';
+    return `<tr class="${rowCls}">
+      <td><code>${esc(e.key)}</code><div class="env-desc">${esc(e.description)}</div></td>
+      <td>${badge}</td>
+      <td>${envInputControl(e)}</td>
+      <td class="muted mono">${esc(e.default)}</td>
+      <td class="actions">
+        <button class="btn btn-sm btn-primary" type="button" data-act="envapply" data-key="${esc(e.key)}">Apply</button>
+        <button class="btn btn-sm" type="button" data-act="envreset" data-key="${esc(e.key)}">Default</button>
+      </td>
+    </tr>`;
+  }).join('');
+  const restartBanner = env.needsRestart ? `<div class="restart-banner">
+    <span>⚠ Pending restart for: <code>${esc(env.pendingKeys.join(', '))}</code></span>
+    <button class="btn btn-primary btn-sm" type="button" data-act="restart" ${env.canRestart ? '' : 'disabled title="Restart is only available in the daemon process"'}>Restart mentischat</button>
+  </div>` : '';
+  slot.innerHTML = `
+    <div class="env-legend">
+      <span><span class="badge badge-green">live</span> takes effect immediately</span>
+      <span><span class="badge badge-blue">restart</span> requires restart</span>
+      <span><span class="badge badge-yellow">restart*</span> changed (restart pending)</span>
+    </div>
+    ${restartBanner}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Variable</th><th>Effect</th><th>Value</th><th>Default</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  slot.querySelectorAll('[data-env-input]').forEach(el => {
+    el.addEventListener('input', () => { state.envDrafts[el.dataset.envInput] = el.value; });
+    el.addEventListener('change', () => { state.envDrafts[el.dataset.envInput] = el.value; });
+    if (el.tagName === 'INPUT') {
+      el.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          applyEnvKey(el.dataset.envInput, el.value);
+        }
+      });
+    }
+  });
+}
+
+async function loadEnv() {
+  try {
+    state.env = await api('/env');
+    updateRestartPill(state.env.needsRestart);
+  } catch (e) { toast(e.message, false); }
+  if (state.view === 'settings') drawEnvSection();
+}
+
+async function applyEnvKey(key, rawValue) {
+  try {
+    const val = rawValue === null || String(rawValue).trim() === '' ? null : String(rawValue);
+    const r = await post('/env', { key, value: val });
+    delete state.envDrafts[key];
+    toast(r.entry.applyMode === 'live'
+      ? `${key} applied live`
+      : r.entry.pendingRestart
+        ? `${key} staged — restart required`
+        : `${key} matches boot setting`);
+    await loadEnv();
+    await refreshOverview(false);
+  } catch (e) { toast(e.message, false); }
+}
+
+function updateRestartPill(needs) {
+  const pill = $('restart-pill');
+  if (!pill) return;
+  pill.innerHTML = needs
+    ? '<button class="pill-btn" type="button" data-act="openenv">⟳ Restart pending</button>'
+    : '';
+}
+
 function renderSettings() {
   const d = state.overview.dashboard;
   const o = state.overview;
   const op = d.operator;
+  const dashUrl = d.url || (location.origin + '/dashboard');
   app.innerHTML = `
     <h1>Settings</h1>
     <div class="two-col">
@@ -729,6 +956,7 @@ function renderSettings() {
         </div>
         <div class="card"><div class="card-title">Daemon</div>
           <dl class="kv">
+            <dt>Dashboard URL</dt><dd><code>${esc(dashUrl)}</code> <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
             <dt>Version</dt><dd>${esc(d.version)}</dd>
             <dt>Writes</dt><dd>${o.signaturesRequired ? '<span class="badge badge-green">signed only</span>' : '<span class="badge badge-red">unsigned accepted</span>'}</dd>
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
@@ -737,7 +965,15 @@ function renderSettings() {
           </dl>
         </div>
       </div>
+    </div>
+    <div class="card">
+      <button class="env-toggle" type="button" data-act="toggleenv" aria-expanded="${state.envOpen ? 'true' : 'false'}">
+        <span>Environment variables (MENTISCHAT_*) ${d.needsRestart ? '<span class="badge badge-yellow">restart pending</span>' : ''}</span>
+        <span class="muted">${state.envOpen ? '▾ Hide' : '▸ Show'}</span>
+      </button>
+      <div id="env-slot"></div>
     </div>`;
+  drawEnvSection();
   $('previews').addEventListener('change', async ev => {
     try {
       const r = await post('/previews', { on: ev.target.checked });
@@ -783,6 +1019,53 @@ const ACTIONS = {
   },
   pause(el) { state.paused = !state.paused; el.textContent = state.paused ? '▶ Resume' : '⏸ Pause'; },
   clear() { state.feed = []; drawFeed(); },
+  logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? '▶ Resume' : '⏸ Pause'; if (!state.logs.paused) loadLogs(); },
+  logrefresh() { const was = state.logs.paused; state.logs.paused = false; loadLogs().finally(() => { state.logs.paused = was; }); },
+  openlog(el) {
+    const line = (state.logs.shown || [])[Number(el.dataset.idx)];
+    if (line == null) return;
+    $('log-modal-body').textContent = line;
+    $('log-modal').hidden = false;
+  },
+  closemodal(el, ev) {
+    if (el.id === 'log-modal' && ev.target !== el) return;
+    $('log-modal').hidden = true;
+  },
+  async copymodal() {
+    const text = $('log-modal-body').textContent || '';
+    try { await navigator.clipboard.writeText(text); toast('Log entry copied'); }
+    catch { toast('Copy failed', false); }
+  },
+  async copyurl(el) {
+    const url = el.dataset.url || (location.origin + '/dashboard');
+    try { await navigator.clipboard.writeText(url); toast('Dashboard URL copied'); }
+    catch { toast(url); }
+  },
+  toggleenv() {
+    state.envOpen = !state.envOpen;
+    if (state.view === 'settings') renderSettings();
+    if (state.envOpen) loadEnv();
+  },
+  openenv() {
+    state.envOpen = true;
+    if (state.view !== 'settings') location.hash = 'settings';
+    else { renderSettings(); loadEnv(); }
+  },
+  envapply(el) {
+    const key = el.dataset.key;
+    const input = document.querySelector(`[data-env-input="${CSS.escape(key)}"]`);
+    applyEnvKey(key, input ? input.value : null);
+  },
+  envreset(el) { applyEnvKey(el.dataset.key, null); },
+  async restart() {
+    if (!window.confirm('Restart the mentischat daemon now with the staged environment changes?')) return;
+    try {
+      const plan = await post('/restart');
+      toast('Restarting mentischat…');
+      const target = plan.nextUrl || (location.origin + '/dashboard');
+      setTimeout(() => { location.href = target; }, 1200);
+    } catch (e) { toast(e.message, false); }
+  },
   async sweep() {
     try {
       const r = await post('/sweep');
@@ -812,10 +1095,11 @@ async function refreshOverview(force) {
     $('version').textContent = 'v' + o.dashboard.version;
     $('logout').hidden = false;
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
+    updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
-    if (seq === renderSeq && state.view !== 'activity' && state.view !== 'mail' && (force || !typing())) render();
+    if (seq === renderSeq && state.view !== 'activity' && state.view !== 'mail' && state.view !== 'logs' && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
   } catch (e) {
-    if (state.view !== 'activity') app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
+    if (state.view !== 'activity' && state.view !== 'logs') app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
 }
 
@@ -835,13 +1119,17 @@ async function pollActivity() {
   setTimeout(pollActivity, 1500);
 }
 
-// The open room's chat and the mail view refresh faster than the overview.
+// The open room's chat, mail and logs refresh faster than the overview.
 setInterval(() => {
   if (document.hidden) return;
   if (state.view === 'rooms' && state.room) loadChat(false);
   if (state.view === 'mail') loadMail(false);
+  if (state.view === 'logs') loadLogs();
 }, 2000);
 
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
+});
 window.addEventListener('hashchange', route);
 refreshOverview().then(route);
 setInterval(refreshOverview, 5000);

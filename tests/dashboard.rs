@@ -40,6 +40,7 @@ fn router_over(bus: &Arc<Bus>, dir: &std::path::Path, pin: Option<&str>) -> Rout
         dir: Some(dir.join("dash")),
         operator: None,
         secure_cookies: false,
+        ..Default::default()
     };
     mentischat::build_router_with(bus.clone(), config)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
@@ -1009,6 +1010,7 @@ async fn operator_trouble_is_reported() {
         dir: None,
         operator: Some("not a name!".into()),
         secure_cookies: false,
+        ..Default::default()
     };
     assert!(config.operator_name().is_err());
     let bad = mentischat::build_router_with(bus.clone(), config)
@@ -1032,6 +1034,7 @@ async fn operator_trouble_is_reported() {
         dir: None,
         operator: None,
         secure_cookies: false,
+        ..Default::default()
     };
     let taken = mentischat::build_router_with(bus.clone(), config)
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
@@ -1149,6 +1152,7 @@ fn debug_output_keeps_secrets() {
         dir: Some(dir.path().join("dash")),
         operator: None,
         secure_cookies: false,
+        ..Default::default()
     };
     let text = format!("{:?}", mentischat::dashboard::Dashboard::new(bus, config));
     assert!(text.contains("Env") && text.contains("operator"), "{text}");
@@ -1342,4 +1346,248 @@ async fn the_operator_pauses_resumes_and_deletes_rooms() {
         let r = act(&app, &cookie, &format!("/rooms/lobby/{action}"), json!({})).await;
         assert_eq!(r.status, 403, "{action}: {}", r.body);
     }
+}
+
+/// `GET /dashboard/api/logs` requires a session and returns daemon log lines
+/// with the newest line first; overview exposes the dashboard URL and restart
+/// state; the page includes Logs, Dashboard URL, and collapsible Env controls.
+#[tokio::test]
+async fn logs_newest_first_dashboard_url_and_env_ui() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let mut logs = mentischat::tui::LogBuffer::new();
+    writeln!(logs, " INFO first line").unwrap();
+    writeln!(logs, " WARN second line").unwrap();
+    writeln!(logs, " ERROR third line").unwrap();
+
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        logs: Some(logs),
+        config: Some(cfg),
+        url: Some("http://127.0.0.1:9480/dashboard".into()),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+
+    // Unauthenticated callers are refused.
+    assert_eq!(
+        send(&app, get("/dashboard/api/logs", None)).await.status,
+        401
+    );
+    assert_eq!(
+        send(&app, get("/dashboard/api/env", None)).await.status,
+        401
+    );
+
+    let cookie = login(&app).await;
+
+    let r = send(&app, get("/dashboard/api/logs", Some(&cookie))).await;
+    assert_eq!(r.status, 200);
+    let lines: Vec<String> = r.json()["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("third line"), "{lines:?}");
+    assert!(lines[1].contains("second line"), "{lines:?}");
+    assert!(lines[2].contains("first line"), "{lines:?}");
+
+    let ov = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .json();
+    assert_eq!(ov["dashboard"]["url"], "http://127.0.0.1:9480/dashboard");
+    assert_eq!(ov["dashboard"]["needsRestart"], false);
+    assert_eq!(ov["dashboard"]["canRestart"], false);
+
+    let page = send(&app, get("/dashboard", Some(&cookie))).await.body;
+    assert!(page.contains("data-view=\"logs\""));
+    assert!(page.contains("Dashboard URL"));
+    assert!(page.contains("Environment variables (MENTISCHAT_*)"));
+    assert!(page.contains("Restart mentischat"));
+}
+
+/// `/dashboard/api/env` lists all variables with defaults, applies live
+/// changes immediately, stages restart-required changes, masks secrets, and
+/// `/dashboard/api/restart` validates and fires the shutdown notifier.
+#[tokio::test]
+async fn env_and_restart_endpoints_enforce_live_vs_restart_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus.clone(), config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&app).await;
+
+    // GET /dashboard/api/env lists every MENTISCHAT_* variable.
+    let r = send(&app, get("/dashboard/api/env", Some(&cookie))).await;
+    assert_eq!(r.status, 200);
+    let body = r.json();
+    assert_eq!(
+        body["entries"].as_array().unwrap().len(),
+        mentischat::config::EnvKey::ALL.len()
+    );
+    assert_eq!(body["needsRestart"], false);
+    assert_eq!(body["canRestart"], false);
+
+    // Live update: MENTISCHAT_READ_TTL takes effect on Bus immediately.
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_READ_TTL", "value": "30m" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["entry"]["applyMode"], "live");
+    assert_eq!(r.json()["needsRestart"], false);
+    assert_eq!(bus.retention().read_ttl.as_secs(), 1800);
+
+    // Overview reflects the live retention change.
+    let ov = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .json();
+    assert_eq!(ov["dashboard"]["retention"]["readTtlSecs"], 1800);
+
+    // Secret PIN is masked in response and subsequent GET.
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_DASHBOARD_PIN", "value": "my-secret-pin-99" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.body.contains("my-secret-pin-99"));
+    assert_eq!(r.json()["entry"]["pendingRestart"], true);
+    assert_eq!(r.json()["needsRestart"], true);
+
+    // Invalid value returns 400 invalid_config.
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_LISTEN_PORT", "value": "not-a-port" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"], "invalid_config");
+
+    // Restart without daemon hook returns 409 restart_unavailable.
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/restart",
+            Some(&cookie),
+            json!({}),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 409);
+    assert_eq!(r.json()["error"], "restart_unavailable");
+
+    // Attach daemon hook; invalid staged remote combo refuses restart with 400.
+    let quit = Arc::new(tokio::sync::Notify::new());
+    cfg.attach_daemon(quit.clone(), "127.0.0.1:9480".parse().unwrap());
+    let _ = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_REMOTE_ADDR", "value": "127.0.0.1:9481" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/restart",
+            Some(&cookie),
+            json!({}),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json()["error"], "invalid_config");
+
+    // Clear invalid remote addr, stage a valid port change, and trigger restart.
+    let _ = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_REMOTE_ADDR", "value": null }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    let _ = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_LISTEN_PORT", "value": "9492" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/restart",
+            Some(&cookie),
+            json!({}),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["restarting"], true);
+    assert_eq!(r.json()["nextUrl"], "http://127.0.0.1:9492/dashboard");
+    tokio::time::timeout(std::time::Duration::from_secs(2), quit.notified())
+        .await
+        .expect("shutdown notifier fires after restart response");
 }

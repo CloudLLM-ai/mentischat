@@ -53,9 +53,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bus::{Bus, Message};
+use crate::config::{ConfigError, RuntimeConfig};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, RoomName};
 use crate::signed::{hex_decode, hex_encode, Envelope, PublicKey, SignedOp};
+use crate::tui::LogBuffer;
 
 use operator::{Operator, DEFAULT_OPERATOR};
 use pin::{Pin, PinRefused, PinSource};
@@ -87,7 +89,7 @@ const LOGIN_HTML: &str = include_str!("dashboard_static/login.html");
 const SETUP_HTML: &str = include_str!("dashboard_static/setup.html");
 
 /// How the dashboard is set up.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DashboardConfig {
     /// The PIN from the environment; `None` (or empty) to use the one set on
     /// the dashboard, kept under [`dir`](Self::dir).
@@ -101,6 +103,29 @@ pub struct DashboardConfig {
     /// Mark the session cookie `Secure`: for a dashboard reached over TLS
     /// from another machine, where the browser must never send it in clear.
     pub secure_cookies: bool,
+    /// Shared daemon log buffer backing `GET /dashboard/api/logs`.
+    pub logs: Option<LogBuffer>,
+    /// Shared runtime configuration backing `/dashboard/api/env` and
+    /// `/dashboard/api/restart`.
+    pub config: Option<Arc<RuntimeConfig>>,
+    /// Explicit dashboard URL shown to the operator (for example
+    /// `http://127.0.0.1:9480/dashboard`).
+    pub url: Option<String>,
+}
+
+impl std::fmt::Debug for DashboardConfig {
+    /// Never prints the PIN.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardConfig")
+            .field("pin_set", &self.pin.is_some())
+            .field("dir", &self.dir)
+            .field("operator", &self.operator)
+            .field("secure_cookies", &self.secure_cookies)
+            .field("has_logs", &self.logs.is_some())
+            .field("has_config", &self.config.is_some())
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 impl DashboardConfig {
@@ -118,6 +143,9 @@ impl DashboardConfig {
             dir: None,
             operator: set("MENTISCHAT_OPERATOR"),
             secure_cookies: false,
+            logs: None,
+            config: None,
+            url: None,
         }
     }
 
@@ -125,6 +153,29 @@ impl DashboardConfig {
     #[must_use]
     pub fn with_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.dir = Some(dir.into());
+        self
+    }
+
+    /// Attach the daemon's [`LogBuffer`] so the dashboard serves daemon logs
+    /// newest-first.
+    #[must_use]
+    pub fn with_logs(mut self, logs: LogBuffer) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    /// Attach the daemon's [`RuntimeConfig`] for live env inspection, updates
+    /// and restart staging.
+    #[must_use]
+    pub fn with_config(mut self, config: Arc<RuntimeConfig>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Set the advertised dashboard URL.
+    #[must_use]
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
         self
     }
 
@@ -203,6 +254,9 @@ pub struct Dashboard {
     previews: AtomicBool,
     /// `"; Secure"` or `""`, appended to the session cookie.
     cookie_secure: &'static str,
+    logs: LogBuffer,
+    config: Arc<RuntimeConfig>,
+    url: Option<String>,
 }
 
 impl std::fmt::Debug for Dashboard {
@@ -234,6 +288,11 @@ impl Dashboard {
         if let Err(e) = &operator {
             tracing::error!(error = %e, "the dashboard's operator agent is unavailable");
         }
+        let runtime_config = config.config.unwrap_or_else(|| {
+            let cfg = Arc::new(RuntimeConfig::from_env(|_| None, false));
+            cfg.attach_bus(bus.clone());
+            cfg
+        });
         Self {
             previews: AtomicBool::new(true),
             bus,
@@ -246,7 +305,29 @@ impl Dashboard {
             } else {
                 ""
             },
+            logs: config.logs.unwrap_or_default(),
+            config: runtime_config,
+            url: config.url,
         }
+    }
+
+    fn advertised_url(&self, headers: &HeaderMap) -> String {
+        if let Some(url) = &self.url {
+            return url.clone();
+        }
+        if let Some(url) = self.config.dashboard_url() {
+            return url;
+        }
+        let host = headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("127.0.0.1:9480");
+        let scheme = if self.cookie_secure.is_empty() {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{scheme}://{host}{DASHBOARD_PATH}")
     }
 
     fn new_session(&self) -> String {
@@ -331,6 +412,9 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
     let api = Router::new()
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
+        .route("/logs", get(api_logs))
+        .route("/env", get(api_env).post(api_env_update))
+        .route("/restart", post(api_restart))
         .route("/previews", post(api_previews))
         .route("/sweep", post(api_sweep))
         .route("/pin", post(api_pin))
@@ -596,7 +680,7 @@ fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
 
 /// `GET /dashboard/api/overview`: agents, rooms, counts, the operator agent
 /// and the dashboard's own settings.
-async fn api_overview(State(ctx): State<Ctx>) -> Response {
+async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     // An open dashboard is what the activity feed records for.
     ctx.bus.watch_activity();
     match ctx.bus.operator_view().await {
@@ -610,6 +694,7 @@ async fn api_overview(State(ctx): State<Ctx>) -> Response {
                     "fingerprint": key.fingerprint(),
                 })
             });
+            let retention = ctx.bus.retention();
             body["dashboard"] = json!({
                 "pinSource": match ctx.pin.read().source() {
                     PinSource::Env => "env",
@@ -619,14 +704,94 @@ async fn api_overview(State(ctx): State<Ctx>) -> Response {
                 "previews": ctx.previews_on(),
                 "operator": operator,
                 "version": env!("CARGO_PKG_VERSION"),
+                "url": ctx.advertised_url(&headers),
+                "needsRestart": ctx.config.needs_restart(),
+                "canRestart": ctx.config.can_restart(),
                 "retention": {
-                    "readTtlSecs": ctx.bus.retention().read_ttl.as_secs(),
-                    "agentTtlSecs": ctx.bus.retention().agent_ttl.as_secs(),
+                    "readTtlSecs": retention.read_ttl.as_secs(),
+                    "agentTtlSecs": retention.agent_ttl.as_secs(),
+                    "nameHoldSecs": retention.name_hold.as_secs(),
                 },
             });
             Json(body).into_response()
         }
         Err(e) => error(&e),
+    }
+}
+
+/// `GET /dashboard/api/logs`: recent daemon log lines, newest first.
+async fn api_logs(State(ctx): State<Ctx>) -> Response {
+    let mut lines = ctx.logs.lines();
+    lines.reverse();
+    Json(json!({ "lines": lines })).into_response()
+}
+
+/// `GET /dashboard/api/env`: every `MENTISCHAT_*` environment variable with
+/// its apply mode, default, current value (secrets masked), and restart state.
+async fn api_env(State(ctx): State<Ctx>) -> Response {
+    let pending: Vec<String> = ctx
+        .config
+        .pending_restart_keys()
+        .into_iter()
+        .map(|k| k.as_str().to_string())
+        .collect();
+    Json(json!({
+        "entries": ctx.config.entries(),
+        "needsRestart": !pending.is_empty(),
+        "pendingKeys": pending,
+        "canRestart": ctx.config.can_restart(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct EnvUpdateBody {
+    key: String,
+    #[serde(default)]
+    value: Option<String>,
+}
+
+/// `POST /dashboard/api/env {"key", "value"?}`: validate and apply a live
+/// variable immediately, or stage a restart-required variable.
+async fn api_env_update(State(ctx): State<Ctx>, Json(body): Json<EnvUpdateBody>) -> Response {
+    match ctx.config.set_by_name(&body.key, body.value) {
+        Ok(entry) => {
+            let pending: Vec<String> = ctx
+                .config
+                .pending_restart_keys()
+                .into_iter()
+                .map(|k| k.as_str().to_string())
+                .collect();
+            Json(json!({
+                "entry": entry,
+                "needsRestart": !pending.is_empty(),
+                "pendingKeys": pending,
+                "canRestart": ctx.config.can_restart(),
+            }))
+            .into_response()
+        }
+        Err(e) => refuse(StatusCode::BAD_REQUEST, "invalid_config", &e.to_string()),
+    }
+}
+
+/// `POST /dashboard/api/restart`: validate staged restart settings and trigger
+/// an in-place daemon restart after flushing the response.
+async fn api_restart(State(ctx): State<Ctx>) -> Response {
+    match ctx.config.request_restart(false) {
+        Ok(plan) => {
+            let cfg = ctx.config.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cfg.trigger_shutdown();
+            });
+            Json(plan).into_response()
+        }
+        Err(ConfigError::RestartUnavailable) => refuse(
+            StatusCode::CONFLICT,
+            "restart_unavailable",
+            &ConfigError::RestartUnavailable.to_string(),
+        ),
+        Err(e) => refuse(StatusCode::BAD_REQUEST, "invalid_config", &e.to_string()),
     }
 }
 

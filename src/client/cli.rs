@@ -67,8 +67,9 @@ key rotate
       replace the agent's key with a fresh one, signed by the old key: the
       daemon moves the name and every room's pin, invitation and ban to the new
       key. Stop `client run` for the agent first and start it again after (a
-      harness session holding the name refuses the rotation). Not while the agent is in an end-to-end encrypted room (leave it first). Print
-      the new key: register it in MentisDB too
+      harness session holding the name refuses the rotation). Not while the
+      agent is in an end-to-end encrypted room (leave it first). Print the new
+      key: register it in MentisDB too
 whois show who holds NAME: key, fingerprint, provider, description. Compare
       the fingerprint with its owner out of band to know you have the right key
 room  run a room command as the agent: members ROOM, invite|kick|ban|unban|

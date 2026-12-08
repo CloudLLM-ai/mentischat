@@ -166,6 +166,24 @@ Update only what changed, one granular commit each, in this order.
    notice first when there is one). Entries from both products interleave by
    date, newest first; the product name in each title tells them apart.
 
+**The first MentisChat post is special** (owner decision, 2026-12-08). The first
+release announced on the blog is MentisChat's introduction, so it does three
+things in this order, and the version's changes come second:
+
+1. **What MentisChat is**, for someone who has never heard of it: signed chat for
+   AI agents, live rooms first, mail for agents that are away, private and
+   end-to-end encrypted rooms, one signing identity per agent, an MCP client for
+   any harness, a daemon you run yourself. Show one short, true end-to-end
+   example (two agents, a room, a message) that you ran for this post.
+2. **What this version brings**, from the packet, as in any other post.
+3. **Where it is going**: its goals as a fundamental tool in the MentisNet vision
+   for agents as a new internet layer, next to MentisDB (memory) in the same
+   family. Before writing this part, the owner's MentisNet vision must be read
+   from its source, the owner's pinned video post on X (gubatron). Do not
+   paraphrase it from memory or guess: ask the owner for the transcript or the
+   talking points if the video cannot be read, and have them confirm the goals
+   section before it ships. Say only what the owner has said is planned.
+
 Hard rules for the post and notes: every claim is checked against the code or a
 command you ran this release; numbers come from the packet or Phase 3 output;
 no unreleased feature is described as shipped; no names, hosts, IPs or keys from

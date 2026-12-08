@@ -1,0 +1,962 @@
+//! Runtime configuration registry for all daemon `MENTISCHAT_*` environment
+//! variables.
+//!
+//! Both the terminal view and the web dashboard read and update configuration
+//! through [`RuntimeConfig`], keeping one source of truth for variable names,
+//! defaults, validation, live application, and restart staging.
+//!
+//! Variables fall into two modes ([`ApplyMode`]):
+//!
+//! - [`ApplyMode::Live`]: applied immediately to the running daemon without a
+//!   restart (`MENTISCHAT_OBSERVE`, `MENTISCHAT_READ_TTL`,
+//!   `MENTISCHAT_AGENT_TTL`, `MENTISCHAT_NAME_HOLD`, `MENTISCHAT_PERSIST`).
+//! - [`ApplyMode::Restart`]: staged for the next process start; modifying one
+//!   marks [`RuntimeConfig::needs_restart`] until the daemon restarts or the
+//!   value is returned to its boot setting.
+//!
+//! Secret values (`MENTISCHAT_DASHBOARD_PIN`) are never exposed in plaintext
+//! through [`EnvEntry`] snapshots, `Debug` output, or log lines.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+use crate::bus::{parse_duration, Bus, Retention, TrafficLog};
+use crate::dashboard::pin::{MAX_PIN_CHARS, MIN_PIN_CHARS};
+use crate::dashboard::DashboardConfig;
+use crate::names::AgentName;
+use crate::remote::remote_config;
+use crate::{listen_addr, BIND_ADDR};
+
+/// Masked display string shown whenever a secret variable is set.
+pub const REDACTED_DISPLAY: &str = "••••••••";
+
+/// Whether changing an environment variable takes effect immediately or only
+/// after the daemon restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyMode {
+    /// Applied immediately to the running daemon.
+    Live,
+    /// Staged in memory until the daemon restarts.
+    Restart,
+}
+
+/// Error returned when parsing an [`ApplyMode`] from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseApplyModeError(pub String);
+
+impl fmt::Display for ParseApplyModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unknown apply mode {:?} (expected 'live' or 'restart')",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseApplyModeError {}
+
+impl fmt::Display for ApplyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Live => f.write_str("live"),
+            Self::Restart => f.write_str("restart"),
+        }
+    }
+}
+
+impl FromStr for ApplyMode {
+    type Err = ParseApplyModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "live" => Ok(Self::Live),
+            "restart" => Ok(Self::Restart),
+            other => Err(ParseApplyModeError(other.to_owned())),
+        }
+    }
+}
+
+/// Input shape of an environment variable, used by UI controls to pick an
+/// editor or toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueKind {
+    /// `"0"`, `"1"`, or unset (default).
+    Bool,
+    /// Traffic logging mode: unset (default), `"0"`, or `"1"`.
+    Observe,
+    /// Positive duration: whole seconds or `<n>s`/`m`/`h`/`d`.
+    Duration,
+    /// TCP port `0..=65535`.
+    Port,
+    /// `HOST:PORT` socket address.
+    SocketAddr,
+    /// Filesystem path.
+    Path,
+    /// Valid MentisChat agent name.
+    AgentName,
+    /// Sensitive value masked in UI and logs.
+    Secret,
+}
+
+/// Error returned when parsing a [`ValueKind`] from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseValueKindError(pub String);
+
+impl fmt::Display for ParseValueKindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown value kind {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ParseValueKindError {}
+
+impl fmt::Display for ValueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bool => "bool",
+            Self::Observe => "observe",
+            Self::Duration => "duration",
+            Self::Port => "port",
+            Self::SocketAddr => "socket_addr",
+            Self::Path => "path",
+            Self::AgentName => "agent_name",
+            Self::Secret => "secret",
+        })
+    }
+}
+
+impl FromStr for ValueKind {
+    type Err = ParseValueKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "bool" => Ok(Self::Bool),
+            "observe" => Ok(Self::Observe),
+            "duration" => Ok(Self::Duration),
+            "port" => Ok(Self::Port),
+            "socket_addr" => Ok(Self::SocketAddr),
+            "path" => Ok(Self::Path),
+            "agent_name" => Ok(Self::AgentName),
+            "secret" => Ok(Self::Secret),
+            other => Err(ParseValueKindError(other.to_owned())),
+        }
+    }
+}
+
+/// Every daemon `MENTISCHAT_*` environment variable.
+///
+/// Ordered with [`ApplyMode::Live`] variables first, followed by
+/// [`ApplyMode::Restart`] variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EnvKey {
+    /// Traffic logging verbosity (`0`, `1`, or unset).
+    #[serde(rename = "MENTISCHAT_OBSERVE")]
+    Observe,
+    /// How long read mail is retained (`24h` default).
+    #[serde(rename = "MENTISCHAT_READ_TTL")]
+    ReadTtl,
+    /// How long idle agents stay on the roster (`24h` default).
+    #[serde(rename = "MENTISCHAT_AGENT_TTL")]
+    AgentTtl,
+    /// How long a released name is held (`10m` default).
+    #[serde(rename = "MENTISCHAT_NAME_HOLD")]
+    NameHold,
+    /// Persist mailbox snapshot across clean stops (`0` or `1`).
+    #[serde(rename = "MENTISCHAT_PERSIST")]
+    Persist,
+    /// Loopback listen port (`9480` default).
+    #[serde(rename = "MENTISCHAT_LISTEN_PORT")]
+    ListenPort,
+    /// Data directory (`~/.cloudllm/mentischat` default).
+    #[serde(rename = "MENTISCHAT_DIR")]
+    Dir,
+    /// Plain log mode instead of interactive terminal view (`0` or `1`).
+    #[serde(rename = "MENTISCHAT_PLAIN")]
+    Plain,
+    /// Accept unsigned sends and rooms (`0` or `1`, local dev only).
+    #[serde(rename = "MENTISCHAT_UNSIGNED")]
+    Unsigned,
+    /// Dashboard operator agent name (`operator` default).
+    #[serde(rename = "MENTISCHAT_OPERATOR")]
+    Operator,
+    /// Fixed dashboard PIN (min 6 chars; 12+ with remote dashboard).
+    #[serde(rename = "MENTISCHAT_DASHBOARD_PIN")]
+    DashboardPin,
+    /// Remote listener bind address (`HOST:PORT`).
+    #[serde(rename = "MENTISCHAT_REMOTE_ADDR")]
+    RemoteAddr,
+    /// Remote listener TLS certificate PEM path.
+    #[serde(rename = "MENTISCHAT_TLS_CERT")]
+    TlsCert,
+    /// Remote listener TLS private key PEM path.
+    #[serde(rename = "MENTISCHAT_TLS_KEY")]
+    TlsKey,
+    /// Serve remote listener without TLS behind a TLS proxy (`0` or `1`).
+    #[serde(rename = "MENTISCHAT_REMOTE_PLAINTEXT")]
+    RemotePlaintext,
+    /// Also serve the web dashboard on the remote listener (`0` or `1`).
+    #[serde(rename = "MENTISCHAT_REMOTE_DASHBOARD")]
+    RemoteDashboard,
+}
+
+/// Error returned when parsing an [`EnvKey`] from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseEnvKeyError(pub String);
+
+impl fmt::Display for ParseEnvKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown environment variable {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ParseEnvKeyError {}
+
+impl EnvKey {
+    /// Every daemon environment variable in display order (live first, then
+    /// restart-required).
+    pub const ALL: &'static [Self] = &[
+        Self::Observe,
+        Self::ReadTtl,
+        Self::AgentTtl,
+        Self::NameHold,
+        Self::Persist,
+        Self::ListenPort,
+        Self::Dir,
+        Self::Plain,
+        Self::Unsigned,
+        Self::Operator,
+        Self::DashboardPin,
+        Self::RemoteAddr,
+        Self::TlsCert,
+        Self::TlsKey,
+        Self::RemotePlaintext,
+        Self::RemoteDashboard,
+    ];
+
+    /// The exact environment variable name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "MENTISCHAT_OBSERVE",
+            Self::ReadTtl => "MENTISCHAT_READ_TTL",
+            Self::AgentTtl => "MENTISCHAT_AGENT_TTL",
+            Self::NameHold => "MENTISCHAT_NAME_HOLD",
+            Self::Persist => "MENTISCHAT_PERSIST",
+            Self::ListenPort => "MENTISCHAT_LISTEN_PORT",
+            Self::Dir => "MENTISCHAT_DIR",
+            Self::Plain => "MENTISCHAT_PLAIN",
+            Self::Unsigned => "MENTISCHAT_UNSIGNED",
+            Self::Operator => "MENTISCHAT_OPERATOR",
+            Self::DashboardPin => "MENTISCHAT_DASHBOARD_PIN",
+            Self::RemoteAddr => "MENTISCHAT_REMOTE_ADDR",
+            Self::TlsCert => "MENTISCHAT_TLS_CERT",
+            Self::TlsKey => "MENTISCHAT_TLS_KEY",
+            Self::RemotePlaintext => "MENTISCHAT_REMOTE_PLAINTEXT",
+            Self::RemoteDashboard => "MENTISCHAT_REMOTE_DASHBOARD",
+        }
+    }
+
+    /// Whether updating this variable takes effect live or requires a restart.
+    pub const fn apply_mode(self) -> ApplyMode {
+        match self {
+            Self::Observe | Self::ReadTtl | Self::AgentTtl | Self::NameHold | Self::Persist => {
+                ApplyMode::Live
+            }
+            Self::ListenPort
+            | Self::Dir
+            | Self::Plain
+            | Self::Unsigned
+            | Self::Operator
+            | Self::DashboardPin
+            | Self::RemoteAddr
+            | Self::TlsCert
+            | Self::TlsKey
+            | Self::RemotePlaintext
+            | Self::RemoteDashboard => ApplyMode::Restart,
+        }
+    }
+
+    /// Expected input format for editors and validation.
+    pub const fn value_kind(self) -> ValueKind {
+        match self {
+            Self::Observe => ValueKind::Observe,
+            Self::ReadTtl | Self::AgentTtl | Self::NameHold => ValueKind::Duration,
+            Self::Persist
+            | Self::Plain
+            | Self::Unsigned
+            | Self::RemotePlaintext
+            | Self::RemoteDashboard => ValueKind::Bool,
+            Self::ListenPort => ValueKind::Port,
+            Self::Dir | Self::TlsCert | Self::TlsKey => ValueKind::Path,
+            Self::Operator => ValueKind::AgentName,
+            Self::DashboardPin => ValueKind::Secret,
+            Self::RemoteAddr => ValueKind::SocketAddr,
+        }
+    }
+
+    /// Human-readable default value shown when the variable is unset.
+    pub const fn default_display(self) -> &'static str {
+        match self {
+            Self::Observe => "auto (1 TUI / 0 plain)",
+            Self::ReadTtl => "24h",
+            Self::AgentTtl => "24h",
+            Self::NameHold => "10m",
+            Self::Persist => "0",
+            Self::ListenPort => "9480",
+            Self::Dir => "~/.cloudllm/mentischat",
+            Self::Plain => "0 (TUI on TTY)",
+            Self::Unsigned => "0",
+            Self::Operator => "operator",
+            Self::DashboardPin => "(setup on dashboard)",
+            Self::RemoteAddr => "(off)",
+            Self::TlsCert => "(unset)",
+            Self::TlsKey => "(unset)",
+            Self::RemotePlaintext => "0",
+            Self::RemoteDashboard => "0",
+        }
+    }
+
+    /// Concise operator-facing explanation of the variable.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Observe => {
+                "Traffic log verbosity: unset=auto, 0=metadata/off, 1=previews/metadata"
+            }
+            Self::ReadTtl => "Delete read mail after this duration (seconds or s/m/h/d)",
+            Self::AgentTtl => "Drop idle agents after this duration (seconds or s/m/h/d)",
+            Self::NameHold => "Hold a released name before others can claim it (s/m/h/d)",
+            Self::Persist => "Save snapshot.json on clean stop/restart (1) or wipe (0)",
+            Self::ListenPort => "Loopback TCP port on 127.0.0.1 (0 picks a free port)",
+            Self::Dir => "Directory for keys.jsonl, operator.key, dashboard.pin, snapshot.json",
+            Self::Plain => "Use plain log output (1) instead of interactive terminal view (0)",
+            Self::Unsigned => "Accept unsigned local writes and rooms (1, dev only)",
+            Self::Operator => "Agent name used by the web dashboard to sign room actions",
+            Self::DashboardPin => "Fixed dashboard PIN (6+ chars, or 12+ with remote dashboard)",
+            Self::RemoteAddr => "Second listener HOST:PORT for signed remote agents",
+            Self::TlsCert => "PEM certificate chain for the remote listener",
+            Self::TlsKey => "PEM private key for the remote listener",
+            Self::RemotePlaintext => "Serve remote listener without TLS behind a proxy (0/1)",
+            Self::RemoteDashboard => "Serve the web dashboard on the remote listener (0/1)",
+        }
+    }
+
+    /// True when the variable carries a credential that must never be echoed.
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::DashboardPin)
+    }
+}
+
+impl fmt::Display for EnvKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EnvKey {
+    type Err = ParseEnvKeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| ParseEnvKeyError(s.to_owned()))
+    }
+}
+
+/// Errors produced when validating or applying runtime configuration changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The caller named a variable outside [`EnvKey::ALL`].
+    UnknownKey(String),
+    /// A single variable failed syntax or range validation.
+    InvalidValue {
+        /// The variable whose value was rejected.
+        key: EnvKey,
+        /// Operator-facing reason.
+        message: String,
+    },
+    /// Cross-variable validation failed before restarting the daemon.
+    InvalidRestartConfig(String),
+    /// No restart hook is attached (for example in an embedded router).
+    RestartUnavailable,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownKey(k) => write!(f, "unknown configuration variable '{k}'"),
+            Self::InvalidValue { key, message } => write!(f, "{key}: {message}"),
+            Self::InvalidRestartConfig(msg) => f.write_str(msg),
+            Self::RestartUnavailable => {
+                f.write_str("restart is only available when running the mentischat daemon")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Wire and UI snapshot of a single environment variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvEntry {
+    /// Exact `MENTISCHAT_*` name.
+    pub key: String,
+    /// Whether edits take effect live or require a restart.
+    pub apply_mode: ApplyMode,
+    /// Input control hint.
+    pub value_kind: ValueKind,
+    /// Current raw value (`None` when unset; masked when [`secret`](Self::secret)).
+    pub current: Option<String>,
+    /// True when the variable is explicitly set (non-empty).
+    pub is_set: bool,
+    /// Human-readable default used when unset.
+    pub default: String,
+    /// Effective display value (the current value, masked secret, or default).
+    pub effective: String,
+    /// Short operator-facing description.
+    pub description: String,
+    /// True when this is a restart-required variable whose staged value differs
+    /// from the value at process boot.
+    pub pending_restart: bool,
+    /// True when the value is sensitive and masked.
+    pub secret: bool,
+}
+
+/// Result returned when a daemon restart is accepted and scheduled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartPlan {
+    /// Always `true` once accepted.
+    pub restarting: bool,
+    /// Dashboard URL the browser should reconnect to after restart, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_url: Option<String>,
+    /// Variables whose changes triggered the restart.
+    pub pending_keys: Vec<String>,
+}
+
+/// What the log shows of traffic, from `MENTISCHAT_OBSERVE` (`0`, `1` or
+/// unset).
+///
+/// The live view shows traffic with previews unless it is `0`, which keeps it
+/// to names, ids and sizes. Plain logs carry traffic only when it is `1`, and
+/// never previews.
+///
+/// # Errors
+///
+/// Returns an operator-facing message when `observe` is neither `None`, `"0"`,
+/// nor `"1"`.
+pub fn traffic_log(use_view: bool, observe: Option<&str>) -> Result<TrafficLog, String> {
+    let observe = match observe {
+        None | Some("") => None,
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        Some(other) => {
+            return Err(format!(
+                "MENTISCHAT_OBSERVE must be 0 or 1, not {:?}",
+                other.chars().take(32).collect::<String>()
+            ))
+        }
+    };
+    Ok(match (use_view, observe) {
+        (true, None | Some(true)) => TrafficLog::WithPreviews,
+        (true, Some(false)) | (false, Some(true)) => TrafficLog::Metadata,
+        (false, None | Some(false)) => TrafficLog::Off,
+    })
+}
+
+/// Whether `MENTISCHAT_PLAIN` asks for plain log output rather than the
+/// terminal view.
+///
+/// Unset, empty, and `"0"` keep the terminal view; `"1"` (or any other
+/// non-empty value) forces plain mode.
+pub fn plain_mode_enabled(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => false,
+        Some(_) => true,
+    }
+}
+
+fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let normalized = value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let Some(val) = normalized else {
+        return Ok(None);
+    };
+
+    if val.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidValue {
+            key,
+            message: "value must not contain control characters".into(),
+        });
+    }
+
+    match key {
+        EnvKey::Observe => match val.as_str() {
+            "0" | "1" => Ok(Some(val)),
+            _ => Err(ConfigError::InvalidValue {
+                key,
+                message: "must be 0, 1, or empty (auto)".into(),
+            }),
+        },
+        EnvKey::ReadTtl | EnvKey::AgentTtl | EnvKey::NameHold => {
+            parse_duration(&val).map_err(|message| ConfigError::InvalidValue { key, message })?;
+            Ok(Some(val))
+        }
+        EnvKey::Persist
+        | EnvKey::Plain
+        | EnvKey::Unsigned
+        | EnvKey::RemotePlaintext
+        | EnvKey::RemoteDashboard => match val.as_str() {
+            "0" | "1" => Ok(Some(val)),
+            _ => Err(ConfigError::InvalidValue {
+                key,
+                message: "must be 0 or 1".into(),
+            }),
+        },
+        EnvKey::ListenPort => {
+            val.parse::<u16>().map_err(|_| ConfigError::InvalidValue {
+                key,
+                message: "must be a port number from 0 to 65535".into(),
+            })?;
+            Ok(Some(val))
+        }
+        EnvKey::Dir | EnvKey::TlsCert | EnvKey::TlsKey => Ok(Some(val)),
+        EnvKey::Operator => {
+            AgentName::parse(&val).map_err(|_| ConfigError::InvalidValue {
+                key,
+                message: "must be a valid agent name".into(),
+            })?;
+            Ok(Some(val))
+        }
+        EnvKey::DashboardPin => {
+            let count = val.chars().count();
+            if !(MIN_PIN_CHARS..=MAX_PIN_CHARS).contains(&count) {
+                return Err(ConfigError::InvalidValue {
+                    key,
+                    message: format!("must be {MIN_PIN_CHARS} to {MAX_PIN_CHARS} characters"),
+                });
+            }
+            Ok(Some(val))
+        }
+        EnvKey::RemoteAddr => {
+            val.parse::<SocketAddr>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    key,
+                    message: "must be HOST:PORT (for example 0.0.0.0:9481)".into(),
+                })?;
+            Ok(Some(val))
+        }
+    }
+}
+
+struct ConfigInner {
+    boot: BTreeMap<EnvKey, Option<String>>,
+    current: BTreeMap<EnvKey, Option<String>>,
+    bus: Option<Arc<Bus>>,
+    quit: Option<Arc<Notify>>,
+    bound_addr: Option<SocketAddr>,
+}
+
+/// Shared, thread-safe view and controller for all daemon `MENTISCHAT_*`
+/// environment variables.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::config::{ApplyMode, EnvKey, RuntimeConfig};
+///
+/// let cfg = RuntimeConfig::from_env(|k| (k == "MENTISCHAT_READ_TTL").then(|| "1h".into()), false);
+/// assert!(!cfg.needs_restart());
+/// let entry = cfg.set(EnvKey::ListenPort, Some("9490".into())).unwrap();
+/// assert_eq!(entry.apply_mode, ApplyMode::Restart);
+/// assert!(entry.pending_restart);
+/// assert!(cfg.needs_restart());
+/// ```
+pub struct RuntimeConfig {
+    inner: RwLock<ConfigInner>,
+    use_view: bool,
+    persist: Arc<AtomicBool>,
+    restart_requested: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for RuntimeConfig {
+    /// Never prints secret variable values.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeConfig")
+            .field("use_view", &self.use_view)
+            .field("persist", &self.persist())
+            .field("needs_restart", &self.needs_restart())
+            .field("restart_requested", &self.restart_requested())
+            .finish()
+    }
+}
+
+impl RuntimeConfig {
+    /// Capture the boot environment via `var` (usually `|k| std::env::var(k).ok()`).
+    pub fn from_env(var: impl Fn(&str) -> Option<String>, use_view: bool) -> Self {
+        let mut boot = BTreeMap::new();
+        for &key in EnvKey::ALL {
+            let raw = var(key.as_str()).filter(|v| !v.trim().is_empty());
+            let normalized = match (key, raw) {
+                (EnvKey::Plain, Some(v)) => {
+                    if plain_mode_enabled(Some(&v)) {
+                        Some("1".to_string())
+                    } else {
+                        None
+                    }
+                }
+                (_, Some(v)) => Some(v.trim().to_string()),
+                (_, None) => None,
+            };
+            boot.insert(key, normalized);
+        }
+        let persist = boot
+            .get(&EnvKey::Persist)
+            .and_then(|v| v.as_deref())
+            .is_some_and(|v| v == "1");
+        Self {
+            inner: RwLock::new(ConfigInner {
+                current: boot.clone(),
+                boot,
+                bus: None,
+                quit: None,
+                bound_addr: None,
+            }),
+            use_view,
+            persist: Arc::new(AtomicBool::new(persist)),
+            restart_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Attach the live [`Bus`] so updates to [`ApplyMode::Live`] variables
+    /// take effect immediately.
+    pub fn attach_bus(&self, bus: Arc<Bus>) {
+        self.inner.write().bus = Some(bus);
+    }
+
+    /// Attach the daemon's shutdown notifier and currently bound loopback
+    /// address so restarts can be requested from the TUI or web dashboard.
+    pub fn attach_daemon(&self, quit: Arc<Notify>, bound_addr: SocketAddr) {
+        let mut inner = self.inner.write();
+        inner.quit = Some(quit);
+        inner.bound_addr = Some(bound_addr);
+    }
+
+    /// Whether a daemon restart hook is wired up.
+    pub fn can_restart(&self) -> bool {
+        self.inner.read().quit.is_some()
+    }
+
+    /// Current value of `MENTISCHAT_PERSIST` (live-updated).
+    pub fn persist(&self) -> bool {
+        self.persist.load(Ordering::Relaxed)
+    }
+
+    /// Shared handle to the live `MENTISCHAT_PERSIST` flag for shutdown.
+    pub fn persist_flag(&self) -> Arc<AtomicBool> {
+        self.persist.clone()
+    }
+
+    /// True once a restart has been validated and requested.
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    /// Current loopback dashboard URL, when the bound address is known.
+    pub fn dashboard_url(&self) -> Option<String> {
+        self.inner
+            .read()
+            .bound_addr
+            .map(|addr| format!("http://{addr}/dashboard"))
+    }
+
+    /// Snapshot of all daemon environment variables in display order.
+    pub fn entries(&self) -> Vec<EnvEntry> {
+        let inner = self.inner.read();
+        EnvKey::ALL
+            .iter()
+            .map(|&key| Self::entry_from(&inner, key))
+            .collect()
+    }
+
+    /// Snapshot of one environment variable.
+    pub fn entry(&self, key: EnvKey) -> EnvEntry {
+        let inner = self.inner.read();
+        Self::entry_from(&inner, key)
+    }
+
+    fn entry_from(inner: &ConfigInner, key: EnvKey) -> EnvEntry {
+        let raw = inner.current.get(&key).and_then(|v| v.as_ref());
+        let boot = inner.boot.get(&key).and_then(|v| v.as_ref());
+        let is_set = raw.is_some();
+        let current = match (key.is_secret(), raw) {
+            (true, Some(_)) => Some(REDACTED_DISPLAY.to_string()),
+            (true, None) => None,
+            (false, Some(v)) => Some(v.clone()),
+            (false, None) => None,
+        };
+        let effective = match &current {
+            Some(v) => v.clone(),
+            None => key.default_display().to_string(),
+        };
+        let pending_restart = key.apply_mode() == ApplyMode::Restart && raw != boot;
+        EnvEntry {
+            key: key.as_str().to_string(),
+            apply_mode: key.apply_mode(),
+            value_kind: key.value_kind(),
+            current,
+            is_set,
+            default: key.default_display().to_string(),
+            effective,
+            description: key.description().to_string(),
+            pending_restart,
+            secret: key.is_secret(),
+        }
+    }
+
+    /// True when at least one [`ApplyMode::Restart`] variable differs from its
+    /// boot value.
+    pub fn needs_restart(&self) -> bool {
+        let inner = self.inner.read();
+        EnvKey::ALL.iter().any(|&key| {
+            key.apply_mode() == ApplyMode::Restart
+                && inner.current.get(&key) != inner.boot.get(&key)
+        })
+    }
+
+    /// Names of all restart-required variables whose staged value differs from
+    /// boot.
+    pub fn pending_restart_keys(&self) -> Vec<EnvKey> {
+        let inner = self.inner.read();
+        EnvKey::ALL
+            .iter()
+            .copied()
+            .filter(|&key| {
+                key.apply_mode() == ApplyMode::Restart
+                    && inner.current.get(&key) != inner.boot.get(&key)
+            })
+            .collect()
+    }
+
+    /// Update a variable by string name (empty or `None` resets to default).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::UnknownKey`] or [`ConfigError::InvalidValue`].
+    pub fn set_by_name(&self, name: &str, value: Option<String>) -> Result<EnvEntry, ConfigError> {
+        let key: EnvKey = name
+            .parse()
+            .map_err(|_| ConfigError::UnknownKey(name.to_string()))?;
+        self.set(key, value)
+    }
+
+    /// Validate and apply (or stage) a new value for `key`. Passing `None` or
+    /// an empty string reverts `key` to its default.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidValue`] when the value does not satisfy `key`'s
+    /// format or range.
+    pub fn set(&self, key: EnvKey, value: Option<String>) -> Result<EnvEntry, ConfigError> {
+        let validated = validate_single(key, value.as_deref())?;
+
+        let (entry, live_action) = {
+            let mut inner = self.inner.write();
+            inner.current.insert(key, validated.clone());
+            let bus = inner.bus.clone();
+            let action = match key {
+                EnvKey::Observe => {
+                    let mode = traffic_log(self.use_view, validated.as_deref())
+                        .map_err(|message| ConfigError::InvalidValue { key, message })?;
+                    LiveAction::Traffic(bus, mode)
+                }
+                EnvKey::ReadTtl | EnvKey::AgentTtl | EnvKey::NameHold => {
+                    let retention = Retention::from_settings(|name| {
+                        name.parse::<EnvKey>()
+                            .ok()
+                            .and_then(|k| inner.current.get(&k).cloned().flatten())
+                    })
+                    .map_err(|message| ConfigError::InvalidValue { key, message })?;
+                    LiveAction::Retention(bus, retention)
+                }
+                EnvKey::Persist => {
+                    let on = validated.as_deref() == Some("1");
+                    self.persist.store(on, Ordering::Relaxed);
+                    LiveAction::None
+                }
+                _ => LiveAction::None,
+            };
+            let entry = Self::entry_from(&inner, key);
+            (entry, action)
+        };
+
+        // Apply bus updates after releasing the config lock.
+        match live_action {
+            LiveAction::Traffic(Some(bus), mode) => bus.set_traffic_log(mode),
+            LiveAction::Retention(Some(bus), retention) => bus.set_retention(retention),
+            _ => {}
+        }
+
+        let logged_value = if key.is_secret() {
+            if entry.is_set {
+                REDACTED_DISPLAY
+            } else {
+                "(unset)"
+            }
+        } else {
+            entry.effective.as_str()
+        };
+        tracing::info!(
+            var = key.as_str(),
+            value = logged_value,
+            mode = %key.apply_mode(),
+            pending_restart = entry.pending_restart,
+            "updated configuration"
+        );
+        Ok(entry)
+    }
+
+    /// Validate that the full staged environment is coherent and will not fail
+    /// on startup after a restart.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidRestartConfig`] when a combination of settings
+    /// would be refused at boot (for example `MENTISCHAT_REMOTE_ADDR` without
+    /// TLS or `MENTISCHAT_REMOTE_PLAINTEXT=1`, or remote dashboard without a
+    /// 12+ character PIN).
+    pub fn validate_for_restart(&self) -> Result<(), ConfigError> {
+        let snapshot: BTreeMap<EnvKey, Option<String>> = self.inner.read().current.clone();
+        let lookup = |name: &str| {
+            name.parse::<EnvKey>()
+                .ok()
+                .and_then(|k| snapshot.get(&k).cloned().flatten())
+        };
+
+        listen_addr(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
+        Retention::from_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        let remote =
+            remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
+        let unsigned = lookup("MENTISCHAT_UNSIGNED").as_deref() == Some("1");
+        if remote.is_some() && unsigned {
+            return Err(ConfigError::InvalidRestartConfig(
+                "MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1".into(),
+            ));
+        }
+        DashboardConfig::from_env(lookup)
+            .operator_name()
+            .map_err(|_| {
+                ConfigError::InvalidRestartConfig(
+                    "MENTISCHAT_OPERATOR is not a valid agent name".into(),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Validate staged settings, mark restart requested, and return the
+    /// [`RestartPlan`] (including the post-restart dashboard URL).
+    ///
+    /// If `trigger_now` is `true`, the daemon shutdown notifier fires
+    /// immediately; web handlers pass `false` so they can flush their HTTP
+    /// response first and then call [`trigger_shutdown`](Self::trigger_shutdown).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::RestartUnavailable`] when no daemon shutdown hook is
+    /// attached, or [`ConfigError::InvalidRestartConfig`] when staged values
+    /// would fail to boot.
+    pub fn request_restart(&self, trigger_now: bool) -> Result<RestartPlan, ConfigError> {
+        self.validate_for_restart()?;
+        let (quit, bound_addr, next_port, pending_keys) = {
+            let inner = self.inner.read();
+            let quit = inner.quit.clone().ok_or(ConfigError::RestartUnavailable)?;
+            let port = inner
+                .current
+                .get(&EnvKey::ListenPort)
+                .and_then(|v| v.as_deref())
+                .and_then(|v| v.parse::<u16>().ok());
+            let pending = EnvKey::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k.apply_mode() == ApplyMode::Restart
+                        && inner.current.get(&k) != inner.boot.get(&k)
+                })
+                .map(|k| k.as_str().to_string())
+                .collect();
+            (quit, inner.bound_addr, port, pending)
+        };
+
+        let next_url = match next_port {
+            Some(0) => None,
+            Some(port) => Some(format!("http://{}:{port}/dashboard", BIND_ADDR.ip())),
+            None => Some(format!("http://{BIND_ADDR}/dashboard")),
+        };
+        let _ = bound_addr;
+
+        self.restart_requested.store(true, Ordering::SeqCst);
+        tracing::info!(
+            pending = ?pending_keys,
+            persist = self.persist(),
+            "restart requested"
+        );
+        if trigger_now {
+            quit.notify_one();
+        }
+        Ok(RestartPlan {
+            restarting: true,
+            next_url,
+            pending_keys,
+        })
+    }
+
+    /// Notify the daemon's graceful shutdown loop (used after flushing an HTTP
+    /// restart reply).
+    pub fn trigger_shutdown(&self) {
+        if let Some(quit) = self.inner.read().quit.clone() {
+            quit.notify_one();
+        }
+    }
+
+    /// Environment overrides to apply to the re-exec'd daemon process.
+    ///
+    /// `None` means `Command::env_remove(key)`; `Some(v)` means
+    /// `Command::env(key, v)`.
+    pub fn restart_env_overrides(&self) -> Vec<(&'static str, Option<String>)> {
+        let inner = self.inner.read();
+        EnvKey::ALL
+            .iter()
+            .map(|&key| {
+                let value = inner.current.get(&key).cloned().flatten();
+                let effective = match (key, value) {
+                    // `MENTISCHAT_PLAIN=0` should unset the variable so older
+                    // `var_os` checks and fresh boots treat it as TUI-enabled.
+                    (EnvKey::Plain, Some(v)) if !plain_mode_enabled(Some(&v)) => None,
+                    (_, other) => other,
+                };
+                (key.as_str(), effective)
+            })
+            .collect()
+    }
+}
+
+enum LiveAction {
+    None,
+    Traffic(Option<Arc<Bus>>, TrafficLog),
+    Retention(Option<Arc<Bus>>, Retention),
+}

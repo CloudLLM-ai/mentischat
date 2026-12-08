@@ -31,6 +31,7 @@ compile_error!("mentischat targets Unix (macOS and Linux) only");
 pub mod bus;
 #[cfg(feature = "e2e")]
 pub mod client;
+pub mod config;
 pub mod dashboard;
 pub mod errors;
 pub mod instructions;

@@ -743,6 +743,12 @@ fn test_bad_remote_configuration_exits_before_serving() {
         assert_eq!(got, Some(code), "{envs:?}: {stderr}");
         assert!(stderr.contains(needle), "{envs:?}: {stderr}");
     };
+    // A remote dashboard with no remote listener to put it on.
+    refused(
+        &[("MENTISCHAT_REMOTE_DASHBOARD", "1")],
+        2,
+        "needs MENTISCHAT_REMOTE_ADDR",
+    );
     // No TLS and no opt-out for plain HTTP.
     refused(&[("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")], 2, "needs TLS");
     // TLS files that are not there.

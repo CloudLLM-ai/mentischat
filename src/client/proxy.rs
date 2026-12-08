@@ -524,6 +524,17 @@ async fn call_tool(
         return refusal;
     }
     let room = arg(args, "room");
+    if tool == "send_message" && room.is_some() && arg(args, "to").is_some() {
+        // The daemon refuses a send that names both; sending to the room and
+        // dropping `to` would deliver where the agent may not have meant to.
+        return tool_result(
+            &json!({
+                "error": "invalid_body",
+                "message": "send_message takes to (one agent) or room (everyone in it), not both",
+            }),
+            true,
+        );
+    }
     let secure_room = room.filter(|r| client.is_secure(r));
     let outcome = match (tool, secure_room, room) {
         ("join_room", _, _) if arg(args, "invite").is_some() => {

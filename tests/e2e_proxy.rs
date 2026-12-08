@@ -1325,6 +1325,15 @@ async fn the_proxy_never_signs_as_someone_else() {
         .tool("send_message", json!({ "from": "alice", "body": "x" }))
         .await;
     assert!(err, "no recipient: {v}");
+    // Naming both a room and one agent is refused, not sent to the room.
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "room": "den", "body": "x" }),
+        )
+        .await;
+    assert!(err, "to and room: {v}");
+    assert_eq!(v["error"], "invalid_body", "{v}");
 }
 
 /// An admin creates an invite token with the `invite` tool and hands it to

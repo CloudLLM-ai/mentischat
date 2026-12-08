@@ -476,6 +476,20 @@ fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> +
 }
 
 #[test]
+fn a_remote_dashboard_without_a_remote_address_is_refused_not_ignored() {
+    let error = remote_config(env(&[("MENTISCHAT_REMOTE_DASHBOARD", "1")])).unwrap_err();
+    assert!(
+        error.to_string().contains("needs MENTISCHAT_REMOTE_ADDR"),
+        "{error}"
+    );
+    // Off, or unset, there is nothing to refuse.
+    assert_eq!(
+        remote_config(env(&[("MENTISCHAT_REMOTE_DASHBOARD", "0")])).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn the_remote_listener_is_configured_from_the_environment() {
     assert_eq!(remote_config(env(&[])).unwrap(), None);
     assert_eq!(

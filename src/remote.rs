@@ -269,7 +269,8 @@ impl std::error::Error for RemoteConfigError {}
 /// # Errors
 ///
 /// [`RemoteConfigError`] for an address that is not `HOST:PORT`, one of the
-/// TLS files without the other, TLS together with `PLAINTEXT`, or neither.
+/// TLS files without the other, TLS together with `PLAINTEXT`, or neither, or
+/// `MENTISCHAT_REMOTE_DASHBOARD=1` with no remote address to serve it on.
 ///
 /// # Examples
 ///
@@ -292,6 +293,16 @@ pub fn remote_config(
 ) -> Result<Option<RemoteConfig>, RemoteConfigError> {
     let get = |name: &str| var(name).filter(|v| !v.is_empty());
     let Some(addr) = get("MENTISCHAT_REMOTE_ADDR") else {
+        // A dashboard asked for on a listener that does not exist would be
+        // silently dropped, leaving the operator with nothing on the port they
+        // expected; say so instead.
+        if get("MENTISCHAT_REMOTE_DASHBOARD").as_deref() == Some("1") {
+            return Err(RemoteConfigError(
+                "MENTISCHAT_REMOTE_DASHBOARD=1 needs MENTISCHAT_REMOTE_ADDR: without it there \
+                 is no remote listener to serve the dashboard on"
+                    .into(),
+            ));
+        }
         return Ok(None);
     };
     let addr: SocketAddr = addr

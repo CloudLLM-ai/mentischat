@@ -2,13 +2,16 @@
 //! capture, and the guard that stops the daemon when the view ends.
 
 use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use mentischat::bus::{AgentOverview, Overview};
+use mentischat::bus::{AgentOverview, Bus, Overview, TrafficLog};
+use mentischat::config::{EnvKey, RuntimeConfig};
 use mentischat::tui::{run_guarded, Dashboard, Focus, Info, LogBuffer};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use tokio::sync::Notify;
@@ -267,10 +270,10 @@ fn keys_scroll_focus_and_quit() {
     dash.update(logs.lines(), Overview::default());
     let none = KeyModifiers::NONE;
 
-    assert!(!dash.on_key(KeyCode::Up, none));
-    assert!(rendered(&mut dash, 100, 30).contains("scrolled back 1"));
-    dash.on_key(KeyCode::End, none);
-    assert!(!rendered(&mut dash, 100, 30).contains("scrolled back"));
+    assert!(!dash.on_key(KeyCode::Down, none));
+    assert!(rendered(&mut dash, 100, 30).contains("scrolled 1"));
+    dash.on_key(KeyCode::Home, none);
+    assert!(!rendered(&mut dash, 100, 30).contains("scrolled"));
 
     assert_eq!(dash.focus(), Focus::Logs);
     dash.on_key(KeyCode::Tab, none);
@@ -547,10 +550,18 @@ fn key_guide_is_white_keys_and_gray_descriptions_with_no_bar() {
         text[..byte].chars().count() as u16
     };
 
-    for key in ["↑↓", "PgUp/PgDn", "End", "Tab", "q"] {
+    for key in [
+        "↑↓",
+        "PgUp/PgDn",
+        "Home",
+        "Click/Enter",
+        "Tab",
+        "e env",
+        "q quit",
+    ] {
         assert_eq!(buf[(col(key), y)].fg, Color::White, "key {key:?}");
     }
-    for description in ["scroll", "page", "follow", "next pane", "quit"] {
+    for description in ["scroll", "page", "top", "open", "next pane", "env", "quit"] {
         assert_eq!(
             buf[(col(description), y)].fg,
             Color::DarkGray,
@@ -569,10 +580,297 @@ fn key_guide_is_white_keys_and_gray_descriptions_with_no_bar() {
     dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
     let text = row_text(&painted(&mut dash, 110, 36), y);
     assert!(
-        text.contains("select row") && !text.contains("follow"),
+        text.contains("select row") && !text.contains("top"),
         "{text:?}"
     );
-    assert!(text.contains("Tab") && text.contains("quit"));
+    assert!(text.contains("Tab") && text.contains("env") && text.contains("quit"));
+}
+
+/// Logs are displayed newest-first at the top, and scrolling down reveals older
+/// lines while Home jumps back to the newest.
+#[test]
+fn logs_display_newest_messages_on_top() {
+    let mut logs = LogBuffer::new();
+    writeln!(logs, " INFO oldest_msg").unwrap();
+    writeln!(logs, " INFO middle_msg").unwrap();
+    writeln!(logs, " INFO newest_msg").unwrap();
+    let mut dash = dashboard();
+    dash.update(logs.lines(), Overview::default());
+
+    let out = rendered(&mut dash, 100, 30);
+    let at = |s: &str| {
+        out.find(s)
+            .unwrap_or_else(|| panic!("missing {s:?}\n{out}"))
+    };
+    assert!(at("newest_msg") < at("middle_msg"), "{out}");
+    assert!(at("middle_msg") < at("oldest_msg"), "{out}");
+
+    // Scroll down into older entries, then Home back to newest at top.
+    let mut many = LogBuffer::new();
+    for i in 0..40 {
+        writeln!(many, " INFO entry_{i:02}").unwrap();
+    }
+    dash.update(many.lines(), Overview::default());
+    let top = rendered(&mut dash, 100, 24);
+    assert!(top.contains("entry_39"), "{top}");
+    dash.on_key(KeyCode::PageDown, KeyModifiers::NONE);
+    let scrolled = rendered(&mut dash, 100, 24);
+    assert!(scrolled.contains("scrolled 10"), "{scrolled}");
+    assert!(!scrolled.contains("entry_39"), "{scrolled}");
+    dash.on_key(KeyCode::Home, KeyModifiers::NONE);
+    let back = rendered(&mut dash, 100, 24);
+    assert!(back.contains("entry_39"), "{back}");
+    assert!(!back.contains("scrolled"), "{back}");
+}
+
+/// The banner displays the web dashboard URL on both tall and compact screens.
+#[test]
+fn banner_shows_dashboard_url() {
+    let mut dash = dashboard();
+    for (w, h) in [(110, 36), (100, 24)] {
+        let out = rendered(&mut dash, w, h);
+        assert!(
+            out.contains("http://127.0.0.1:9480/dashboard"),
+            "{w}x{h}:\n{out}"
+        );
+    }
+}
+
+/// The environment-variables section starts hidden, toggles with `e`, closes
+/// with `Esc` without quitting, and uses only terminal palette colors.
+#[test]
+fn env_panel_is_hidden_at_start_and_toggles_with_e() {
+    let mut dash = sample();
+    assert!(!dash.env_visible());
+    let initial = rendered(&mut dash, 120, 40);
+    assert!(!initial.contains("MENTISCHAT_READ_TTL"), "{initial}");
+
+    assert!(!dash.on_key(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(dash.env_visible());
+    assert_eq!(dash.focus(), Focus::Env);
+
+    let buf = painted(&mut dash, 120, 44);
+    for cell in &buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(
+                !matches!(color, Color::Indexed(_) | Color::Rgb(..)),
+                "fixed-palette color {color:?} breaks light themes"
+            );
+        }
+    }
+    let open = rendered(&mut dash, 120, 44);
+    assert!(open.contains("Environment (MENTISCHAT_*)"), "{open}");
+    assert!(open.contains("● live"), "{open}");
+    assert!(open.contains("● restart"), "{open}");
+    assert!(open.contains("MENTISCHAT_OBSERVE"), "{open}");
+    assert!(open.contains("MENTISCHAT_READ_TTL"), "{open}");
+
+    // Legend colors distinguish live (Green) vs restart (Cyan) vs pending (Yellow).
+    let (lx, ly) = find(&buf, "● live");
+    assert_eq!(buf[(lx, ly)].fg, Color::Green);
+    let (rx, ry) = find(&buf, "● restart ");
+    assert_eq!(buf[(rx, ry)].fg, Color::Cyan);
+    let (px, py) = find(&buf, "● restart*");
+    assert_eq!(buf[(px, py)].fg, Color::Yellow);
+
+    // Esc hides the env panel rather than quitting.
+    assert!(!dash.on_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!dash.env_visible());
+    assert_eq!(dash.focus(), Focus::Logs);
+}
+
+/// Editing live env vars updates the Bus immediately; editing restart-required
+/// env vars highlights them in yellow and enables `R` to trigger restart.
+#[tokio::test]
+async fn env_panel_edits_live_and_triggers_restart_on_pending_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus.clone());
+    let quit = Arc::new(Notify::new());
+    let addr: SocketAddr = "127.0.0.1:9480".parse().unwrap();
+    cfg.attach_daemon(quit.clone(), addr);
+
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+            data_path: dir.path().display().to_string(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+
+    // Open env panel: row 0 is MENTISCHAT_OBSERVE (live). Space toggles it to "0".
+    dash.on_key(KeyCode::Char('e'), none);
+    dash.on_key(KeyCode::Char(' '), none);
+    assert_eq!(bus.traffic_log(), TrafficLog::Metadata);
+    assert!(!cfg.needs_restart());
+
+    // Move down to row 1 (MENTISCHAT_READ_TTL, live) and edit to "15m".
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Enter, none);
+    for ch in "15m".chars() {
+        assert!(!dash.on_key(KeyCode::Char(ch), none));
+    }
+    assert!(!dash.on_key(KeyCode::Enter, none));
+    assert_eq!(bus.retention().read_ttl, Duration::from_secs(900));
+    assert!(!cfg.needs_restart());
+
+    // Move down to MENTISCHAT_LISTEN_PORT (index 5, restart-required) and edit to "9491".
+    for _ in 0..4 {
+        dash.on_key(KeyCode::Down, none);
+    }
+    assert_eq!(EnvKey::ALL[5], EnvKey::ListenPort);
+    dash.on_key(KeyCode::Enter, none);
+    for ch in "9491".chars() {
+        assert!(!dash.on_key(KeyCode::Char(ch), none));
+    }
+    assert!(!dash.on_key(KeyCode::Enter, none));
+    assert!(cfg.needs_restart());
+
+    let out = rendered(&mut dash, 120, 44);
+    assert!(out.contains("restart pending"), "{out}");
+    assert!(out.contains("restart*"), "{out}");
+    assert!(out.contains("R restart"), "{out}");
+
+    // Pressing R validates, sets restart_requested, notifies quit, and exits TUI.
+    assert!(dash.on_key(KeyCode::Char('R'), none));
+    assert!(cfg.restart_requested());
+    assert!(notified(&quit).await);
+}
+
+/// The env editor cancels on `Esc`, masks secrets, resets to default on `d`,
+/// reports validation errors without quitting, and refuses incoherent restarts.
+#[test]
+fn env_editor_handles_cancel_masking_reset_errors_and_backtab() {
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+            data_path: "/tmp/mentischat".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+
+    // Open env panel and verify Tab / BackTab cycle through Logs, Agents, Env.
+    dash.on_key(KeyCode::Char('e'), none);
+    assert_eq!(dash.focus(), Focus::Env);
+    dash.on_key(KeyCode::Tab, none);
+    assert_eq!(dash.focus(), Focus::Logs);
+    dash.on_key(KeyCode::BackTab, none);
+    assert_eq!(dash.focus(), Focus::Env);
+
+    // Move to MENTISCHAT_READ_TTL (index 1), open editor, type bad value + Esc cancels.
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Enter, none);
+    dash.on_key(KeyCode::Char('x'), none);
+    dash.on_key(KeyCode::Backspace, none);
+    dash.on_key(KeyCode::Char('y'), none);
+    let editing = rendered(&mut dash, 120, 44);
+    assert!(editing.contains("Edit MENTISCHAT_READ_TTL:"), "{editing}");
+    assert!(!dash.on_key(KeyCode::Esc, none));
+    assert!(
+        dash.env_visible(),
+        "Esc in editor cancels edit, keeps panel open"
+    );
+
+    // Submit invalid value -> red error status, does not quit.
+    dash.on_key(KeyCode::Enter, none);
+    for ch in "bad".chars() {
+        dash.on_key(KeyCode::Char(ch), none);
+    }
+    dash.on_key(KeyCode::Enter, none);
+    let err_out = rendered(&mut dash, 120, 44);
+    assert!(err_out.contains("✗"), "{err_out}");
+
+    // Reset with `d`.
+    dash.on_key(KeyCode::Char('d'), none);
+    assert!(!cfg.entry(EnvKey::ReadTtl).is_set);
+
+    // Navigate to MENTISCHAT_DASHBOARD_PIN (index 10) and verify masked editor.
+    for _ in 0..9 {
+        dash.on_key(KeyCode::Down, none);
+    }
+    dash.on_key(KeyCode::Enter, none);
+    for ch in "secret123".chars() {
+        dash.on_key(KeyCode::Char(ch), none);
+    }
+    let masked = rendered(&mut dash, 120, 44);
+    assert!(masked.contains("*********"), "{masked}");
+    assert!(!masked.contains("secret123"), "{masked}");
+    dash.on_key(KeyCode::Enter, none);
+    assert!(cfg.needs_restart());
+
+    // Pressing R without a daemon hook shows an error instead of quitting.
+    assert!(!dash.on_key(KeyCode::Char('R'), none));
+    let refused = rendered(&mut dash, 120, 44);
+    assert!(refused.contains("✗"), "{refused}");
+}
+
+/// Clicking any log row (or pressing Enter on Logs) opens a popup showing the
+/// full wrapped log entry; scrolling works inside it; clicking outside,
+/// clicking the popup title bar, or pressing Esc/Enter closes it cleanly.
+#[test]
+fn clicking_a_log_entry_opens_full_popup_that_closes_cleanly() {
+    let mut logs = LogBuffer::new();
+    let long_tail = "TAIL_MARKER_END_OF_VERY_LONG_LOG_ENTRY";
+    let long_line = format!(" WARN long message {} {long_tail}", "word ".repeat(30));
+    writeln!(logs, "{long_line}").unwrap();
+    writeln!(logs, " INFO newer short line").unwrap();
+
+    let mut dash = dashboard();
+    dash.update(logs.lines(), Overview::default());
+
+    // First render establishes exact screen coordinates of the Logs pane.
+    let buf = painted(&mut dash, 90, 26);
+    assert!(!dash.log_popup_open());
+    // Row 0 in Logs is "newer short line", row 1 is the long WARN line (truncated horizontally).
+    let (wx, wy) = find(&buf, "WARN long message");
+    let before = rendered(&mut dash, 90, 26);
+    assert!(
+        !before.contains(long_tail),
+        "long line should be clipped before popup"
+    );
+
+    // Left-clicking the second visible log row opens the popup with the full entry.
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), wx, wy);
+    assert!(dash.log_popup_open());
+    let popup_buf = painted(&mut dash, 90, 26);
+    let popup_text = rendered(&mut dash, 90, 26);
+    assert!(popup_text.contains("Log entry"), "{popup_text}");
+    assert!(
+        popup_text.contains(long_tail),
+        "popup wraps full entry:\n{popup_text}"
+    );
+    for cell in &popup_buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // Scroll inside popup via keys & wheel, then close by clicking outside (top-left 0, 0).
+    assert!(!dash.on_key(KeyCode::Down, KeyModifiers::NONE));
+    assert!(!dash.on_key(KeyCode::Up, KeyModifiers::NONE));
+    dash.on_mouse(MouseEventKind::ScrollDown, wx, wy);
+    dash.on_mouse(MouseEventKind::ScrollUp, wx, wy);
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), 0, 0);
+    assert!(!dash.log_popup_open());
+
+    // Enter in Focus::Logs opens the top visible log line; Esc closes without quitting.
+    assert!(!dash.on_key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(dash.log_popup_open());
+    let top_popup = rendered(&mut dash, 90, 26);
+    assert!(top_popup.contains("newer short line"), "{top_popup}");
+    assert!(!dash.on_key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!dash.log_popup_open());
+
+    // Tiny terminal with popup open never panics.
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    rendered(&mut dash, 1, 1);
+    rendered(&mut dash, 20, 6);
 }
 
 /// The AGENTS tile shows the roster's size, not how many rows the view holds.

@@ -13,11 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    execute,
+};
 
 use super::terminal::{forward, scoped_panic_hook, PanicHook};
 use super::{Dashboard, Info, LogBuffer};
 use crate::bus::Overview;
+use crate::config::RuntimeConfig;
 
 const REFRESH: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(200);
@@ -37,18 +41,56 @@ const POLL: Duration = Duration::from_millis(200);
 ///
 /// Any terminal I/O failure.
 pub fn run(
-    mut overview: impl FnMut() -> Option<Overview>,
+    overview: impl FnMut() -> Option<Overview>,
     logs: &LogBuffer,
     info: Info,
     running: &AtomicBool,
 ) -> io::Result<bool> {
-    let mut dash = Dashboard::new(info);
+    run_with_config(
+        overview,
+        logs,
+        info,
+        running,
+        Arc::new(RuntimeConfig::from_env(|_| None, true)),
+    )
+}
+
+struct MouseCapture;
+
+impl MouseCapture {
+    fn enter() -> Self {
+        let _ = execute!(io::stdout(), EnableMouseCapture);
+        Self
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
+/// Like [`run`], backed by a shared [`RuntimeConfig`] so environment edits
+/// take effect live or trigger a daemon restart.
+///
+/// # Errors
+///
+/// Any terminal I/O failure.
+pub fn run_with_config(
+    mut overview: impl FnMut() -> Option<Overview>,
+    logs: &LogBuffer,
+    info: Info,
+    running: &AtomicBool,
+    config: Arc<RuntimeConfig>,
+) -> io::Result<bool> {
+    let mut dash = Dashboard::with_config(info, config);
     // ratatui's hook restores the terminal on a panic on *any* thread; the
     // view keeps drawing after a request handler panics, so scope it to this
     // thread and give every other thread the hook that was there before.
     let previous: Arc<PanicHook> = Arc::from(std::panic::take_hook());
     std::panic::set_hook(forward(previous.clone()));
     let mut terminal = ratatui::init();
+    let _mouse = MouseCapture::enter();
     std::panic::set_hook(scoped_panic_hook(
         std::thread::current().id(),
         std::panic::take_hook(),
@@ -67,15 +109,20 @@ pub fn run(
             }
             terminal.draw(|f| dash.render(f))?;
             if event::poll(POLL)? {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press && dash.on_key(k.code, k.modifiers) {
+                match event::read()? {
+                    Event::Key(k)
+                        if k.kind == KeyEventKind::Press && dash.on_key(k.code, k.modifiers) =>
+                    {
                         return Ok(true);
                     }
+                    Event::Mouse(m) => dash.on_mouse(m.kind, m.column, m.row),
+                    _ => {}
                 }
             }
         }
         Ok(false)
     })();
+    drop(_mouse);
     ratatui::restore();
     std::panic::set_hook(forward(previous));
     result

@@ -11,21 +11,23 @@
 //! Colors come from the terminal's own palette so the view reads on dark and
 //! light backgrounds.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::{
-    crossterm::event::{KeyCode, KeyModifiers},
+    crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind},
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Cell, HighlightSpacing, Paragraph, Row, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Table, TableState,
+        Block, BorderType, Borders, Cell, Clear, HighlightSpacing, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
     },
     Frame,
 };
 
 use crate::bus::Overview;
+use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 
 mod banner;
 mod log_buffer;
@@ -33,7 +35,7 @@ mod painter;
 mod terminal;
 
 pub use log_buffer::LogBuffer;
-pub use painter::run;
+pub use painter::{run, run_with_config};
 pub use terminal::{run_guarded, scoped_panic_hook, PanicHook};
 
 use banner::{banner_width, BANNER_ROWS, CHAT_PART, MENTIS_PART, TITLE};
@@ -62,6 +64,13 @@ pub struct Info {
     pub data_path: String,
 }
 
+impl Info {
+    /// Web dashboard URL derived from [`url`](Self::url).
+    pub fn dashboard_url(&self) -> String {
+        format!("{}/dashboard", self.url.trim_end_matches('/'))
+    }
+}
+
 fn ago(secs: i64) -> String {
     let s = secs.max(0) as u64;
     match s {
@@ -75,10 +84,12 @@ fn ago(secs: i64) -> String {
 /// Which pane the arrow keys scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
-    /// The log pane; scrolling moves back through history.
+    /// The log pane; scrolling moves through history (newest on top).
     Logs,
     /// The agent table; scrolling moves the row highlight.
     Agents,
+    /// The collapsible environment-variable panel.
+    Env,
 }
 
 /// Colors come from the terminal's own 8-color palette, never a fixed-palette
@@ -128,6 +139,19 @@ fn scrollbar() -> Scrollbar<'static> {
         .end_symbol(Some("↓"))
 }
 
+#[derive(Debug, Clone)]
+struct EnvEditor {
+    key: EnvKey,
+    input: String,
+    secret: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LogPopup {
+    text: String,
+    scroll: u16,
+}
+
 /// The screen state: what to draw and which pane has focus. It owns no I/O,
 /// so it can be driven by [`run`] on a real terminal or rendered into a test
 /// backend.
@@ -152,14 +176,34 @@ pub struct Dashboard {
     logs: Vec<String>,
     overview: Overview,
     focus: Focus,
-    /// Lines scrolled back from the newest log line; 0 follows the tail.
+    /// Lines scrolled down from the newest log line at the top; 0 follows top.
     log_scroll: usize,
+    /// Last rendered inner rectangle of the Logs pane, for mouse click lookup.
+    logs_inner: Rect,
+    /// Full log entry popup opened by clicking a log row or pressing Enter.
+    log_popup: Option<LogPopup>,
+    /// Last rendered outer rectangle of the log popup, for outside-click close.
+    popup_area: Option<Rect>,
     table: TableState,
+    config: Arc<RuntimeConfig>,
+    show_env: bool,
+    env_table: TableState,
+    env_edit: Option<EnvEditor>,
+    env_status: Option<(bool, String)>,
 }
 
 impl Dashboard {
-    /// A view with no logs or agents yet, focused on the log pane.
+    /// A view with no logs or agents yet, focused on the log pane, using a
+    /// default [`RuntimeConfig`].
     pub fn new(info: Info) -> Self {
+        Self::with_config(info, Arc::new(RuntimeConfig::from_env(|_| None, true)))
+    }
+
+    /// A view backed by `config` so environment changes take effect live or
+    /// stage a daemon restart.
+    pub fn with_config(info: Info, config: Arc<RuntimeConfig>) -> Self {
+        let mut env_table = TableState::default();
+        env_table.select(Some(0));
         Self {
             info,
             started: Instant::now(),
@@ -167,8 +211,26 @@ impl Dashboard {
             overview: Overview::default(),
             focus: Focus::Logs,
             log_scroll: 0,
+            logs_inner: Rect::default(),
+            log_popup: None,
+            popup_area: None,
             table: TableState::default(),
+            config,
+            show_env: false,
+            env_table,
+            env_edit: None,
+            env_status: None,
         }
+    }
+
+    /// Whether the environment-variables panel is currently visible.
+    pub fn env_visible(&self) -> bool {
+        self.show_env
+    }
+
+    /// Whether the full log-entry popup is currently open.
+    pub fn log_popup_open(&self) -> bool {
+        self.log_popup.is_some()
     }
 
     /// Replaces the displayed logs, roster and sent-message count, keeping the
@@ -191,19 +253,42 @@ impl Dashboard {
     /// used.
     pub fn render(&mut self, f: &mut Frame) {
         let big = f.area().height >= 31 && f.area().width >= banner_width() + 4;
-        let [banner, tiles, logs, agents, footer] = Layout::vertical([
-            Constraint::Length(if big { BANNER_ROWS as u16 + 2 } else { 3 }),
-            Constraint::Length(3),
-            Constraint::Fill(3),
-            Constraint::Fill(2),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
-        self.draw_banner(f, banner, big);
-        self.draw_tiles(f, tiles);
-        self.draw_logs(f, logs);
-        self.draw_agents(f, agents);
-        self.draw_hints(f, footer);
+        if self.show_env {
+            let [banner, tiles, logs, agents, env, footer] = Layout::vertical([
+                Constraint::Length(if big { BANNER_ROWS as u16 + 2 } else { 3 }),
+                Constraint::Length(3),
+                Constraint::Fill(2),
+                Constraint::Fill(1),
+                Constraint::Fill(3),
+                Constraint::Length(1),
+            ])
+            .areas(f.area());
+            self.draw_banner(f, banner, big);
+            self.draw_tiles(f, tiles);
+            self.draw_logs(f, logs);
+            self.draw_agents(f, agents);
+            self.draw_env(f, env);
+            self.draw_hints(f, footer);
+        } else {
+            let [banner, tiles, logs, agents, footer] = Layout::vertical([
+                Constraint::Length(if big { BANNER_ROWS as u16 + 2 } else { 3 }),
+                Constraint::Length(3),
+                Constraint::Fill(3),
+                Constraint::Fill(2),
+                Constraint::Length(1),
+            ])
+            .areas(f.area());
+            self.draw_banner(f, banner, big);
+            self.draw_tiles(f, tiles);
+            self.draw_logs(f, logs);
+            self.draw_agents(f, agents);
+            self.draw_hints(f, footer);
+        }
+        if self.log_popup.is_some() {
+            self.draw_log_popup(f, f.area());
+        } else {
+            self.popup_area = None;
+        }
     }
 
     fn draw_banner(&self, f: &mut Frame, area: Rect, big: bool) {
@@ -234,6 +319,13 @@ impl Dashboard {
                     Style::new().add_modifier(Modifier::BOLD),
                 ))
                 .right_aligned(),
+            )
+            .title_bottom(
+                Line::from(vec![
+                    Span::styled(" Dashboard: ", secondary()),
+                    Span::styled(format!("{} ", self.info.dashboard_url()), bold(Color::Cyan)),
+                ])
+                .left_aligned(),
             )
             .title_bottom(
                 Line::from(Span::styled(
@@ -289,21 +381,26 @@ impl Dashboard {
         let title = if self.log_scroll == 0 {
             " Logs ".to_string()
         } else {
-            format!(" Logs (scrolled back {}) ", self.log_scroll)
+            format!(" Logs (scrolled {}) ", self.log_scroll)
         };
         let block = panel(self.focus == Focus::Logs).title(title);
-        let height = block.inner(area).height as usize;
+        let inner = block.inner(area);
+        self.logs_inner = inner;
+        let height = inner.height as usize;
         let total = self.logs.len();
-        self.log_scroll = self.log_scroll.min(total.saturating_sub(height));
-        let end = total - self.log_scroll;
-        let start = end.saturating_sub(height);
-        let lines: Vec<Line> = self.logs[start..end]
+        let max_scroll = total.saturating_sub(height);
+        self.log_scroll = self.log_scroll.min(max_scroll);
+        let lines: Vec<Line> = self
+            .logs
             .iter()
+            .rev()
+            .skip(self.log_scroll)
+            .take(height)
             .map(|l| Line::from(Span::styled(l.clone(), log_style(l))))
             .collect();
         f.render_widget(Paragraph::new(lines).block(block), area);
         if total > height {
-            let mut bar = ScrollbarState::new(total - height).position(start);
+            let mut bar = ScrollbarState::new(max_scroll).position(self.log_scroll);
             f.render_stateful_widget(scrollbar(), area, &mut bar);
         }
     }
@@ -368,6 +465,139 @@ impl Dashboard {
         }
     }
 
+    fn draw_env(&mut self, f: &mut Frame, area: Rect) {
+        let entries = self.config.entries();
+        let needs_restart = self.config.needs_restart();
+        let title = if needs_restart {
+            " Environment (restart pending — press R to restart) ".to_string()
+        } else {
+            " Environment (MENTISCHAT_*) ".to_string()
+        };
+        let block = panel(self.focus == Focus::Env).title(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let [legend_area, table_area, status_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        let legend = Line::from(vec![
+            Span::styled("● live", bold(Color::Green)),
+            Span::styled(" takes effect immediately   ", secondary()),
+            Span::styled("● restart", bold(Color::Cyan)),
+            Span::styled(" requires restart   ", secondary()),
+            Span::styled("● restart*", bold(Color::Yellow)),
+            Span::styled(" changed (restart pending)", secondary()),
+        ]);
+        f.render_widget(Paragraph::new(legend), legend_area);
+
+        let count = entries.len();
+        let selected = self
+            .env_table
+            .selected()
+            .unwrap_or(0)
+            .min(count.saturating_sub(1));
+        self.env_table.select(Some(selected));
+
+        let rows = entries.iter().map(|entry| {
+            let style = env_row_style(entry);
+            let mode_label = match (entry.apply_mode, entry.pending_restart) {
+                (ApplyMode::Live, _) => "live",
+                (ApplyMode::Restart, false) => "restart",
+                (ApplyMode::Restart, true) => "restart*",
+            };
+            let value_span = match &entry.current {
+                Some(v) => Span::styled(plain(v), style),
+                None => Span::styled("(default)", secondary()),
+            };
+            Row::new([
+                Cell::from(Span::styled(entry.key.clone(), style)),
+                Cell::from(Span::styled(mode_label, style)),
+                Cell::from(value_span),
+                Cell::from(Span::styled(entry.default.clone(), secondary())),
+            ])
+        });
+        let header = Row::new(["VARIABLE", "APPLY", "VALUE", "DEFAULT"]).style(bold(Color::Yellow));
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(28),
+                Constraint::Length(10),
+                Constraint::Fill(1),
+                Constraint::Fill(1),
+            ],
+        )
+        .header(header)
+        .highlight_spacing(HighlightSpacing::Always);
+        let table = if self.focus == Focus::Env {
+            table
+                .row_highlight_style(HIGHLIGHT)
+                .highlight_symbol(Line::styled(MARKER, bold(Color::Yellow)))
+        } else {
+            table.highlight_symbol(NO_MARKER)
+        };
+        f.render_stateful_widget(table, table_area, &mut self.env_table);
+
+        let visible = table_area.height.saturating_sub(1) as usize;
+        if count > visible && visible > 0 {
+            let mut bar =
+                ScrollbarState::new(count - visible).position(selected.min(count - visible));
+            f.render_stateful_widget(scrollbar(), table_area, &mut bar);
+        }
+
+        let status_line = if let Some(ed) = &self.env_edit {
+            let shown = if ed.secret {
+                "*".repeat(ed.input.chars().count())
+            } else {
+                plain(&ed.input)
+            };
+            Line::from(vec![
+                Span::styled(format!("Edit {}: ", ed.key), bold(Color::Yellow)),
+                Span::styled(shown, Style::new().fg(Color::White)),
+                Span::styled("█  ", bold(Color::Yellow)),
+                Span::styled("(Enter save · empty=default · Esc cancel)", secondary()),
+            ])
+        } else if let Some((ok, msg)) = &self.env_status {
+            let color = if *ok { Color::Green } else { Color::Red };
+            let prefix = if *ok { "✓ " } else { "✗ " };
+            Line::from(Span::styled(
+                format!("{prefix}{msg}"),
+                Style::new().fg(color),
+            ))
+        } else if let Some(entry) = entries.get(selected) {
+            Line::from(Span::styled(entry.description.clone(), secondary()))
+        } else {
+            Line::default()
+        };
+        f.render_widget(Paragraph::new(status_line), status_area);
+    }
+
+    fn draw_log_popup(&mut self, f: &mut Frame, area: Rect) {
+        let Some(popup) = &self.log_popup else {
+            return;
+        };
+        let popup_rect = centered_popup(area);
+        self.popup_area = Some(popup_rect);
+        f.render_widget(Clear, popup_rect);
+        let block = panel(true)
+            .title_top(Line::from(Span::styled(" Log entry ", bold(Color::Yellow))).left_aligned())
+            .title_top(
+                Line::from(Span::styled(" [×] Esc/Click close ", secondary())).right_aligned(),
+            );
+        let style = popup_log_style(&popup.text);
+        let body = Paragraph::new(popup.text.as_str())
+            .style(style)
+            .wrap(Wrap { trim: false })
+            .scroll((popup.scroll, 0))
+            .block(block);
+        f.render_widget(body, popup_rect);
+    }
+
     /// The footer: the focused pane's keys in white, each followed by its
     /// description in gray, with no bar behind them.
     fn draw_hints(&self, f: &mut Frame, area: Rect) {
@@ -379,19 +609,46 @@ impl Dashboard {
                 Span::styled(format!(" {what}"), secondary()),
             ]
         };
-        let pane_hints: Vec<[Span; 2]> = match self.focus {
-            Focus::Logs => vec![
+        let needs_restart = self.config.needs_restart();
+        let pane_hints: Vec<[Span; 2]> = if self.log_popup.is_some() {
+            vec![
                 hint("↑↓", "scroll"),
                 hint("PgUp/PgDn", "page"),
-                hint("End", "follow"),
-            ],
-            Focus::Agents => vec![hint("↑↓", "select row")],
+                hint("Esc/Enter/Click", "close"),
+            ]
+        } else if self.env_edit.is_some() {
+            vec![hint("Enter", "save"), hint("Esc", "cancel")]
+        } else {
+            match self.focus {
+                Focus::Logs => vec![
+                    hint("↑↓", "scroll"),
+                    hint("PgUp/PgDn", "page"),
+                    hint("Home", "top"),
+                    hint("Click/Enter", "open"),
+                ],
+                Focus::Agents => vec![hint("↑↓", "select row")],
+                Focus::Env => vec![
+                    hint("↑↓", "select"),
+                    hint("Enter", "edit"),
+                    hint("Space", "toggle"),
+                    hint("d", "default"),
+                ],
+            }
         };
+        let mut common = Vec::new();
+        if self.env_edit.is_none() && self.log_popup.is_none() {
+            common.push(hint("Tab", "next pane"));
+            common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
+            if needs_restart {
+                common.push([
+                    Span::styled("R", bold(Color::Yellow)),
+                    Span::styled(" restart", Style::new().fg(Color::Yellow)),
+                ]);
+            }
+            common.push(hint("q", "quit"));
+        }
         let mut spans = Vec::new();
-        for pair in pane_hints
-            .into_iter()
-            .chain([hint("Tab", "next pane"), hint("q", "quit")])
-        {
+        for pair in pane_hints.into_iter().chain(common) {
             if !spans.is_empty() {
                 spans.push(sep.clone());
             }
@@ -403,10 +660,12 @@ impl Dashboard {
     fn scroll(&mut self, up: bool, by: usize) {
         match self.focus {
             Focus::Logs => {
+                // Newest lines are at the top (log_scroll == 0): Down moves
+                // down into older entries, Up moves back toward newest.
                 self.log_scroll = if up {
-                    self.log_scroll.saturating_add(by)
-                } else {
                     self.log_scroll.saturating_sub(by)
+                } else {
+                    self.log_scroll.saturating_add(by)
                 };
             }
             Focus::Agents => {
@@ -419,28 +678,319 @@ impl Dashboard {
                 };
                 self.table.select(Some(next));
             }
+            Focus::Env => {
+                let last = EnvKey::ALL.len().saturating_sub(1);
+                let cur = self.env_table.selected().unwrap_or(0);
+                let next = if up {
+                    cur.saturating_sub(by)
+                } else {
+                    (cur + by).min(last)
+                };
+                self.env_table.select(Some(next));
+                self.env_status = None;
+            }
+        }
+    }
+
+    fn selected_env_key(&self) -> Option<EnvKey> {
+        let idx = self.env_table.selected().unwrap_or(0);
+        EnvKey::ALL.get(idx).copied()
+    }
+
+    fn apply_env_update(&mut self, key: EnvKey, value: Option<String>) {
+        match self.config.set(key, value) {
+            Ok(entry) => {
+                let msg = match (entry.apply_mode, entry.pending_restart) {
+                    (ApplyMode::Live, _) => {
+                        format!("{} = {} (applied live)", entry.key, entry.effective)
+                    }
+                    (ApplyMode::Restart, true) => {
+                        format!("{} = {} (press R to restart)", entry.key, entry.effective)
+                    }
+                    (ApplyMode::Restart, false) => {
+                        format!("{} = {} (matches boot)", entry.key, entry.effective)
+                    }
+                };
+                self.env_status = Some((true, msg));
+            }
+            Err(e) => {
+                self.env_status = Some((false, e.to_string()));
+            }
+        }
+    }
+
+    fn cycle_selected_env(&mut self) {
+        let Some(key) = self.selected_env_key() else {
+            return;
+        };
+        let entry = self.config.entry(key);
+        let next = match key.value_kind() {
+            ValueKind::Bool => match entry.current.as_deref() {
+                None | Some("0") => Some("1".to_string()),
+                Some("1") => Some("0".to_string()),
+                Some(_) => None,
+            },
+            ValueKind::Observe => match entry.current.as_deref() {
+                None => Some("0".to_string()),
+                Some("0") => Some("1".to_string()),
+                Some(_) => None,
+            },
+            _ => return,
+        };
+        self.apply_env_update(key, next);
+    }
+
+    fn open_env_editor(&mut self) {
+        let Some(key) = self.selected_env_key() else {
+            return;
+        };
+        let entry = self.config.entry(key);
+        let initial = if entry.secret {
+            String::new()
+        } else {
+            entry.current.unwrap_or_default()
+        };
+        self.env_status = None;
+        self.env_edit = Some(EnvEditor {
+            key,
+            input: initial,
+            secret: entry.secret,
+        });
+    }
+
+    fn on_editor_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        match code {
+            KeyCode::Esc => {
+                self.env_edit = None;
+            }
+            KeyCode::Enter => {
+                if let Some(ed) = self.env_edit.take() {
+                    let val = (!ed.input.trim().is_empty()).then_some(ed.input);
+                    self.apply_env_update(ed.key, val);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(ed) = &mut self.env_edit {
+                    ed.input.pop();
+                }
+            }
+            KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+                if let Some(ed) = &mut self.env_edit {
+                    ed.input.push(c);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn open_log_popup(&mut self, rev_index: usize) {
+        if let Some(line) = self.logs.iter().rev().nth(rev_index) {
+            self.log_popup = Some(LogPopup {
+                text: line.clone(),
+                scroll: 0,
+            });
+        }
+    }
+
+    fn on_popup_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') => {
+                self.log_popup = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(p) = &mut self.log_popup {
+                    p.scroll = p.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(p) = &mut self.log_popup {
+                    p.scroll = p.scroll.saturating_add(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(p) = &mut self.log_popup {
+                    p.scroll = p.scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(p) = &mut self.log_popup {
+                    p.scroll = p.scroll.saturating_add(10);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(p) = &mut self.log_popup {
+                    p.scroll = 0;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Applies one mouse event: left-clicking a visible log row opens that
+    /// entry in a popup window; clicking outside the popup or on its top
+    /// border closes it; scroll wheel scrolls the popup or focused pane.
+    pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        if self.log_popup.is_some() {
+            match kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let close = match self.popup_area {
+                        Some(rect) => !rect_contains(rect, column, row) || row == rect.y,
+                        None => true,
+                    };
+                    if close {
+                        self.log_popup = None;
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(p) = &mut self.log_popup {
+                        p.scroll = p.scroll.saturating_sub(3);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(p) = &mut self.log_popup {
+                        p.scroll = p.scroll.saturating_add(3);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.logs_inner, column, row) {
+                    let offset = (row - self.logs_inner.y) as usize;
+                    self.focus = Focus::Logs;
+                    self.open_log_popup(self.log_scroll.saturating_add(offset));
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll(true, 3),
+            MouseEventKind::ScrollDown => self.scroll(false, 3),
+            _ => {}
         }
     }
 
     /// Applies one key press. Returns `true` when the user asked to quit
-    /// (`q`, `Esc` or `Ctrl-C`).
+    /// (`q`, `Esc` when no overlay is open, `Ctrl-C`, or confirmed restart `R`).
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if self.log_popup.is_some() {
+            return self.on_popup_key(code, mods);
+        }
+        if self.env_edit.is_some() {
+            return self.on_editor_key(code, mods);
+        }
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc => {
+                if self.show_env {
+                    self.show_env = false;
+                    if self.focus == Focus::Env {
+                        self.focus = Focus::Logs;
+                    }
+                    return false;
+                }
+                return true;
+            }
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return true,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Logs => Focus::Agents,
-                    Focus::Agents => Focus::Logs,
+            KeyCode::Char('e') => {
+                self.show_env = !self.show_env;
+                if self.show_env {
+                    self.focus = Focus::Env;
+                } else if self.focus == Focus::Env {
+                    self.focus = Focus::Logs;
+                }
+            }
+            KeyCode::Char('R') if self.config.needs_restart() => {
+                match self.config.request_restart(true) {
+                    Ok(_) => return true,
+                    Err(e) => {
+                        self.show_env = true;
+                        self.focus = Focus::Env;
+                        self.env_status = Some((false, e.to_string()));
+                    }
+                }
+            }
+            KeyCode::Tab => {
+                self.focus = match (self.focus, self.show_env) {
+                    (Focus::Logs, _) => Focus::Agents,
+                    (Focus::Agents, true) => Focus::Env,
+                    (Focus::Agents, false) | (Focus::Env, _) => Focus::Logs,
+                };
+            }
+            KeyCode::BackTab => {
+                self.focus = match (self.focus, self.show_env) {
+                    (Focus::Logs, true) => Focus::Env,
+                    (Focus::Logs, false) | (Focus::Env, _) => Focus::Agents,
+                    (Focus::Agents, _) => Focus::Logs,
                 };
             }
             KeyCode::Up | KeyCode::Char('k') => self.scroll(true, 1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll(false, 1),
             KeyCode::PageUp => self.scroll(true, 10),
             KeyCode::PageDown => self.scroll(false, 10),
-            KeyCode::End => self.log_scroll = 0,
+            KeyCode::Home => {
+                if self.focus == Focus::Logs {
+                    self.log_scroll = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.focus == Focus::Logs {
+                    self.log_scroll = self.logs.len();
+                }
+            }
+            KeyCode::Enter if self.focus == Focus::Logs => self.open_log_popup(self.log_scroll),
+            KeyCode::Enter if self.focus == Focus::Env => self.open_env_editor(),
+            KeyCode::Char(' ') if self.focus == Focus::Env => self.cycle_selected_env(),
+            KeyCode::Char('d') | KeyCode::Backspace if self.focus == Focus::Env => {
+                if let Some(key) = self.selected_env_key() {
+                    self.apply_env_update(key, None);
+                }
+            }
             _ => {}
         }
         false
     }
+}
+
+fn env_row_style(entry: &EnvEntry) -> Style {
+    match (entry.apply_mode, entry.pending_restart) {
+        (ApplyMode::Live, _) => Style::new().fg(Color::Green),
+        (ApplyMode::Restart, false) => Style::new().fg(Color::Cyan),
+        (ApplyMode::Restart, true) => bold(Color::Yellow),
+    }
+}
+
+fn popup_log_style(line: &str) -> Style {
+    let level = line.split_whitespace().nth(1).unwrap_or("");
+    match level {
+        "ERROR" => Style::new().fg(Color::Red),
+        "WARN" => Style::new().fg(Color::Yellow),
+        _ => Style::new().fg(Color::White),
+    }
+}
+
+fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+fn centered_popup(area: Rect) -> Rect {
+    let width = ((u32::from(area.width) * 85) / 100) as u16;
+    let width = width.clamp(24.min(area.width), area.width);
+    let height = ((u32::from(area.height) * 60) / 100) as u16;
+    let height = height.clamp(7.min(area.height), area.height);
+    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(height) / 2);
+    Rect::new(x, y, width, height)
 }

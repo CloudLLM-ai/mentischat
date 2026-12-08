@@ -75,7 +75,9 @@ pub use model::{
     MAX_STREAM_BYTES, MAX_STREAM_IN_FLIGHT,
 };
 pub use notify::{MailDigest, NotifySession};
-pub use operator::{OperatorAgent, OperatorMember, OperatorRoom, OperatorView};
+pub use operator::{
+    OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage, OperatorView,
+};
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,
     SignedRequest, SignedRoomInfo, MAX_BANS, MAX_KEY_PACKAGES, MAX_KEY_PACKAGE_BYTES,

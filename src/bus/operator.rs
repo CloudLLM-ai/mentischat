@@ -5,11 +5,16 @@
 //! Read-only: building it never delivers anything, moves a cursor or touches
 //! `last_seen`. It holds no message text.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 
+use super::clock::rfc3339_ms;
+use super::log::Msg;
 use super::signed::{Ban, Role};
 use super::state::Key;
 use super::{roster_row, Bus, MailErr, Stats, MAX_OVERVIEW_AGENTS};
+use crate::signed::Envelope;
 
 /// One agent as the operator sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,6 +74,29 @@ pub struct OperatorRoom {
     pub messages: usize,
     /// An admin paused it: only admins can speak and nobody can join.
     pub paused: bool,
+}
+
+/// One retained room message decoded for the local operator's live viewer.
+///
+/// End-to-end encrypted (`mls/`) payloads carry `encrypted: true` and
+/// `text: None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorRoomMessage {
+    /// Monotonic message id.
+    pub id: u64,
+    /// Sender's registered name.
+    pub from: String,
+    /// UTC RFC 3339 timestamp when the message was sent.
+    pub created_at: String,
+    /// Decoded plaintext body, or `None` when end-to-end encrypted.
+    pub text: Option<String>,
+    /// True when the message was wrapped in a signed envelope.
+    pub signed: bool,
+    /// True when the signed envelope verified against the room and sender.
+    pub verified: bool,
+    /// True when the body is end-to-end encrypted (`mls/`).
+    pub encrypted: bool,
 }
 
 /// Everything the dashboard's overview shows, in one read.
@@ -208,5 +236,71 @@ impl Bus {
             let st = r.inner.lock();
             (!st.retired).then(|| st.signed.as_ref().is_some_and(|s| s.epoch > 0))
         }))
+    }
+
+    /// Up to `limit` newest retained messages of `room`, oldest first, for the
+    /// daemon's operator viewer.
+    ///
+    /// Read-only: never delivers mail, moves any agent's cursor, or refreshes
+    /// `last_seen`. Works for public and private rooms alike; end-to-end
+    /// encrypted (`mls/`) messages return `encrypted: true` and `text: None`.
+    ///
+    /// # Errors
+    ///
+    /// `shutting_down` once the bus is closed, or `room_not_found` when the
+    /// room does not exist or has been retired.
+    pub async fn operator_room_messages(
+        &self,
+        room: &crate::names::RoomName,
+        limit: usize,
+    ) -> Result<Vec<OperatorRoomMessage>, MailErr> {
+        let state = self.open()?;
+        let found =
+            state
+                .rooms
+                .get(room.folded().as_str())
+                .ok_or_else(|| MailErr::RoomNotFound {
+                    room: room.to_string(),
+                })?;
+        let canonical = found.name.to_string();
+        let cap = limit.max(1);
+        let msgs: Vec<Arc<Msg>> = {
+            let st = found.inner.lock();
+            if st.retired {
+                return Err(MailErr::RoomNotFound {
+                    room: room.to_string(),
+                });
+            }
+            let start = st.log.len().saturating_sub(cap);
+            st.log.range(start..).cloned().collect()
+        };
+        Ok(msgs
+            .iter()
+            .map(|m| decode_operator_message(&canonical, m))
+            .collect())
+    }
+}
+
+fn decode_operator_message(room: &str, msg: &Msg) -> OperatorRoomMessage {
+    let envelope = Envelope::parse(&msg.body).ok();
+    let encrypted = envelope
+        .as_ref()
+        .is_some_and(|e| e.body.starts_with("mls/"));
+    let text = match &envelope {
+        Some(_) if encrypted => None,
+        Some(e) => Some(e.body.to_string()),
+        None => Some(msg.body.to_string()),
+    };
+    let verified = envelope
+        .as_ref()
+        .is_some_and(|e| e.verify(room, &msg.from).is_ok());
+    OperatorRoomMessage {
+        id: msg.id,
+        from: msg.from.to_string(),
+        created_at: rfc3339_ms(msg.created_ms),
+        text,
+        signed: envelope.is_some(),
+        verified,
+        encrypted,
     }
 }

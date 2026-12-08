@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -176,17 +176,29 @@ impl Feed {
 /// each message sent and read.
 #[derive(Debug, Default)]
 pub(super) struct Traffic {
-    /// What the log shows.
-    pub log: TrafficLog,
+    /// What the log shows, encoded as `TrafficLog::to_u8`.
+    log: AtomicU8,
     /// What the dashboard shows.
     pub feed: Feed,
 }
 
 impl Traffic {
+    /// The current traffic log verbosity.
+    #[inline]
+    pub(super) fn log_mode(&self) -> TrafficLog {
+        TrafficLog::from_u8(self.log.load(Ordering::Relaxed))
+    }
+
+    /// Update the traffic log verbosity live.
+    #[inline]
+    pub(super) fn set_log_mode(&self, mode: TrafficLog) {
+        self.log.store(mode.to_u8(), Ordering::Relaxed);
+    }
+
     /// Report that `msg` was sent.
     #[inline]
     pub(super) fn sent(&self, msg: &Arc<Msg>, body: Body) {
-        self.log.sent(msg, body);
+        self.log_mode().sent(msg, body);
         if self.feed.watched(msg.created_ms) {
             self.feed.push(
                 ActivityKind::Sent,
@@ -200,7 +212,7 @@ impl Traffic {
     /// Report that `reader` read each of `messages` at `now_ms`.
     #[inline]
     pub(super) fn read(&self, reader: &Arc<str>, messages: &[Arc<Msg>], now_ms: u64) {
-        self.log.read(reader, messages);
+        self.log_mode().read(reader, messages);
         if !messages.is_empty() && self.feed.watched(now_ms) {
             self.feed
                 .push(ActivityKind::Read, now_ms, messages, Some(reader));
@@ -241,6 +253,24 @@ pub(super) enum Body {
 }
 
 impl TrafficLog {
+    #[inline]
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Metadata => 1,
+            Self::WithPreviews => 2,
+        }
+    }
+
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Metadata,
+            2 => Self::WithPreviews,
+            _ => Self::Off,
+        }
+    }
+
     /// Log that `msg` was sent.
     fn sent(self, msg: &Msg, body: Body) {
         if self != Self::Off {

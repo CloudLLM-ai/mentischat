@@ -909,7 +909,8 @@ impl Bus {
         let state = rebuild(parse(bytes)?);
         Ok(Self {
             state,
-            retention: Retention::default(),
+            retention: parking_lot::RwLock::new(Retention::default()),
+            retention_changed: tokio::sync::Notify::new(),
             data_dir: PathBuf::new(),
             clock: Clock::System,
             traffic: super::traffic::Traffic::default(),

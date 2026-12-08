@@ -29,6 +29,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use parking_lot::RwLock;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::errors::TakenReason;
@@ -144,7 +146,8 @@ impl Taken {
 /// Shared mailbox handle; wrap in [`std::sync::Arc`] to share across HTTP/MCP layers.
 pub struct Bus {
     state: State,
-    retention: Retention,
+    retention: RwLock<Retention>,
+    retention_changed: Notify,
     /// Where [`close`](Self::close) writes its snapshot and [`new`](Self::new)
     /// looks for one.
     data_dir: PathBuf,
@@ -184,7 +187,8 @@ impl Bus {
         let state = snapshot::restore(data_dir)?.unwrap_or_else(State::new);
         Ok(Self {
             state,
-            retention,
+            retention: RwLock::new(retention),
+            retention_changed: Notify::new(),
             data_dir: data_dir.to_path_buf(),
             clock: Clock::System,
             traffic: traffic::Traffic::default(),
@@ -265,9 +269,19 @@ impl Bus {
     /// nothing in the mailbox. [`TrafficLog::WithPreviews`] adds the start of
     /// each unsigned body to its sent line, so give it only to a log the
     /// operator alone sees.
-    pub fn with_traffic_log(mut self, traffic: TrafficLog) -> Self {
-        self.traffic.log = traffic;
+    pub fn with_traffic_log(self, traffic: TrafficLog) -> Self {
+        self.traffic.set_log_mode(traffic);
         self
+    }
+
+    /// Current traffic log verbosity.
+    pub fn traffic_log(&self) -> TrafficLog {
+        self.traffic.log_mode()
+    }
+
+    /// Update the traffic log verbosity without restarting the daemon.
+    pub fn set_traffic_log(&self, traffic: TrafficLog) {
+        self.traffic.set_log_mode(traffic);
     }
 
     /// The recent activity (messages sent and read) after sequence number
@@ -316,7 +330,21 @@ impl Bus {
 
     /// How long read mail and idle agents are kept, and released names held.
     pub fn retention(&self) -> Retention {
-        self.retention
+        *self.retention.read()
+    }
+
+    /// Update the retention settings live and wake any task waiting on
+    /// [`retention_changed`](Self::retention_changed).
+    pub fn set_retention(&self, retention: Retention) {
+        *self.retention.write() = retention;
+        self.retention_changed.notify_waiters();
+    }
+
+    /// Returns a future that resolves when [`set_retention`](Self::set_retention)
+    /// updates the retention schedule. Register and `enable()` it before
+    /// reading [`retention`](Self::retention) so no update can be missed.
+    pub fn retention_changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.retention_changed.notified()
     }
 
     /// The state, failing `shutting_down` once the bus has been closed.
@@ -536,7 +564,7 @@ impl Bus {
                 }
             }
         }
-        let until_ms = self.now_ms() + self.retention.name_hold.as_millis() as u64;
+        let until_ms = self.now_ms() + self.retention().name_hold.as_millis() as u64;
         // Only the registration that was checked: one that replaced it since
         // has not been proven.
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
@@ -1062,9 +1090,10 @@ impl Bus {
     pub async fn sweep_at(&self, now: SystemTime) -> Result<SweepOutcome, MailErr> {
         let state = self.open()?;
         let now_ms = unix_ms(now);
+        let retention = self.retention();
         let cutoff = |ttl: Duration| now_ms.saturating_sub(ttl.as_millis() as u64);
-        let expired_read = state.expire_read(cutoff(self.retention.read_ttl));
-        let idle_since = cutoff(self.retention.agent_ttl);
+        let expired_read = state.expire_read(cutoff(retention.read_ttl));
+        let idle_since = cutoff(retention.agent_ttl);
         let residents = state.residents.read().clone();
         let mut stale: Vec<String> = state
             .roster
@@ -1080,7 +1109,7 @@ impl Bus {
             .collect();
         stale.sort_unstable();
         state.holds.lock().retain(|_, h| h.until_ms > now_ms);
-        let until_ms = now_ms + self.retention.name_hold.as_millis() as u64;
+        let until_ms = now_ms + retention.name_hold.as_millis() as u64;
         let mut out = SweepOutcome {
             expired_read,
             ..SweepOutcome::default()

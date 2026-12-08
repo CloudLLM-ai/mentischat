@@ -301,6 +301,18 @@ async fn run_daemon() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let operator_handle =
+        match mentischat::dashboard::operator::Operator::open(operator.clone(), Some(&data_dir)) {
+            Ok(op) => Some(Arc::new(op)),
+            Err(e) => {
+                tracing::error!(error = %e, "the operator agent is unavailable");
+                None
+            }
+        };
+    let dashboard = match &operator_handle {
+        Some(op) => dashboard.with_operator(op.clone()),
+        None => dashboard,
+    };
     if dashboard.pin.is_none() && !data_dir.join(mentischat::dashboard::pin::PIN_FILE).exists() {
         tracing::info!(
             "dashboard at http://{bound_addr}/dashboard: open it to set its PIN (or set MENTISCHAT_DASHBOARD_PIN)"
@@ -333,12 +345,13 @@ async fn run_daemon() -> ExitCode {
 
     let running = Arc::new(AtomicBool::new(true));
     let view = use_view.then(|| {
-        let (bus, logs, running, quit, cfg) = (
+        let (bus, logs, running, quit, cfg, op_handle) = (
             bus.clone(),
             logs,
             running.clone(),
             quit.clone(),
             runtime_config.clone(),
+            operator_handle.clone(),
         );
         let handle = tokio::runtime::Handle::current();
         let info = tui::Info {
@@ -348,10 +361,45 @@ async fn run_daemon() -> ExitCode {
         };
         // The view runs on its own OS thread, so it may block on the bus.
         std::thread::spawn(move || {
+            let overview_bus = bus.clone();
+            let overview_handle = handle.clone();
+            let rooms_bus = bus.clone();
+            let rooms_handle = handle.clone();
+            let action_bus = bus;
+            let action_handle = handle;
             tui::run_guarded(
                 || {
-                    tui::run_with_config(
-                        || handle.block_on(bus.overview()).ok(),
+                    tui::run_live(
+                        || overview_handle.block_on(overview_bus.overview()).ok(),
+                        move |selected| {
+                            let view = rooms_handle.block_on(rooms_bus.operator_view()).ok()?;
+                            let target = selected
+                                .and_then(|s| {
+                                    view.rooms
+                                        .iter()
+                                        .find(|r| r.room.eq_ignore_ascii_case(s))
+                                        .map(|r| r.room.clone())
+                                })
+                                .or_else(|| view.rooms.first().map(|r| r.room.clone()));
+                            let msgs = target.and_then(|name| {
+                                let parsed = mentischat::names::RoomName::parse(&name).ok()?;
+                                let list = rooms_handle
+                                    .block_on(rooms_bus.operator_room_messages(&parsed, 200))
+                                    .ok()?;
+                                Some((name, list))
+                            });
+                            Some((view.rooms, msgs))
+                        },
+                        move |action| {
+                            let op = op_handle
+                                .as_ref()
+                                .ok_or_else(|| "operator agent is unavailable".to_string())?;
+                            action_handle.block_on(tui::execute_room_action(
+                                &action_bus,
+                                op,
+                                action,
+                            ))
+                        },
                         &logs,
                         info,
                         &running,

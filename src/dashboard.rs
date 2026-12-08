@@ -111,6 +111,9 @@ pub struct DashboardConfig {
     /// Explicit dashboard URL shown to the operator (for example
     /// `http://127.0.0.1:9480/dashboard`).
     pub url: Option<String>,
+    /// Shared operator signing identity (so the TUI and web dashboard share
+    /// one counter when both act as the operator).
+    pub operator_handle: Option<Arc<Operator>>,
 }
 
 impl std::fmt::Debug for DashboardConfig {
@@ -124,6 +127,7 @@ impl std::fmt::Debug for DashboardConfig {
             .field("has_logs", &self.logs.is_some())
             .field("has_config", &self.config.is_some())
             .field("url", &self.url)
+            .field("has_operator_handle", &self.operator_handle.is_some())
             .finish()
     }
 }
@@ -146,6 +150,7 @@ impl DashboardConfig {
             logs: None,
             config: None,
             url: None,
+            operator_handle: None,
         }
     }
 
@@ -176,6 +181,13 @@ impl DashboardConfig {
     #[must_use]
     pub fn with_url(mut self, url: impl Into<String>) -> Self {
         self.url = Some(url.into());
+        self
+    }
+
+    /// Share an already-opened [`Operator`] with the dashboard.
+    #[must_use]
+    pub fn with_operator(mut self, operator: Arc<Operator>) -> Self {
+        self.operator_handle = Some(operator);
         self
     }
 
@@ -248,7 +260,7 @@ impl Limiter {
 pub struct Dashboard {
     bus: Arc<Bus>,
     pin: RwLock<Pin>,
-    operator: Result<Operator, String>,
+    operator: Result<Arc<Operator>, String>,
     sessions: Mutex<HashMap<String, Instant>>,
     limiter: Mutex<Limiter>,
     previews: AtomicBool,
@@ -279,12 +291,17 @@ impl Dashboard {
             config.pin.clone().filter(|p| !p.is_empty()),
             config.dir.as_deref(),
         );
-        let operator = config
-            .operator_name()
-            .map_err(|e| e.to_string())
-            .and_then(|name| {
-                Operator::open(name, config.dir.as_deref()).map_err(|e| e.to_string())
-            });
+        let operator = match config.operator_handle {
+            Some(op) => Ok(op),
+            None => config
+                .operator_name()
+                .map_err(|e| e.to_string())
+                .and_then(|name| {
+                    Operator::open(name, config.dir.as_deref())
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                }),
+        };
         if let Err(e) = &operator {
             tracing::error!(error = %e, "the dashboard's operator agent is unavailable");
         }
@@ -366,7 +383,7 @@ impl Dashboard {
     }
 
     fn operator(&self) -> Result<&Operator, Box<Response>> {
-        self.operator.as_ref().map_err(|e| {
+        self.operator.as_deref().map_err(|e| {
             Box::new(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,

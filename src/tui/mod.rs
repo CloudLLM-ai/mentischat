@@ -918,13 +918,17 @@ impl Dashboard {
         .areas(right_area);
 
         // Header line with visibility badge + clickable action controls on the right.
-        let can_manage = room.signed && !room.encrypted;
+        let is_op_admin = self.is_operator_admin(&room);
+        let can_manage = room.signed && !room.encrypted && is_op_admin;
+        let view_only_tag = " (view-only · not admin)";
         let btn_invite = " [+Invite]";
         let btn_token = " [Token]";
         let btn_revoke = " [Revoke]";
         let controls_w = if can_manage {
             (btn_invite.chars().count() + btn_token.chars().count() + btn_revoke.chars().count())
                 as u16
+        } else if room.signed && !room.encrypted {
+            view_only_tag.chars().count() as u16
         } else {
             0
         };
@@ -981,6 +985,12 @@ impl Dashboard {
                     Span::styled(btn_token, bold(Color::Green)),
                     Span::styled(btn_revoke, bold(Color::Red)),
                 ])),
+                head_right,
+            );
+        } else if room.signed && !room.encrypted && head_right.width >= controls_w && controls_w > 0
+        {
+            f.render_widget(
+                Paragraph::new(Span::styled(view_only_tag, secondary())),
                 head_right,
             );
         }
@@ -1150,13 +1160,13 @@ impl Dashboard {
             );
             return;
         }
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                " i invite · t token · x revoke peer · n new room · Click msg to view/copy",
-                secondary(),
-            )),
-            area,
-        );
+        let hint = match room {
+            Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
+                " n new room · view-only (not admin of this room) · Click msg to view/copy"
+            }
+            _ => " i invite · t token · x revoke peer · n new room · Click msg to view/copy",
+        };
+        f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
 
     fn selected_room_index(&self) -> Option<usize> {
@@ -1597,9 +1607,72 @@ impl Dashboard {
         }
     }
 
-    fn open_room_invite_prompt(&mut self) {
-        let Some(room) = self.selected_room.clone() else {
+    fn operator_name(&self) -> String {
+        let entry = self.config.entry(EnvKey::Operator);
+        let name = entry.effective.trim();
+        if name.is_empty() {
+            crate::dashboard::operator::DEFAULT_OPERATOR.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn is_operator_admin(&self, room: &OperatorRoom) -> bool {
+        let op = self.operator_name();
+        room.members
+            .iter()
+            .any(|m| m.role == Some(Role::Admin) && m.agent.eq_ignore_ascii_case(&op))
+    }
+
+    /// Return the selected room's canonical name if the operator can manage it,
+    /// otherwise record a clear explanation in `room_status`.
+    fn require_manageable_selected_room(&mut self) -> Option<String> {
+        let Some(idx) = self.selected_room_index() else {
             self.room_status = Some((false, "select a room first".into()));
+            return None;
+        };
+        let room = self.rooms[idx].clone();
+        if room.encrypted {
+            self.room_status = Some((
+                false,
+                "end-to-end encrypted rooms are managed by their members' clients".into(),
+            ));
+            return None;
+        }
+        if !room.signed {
+            self.room_status = Some((
+                false,
+                format!("#{} is unsigned; operator cannot manage it", room.room),
+            ));
+            return None;
+        }
+        if !self.is_operator_admin(&room) {
+            let op = self.operator_name();
+            let admins: Vec<&str> = room
+                .members
+                .iter()
+                .filter(|m| m.role == Some(Role::Admin))
+                .map(|m| m.agent.as_str())
+                .collect();
+            let ask = if admins.is_empty() {
+                "a room admin".to_string()
+            } else {
+                admins.join("/")
+            };
+            self.room_status = Some((
+                false,
+                format!(
+                    "{op} is not an admin of #{} (ask {ask} to invite & promote {op}, or mint the invite)",
+                    room.room
+                ),
+            ));
+            return None;
+        }
+        Some(room.room)
+    }
+
+    fn open_room_invite_prompt(&mut self) {
+        let Some(room) = self.require_manageable_selected_room() else {
             return;
         };
         self.room_status = None;
@@ -1610,8 +1683,7 @@ impl Dashboard {
     }
 
     fn open_room_token_prompt(&mut self) {
-        let Some(room) = self.selected_room.clone() else {
-            self.room_status = Some((false, "select a room first".into()));
+        let Some(room) = self.require_manageable_selected_room() else {
             return;
         };
         self.room_status = None;
@@ -1622,8 +1694,7 @@ impl Dashboard {
     }
 
     fn open_room_revoke_prompt(&mut self) {
-        let Some(room) = self.selected_room.clone() else {
-            self.room_status = Some((false, "select a room first".into()));
+        let Some(room) = self.require_manageable_selected_room() else {
             return;
         };
         let peers = self.revoke_candidates(&room, RevokeMode::Kick);

@@ -252,7 +252,21 @@ impl Operator {
     ) -> Result<SignedInvite, MailboxError> {
         let mut counter = self.last_counter.lock().await;
         self.ensure(bus, &mut counter).await?;
-        let info = bus.signed_room_info(&self.name, room).await?;
+        let info = match bus.signed_room_info(&self.name, room).await {
+            Ok(info) => info,
+            // `signed_room_info` hides private rooms from non-members behind
+            // `room_not_found`. The operator already knows every existing room,
+            // so when the room is actually present, report `not_an_admin`.
+            Err(MailboxError::RoomNotFound { .. })
+                if matches!(bus.room_encrypted(room), Ok(Some(_))) =>
+            {
+                return Err(MailboxError::NotAnAdmin {
+                    agent: self.name.to_string(),
+                    room: room.to_string(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         if !info
             .admins
             .iter()

@@ -1257,6 +1257,29 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     }
     let r = act(&app, &cookie, "/rooms/missing/invites", json!({})).await;
     assert_eq!(r.status, 404, "{}", r.body);
+
+    // A private room created by another agent (where the operator is not a
+    // member/admin) answers 403 not_an_admin instead of 404 room_not_found.
+    let create_private = SignedOp::Create {
+        description: String::new(),
+        public: false,
+    };
+    bus.signed_op(SignedRequest {
+        agent: common::name("Vega"),
+        room: common::room("frostwire"),
+        counter: 100,
+        signature: vega.sign(&create_private.payload("frostwire", "Vega", 100)),
+        op: create_private,
+    })
+    .await
+    .unwrap();
+    let r = act(&app, &cookie, "/rooms/frostwire/invites", json!({})).await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (403, json!("not_an_admin")),
+        "{}",
+        r.body
+    );
 }
 
 /// An admin pauses a room from the dashboard: every member is told in a

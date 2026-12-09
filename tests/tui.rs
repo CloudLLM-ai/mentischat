@@ -1442,6 +1442,78 @@ async fn operator_room_messages_and_execute_room_action_work_against_real_bus() 
     let view = bus.operator_view().await.unwrap();
     let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
     assert!(vault_view.banned.is_empty());
+
+    // 7. When another agent (Vega) creates a private room that `operator` is
+    //    not a member/admin of, minting an invite token or kicking must explain
+    //    that `operator` is not an admin rather than returning `room_not_found`.
+    let frostwire = RoomName::parse("frostwire").unwrap();
+    let create_op = SignedOp::Create {
+        description: String::new(),
+        public: false,
+    };
+    bus.signed_op(SignedRequest {
+        agent: vega.clone(),
+        room: frostwire.clone(),
+        counter: 10,
+        signature: vega_keys.sign(&create_op.payload("frostwire", "Vega", 10)),
+        op: create_op,
+    })
+    .await
+    .unwrap();
+    let err = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateInviteToken {
+            room: "frostwire".into(),
+            agent: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("not an admin of #frostwire") && !err.contains("room_not_found"),
+        "expected clear non-admin error, got: {err}"
+    );
+}
+
+/// Selecting a room where the operator is not an admin marks it view-only
+/// (hiding the admin buttons) and pressing `t`/`i`/`x` explains which admin
+/// can invite/promote the operator instead of opening a doomed prompt.
+#[test]
+fn non_admin_private_room_shows_view_only_and_clear_error() {
+    let mut dash = dashboard();
+    let frostwire = OperatorRoom {
+        room: "frostwire".into(),
+        description: None,
+        public: false,
+        signed: true,
+        encrypted: false,
+        members: vec![OperatorMember {
+            agent: "Orion".into(),
+            role: Some(Role::Admin),
+            fingerprint: Some("aaaa".into()),
+            unread: 0,
+        }],
+        invited: vec![],
+        banned: vec![],
+        messages: 0,
+        paused: false,
+    };
+    dash.update_rooms(vec![frostwire], None);
+    dash.set_main_tab(MainTab::Rooms);
+
+    let out = rendered(&mut dash, 120, 32);
+    assert!(out.contains("view-only"), "{out}");
+    assert!(!out.contains("[Token]"), "{out}");
+    assert!(!out.contains("[+Invite]"), "{out}");
+
+    dash.on_key(KeyCode::Char('t'), KeyModifiers::NONE);
+    let after = rendered(&mut dash, 120, 32);
+    assert!(
+        after.contains("operator is not an admin of #frostwire") && after.contains("Orion"),
+        "{after}"
+    );
+    assert!(!after.contains("room_not_found"), "{after}");
 }
 
 /// Left/Right arrow keys switch between the `Logs` and `Rooms` tabs (and step

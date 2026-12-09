@@ -83,8 +83,13 @@ async fn bound_key(bus: &Bus, agent: &AgentName) -> Result<Option<PublicKey>, Ma
 
 fn format_room_error(operator: &Operator, room: &str, err: MailboxError) -> String {
     match err {
-        MailboxError::NotAnAdmin { .. } | MailboxError::NotAMember { .. } => format!(
-            "{} is not an admin of #{room} (promote {} in #{room}, or create a room with 'n')",
+        // Every non-create action checks `bus.room_encrypted` first, so a
+        // subsequent `RoomNotFound` comes from private-room existence hiding
+        // when the operator is not a member of that room.
+        MailboxError::NotAnAdmin { .. }
+        | MailboxError::NotAMember { .. }
+        | MailboxError::RoomNotFound { .. } => format!(
+            "{} is not an admin of #{room} (ask a room admin to invite & promote {}, or have them mint the invite)",
             operator.name(),
             operator.name()
         ),

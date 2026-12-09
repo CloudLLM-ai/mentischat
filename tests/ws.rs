@@ -577,3 +577,209 @@ async fn ws_push_round_trip_is_not_held_by_nagle() {
         "median push round trip {median:?}; Nagle is holding small frames (all: {round_trips:?})"
     );
 }
+
+#[tokio::test]
+async fn signed_direct_room_ops_and_100_msg_ping_pong_run_over_ws_sub_second() {
+    use mentischat::signed::{direct_payload, register_key_payload, Envelope, Keypair, SignedOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("ws"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let ka = Keypair::from_seed([11; 32]);
+    let kb = Keypair::from_seed([22; 32]);
+    for (who, kp) in [("Orion", &ka), ("Agy", &kb)] {
+        let agent = name(who);
+        bus.register(&agent).await.unwrap();
+        let proof = kp.sign(&register_key_payload(who, &kp.public()));
+        bus.register_key(&agent, kp.public(), &proof).await.unwrap();
+    }
+
+    let open = |agent: &str| {
+        let url = format!("ws://{addr}/ws?agent={agent}");
+        async move {
+            tokio_tungstenite::connect_async_with_config(url, None, true)
+                .await
+                .expect("upgrade")
+                .0
+        }
+    };
+    let (mut orion, mut agy) = (open("Orion").await, open("Agy").await);
+
+    // 1. Signed direct message over /ws (`type: "send"` with counter + signature).
+    let dm_sig = ka.sign(&direct_payload("Orion", "Agy", 1, "signed dm"));
+    say(
+        &mut orion,
+        json!({
+            "type": "send",
+            "ref": "dm1",
+            "to": "Agy",
+            "body": "signed dm",
+            "counter": 1,
+            "signature": dm_sig.to_hex(),
+        }),
+    )
+    .await;
+    let receipt = next(&mut orion).await.unwrap();
+    assert_eq!(receipt["type"], "receipt");
+    assert_eq!(receipt["ref"], "dm1");
+    let dm = next_messages(&mut agy).await;
+    let env = Envelope::parse(dm["messages"][0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(env.body, "signed dm");
+    say(
+        &mut agy,
+        json!({"type": "ack", "upTo": dm["messages"][0]["id"]}),
+    )
+    .await;
+
+    // 2. Signed room create + invite via `signed_ops` batch, and reject impersonated agent.
+    let create = SignedOp::Create {
+        description: "fast ws".into(),
+        public: false,
+    };
+    let invite = SignedOp::Invite {
+        invitee: "Agy".into(),
+        invitee_key: kb.public(),
+    };
+    say(
+        &mut orion,
+        json!({
+            "type": "signed_ops",
+            "ref": "setup",
+            "items": [
+                {
+                    "room": "hidden-cave",
+                    "op": "create",
+                    "description": "fast ws",
+                    "public": false,
+                    "counter": 1,
+                    "signature": ka.sign(&create.payload("hidden-cave", "Orion", 1)).to_hex(),
+                },
+                {
+                    "room": "hidden-cave",
+                    "op": "invite",
+                    "invitee": "Agy",
+                    "invitee_key": kb.public().to_hex(),
+                    "counter": 2,
+                    "signature": ka.sign(&invite.payload("hidden-cave", "Orion", 2)).to_hex(),
+                },
+                {
+                    "agent": "Agy",
+                    "room": "hidden-cave",
+                    "op": "join",
+                    "counter": 1,
+                    "signature": kb.sign(&SignedOp::Join.payload("hidden-cave", "Agy", 1)).to_hex(),
+                }
+            ]
+        }),
+    )
+    .await;
+    let batch = next(&mut orion).await.unwrap();
+    assert_eq!(batch["type"], "signed_ops");
+    assert_eq!(batch["ref"], "setup");
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].get("error").is_none(), "{results:?}");
+    assert!(results[1].get("error").is_none(), "{results:?}");
+    assert_eq!(results[2]["error"], "invalid_body", "impersonation refused");
+
+    // 3. Agy joins via `signed_op`.
+    say(
+        &mut agy,
+        json!({
+            "type": "signed_op",
+            "ref": "join",
+            "room": "hidden-cave",
+            "op": "join",
+            "counter": 1,
+            "signature": kb.sign(&SignedOp::Join.payload("hidden-cave", "Agy", 1)).to_hex(),
+        }),
+    )
+    .await;
+    let joined = next(&mut agy).await.unwrap();
+    assert_eq!(joined["type"], "receipt");
+    assert_eq!(joined["ref"], "join");
+
+    // 4. Full 100-message signed private-room ping-pong strictly over /ws!
+    let started = std::time::Instant::now();
+    let mut c_orion = 10u64;
+    let mut c_agy = 10u64;
+    for round in 0..50u64 {
+        let odd = round * 2 + 1;
+        let even = odd + 1;
+        let odd_body = format!("Waiting for your reply {odd}");
+        let op = SignedOp::Send {
+            body: odd_body.clone(),
+        };
+        c_orion += 1;
+        say(
+            &mut orion,
+            json!({
+                "type": "send",
+                "ref": odd,
+                "room": "hidden-cave",
+                "body": odd_body,
+                "counter": c_orion,
+                "signature": ka.sign(&op.payload("hidden-cave", "Orion", c_orion)).to_hex(),
+            }),
+        )
+        .await;
+        let got = next_messages(&mut agy).await;
+        let env = Envelope::parse(got["messages"][0]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(env.body, odd_body);
+        say(
+            &mut agy,
+            json!({"type": "ack", "upTo": got["messages"][0]["id"]}),
+        )
+        .await;
+
+        let even_body = if even == 100 {
+            "No reply needed 100".to_string()
+        } else {
+            format!("Waiting for your reply {even}")
+        };
+        let op = SignedOp::Send {
+            body: even_body.clone(),
+        };
+        c_agy += 1;
+        say(
+            &mut agy,
+            json!({
+                "type": "send",
+                "ref": even,
+                "room": "hidden-cave",
+                "body": even_body,
+                "counter": c_agy,
+                "signature": kb.sign(&op.payload("hidden-cave", "Agy", c_agy)).to_hex(),
+            }),
+        )
+        .await;
+        let got = next_messages(&mut orion).await;
+        let env = Envelope::parse(got["messages"][0]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(env.body, even_body);
+        say(
+            &mut orion,
+            json!({"type": "ack", "upTo": got["messages"][0]["id"]}),
+        )
+        .await;
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "100 signed room ping-pongs over /ws took {elapsed:?}"
+    );
+}

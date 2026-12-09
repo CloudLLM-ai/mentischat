@@ -27,10 +27,18 @@
 //! - `{"type":"ack","upTo":ID}`: everything pushed with an id up to `ID` is
 //!   now read. Cumulative. At most 1000 messages / 4 MiB are in flight; pushing
 //!   pauses until acks free the window.
-//! - `{"type":"send","ref":..,"to":NAME|"room":NAME,"body":TEXT}`: like
-//!   `POST /messages`, from this stream's agent (a `from` is ignored).
+//! - `{"type":"send","ref":..,"to":NAME|"room":NAME,"body":TEXT,"counter"?:N,"signature"?:HEX}`:
+//!   like `POST /messages`, from this stream's agent (a `from` is ignored).
+//!   When `counter` and `signature` are present, verifies and applies a signed
+//!   direct message or signed room send.
 //! - `{"type":"batch","ref":..,"items":[{send fields}, ...]}`: up to 256
-//!   sends, applied like `POST /messages/batch`.
+//!   sends (unsigned or signed), applied like `POST /messages/batch`.
+//! - `{"type":"signed_op","ref":..,"room":NAME,"op":KIND,"counter":N,"signature":HEX,...}`:
+//!   one signed room operation, applied like `POST /signed/ops` as this
+//!   stream's agent (`agent`, if present, must match the stream's agent).
+//! - `{"type":"signed_ops","ref":..,"items":[{signed_op fields}, ...]}`: up to
+//!   256 signed room operations applied in order like `POST /signed/ops` with
+//!   an array, replying with `{"type":"signed_ops","ref":..,"results":[...]}`.
 //!
 //! A malformed or unknown frame gets an `error` frame (with its `ref` if it
 //! had one) and the connection stays open.
@@ -310,6 +318,22 @@ pub enum ClientFrame {
         /// The send objects; their count is checked when applied.
         items: Vec<Value>,
     },
+    /// `{"type":"signed_op", ...}`: one signed room operation as this stream's
+    /// agent.
+    SignedOp {
+        /// The frame's `ref`, echoed on the reply.
+        reference: Option<Value>,
+        /// The signed operation JSON object.
+        item: Value,
+    },
+    /// `{"type":"signed_ops","items":[..]}`: signed room operations applied in
+    /// order as this stream's agent.
+    SignedOps {
+        /// The frame's `ref`, echoed on the reply.
+        reference: Option<Value>,
+        /// The signed operation JSON objects.
+        items: Vec<Value>,
+    },
 }
 
 /// Why a client frame was refused, with its `ref` if it had one.
@@ -357,6 +381,14 @@ pub fn parse_frame(text: &str) -> Result<ClientFrame, FrameError> {
             Some(Value::Array(items)) => Ok(ClientFrame::Batch { reference, items }),
             _ => Err(refuse(MailboxError::InvalidBody)),
         },
+        Some("signed_op") => Ok(ClientFrame::SignedOp {
+            reference: reference.clone(),
+            item: Value::Object(frame),
+        }),
+        Some("signed_ops") => match frame.remove("items") {
+            Some(Value::Array(items)) => Ok(ClientFrame::SignedOps { reference, items }),
+            _ => Err(refuse(MailboxError::InvalidBody)),
+        },
         _ => Err(refuse(MailboxError::InvalidBody)),
     }
 }
@@ -375,17 +407,105 @@ async fn reply_to(bus: &Bus, session: &StreamSession, text: &str) -> Option<Valu
         Ok(ClientFrame::Batch { reference, items }) => {
             Some(send_batch(bus, session, &items, reference.as_ref()).await)
         }
+        Ok(ClientFrame::SignedOp { reference, item }) => {
+            Some(signed_op_one(bus, session, &item, reference.as_ref()).await)
+        }
+        Ok(ClientFrame::SignedOps { reference, items }) => {
+            Some(signed_op_batch(bus, session, &items, reference.as_ref()).await)
+        }
     }
 }
 
 /// The `send_message` parameters for one send from this stream's agent.
 fn send_params(session: &StreamSession, item: &Value) -> Value {
-    json!({
-        "from": session.name(),
-        "to": item.get("to"),
-        "room": item.get("room"),
-        "body": item.get("body"),
-    })
+    let mut map = Map::new();
+    map.insert("from".into(), Value::String(session.name().to_string()));
+    if let Some(v) = item.get("to") {
+        map.insert("to".into(), v.clone());
+    }
+    if let Some(v) = item.get("room") {
+        map.insert("room".into(), v.clone());
+    }
+    if let Some(v) = item.get("body") {
+        map.insert("body".into(), v.clone());
+    }
+    if let Some(v) = item.get("counter") {
+        map.insert("counter".into(), v.clone());
+    }
+    if let Some(v) = item.get("signature") {
+        map.insert("signature".into(), v.clone());
+    }
+    Value::Object(map)
+}
+
+/// Bind `item`'s `agent` to `session.name()`, rejecting a frame that tries to
+/// act as another agent.
+fn bind_signed_agent(session: &StreamSession, item: &Value) -> Result<Value, MailboxError> {
+    let Some(obj) = item.as_object() else {
+        return Err(MailboxError::InvalidBody);
+    };
+    if let Some(given) = obj.get("agent").filter(|v| !v.is_null()) {
+        let Some(name) = given.as_str() else {
+            return Err(MailboxError::InvalidBody);
+        };
+        if !name.eq_ignore_ascii_case(session.name()) {
+            return Err(MailboxError::InvalidBody);
+        }
+    }
+    let mut bound = obj.clone();
+    bound.insert("agent".into(), Value::String(session.name().to_string()));
+    Ok(Value::Object(bound))
+}
+
+async fn signed_op_one(
+    bus: &Bus,
+    session: &StreamSession,
+    item: &Value,
+    reference: Option<&Value>,
+) -> Value {
+    let bound = match bind_signed_agent(session, item) {
+        Ok(v) => v,
+        Err(e) => return error_frame(&e, reference),
+    };
+    match crate::signed_api::signed_op(bus, &bound).await {
+        Ok(outcome) => typed("receipt", outcome, reference),
+        Err(e) => error_frame(&e, reference),
+    }
+}
+
+async fn signed_op_batch(
+    bus: &Bus,
+    session: &StreamSession,
+    items: &[Value],
+    reference: Option<&Value>,
+) -> Value {
+    if !(1..=crate::signed_api::MAX_SIGNED_BATCH).contains(&items.len()) {
+        return error_frame(&MailboxError::InvalidBody, reference);
+    }
+    let mut out = vec![Value::Null; items.len()];
+    let mut good = Vec::new();
+    let mut order = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match bind_signed_agent(session, item) {
+            Ok(bound) => {
+                good.push(bound);
+                order.push(i);
+            }
+            Err(e) => out[i] = e.to_json(),
+        }
+    }
+    if !good.is_empty() {
+        match crate::signed_api::signed_ops(bus, &good).await {
+            Ok(Value::Array(results)) => {
+                for (i, res) in order.into_iter().zip(results) {
+                    out[i] = res;
+                }
+            }
+            Ok(_) => return error_frame(&MailboxError::InvalidBody, reference),
+            Err(e) => return error_frame(&e, reference),
+        }
+    }
+    typed("signed_ops", json!({ "results": out }), reference)
 }
 
 async fn send_one(

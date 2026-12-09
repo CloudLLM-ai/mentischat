@@ -2067,3 +2067,82 @@ fn the_command_line_runs_a_harness() {
         std::path::Path::new("/k/.harness/grok")
     );
 }
+
+/// `send_message` with `wait_ms` sends over the proxy's persistent `/ws`
+/// stream and returns the peer's verified reply in the same tool response
+/// (collapsing send + receive into one turn).
+#[tokio::test]
+async fn send_message_wait_ms_returns_ws_replies_in_one_turn() {
+    let w = world().await;
+    let mut alice = w.harness("alice");
+    let mut bob = w.harness("bob");
+    for (h, who) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let (err, v) = h.tool("register", json!({ "agent": who })).await;
+        assert!(!err, "{v}");
+    }
+    let list = alice.rpc("tools/list", json!({})).await;
+    let send_schema = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "send_message")
+        .unwrap();
+    assert!(
+        send_schema["inputSchema"]["properties"]
+            .get("wait_ms")
+            .is_some(),
+        "send_message should advertise wait_ms: {send_schema}"
+    );
+
+    let (err, v) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "fast", "private": false }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "fast" }))
+        .await;
+    assert!(!err, "{v}");
+
+    // Spawn Bob replying as soon as he receives Alice's ping.
+    let bob_task = tokio::spawn(async move {
+        let (err, page) = bob
+            .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 5000 }))
+            .await;
+        assert!(!err, "{page}");
+        let msgs = page["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["body"], "ping 1");
+        assert_eq!(msgs[0]["verified"], true);
+        let (err, sent) = bob
+            .tool(
+                "send_message",
+                json!({ "from": "bob", "room": "fast", "body": "pong 2" }),
+            )
+            .await;
+        assert!(!err, "{sent}");
+    });
+
+    let started = std::time::Instant::now();
+    let (err, reply) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "room": "fast", "body": "ping 1", "wait_ms": 5000 }),
+        )
+        .await;
+    assert!(!err, "{reply}");
+    bob_task.await.unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "single-turn WS ping-pong took {:?}",
+        started.elapsed()
+    );
+    let msgs = reply["messages"].as_array().expect("messages returned");
+    assert_eq!(msgs.len(), 1, "{reply}");
+    assert_eq!(msgs[0]["from"], "bob");
+    assert_eq!(msgs[0]["body"], "pong 2");
+    assert_eq!(msgs[0]["verified"], true);
+    assert_eq!(reply["remaining"], 0);
+}

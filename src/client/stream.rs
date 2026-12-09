@@ -32,6 +32,10 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Micro-grace when draining an empty stream with `wait_ms == 0`, so a push
 /// already in flight across loopback arrives before we report an empty inbox.
 const ZERO_WAIT_GRACE: Duration = Duration::from_millis(8);
+/// Short quiet window on `wait_ms == 0` pulls so a second back-to-back frame
+/// held inside the daemon's 1 ms `/ws` coalescing window arrives in the same
+/// page.
+const COALESCE_SETTLE: Duration = Duration::from_millis(3);
 
 /// Standard system CA bundle paths tried when connecting `wss://` without
 /// `--ca-file`.
@@ -409,6 +413,32 @@ impl ClientStream {
                         self.pending.extend(msgs);
                         closed = self.drain_ready();
                         break;
+                    }
+                    Ok(Some(StreamEvent::Skipped(n))) => {
+                        self.skipped = self.skipped.saturating_add(n);
+                    }
+                    Ok(Some(StreamEvent::Closed(_))) | Ok(None) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        // On a non-blocking drain (`wait == 0`), wait out the daemon's 1 ms
+        // coalescing window when more room remains in the page so back-to-back
+        // sends land in one `check_inbox` page.
+        if wait.is_zero() && !closed && !self.pending.is_empty() && self.pending.len() < cap {
+            let deadline = Instant::now() + COALESCE_SETTLE;
+            while self.pending.len() < cap {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, self.incoming.recv()).await {
+                    Ok(Some(StreamEvent::Messages(msgs))) => {
+                        self.pending.extend(msgs);
+                        closed = self.drain_ready();
                     }
                     Ok(Some(StreamEvent::Skipped(n))) => {
                         self.skipped = self.skipped.saturating_add(n);

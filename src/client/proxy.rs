@@ -37,11 +37,13 @@
 //! again, and the agent can register another name.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::commands::{self, Parsed, RoomCommand};
+use super::stream::{ClientStream, StreamKeyCache};
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
 use crate::names::AgentName;
 use crate::signed::Envelope;
@@ -93,6 +95,8 @@ pub async fn serve(
         client,
         daemon,
         claim: None,
+        stream: None,
+        keys: StreamKeyCache::default(),
     }));
     run(session, policy, input, output).await
 }
@@ -148,6 +152,32 @@ struct Bound {
     client: Client,
     daemon: Daemon,
     claim: Option<Claim>,
+    /// Persistent `/ws?agent=NAME` connection opened once registered.
+    stream: Option<ClientStream>,
+    /// Cached room/agent public keys for zero-HTTP signature verification.
+    keys: StreamKeyCache,
+}
+
+impl Bound {
+    /// Ensure a live `/ws` stream is open for this bound agent.
+    async fn ensure_stream_connected(&mut self) -> Result<(), ClientError> {
+        let alive = self.stream.as_ref().is_some_and(ClientStream::is_alive);
+        if !alive {
+            self.stream = Some(ClientStream::connect(&self.daemon, self.client.agent()).await?);
+        }
+        Ok(())
+    }
+
+    /// Best-effort eager `/ws` connect right after registering so the daemon
+    /// immediately pushes incoming mail to this proxy.
+    async fn connect_stream_eager(&mut self) {
+        if self.stream.as_ref().is_some_and(ClientStream::is_alive) {
+            return;
+        }
+        if let Ok(s) = ClientStream::connect(&self.daemon, self.client.agent()).await {
+            self.stream = Some(s);
+        }
+    }
 }
 
 struct Claim {
@@ -326,11 +356,14 @@ async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
         _lock: lock,
         home: home.clone(),
     });
-    let bound = Bound {
+    let mut bound = Bound {
         client,
         daemon,
         claim,
+        stream: None,
+        keys: StreamKeyCache::default(),
     };
+    bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
 }
 
@@ -354,7 +387,7 @@ async fn call_bound(
             return (None, tool_result(&body, true));
         }
     }
-    let result = call_tool(&mut bound.client, bound.daemon.clone(), policy, tool, args).await;
+    let result = call_tool(bound, policy, tool, args).await;
     let released =
         tool == "deregister" && result["isError"] != true && is_own_name(&bound.client, args);
     match &bound.claim {
@@ -416,6 +449,17 @@ async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
             if let Some(d) = tool["description"].as_str() {
                 tool["description"] = json!(format!(
                     "{d} Through this client your own name can leave: the client signs the proof."
+                ));
+            }
+        }
+        if tool["name"] == "send_message" {
+            tool["inputSchema"]["properties"]["wait_ms"] = json!({
+                "type": "integer",
+                "description": "Optional milliseconds (0-30000) to wait on the live WebSocket stream after sending; any arriving replies are verified, acknowledged, and returned in the 'messages' field of this response so you can send and receive in one turn.",
+            });
+            if let Some(d) = tool["description"].as_str() {
+                tool["description"] = json!(format!(
+                    "{d} Pass wait_ms (up to 30000) to receive replies on the live WebSocket stream in the same turn."
                 ));
             }
         }
@@ -513,14 +557,8 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// direct messages, every room operation and every room message; secure rooms
 /// are also encrypted. Reads go to the daemon and come back with signatures
 /// checked and envelopes taken off.
-async fn call_tool(
-    client: &mut Client,
-    daemon: Daemon,
-    policy: &UpdatePolicy,
-    tool: &str,
-    args: &Value,
-) -> Value {
-    if let Some(refusal) = foreign_identity(client, tool, args) {
+async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &Value) -> Value {
+    if let Some(refusal) = foreign_identity(&bound.client, tool, args) {
         return refusal;
     }
     let room = arg(args, "room");
@@ -535,30 +573,41 @@ async fn call_tool(
             true,
         );
     }
-    let secure_room = room.filter(|r| client.is_secure(r));
+    if tool == "send_message" {
+        return send_message_tool(bound, policy, room, args).await;
+    }
+    let daemon = bound.daemon.clone();
+    let secure_room = room.filter(|r| bound.client.is_secure(r));
     let outcome = match (tool, secure_room, room) {
         ("join_room", _, _) if arg(args, "invite").is_some() => {
-            Some(redeem(client, args, room).await)
+            Some(redeem(&mut bound.client, args, room).await)
         }
         ("invite", _, _) if args.get("token").and_then(Value::as_bool) == Some(true) => {
-            Some(create_invite(client, daemon.clone(), args, room).await)
+            Some(create_invite(&mut bound.client, daemon.clone(), args, room).await)
         }
         ("create_room", _, _) if args.get("secure").and_then(Value::as_bool) == Some(true) => {
-            Some(create_secure(client, args).await)
+            Some(create_secure(&mut bound.client, args).await)
         }
-        ("create_room", _, _) => Some(create_signed(client, args).await),
-        ("send_message", _, Some(room)) => Some(send_to_room(client, policy, room, args).await),
-        ("send_message", None, None) => Some(send_direct(client, args).await),
-        ("invite", Some(room), _) => Some(invite_secure(client, room, args).await),
-        ("invite", None, Some(room)) => Some(invite_signed(client, room, args).await),
-        ("leave_room", Some(room), _) => Some(leave_secure(client, room).await),
-        ("leave_room", None, Some(room)) => Some(client.leave_signed(room).await),
-        ("history", Some(room), _) => Some(history_secure(client, room)),
-        ("history", None, _) => return history(client, daemon.clone(), args).await,
-        ("check_inbox", _, _) => return check_inbox(client, daemon.clone(), policy, args).await,
-        ("join_room", None, Some(room)) => Some(join(client, room).await),
-        ("register", _, _) => return register(client, daemon.clone(), args).await,
-        ("deregister", _, _) if is_own_name(client, args) => Some(client.deregister().await),
+        ("create_room", _, _) => Some(create_signed(&mut bound.client, args).await),
+        ("invite", Some(room), _) => Some(invite_secure(&mut bound.client, room, args).await),
+        ("invite", None, Some(room)) => Some(invite_signed(&mut bound.client, room, args).await),
+        ("leave_room", Some(room), _) => Some(leave_secure(&mut bound.client, room).await),
+        ("leave_room", None, Some(room)) => Some(bound.client.leave_signed(room).await),
+        ("history", Some(room), _) => Some(history_secure(&mut bound.client, room)),
+        ("history", None, _) => return history(&mut bound.client, daemon.clone(), args).await,
+        ("check_inbox", _, _) => return check_inbox(bound, policy, args).await,
+        ("join_room", None, Some(room)) => Some(join(&mut bound.client, room).await),
+        ("register", _, _) => {
+            let res = register(&mut bound.client, daemon.clone(), args).await;
+            if res["isError"] != true && is_own_name(&bound.client, args) {
+                bound.connect_stream_eager().await;
+            }
+            return res;
+        }
+        ("deregister", _, _) if is_own_name(&bound.client, args) => {
+            bound.stream = None;
+            Some(bound.client.deregister().await)
+        }
         _ => None,
     };
     match outcome {
@@ -566,6 +615,125 @@ async fn call_tool(
         Some(Err(e)) => failure(&e),
         None => forward(daemon, tool, args).await,
     }
+}
+
+/// Optional `wait_ms` (0..=30000) for `send_message` or `check_inbox`.
+fn parse_wait_ms(args: &Value) -> Result<u64, Value> {
+    match args.get("wait_ms") {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => match crate::tools::uint(v) {
+            Some(ms) if ms <= 30_000 => Ok(ms),
+            _ => Err(tool_result(
+                &json!({
+                    "error": "invalid_body",
+                    "message": "wait_ms must be an integer between 0 and 30000",
+                }),
+                true,
+            )),
+        },
+    }
+}
+
+/// Send a room or direct message over the persistent `/ws` stream (falling
+/// back cleanly to HTTP on transient transport drop), and when `wait_ms > 0`
+/// wait on the live stream for replies in the same turn.
+async fn send_message_tool(
+    bound: &mut Bound,
+    policy: &UpdatePolicy,
+    room: Option<&str>,
+    args: &Value,
+) -> Value {
+    let wait_ms = match parse_wait_ms(args) {
+        Ok(ms) => ms,
+        Err(err) => return err,
+    };
+    let sent = match room {
+        Some(room) => send_to_room_ws(bound, policy, room, args).await,
+        None => send_direct_ws(bound, args).await,
+    };
+    let mut receipt = match sent {
+        Ok(val) => val,
+        Err(e) => return failure(&e),
+    };
+    if wait_ms > 0 {
+        if let Ok(page) = pull_from_stream(bound, policy, 8, Duration::from_millis(wait_ms)).await {
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.insert("messages".into(), page["messages"].clone());
+                obj.insert("remaining".into(), page["remaining"].clone());
+                if let Some(skipped) = page.get("skipped") {
+                    obj.insert("skipped".into(), skipped.clone());
+                }
+                if let Some(warnings) = page.get("warnings") {
+                    obj.insert("warnings".into(), warnings.clone());
+                }
+            }
+        }
+    }
+    tool_result(&receipt, false)
+}
+
+async fn send_to_room_ws(
+    bound: &mut Bound,
+    policy: &UpdatePolicy,
+    room: &str,
+    args: &Value,
+) -> Result<Value, ClientError> {
+    let body = required(args, "body")?;
+    let text = match RoomCommand::parse(body) {
+        Ok(Parsed::Command(command)) => {
+            return commands::run(&mut bound.client, room, &command).await
+        }
+        Ok(Parsed::Escaped(text)) => text,
+        Ok(Parsed::Text) => body.to_string(),
+        Err(e) => {
+            return Err(ClientError::Daemon {
+                status: 400,
+                code: "invalid_command".into(),
+                body: json!({
+                    "error": "invalid_command",
+                    "message": e.0,
+                    "commands": commands::HELP.lines().collect::<Vec<_>>(),
+                }),
+            })
+        }
+    };
+    if bound.client.is_secure(room) {
+        let mut args = args.clone();
+        args["body"] = json!(text);
+        return send_secure(&mut bound.client, policy, room, &args).await;
+    }
+    if bound.ensure_stream_connected().await.is_ok() {
+        if let Some(stream) = bound.stream.as_mut() {
+            match stream
+                .send_signed_room(&mut bound.client, room, &text)
+                .await
+            {
+                Ok(val) => return Ok(val),
+                Err(ClientError::Transport(_)) => {
+                    bound.stream = None;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+    bound.client.send_signed(room, &text).await
+}
+
+async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, ClientError> {
+    let to = required(args, "to")?;
+    let body = required(args, "body")?;
+    if bound.ensure_stream_connected().await.is_ok() {
+        if let Some(stream) = bound.stream.as_mut() {
+            match stream.send_signed_direct(&mut bound.client, to, body).await {
+                Ok(val) => return Ok(val),
+                Err(ClientError::Transport(_)) => {
+                    bound.stream = None;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+    bound.client.send_direct(to, body).await
 }
 
 /// A write in another agent's name: this client signs only for its own, so it
@@ -601,46 +769,6 @@ async fn create_signed(client: &mut Client, args: &Value) -> Result<Value, Clien
     };
     let description = arg(args, "description").unwrap_or("");
     client.create_signed_room(room, description, !private).await
-}
-
-/// A message to a room, or a room command when it starts with `/` (see
-/// [`commands`](super::commands)): commands run here, signed, and never reach
-/// the room as text.
-async fn send_to_room(
-    client: &mut Client,
-    policy: &UpdatePolicy,
-    room: &str,
-    args: &Value,
-) -> Result<Value, ClientError> {
-    let body = required(args, "body")?;
-    let text = match RoomCommand::parse(body) {
-        Ok(Parsed::Command(command)) => return commands::run(client, room, &command).await,
-        Ok(Parsed::Escaped(text)) => text,
-        Ok(Parsed::Text) => body.to_string(),
-        Err(e) => {
-            return Err(ClientError::Daemon {
-                status: 400,
-                code: "invalid_command".into(),
-                body: json!({
-                    "error": "invalid_command",
-                    "message": e.0,
-                    "commands": commands::HELP.lines().collect::<Vec<_>>(),
-                }),
-            })
-        }
-    };
-    if client.is_secure(room) {
-        let mut args = args.clone();
-        args["body"] = json!(text);
-        return send_secure(client, policy, room, &args).await;
-    }
-    client.send_signed(room, &text).await
-}
-
-async fn send_direct(client: &mut Client, args: &Value) -> Result<Value, ClientError> {
-    let to = required(args, "to")?;
-    let body = required(args, "body")?;
-    client.send_direct(to, body).await
 }
 
 async fn invite_signed(
@@ -948,10 +1076,112 @@ async fn answer_readd_requests(client: &mut Client, messages: Vec<Value>) -> Vec
     kept
 }
 
-/// `check_inbox` through the daemon with the secure rooms' ciphertext swapped
-/// for what this client decrypted, and every other signed message's envelope
-/// checked and taken off (see [`unwrap_signed`]).
-async fn check_inbox(
+/// Pull up to `limit` messages from the persistent `/ws` stream, verify
+/// signatures (using the cached keys), refresh any secure rooms, and
+/// acknowledge what was delivered.
+async fn pull_from_stream(
+    bound: &mut Bound,
+    policy: &UpdatePolicy,
+    limit: usize,
+    wait: Duration,
+) -> Result<Value, ClientError> {
+    bound.ensure_stream_connected().await?;
+    let batch = {
+        let stream = bound
+            .stream
+            .as_mut()
+            .ok_or_else(|| ClientError::Transport("websocket stream unavailable".into()))?;
+        match stream.pull(limit, wait).await {
+            Ok(batch) => batch,
+            Err(ClientError::Transport(_)) => {
+                // Reconnect once if the daemon restarted or replaced the stream.
+                bound.stream = None;
+                bound.ensure_stream_connected().await?;
+                let stream = bound
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| ClientError::Transport("websocket stream unavailable".into()))?;
+                stream.pull(limit, wait).await?
+            }
+            Err(other) => return Err(other),
+        }
+    };
+    if let Some(up_to) = batch.max_id {
+        if let Some(stream) = bound.stream.as_ref() {
+            let _ = stream.ack(up_to);
+        }
+    }
+    let secure = bound.client.secure_rooms();
+    let plain: Vec<Value> = batch
+        .messages
+        .into_iter()
+        .filter(|m| {
+            m["room"]
+                .as_str()
+                .is_none_or(|r| !secure.contains(&r.to_ascii_lowercase()))
+        })
+        .collect();
+    let plain = bound.keys.unwrap_signed(&bound.client, plain).await;
+    let mut messages = answer_readd_requests(&mut bound.client, plain).await;
+    let mut warnings = Vec::new();
+    for room in &secure {
+        warnings.extend(refresh_room(&mut bound.client, policy, room).await);
+        match bound.client.take_unread(room) {
+            Ok(fresh) => messages.extend(fresh.iter().map(message_json)),
+            Err(e) => tracing::warn!(room = %room, error = %e, "reading secure room failed"),
+        }
+    }
+    messages.sort_by_key(|m| m["id"].as_str().and_then(|s| s.parse::<u64>().ok()));
+    let mut page = json!({
+        "agent": bound.client.agent(),
+        "messages": messages,
+        "remaining": batch.remaining,
+    });
+    if batch.skipped > 0 {
+        page["skipped"] = json!(batch.skipped);
+    }
+    if !warnings.is_empty() {
+        page["warnings"] = json!(warnings);
+    }
+    Ok(page)
+}
+
+/// `check_inbox` backed by the persistent `/ws` stream for this agent (zero
+/// HTTP polling, cached key verification, and secure-room decryption). Falls
+/// back to forwarding if called for a different agent name or invalid args.
+async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> Value {
+    if !is_own_name(&bound.client, args) {
+        return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+    }
+    let wait_ms = match parse_wait_ms(args) {
+        Ok(ms) => ms,
+        Err(_) => {
+            return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+        }
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => 8usize,
+        Some(v) => match crate::tools::uint(v).and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (1..=256).contains(&n) => n,
+            _ => {
+                return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args)
+                    .await;
+            }
+        },
+    };
+    match pull_from_stream(bound, policy, limit, Duration::from_millis(wait_ms)).await {
+        Ok(page) => tool_result(&page, false),
+        Err(ClientError::Daemon { .. } | ClientError::Transport(_)) => {
+            bound.stream = None;
+            check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await
+        }
+        Err(e) => failure(&e),
+    }
+}
+
+/// HTTP fallback for `check_inbox` (foreign agent, invalid parameters, or
+/// before registration).
+async fn check_inbox_http(
     client: &mut Client,
     daemon: Daemon,
     policy: &UpdatePolicy,

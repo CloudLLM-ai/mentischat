@@ -166,7 +166,23 @@ pub type RoomActionHandler = Box<dyn FnMut(RoomAction) -> Result<RoomActionOutco
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoomsSubFocus {
     List,
+    Participants,
     Messages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParticipantKind {
+    Admin,
+    Member,
+    Invited,
+    Banned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParticipantRow {
+    agent: String,
+    kind: ParticipantKind,
+    unread: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +305,9 @@ pub struct Dashboard {
     /// Room list scroll offset and subfocus in the Chatrooms tab.
     room_list_offset: usize,
     rooms_subfocus: RoomsSubFocus,
+    /// Currently selected participant name in the selected room.
+    selected_participant: Option<String>,
+    room_participants_offset: usize,
     /// Messages currently loaded for `room_messages_for`.
     room_messages_for: Option<String>,
     room_messages: Vec<OperatorRoomMessage>,
@@ -296,10 +315,16 @@ pub struct Dashboard {
     room_msg_scroll: usize,
     /// Hit rectangles for the Chatrooms tab split pane & action buttons.
     room_list_area: Rect,
+    room_participants_area: Rect,
     room_msgs_area: Rect,
     room_btn_invite: Rect,
     room_btn_token: Rect,
     room_btn_revoke: Rect,
+    room_btn_promote: Rect,
+    room_btn_demote: Rect,
+    room_btn_kick: Rect,
+    room_btn_ban: Rect,
+    room_btn_unban: Rect,
     room_token_rect: Rect,
     /// Inline prompt / feedback / minted token for the Chatrooms tab.
     room_prompt: Option<RoomPrompt>,
@@ -360,14 +385,22 @@ impl Dashboard {
             selected_room: None,
             room_list_offset: 0,
             rooms_subfocus: RoomsSubFocus::List,
+            selected_participant: None,
+            room_participants_offset: 0,
             room_messages_for: None,
             room_messages: Vec::new(),
             room_msg_scroll: 0,
             room_list_area: Rect::default(),
+            room_participants_area: Rect::default(),
             room_msgs_area: Rect::default(),
             room_btn_invite: Rect::default(),
             room_btn_token: Rect::default(),
             room_btn_revoke: Rect::default(),
+            room_btn_promote: Rect::default(),
+            room_btn_demote: Rect::default(),
+            room_btn_kick: Rect::default(),
+            room_btn_ban: Rect::default(),
+            room_btn_unban: Rect::default(),
             room_token_rect: Rect::default(),
             room_prompt: None,
             room_status: None,
@@ -432,6 +465,11 @@ impl Dashboard {
         self.selected_room.as_deref()
     }
 
+    /// Name of the participant currently selected in the Chatrooms tab, if any.
+    pub fn selected_participant(&self) -> Option<&str> {
+        self.selected_participant.as_deref()
+    }
+
     /// Update the live chatroom list and (optionally) the messages for the
     /// currently selected room.
     pub fn update_rooms(
@@ -449,7 +487,10 @@ impl Dashboard {
             self.room_msg_scroll = 0;
             self.room_messages_for = None;
             self.room_messages.clear();
+            self.selected_participant = None;
+            self.room_participants_offset = 0;
         }
+        self.sync_selected_participant();
         if let Some((room_name, msgs)) = messages {
             if self
                 .selected_room
@@ -812,26 +853,41 @@ impl Dashboard {
         self.room_btn_invite = Rect::default();
         self.room_btn_token = Rect::default();
         self.room_btn_revoke = Rect::default();
+        self.room_btn_promote = Rect::default();
+        self.room_btn_demote = Rect::default();
+        self.room_btn_kick = Rect::default();
+        self.room_btn_ban = Rect::default();
+        self.room_btn_unban = Rect::default();
         self.room_token_rect = Rect::default();
         if inner.height == 0 || inner.width == 0 {
             self.room_list_area = Rect::default();
+            self.room_participants_area = Rect::default();
             self.room_msgs_area = Rect::default();
             return;
         }
         let left_w = ((u32::from(inner.width) * 32) / 100) as u16;
-        let left_w = left_w.clamp(22.min(inner.width), 32.min(inner.width));
+        let left_w = left_w.clamp(24.min(inner.width), 34.min(inner.width));
         let [left_area, right_area] =
             Layout::horizontal([Constraint::Length(left_w), Constraint::Fill(1)]).areas(inner);
 
-        // Left: vertical chatroom list with public/private badge.
-        let list_block = Block::default()
+        // Left: split horizontally into Rooms (top) and Participants (bottom).
+        let left_block = Block::default()
             .borders(Borders::RIGHT)
             .border_style(Style::new().fg(Color::DarkGray));
-        let list_inner = list_block.inner(left_area);
-        f.render_widget(list_block, left_area);
+        let left_inner = left_block.inner(left_area);
+        f.render_widget(left_block, left_area);
+
+        let (list_inner, participants_outer) = if left_inner.height >= 6 {
+            let [top, bottom] = Layout::vertical([Constraint::Percentage(46), Constraint::Fill(1)])
+                .areas(left_inner);
+            (top, Some(bottom))
+        } else {
+            (left_inner, None)
+        };
         self.room_list_area = list_inner;
 
         let selected_idx = self.selected_room_index();
+        let list_focused = self.focus == Focus::Logs && self.rooms_subfocus == RoomsSubFocus::List;
         let visible_rooms = list_inner.height as usize;
         if let Some(idx) = selected_idx {
             if idx < self.room_list_offset {
@@ -858,7 +914,14 @@ impl Dashboard {
                 .map(|(i, r)| {
                     let is_sel = selected_idx == Some(i);
                     let marker = if is_sel {
-                        Span::styled(MARKER, bold(Color::Yellow))
+                        Span::styled(
+                            MARKER,
+                            if list_focused {
+                                bold(Color::Yellow)
+                            } else {
+                                secondary()
+                            },
+                        )
                     } else {
                         Span::raw(NO_MARKER)
                     };
@@ -887,6 +950,13 @@ impl Dashboard {
                 })
                 .collect();
             f.render_widget(Paragraph::new(lines), list_inner);
+        }
+
+        // Bottom-left: Participants of the selected room + member tools.
+        self.room_participants_area = Rect::default();
+        if let Some(part_outer) = participants_outer {
+            let selected_room = selected_idx.and_then(|i| self.rooms.get(i)).cloned();
+            self.draw_room_participants(f, part_outer, selected_room.as_ref());
         }
 
         // Right: selected room header, members, live streaming messages, and action bar.
@@ -1164,9 +1234,214 @@ impl Dashboard {
             Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
                 " n new room · view-only (not admin of this room) · Click msg to view/copy"
             }
-            _ => " i invite · t token · x revoke peer · n new room · Click msg to view/copy",
+            _ => " i invite · t token · p/d promote/demote · x revoke · n new · Click msg/peer",
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
+    }
+
+    fn draw_room_participants(&mut self, f: &mut Frame, area: Rect, room: Option<&OperatorRoom>) {
+        let focused =
+            self.focus == Focus::Logs && self.rooms_subfocus == RoomsSubFocus::Participants;
+        let rows = room.map(room_participant_rows).unwrap_or_default();
+        let member_count = room.map_or(0, |r| r.members.len());
+        let border_style = if focused {
+            bold(Color::Yellow)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        };
+        let title_style = if focused {
+            bold(Color::Yellow)
+        } else {
+            secondary()
+        };
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(border_style)
+            .title(Span::styled(
+                format!(" Participants ({member_count}) "),
+                title_style,
+            ));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let Some(room) = room else {
+            f.render_widget(
+                Paragraph::new(Span::styled(" select a room", secondary())),
+                inner,
+            );
+            return;
+        };
+
+        let (list_area, action_area) = if inner.height >= 2 {
+            let [list, bar] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            (list, Some(bar))
+        } else {
+            (inner, None)
+        };
+        self.room_participants_area = list_area;
+
+        let sel_idx = self.selected_participant_index(&rows);
+        let visible = list_area.height as usize;
+        if let Some(idx) = sel_idx {
+            if idx < self.room_participants_offset {
+                self.room_participants_offset = idx;
+            } else if visible > 0 && idx >= self.room_participants_offset + visible {
+                self.room_participants_offset = idx.saturating_sub(visible.saturating_sub(1));
+            }
+        } else {
+            self.room_participants_offset = 0;
+        }
+
+        if rows.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(" no participants", secondary())),
+                list_area,
+            );
+        } else {
+            let lines: Vec<Line> = rows
+                .iter()
+                .enumerate()
+                .skip(self.room_participants_offset)
+                .take(visible)
+                .map(|(i, p)| {
+                    let is_sel = sel_idx == Some(i);
+                    let marker = if is_sel {
+                        Span::styled(
+                            MARKER,
+                            if focused {
+                                bold(Color::Yellow)
+                            } else {
+                                secondary()
+                            },
+                        )
+                    } else {
+                        Span::raw(NO_MARKER)
+                    };
+                    let (badge, name_style, suffix) = match p.kind {
+                        ParticipantKind::Admin => (
+                            Span::styled("* ", bold(Color::Yellow)),
+                            if is_sel {
+                                bold(Color::Yellow)
+                            } else {
+                                Style::new().fg(Color::Yellow)
+                            },
+                            if p.unread > 0 {
+                                format!(" ({})", p.unread)
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        ParticipantKind::Member => (
+                            Span::raw("  "),
+                            if is_sel {
+                                bold(Color::White)
+                            } else {
+                                Style::new().fg(Color::White)
+                            },
+                            if p.unread > 0 {
+                                format!(" ({})", p.unread)
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        ParticipantKind::Invited => (
+                            Span::styled("+ ", Style::new().fg(Color::Cyan)),
+                            if is_sel {
+                                bold(Color::Cyan)
+                            } else {
+                                secondary()
+                            },
+                            " inv".to_string(),
+                        ),
+                        ParticipantKind::Banned => (
+                            Span::styled("× ", Style::new().fg(Color::Red)),
+                            if is_sel {
+                                bold(Color::Red)
+                            } else {
+                                Style::new().fg(Color::Red)
+                            },
+                            " ban".to_string(),
+                        ),
+                    };
+                    Line::from(vec![
+                        marker,
+                        badge,
+                        Span::styled(plain(&p.agent), name_style),
+                        Span::styled(suffix, secondary()),
+                    ])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), list_area);
+        }
+
+        let Some(bar_area) = action_area else {
+            return;
+        };
+        let Some(selected) = sel_idx.and_then(|i| rows.get(i)) else {
+            return;
+        };
+        let is_op_admin = room.signed && self.is_operator_admin(room);
+        if !is_op_admin {
+            let role = match selected.kind {
+                ParticipantKind::Admin => "admin",
+                ParticipantKind::Member => "member",
+                ParticipantKind::Invited => "invited",
+                ParticipantKind::Banned => "banned",
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(format!(" {role} · view-only"), secondary())),
+                bar_area,
+            );
+            return;
+        }
+
+        let mut x = bar_area.x;
+        let max_x = bar_area.x.saturating_add(bar_area.width);
+        let mut spans: Vec<Span> = Vec::new();
+        let mut push_btn = |label: &'static str, style: Style, target: &mut Rect| {
+            let gap = u16::from(!spans.is_empty());
+            let w = label.chars().count() as u16;
+            if x.saturating_add(gap).saturating_add(w) <= max_x {
+                if gap > 0 {
+                    x = x.saturating_add(1);
+                    spans.push(Span::raw(" "));
+                }
+                *target = Rect::new(x, bar_area.y, w, 1);
+                x = x.saturating_add(w);
+                spans.push(Span::styled(label, style));
+            }
+        };
+
+        match selected.kind {
+            ParticipantKind::Member => {
+                push_btn("[Promote]", bold(Color::Green), &mut self.room_btn_promote);
+                if !room.encrypted {
+                    push_btn("[Kick]", bold(Color::Yellow), &mut self.room_btn_kick);
+                    push_btn("[Ban]", bold(Color::Red), &mut self.room_btn_ban);
+                }
+            }
+            ParticipantKind::Admin => {
+                push_btn("[Demote]", bold(Color::Yellow), &mut self.room_btn_demote);
+                if !room.encrypted {
+                    push_btn("[Kick]", bold(Color::Yellow), &mut self.room_btn_kick);
+                    push_btn("[Ban]", bold(Color::Red), &mut self.room_btn_ban);
+                }
+            }
+            ParticipantKind::Banned => {
+                if !room.encrypted {
+                    push_btn("[Unban]", bold(Color::Cyan), &mut self.room_btn_unban);
+                } else {
+                    spans.push(Span::styled(" banned (e2e)", secondary()));
+                }
+            }
+            ParticipantKind::Invited => {
+                spans.push(Span::styled(" invited (pending)", secondary()));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), bar_area);
     }
 
     fn selected_room_index(&self) -> Option<usize> {
@@ -1498,6 +1773,7 @@ impl Dashboard {
                 (Focus::Logs, MainTab::Rooms) => vec![
                     hint("↑↓", "scroll"),
                     hint("←→", "tab/split"),
+                    hint("p/d", "role"),
                     hint("i", "invite"),
                     hint("t", "token"),
                     hint("x", "revoke"),
@@ -1561,6 +1837,22 @@ impl Dashboard {
                         self.select_room(r.room.clone());
                     }
                 }
+                RoomsSubFocus::Participants => {
+                    let rows = self.selected_participant_rows();
+                    if rows.is_empty() {
+                        return;
+                    }
+                    let cur = self.selected_participant_index(&rows).unwrap_or(0);
+                    let last = rows.len().saturating_sub(1);
+                    let next = if up {
+                        cur.saturating_sub(by)
+                    } else {
+                        (cur + by).min(last)
+                    };
+                    if let Some(row) = rows.get(next) {
+                        self.selected_participant = Some(row.agent.clone());
+                    }
+                }
                 RoomsSubFocus::Messages => {
                     // Chronological (newest at bottom): Up scrolls back into
                     // older messages, Down moves toward the live bottom.
@@ -1604,35 +1896,56 @@ impl Dashboard {
         if changed {
             self.room_msg_scroll = 0;
             self.room_status = None;
+            self.selected_participant = None;
+            self.room_participants_offset = 0;
+        }
+        self.sync_selected_participant();
+    }
+
+    fn selected_participant_rows(&self) -> Vec<ParticipantRow> {
+        self.selected_room_index()
+            .and_then(|i| self.rooms.get(i))
+            .map(room_participant_rows)
+            .unwrap_or_default()
+    }
+
+    fn selected_participant_index(&self, rows: &[ParticipantRow]) -> Option<usize> {
+        if rows.is_empty() {
+            return None;
+        }
+        self.selected_participant
+            .as_deref()
+            .and_then(|sel| rows.iter().position(|r| r.agent.eq_ignore_ascii_case(sel)))
+            .or(Some(0))
+    }
+
+    fn sync_selected_participant(&mut self) {
+        let rows = self.selected_participant_rows();
+        let still_exists = self
+            .selected_participant
+            .as_deref()
+            .is_some_and(|sel| rows.iter().any(|r| r.agent.eq_ignore_ascii_case(sel)));
+        if !still_exists {
+            self.selected_participant = rows.first().map(|r| r.agent.clone());
+            self.room_participants_offset = 0;
         }
     }
 
-    fn operator_name(&self) -> String {
-        let entry = self.config.entry(EnvKey::Operator);
-        let name = entry.effective.trim();
-        if name.is_empty() {
-            crate::dashboard::operator::DEFAULT_OPERATOR.to_string()
-        } else {
-            name.to_string()
-        }
+    fn selected_participant_row(&self) -> Option<ParticipantRow> {
+        let rows = self.selected_participant_rows();
+        let idx = self.selected_participant_index(&rows)?;
+        rows.into_iter().nth(idx)
     }
 
-    fn is_operator_admin(&self, room: &OperatorRoom) -> bool {
-        let op = self.operator_name();
-        room.members
-            .iter()
-            .any(|m| m.role == Some(Role::Admin) && m.agent.eq_ignore_ascii_case(&op))
-    }
-
-    /// Return the selected room's canonical name if the operator can manage it,
-    /// otherwise record a clear explanation in `room_status`.
-    fn require_manageable_selected_room(&mut self) -> Option<String> {
+    /// Return the selected room's canonical name if the operator is an admin
+    /// of it, optionally allowing E2E rooms (for promote/demote).
+    fn require_admin_selected_room(&mut self, allow_encrypted: bool) -> Option<String> {
         let Some(idx) = self.selected_room_index() else {
             self.room_status = Some((false, "select a room first".into()));
             return None;
         };
         let room = self.rooms[idx].clone();
-        if room.encrypted {
+        if room.encrypted && !allow_encrypted {
             self.room_status = Some((
                 false,
                 "end-to-end encrypted rooms are managed by their members' clients".into(),
@@ -1669,6 +1982,160 @@ impl Dashboard {
             return None;
         }
         Some(room.room)
+    }
+
+    fn action_promote_selected(&mut self) {
+        let Some(room) = self.require_admin_selected_room(true) else {
+            return;
+        };
+        let Some(row) = self.selected_participant_row() else {
+            self.room_status = Some((false, "select a participant first".into()));
+            return;
+        };
+        match row.kind {
+            ParticipantKind::Member => {
+                self.dispatch_room_action(RoomAction::PromotePeer {
+                    room,
+                    agent: row.agent,
+                });
+            }
+            ParticipantKind::Admin => {
+                self.room_status = Some((
+                    false,
+                    format!("{} is already an admin (press 'd' to demote)", row.agent),
+                ));
+            }
+            ParticipantKind::Invited => {
+                self.room_status =
+                    Some((false, format!("{} has not joined #{room} yet", row.agent)));
+            }
+            ParticipantKind::Banned => {
+                self.room_status = Some((
+                    false,
+                    format!("{} is banned in #{room} (unban first)", row.agent),
+                ));
+            }
+        }
+    }
+
+    fn action_demote_selected(&mut self) {
+        let Some(room) = self.require_admin_selected_room(true) else {
+            return;
+        };
+        let Some(row) = self.selected_participant_row() else {
+            self.room_status = Some((false, "select a participant first".into()));
+            return;
+        };
+        match row.kind {
+            ParticipantKind::Admin => {
+                self.dispatch_room_action(RoomAction::DemotePeer {
+                    room,
+                    agent: row.agent,
+                });
+            }
+            ParticipantKind::Member => {
+                self.room_status = Some((
+                    false,
+                    format!(
+                        "{} is already a participant (press 'p' to promote)",
+                        row.agent
+                    ),
+                ));
+            }
+            _ => {
+                self.room_status =
+                    Some((false, format!("{} is not an admin of #{room}", row.agent)));
+            }
+        }
+    }
+
+    fn action_kick_selected(&mut self) {
+        let Some(room) = self.require_admin_selected_room(false) else {
+            return;
+        };
+        let Some(row) = self.selected_participant_row() else {
+            self.room_status = Some((false, "select a participant first".into()));
+            return;
+        };
+        match row.kind {
+            ParticipantKind::Admin | ParticipantKind::Member => {
+                self.dispatch_room_action(RoomAction::KickPeer {
+                    room,
+                    agent: row.agent,
+                });
+            }
+            _ => {
+                self.room_status = Some((
+                    false,
+                    format!("{} is not a current member of #{room}", row.agent),
+                ));
+            }
+        }
+    }
+
+    fn action_ban_selected(&mut self) {
+        let Some(room) = self.require_admin_selected_room(false) else {
+            return;
+        };
+        let Some(row) = self.selected_participant_row() else {
+            self.room_status = Some((false, "select a participant first".into()));
+            return;
+        };
+        match row.kind {
+            ParticipantKind::Admin | ParticipantKind::Member | ParticipantKind::Invited => {
+                self.dispatch_room_action(RoomAction::BanPeer {
+                    room,
+                    agent: row.agent,
+                });
+            }
+            ParticipantKind::Banned => {
+                self.room_status = Some((
+                    false,
+                    format!("{} is already banned (press 'u' to unban)", row.agent),
+                ));
+            }
+        }
+    }
+
+    fn action_unban_selected(&mut self) {
+        let Some(room) = self.require_admin_selected_room(false) else {
+            return;
+        };
+        let Some(row) = self.selected_participant_row() else {
+            self.room_status = Some((false, "select a participant first".into()));
+            return;
+        };
+        if row.kind == ParticipantKind::Banned {
+            self.dispatch_room_action(RoomAction::UnbanPeer {
+                room,
+                agent: row.agent,
+            });
+        } else {
+            self.room_status = Some((false, format!("{} is not banned in #{room}", row.agent)));
+        }
+    }
+
+    fn operator_name(&self) -> String {
+        let entry = self.config.entry(EnvKey::Operator);
+        let name = entry.effective.trim();
+        if name.is_empty() {
+            crate::dashboard::operator::DEFAULT_OPERATOR.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn is_operator_admin(&self, room: &OperatorRoom) -> bool {
+        let op = self.operator_name();
+        room.members
+            .iter()
+            .any(|m| m.role == Some(Role::Admin) && m.agent.eq_ignore_ascii_case(&op))
+    }
+
+    /// Return the selected room's canonical name if the operator can manage it,
+    /// otherwise record a clear explanation in `room_status`.
+    fn require_manageable_selected_room(&mut self) -> Option<String> {
+        self.require_admin_selected_room(false)
     }
 
     fn open_room_invite_prompt(&mut self) {
@@ -1739,6 +2206,8 @@ impl Dashboard {
             | RoomAction::KickPeer { room, .. }
             | RoomAction::BanPeer { room, .. }
             | RoomAction::UnbanPeer { room, .. }
+            | RoomAction::PromotePeer { room, .. }
+            | RoomAction::DemotePeer { room, .. }
             | RoomAction::CreateRoom { room, .. } => room.clone(),
         };
         let is_create = matches!(&action, RoomAction::CreateRoom { .. });
@@ -2141,6 +2610,36 @@ impl Dashboard {
                     self.focus = Focus::Logs;
                     self.open_room_revoke_prompt();
                 } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_promote, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Participants;
+                    self.action_promote_selected();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_demote, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Participants;
+                    self.action_demote_selected();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_kick, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Participants;
+                    self.action_kick_selected();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_ban, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Participants;
+                    self.action_ban_selected();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_unban, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.rooms_subfocus = RoomsSubFocus::Participants;
+                    self.action_unban_selected();
+                } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_token_rect, column, row)
                 {
                     if let Some((_, token)) = self.last_invite_token.clone() {
@@ -2156,6 +2655,19 @@ impl Dashboard {
                         self.focus = Focus::Logs;
                         self.rooms_subfocus = RoomsSubFocus::List;
                         self.select_room(r.room.clone());
+                    }
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_participants_area, column, row)
+                {
+                    let rows = self.selected_participant_rows();
+                    let idx = self
+                        .room_participants_offset
+                        .saturating_add((row - self.room_participants_area.y) as usize);
+                    if let Some(p) = rows.get(idx) {
+                        self.focus = Focus::Logs;
+                        self.rooms_subfocus = RoomsSubFocus::Participants;
+                        self.selected_participant = Some(p.agent.clone());
+                        self.room_status = None;
                     }
                 } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_msgs_area, column, row)
@@ -2281,7 +2793,10 @@ impl Dashboard {
                         self.rooms_subfocus = RoomsSubFocus::List;
                     }
                     MainTab::Rooms => match self.rooms_subfocus {
-                        RoomsSubFocus::Messages => self.rooms_subfocus = RoomsSubFocus::List,
+                        RoomsSubFocus::Messages => {
+                            self.rooms_subfocus = RoomsSubFocus::Participants;
+                        }
+                        RoomsSubFocus::Participants => self.rooms_subfocus = RoomsSubFocus::List,
                         RoomsSubFocus::List => self.main_tab = MainTab::Logs,
                     },
                 }
@@ -2294,13 +2809,33 @@ impl Dashboard {
                     }
                     MainTab::Rooms => match self.rooms_subfocus {
                         RoomsSubFocus::List if !self.rooms.is_empty() => {
+                            self.rooms_subfocus = RoomsSubFocus::Participants;
+                        }
+                        RoomsSubFocus::Participants if !self.rooms.is_empty() => {
                             self.rooms_subfocus = RoomsSubFocus::Messages;
                         }
-                        RoomsSubFocus::List | RoomsSubFocus::Messages => {
+                        RoomsSubFocus::List
+                        | RoomsSubFocus::Participants
+                        | RoomsSubFocus::Messages => {
                             self.main_tab = MainTab::Logs;
                         }
                     },
                 }
+            }
+            KeyCode::Char('p') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_promote_selected();
+            }
+            KeyCode::Char('d') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_demote_selected();
+            }
+            KeyCode::Char('K') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_kick_selected();
+            }
+            KeyCode::Char('b') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_ban_selected();
+            }
+            KeyCode::Char('u') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_unban_selected();
             }
             KeyCode::Char('i') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_room_invite_prompt();
@@ -2353,6 +2888,44 @@ impl Dashboard {
         }
         false
     }
+}
+
+fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
+    let mut rows = Vec::with_capacity(room.members.len() + room.invited.len() + room.banned.len());
+    for m in &room.members {
+        let kind = if m.role == Some(Role::Admin) {
+            ParticipantKind::Admin
+        } else {
+            ParticipantKind::Member
+        };
+        rows.push(ParticipantRow {
+            agent: m.agent.clone(),
+            kind,
+            unread: m.unread,
+        });
+    }
+    for inv in &room.invited {
+        if !rows.iter().any(|r| r.agent.eq_ignore_ascii_case(inv)) {
+            rows.push(ParticipantRow {
+                agent: inv.clone(),
+                kind: ParticipantKind::Invited,
+                unread: 0,
+            });
+        }
+    }
+    for ban in &room.banned {
+        if !rows
+            .iter()
+            .any(|r| r.agent.eq_ignore_ascii_case(&ban.agent))
+        {
+            rows.push(ParticipantRow {
+                agent: ban.agent.clone(),
+                kind: ParticipantKind::Banned,
+                unread: 0,
+            });
+        }
+    }
+    rows
 }
 
 fn env_row_style(entry: &EnvEntry) -> Style {

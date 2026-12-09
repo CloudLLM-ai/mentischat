@@ -1392,7 +1392,45 @@ async fn operator_room_messages_and_execute_room_action_work_against_real_bus() 
     assert!(msgs[0].signed && msgs[0].verified && !msgs[0].encrypted);
     assert!(msgs[1].encrypted && msgs[1].text.is_none());
 
-    // 5. Kick Vega, then Ban Vega, then Unban Vega.
+    // 5. Promote and demote Vega on the real bus, then Kick, Ban, and Unban Vega.
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::PromotePeer {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
+    let vega_member = vault_view
+        .members
+        .iter()
+        .find(|m| m.agent == "Vega")
+        .unwrap();
+    assert_eq!(vega_member.role, Some(Role::Admin));
+
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::DemotePeer {
+            room: "vault".into(),
+            agent: "Vega".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let vault_view = view.rooms.iter().find(|r| r.room == "vault").unwrap();
+    let vega_member = vault_view
+        .members
+        .iter()
+        .find(|m| m.agent == "Vega")
+        .unwrap();
+    assert_eq!(vega_member.role, Some(Role::Participant));
+
     execute_room_action(
         &bus,
         &op,
@@ -1541,25 +1579,128 @@ fn left_and_right_arrows_switch_between_logs_and_rooms_tabs() {
     dash.on_key(KeyCode::Right, none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 
-    // With rooms present, Right steps Logs -> Rooms (list) -> Rooms (messages) -> Logs,
-    // and Left steps back Messages -> List -> Logs.
+    // With rooms present, Right steps Logs -> Rooms (list) -> Participants -> Messages -> Logs,
+    // and Left steps back Messages -> Participants -> List -> Logs.
     dash.update_rooms(
         sample_rooms(),
         Some(("lobby".into(), sample_room_messages())),
     );
     dash.on_key(KeyCode::Right, none);
     assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Right, none); // list -> messages
+    dash.on_key(KeyCode::Right, none); // list -> participants
     assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Left, none); // messages -> list
+    dash.on_key(KeyCode::Right, none); // participants -> messages
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Left, none); // messages -> participants
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Left, none); // participants -> list
     assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Left, none); // list -> logs
     assert_eq!(dash.main_tab(), MainTab::Logs);
 
     dash.on_key(KeyCode::Right, none); // logs -> list
-    dash.on_key(KeyCode::Right, none); // list -> messages
+    dash.on_key(KeyCode::Right, none); // list -> participants
+    dash.on_key(KeyCode::Right, none); // participants -> messages
     dash.on_key(KeyCode::Right, none); // messages -> logs
     assert_eq!(dash.main_tab(), MainTab::Logs);
+}
+
+/// The Rooms tab splits the left pane horizontally into Rooms (top) and
+/// Participants (bottom), letting the operator select participants and promote,
+/// demote, kick, ban, or unban them by click or hotkey.
+#[test]
+fn rooms_left_split_shows_participants_and_promotes_selected_member() {
+    use std::sync::Mutex;
+
+    let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = actions.clone();
+    let mut dash = dashboard().with_room_handler(move |act| {
+        recorded.lock().unwrap().push(act.clone());
+        Ok(RoomActionOutcome::Message(format!("ok: {act:?}")))
+    });
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.set_main_tab(MainTab::Rooms);
+    // Select `#secret` (where `operator` is admin and `Vega` is participant).
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("secret"));
+
+    let buf = painted(&mut dash, 120, 36);
+    let text = rendered(&mut dash, 120, 36);
+    assert!(text.contains("Participants (2)"), "{text}");
+    assert!(text.contains("* operator"), "{text}");
+    assert!(text.contains("Vega"), "{text}");
+    assert!(text.contains("+ Orion"), "{text}");
+    assert!(text.contains("× Mallory"), "{text}");
+    // Standard terminal palette colors only.
+    for cell in &buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // Focus Participants with Right arrow, move Down to select Vega (member).
+    dash.on_key(KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(dash.selected_participant(), Some("operator"));
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_participant(), Some("Vega"));
+
+    // For a regular member, [Promote] [Kick] [Ban] are rendered and clickable.
+    let vega_buf = painted(&mut dash, 120, 36);
+    let (px, py) = find(&vega_buf, "[Promote]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), px + 1, py);
+
+    // Move Up to select operator (admin) -> [Demote] is rendered and clickable.
+    dash.on_key(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(dash.selected_participant(), Some("operator"));
+    let admin_buf = painted(&mut dash, 120, 36);
+    assert!(rendered(&mut dash, 120, 36).contains("[Demote]"));
+    let (dx, dy) = find(&admin_buf, "[Demote]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), dx + 1, dy);
+
+    // Click banned peer Mallory directly -> [Unban] appears and works on click.
+    let (mx, my) = find(&admin_buf, "× Mallory");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), mx + 2, my);
+    assert_eq!(dash.selected_participant(), Some("Mallory"));
+    let ban_buf = painted(&mut dash, 120, 36);
+    let (ux, uy) = find(&ban_buf, "[Unban]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), ux + 1, uy);
+
+    // Also test keyboard 'p' and 'K' on Vega.
+    dash.on_key(KeyCode::Up, KeyModifiers::NONE); // Orion (invited)
+    dash.on_key(KeyCode::Up, KeyModifiers::NONE); // Vega (member)
+    assert_eq!(dash.selected_participant(), Some("Vega"));
+    dash.on_key(KeyCode::Char('p'), KeyModifiers::NONE);
+    dash.on_key(KeyCode::Char('K'), KeyModifiers::SHIFT);
+
+    let got = actions.lock().unwrap().clone();
+    assert_eq!(
+        got,
+        vec![
+            RoomAction::PromotePeer {
+                room: "secret".into(),
+                agent: "Vega".into(),
+            },
+            RoomAction::DemotePeer {
+                room: "secret".into(),
+                agent: "operator".into(),
+            },
+            RoomAction::UnbanPeer {
+                room: "secret".into(),
+                agent: "Mallory".into(),
+            },
+            RoomAction::PromotePeer {
+                room: "secret".into(),
+                agent: "Vega".into(),
+            },
+            RoomAction::KickPeer {
+                room: "secret".into(),
+                agent: "Vega".into(),
+            },
+        ]
+    );
 }
 
 /// The AGENTS tile shows the roster's size, not how many rows the view holds.

@@ -50,6 +50,20 @@ pub enum RoomAction {
         /// Peer to unban.
         agent: String,
     },
+    /// Promote a member to room admin (`SignedOp::Promote`).
+    PromotePeer {
+        /// Target room name.
+        room: String,
+        /// Member to promote.
+        agent: String,
+    },
+    /// Demote a room admin back to participant (`SignedOp::Demote`).
+    DemotePeer {
+        /// Target room name.
+        room: String,
+        /// Admin to demote.
+        agent: String,
+    },
     /// Create a new signed room with the operator as its admin.
     CreateRoom {
         /// New room name.
@@ -236,6 +250,49 @@ pub async fn execute_room_action(
                 "unbanned {target} in #{room}"
             )))
         }
+        RoomAction::PromotePeer { room, agent } => {
+            let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+            check_room_exists(bus, &room)?;
+            let target = AgentName::parse(&agent).map_err(|e| e.to_string())?;
+            operator
+                .act(
+                    bus,
+                    &room,
+                    SignedOp::Promote {
+                        target: target.to_string(),
+                    },
+                )
+                .await
+                .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+            Ok(RoomActionOutcome::Message(format!(
+                "promoted {target} to admin in #{room}"
+            )))
+        }
+        RoomAction::DemotePeer { room, agent } => {
+            let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+            check_room_exists(bus, &room)?;
+            let target = AgentName::parse(&agent).map_err(|e| e.to_string())?;
+            operator
+                .act(
+                    bus,
+                    &room,
+                    SignedOp::Demote {
+                        target: target.to_string(),
+                    },
+                )
+                .await
+                .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+            Ok(RoomActionOutcome::Message(format!(
+                "demoted {target} in #{room}"
+            )))
+        }
+    }
+}
+
+fn check_room_exists(bus: &Bus, room: &RoomName) -> Result<(), String> {
+    match bus.room_encrypted(room).map_err(|e| e.to_string())? {
+        Some(_) => Ok(()),
+        None => Err(format!("room '{room}' not found")),
     }
 }
 

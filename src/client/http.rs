@@ -74,6 +74,8 @@ struct Remote {
     base: String,
     /// The `Host` header value, which is what the server checks signatures against.
     host: String,
+    /// Optional PEM CA file for TLS verification (also used for `wss://`).
+    ca_file: Option<PathBuf>,
     http: reqwest::Client,
 }
 
@@ -145,6 +147,7 @@ impl Daemon {
             kind: Kind::Remote(Arc::new(Remote {
                 base: format!("{}://{authority}", parsed.scheme()),
                 host: authority,
+                ca_file: ca_file.map(Path::to_path_buf),
                 http,
             })),
             signer: None,
@@ -183,6 +186,14 @@ impl Daemon {
     /// Whether this is a server on another machine.
     pub fn is_remote(&self) -> bool {
         matches!(self.kind, Kind::Remote(_))
+    }
+
+    /// Optional PEM CA file configured for a remote TLS server.
+    pub(crate) fn ca_file(&self) -> Option<&Path> {
+        match &self.kind {
+            Kind::Local(_) => None,
+            Kind::Remote(r) => r.ca_file.as_deref(),
+        }
     }
 
     /// A WebSocket URL for `path` (`/notify` or `/ws`) that carries its own

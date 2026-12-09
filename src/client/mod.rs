@@ -25,12 +25,14 @@ pub mod http;
 pub mod identity;
 pub mod proxy;
 pub mod session;
+pub mod stream;
 
 pub use http::{Daemon, Endpoint};
 pub use identity::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, Identity, SessionLock,
 };
 pub use session::{Client, Received, UpdatePolicy};
+pub use stream::{ClientStream, PulledBatch, StreamEvent};
 
 /// Why a client operation failed.
 #[derive(Debug)]

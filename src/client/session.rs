@@ -1018,6 +1018,36 @@ impl Client {
         Ok(stale)
     }
 
+    /// Advance the monotonic counter past a daemon-reported watermark.
+    pub(crate) fn bump_counter(&mut self, last: u64) {
+        self.last_counter = self.last_counter.max(last);
+    }
+
+    /// Sign a direct message payload for delivery over `/ws`.
+    pub(crate) fn sign_direct_frame(&mut self, to: &str, body: &str) -> (u64, String) {
+        let counter = self.next_counter();
+        let sig = self.identity.keypair().sign(&crate::signed::direct_payload(
+            self.agent(),
+            to,
+            counter,
+            body,
+        ));
+        (counter, sig.to_hex())
+    }
+
+    /// Sign a plain signed-room send payload for delivery over `/ws`.
+    pub(crate) fn sign_room_send_frame(&mut self, room: &str, text: &str) -> (u64, String) {
+        let counter = self.next_counter();
+        let op = SignedOp::Send {
+            body: text.to_string(),
+        };
+        let sig = self
+            .identity
+            .keypair()
+            .sign(&op.payload(room, self.agent(), counter));
+        (counter, sig.to_hex())
+    }
+
     /// Send `body` to the agent `to` as a signed direct message.
     ///
     /// # Errors

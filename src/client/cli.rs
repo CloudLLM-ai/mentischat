@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
 use super::{
-    default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, Client, ClientError,
-    Daemon, Endpoint, Identity, UpdatePolicy,
+    default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
+    ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
 };
 use crate::names::AgentName;
 use crate::signed::PublicKey;
@@ -37,6 +37,8 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                     [--addr HOST:PORT]
        mentischat client notify-url [--harness NAME] --agent NAME
                                     [--server https://HOST[:PORT]]
+       mentischat client stream [--harness NAME] --agent NAME
+                                [--addr HOST:PORT | --server URL]
        mentischat client whois NAME [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
        mentischat client room COMMAND ROOM [NAME] [--harness NAME] --agent NAME
@@ -70,6 +72,10 @@ key rotate
       harness session holding the name refuses the rotation). Not while the
       agent is in an end-to-end encrypted room (leave it first). Print the new
       key: register it in MentisDB too
+stream
+      full-duplex newline-delimited JSON chat bridge over /ws: pushes verified
+      (and decrypted) messages to stdout immediately and signs JSON sends from
+      stdin ({room|to, body, ref?}) over the same persistent socket
 whois show who holds NAME: key, fingerprint, provider, description. Compare
       the fingerprint with its owner out of band to know you have the right key
 room  run a room command as the agent: members ROOM, invite|kick|ban|unban|
@@ -165,6 +171,18 @@ pub enum Command {
         harness: Option<String>,
         /// Where the daemon is.
         endpoint: Endpoint,
+    },
+    /// Run a full-duplex NDJSON bridge over `/ws` for one agent.
+    Stream {
+        /// The agent acting.
+        agent: String,
+        /// The harness whose folder holds the key, or none for the client
+        /// directory's own.
+        harness: Option<String>,
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// When to refresh the client's key in each secure room.
+        update: UpdatePolicy,
     },
     /// Adopt an existing seed file as the identity, then print its public key.
     KeyImport {
@@ -349,6 +367,12 @@ pub fn parse_with(
             harness,
             endpoint,
         }),
+        (["stream"], Some(agent)) => Ok(Command::Stream {
+            agent,
+            harness,
+            endpoint,
+            update,
+        }),
         (["whois", target], Some(agent)) => {
             AgentName::parse(target).map_err(|_| err("NAME is not a valid agent name"))?;
             Ok(Command::Whois {
@@ -489,6 +513,23 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             let daemon = connect(&endpoint, &identity)?;
             println!("{}", daemon.socket_url("/notify", &agent)?);
             Ok(())
+        }
+        Command::Stream {
+            agent,
+            harness,
+            endpoint,
+            update,
+        } => {
+            let keys = Keys::new(&root, &agent, harness);
+            let identity = if keys.harness.is_some() {
+                keys.existing()?
+            } else {
+                Identity::open(&keys.dir, &agent)?
+            };
+            let daemon = connect(&endpoint, &identity)?;
+            let client = Client::open(identity, daemon.clone())?;
+            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            stream::run_stdio(client, daemon, update, stdin, tokio::io::stdout()).await
         }
         Command::Whois {
             agent,

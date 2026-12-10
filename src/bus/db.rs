@@ -180,7 +180,7 @@ impl From<snapshot::SnapshotError> for StoreError {
     }
 }
 
-/// Time range filter for [`Store::stats_report`].
+/// Time range filter for [`Bus::stats_report`](super::Bus::stats_report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsWindow {
     /// Last 60 minutes.

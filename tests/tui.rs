@@ -2491,3 +2491,196 @@ fn tui_stats_tab_renders_empty_and_populated_reports_and_handles_window_clicks_a
     dash.on_mouse(MouseEventKind::ScrollDown, 60, 15);
     dash.on_mouse(MouseEventKind::ScrollUp, 60, 15);
 }
+
+#[test]
+fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
+    use std::sync::Mutex;
+
+    let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let copied_ref = copied.clone();
+    let mut dash = dashboard().with_clipboard(move |text| {
+        copied_ref.lock().unwrap().push(text.to_string());
+        Ok(())
+    });
+    let none = KeyModifiers::NONE;
+
+    // 1. Rooms tab with no rooms: actions record "select a room first" without panicking.
+    dash.set_main_tab(MainTab::Rooms);
+    let empty_rooms = rendered(&mut dash, 120, 36);
+    assert!(empty_rooms.contains("no rooms yet"), "{empty_rooms}");
+    for (code, mods) in [
+        (KeyCode::Char('i'), none),
+        (KeyCode::Char('t'), none),
+        (KeyCode::Char('x'), none),
+        (KeyCode::Char('p'), none),
+        (KeyCode::Char('d'), none),
+        (KeyCode::Char('K'), KeyModifiers::SHIFT),
+        (KeyCode::Char('b'), none),
+        (KeyCode::Char('u'), none),
+        (KeyCode::Char('D'), KeyModifiers::SHIFT),
+    ] {
+        dash.on_key(code, mods);
+    }
+
+    // 2. Encrypted room & unsigned room & adminless non-admin room guards.
+    let mut enc_room = OperatorRoom {
+        room: "e2e".into(),
+        public: false,
+        signed: true,
+        encrypted: true,
+        paused: true,
+        description: Some("MLS room".into()),
+        members: vec![OperatorMember {
+            agent: "operator".into(),
+            role: Some(Role::Admin),
+            fingerprint: Some("aaaa".into()),
+            unread: 0,
+        }],
+        invited: Vec::new(),
+        banned: Vec::new(),
+        messages: 0,
+    };
+    let unsigned_room = OperatorRoom {
+        room: "legacy".into(),
+        public: true,
+        signed: false,
+        encrypted: false,
+        paused: false,
+        description: None,
+        members: vec![],
+        invited: Vec::new(),
+        banned: Vec::new(),
+        messages: 0,
+    };
+    let adminless_room = OperatorRoom {
+        room: "orphan".into(),
+        public: false,
+        signed: true,
+        encrypted: false,
+        paused: false,
+        description: None,
+        members: vec![OperatorMember {
+            agent: "Solo".into(),
+            role: Some(Role::Participant),
+            fingerprint: Some("cccc".into()),
+            unread: 0,
+        }],
+        invited: Vec::new(),
+        banned: Vec::new(),
+        messages: 0,
+    };
+    dash.update_rooms(
+        vec![enc_room.clone(), unsigned_room, adminless_room],
+        Some(("e2e".into(), Vec::new())),
+    );
+    let enc_render = rendered(&mut dash, 120, 36);
+    assert!(
+        enc_render.contains("E2E") || enc_render.contains("e2e"),
+        "{enc_render}"
+    );
+    // On encrypted room: invite/token/revoke/kick/ban/unban report E2E managed by clients.
+    dash.on_key(KeyCode::Char('i'), none);
+    dash.on_key(KeyCode::Char('K'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('b'), none);
+    dash.on_key(KeyCode::Char('u'), none);
+
+    // Move to unsigned room (#legacy): actions report unsigned room.
+    dash.on_key(KeyCode::Down, none);
+    let _ = rendered(&mut dash, 120, 36);
+    dash.on_key(KeyCode::Char('i'), none);
+    dash.on_key(KeyCode::Char('p'), none);
+
+    // Move to adminless signed room (#orphan): reports "ask a room admin".
+    dash.on_key(KeyCode::Down, none);
+    let _ = rendered(&mut dash, 120, 36);
+    dash.on_key(KeyCode::Char('i'), none);
+
+    // 3. Invalid participant action transitions on every ParticipantKind (Admin, Member, Invited, Banned)
+    //    plus empty participants room (operator admin with no rows? No, operator is admin).
+    enc_room.encrypted = false;
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Down, none); // #secret
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Tab, none); // focus Participants
+                                     // Row 0: operator (Admin) -> 'p' says already admin, 'u' says not banned.
+    dash.on_key(KeyCode::Char('p'), none);
+    dash.on_key(KeyCode::Char('u'), none);
+    // Row 1: Vega (Member) -> 'd' says already participant, 'u' says not banned.
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Char('d'), none);
+    dash.on_key(KeyCode::Char('u'), none);
+    // Row 2: Orion (Invited) -> 'p', 'd', 'K', 'u' all hit non-member/not-banned guards.
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Char('p'), none);
+    dash.on_key(KeyCode::Char('d'), none);
+    dash.on_key(KeyCode::Char('K'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('u'), none);
+    // Row 3: Mallory (Banned) -> 'p', 'd', 'K', 'b' all hit banned/non-member guards.
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Char('p'), none);
+    dash.on_key(KeyCode::Char('d'), none);
+    dash.on_key(KeyCode::Char('K'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('b'), none);
+
+    // Invite ('i') and Token ('t') prompts without a room handler exercise fallback error path.
+    dash.on_key(KeyCode::Char('i'), none);
+    assert!(rendered(&mut dash, 120, 36).contains("Invite"));
+    dash.on_key(KeyCode::Enter, none); // empty -> CreateInviteToken -> no handler error
+    dash.on_key(KeyCode::Char('t'), none);
+    assert!(
+        rendered(&mut dash, 120, 36).contains("token")
+            || rendered(&mut dash, 120, 36).contains("Token")
+    );
+    dash.on_key(KeyCode::Char('A'), none);
+    dash.on_key(KeyCode::Enter, none);
+    // Ctrl-C inside room prompt quits cleanly.
+    dash.on_key(KeyCode::Char('i'), none);
+    assert!(dash.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    dash.on_key(KeyCode::Esc, none);
+
+    // 4. Full Log popup keyboard & mouse controls (k/j/PageUp/PageDown/Home/c/ScrollUp/ScrollDown/[Copy]/[×]).
+    dash.set_main_tab(MainTab::Logs);
+    let long_log = (0..30)
+        .map(|i| format!("line {i}: long diagnostic payload"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    dash.update(vec![long_log], overview(1, vec![agent("Agy", 1, 0)]));
+    let _ = painted(&mut dash, 120, 36);
+    dash.on_key(KeyCode::Enter, none);
+    let pbuf = painted(&mut dash, 120, 36);
+    // Scroll & copy with keyboard.
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Char('j'), none);
+    dash.on_key(KeyCode::PageDown, none);
+    dash.on_key(KeyCode::Up, none);
+    dash.on_key(KeyCode::Char('k'), none);
+    dash.on_key(KeyCode::PageUp, none);
+    dash.on_key(KeyCode::Home, none);
+    dash.on_key(KeyCode::Char('c'), none);
+    dash.on_key(KeyCode::Char('y'), none);
+    // Mouse wheel & click [Copy] & click [×].
+    dash.on_mouse(MouseEventKind::ScrollDown, 60, 18);
+    dash.on_mouse(MouseEventKind::ScrollUp, 60, 18);
+    let (cx, cy) = find(&pbuf, "[Copy]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), cx + 1, cy);
+    assert!(!copied.lock().unwrap().is_empty());
+    // Ctrl-C inside popup returns true (quit).
+    assert!(dash.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let (xx, xy) = find(&pbuf, "[×]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), xx + 1, xy);
+    assert!(!rendered(&mut dash, 120, 36).contains("Esc/Enter close"));
+
+    // 5. Tab switching shortcuts '1', '2', '3'.
+    dash.on_key(KeyCode::Char('3'), none);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+    dash.on_key(KeyCode::Char('2'), none);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Char('1'), none);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+}

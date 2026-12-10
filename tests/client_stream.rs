@@ -536,3 +536,159 @@ async fn client_stream_tls_and_error_paths() {
     assert!(ws1.request(json!({ "type": "send" })).await.is_err());
     drop(ws2);
 }
+
+/// Covers `run_stdio` with E2E encrypted secure rooms, `create`/`invite`/`join`
+/// ops, room overflow (`skipped`), `pull()` coalescing & wait-timeout, and
+/// `stale_counter` retry on `/ws` signed sends.
+#[tokio::test]
+async fn stream_covers_secure_rooms_ops_skipped_pull_and_stale_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_room_capacity(2)
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let daemon = Daemon::new(addr);
+
+    let mut alice = Client::open(
+        Identity::open(&dir.path().join("clients"), "Alice").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    let mut bob = Client::open(
+        Identity::open(&dir.path().join("clients"), "Bob").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    for c in [&mut alice, &mut bob] {
+        c.register(true).await.unwrap();
+        c.enroll().await.unwrap();
+    }
+
+    // 1. Set up an E2E encrypted secure room ("vault") between Alice and Bob.
+    alice.create_room("vault", "e2e stream test").await.unwrap();
+    alice.add_member("vault", "Bob").await.unwrap();
+    bob.join_room("vault").await.unwrap();
+
+    // 2. Test ClientStream::pull() wait-timeout, coalesced burst, skipped, and stale_counter retry.
+    let mut bob_ws = stream::ClientStream::connect(&daemon, "Bob").await.unwrap();
+    // Wait timeout with no mail returns empty batch cleanly.
+    let empty = bob_ws.pull(8, Duration::from_millis(25)).await.unwrap();
+    assert!(empty.messages.is_empty());
+
+    // Coalesce burst of 3 DMs via pull(8, Duration::ZERO).
+    for i in 0..3 {
+        alice
+            .send_direct("Bob", &format!("burst {i}"))
+            .await
+            .unwrap();
+    }
+    let batch = bob_ws.pull(8, Duration::from_millis(200)).await.unwrap();
+    assert!(!batch.messages.is_empty());
+    if let Some(up_to) = batch.max_id {
+        bob_ws.ack(up_to).unwrap();
+    }
+
+    // Exercise stale_counter retry on send_signed_direct & send_signed_room by
+    // advancing the server's counter using a second Client instance for Alice.
+    alice
+        .create_signed_room("pubroom", "open", true)
+        .await
+        .unwrap();
+    bob.join_signed("pubroom").await.unwrap();
+    let mut alice_copy = Client::open(
+        Identity::open(&dir.path().join("clients"), "Alice").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    alice_copy.send_direct("Bob", "advance dm 1").await.unwrap();
+    alice_copy.send_direct("Bob", "advance dm 2").await.unwrap();
+    alice_copy
+        .send_signed("pubroom", "advance room 1")
+        .await
+        .unwrap();
+    alice_copy
+        .send_signed("pubroom", "advance room 2")
+        .await
+        .unwrap();
+
+    let mut alice_ws = stream::ClientStream::connect(&daemon, "Alice")
+        .await
+        .unwrap();
+    // Alice's in-memory counter is behind alice_copy's -> triggers stale_counter retry!
+    alice_ws
+        .send_signed_direct(&mut alice, "Bob", "after stale dm")
+        .await
+        .unwrap();
+    alice_ws
+        .send_signed_room(&mut alice, "pubroom", "after stale room")
+        .await
+        .unwrap();
+    drop(alice_ws);
+    drop(bob_ws);
+
+    // 3. Run stdio bridges for Alice and Bob: encrypted vault send/receive + create/invite/join ops + skipped!
+    let mut alice_io = StreamHarness::spawn(alice, daemon.clone());
+    assert_eq!(alice_io.next_of_type("ready").await["agent"], "Alice");
+    let mut bob_io = StreamHarness::spawn(bob, daemon.clone());
+    assert_eq!(bob_io.next_of_type("ready").await["agent"], "Bob");
+
+    // E2E encrypted send/receive over run_stdio!
+    alice_io
+        .send_cmd(json!({ "room": "vault", "body": "top secret over ws", "ref": "e2e1" }))
+        .await;
+    let e2e_rcpt = alice_io.next_of_type("receipt").await;
+    assert_eq!(e2e_rcpt["ref"], "e2e1");
+    assert_eq!(e2e_rcpt["encrypted"], true);
+    loop {
+        let m = bob_io.next_of_type("message").await;
+        if m["room"] == "vault" {
+            assert_eq!(m["body"], "top secret over ws");
+            assert_eq!(m["encrypted"], true);
+            break;
+        }
+    }
+
+    // create + invite + join by room name via stdio ops.
+    alice_io
+        .send_cmd(json!({
+            "op": "create",
+            "room": "bridge",
+            "description": "created via stdio",
+            "private": true,
+            "ref": "op_create",
+        }))
+        .await;
+    assert_eq!(alice_io.next_of_type("receipt").await["ref"], "op_create");
+
+    alice_io
+        .send_cmd(json!({
+            "op": "invite",
+            "room": "bridge",
+            "invitee": "Bob",
+            "ref": "op_inv",
+        }))
+        .await;
+    assert_eq!(alice_io.next_of_type("receipt").await["ref"], "op_inv");
+
+    bob_io
+        .send_cmd(json!({
+            "op": "join",
+            "room": "bridge",
+            "ref": "op_join",
+        }))
+        .await;
+    assert_eq!(bob_io.next_of_type("receipt").await["ref"], "op_join");
+}

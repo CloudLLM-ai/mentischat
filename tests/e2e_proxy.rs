@@ -2357,3 +2357,186 @@ async fn the_proxy_sends_and_reads_over_its_live_stream_and_falls_back_cleanly()
         assert!(v.is_object(), "{args}: {v}");
     }
 }
+
+#[tokio::test]
+async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_room_capacity(2)
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let clients = dir.path().join("clients");
+    let mut alice = Harness::spawn_unbound(&clients, "h_alice", Daemon::new(addr));
+    let mut bob = Harness::spawn_unbound(&clients, "h_bob", Daemon::new(addr));
+    for (p, who) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let (err, v) = p
+            .tool("register", json!({ "agent": who, "reclaim": true }))
+            .await;
+        assert!(!err, "{v}");
+    }
+
+    // 1. Validation errors: wait_ms > 30000 and both to & room.
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "body": "hi", "wait_ms": 99_999 }),
+        )
+        .await;
+    assert!(err, "{v}");
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "room": "lab", "body": "both" }),
+        )
+        .await;
+    assert!(err, "{v}");
+
+    // 2. check_inbox with invalid limit / wait_ms falls through to check_inbox_http.
+    let (err, v) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "limit": 0 }))
+        .await;
+    assert!(err, "{v}");
+    let (err, v) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 99_999 }))
+        .await;
+    assert!(err, "{v}");
+
+    // 3. Create signed room, overflow room_capacity(2) while Bob is briefly taken over,
+    //    then pull via check_inbox (triggers WS reconnect + skipped count + explicit limit).
+    let (err, v) = alice
+        .tool("create_room", json!({ "agent": "alice", "room": "tiny" }))
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "tiny" }))
+        .await;
+    assert!(!err, "{v}");
+    // Take over Bob's /ws stream externally so Bob's proxy must reconnect on next pull.
+    let thief = mentischat::client::ClientStream::connect(&Daemon::new(addr), "bob")
+        .await
+        .unwrap();
+    drop(thief);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    for i in 0..4 {
+        let (err, v) = alice
+            .tool(
+                "send_message",
+                json!({ "from": "alice", "room": "tiny", "body": format!("msg {i}") }),
+            )
+            .await;
+        assert!(!err, "{v}");
+    }
+    let (err, page) = bob
+        .tool(
+            "check_inbox",
+            json!({ "agent": "bob", "limit": 2, "wait_ms": 100 }),
+        )
+        .await;
+    assert!(!err, "{page}");
+    assert!(
+        page["skipped"].as_u64().unwrap_or(0) > 0
+            || !page["messages"].as_array().unwrap().is_empty(),
+        "{page}"
+    );
+
+    // 4. Alice sends a DM and leaves #tiny; Bob reads history (exercises leave_room +
+    //    KeyCache::pinned fallback to KeyCache::bound + DM history unwrapping).
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "body": "dm for history" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = bob
+        .tool(
+            "check_inbox",
+            json!({ "agent": "bob", "limit": 8, "wait_ms": 50 }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = alice
+        .tool("leave_room", json!({ "agent": "alice", "room": "tiny" }))
+        .await;
+    assert!(!err, "{v}");
+    let (err, room_hist) = bob
+        .tool("history", json!({ "agent": "bob", "room": "tiny" }))
+        .await;
+    assert!(!err, "{room_hist}");
+    assert!(
+        room_hist["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["verified"] == true),
+        "{room_hist}"
+    );
+    let (err, dm_hist) = bob
+        .tool("history", json!({ "agent": "bob", "peer": "alice" }))
+        .await;
+    assert!(!err, "{dm_hist}");
+    assert!(
+        dm_hist["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"] == "dm for history" && m["verified"] == true),
+        "{dm_hist}"
+    );
+
+    // 5. Unsigned message in history is unwrapped with verified: false.
+    let dir2 = tempfile::tempdir().unwrap();
+    let bus2 = Arc::new(Bus::new(&dir2.path().join("unsigned")).unwrap());
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let app2 = mentischat::build_router(bus2.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(l2),
+            app2.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let mut carol =
+        Harness::spawn_unbound(&dir2.path().join("clients"), "h_carol", Daemon::new(addr2));
+    let (err, v) = carol
+        .tool("register", json!({ "agent": "carol", "reclaim": true }))
+        .await;
+    assert!(!err, "{v}");
+    bus2.register(&mentischat::names::AgentName::parse("raw").unwrap())
+        .await
+        .unwrap();
+    bus2.send(
+        &mentischat::names::AgentName::parse("raw").unwrap(),
+        &mentischat::names::AgentName::parse("carol").unwrap(),
+        "plain unsigned".into(),
+    )
+    .await
+    .unwrap();
+    let (err, inbox) = carol
+        .tool("check_inbox", json!({ "agent": "carol", "wait_ms": 100 }))
+        .await;
+    assert!(!err, "{inbox}");
+    assert_eq!(inbox["messages"][0]["verified"], false, "{inbox}");
+    // Let the /ws ack frame reach the bus before querying read history.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let (err, h) = carol
+        .tool("history", json!({ "agent": "carol", "peer": "raw" }))
+        .await;
+    assert!(!err, "{h}");
+    assert_eq!(h["messages"][0]["verified"], false, "{h}");
+}

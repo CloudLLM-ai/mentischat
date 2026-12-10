@@ -37,6 +37,12 @@ const ZERO_WAIT_GRACE: Duration = Duration::from_millis(40);
 /// held inside the daemon's 1 ms `/ws` coalescing window arrives in the same
 /// page.
 const COALESCE_SETTLE: Duration = Duration::from_millis(6);
+/// How long [`StreamKeyCache`] trusts a cached key or room pin before
+/// re-checking the daemon (so key rotations and room removals are noticed
+/// promptly without a round-trip per message).
+const KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Upper bound on cached agents and rooms in [`StreamKeyCache`].
+const MAX_CACHED_KEYS: usize = 4096;
 
 /// Standard system CA bundle paths tried when connecting `wss://` without
 /// `--ca-file`.
@@ -192,7 +198,11 @@ impl ClientStream {
             let mut close_reason: Option<String> = None;
             loop {
                 tokio::select! {
-                    Some(text) = out_rx.recv() => {
+                    msg = out_rx.recv() => {
+                        let Some(text) = msg else {
+                            let _ = sink.close().await;
+                            break;
+                        };
                         if sink.send(WsMessage::Text(text.into())).await.is_err() {
                             break;
                         }
@@ -332,16 +342,19 @@ impl ClientStream {
     /// [`ClientError::Daemon`] when the daemon answers with an `error` frame,
     /// or [`ClientError::Transport`] if the socket closed or timed out.
     pub async fn request(&mut self, mut frame: Value) -> Result<Value, ClientError> {
-        if !self.is_alive() {
-            return Err(ClientError::Transport("websocket stream closed".into()));
-        }
         self.next_ref = self.next_ref.saturating_add(1);
         let id = self.next_ref;
         if let Some(obj) = frame.as_object_mut() {
             obj.insert("ref".into(), json!(id));
         }
         let (tx, rx) = oneshot::channel();
-        self.inflight.lock().await.insert(id, tx);
+        {
+            let mut map = self.inflight.lock().await;
+            if !self.is_alive() {
+                return Err(ClientError::Transport("websocket stream closed".into()));
+            }
+            map.insert(id, tx);
+        }
         if self.outbound.send(frame.to_string()).is_err() {
             self.inflight.lock().await.remove(&id);
             return Err(ClientError::Transport("websocket stream closed".into()));
@@ -405,14 +418,14 @@ impl ClientStream {
     pub async fn pull(&mut self, limit: usize, wait: Duration) -> Result<PulledBatch, ClientError> {
         let cap = limit.max(1);
         let mut closed = self.drain_ready();
-        if self.pending.is_empty() && !closed {
+        if self.pending.is_empty() && self.skipped == 0 && !closed {
             let budget = if wait.is_zero() {
                 ZERO_WAIT_GRACE
             } else {
                 wait
             };
             let deadline = Instant::now() + budget;
-            while self.pending.is_empty() {
+            while self.pending.is_empty() && self.skipped == 0 && !closed {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -421,10 +434,10 @@ impl ClientStream {
                     Ok(Some(StreamEvent::Messages(msgs))) => {
                         self.pending.extend(msgs);
                         closed = self.drain_ready();
-                        break;
                     }
                     Ok(Some(StreamEvent::Skipped(n))) => {
                         self.skipped = self.skipped.saturating_add(n);
+                        closed = self.drain_ready();
                     }
                     Ok(Some(StreamEvent::Closed(_))) | Ok(None) => {
                         closed = true;
@@ -460,7 +473,11 @@ impl ClientStream {
                 }
             }
         }
-        if self.pending.is_empty() && closed {
+        if closed {
+            // Unacknowledged leased messages on a closed stream return to the
+            // daemon's inbox automatically; fail here so the caller reconnects
+            // and receives them once rather than duplicating them.
+            self.pending.clear();
             return Err(ClientError::Transport("websocket stream closed".into()));
         }
         let take = self.pending.len().min(cap);
@@ -557,24 +574,34 @@ fn build_tls_connector(ca_file: Option<&Path>) -> Result<tokio_rustls::TlsConnec
     let mut roots = rustls::RootCertStore::empty();
     let mut loaded = 0usize;
     if let Some(path) = ca_file {
+        let mut ca_loaded = 0usize;
         let iter = CertificateDer::pem_file_iter(path)
             .map_err(|e| ClientError::Usage(format!("--ca-file {}: {e}", path.display())))?;
         for cert in iter {
             let cert =
                 cert.map_err(|e| ClientError::Usage(format!("--ca-file {}: {e}", path.display())))?;
             if roots.add(cert).is_ok() {
-                loaded += 1;
+                ca_loaded += 1;
             }
         }
+        if ca_loaded == 0 {
+            return Err(ClientError::Usage(format!(
+                "--ca-file {}: no valid PEM certificates found",
+                path.display()
+            )));
+        }
+        loaded += ca_loaded;
     }
     for path in SYSTEM_CA_PATHS {
         if let Ok(iter) = CertificateDer::pem_file_iter(path) {
+            let mut sys_loaded = 0usize;
             for cert in iter.flatten() {
                 if roots.add(cert).is_ok() {
-                    loaded += 1;
+                    sys_loaded += 1;
                 }
             }
-            if loaded > 0 && ca_file.is_none() {
+            if sys_loaded > 0 {
+                loaded += sys_loaded;
                 break;
             }
         }
@@ -594,19 +621,23 @@ fn build_tls_connector(ca_file: Option<&Path>) -> Result<tokio_rustls::TlsConnec
 }
 
 /// Persistent key cache used across a streaming session so every incoming
-/// signed message verifies in memory with zero HTTP round-trips.
+/// signed message verifies in memory with zero HTTP round-trips, bounded by
+/// [`KEY_CACHE_TTL`] and [`MAX_CACHED_KEYS`].
 #[derive(Default)]
 pub(crate) struct StreamKeyCache {
-    bound: HashMap<String, Option<String>>,
-    rooms: HashMap<String, HashMap<String, String>>,
+    bound: HashMap<String, (Instant, Option<String>)>,
+    rooms: HashMap<String, (Instant, HashMap<String, String>)>,
 }
 
 impl StreamKeyCache {
     async fn bound(&mut self, client: &Client, agent: &str, refresh: bool) -> Option<String> {
         let folded = agent.to_ascii_lowercase();
+        let now = Instant::now();
         if !refresh {
-            if let Some(found) = self.bound.get(&folded) {
-                return found.clone();
+            if let Some((fetched, found)) = self.bound.get(&folded) {
+                if now.saturating_duration_since(*fetched) < KEY_CACHE_TTL {
+                    return found.clone();
+                }
             }
         }
         let found = client
@@ -614,7 +645,10 @@ impl StreamKeyCache {
             .await
             .ok()
             .and_then(|v| v["publicKey"].as_str().map(str::to_string));
-        self.bound.insert(folded, found.clone());
+        if self.bound.len() >= MAX_CACHED_KEYS && !self.bound.contains_key(&folded) {
+            self.bound.clear();
+        }
+        self.bound.insert(folded, (now, found.clone()));
         found
     }
 
@@ -627,9 +661,14 @@ impl StreamKeyCache {
     ) -> Option<String> {
         let folded_room = room.to_ascii_lowercase();
         let folded_agent = agent.to_ascii_lowercase();
-        if refresh || !self.rooms.contains_key(&folded_room) {
-            let mut pins = HashMap::new();
+        let now = Instant::now();
+        let fresh = !refresh
+            && self.rooms.get(&folded_room).is_some_and(|(fetched, _)| {
+                now.saturating_duration_since(*fetched) < KEY_CACHE_TTL
+            });
+        if !fresh {
             if let Ok(info) = client.room(room).await {
+                let mut pins = HashMap::new();
                 if let Some(members) = info["members"].as_array() {
                     for m in members {
                         if let (Some(a), Some(k)) = (m["agent"].as_str(), m["publicKey"].as_str()) {
@@ -637,13 +676,16 @@ impl StreamKeyCache {
                         }
                     }
                 }
+                if self.rooms.len() >= MAX_CACHED_KEYS && !self.rooms.contains_key(&folded_room) {
+                    self.rooms.clear();
+                }
+                self.rooms.insert(folded_room.clone(), (now, pins));
             }
-            self.rooms.insert(folded_room.clone(), pins);
         }
         if let Some(key) = self
             .rooms
             .get(&folded_room)
-            .and_then(|pins| pins.get(&folded_agent))
+            .and_then(|(_, pins)| pins.get(&folded_agent))
         {
             return Some(key.clone());
         }
@@ -713,7 +755,7 @@ pub async fn run_stdio(
     mut client: Client,
     daemon: Daemon,
     policy: UpdatePolicy,
-    mut input: impl AsyncBufRead + Unpin,
+    input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<(), ClientError> {
     let mut stream = match ClientStream::connect(&daemon, client.agent()).await {
@@ -736,9 +778,8 @@ pub async fn run_stdio(
     )
     .await?;
 
-    let mut line = String::new();
+    let mut lines = input.lines();
     loop {
-        line.clear();
         tokio::select! {
             ev = stream.next_event() => {
                 match ev {
@@ -760,21 +801,36 @@ pub async fn run_stdio(
                             plain.push(msg);
                         }
                         let mut decoded = keys.unwrap_signed(&client, plain).await;
+                        let mut secure_failed = false;
                         for room in touched_secure {
-                            if client.sync(&room).await.is_ok() {
-                                let _ = client.maybe_self_update(&room, &policy).await;
-                                if let Ok(fresh) = client.take_unread(&room) {
-                                    for r in fresh {
-                                        decoded.push(json!({
-                                            "id": r.id.to_string(),
-                                            "from": r.from,
-                                            "room": room,
-                                            "body": r.body,
-                                            "createdAt": r.created_at,
-                                            "verified": true,
-                                            "encrypted": true,
-                                        }));
+                            match client.sync(&room).await {
+                                Ok(_) => {
+                                    let _ = client.maybe_self_update(&room, &policy).await;
+                                    if let Ok(fresh) = client.take_unread(&room) {
+                                        for r in fresh {
+                                            decoded.push(json!({
+                                                "id": r.id.to_string(),
+                                                "from": r.from,
+                                                "room": room,
+                                                "body": r.body,
+                                                "createdAt": r.created_at,
+                                                "verified": true,
+                                                "encrypted": true,
+                                            }));
+                                        }
                                     }
+                                }
+                                Err(e) => {
+                                    secure_failed = true;
+                                    write_ndjson(
+                                        &mut output,
+                                        &json!({
+                                            "type": "warning",
+                                            "room": room,
+                                            "message": e.to_string(),
+                                        }),
+                                    )
+                                    .await?;
                                 }
                             }
                         }
@@ -785,8 +841,10 @@ pub async fn run_stdio(
                             }
                             write_ndjson(&mut output, &msg).await?;
                         }
-                        if let Some(up_to) = max_id {
-                            let _ = stream.ack(up_to);
+                        if !secure_failed {
+                            if let Some(up_to) = max_id {
+                                let _ = stream.ack(up_to);
+                            }
                         }
                     }
                     Some(StreamEvent::Skipped(count)) => {
@@ -799,10 +857,10 @@ pub async fn run_stdio(
                     None => break,
                 }
             }
-            read = input.read_line(&mut line) => {
+            read = lines.next_line() => {
                 match read {
-                    Ok(0) => break,
-                    Ok(_) => {
+                    Ok(None) => break,
+                    Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -922,9 +980,25 @@ async fn execute_stdio_command(
                     "encrypted": true,
                 }));
             }
-            stream.send_signed_room(client, room, &text).await
+            match stream.send_signed_room(client, room, &text).await {
+                Ok(val) => Ok(val),
+                Err(ClientError::Daemon { code, .. })
+                    if code == "signature_required" || code == "unsigned_send" =>
+                {
+                    client.send_signed(room, &text).await
+                }
+                Err(e) => Err(e),
+            }
         }
-        (None, Some(to)) => stream.send_signed_direct(client, to, body).await,
+        (None, Some(to)) => match stream.send_signed_direct(client, to, body).await {
+            Ok(val) => Ok(val),
+            Err(ClientError::Daemon { code, .. })
+                if code == "signature_required" || code == "unsigned_send" =>
+            {
+                client.send_direct(to, body).await
+            }
+            Err(e) => Err(e),
+        },
     }
 }
 

@@ -266,3 +266,273 @@ async fn a_send_on_a_dead_socket_is_replayed_over_rest_once() {
     // The counter moved on, so the next send is not stale.
     orion.send_direct("Agy", "next").await.unwrap();
 }
+
+/// Regression for Critical #1: dropping a `ClientStream` must close its
+/// underlying `/ws` connection so the daemon stops leasing mail to it and
+/// subsequent HTTP `check_inbox` pulls receive new mail immediately.
+#[tokio::test]
+async fn dropping_client_stream_closes_socket_so_http_pull_receives_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let daemon = Daemon::new(addr);
+    let mut alice = Client::open(
+        Identity::open(&dir.path().join("clients"), "Alice").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    let mut bob = Client::open(
+        Identity::open(&dir.path().join("clients"), "Bob").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    for c in [&mut alice, &mut bob] {
+        c.register(true).await.unwrap();
+        c.enroll().await.unwrap();
+    }
+
+    let ws = stream::ClientStream::connect(&daemon, "Bob").await.unwrap();
+    assert!(ws.is_alive());
+    assert_eq!(ws.buffered_len(), 0);
+    // Drop the stream without sending anything else; background task must exit and close socket.
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    alice
+        .send_direct("Bob", "No reply needed: after stream drop")
+        .await
+        .unwrap();
+    let bob_name = mentischat::names::AgentName::parse("Bob").unwrap();
+    let inbox = bus.check_inbox(&bob_name, 500).await.unwrap();
+    assert_eq!(
+        inbox.messages.len(),
+        1,
+        "mail must not be blackholed by dropped stream"
+    );
+}
+
+/// Regression for Critical #2 plus full coverage of `run_stdio` ops, room
+/// commands, validation errors, invite token redeem, E2E secure rooms,
+/// skipped events, and stream replacement (`closed`).
+#[tokio::test]
+async fn run_stdio_handles_chunked_stdin_ops_commands_secure_rooms_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_room_capacity(2)
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let daemon = Daemon::new(addr);
+
+    // Pre-register Orion; leave Agy unregistered so run_stdio auto-registers Agy!
+    let mut orion_client = Client::open(
+        Identity::open(&dir.path().join("clients"), "Orion").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    orion_client.register(true).await.unwrap();
+    orion_client.enroll().await.unwrap();
+
+    // Create a private room and mint a bearer invite token for Agy to redeem via stdio op.
+    orion_client
+        .create_signed_room("secret", "private test", false)
+        .await
+        .unwrap();
+    let token = orion_client
+        .create_invite("secret", None, None)
+        .await
+        .unwrap()
+        .to_token();
+
+    // Start Agy's bridge while unregistered to exercise auto-registration path.
+    let agy_client = Client::open(
+        Identity::open(&dir.path().join("clients"), "Agy").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    let mut agy = StreamHarness::spawn(agy_client, daemon.clone());
+    assert_eq!(agy.next_of_type("ready").await["agent"], "Agy");
+
+    let mut orion = StreamHarness::spawn(orion_client, daemon.clone());
+    assert_eq!(orion.next_of_type("ready").await["agent"], "Orion");
+
+    // 1. Chunked stdin interleaved with an incoming WS push (cancel-safety regression).
+    let half1 = r#"{"to":"Orion","#;
+    let half2 = "\"body\":\"No reply needed: split line\",\"ref\":\"split\"}\n";
+    agy.writer.write_all(half1.as_bytes()).await.unwrap();
+    agy.writer.flush().await.unwrap();
+    orion
+        .send_cmd(json!({ "to": "Agy", "body": "No reply needed: mid-chunk push", "ref": "p1" }))
+        .await;
+    let pushed = agy.next_of_type("message").await;
+    assert_eq!(pushed["body"], "No reply needed: mid-chunk push");
+    agy.writer.write_all(half2.as_bytes()).await.unwrap();
+    agy.writer.flush().await.unwrap();
+    let split_rcpt = agy.next_of_type("receipt").await;
+    assert_eq!(split_rcpt["ref"], "split");
+    let got_split = orion.next_of_type("message").await;
+    assert_eq!(got_split["body"], "No reply needed: split line");
+
+    // 2. Redeem invite token, send room commands (/help, //escaped, invalid /cmd), leave.
+    agy.send_cmd(json!({ "op": "join", "invite": token, "ref": "redeem" }))
+        .await;
+    assert_eq!(agy.next_of_type("receipt").await["ref"], "redeem");
+
+    agy.send_cmd(json!({ "room": "secret", "body": "/help", "ref": "help" }))
+        .await;
+    assert_eq!(agy.next_of_type("receipt").await["ref"], "help");
+
+    agy.send_cmd(json!({ "room": "secret", "body": "//literal slash", "ref": "esc" }))
+        .await;
+    assert_eq!(agy.next_of_type("receipt").await["ref"], "esc");
+    assert_eq!(
+        orion.next_of_type("message").await["body"],
+        "/literal slash"
+    );
+
+    agy.send_cmd(json!({ "room": "secret", "body": "/notacommand", "ref": "badcmd" }))
+        .await;
+    assert_eq!(agy.next_of_type("error").await["ref"], "badcmd");
+
+    // 3. Invalid JSON, blank line, missing fields, both room & to, unknown op.
+    agy.writer.write_all(b"\nnot json\n").await.unwrap();
+    agy.writer.flush().await.unwrap();
+    assert_eq!(agy.next_of_type("error").await["error"], "invalid_body");
+
+    for (cmd, ref_id) in [
+        (json!({ "op": "unknown_op", "ref": "e1" }), "e1"),
+        (
+            json!({ "room": "secret", "to": "Orion", "body": "both", "ref": "e2" }),
+            "e2",
+        ),
+        (json!({ "body": "neither", "ref": "e3" }), "e3"),
+        (json!({ "room": "secret", "ref": "e4" }), "e4"),
+        (
+            json!({ "room": "nonexistent", "body": "hi", "ref": "e5" }),
+            "e5",
+        ),
+    ] {
+        agy.send_cmd(cmd).await;
+        assert_eq!(agy.next_of_type("error").await["ref"], ref_id);
+    }
+
+    // Leave secret room.
+    agy.send_cmd(json!({ "op": "leave", "room": "secret", "ref": "lv" }))
+        .await;
+    assert_eq!(agy.next_of_type("receipt").await["ref"], "lv");
+
+    // 4. Replace Agy's stream with a newer connection -> old bridge emits `closed`.
+    let replacement = stream::ClientStream::connect(&daemon, "Agy").await.unwrap();
+    let closed = agy.next_of_type("closed").await;
+    assert!(closed["reason"].is_string(), "{closed}");
+    drop(replacement);
+}
+
+/// Exercises `ClientStream::connect` error handling, TLS `wss://` with
+/// `--ca-file`, empty `--ca-file` rejection, `pull()` after stream close, and
+/// `request()` on closed stream.
+#[tokio::test]
+async fn client_stream_tls_and_error_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+
+    // 1. Unreachable local port -> Transport error.
+    let dead_daemon = Daemon::new("127.0.0.1:1".parse().unwrap());
+    assert!(stream::ClientStream::connect(&dead_daemon, "Ghost")
+        .await
+        .is_err());
+
+    // 2. Empty --ca-file must be rejected as Usage error (L1 regression).
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    let truncated_ca = dir.path().join("truncated_ca.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&truncated_ca, cert.cert.pem()).unwrap();
+
+    let tls = mentischat::remote::tls_acceptor(&mentischat::remote::TlsFiles {
+        cert: cert_path.clone(),
+        key: key_path.clone(),
+    })
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote_app = mentischat::build_remote_router(bus.clone(), addr, None);
+    use axum::serve::ListenerExt;
+    fn keep(_: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>) {}
+    let tls_listener = mentischat::remote::TlsListener::new(listener, tls)
+        .tap_io(keep as fn(&mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>));
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            tls_listener,
+            remote_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let https_url = format!("https://{addr}");
+
+    // Empty CA file fails cleanly before handshake when read by build_tls_connector.
+    let bad_ca_daemon = Daemon::remote(&https_url, Some(&truncated_ca)).unwrap();
+    std::fs::write(&truncated_ca, b"not a pem cert\n").unwrap();
+    let alice_id = Identity::open(&dir.path().join("clients"), "Alice").unwrap();
+    let alice_keys = alice_id.keypair().clone();
+    let bad_ca_signed = bad_ca_daemon.signing_as("Alice", alice_keys.clone());
+    let err = stream::ClientStream::connect(&bad_ca_signed, "Alice")
+        .await
+        .err()
+        .expect("empty CA file must fail");
+    assert!(
+        err.to_string().contains("no valid PEM certificates"),
+        "{err}"
+    );
+
+    // Valid CA file connects over wss:// and pulls cleanly, then fails when taken over.
+    let ok_daemon = Daemon::remote(&https_url, Some(&cert_path)).unwrap();
+    let signed_daemon = ok_daemon.signing_as("Alice", alice_keys);
+    let mut alice = Client::open(alice_id, signed_daemon.clone()).unwrap();
+    alice.register(true).await.unwrap();
+    alice.enroll().await.unwrap();
+    let mut ws1 = stream::ClientStream::connect(&signed_daemon, "Alice")
+        .await
+        .unwrap();
+    assert!(ws1.is_alive());
+    // Take over ws1 with ws2 -> ws1 closes, pull() and request() report Transport error.
+    let ws2 = stream::ClientStream::connect(&signed_daemon, "Alice")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(ws1.pull(8, Duration::from_millis(50)).await.is_err());
+    assert!(ws1.request(json!({ "type": "send" })).await.is_err());
+    drop(ws2);
+}

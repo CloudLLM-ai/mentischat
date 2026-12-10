@@ -788,3 +788,55 @@ async fn signed_direct_room_ops_and_100_msg_ping_pong_run_over_ws_sub_second() {
         "100 signed room ping-pongs over /ws took {elapsed:?} (budget {budget:?})"
     );
 }
+
+/// While mail keeps flowing, the server still reads the peer's frames: a
+/// send made mid-flow is answered, and a peer that drops mid-flow ends the
+/// stream (so the agent can open another).
+#[tokio::test]
+async fn frames_are_read_between_pushes_while_mail_flows() {
+    let s = server().await;
+    let mut ws = connect(&s, "a").await;
+    let bus = s.bus.clone();
+    let room = RoomName::parse("flow").unwrap();
+    bus.create_room(&name("b"), &room, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("a"), &room).await.unwrap();
+    let flood = tokio::spawn(async move {
+        for i in 0..3000 {
+            bus.send_room(&name("b"), &room, format!("m{i}"))
+                .await
+                .unwrap();
+            if i % 50 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    say(
+        &mut ws,
+        json!({"type": "send", "ref": "mid", "to": "c", "body": "while flowing"}),
+    )
+    .await;
+    let mut received = false;
+    for _ in 0..200 {
+        let frame = next(&mut ws).await.expect("an open stream");
+        match frame["type"].as_str() {
+            Some("receipt") if frame["ref"] == "mid" => {
+                received = true;
+                break;
+            }
+            Some("messages") => {
+                let last = frame["messages"].as_array().unwrap().last().unwrap()["id"].clone();
+                say(&mut ws, json!({"type": "ack", "upTo": last})).await;
+            }
+            _ => {}
+        }
+    }
+    assert!(received, "the send was answered during the flow");
+    flood.await.unwrap();
+    // A peer that vanishes mid-flow frees the agent for a new stream.
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut again = connect(&s, "a").await;
+    assert!(next(&mut again).await.is_some());
+}

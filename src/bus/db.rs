@@ -131,6 +131,25 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
 ";
 
+/// Delete the database at `path` and its `-wal` and `-shm` sidecars, as an
+/// ephemeral run does at startup so an earlier persisted run leaves nothing
+/// behind. Missing files are fine.
+///
+/// # Errors
+///
+/// Any filesystem error other than a missing file.
+pub fn remove_store_files(path: &Path) -> io::Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        match fs::remove_file(std::path::PathBuf::from(os)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Errors returned when opening or reading the SQLite store.
 #[derive(Debug)]
 pub enum StoreError {

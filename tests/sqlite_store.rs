@@ -367,5 +367,11 @@ async fn a_store_that_fails_to_open_leaves_the_legacy_snapshot_in_place() {
     );
     std::fs::remove_dir(&db).unwrap();
     let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
-    assert!(bus.list_agents().await.unwrap().agents.iter().any(|a| a.name == "Alice"));
+    assert!(bus
+        .list_agents()
+        .await
+        .unwrap()
+        .agents
+        .iter()
+        .any(|a| a.name == "Alice"));
 }

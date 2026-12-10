@@ -59,8 +59,8 @@ mod traffic;
 
 pub use clock::{now_rfc3339, rfc3339};
 pub use db::{
-    AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket, StatsReport, StatsTotals,
-    StatsWindow, Store, StoreError, STORE_FILE,
+    remove_store_files, AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket,
+    StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use model::{

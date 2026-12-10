@@ -289,9 +289,17 @@ fn test_start_clears_what_a_crashed_run_left() {
     let mut ephemeral = command(dir.path());
     ephemeral.env("MENTISCHAT_PERSIST", "0");
     let fresh = Running::start(ephemeral);
-    fresh.wait_for_log("cleared mail and agents left by a previous run");
     let (_, body) = http(fresh.addr, "GET", "/agents", None);
     assert!(!body.contains("Ghost"), "{body}");
+    assert!(
+        !dir.path().join(mentischat::bus::STORE_FILE).exists(),
+        "an ephemeral start deletes the database an earlier run left"
+    );
+    assert_eq!(register(fresh.addr, "Fresh").0, 200);
+    assert!(
+        !dir.path().join(mentischat::bus::STORE_FILE).exists(),
+        "an ephemeral run never writes a database"
+    );
 }
 
 /// A legacy snapshot this build cannot read is refused under default

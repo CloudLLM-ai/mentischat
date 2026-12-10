@@ -44,7 +44,10 @@ async fn close_writes_a_private_snapshot_and_the_next_start_consumes_it() {
     );
     assert_eq!(bus.stats().await.unwrap(), stats(1, 0, 0));
     let bus = bus.with_memory_store().unwrap();
-    assert!(!file.exists(), "a store that holds the state replaces the file");
+    assert!(
+        !file.exists(),
+        "a store that holds the state replaces the file"
+    );
     assert_eq!(bus.stats().await.unwrap(), stats(1, 0, 0));
 }
 

@@ -269,11 +269,23 @@ async fn run_daemon() -> ExitCode {
         }
     };
 
-    // Durable rooms, clean-stop state and statistics live in SQLite (WAL mode).
+    // Durable rooms, clean-stop state and statistics live in SQLite (WAL
+    // mode). An ephemeral run (MENTISCHAT_PERSIST=0) writes nothing: it
+    // deletes what an earlier persisted run left and keeps its statistics in
+    // an in-memory database.
     let store_path = data_dir.join(mentischat::bus::STORE_FILE);
-    let bus = match bus.with_store(&store_path) {
+    let attached = if persist {
+        bus.with_store(&store_path)
+    } else {
+        mentischat::bus::remove_store_files(&store_path)
+            .map_err(mentischat::bus::StoreError::Io)
+            .and_then(|()| bus.with_memory_store())
+    };
+    let bus = match attached {
         Ok(bus) => {
-            tracing::info!(file = %store_path.display(), "sqlite store opened");
+            if persist {
+                tracing::info!(file = %store_path.display(), "sqlite store opened");
+            }
             Arc::new(bus)
         }
         Err(e) => {

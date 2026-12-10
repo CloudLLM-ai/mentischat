@@ -285,10 +285,16 @@ impl ClientStream {
                     let last = body.get("last").and_then(Value::as_u64).unwrap_or(0);
                     client.bump_counter(last);
                 }
-                // The socket died with the frame possibly delivered: replay
-                // the same signature over REST, never a freshly signed copy.
+                // The socket died with the frame possibly delivered, or an
+                // older (0.3) daemon ignored `counter`/`signature` on `/ws`
+                // `send`: replay the exact same signature over signed REST.
                 Err(ClientError::Transport(_)) => {
-                    return client.replay_room_send(room, text, (counter, &sig)).await
+                    return client.replay_room_send(room, text, (counter, &sig)).await;
+                }
+                Err(ClientError::Daemon { ref code, .. })
+                    if code == "signature_required" || code == "unsigned_send" =>
+                {
+                    return client.replay_room_send(room, text, (counter, &sig)).await;
                 }
                 other => return other,
             }
@@ -326,7 +332,12 @@ impl ClientStream {
                     client.bump_counter(last);
                 }
                 Err(ClientError::Transport(_)) => {
-                    return client.replay_direct(to, body, (counter, &sig)).await
+                    return client.replay_direct(to, body, (counter, &sig)).await;
+                }
+                Err(ClientError::Daemon { ref code, .. })
+                    if code == "signature_required" || code == "unsigned_send" =>
+                {
+                    return client.replay_direct(to, body, (counter, &sig)).await;
                 }
                 other => return other,
             }
@@ -980,25 +991,9 @@ async fn execute_stdio_command(
                     "encrypted": true,
                 }));
             }
-            match stream.send_signed_room(client, room, &text).await {
-                Ok(val) => Ok(val),
-                Err(ClientError::Daemon { code, .. })
-                    if code == "signature_required" || code == "unsigned_send" =>
-                {
-                    client.send_signed(room, &text).await
-                }
-                Err(e) => Err(e),
-            }
+            stream.send_signed_room(client, room, &text).await
         }
-        (None, Some(to)) => match stream.send_signed_direct(client, to, body).await {
-            Ok(val) => Ok(val),
-            Err(ClientError::Daemon { code, .. })
-                if code == "signature_required" || code == "unsigned_send" =>
-            {
-                client.send_direct(to, body).await
-            }
-            Err(e) => Err(e),
-        },
+        (None, Some(to)) => stream.send_signed_direct(client, to, body).await,
     }
 }
 

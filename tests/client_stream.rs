@@ -204,3 +204,65 @@ async fn client_stream_runs_signed_dm_and_100_msg_private_room_ping_pong_sub_sec
         "100 signed room ping-pongs via `client stream` took {elapsed:?} (budget {budget:?})"
     );
 }
+
+/// A send over a `/ws` socket that died is retried over REST with the same
+/// signature, so it is delivered once and the client's counter stays usable.
+#[tokio::test]
+async fn a_send_on_a_dead_socket_is_replayed_over_rest_once() {
+    use mentischat::client::ClientStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let daemon = Daemon::new(addr);
+    let clients_dir = dir.path().join("clients");
+    let mut orion = Client::open(
+        Identity::open(&clients_dir, "Orion").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    let mut agy =
+        Client::open(Identity::open(&clients_dir, "Agy").unwrap(), daemon.clone()).unwrap();
+    orion.register(false).await.unwrap();
+    orion.enroll().await.unwrap();
+    agy.register(false).await.unwrap();
+    agy.enroll().await.unwrap();
+
+    let mut stream = ClientStream::connect(&daemon, "Orion").await.unwrap();
+    // A second stream for the same agent replaces (and closes) the first.
+    let _replacement = ClientStream::connect(&daemon, "Orion").await.unwrap();
+    for _ in 0..100 {
+        if !stream.is_alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!stream.is_alive(), "the socket is closed");
+
+    stream
+        .send_signed_direct(&mut orion, "Agy", "after the drop")
+        .await
+        .unwrap();
+    let page = bus
+        .check_inbox(&mentischat::names::AgentName::parse("Agy").unwrap(), 0)
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 1, "delivered exactly once");
+    assert!(page.messages[0].body.ends_with("after the drop"));
+    // The counter moved on, so the next send is not stale.
+    orion.send_direct("Agy", "next").await.unwrap();
+}

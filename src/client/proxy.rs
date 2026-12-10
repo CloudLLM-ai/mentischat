@@ -732,10 +732,15 @@ async fn send_to_room_ws(
                 .await
             {
                 Ok(val) => return Ok(val),
-                Err(ClientError::Transport(_)) => {
-                    bound.stream = None;
+                // The frame may have landed before the socket died; the
+                // stream already retried it over REST with the same
+                // signature, so a new send here could deliver it twice.
+                Err(e) => {
+                    if matches!(e, ClientError::Transport(_)) {
+                        bound.stream = None;
+                    }
+                    return Err(e);
                 }
-                Err(other) => return Err(other),
             }
         }
     }
@@ -749,10 +754,15 @@ async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, Client
         if let Some(stream) = bound.stream.as_mut() {
             match stream.send_signed_direct(&mut bound.client, to, body).await {
                 Ok(val) => return Ok(val),
-                Err(ClientError::Transport(_)) => {
-                    bound.stream = None;
+                // The frame may have landed before the socket died; the
+                // stream already retried it over REST with the same
+                // signature, so a new send here could deliver it twice.
+                Err(e) => {
+                    if matches!(e, ClientError::Transport(_)) {
+                        bound.stream = None;
+                    }
+                    return Err(e);
                 }
-                Err(other) => return Err(other),
             }
         }
     }

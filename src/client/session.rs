@@ -1048,6 +1048,39 @@ impl Client {
         (counter, sig.to_hex())
     }
 
+    /// Post a direct message already signed at `counter` over REST: the
+    /// retry of a `/ws` send whose outcome is unknown. The daemon accepts a
+    /// counter once, so a send that did land answers `stale_counter` and is
+    /// reported as delivered instead of being delivered twice.
+    pub(crate) async fn replay_direct(
+        &mut self,
+        to: &str,
+        body: &str,
+        (counter, signature): (u64, &str),
+    ) -> Result<Value, ClientError> {
+        let request = json!({
+            "from": self.agent(), "to": to, "body": body,
+            "counter": counter, "signature": signature,
+        });
+        let sent = self.daemon.call("POST", "/messages", Some(&request)).await;
+        already_delivered(sent)
+    }
+
+    /// Like [`replay_direct`](Self::replay_direct) for a signed room message.
+    pub(crate) async fn replay_room_send(
+        &mut self,
+        room: &str,
+        text: &str,
+        (counter, signature): (u64, &str),
+    ) -> Result<Value, ClientError> {
+        let body = json!({
+            "op": "send", "agent": self.agent(), "room": room, "body": text,
+            "counter": counter, "signature": signature,
+        });
+        let sent = self.daemon.call("POST", "/signed/ops", Some(&body)).await;
+        already_delivered(sent)
+    }
+
     /// Send `body` to the agent `to` as a signed direct message.
     ///
     /// # Errors
@@ -1848,4 +1881,14 @@ fn admins(info: &Value) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+}
+
+/// A replayed send answering `stale_counter` means the first attempt landed.
+fn already_delivered(sent: Result<Value, ClientError>) -> Result<Value, ClientError> {
+    match sent {
+        Err(ClientError::Daemon { code, .. }) if code == "stale_counter" => {
+            Ok(json!({"delivered": true, "note": "sent before the stream dropped"}))
+        }
+        other => other,
+    }
 }

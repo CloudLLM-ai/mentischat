@@ -275,6 +275,11 @@ impl ClientStream {
                     let last = body.get("last").and_then(Value::as_u64).unwrap_or(0);
                     client.bump_counter(last);
                 }
+                // The socket died with the frame possibly delivered: replay
+                // the same signature over REST, never a freshly signed copy.
+                Err(ClientError::Transport(_)) => {
+                    return client.replay_room_send(room, text, (counter, &sig)).await
+                }
                 other => return other,
             }
         }
@@ -309,6 +314,9 @@ impl ClientStream {
                 {
                     let last = body.get("last").and_then(Value::as_u64).unwrap_or(0);
                     client.bump_counter(last);
+                }
+                Err(ClientError::Transport(_)) => {
+                    return client.replay_direct(to, body, (counter, &sig)).await
                 }
                 other => return other,
             }

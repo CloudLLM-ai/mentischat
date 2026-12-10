@@ -1037,3 +1037,28 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
     let status = daemon.terminate();
     assert!(status.success(), "clean shutdown after restart: {status:?}");
 }
+
+/// A file the daemon cannot open at startup stops it with a reason that
+/// names the file, instead of starting half-working: the SQLite store, the
+/// key registry, and a bad `MENTISCHAT_UNSIGNED`.
+#[test]
+fn test_unopenable_state_files_refuse_to_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(mentischat::bus::STORE_FILE)).unwrap();
+    let (code, stderr) = run_to_exit(command(dir.path()));
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("store"), "{stderr}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(mentischat::bus::KEY_REGISTRY_FILE)).unwrap();
+    let (code, stderr) = run_to_exit(command(dir.path()));
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("key registry"), "{stderr}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_UNSIGNED", "maybe");
+    let (code, stderr) = run_to_exit(cmd);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("MENTISCHAT_UNSIGNED must be 0 or 1"), "{stderr}");
+}

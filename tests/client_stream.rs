@@ -700,3 +700,78 @@ async fn stream_covers_secure_rooms_ops_skipped_pull_and_stale_counter() {
         .await;
     assert_eq!(bob_io.next_of_type("receipt").await["ref"], "op_join");
 }
+
+/// Covers dead-socket room send REST replay (`Client::replay_room_send`),
+/// `Client::send_direct` `stale_counter` retry, and `cli::parse` invalid room
+/// rejection.
+#[tokio::test]
+async fn room_dead_socket_replay_and_cli_parse_errors() {
+    use mentischat::client::cli::parse;
+    use mentischat::client::ClientStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let daemon = Daemon::new(addr);
+    let clients = dir.path().join("clients");
+
+    // 1. Dead-socket room send replays once over REST (`replay_room_send`).
+    let mut alice =
+        Client::open(Identity::open(&clients, "Alice").unwrap(), daemon.clone()).unwrap();
+    let mut bob = Client::open(Identity::open(&clients, "Bob").unwrap(), daemon.clone()).unwrap();
+    for c in [&mut alice, &mut bob] {
+        c.register(true).await.unwrap();
+        c.enroll().await.unwrap();
+    }
+    alice
+        .create_signed_room("desk", "work", true)
+        .await
+        .unwrap();
+    bob.join_signed("desk").await.unwrap();
+    let mut ws = ClientStream::connect(&daemon, "Alice").await.unwrap();
+    let _takeover = ClientStream::connect(&daemon, "Alice").await.unwrap();
+    for _ in 0..50 {
+        if !ws.is_alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ws.send_signed_room(&mut alice, "desk", "replayed room msg")
+        .await
+        .unwrap();
+    let page = bus
+        .check_inbox(&mentischat::names::AgentName::parse("Bob").unwrap(), 0)
+        .await
+        .unwrap();
+    assert!(page
+        .messages
+        .iter()
+        .any(|m| m.body.ends_with("replayed room msg")));
+
+    // 2. Exercise send_direct stale_counter retry via a second Client behind the server counter.
+    let mut alice_stale =
+        Client::open(Identity::open(&clients, "Alice").unwrap(), daemon.clone()).unwrap();
+    alice.send_direct("Bob", "bump 1").await.unwrap();
+    alice.send_direct("Bob", "bump 2").await.unwrap();
+    alice_stale.send_direct("Bob", "after stale").await.unwrap();
+
+    // 3. cli::parse invalid room name error.
+    let bad_room: Vec<String> = ["room", "list", "bad room!", "--agent", "Alice"]
+        .map(String::from)
+        .to_vec();
+    assert!(parse(&bad_room).is_err());
+}

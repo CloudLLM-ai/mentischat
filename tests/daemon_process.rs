@@ -1065,3 +1065,84 @@ fn test_unopenable_state_files_refuse_to_start() {
         "{stderr}"
     );
 }
+
+#[test]
+fn daemon_reports_startup_errors_and_discards_corrupt_snapshot_when_ephemeral() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Invalid MENTISCHAT_OPERATOR exits with code 2.
+    let mut bad_op = command(&dir.path().join("bad_op"));
+    bad_op.env("MENTISCHAT_OPERATOR", "invalid name!");
+    let (code, err) = run_to_exit(bad_op);
+    assert_eq!(code, Some(2), "{err}");
+
+    // 2. Corrupt legacy snapshot.json under MENTISCHAT_PERSIST=0 is discarded and daemon starts cleanly.
+    let eph_dir = dir.path().join("eph_corrupt");
+    std::fs::create_dir_all(&eph_dir).unwrap();
+    std::fs::write(eph_dir.join("snapshot.json"), b"{corrupt json").unwrap();
+    let mut cmd = command(&eph_dir);
+    cmd.env("MENTISCHAT_PERSIST", "0");
+    let daemon = Running::start(cmd);
+    let addr = daemon.addr.to_string();
+
+    // 3. Client CLI subcommands: key import, --harness missing key, failed key rotate, and stream EOF.
+    use std::os::unix::fs::PermissionsExt;
+    let keys = tempfile::tempdir().unwrap();
+    let seed_path = dir.path().join("seed.bin");
+    std::fs::write(&seed_path, format!("{}\n", "2a".repeat(32))).unwrap();
+    std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (code, out, err) = run_client(
+        keys.path(),
+        &[
+            "key",
+            "import",
+            "--agent",
+            "Imported",
+            "--seed-file",
+            seed_path.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(code, Some(0), "out={out} err={err}");
+    assert!(out.contains("imported:"), "{out}");
+
+    // Missing harness key shows `--harness claude`.
+    let (code, _, err) = run_client(
+        keys.path(),
+        &[
+            "notify-url",
+            "--agent",
+            "NoSuch",
+            "--harness",
+            "claude",
+            "--addr",
+            &addr,
+        ],
+        "",
+    );
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--harness claude"), "{err}");
+
+    // Failed rotation against a closed loopback port abandons staged rotation cleanly.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap().to_string();
+    drop(dead_listener);
+    let (code, _, _) = run_client(
+        keys.path(),
+        &["key", "rotate", "--agent", "Imported", "--addr", &dead_addr],
+        "",
+    );
+    assert_eq!(code, Some(1));
+
+    // `mentischat client stream` connects, prints `ready`, and exits cleanly on stdin EOF.
+    let (code, out, err) = run_client(
+        keys.path(),
+        &["stream", "--agent", "Streamer", "--addr", &addr],
+        "",
+    );
+    assert_eq!(code, Some(0), "out={out} err={err}");
+    assert!(out.contains("\"type\":\"ready\""), "{out}");
+
+    let status = daemon.terminate();
+    assert!(status.success(), "{status:?}");
+}

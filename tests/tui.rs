@@ -2684,3 +2684,152 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
     dash.on_key(KeyCode::Char('1'), none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 }
+
+#[tokio::test]
+async fn tui_covers_empty_stats_header_clicks_env_reset_and_public_room_non_member() {
+    use mentischat::bus::{StatsReport, StatsTotals};
+
+    // 1. execute_room_action: operator NOT a member of a public signed room hits NotAMember rewrite.
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    let agy_kp = Keypair::from_seed([9; 32]);
+    let agy_name = AgentName::parse("Agy").unwrap();
+    bus.register(&agy_name).await.unwrap();
+    let payload = register_key_payload("Agy", &agy_kp.public());
+    bus.register_key(&agy_name, agy_kp.public(), &agy_kp.sign(&payload))
+        .await
+        .unwrap();
+    let create_op = SignedOp::Create {
+        description: String::new(),
+        public: true,
+    };
+    let sig = agy_kp.sign(&create_op.payload("open", "Agy", 1));
+    bus.signed_op(SignedRequest {
+        agent: agy_name,
+        room: RoomName::parse("open").unwrap(),
+        counter: 1,
+        signature: sig,
+        op: create_op,
+    })
+    .await
+    .unwrap();
+    let err = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::KickPeer {
+            room: "open".into(),
+            agent: "Agy".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("is not an admin of #open"), "{err}");
+
+    // 2. Stats tab with empty timeline, top_rooms, top_agents, recent_events, and in-memory mode.
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let quit = Arc::new(Notify::new());
+    cfg.attach_daemon(quit, "127.0.0.1:9480".parse().unwrap());
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+            data_path: "/tmp/mentischat".into(),
+        },
+        cfg.clone(),
+    );
+    dash.set_main_tab(MainTab::Stats);
+    dash.update_stats(StatsReport {
+        window: "all".into(),
+        persistent: false,
+        daemon_starts: 1,
+        db_bytes: 0,
+        totals: StatsTotals::default(),
+        timeline: Vec::new(),
+        top_rooms: Vec::new(),
+        top_agents: Vec::new(),
+        recent_events: Vec::new(),
+    });
+    let empty_stats = rendered(&mut dash, 120, 36);
+    assert!(
+        empty_stats.contains("in-memory") || empty_stats.contains("Latency"),
+        "{empty_stats}"
+    );
+
+    // 3. Click tab headers (Logs, Rooms, Stats) and room header action buttons ([+Invite], [Token], [Revoke], [Del]).
+    let none = KeyModifiers::NONE;
+    let buf = painted(&mut dash, 120, 36);
+    let (rx, ry) = find(&buf, "Rooms (0)");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), rx + 1, ry);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    let (lx, ly) = find(&buf, "Logs");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), lx + 1, ly);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+    let (sx, sy) = find(&buf, "Stats");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), sx + 1, sy);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+
+    dash.set_main_tab(MainTab::Rooms);
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Down, none); // #secret
+    for btn in ["[+Invite]", "[Token]", "[Revoke]", "[Del]"] {
+        let cur = painted(&mut dash, 120, 36);
+        let (x, y) = find(&cur, btn);
+        dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x + 1, y);
+        dash.on_key(KeyCode::Esc, none);
+    }
+
+    // 4. Env panel: reset with 'd'/Backspace, Ctrl-C in editor, PageUp/PageDown/Home/End on Agents & Env, 'R' restart.
+    dash.on_key(KeyCode::Char('e'), none);
+    dash.on_key(KeyCode::PageDown, none);
+    dash.on_key(KeyCode::End, none);
+    dash.on_key(KeyCode::PageUp, none);
+    dash.on_key(KeyCode::Home, none);
+    dash.on_key(KeyCode::Char(' '), none); // change row 0
+    dash.on_key(KeyCode::Char('d'), none); // reset row 0 to default
+    dash.on_key(KeyCode::Enter, none); // open editor
+    assert!(dash.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    dash.on_key(KeyCode::Esc, none);
+    // Stage a restart-required change (MENTISCHAT_OPERATOR) and trigger 'R'.
+    let op_idx = EnvKey::ALL
+        .iter()
+        .position(|k| *k == EnvKey::Operator)
+        .unwrap();
+    for _ in 0..op_idx {
+        dash.on_key(KeyCode::Down, none);
+    }
+    dash.on_key(KeyCode::Enter, none);
+    for ch in "ops2".chars() {
+        dash.on_key(KeyCode::Char(ch), none);
+    }
+    dash.on_key(KeyCode::Enter, none);
+    assert!(cfg.needs_restart());
+    assert!(dash.on_key(KeyCode::Char('R'), KeyModifiers::SHIFT));
+
+    // Agents panel scrolling keys.
+    dash.update(
+        Vec::new(),
+        overview(
+            1,
+            (0..20)
+                .map(|i| agent(&format!("agent-{i}"), i, 0))
+                .collect(),
+        ),
+    );
+    dash.on_key(KeyCode::Char('e'), none); // hide env
+    dash.on_key(KeyCode::Tab, none); // focus Agents (on Logs tab)
+    dash.set_main_tab(MainTab::Logs);
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::PageDown, none);
+    dash.on_key(KeyCode::End, none);
+    dash.on_key(KeyCode::PageUp, none);
+    dash.on_key(KeyCode::Home, none);
+}

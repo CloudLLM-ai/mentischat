@@ -167,6 +167,9 @@ pub struct Bus {
     store: Option<db::Store>,
     /// Low-overhead hot-path telemetry buffer flushed to [`store`](Self::store).
     telemetry: db::Telemetry,
+    /// Whether the state came from `snapshot.json`, which is deleted only
+    /// once a store holds it (or a later close rewrites it).
+    legacy_snapshot: bool,
 }
 
 impl Bus {
@@ -195,9 +198,12 @@ impl Bus {
     /// Like [`new`](Self::new), expiring read mail and idle agents and
     /// holding released names per `retention`.
     pub fn with_retention(data_dir: &Path, retention: Retention) -> Result<Self, SnapshotError> {
-        let state = snapshot::restore(data_dir)?.unwrap_or_else(State::new);
+        let restored = snapshot::restore(data_dir)?;
+        let legacy_snapshot = restored.is_some();
+        let state = restored.unwrap_or_else(State::new);
         Ok(Self {
             state,
+            legacy_snapshot,
             retention: RwLock::new(retention),
             retention_changed: Notify::new(),
             data_dir: data_dir.to_path_buf(),
@@ -254,6 +260,14 @@ impl Bus {
             self.state.require_signatures = require_signatures;
             self.state.room_capacity = room_capacity;
             self.state.byte_budget = byte_budget;
+        }
+        if self.legacy_snapshot {
+            // Write the whole legacy state (unread mail included) into the
+            // store before the file goes: a crash after this keeps it all.
+            store.save_full_snapshot(&snapshot::capture(&self.state), now)?;
+            snapshot::remove_snapshot(&self.data_dir)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+            self.legacy_snapshot = false;
         }
         self.store = Some(store);
         self.telemetry

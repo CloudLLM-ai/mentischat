@@ -38,7 +38,13 @@ async fn close_writes_a_private_snapshot_and_the_next_start_consumes_it() {
     assert_eq!(mode(&file), 0o600);
 
     let bus = Bus::new(&data).unwrap();
-    assert!(!file.exists(), "a snapshot is read once, then deleted");
+    assert!(
+        file.exists(),
+        "a snapshot stays until a store holds it or a close rewrites it"
+    );
+    assert_eq!(bus.stats().await.unwrap(), stats(1, 0, 0));
+    let bus = bus.with_memory_store().unwrap();
+    assert!(!file.exists(), "a store that holds the state replaces the file");
     assert_eq!(bus.stats().await.unwrap(), stats(1, 0, 0));
 }
 

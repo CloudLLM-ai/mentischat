@@ -347,3 +347,25 @@ async fn stats_report_works_without_sqlite_store_in_memory() {
     assert_eq!(report.totals.msgs_sent, 1);
     assert_eq!(report.totals.direct_sent, 1);
 }
+
+#[tokio::test]
+async fn a_store_that_fails_to_open_leaves_the_legacy_snapshot_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("keep");
+    {
+        let legacy = Bus::new(&data).unwrap();
+        legacy.register(&name("Alice")).await.unwrap();
+        legacy.close().await;
+    }
+    // A directory where the database file should be makes the open fail.
+    let db = data.join(STORE_FILE);
+    std::fs::create_dir_all(&db).unwrap();
+    assert!(Bus::new(&data).unwrap().with_store(&db).is_err());
+    assert!(
+        data.join("snapshot.json").exists(),
+        "the legacy snapshot survives a failed store open"
+    );
+    std::fs::remove_dir(&db).unwrap();
+    let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+    assert!(bus.list_agents().await.unwrap().agents.iter().any(|a| a.name == "Alice"));
+}

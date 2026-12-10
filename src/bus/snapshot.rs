@@ -219,7 +219,8 @@ pub(super) fn restore(data_dir: &Path) -> Result<Option<State>, SnapshotError> {
         Err(e) => return Err(SnapshotError::Io(e)),
     };
     let snapshot = parse(&bytes)?;
-    remove_snapshot(data_dir)?;
+    // The file stays until the state it holds has a new home: removing it
+    // here would lose everything if the SQLite store then failed to open.
     Ok(Some(rebuild(snapshot)))
 }
 
@@ -942,6 +943,7 @@ impl Bus {
             traffic: super::traffic::Traffic::default(),
             store: None,
             telemetry: super::db::Telemetry::default(),
+            legacy_snapshot: false,
         })
     }
 

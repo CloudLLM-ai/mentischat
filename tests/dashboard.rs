@@ -1717,3 +1717,73 @@ async fn overview_exposes_model_and_harness_metadata() {
     assert_eq!(agy["harnessVersion"], "2.1.0");
     assert_eq!(agy["description"], "rust engineer");
 }
+
+/// A dashboard session reached through the remote listener (any peer that is
+/// not on this machine) cannot read or change the environment or restart the
+/// daemon, and the log view hides message previews while previews are off.
+#[tokio::test]
+async fn remote_sessions_get_no_env_or_restart_and_logs_follow_previews() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let mut logs = mentischat::tui::LogBuffer::new();
+    writeln!(logs, " INFO Vega -> Orion (id 7, 12 B) \"the secret text\"").unwrap();
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        logs: Some(logs),
+        config: Some(cfg),
+        ..Default::default()
+    };
+    let router = mentischat::dashboard::router(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([203, 0, 113, 9], 40000))));
+    let app = router;
+    let cookie = login(&app).await;
+
+    for path in ["/dashboard/api/env"] {
+        let r = send(&app, get(path, Some(&cookie))).await;
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert_eq!(r.json()["error"], "local_only");
+    }
+    for (path, body) in [
+        (
+            "/dashboard/api/env",
+            serde_json::json!({"key": "MENTISCHAT_PERSIST", "value": "0"}),
+        ),
+        ("/dashboard/api/restart", serde_json::json!({})),
+    ] {
+        let r = send(
+            &app,
+            post_json(path, Some(&cookie), body, Some(ORIGIN), true),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+    }
+
+    let lines = |r: &Reply| r.json()["lines"][0].as_str().unwrap().to_string();
+    let shown = send(&app, get("/dashboard/api/logs", Some(&cookie))).await;
+    assert!(lines(&shown).contains("the secret text"));
+    let off = send(
+        &app,
+        post_json(
+            "/dashboard/api/previews",
+            Some(&cookie),
+            serde_json::json!({"on": false}),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    let hidden = send(&app, get("/dashboard/api/logs", Some(&cookie))).await;
+    let line = lines(&hidden);
+    assert!(!line.contains("secret"), "{line}");
+    assert!(line.ends_with("12 B)"), "{line}");
+}

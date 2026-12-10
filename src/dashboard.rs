@@ -431,8 +431,16 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))
         .route("/stats", get(api_stats))
-        .route("/env", get(api_env).post(api_env_update))
-        .route("/restart", post(api_restart))
+        .route(
+            "/env",
+            get(api_env)
+                .post(api_env_update)
+                .route_layer(middleware::from_fn(loopback_only)),
+        )
+        .route(
+            "/restart",
+            post(api_restart).route_layer(middleware::from_fn(loopback_only)),
+        )
         .route("/previews", post(api_previews))
         .route("/sweep", post(api_sweep))
         .route("/pin", post(api_pin))
@@ -740,8 +748,42 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 /// `GET /dashboard/api/logs`: recent daemon log lines, newest first.
 async fn api_logs(State(ctx): State<Ctx>) -> Response {
     let mut lines = ctx.logs.lines();
+    if !ctx.previews_on() {
+        for line in &mut lines {
+            redact_preview(line);
+        }
+    }
     lines.reverse();
     Json(json!({ "lines": lines })).into_response()
+}
+
+/// Cut the message text a traffic line carries after its size (`(id 7, 12 B)
+/// "text"`), so hiding previews also hides them in the log view.
+fn redact_preview(line: &mut String) {
+    if let Some(start) = line.find("(id ") {
+        if let Some(end) = line[start..].find(") \"") {
+            line.truncate(start + end + 1);
+        }
+    }
+}
+
+/// Refuse a request that did not come from this machine: the environment
+/// and restart controls can switch off persistence or TLS, so a session
+/// reached through the remote listener must not hold them.
+async fn loopback_only(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if client_key(peer.ip()).is_loopback() {
+        next.run(req).await
+    } else {
+        refuse(
+            StatusCode::FORBIDDEN,
+            "local_only",
+            "the environment and restart controls are only available on this machine",
+        )
+    }
 }
 
 /// `GET /dashboard/api/stats?window=1h|24h|7d|all`: durable SQLite telemetry

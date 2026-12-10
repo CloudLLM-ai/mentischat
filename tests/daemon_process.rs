@@ -1060,5 +1060,8 @@ fn test_unopenable_state_files_refuse_to_start() {
     cmd.env("MENTISCHAT_UNSIGNED", "maybe");
     let (code, stderr) = run_to_exit(cmd);
     assert_eq!(code, Some(2));
-    assert!(stderr.contains("MENTISCHAT_UNSIGNED must be 0 or 1"), "{stderr}");
+    assert!(
+        stderr.contains("MENTISCHAT_UNSIGNED must be 0 or 1"),
+        "{stderr}"
+    );
 }

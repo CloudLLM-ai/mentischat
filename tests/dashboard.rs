@@ -1498,7 +1498,7 @@ async fn env_and_restart_endpoints_enforce_live_vs_restart_contract() {
         .json();
     assert_eq!(ov["dashboard"]["retention"]["readTtlSecs"], 1800);
 
-    // Secret PIN is masked in response and subsequent GET.
+    // The PIN is not settable here, and its value is never echoed.
     let r = send(
         &app,
         post_json(
@@ -1510,8 +1510,21 @@ async fn env_and_restart_endpoints_enforce_live_vs_restart_contract() {
         ),
     )
     .await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 403, "{}", r.body);
     assert!(!r.body.contains("my-secret-pin-99"));
+    // A restart-required variable is staged and reported pending.
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            json!({ "key": "MENTISCHAT_LISTEN_PORT", "value": "9491" }),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["entry"]["pendingRestart"], true);
     assert_eq!(r.json()["needsRestart"], true);
 
@@ -1786,4 +1799,40 @@ async fn remote_sessions_get_no_env_or_restart_and_logs_follow_previews() {
     let line = lines(&hidden);
     assert!(!line.contains("secret"), "{line}");
     assert!(line.ends_with("12 B)"), "{line}");
+}
+
+/// The environment panel cannot set the dashboard PIN: that would skip the
+/// current-PIN check the PIN form makes.
+#[tokio::test]
+async fn the_env_panel_cannot_set_the_dashboard_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        config: Some(cfg),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&app).await;
+    let r = send(
+        &app,
+        post_json(
+            "/dashboard/api/env",
+            Some(&cookie),
+            serde_json::json!({"key": "MENTISCHAT_DASHBOARD_PIN", "value": "999999999999"}),
+            Some(ORIGIN),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.json()["error"], "pin_via_pin_form");
 }

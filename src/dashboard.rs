@@ -822,6 +822,15 @@ struct EnvUpdateBody {
 /// `POST /dashboard/api/env {"key", "value"?}`: validate and apply a live
 /// variable immediately, or stage a restart-required variable.
 async fn api_env_update(State(ctx): State<Ctx>, Json(body): Json<EnvUpdateBody>) -> Response {
+    // The PIN changes through `/pin`, which asks for the current one; setting
+    // it here would skip that check at the next restart.
+    if body.key.eq_ignore_ascii_case("MENTISCHAT_DASHBOARD_PIN") {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "pin_via_pin_form",
+            "change the PIN with the PIN form, which asks for the current one",
+        );
+    }
     match ctx.config.set_by_name(&body.key, body.value) {
         Ok(entry) => {
             let pending: Vec<String> = ctx

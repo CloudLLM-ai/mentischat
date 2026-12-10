@@ -430,6 +430,7 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))
+        .route("/stats", get(api_stats))
         .route("/env", get(api_env).post(api_env_update))
         .route("/restart", post(api_restart))
         .route("/previews", post(api_previews))
@@ -741,6 +742,14 @@ async fn api_logs(State(ctx): State<Ctx>) -> Response {
     let mut lines = ctx.logs.lines();
     lines.reverse();
     Json(json!({ "lines": lines })).into_response()
+}
+
+/// `GET /dashboard/api/stats?window=1h|24h|7d|all`: durable SQLite telemetry
+/// totals, latency histogram, minute timeline, top rooms, top agents and
+/// recent lifecycle audit events.
+async fn api_stats(State(ctx): State<Ctx>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let window = crate::bus::StatsWindow::parse(q.get("window").map(String::as_str));
+    Json(ctx.bus.stats_report(window)).into_response()
 }
 
 /// `GET /dashboard/api/env`: every `MENTISCHAT_*` environment variable with

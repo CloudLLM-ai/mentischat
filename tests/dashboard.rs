@@ -1614,3 +1614,69 @@ async fn env_and_restart_endpoints_enforce_live_vs_restart_contract() {
         .await
         .expect("shutdown notifier fires after restart response");
 }
+
+/// `GET /dashboard/api/stats` requires authentication and returns durable
+/// SQLite telemetry totals, latency histogram, timeline, top rooms/agents and
+/// audit events across `1h`, `24h`, `7d` and `all` windows.
+#[tokio::test]
+async fn stats_endpoint_returns_sqlite_telemetry_and_renders_stats_nav() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(mentischat::bus::STORE_FILE);
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_store(&db)
+            .unwrap(),
+    );
+    let app = router_over(&bus, dir.path(), Some("4242"));
+
+    // Unauthenticated request is rejected.
+    let unauth = send(&app, get("/dashboard/api/stats", None)).await;
+    assert_eq!(unauth.status, 401);
+
+    // Seed room + direct traffic.
+    bus.register(&common::name("Orion")).await.unwrap();
+    bus.register(&common::name("Agy")).await.unwrap();
+    bus.create_room(&common::name("Orion"), &common::room("ops"), true, None)
+        .await
+        .unwrap();
+    bus.invite(
+        &common::name("Orion"),
+        &common::room("ops"),
+        &common::name("Agy"),
+    )
+    .await
+    .unwrap();
+    bus.join_room(&common::name("Agy"), &common::room("ops"))
+        .await
+        .unwrap();
+    bus.send_room(&common::name("Orion"), &common::room("ops"), "hello".into())
+        .await
+        .unwrap();
+    bus.check_inbox(&common::name("Agy"), 0).await.unwrap();
+
+    let cookie = login(&app).await;
+    let page = send(&app, get("/dashboard", Some(&cookie))).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains("data-view=\"stats\""),
+        "Stats tab in nav"
+    );
+
+    for win in ["1h", "24h", "7d", "all"] {
+        let r = send(
+            &app,
+            get(&format!("/dashboard/api/stats?window={win}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status, 200, "window={win}: {}", r.body);
+        let j = r.json();
+        assert_eq!(j["window"], win);
+        assert_eq!(j["persistent"], true);
+        assert_eq!(j["totals"]["msgsSent"], 1);
+        assert_eq!(j["totals"]["roomSent"], 1);
+        assert_eq!(j["totals"]["msgsDelivered"], 1);
+        assert_eq!(j["topRooms"][0]["room"], "ops");
+        assert!(j["topAgents"].as_array().unwrap().len() >= 2);
+    }
+}

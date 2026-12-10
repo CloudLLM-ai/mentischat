@@ -194,6 +194,7 @@
   <a class="link" href="#mail" data-view="mail">Mail</a>
   <a class="link" href="#activity" data-view="activity">Activity</a>
   <a class="link" href="#logs" data-view="logs">Logs</a>
+  <a class="link" href="#stats" data-view="stats">Stats</a>
   <a class="link" href="#settings" data-view="settings">Settings</a>
   <span class="spacer"></span>
   <span id="restart-pill"></span>
@@ -262,6 +263,7 @@ const state = {
   chat: { room: null, messages: [], error: null },
   mail: { messages: [], error: null },
   logs: { lines: [], filter: '', level: 'all', paused: false, error: null },
+  stats: { window: '24h', data: null, error: null },
   env: null,
   envOpen: false,
   envDrafts: {},
@@ -324,7 +326,7 @@ function setNav() {
   document.querySelectorAll('nav a.link').forEach(a => a.classList.toggle('active', a.dataset.view === state.view));
 }
 
-const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'logs', 'settings'];
+const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'logs', 'stats', 'settings'];
 function route() {
   renderSeq++;
   const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
@@ -336,12 +338,14 @@ function route() {
   if (state.room) loadChat(true);
   if (state.view === 'mail') loadMail(true);
   if (state.view === 'logs') loadLogs();
+  if (state.view === 'stats') loadStats();
   if (state.view === 'settings' && state.envOpen) loadEnv();
 }
 
 function render() {
   if (state.view === 'activity') return renderActivity();
   if (state.view === 'logs') return renderLogs();
+  if (state.view === 'stats') return renderStats();
   if (!state.overview) { app.innerHTML = '<p class="muted">Loading…</p>'; return; }
   if (state.view === 'rooms') return state.room ? renderRoom() : renderRooms();
   if (state.view === 'mail') return renderMail();
@@ -805,6 +809,109 @@ async function loadLogs() {
   if (state.view === 'logs') drawLogs();
 }
 
+function fmtUs(us) {
+  if (!us) return '0 ms';
+  return us < 1000 ? `${us} µs` : `${(us / 1000).toFixed(1)} ms`;
+}
+
+function renderTimelineSvg(points) {
+  if (!points || !points.length) return '<p class="muted">No traffic buckets recorded in this window yet.</p>';
+  const w = 720, h = 110, pad = 6;
+  const maxY = Math.max(1, ...points.map(p => Math.max(p.msgsSent || 0, p.msgsDelivered || 0)));
+  const bw = Math.max(2, Math.floor((w - pad * 2) / points.length) - 1);
+  const bars = points.map((p, i) => {
+    const x = pad + Math.floor(i * ((w - pad * 2) / points.length));
+    const sh = Math.max(1, Math.round(((p.msgsSent || 0) / maxY) * (h - pad * 2)));
+    const y = h - pad - sh;
+    const tip = `${new Date(p.bucketMs).toLocaleTimeString()} · ${p.msgsSent} sent, ${p.msgsDelivered} delivered`;
+    return `<rect x="${x}" y="${y}" width="${bw}" height="${sh}" rx="1" fill="#3fb950"><title>${esc(tip)}</title></rect>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:110px;background:var(--bg);border:1px solid var(--border);border-radius:6px">${bars}</svg>`;
+}
+
+function renderStats() {
+  const s = state.stats;
+  const wins = ['1h', '24h', '7d', 'all'].map(w =>
+    `<button class="btn btn-sm${s.window === w ? ' btn-primary' : ''}" data-act="statswin" data-win="${w}">${w === 'all' ? 'All' : w}</button>`
+  ).join(' ');
+  const d = s.data;
+  if (s.error) {
+    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><div class="notice notice-err">✗ ${esc(s.error)}</div>`;
+    return;
+  }
+  if (!d) {
+    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><p class="muted">Loading statistics…</p>`;
+    return;
+  }
+  const t = d.totals;
+  const lat = t.latency || { samples: 0, avgUs: 0, maxUs: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, buckets: [0,0,0,0,0,0] };
+  const latLabels = ['<1ms', '1–5ms', '5–25ms', '25–100ms', '100–500ms', '≥500ms'];
+  const maxLat = Math.max(1, ...(lat.buckets || [0]));
+  const latRows = latLabels.map((lbl, i) => {
+    const c = (lat.buckets && lat.buckets[i]) || 0;
+    const pct = Math.round((c / maxLat) * 100);
+    return `<tr><td class="mono">${lbl}</td><td style="width:60%"><div style="background:var(--border);border-radius:4px;height:10px;overflow:hidden"><div style="background:var(--accent);height:10px;width:${pct}%"></div></div></td><td class="mono">${c}</td></tr>`;
+  }).join('');
+  const rooms = (d.topRooms || []).map(r => `
+    <tr>
+      <td><a href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">private</span>' : '<span class="badge badge-blue">public</span>'}</td>
+      <td class="mono">${r.msgsSent}</td>
+      <td class="mono">${r.msgsDelivered}</td>
+      <td class="mono">${bytes(r.bytesSent)}</td>
+      <td class="mono">${r.joins}/${r.invites}/${r.kicks}/${r.bans}</td>
+    </tr>`).join('');
+  const agents = (d.topAgents || []).map(a => `
+    <tr>
+      <td><strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</td>
+      <td class="mono">${a.msgsSent}</td>
+      <td class="mono">${a.msgsReceived}</td>
+      <td class="mono">${a.wsConnects}</td>
+      <td class="mono">${bytes(a.bytesSent)}</td>
+    </tr>`).join('');
+  const events = (d.recentEvents || []).slice(0, 25).map(ev => `
+    <tr>
+      <td class="mono muted">${esc(clock(new Date(ev.tsMs).toISOString()))}</td>
+      <td><span class="badge badge-gray">${esc(ev.kind)}</span></td>
+      <td>${ev.actor ? esc(ev.actor) : '<span class="muted">—</span>'}</td>
+      <td>${ev.room ? '#' + esc(ev.room) : '<span class="muted">—</span>'}</td>
+      <td class="muted">${ev.detail ? esc(ev.detail) : ''}</td>
+    </tr>`).join('');
+  app.innerHTML = `
+    <h1>Stats <span class="muted" style="font-size:.85rem;font-weight:400">${d.persistent ? `SQLite · ${bytes(d.dbBytes)} · ${d.daemonStarts} start(s)` : 'in-memory only'}</span></h1>
+    <div class="toolbar">${wins} <button class="btn btn-sm" data-act="statsrefresh">Refresh</button></div>
+    <div class="cards">
+      <div class="card"><div class="label">Messages sent</div><div class="val">${t.msgsSent}</div><div class="muted">${t.roomSent} room · ${t.directSent} direct</div></div>
+      <div class="card"><div class="label">Delivered</div><div class="val">${t.msgsDelivered}</div><div class="muted">${t.wsPushes} via /ws · ${t.wsConnects} connects</div></div>
+      <div class="card"><div class="label">Delivery latency</div><div class="val">${fmtUs(lat.avgUs)}</div><div class="muted">p50 ≤${lat.p50Ms}ms · p95 ≤${lat.p95Ms}ms · max ${fmtUs(lat.maxUs)}</div></div>
+      <div class="card"><div class="label">Traffic & rooms</div><div class="val">${bytes(t.bytesSent)}</div><div class="muted">peak ${t.peakMsgsPerMin}/min · +${t.roomsCreated} / -${t.roomsDeleted} rooms</div></div>
+    </div>
+    <div class="panel"><h2>Throughput (messages / minute)</h2>${renderTimelineSvg(d.timeline)}</div>
+    <div class="two-col">
+      <div class="panel"><h2>Top rooms</h2>
+        ${rooms ? `<table><thead><tr><th>Room</th><th>Sent</th><th>Delivered</th><th>Bytes</th><th>J/I/K/B</th></tr></thead><tbody>${rooms}</tbody></table>` : '<p class="muted">No room traffic recorded yet.</p>'}
+      </div>
+      <div class="panel"><h2>Top agents</h2>
+        ${agents ? `<table><thead><tr><th>Agent</th><th>Sent</th><th>Recv</th><th>WS</th><th>Bytes</th></tr></thead><tbody>${agents}</tbody></table>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+      </div>
+    </div>
+    <div class="two-col">
+      <div class="panel"><h2>Delivery latency histogram (${lat.samples} samples)</h2>
+        <table><tbody>${latRows}</tbody></table>
+      </div>
+      <div class="panel"><h2>Recent lifecycle events</h2>
+        ${events ? `<table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table>` : '<p class="muted">No events recorded yet.</p>'}
+      </div>
+    </div>`;
+}
+
+async function loadStats() {
+  try {
+    state.stats.data = await api('/stats?window=' + encodeURIComponent(state.stats.window));
+    state.stats.error = null;
+  } catch (e) { state.stats.error = e.message; }
+  if (state.view === 'stats') renderStats();
+}
+
 function envInputControl(entry) {
   const k = esc(entry.key);
   const draft = Object.prototype.hasOwnProperty.call(state.envDrafts, entry.key)
@@ -1057,6 +1164,12 @@ const ACTIONS = {
     applyEnvKey(key, input ? input.value : null);
   },
   envreset(el) { applyEnvKey(el.dataset.key, null); },
+  statswin(el) {
+    state.stats.window = el.dataset.win || '24h';
+    renderStats();
+    loadStats();
+  },
+  statsrefresh() { loadStats(); },
   async restart() {
     if (!window.confirm('Restart the mentischat daemon now with the staged environment changes?')) return;
     try {
@@ -1097,9 +1210,9 @@ async function refreshOverview(force) {
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
     updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
-    if (seq === renderSeq && state.view !== 'activity' && state.view !== 'mail' && state.view !== 'logs' && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
+    if (seq === renderSeq && state.view !== 'activity' && state.view !== 'mail' && state.view !== 'logs' && state.view !== 'stats' && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
   } catch (e) {
-    if (state.view !== 'activity' && state.view !== 'logs') app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
+    if (state.view !== 'activity' && state.view !== 'logs' && state.view !== 'stats') app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
 }
 
@@ -1125,6 +1238,7 @@ setInterval(() => {
   if (state.view === 'rooms' && state.room) loadChat(false);
   if (state.view === 'mail') loadMail(false);
   if (state.view === 'logs') loadLogs();
+  if (state.view === 'stats') loadStats();
 }, 2000);
 
 document.addEventListener('keydown', ev => {

@@ -3235,18 +3235,53 @@ impl Dashboard {
                 }
             }
             KeyCode::Tab => {
+                let in_rooms = self.main_tab == MainTab::Rooms && !self.rooms.is_empty();
+                if self.focus == Focus::Logs && in_rooms {
+                    // Step through the Rooms tab's panes before leaving it.
+                    match self.rooms_subfocus {
+                        RoomsSubFocus::List => {
+                            self.rooms_subfocus = RoomsSubFocus::Participants;
+                            return false;
+                        }
+                        RoomsSubFocus::Participants => {
+                            self.rooms_subfocus = RoomsSubFocus::Messages;
+                            return false;
+                        }
+                        RoomsSubFocus::Messages => {}
+                    }
+                }
                 self.focus = match (self.focus, self.show_env) {
                     (Focus::Logs, _) => Focus::Agents,
                     (Focus::Agents, true) => Focus::Env,
                     (Focus::Agents, false) | (Focus::Env, _) => Focus::Logs,
                 };
+                if self.focus == Focus::Logs && in_rooms {
+                    self.rooms_subfocus = RoomsSubFocus::List;
+                }
             }
             KeyCode::BackTab => {
+                let in_rooms = self.main_tab == MainTab::Rooms && !self.rooms.is_empty();
+                if self.focus == Focus::Logs && in_rooms {
+                    match self.rooms_subfocus {
+                        RoomsSubFocus::Messages => {
+                            self.rooms_subfocus = RoomsSubFocus::Participants;
+                            return false;
+                        }
+                        RoomsSubFocus::Participants => {
+                            self.rooms_subfocus = RoomsSubFocus::List;
+                            return false;
+                        }
+                        RoomsSubFocus::List => {}
+                    }
+                }
                 self.focus = match (self.focus, self.show_env) {
                     (Focus::Logs, true) => Focus::Env,
                     (Focus::Logs, false) | (Focus::Env, _) => Focus::Agents,
                     (Focus::Agents, _) => Focus::Logs,
                 };
+                if self.focus == Focus::Logs && in_rooms {
+                    self.rooms_subfocus = RoomsSubFocus::Messages;
+                }
             }
             KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Logs => {
                 match self.main_tab {

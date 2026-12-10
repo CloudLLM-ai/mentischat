@@ -1185,6 +1185,40 @@ fn sample_room_messages() -> Vec<OperatorRoomMessage> {
 /// opens a split chatroom viewer with public/private badges on the left and
 /// live messages on the right, using only terminal palette colors.
 #[test]
+fn tab_and_backtab_step_through_the_rooms_panes_before_leaving_the_tab() {
+    let mut dash = dashboard();
+    dash.update_rooms(sample_rooms(), None);
+    dash.set_main_tab(MainTab::Rooms);
+    let none = KeyModifiers::NONE;
+    let participants_focused = |dash: &mut Dashboard| {
+        let buf = painted(dash, 120, 34);
+        let (x, y) = find(&buf, "Participants (");
+        buf[(x + 2, y)].fg == Color::Yellow
+    };
+
+    assert!(!participants_focused(&mut dash), "starts on the room list");
+    dash.on_key(KeyCode::Tab, none);
+    assert_eq!(dash.focus(), Focus::Logs);
+    assert!(participants_focused(&mut dash), "Tab reaches Participants");
+    dash.on_key(KeyCode::Tab, none);
+    assert_eq!(dash.focus(), Focus::Logs, "now on the messages pane");
+    assert!(!participants_focused(&mut dash));
+    dash.on_key(KeyCode::Tab, none);
+    assert_eq!(dash.focus(), Focus::Agents, "then it leaves the tab");
+    dash.on_key(KeyCode::BackTab, none);
+    assert_eq!(dash.focus(), Focus::Logs);
+    dash.on_key(KeyCode::BackTab, none);
+    assert!(participants_focused(&mut dash), "BackTab steps back");
+    dash.on_key(KeyCode::BackTab, none);
+    assert!(!participants_focused(&mut dash));
+    dash.on_key(KeyCode::BackTab, none);
+    assert_eq!(dash.focus(), Focus::Agents);
+}
+
+/// The top main panel offers clickable `Logs | Rooms` tabs; clicking `Rooms`
+/// opens a split chatroom viewer with public/private badges on the left and
+/// live messages on the right, using only terminal palette colors.
+#[test]
 fn rooms_tab_switches_by_click_and_key_and_streams_live_messages() {
     let mut dash = dashboard();
     dash.update_rooms(sample_rooms(), None);

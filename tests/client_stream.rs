@@ -265,6 +265,14 @@ async fn a_send_on_a_dead_socket_is_replayed_over_rest_once() {
     assert!(page.messages[0].body.ends_with("after the drop"));
     // The counter moved on, so the next send is not stale.
     orion.send_direct("Agy", "next").await.unwrap();
+
+    // A room send on a dead socket is replayed the same way.
+    orion.create_signed_room("den", "", false).await.unwrap();
+    stream
+        .send_signed_room(&mut orion, "den", "room after the drop")
+        .await
+        .expect("the room send is replayed over REST");
+    assert!(!stream.is_alive());
 }
 
 /// Regression for Critical #1: dropping a `ClientStream` must close its

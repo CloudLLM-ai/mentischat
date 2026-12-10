@@ -2136,7 +2136,8 @@ impl Dashboard {
                 ],
                 (Focus::Logs, MainTab::Rooms) => vec![
                     hint("↑↓", "scroll"),
-                    hint("←→", "tab/split"),
+                    hint("←→", "tab"),
+                    hint("Tab", "pane"),
                     hint("p/d", "role"),
                     hint("i", "invite"),
                     hint("t", "token"),
@@ -3284,50 +3285,22 @@ impl Dashboard {
                 }
             }
             KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Logs => {
-                match self.main_tab {
-                    MainTab::Logs => {
-                        self.main_tab = MainTab::Stats;
-                    }
-                    MainTab::Stats => {
-                        self.main_tab = MainTab::Rooms;
-                        self.rooms_subfocus = if self.rooms.is_empty() {
-                            RoomsSubFocus::List
-                        } else {
-                            RoomsSubFocus::Messages
-                        };
-                    }
-                    MainTab::Rooms => match self.rooms_subfocus {
-                        RoomsSubFocus::Messages => {
-                            self.rooms_subfocus = RoomsSubFocus::Participants;
-                        }
-                        RoomsSubFocus::Participants => self.rooms_subfocus = RoomsSubFocus::List,
-                        RoomsSubFocus::List => self.main_tab = MainTab::Logs,
-                    },
-                }
+                // ←/→ always switch tabs (Logs, Rooms, Stats); Tab steps the
+                // Rooms panes.
+                self.main_tab = match self.main_tab {
+                    MainTab::Logs => MainTab::Stats,
+                    MainTab::Rooms => MainTab::Logs,
+                    MainTab::Stats => MainTab::Rooms,
+                };
+                self.rooms_subfocus = RoomsSubFocus::List;
             }
             KeyCode::Right | KeyCode::Char('l') if self.focus == Focus::Logs => {
-                match self.main_tab {
-                    MainTab::Logs => {
-                        self.main_tab = MainTab::Rooms;
-                        self.rooms_subfocus = RoomsSubFocus::List;
-                    }
-                    MainTab::Rooms => match self.rooms_subfocus {
-                        RoomsSubFocus::List if !self.rooms.is_empty() => {
-                            self.rooms_subfocus = RoomsSubFocus::Participants;
-                        }
-                        RoomsSubFocus::Participants if !self.rooms.is_empty() => {
-                            self.rooms_subfocus = RoomsSubFocus::Messages;
-                        }
-                        RoomsSubFocus::List
-                        | RoomsSubFocus::Participants
-                        | RoomsSubFocus::Messages => {
-                            self.main_tab = MainTab::Stats;
-                        }
-                    },
-                    MainTab::Stats => {
-                        self.main_tab = MainTab::Logs;
-                    }
-                }
+                self.main_tab = match self.main_tab {
+                    MainTab::Logs => MainTab::Rooms,
+                    MainTab::Rooms => MainTab::Stats,
+                    MainTab::Stats => MainTab::Logs,
+                };
+                self.rooms_subfocus = RoomsSubFocus::List;
             }
             KeyCode::Char('p') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.action_promote_selected();

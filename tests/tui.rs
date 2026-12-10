@@ -1666,32 +1666,23 @@ fn left_and_right_arrows_switch_between_logs_and_rooms_tabs() {
     dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 
-    // With rooms present, Right steps Logs -> Rooms (list) -> Participants -> Messages -> Stats -> Logs,
-    // and Left steps back cleanly.
+    // With rooms present, ←/→ still only switch tabs (Tab steps the panes),
+    // so Stats is always one or two presses away.
     dash.update_rooms(
         sample_rooms(),
         Some(("lobby".into(), sample_room_messages())),
     );
     dash.on_key(KeyCode::Right, none);
     assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Right, none); // list -> participants
-    assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Right, none); // participants -> messages
-    assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Right, none); // messages -> stats
+    dash.on_key(KeyCode::Right, none);
     assert_eq!(dash.main_tab(), MainTab::Stats);
-    dash.on_key(KeyCode::Right, none); // stats -> logs
+    dash.on_key(KeyCode::Right, none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
-
-    dash.on_key(KeyCode::Left, none); // logs -> stats
+    dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Stats);
-    dash.on_key(KeyCode::Left, none); // stats -> messages
+    dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Left, none); // messages -> participants
-    assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Left, none); // participants -> list
-    assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Left, none); // list -> logs
+    dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 }
 
@@ -1903,8 +1894,8 @@ fn rooms_left_split_shows_participants_and_promotes_selected_member() {
         }
     }
 
-    // Focus Participants with Right arrow, move Down to select Vega (member).
-    dash.on_key(KeyCode::Right, KeyModifiers::NONE);
+    // Focus Participants with Tab, move Down to select Vega (member).
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(dash.selected_participant(), Some("operator"));
     dash.on_key(KeyCode::Down, KeyModifiers::NONE);
     assert_eq!(dash.selected_participant(), Some("Vega"));

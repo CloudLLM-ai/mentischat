@@ -316,6 +316,7 @@ impl Bus {
         let Some(store) = &self.store else {
             return;
         };
+        let _ordered = store.persist_gate();
         let now = self.now_ms();
         match self.state.roster.get(folded) {
             Some(agent) => {
@@ -336,6 +337,7 @@ impl Bus {
         let Some(store) = &self.store else {
             return;
         };
+        let _ordered = store.persist_gate();
         let now = self.now_ms();
         match self.state.rooms.get(folded) {
             Some(room) => {
@@ -352,6 +354,14 @@ impl Bus {
                         }
                     }
                     None => {
+                        // Retired, or a signed journal past its cap, which is
+                        // never saved incompletely.
+                        if !room.inner.lock().retired {
+                            tracing::warn!(
+                                room = folded,
+                                "room not persisted: its signed journal outgrew the cap"
+                            );
+                        }
                         if let Err(e) = store.delete_room(folded) {
                             tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
                         }

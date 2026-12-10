@@ -877,6 +877,10 @@ impl PendingTelemetry {
 pub struct Store {
     conn: Mutex<Connection>,
     path: Option<std::path::PathBuf>,
+    /// Held while a caller reads live state and writes it here, so two
+    /// concurrent changes to one room cannot land out of order and leave the
+    /// older state in the store.
+    gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for Store {
@@ -888,6 +892,11 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// Take the gate that orders read-then-write persistence of live state.
+    pub(super) fn persist_gate(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.gate.lock()
+    }
+
     /// Open or create `{path}` in SQLite WAL mode with `0600` permissions
     /// inside a `0700` parent directory.
     ///
@@ -908,6 +917,7 @@ impl Store {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         Ok(Self {
             conn: Mutex::new(conn),
+            gate: Mutex::new(()),
             path: Some(path.to_path_buf()),
         })
     }
@@ -922,6 +932,7 @@ impl Store {
         init_connection(&conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            gate: Mutex::new(()),
             path: None,
         })
     }

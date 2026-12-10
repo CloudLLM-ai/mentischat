@@ -366,14 +366,6 @@ impl Bus {
         }
     }
 
-    pub(super) fn sync_store_entities(&self) {
-        if let Some(store) = &self.store {
-            if let Err(e) = store.sync_live_entities(&self.state, self.now_ms()) {
-                tracing::warn!(error = %e, "sqlite entity sync failed");
-            }
-        }
-    }
-
     /// Keep name-to-key bindings in the on-disk registry at `path`
     /// (see [`KEY_REGISTRY_FILE`] for the daemon's), so identities outlive
     /// the in-memory mailbox.
@@ -783,10 +775,12 @@ impl Bus {
         // Only the registration that was checked: one that replaced it since
         // has not been proven.
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
-            Some((agent, discarded)) => {
+            Some((agent, discarded, room_keys)) => {
                 let agent_name = agent.name.to_string();
                 self.persist_agent_by_key(&key);
-                self.sync_store_entities();
+                for room in &room_keys {
+                    self.persist_room_by_key(room);
+                }
                 self.telemetry.record_event(
                     "agent_deregistered",
                     Some(&agent_name),
@@ -1406,16 +1400,17 @@ impl Bus {
             ..SweepOutcome::default()
         };
         for key in stale {
-            if let Some((agent, discarded)) = state.remove_agent(&key, None, until_ms) {
+            if let Some((agent, discarded, room_keys)) = state.remove_agent(&key, None, until_ms) {
                 out.discarded += discarded;
                 out.dropped_agents.push(agent.name.to_string());
+                self.persist_agent_by_key(&key);
+                for room in &room_keys {
+                    self.persist_room_by_key(room);
+                }
             }
         }
         if !out.is_empty() {
             state.compact_convos();
-            if !out.dropped_agents.is_empty() {
-                self.sync_store_entities();
-            }
         }
         state.prune_invites();
         Ok(out)

@@ -1084,7 +1084,7 @@ impl State {
         key: &str,
         gen: Option<u64>,
         until_ms: u64,
-    ) -> Option<(Arc<Agent>, i64)> {
+    ) -> Option<(Arc<Agent>, i64, Vec<String>)> {
         let mut holds = self.holds.lock();
         if gen.is_some_and(|g| self.roster.get(key).is_none_or(|a| a.gen != g)) {
             return None;
@@ -1120,13 +1120,17 @@ impl State {
             std::mem::take(&mut st.unread).len() + direct
         };
         drop(holds);
+        let room_keys = rooms
+            .iter()
+            .map(|r| Key::fold(&r.name).as_str().to_string())
+            .collect();
         self.leave_all_rooms(&agent, rooms);
         self.unread.0.fetch_sub(queued, Relaxed);
         let discarded = self.discard_mail_to(key, agent.gen);
         self.total.0.fetch_sub(discarded, Relaxed);
         agent.signal.notify.notify_waiters();
         agent.signal.ring();
-        Some((agent, discarded as i64))
+        Some((agent, discarded as i64, room_keys))
     }
 
     /// Kill every live message addressed to registration `gen` of the folded

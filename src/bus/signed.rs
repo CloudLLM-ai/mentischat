@@ -963,8 +963,11 @@ impl Bus {
             st.key_packages.clear();
             st.last_resort = None;
         }
-        state.rotate_in_rooms(&found.name, &rotation);
-        self.sync_store_entities();
+        let moved = state.rotate_in_rooms(&found.name, &rotation);
+        self.persist_agent_by_key(Key::fold(&found.name).as_str());
+        for room in &moved {
+            self.persist_room_by_key(room);
+        }
         Ok(KeyBinding::new(&found.name, &new_key))
     }
 
@@ -1555,10 +1558,11 @@ impl State {
 
     /// Move every signed room's hold on `rotation.old` for `agent` (pin,
     /// invitation, ban) to `rotation.new`, journaling the rotation there.
-    fn rotate_in_rooms(&self, agent: &str, rotation: &super::keyring::Rotation) {
+    fn rotate_in_rooms(&self, agent: &str, rotation: &super::keyring::Rotation) -> Vec<String> {
         let name = Key::fold(agent);
         let name = name.as_str();
-        for (_, room) in self.rooms.entries() {
+        let mut changed = Vec::new();
+        for (room_key, room) in self.rooms.entries() {
             let mut st = room.inner.lock();
             let Some(signed) = st.signed.as_mut() else {
                 continue;
@@ -1581,8 +1585,10 @@ impl State {
             }
             if moved {
                 signed.record(&OpRec::rotated(agent, rotation));
+                changed.push(room_key.to_string());
             }
         }
+        changed
     }
 
     fn signed_create(

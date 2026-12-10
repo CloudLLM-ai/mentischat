@@ -375,3 +375,28 @@ async fn a_store_that_fails_to_open_leaves_the_legacy_snapshot_in_place() {
         .iter()
         .any(|a| a.name == "Alice"));
 }
+
+#[tokio::test]
+async fn a_deregister_reaches_the_store_without_a_clean_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("dereg");
+    let db = data.join(STORE_FILE);
+    {
+        let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+        for who in ["Alice", "Bob"] {
+            bus.register(&name(who)).await.unwrap();
+        }
+        bus.create_room(&name("Alice"), &room("den"), false, None)
+            .await
+            .unwrap();
+        bus.join_room(&name("Bob"), &room("den")).await.unwrap();
+        bus.deregister(&name("Bob")).await.unwrap();
+        // No close: the process "crashes" here.
+    }
+    let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+    let agents = bus.list_agents().await.unwrap();
+    assert!(agents.agents.iter().all(|a| a.name != "Bob"), "{agents:?}");
+    let rooms = bus.list_rooms(&name("Alice")).await.unwrap();
+    let den = rooms.rooms.iter().find(|r| r.room == "den").expect("den");
+    assert_eq!(den.members, 1, "Bob left den before the crash");
+}

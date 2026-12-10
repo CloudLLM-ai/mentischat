@@ -71,6 +71,11 @@ pub enum RoomAction {
         /// True for a public room; false for a private invite-only room.
         public: bool,
     },
+    /// Delete a signed room for everyone (`SignedOp::DeleteRoom`, admins only).
+    DeleteRoom {
+        /// Room to delete.
+        room: String,
+    },
 }
 
 /// Result of a successful [`RoomAction`].
@@ -285,6 +290,15 @@ pub async fn execute_room_action(
             Ok(RoomActionOutcome::Message(format!(
                 "demoted {target} in #{room}"
             )))
+        }
+        RoomAction::DeleteRoom { room } => {
+            let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+            check_room_exists(bus, &room)?;
+            operator
+                .act(bus, &room, SignedOp::DeleteRoom)
+                .await
+                .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+            Ok(RoomActionOutcome::Message(format!("deleted room #{room}")))
         }
     }
 }

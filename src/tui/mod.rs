@@ -232,6 +232,9 @@ enum RoomPrompt {
         public: bool,
         input: String,
     },
+    DeleteRoom {
+        room: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +331,7 @@ pub struct Dashboard {
     room_btn_invite: Rect,
     room_btn_token: Rect,
     room_btn_revoke: Rect,
+    room_btn_delete: Rect,
     room_btn_promote: Rect,
     room_btn_demote: Rect,
     room_btn_kick: Rect,
@@ -414,6 +418,7 @@ impl Dashboard {
             room_btn_invite: Rect::default(),
             room_btn_token: Rect::default(),
             room_btn_revoke: Rect::default(),
+            room_btn_delete: Rect::default(),
             room_btn_promote: Rect::default(),
             room_btn_demote: Rect::default(),
             room_btn_kick: Rect::default(),
@@ -863,6 +868,12 @@ impl Dashboard {
                 self.room_btn_invite = Rect::default();
                 self.room_btn_token = Rect::default();
                 self.room_btn_revoke = Rect::default();
+                self.room_btn_delete = Rect::default();
+                self.room_btn_promote = Rect::default();
+                self.room_btn_demote = Rect::default();
+                self.room_btn_kick = Rect::default();
+                self.room_btn_ban = Rect::default();
+                self.room_btn_unban = Rect::default();
                 self.room_token_rect = Rect::default();
                 self.draw_logs(f, area);
             }
@@ -878,6 +889,7 @@ impl Dashboard {
                 self.room_btn_invite = Rect::default();
                 self.room_btn_token = Rect::default();
                 self.room_btn_revoke = Rect::default();
+                self.room_btn_delete = Rect::default();
                 self.room_btn_promote = Rect::default();
                 self.room_btn_demote = Rect::default();
                 self.room_btn_kick = Rect::default();
@@ -1142,6 +1154,7 @@ impl Dashboard {
         self.room_btn_invite = Rect::default();
         self.room_btn_token = Rect::default();
         self.room_btn_revoke = Rect::default();
+        self.room_btn_delete = Rect::default();
         self.room_btn_promote = Rect::default();
         self.room_btn_demote = Rect::default();
         self.room_btn_kick = Rect::default();
@@ -1279,13 +1292,19 @@ impl Dashboard {
         // Header line with visibility badge + clickable action controls on the right.
         let is_op_admin = self.is_operator_admin(&room);
         let can_manage = room.signed && !room.encrypted && is_op_admin;
+        let can_delete_only = room.signed && room.encrypted && is_op_admin;
         let view_only_tag = " (view-only · not admin)";
         let btn_invite = " [+Invite]";
         let btn_token = " [Token]";
         let btn_revoke = " [Revoke]";
+        let btn_delete = " [Del]";
         let controls_w = if can_manage {
-            (btn_invite.chars().count() + btn_token.chars().count() + btn_revoke.chars().count())
-                as u16
+            (btn_invite.chars().count()
+                + btn_token.chars().count()
+                + btn_revoke.chars().count()
+                + btn_delete.chars().count()) as u16
+        } else if can_delete_only {
+            btn_delete.chars().count() as u16
         } else if room.signed && !room.encrypted {
             view_only_tag.chars().count() as u16
         } else {
@@ -1330,6 +1349,7 @@ impl Dashboard {
             let iw = btn_invite.chars().count() as u16;
             let tw = btn_token.chars().count() as u16;
             let rw = btn_revoke.chars().count() as u16;
+            let dw = btn_delete.chars().count() as u16;
             self.room_btn_invite = Rect::new(head_right.x, head_right.y, iw, 1);
             self.room_btn_token = Rect::new(head_right.x.saturating_add(iw), head_right.y, tw, 1);
             self.room_btn_revoke = Rect::new(
@@ -1338,12 +1358,30 @@ impl Dashboard {
                 rw,
                 1,
             );
+            self.room_btn_delete = Rect::new(
+                head_right
+                    .x
+                    .saturating_add(iw)
+                    .saturating_add(tw)
+                    .saturating_add(rw),
+                head_right.y,
+                dw,
+                1,
+            );
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(btn_invite, bold(Color::Cyan)),
                     Span::styled(btn_token, bold(Color::Green)),
-                    Span::styled(btn_revoke, bold(Color::Red)),
+                    Span::styled(btn_revoke, bold(Color::Yellow)),
+                    Span::styled(btn_delete, bold(Color::Red)),
                 ])),
+                head_right,
+            );
+        } else if can_delete_only && head_right.width >= controls_w {
+            let dw = btn_delete.chars().count() as u16;
+            self.room_btn_delete = Rect::new(head_right.x, head_right.y, dw, 1);
+            f.render_widget(
+                Paragraph::new(Span::styled(btn_delete, bold(Color::Red))),
                 head_right,
             );
         } else if room.signed && !room.encrypted && head_right.width >= controls_w && controls_w > 0
@@ -1487,6 +1525,10 @@ impl Dashboard {
                     Span::styled("█  ", bold(Color::Yellow)),
                     Span::styled("(Tab pub/prv · Enter create · Esc cancel)", secondary()),
                 ]),
+                RoomPrompt::DeleteRoom { room } => Line::from(vec![
+                    Span::styled(format!(" Delete #{room} for everyone? "), bold(Color::Red)),
+                    Span::styled("(y confirm · Esc/n cancel)", secondary()),
+                ]),
             };
             f.render_widget(Paragraph::new(line), area);
             return;
@@ -1523,7 +1565,7 @@ impl Dashboard {
             Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
                 " n new room · view-only (not admin of this room) · Click msg to view/copy"
             }
-            _ => " i invite · t token · p/d promote/demote · x revoke · n new · Click msg/peer",
+            _ => " i invite · t token · p/d role · x revoke · D del · n new · Click msg/peer",
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
@@ -2066,6 +2108,7 @@ impl Dashboard {
                     hint("i", "invite"),
                     hint("t", "token"),
                     hint("x", "revoke"),
+                    hint("D", "del"),
                     hint("n", "new"),
                 ],
                 (Focus::Logs, MainTab::Stats) => {
@@ -2486,6 +2529,14 @@ impl Dashboard {
         });
     }
 
+    fn open_delete_room_prompt(&mut self) {
+        let Some(room) = self.require_admin_selected_room(true) else {
+            return;
+        };
+        self.room_status = None;
+        self.room_prompt = Some(RoomPrompt::DeleteRoom { room });
+    }
+
     fn revoke_candidates(&self, room_name: &str, mode: RevokeMode) -> Vec<String> {
         let Some(room) = self
             .rooms
@@ -2511,9 +2562,11 @@ impl Dashboard {
             | RoomAction::UnbanPeer { room, .. }
             | RoomAction::PromotePeer { room, .. }
             | RoomAction::DemotePeer { room, .. }
-            | RoomAction::CreateRoom { room, .. } => room.clone(),
+            | RoomAction::CreateRoom { room, .. }
+            | RoomAction::DeleteRoom { room } => room.clone(),
         };
         let is_create = matches!(&action, RoomAction::CreateRoom { .. });
+        let is_delete = matches!(&action, RoomAction::DeleteRoom { .. });
         let result = match self.room_handler.as_mut() {
             Some(handler) => handler(action),
             None => Err("room management is unavailable in this view".into()),
@@ -2523,6 +2576,22 @@ impl Dashboard {
                 self.room_status = Some((true, msg));
                 if is_create {
                     self.select_room(target_room);
+                } else if is_delete {
+                    self.rooms
+                        .retain(|r| !r.room.eq_ignore_ascii_case(&target_room));
+                    if self
+                        .selected_room
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&target_room))
+                    {
+                        self.selected_room = self.rooms.first().map(|r| r.room.clone());
+                        self.room_msg_scroll = 0;
+                        self.room_messages_for = None;
+                        self.room_messages.clear();
+                        self.selected_participant = None;
+                        self.room_participants_offset = 0;
+                        self.sync_selected_participant();
+                    }
                 }
             }
             Ok(RoomActionOutcome::InviteToken { message, token }) => {
@@ -2655,6 +2724,10 @@ impl Dashboard {
                                 Some(RoomAction::CreateRoom { room: name, public })
                             }
                         }
+                        RoomPrompt::DeleteRoom { room } => {
+                            self.room_prompt = Some(RoomPrompt::DeleteRoom { room });
+                            None
+                        }
                     };
                     if let Some(action) = action {
                         self.dispatch_room_action(action);
@@ -2670,10 +2743,26 @@ impl Dashboard {
                         | RoomPrompt::CreateRoom { input, .. } => {
                             input.pop();
                         }
+                        RoomPrompt::DeleteRoom { .. } => {}
                     }
                 }
             }
             KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+                if let Some(RoomPrompt::DeleteRoom { room }) = &self.room_prompt {
+                    let room = room.clone();
+                    match c {
+                        'y' | 'Y' => {
+                            self.room_prompt = None;
+                            self.dispatch_room_action(RoomAction::DeleteRoom { room });
+                        }
+                        'n' | 'N' => {
+                            self.room_prompt = None;
+                            self.room_status = Some((true, "delete cancelled".into()));
+                        }
+                        _ => {}
+                    }
+                    return false;
+                }
                 if let Some(prompt) = &mut self.room_prompt {
                     match prompt {
                         RoomPrompt::Invite { input, .. }
@@ -2682,6 +2771,7 @@ impl Dashboard {
                         | RoomPrompt::CreateRoom { input, .. } => {
                             input.push(c);
                         }
+                        RoomPrompt::DeleteRoom { .. } => {}
                     }
                 }
             }
@@ -2930,6 +3020,11 @@ impl Dashboard {
                 {
                     self.focus = Focus::Logs;
                     self.open_room_revoke_prompt();
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_delete, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.open_delete_room_prompt();
                 } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_btn_promote, column, row)
                 {
@@ -3192,6 +3287,11 @@ impl Dashboard {
             }
             KeyCode::Char('n') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_create_room_prompt();
+            }
+            KeyCode::Char('D') | KeyCode::Delete
+                if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms =>
+            {
+                self.open_delete_room_prompt();
             }
             KeyCode::Up | KeyCode::Char('k') => self.scroll(true, 1),
             KeyCode::Down | KeyCode::Char('j') => self.scroll(false, 1),

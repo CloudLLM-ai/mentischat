@@ -1690,6 +1690,99 @@ async fn stats_tab_renders_telemetry_and_switches_windows() {
     assert_eq!(dash.main_tab(), MainTab::Stats);
 }
 
+/// Deleting a room from the TUI Rooms tab (via `[Del]` click or `D` / `Delete`
+/// key) requires `y` confirmation (cancelling on `n`/`Esc`), removes the room
+/// optimistically, and deletes it from both `Bus` and SQLite end-to-end.
+#[tokio::test]
+async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
+    use std::sync::Mutex;
+
+    let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = actions.clone();
+    let mut dash = dashboard().with_room_handler(move |act| {
+        recorded.lock().unwrap().push(act.clone());
+        Ok(RoomActionOutcome::Message("deleted room".into()))
+    });
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.set_main_tab(MainTab::Rooms);
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("secret"));
+
+    // 1. Click [Del] -> confirmation prompt appears; 'n' cancels without deleting.
+    let buf = painted(&mut dash, 120, 34);
+    let (dx, dy) = find(&buf, "[Del]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), dx + 1, dy);
+    let prompt_out = rendered(&mut dash, 120, 34);
+    assert!(
+        prompt_out.contains("Delete #secret for everyone?"),
+        "{prompt_out}"
+    );
+    dash.on_key(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(actions.lock().unwrap().is_empty());
+    assert_eq!(dash.selected_room(), Some("secret"));
+
+    // 2. Press 'D', then 'y' -> dispatches DeleteRoom and removes #secret from list.
+    dash.on_key(KeyCode::Char('D'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::DeleteRoom {
+            room: "secret".into()
+        }]
+    );
+    assert_eq!(dash.selected_room(), Some("lobby"));
+
+    // 3. Real end-to-end DeleteRoom against Bus + SQLite removes the room across restart.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("del");
+    let db = data.join(mentischat::bus::STORE_FILE);
+    let bus = Bus::new(&data)
+        .unwrap()
+        .with_signatures_required()
+        .with_store(&db)
+        .unwrap();
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateRoom {
+            room: "temp-room".into(),
+            public: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(bus
+        .operator_view()
+        .await
+        .unwrap()
+        .rooms
+        .iter()
+        .any(|r| r.room == "temp-room"));
+
+    execute_room_action(
+        &bus,
+        &op,
+        RoomAction::DeleteRoom {
+            room: "temp-room".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(bus.operator_view().await.unwrap().rooms.is_empty());
+    bus.close().await;
+
+    let restarted = Bus::new(&data)
+        .unwrap()
+        .with_signatures_required()
+        .with_store(&db)
+        .unwrap();
+    assert!(restarted.operator_view().await.unwrap().rooms.is_empty());
+}
+
 /// The Rooms tab splits the left pane horizontally into Rooms (top) and
 /// Participants (bottom), letting the operator select participants and promote,
 /// demote, kick, ban, or unban them by click or hotkey.

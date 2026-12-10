@@ -31,7 +31,7 @@ use crate::signed::{hex_decode_vec, hex_encode, register_key_payload, PublicKey,
 /// File name of the snapshot inside the data directory.
 const SNAPSHOT_FILE: &str = "snapshot.json";
 /// Layout version written to and required of a snapshot.
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 
 /// Failure modes of writing, reading or deleting the snapshot.
 #[derive(Debug)]
@@ -91,24 +91,24 @@ fn path(data_dir: &Path) -> PathBuf {
 /// The mailbox as it is written to disk.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Snapshot {
-    version: u32,
-    next_id: u64,
-    messages_sent: u64,
-    agents: Vec<AgentRec>,
-    holds: Vec<HoldRec>,
+    pub(super) version: u32,
+    pub(super) next_id: u64,
+    pub(super) messages_sent: u64,
+    pub(super) agents: Vec<AgentRec>,
+    pub(super) holds: Vec<HoldRec>,
     /// Live messages, oldest first.
-    messages: Vec<MsgRec>,
+    pub(super) messages: Vec<MsgRec>,
     /// Rooms with their retained messages and members' cursors. Absent in a
     /// snapshot from before rooms.
     #[serde(default)]
-    rooms: Vec<RoomRec>,
+    pub(super) rooms: Vec<RoomRec>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct RoomRec {
-    name: String,
-    private: bool,
-    description: Option<String>,
+pub(super) struct RoomRec {
+    pub(super) name: String,
+    pub(super) private: bool,
+    pub(super) description: Option<String>,
     members: Vec<MemberRec>,
     /// Folded names invited and not yet joined.
     invited: Vec<String>,
@@ -116,7 +116,7 @@ struct RoomRec {
     messages: Vec<MsgRec>,
     /// Present for a signed room: the signed records it is rebuilt from.
     #[serde(default)]
-    signed: Option<SignedRec>,
+    pub(super) signed: Option<SignedRec>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,10 +127,10 @@ struct MemberRec {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct AgentRec {
-    name: String,
-    provider: Option<String>,
-    description: Option<String>,
+pub(super) struct AgentRec {
+    pub(super) name: String,
+    pub(super) provider: Option<String>,
+    pub(super) description: Option<String>,
     registered_ms: u64,
     last_seen_ms: u64,
     /// The Ed25519 key bound to the name, with its proof of possession; verified
@@ -158,7 +158,7 @@ struct KeyRec {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct HoldRec {
+pub(super) struct HoldRec {
     /// Folded name.
     key: String,
     until_ms: u64,
@@ -173,7 +173,7 @@ struct HoldRec {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct MsgRec {
+pub(super) struct MsgRec {
     id: u64,
     from: String,
     to: String,
@@ -216,12 +216,31 @@ pub(super) fn restore(data_dir: &Path) -> Result<Option<State>, SnapshotError> {
 }
 
 /// Decode snapshot JSON, refusing another layout version.
-fn parse(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
+pub(super) fn parse(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
     let snapshot: Snapshot = serde_json::from_slice(bytes).map_err(SnapshotError::Corrupt)?;
     if snapshot.version != VERSION {
         return Err(SnapshotError::Version(snapshot.version));
     }
     Ok(snapshot)
+}
+
+pub(super) fn agent_rec(a: &Agent) -> AgentRec {
+    let st = a.inner.lock();
+    AgentRec {
+        name: a.name.to_string(),
+        provider: st.provider.clone(),
+        description: st.description.clone(),
+        registered_ms: st.registered_ms,
+        last_seen_ms: st.last_seen_ms,
+        key: st.key.zip(st.key_proof).map(|(k, p)| KeyRec {
+            public_key: k.to_hex(),
+            signature: p.to_hex(),
+        }),
+        key_counter: st.key_counter,
+        direct_counter: st.direct_counter,
+        key_packages: st.key_packages.iter().map(|p| hex_encode(p)).collect(),
+        last_resort: st.last_resort.as_deref().map(hex_encode),
+    }
 }
 
 /// Everything in `state` worth keeping.
@@ -240,28 +259,7 @@ pub(super) fn capture(state: &State) -> Snapshot {
         version: VERSION,
         next_id: state.next_id.0.load(Relaxed),
         messages_sent: state.messages_sent(),
-        agents: state
-            .agents_sorted()
-            .iter()
-            .map(|a| {
-                let st = a.inner.lock();
-                AgentRec {
-                    name: a.name.to_string(),
-                    provider: st.provider.clone(),
-                    description: st.description.clone(),
-                    registered_ms: st.registered_ms,
-                    last_seen_ms: st.last_seen_ms,
-                    key: st.key.zip(st.key_proof).map(|(k, p)| KeyRec {
-                        public_key: k.to_hex(),
-                        signature: p.to_hex(),
-                    }),
-                    key_counter: st.key_counter,
-                    direct_counter: st.direct_counter,
-                    key_packages: st.key_packages.iter().map(|p| hex_encode(p)).collect(),
-                    last_resort: st.last_resort.as_deref().map(hex_encode),
-                }
-            })
-            .collect(),
+        agents: state.agents_sorted().iter().map(|a| agent_rec(a)).collect(),
         holds: holds
             .iter()
             .map(|(key, h)| HoldRec {
@@ -285,7 +283,7 @@ pub(super) fn capture(state: &State) -> Snapshot {
     }
 }
 
-fn room_rec(room: &Room) -> Option<RoomRec> {
+pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
     let st = room.inner.lock();
     // A signed room is saved as the signed records it is rebuilt from (and
     // verified against) on restore; one whose journal outgrew its cap is not
@@ -367,7 +365,7 @@ impl Restore {
 /// validity) is applied again, skipping what does not fit and logging one
 /// warning. Mail addressed to an agent that is not on the roster is dropped:
 /// it would have been discarded with the agent.
-fn rebuild(snapshot: Snapshot) -> State {
+pub(super) fn rebuild(snapshot: Snapshot) -> State {
     let state = State::new();
     let mut restore = Restore::default();
     state.sent_by_gone.store(snapshot.messages_sent, Relaxed);
@@ -914,6 +912,8 @@ impl Bus {
             data_dir: PathBuf::new(),
             clock: Clock::System,
             traffic: super::traffic::Traffic::default(),
+            store: None,
+            telemetry: super::db::Telemetry::default(),
         })
     }
 

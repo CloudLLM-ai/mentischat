@@ -818,15 +818,19 @@ impl Bus {
                 Err(e) => super::persist(Err(e)),
             }
         }
-        let mut st = found.inner.lock();
-        match st.key {
-            Some(bound) if bound != key => Err(conflict()),
-            _ => {
-                st.key = Some(key);
-                st.key_proof = Some(*signature);
-                Ok(KeyBinding::new(&found.name, &key))
+        let binding = {
+            let mut st = found.inner.lock();
+            match st.key {
+                Some(bound) if bound != key => return Err(conflict()),
+                _ => {
+                    st.key = Some(key);
+                    st.key_proof = Some(*signature);
+                    KeyBinding::new(&found.name, &key)
+                }
             }
-        }
+        };
+        self.persist_agent_by_key(&agent.folded());
+        Ok(binding)
     }
 
     /// The key bound to `agent`, if any. Reads the roster only: it does not
@@ -948,6 +952,7 @@ impl Bus {
             st.last_resort = None;
         }
         state.rotate_in_rooms(&found.name, &rotation);
+        self.sync_store_entities();
         Ok(KeyBinding::new(&found.name, &new_key))
     }
 
@@ -985,7 +990,7 @@ impl Bus {
             )),
         };
         let need = || entry.as_ref().ok_or(MailErr::InvalidBody);
-        match req.op.clone() {
+        let outcome = match req.op.clone() {
             SignedOp::Create {
                 description,
                 public,
@@ -1090,12 +1095,145 @@ impl Bus {
                     },
                 )?;
                 self.traffic.sent(&msg, super::traffic::Body::Signed);
+                let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
+                self.telemetry.record_room_send(
+                    &msg.from,
+                    room.as_str(),
+                    private,
+                    body.len(),
+                    msg.created_ms,
+                );
+                if commit_epoch.is_some() {
+                    self.persist_room_by_key(&room.folded());
+                }
                 Ok(SignedOutcome::Sent(SendReceipt::new(
                     &msg,
                     Reach::Room(heard),
                 )))
             }
+        };
+        if let Ok(ref out) = outcome {
+            if !matches!(req.op, SignedOp::Send { .. }) {
+                self.persist_room_by_key(&room.folded());
+                let now = self.now_ms();
+                match &req.op {
+                    SignedOp::Create { public, .. } => {
+                        self.telemetry.record_room_created(
+                            room.as_str(),
+                            !*public,
+                            &agent.name,
+                            now,
+                        );
+                    }
+                    SignedOp::Join | SignedOp::Redeem { .. } => {
+                        self.telemetry.record_room_membership(
+                            room.as_str(),
+                            "join",
+                            Some(&agent.name),
+                            None,
+                            now,
+                        );
+                    }
+                    SignedOp::Invite { invitee, .. } => {
+                        self.telemetry.record_room_membership(
+                            room.as_str(),
+                            "invite",
+                            Some(&agent.name),
+                            Some(invitee),
+                            now,
+                        );
+                    }
+                    SignedOp::Remove { target } => {
+                        self.telemetry.record_room_membership(
+                            room.as_str(),
+                            "kick",
+                            Some(&agent.name),
+                            Some(target),
+                            now,
+                        );
+                    }
+                    SignedOp::Ban { target, .. } => {
+                        self.telemetry.record_room_membership(
+                            room.as_str(),
+                            "ban",
+                            Some(&agent.name),
+                            Some(target),
+                            now,
+                        );
+                    }
+                    SignedOp::Unban { target } => {
+                        self.telemetry.record_event(
+                            "unban",
+                            Some(&agent.name),
+                            Some(room.as_str()),
+                            Some(target),
+                            now,
+                        );
+                    }
+                    SignedOp::Promote { target } => {
+                        self.telemetry.record_event(
+                            "promote",
+                            Some(&agent.name),
+                            Some(room.as_str()),
+                            Some(target),
+                            now,
+                        );
+                    }
+                    SignedOp::Demote { target } => {
+                        self.telemetry.record_event(
+                            "demote",
+                            Some(&agent.name),
+                            Some(room.as_str()),
+                            Some(target),
+                            now,
+                        );
+                    }
+                    SignedOp::DeleteRoom => {
+                        self.telemetry
+                            .record_room_deleted(room.as_str(), Some(&agent.name), now);
+                    }
+                    SignedOp::Leave => {
+                        if matches!(out, SignedOutcome::Left(l) if l.deleted) {
+                            self.telemetry.record_room_deleted(
+                                room.as_str(),
+                                Some(&agent.name),
+                                now,
+                            );
+                        } else {
+                            self.telemetry.record_room_membership(
+                                room.as_str(),
+                                "leave",
+                                Some(&agent.name),
+                                None,
+                                now,
+                            );
+                        }
+                    }
+                    SignedOp::Pause => {
+                        self.telemetry.record_event(
+                            "room_paused",
+                            Some(&agent.name),
+                            Some(room.as_str()),
+                            None,
+                            now,
+                        );
+                    }
+                    SignedOp::Resume => {
+                        self.telemetry.record_event(
+                            "room_resumed",
+                            Some(&agent.name),
+                            Some(room.as_str()),
+                            None,
+                            now,
+                        );
+                    }
+                    SignedOp::RevokeInvite { .. }
+                    | SignedOp::Welcome { .. }
+                    | SignedOp::Send { .. } => {}
+                }
+            }
         }
+        outcome
     }
 
     /// Apply signed room operations in order, each as [`signed_op`](Self::signed_op)
@@ -1200,19 +1338,33 @@ impl Bus {
             }
         };
         let (mut outcomes, heard) = sent;
+        let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
         outcomes.reverse();
-        slots
+        let results: Vec<Result<SignedOutcome, MailErr>> = slots
             .into_iter()
             .map(|slot| {
                 slot.unwrap_or_else(|| {
                     let sent = outcomes.pop().expect("one outcome per prepared send");
                     sent.map(|msg| {
                         self.traffic.sent(&msg, super::traffic::Body::Signed);
+                        self.telemetry.record_room_send(
+                            &msg.from,
+                            room.as_str(),
+                            private,
+                            msg.body.len(),
+                            msg.created_ms,
+                        );
                         SignedOutcome::Sent(SendReceipt::new(&msg, Reach::Room(heard)))
                     })
                 })
             })
-            .collect()
+            .collect();
+        if run.iter().any(|req| {
+            matches!(&req.op, SignedOp::Send { body } if crate::signed::mls_commit_epoch(body).is_some())
+        }) {
+            self.persist_room_by_key(&room.folded());
+        }
+        results
     }
 
     /// Offer `packages` (serialized MLS KeyPackages, opaque here) and

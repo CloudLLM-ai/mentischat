@@ -229,6 +229,7 @@ impl Bus {
         let epoch = state
             .stream_open(&agent)
             .ok_or_else(|| state.unregistered(name.as_str()))?;
+        self.telemetry.record_ws_connect(&agent.name, self.now_ms());
         Ok(StreamSession {
             agent,
             epoch,
@@ -245,12 +246,24 @@ impl Bus {
     /// `shutting_down`; `unregistered` when the agent has left.
     pub fn stream_push(&self, session: &StreamSession) -> Result<Option<Push>, MailErr> {
         let state = self.open()?;
+        let now = self.now_ms();
         let leased = state
-            .stream_lease(&session.agent, session.epoch, self.now_ms())
+            .stream_lease(&session.agent, session.epoch, now)
             .map_err(|()| state.unregistered(&session.agent.name))?;
-        Ok(leased.map(|batch| Push {
-            messages: batch.messages.iter().map(|m| m.to_wire()).collect(),
-            skipped: batch.skipped,
+        Ok(leased.map(|batch| {
+            for m in &batch.messages {
+                self.telemetry.record_delivery(
+                    &session.agent.name,
+                    m.room.as_deref(),
+                    true,
+                    m.created_ms,
+                    now,
+                );
+            }
+            Push {
+                messages: batch.messages.iter().map(|m| m.to_wire()).collect(),
+                skipped: batch.skipped,
+            }
         }))
     }
 
@@ -262,10 +275,20 @@ impl Bus {
     /// As [`stream_push`](Self::stream_push).
     pub fn stream_push_frame(&self, session: &StreamSession) -> Result<Option<PushFrame>, MailErr> {
         let state = self.open()?;
+        let now = self.now_ms();
         let leased = state
-            .stream_lease(&session.agent, session.epoch, self.now_ms())
+            .stream_lease(&session.agent, session.epoch, now)
             .map_err(|()| state.unregistered(&session.agent.name))?;
         Ok(leased.map(|batch| {
+            for m in &batch.messages {
+                self.telemetry.record_delivery(
+                    &session.agent.name,
+                    m.room.as_deref(),
+                    true,
+                    m.created_ms,
+                    now,
+                );
+            }
             let mut json = String::new();
             if !batch.messages.is_empty() {
                 let size: usize = batch.messages.iter().map(|m| m.wire_len + 1).sum();

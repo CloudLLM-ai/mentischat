@@ -1,0 +1,1576 @@
+//! SQLite-backed durable store and statistics engine (`{data_dir}/mentischat.db`).
+//!
+//! Architecture:
+//! - The in-memory [`Bus`](super::Bus) stays the hot path for message routing
+//!   and WebSocket fan-out (zero SQLite calls on the send/receive critical
+//!   section).
+//! - Structural state changes (creating/joining/modifying/deleting rooms,
+//!   registering/binding/deregistering agents) commit immediately to SQLite
+//!   in WAL mode, so chatrooms survive both clean restarts and sudden crashes.
+//! - Clean shutdown ([`Bus::close`](super::Bus::close)) writes a full atomic
+//!   snapshot (including retained unread/read mail, cursors and holds).
+//! - Hot-path traffic telemetry accumulates in an in-memory [`Telemetry`]
+//!   buffer and flushes to SQLite in batched transactions (every few seconds,
+//!   on stats queries, and on shutdown) for time-series charts, latency
+//!   histograms, per-room/per-agent leaderboards and lifecycle audit events.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use super::snapshot::{self, AgentRec, RoomRec, Snapshot};
+use super::state::State;
+
+/// Default filename inside the daemon's data directory.
+pub const STORE_FILE: &str = "mentischat.db";
+
+const SCHEMA_VERSION: i64 = 1;
+const BUCKET_MS: u64 = 60_000;
+const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_AUDIT_EVENTS: i64 = 5_000;
+const MAX_PENDING_EVENTS: usize = 2_048;
+
+const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    name_folded  TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    record_json  TEXT NOT NULL,
+    updated_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+    name_folded  TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    private      INTEGER NOT NULL,
+    signed       INTEGER NOT NULL,
+    encrypted    INTEGER NOT NULL,
+    description  TEXT,
+    record_json  TEXT NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    updated_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS state_snapshot (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    version     INTEGER NOT NULL,
+    payload     TEXT NOT NULL,
+    saved_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stats_buckets (
+    bucket_ms       INTEGER PRIMARY KEY,
+    msgs_sent       INTEGER NOT NULL DEFAULT 0,
+    msgs_delivered  INTEGER NOT NULL DEFAULT 0,
+    direct_sent     INTEGER NOT NULL DEFAULT 0,
+    room_sent       INTEGER NOT NULL DEFAULT 0,
+    bytes_sent      INTEGER NOT NULL DEFAULT 0,
+    ws_pushes       INTEGER NOT NULL DEFAULT 0,
+    ws_connects     INTEGER NOT NULL DEFAULT 0,
+    rooms_created   INTEGER NOT NULL DEFAULT 0,
+    rooms_deleted   INTEGER NOT NULL DEFAULT 0,
+    latency_samples INTEGER NOT NULL DEFAULT 0,
+    latency_sum_us  INTEGER NOT NULL DEFAULT 0,
+    latency_max_us  INTEGER NOT NULL DEFAULT 0,
+    lat_lt_1ms      INTEGER NOT NULL DEFAULT 0,
+    lat_1_5ms       INTEGER NOT NULL DEFAULT 0,
+    lat_5_25ms      INTEGER NOT NULL DEFAULT 0,
+    lat_25_100ms    INTEGER NOT NULL DEFAULT 0,
+    lat_100_500ms   INTEGER NOT NULL DEFAULT 0,
+    lat_ge_500ms    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS room_stats (
+    room_folded     TEXT PRIMARY KEY,
+    room_name       TEXT NOT NULL,
+    private         INTEGER NOT NULL DEFAULT 0,
+    msgs_sent       INTEGER NOT NULL DEFAULT 0,
+    msgs_delivered  INTEGER NOT NULL DEFAULT 0,
+    bytes_sent      INTEGER NOT NULL DEFAULT 0,
+    joins           INTEGER NOT NULL DEFAULT 0,
+    invites         INTEGER NOT NULL DEFAULT 0,
+    kicks           INTEGER NOT NULL DEFAULT 0,
+    bans            INTEGER NOT NULL DEFAULT 0,
+    created_ms      INTEGER NOT NULL,
+    last_active_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_stats (
+    agent_folded    TEXT PRIMARY KEY,
+    agent_name      TEXT NOT NULL,
+    provider        TEXT,
+    description     TEXT,
+    msgs_sent       INTEGER NOT NULL DEFAULT 0,
+    msgs_received   INTEGER NOT NULL DEFAULT 0,
+    direct_sent     INTEGER NOT NULL DEFAULT 0,
+    room_sent       INTEGER NOT NULL DEFAULT 0,
+    bytes_sent      INTEGER NOT NULL DEFAULT 0,
+    ws_connects     INTEGER NOT NULL DEFAULT 0,
+    first_seen_ms   INTEGER NOT NULL,
+    last_seen_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms       INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    actor       TEXT,
+    room        TEXT,
+    detail      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
+";
+
+/// Errors returned when opening or reading the SQLite store.
+#[derive(Debug)]
+pub enum StoreError {
+    /// Filesystem error preparing the data directory or permissions.
+    Io(io::Error),
+    /// SQLite engine error.
+    Sqlite(rusqlite::Error),
+    /// Stored snapshot payload could not be parsed.
+    Snapshot(snapshot::SnapshotError),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "store io: {e}"),
+            Self::Sqlite(e) => write!(f, "sqlite store: {e}"),
+            Self::Snapshot(e) => write!(f, "stored snapshot: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Sqlite(e) => Some(e),
+            Self::Snapshot(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+impl From<snapshot::SnapshotError> for StoreError {
+    fn from(e: snapshot::SnapshotError) -> Self {
+        Self::Snapshot(e)
+    }
+}
+
+/// Time range filter for [`Store::stats_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsWindow {
+    /// Last 60 minutes.
+    Hour,
+    /// Last 24 hours.
+    Day,
+    /// Last 7 days.
+    Week,
+    /// All recorded history.
+    All,
+}
+
+impl StatsWindow {
+    /// Parse a query string value (`"1h"`, `"24h"`, `"7d"`, `"all"`).
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("1h" | "hour") => Self::Hour,
+            Some("24h" | "1d" | "day") => Self::Day,
+            Some("7d" | "week") => Self::Week,
+            _ => Self::All,
+        }
+    }
+
+    /// Canonical wire label for this window.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "1h",
+            Self::Day => "24h",
+            Self::Week => "7d",
+            Self::All => "all",
+        }
+    }
+
+    fn cutoff_ms(self, now_ms: u64) -> u64 {
+        let span = match self {
+            Self::Hour => 60 * 60 * 1000,
+            Self::Day => 24 * 60 * 60 * 1000,
+            Self::Week => 7 * 24 * 60 * 60 * 1000,
+            Self::All => return 0,
+        };
+        now_ms.saturating_sub(span)
+    }
+}
+
+/// Aggregated delivery-latency summary derived from histogram buckets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencySummary {
+    /// Number of latency samples observed.
+    pub samples: u64,
+    /// Mean delivery latency in microseconds.
+    pub avg_us: u64,
+    /// Peak delivery latency in microseconds.
+    pub max_us: u64,
+    /// Approximate p50 upper-bound bucket in milliseconds.
+    pub p50_ms: u64,
+    /// Approximate p95 upper-bound bucket in milliseconds.
+    pub p95_ms: u64,
+    /// Approximate p99 upper-bound bucket in milliseconds.
+    pub p99_ms: u64,
+    /// Histogram counts: `[<1ms, 1-5ms, 5-25ms, 25-100ms, 100-500ms, >=500ms]`.
+    pub buckets: [u64; 6],
+}
+
+impl LatencySummary {
+    fn from_counts(samples: u64, sum_us: u64, max_us: u64, buckets: [u64; 6]) -> Self {
+        let avg_us = sum_us.checked_div(samples).unwrap_or(0);
+        let percentile = |pct: u64| -> u64 {
+            if samples == 0 {
+                return 0;
+            }
+            let target = samples.saturating_mul(pct).div_ceil(100).max(1);
+            let bounds_ms = [1u64, 5, 25, 100, 500, max_us.div_ceil(1000).max(500)];
+            let mut acc = 0u64;
+            for (count, bound) in buckets.iter().zip(bounds_ms) {
+                acc = acc.saturating_add(*count);
+                if acc >= target {
+                    return bound;
+                }
+            }
+            bounds_ms[5]
+        };
+        Self {
+            samples,
+            avg_us,
+            max_us,
+            p50_ms: percentile(50),
+            p95_ms: percentile(95),
+            p99_ms: percentile(99),
+            buckets,
+        }
+    }
+}
+
+/// Lifetime/window totals returned by [`StatsReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsTotals {
+    /// Total messages sent (direct + room).
+    pub msgs_sent: u64,
+    /// Total message deliveries (reads + stream pushes).
+    pub msgs_delivered: u64,
+    /// Direct messages sent.
+    pub direct_sent: u64,
+    /// Room messages sent.
+    pub room_sent: u64,
+    /// Total payload bytes sent.
+    pub bytes_sent: u64,
+    /// WebSocket message pushes.
+    pub ws_pushes: u64,
+    /// WebSocket stream connections opened.
+    pub ws_connects: u64,
+    /// Rooms created.
+    pub rooms_created: u64,
+    /// Rooms deleted/retired.
+    pub rooms_deleted: u64,
+    /// Peak messages per minute observed in the window.
+    pub peak_msgs_per_min: u64,
+    /// Delivery latency summary.
+    pub latency: LatencySummary,
+}
+
+/// One 1-minute time-series bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsBucket {
+    /// Bucket start timestamp in milliseconds since the Unix epoch.
+    pub bucket_ms: u64,
+    /// Messages sent in this minute.
+    pub msgs_sent: u64,
+    /// Messages delivered in this minute.
+    pub msgs_delivered: u64,
+    /// Direct messages sent in this minute.
+    pub direct_sent: u64,
+    /// Room messages sent in this minute.
+    pub room_sent: u64,
+    /// Bytes sent in this minute.
+    pub bytes_sent: u64,
+    /// WebSocket pushes in this minute.
+    pub ws_pushes: u64,
+    /// WebSocket connects in this minute.
+    pub ws_connects: u64,
+    /// Average delivery latency in microseconds in this minute.
+    pub avg_latency_us: u64,
+}
+
+/// Cumulative statistics for one room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomStatRow {
+    /// Room name.
+    pub room: String,
+    /// True if private.
+    pub private: bool,
+    /// Messages posted to this room.
+    pub msgs_sent: u64,
+    /// Room messages delivered to members.
+    pub msgs_delivered: u64,
+    /// Total bytes posted.
+    pub bytes_sent: u64,
+    /// Member joins recorded.
+    pub joins: u64,
+    /// Invites issued.
+    pub invites: u64,
+    /// Kicks performed.
+    pub kicks: u64,
+    /// Bans performed.
+    pub bans: u64,
+    /// Creation timestamp (ms).
+    pub created_ms: u64,
+    /// Most recent activity timestamp (ms).
+    pub last_active_ms: u64,
+}
+
+/// Cumulative statistics for one agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatRow {
+    /// Agent name.
+    pub agent: String,
+    /// Provider/harness, if known.
+    pub provider: Option<String>,
+    /// Agent description, if known.
+    pub description: Option<String>,
+    /// Total messages sent.
+    pub msgs_sent: u64,
+    /// Total messages received.
+    pub msgs_received: u64,
+    /// Direct messages sent.
+    pub direct_sent: u64,
+    /// Room messages sent.
+    pub room_sent: u64,
+    /// Total bytes sent.
+    pub bytes_sent: u64,
+    /// WebSocket connections opened.
+    pub ws_connects: u64,
+    /// First seen timestamp (ms).
+    pub first_seen_ms: u64,
+    /// Last seen timestamp (ms).
+    pub last_seen_ms: u64,
+}
+
+/// One lifecycle audit event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEvent {
+    /// Event id.
+    pub id: i64,
+    /// Timestamp (ms).
+    pub ts_ms: u64,
+    /// Event kind (e.g. `room_created`, `room_deleted`, `agent_registered`).
+    pub kind: String,
+    /// Actor agent name, if any.
+    pub actor: Option<String>,
+    /// Room name, if any.
+    pub room: Option<String>,
+    /// Optional human detail.
+    pub detail: Option<String>,
+}
+
+/// Complete statistics payload returned by `Bus::stats_report` and
+/// `GET /dashboard/api/stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsReport {
+    /// Requested window (`1h`, `24h`, `7d`, `all`).
+    pub window: String,
+    /// Whether the SQLite store is attached.
+    pub persistent: bool,
+    /// Number of daemon starts recorded in the store.
+    pub daemon_starts: u64,
+    /// Size of the SQLite database file on disk in bytes (0 for in-memory).
+    pub db_bytes: u64,
+    /// Aggregated totals over `window`.
+    pub totals: StatsTotals,
+    /// Minute-by-minute time series over `window` (oldest first, capped to 240 points).
+    pub timeline: Vec<StatsBucket>,
+    /// Top rooms ordered by message volume.
+    pub top_rooms: Vec<RoomStatRow>,
+    /// Top agents ordered by total activity.
+    pub top_agents: Vec<AgentStatRow>,
+    /// Most recent lifecycle audit events (newest first).
+    pub recent_events: Vec<AuditEvent>,
+}
+
+/// In-memory delta accumulator flushed in batches so hot-path message routing
+/// never blocks on SQLite I/O.
+#[derive(Default)]
+pub(super) struct Telemetry {
+    pending: Mutex<PendingTelemetry>,
+}
+
+#[derive(Default)]
+struct PendingTelemetry {
+    buckets: HashMap<u64, BucketDelta>,
+    rooms: HashMap<String, RoomDelta>,
+    agents: HashMap<String, AgentDelta>,
+    events: Vec<EventDelta>,
+}
+
+#[derive(Default, Clone)]
+struct BucketDelta {
+    msgs_sent: u64,
+    msgs_delivered: u64,
+    direct_sent: u64,
+    room_sent: u64,
+    bytes_sent: u64,
+    ws_pushes: u64,
+    ws_connects: u64,
+    rooms_created: u64,
+    rooms_deleted: u64,
+    latency_samples: u64,
+    latency_sum_us: u64,
+    latency_max_us: u64,
+    lat_buckets: [u64; 6],
+}
+
+#[derive(Clone)]
+struct RoomDelta {
+    room_name: String,
+    private: bool,
+    msgs_sent: u64,
+    msgs_delivered: u64,
+    bytes_sent: u64,
+    joins: u64,
+    invites: u64,
+    kicks: u64,
+    bans: u64,
+    first_ms: u64,
+    last_ms: u64,
+}
+
+#[derive(Clone)]
+struct AgentDelta {
+    agent_name: String,
+    provider: Option<String>,
+    description: Option<String>,
+    msgs_sent: u64,
+    msgs_received: u64,
+    direct_sent: u64,
+    room_sent: u64,
+    bytes_sent: u64,
+    ws_connects: u64,
+    first_ms: u64,
+    last_ms: u64,
+}
+
+#[derive(Clone)]
+struct EventDelta {
+    ts_ms: u64,
+    kind: String,
+    actor: Option<String>,
+    room: Option<String>,
+    detail: Option<String>,
+}
+
+fn bucket_of(now_ms: u64) -> u64 {
+    (now_ms / BUCKET_MS) * BUCKET_MS
+}
+
+fn latency_bucket_index(us: u64) -> usize {
+    if us < 1_000 {
+        0
+    } else if us < 5_000 {
+        1
+    } else if us < 25_000 {
+        2
+    } else if us < 100_000 {
+        3
+    } else if us < 500_000 {
+        4
+    } else {
+        5
+    }
+}
+
+impl Telemetry {
+    pub(super) fn record_direct_send(&self, from: &str, bytes: usize, now_ms: u64) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.msgs_sent += 1;
+        b.direct_sent += 1;
+        b.bytes_sent += bytes as u64;
+        let a = p.agent_mut(from, now_ms);
+        a.msgs_sent += 1;
+        a.direct_sent += 1;
+        a.bytes_sent += bytes as u64;
+    }
+
+    pub(super) fn record_room_send(
+        &self,
+        from: &str,
+        room: &str,
+        private: bool,
+        bytes: usize,
+        now_ms: u64,
+    ) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.msgs_sent += 1;
+        b.room_sent += 1;
+        b.bytes_sent += bytes as u64;
+        let r = p.room_mut(room, private, now_ms);
+        r.msgs_sent += 1;
+        r.bytes_sent += bytes as u64;
+        let a = p.agent_mut(from, now_ms);
+        a.msgs_sent += 1;
+        a.room_sent += 1;
+        a.bytes_sent += bytes as u64;
+    }
+
+    pub(super) fn record_delivery(
+        &self,
+        recipient: &str,
+        room: Option<&str>,
+        via_ws: bool,
+        created_ms: u64,
+        now_ms: u64,
+    ) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.msgs_delivered += 1;
+        if via_ws {
+            b.ws_pushes += 1;
+        }
+        if created_ms > 0 && now_ms >= created_ms {
+            // Clamp huge offline-mail waits out of live delivery latency (> 60 s
+            // represents offline inbox wait, not transport/processing latency).
+            let delta_ms = now_ms - created_ms;
+            if delta_ms <= 60_000 {
+                let us = delta_ms.saturating_mul(1_000);
+                b.latency_samples += 1;
+                b.latency_sum_us = b.latency_sum_us.saturating_add(us);
+                b.latency_max_us = b.latency_max_us.max(us);
+                b.lat_buckets[latency_bucket_index(us)] += 1;
+            }
+        }
+        if let Some(room) = room {
+            let r = p.room_mut(room, false, now_ms);
+            r.msgs_delivered += 1;
+        }
+        let a = p.agent_mut(recipient, now_ms);
+        a.msgs_received += 1;
+    }
+
+    pub(super) fn record_ws_connect(&self, agent: &str, now_ms: u64) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.ws_connects += 1;
+        let a = p.agent_mut(agent, now_ms);
+        a.ws_connects += 1;
+    }
+
+    pub(super) fn record_agent_meta(
+        &self,
+        agent: &str,
+        provider: Option<&str>,
+        description: Option<&str>,
+        now_ms: u64,
+    ) {
+        let mut p = self.pending.lock();
+        let a = p.agent_mut(agent, now_ms);
+        if let Some(prov) = provider {
+            a.provider = Some(prov.to_string());
+        }
+        if let Some(desc) = description {
+            a.description = Some(desc.to_string());
+        }
+    }
+
+    pub(super) fn record_room_created(&self, room: &str, private: bool, actor: &str, now_ms: u64) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.rooms_created += 1;
+        let r = p.room_mut(room, private, now_ms);
+        r.private = private;
+        p.push_event(
+            now_ms,
+            "room_created",
+            Some(actor),
+            Some(room),
+            Some(if private { "private" } else { "public" }),
+        );
+    }
+
+    pub(super) fn record_room_deleted(&self, room: &str, actor: Option<&str>, now_ms: u64) {
+        let mut p = self.pending.lock();
+        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        b.rooms_deleted += 1;
+        p.push_event(now_ms, "room_deleted", actor, Some(room), None);
+    }
+
+    pub(super) fn record_room_membership(
+        &self,
+        room: &str,
+        kind: &str,
+        actor: Option<&str>,
+        detail: Option<&str>,
+        now_ms: u64,
+    ) {
+        let mut p = self.pending.lock();
+        let r = p.room_mut(room, false, now_ms);
+        match kind {
+            "join" => r.joins += 1,
+            "invite" => r.invites += 1,
+            "kick" => r.kicks += 1,
+            "ban" => r.bans += 1,
+            _ => {}
+        }
+        p.push_event(now_ms, kind, actor, Some(room), detail);
+    }
+
+    pub(super) fn record_event(
+        &self,
+        kind: &str,
+        actor: Option<&str>,
+        room: Option<&str>,
+        detail: Option<&str>,
+        now_ms: u64,
+    ) {
+        let mut p = self.pending.lock();
+        p.push_event(now_ms, kind, actor, room, detail);
+    }
+
+    fn take(&self) -> PendingTelemetry {
+        let mut p = self.pending.lock();
+        std::mem::take(&mut *p)
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        let p = self.pending.lock();
+        !p.buckets.is_empty() || !p.rooms.is_empty() || !p.agents.is_empty() || !p.events.is_empty()
+    }
+
+    /// Build a best-effort in-memory [`StatsReport`] when no SQLite store is
+    /// attached (e.g. lightweight unit-test buses).
+    pub(super) fn snapshot_in_memory(&self, window: StatsWindow, now_ms: u64) -> StatsReport {
+        let p = self.pending.lock();
+        let cutoff = window.cutoff_ms(now_ms);
+        let mut totals = StatsTotals::default();
+        let mut lat_samples = 0u64;
+        let mut lat_sum = 0u64;
+        let mut lat_max = 0u64;
+        let mut lat_buckets = [0u64; 6];
+        let mut timeline: Vec<StatsBucket> = p
+            .buckets
+            .iter()
+            .filter(|(&ms, _)| ms >= cutoff)
+            .map(|(&bucket_ms, d)| {
+                totals.msgs_sent += d.msgs_sent;
+                totals.msgs_delivered += d.msgs_delivered;
+                totals.direct_sent += d.direct_sent;
+                totals.room_sent += d.room_sent;
+                totals.bytes_sent += d.bytes_sent;
+                totals.ws_pushes += d.ws_pushes;
+                totals.ws_connects += d.ws_connects;
+                totals.rooms_created += d.rooms_created;
+                totals.rooms_deleted += d.rooms_deleted;
+                totals.peak_msgs_per_min = totals.peak_msgs_per_min.max(d.msgs_sent);
+                lat_samples += d.latency_samples;
+                lat_sum += d.latency_sum_us;
+                lat_max = lat_max.max(d.latency_max_us);
+                for i in 0..6 {
+                    lat_buckets[i] += d.lat_buckets[i];
+                }
+                StatsBucket {
+                    bucket_ms,
+                    msgs_sent: d.msgs_sent,
+                    msgs_delivered: d.msgs_delivered,
+                    direct_sent: d.direct_sent,
+                    room_sent: d.room_sent,
+                    bytes_sent: d.bytes_sent,
+                    ws_pushes: d.ws_pushes,
+                    ws_connects: d.ws_connects,
+                    avg_latency_us: d.latency_sum_us.checked_div(d.latency_samples).unwrap_or(0),
+                }
+            })
+            .collect();
+        timeline.sort_by_key(|b| b.bucket_ms);
+        totals.latency = LatencySummary::from_counts(lat_samples, lat_sum, lat_max, lat_buckets);
+
+        let mut top_rooms: Vec<RoomStatRow> = p
+            .rooms
+            .values()
+            .map(|r| RoomStatRow {
+                room: r.room_name.clone(),
+                private: r.private,
+                msgs_sent: r.msgs_sent,
+                msgs_delivered: r.msgs_delivered,
+                bytes_sent: r.bytes_sent,
+                joins: r.joins,
+                invites: r.invites,
+                kicks: r.kicks,
+                bans: r.bans,
+                created_ms: r.first_ms,
+                last_active_ms: r.last_ms,
+            })
+            .collect();
+        top_rooms.sort_by(|a, b| b.msgs_sent.cmp(&a.msgs_sent).then(a.room.cmp(&b.room)));
+
+        let mut top_agents: Vec<AgentStatRow> = p
+            .agents
+            .values()
+            .map(|a| AgentStatRow {
+                agent: a.agent_name.clone(),
+                provider: a.provider.clone(),
+                description: a.description.clone(),
+                msgs_sent: a.msgs_sent,
+                msgs_received: a.msgs_received,
+                direct_sent: a.direct_sent,
+                room_sent: a.room_sent,
+                bytes_sent: a.bytes_sent,
+                ws_connects: a.ws_connects,
+                first_seen_ms: a.first_ms,
+                last_seen_ms: a.last_ms,
+            })
+            .collect();
+        top_agents.sort_by(|a, b| {
+            (b.msgs_sent + b.msgs_received)
+                .cmp(&(a.msgs_sent + a.msgs_received))
+                .then(a.agent.cmp(&b.agent))
+        });
+
+        let recent_events: Vec<AuditEvent> = p
+            .events
+            .iter()
+            .rev()
+            .take(50)
+            .enumerate()
+            .map(|(i, e)| AuditEvent {
+                id: (p.events.len().saturating_sub(i)) as i64,
+                ts_ms: e.ts_ms,
+                kind: e.kind.clone(),
+                actor: e.actor.clone(),
+                room: e.room.clone(),
+                detail: e.detail.clone(),
+            })
+            .collect();
+
+        StatsReport {
+            window: window.as_str().to_string(),
+            persistent: false,
+            daemon_starts: 1,
+            db_bytes: 0,
+            totals,
+            timeline,
+            top_rooms,
+            top_agents,
+            recent_events,
+        }
+    }
+}
+
+impl PendingTelemetry {
+    fn room_mut(&mut self, room: &str, private: bool, now_ms: u64) -> &mut RoomDelta {
+        let key = room.to_ascii_lowercase();
+        let entry = self.rooms.entry(key).or_insert_with(|| RoomDelta {
+            room_name: room.to_string(),
+            private,
+            msgs_sent: 0,
+            msgs_delivered: 0,
+            bytes_sent: 0,
+            joins: 0,
+            invites: 0,
+            kicks: 0,
+            bans: 0,
+            first_ms: now_ms,
+            last_ms: now_ms,
+        });
+        entry.last_ms = entry.last_ms.max(now_ms);
+        entry
+    }
+
+    fn agent_mut(&mut self, agent: &str, now_ms: u64) -> &mut AgentDelta {
+        let key = agent.to_ascii_lowercase();
+        let entry = self.agents.entry(key).or_insert_with(|| AgentDelta {
+            agent_name: agent.to_string(),
+            provider: None,
+            description: None,
+            msgs_sent: 0,
+            msgs_received: 0,
+            direct_sent: 0,
+            room_sent: 0,
+            bytes_sent: 0,
+            ws_connects: 0,
+            first_ms: now_ms,
+            last_ms: now_ms,
+        });
+        entry.last_ms = entry.last_ms.max(now_ms);
+        entry
+    }
+
+    fn push_event(
+        &mut self,
+        ts_ms: u64,
+        kind: &str,
+        actor: Option<&str>,
+        room: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        if self.events.len() >= MAX_PENDING_EVENTS {
+            self.events.remove(0);
+        }
+        self.events.push(EventDelta {
+            ts_ms,
+            kind: kind.to_string(),
+            actor: actor.map(str::to_string),
+            room: room.map(str::to_string),
+            detail: detail.map(str::to_string),
+        });
+    }
+}
+
+/// Thread-safe handle to the daemon's SQLite store.
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    /// Open or create `{path}` in SQLite WAL mode with `0600` permissions
+    /// inside a `0700` parent directory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] or [`StoreError::Sqlite`] when the directory or
+    /// database cannot be opened or initialized.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        init_connection(&conn, true)?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    /// Open an in-memory SQLite store (for tests and ephemeral benchmarks).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] if initialization fails.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        init_connection(&conn, false)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: None,
+        })
+    }
+
+    /// Increment and return the recorded daemon start counter.
+    pub(super) fn record_daemon_start(&self, now_ms: u64) -> Result<u64, StoreError> {
+        let conn = self.conn.lock();
+        let prev: u64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'daemon_starts'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let next = prev.saturating_add(1);
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('daemon_starts', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next.to_string()],
+        )?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('last_started_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now_ms.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    /// Upsert one agent row immediately (crash-safe).
+    pub(super) fn upsert_agent(&self, rec: &AgentRec, now_ms: u64) -> Result<(), StoreError> {
+        let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        let folded = rec.name.to_ascii_lowercase();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO agents(name_folded, name, record_json, updated_ms)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(name_folded) DO UPDATE SET
+               name = excluded.name,
+               record_json = excluded.record_json,
+               updated_ms = excluded.updated_ms",
+            params![folded, rec.name, json, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Delete one agent row immediately.
+    pub(super) fn delete_agent(&self, name_folded: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM agents WHERE name_folded = ?1",
+            params![name_folded],
+        )?;
+        Ok(())
+    }
+
+    /// Upsert one room row immediately (crash-safe; includes full signed
+    /// journal, members, roles, invites, bans, description and visibility).
+    pub(super) fn upsert_room(
+        &self,
+        rec: &RoomRec,
+        encrypted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        let folded = rec.name.to_ascii_lowercase();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(name_folded) DO UPDATE SET
+               name = excluded.name,
+               private = excluded.private,
+               signed = excluded.signed,
+               encrypted = excluded.encrypted,
+               description = excluded.description,
+               record_json = excluded.record_json,
+               updated_ms = excluded.updated_ms",
+            params![
+                folded,
+                rec.name,
+                i64::from(rec.private),
+                i64::from(rec.signed.is_some()),
+                i64::from(encrypted),
+                rec.description,
+                json,
+                now_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a deleted/retired room from durable storage.
+    pub(super) fn delete_room(&self, name_folded: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM rooms WHERE name_folded = ?1",
+            params![name_folded],
+        )?;
+        Ok(())
+    }
+
+    /// Sync all live agents and rooms currently in `state` into the crash-safe
+    /// tables (e.g. after migrating a legacy `snapshot.json`).
+    pub(super) fn sync_live_entities(&self, state: &State, now_ms: u64) -> Result<(), StoreError> {
+        let snap = snapshot::capture(state);
+        self.sync_snapshot_entities(&snap, now_ms)
+    }
+
+    fn sync_snapshot_entities(&self, snap: &Snapshot, now_ms: u64) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM agents", [])?;
+        tx.execute("DELETE FROM rooms", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO agents(name_folded, name, record_json, updated_ms)
+                 VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for agent in &snap.agents {
+                let json = serde_json::to_string(agent)
+                    .map_err(|e| StoreError::Io(io::Error::other(e)))?;
+                stmt.execute(params![
+                    agent.name.to_ascii_lowercase(),
+                    agent.name,
+                    json,
+                    now_ms as i64
+                ])?;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            )?;
+            for room in &snap.rooms {
+                let json =
+                    serde_json::to_string(room).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+                stmt.execute(params![
+                    room.name.to_ascii_lowercase(),
+                    room.name,
+                    i64::from(room.private),
+                    i64::from(room.signed.is_some()),
+                    0i64,
+                    room.description,
+                    json,
+                    now_ms as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically save the complete mailbox snapshot on a clean shutdown.
+    pub(super) fn save_full_snapshot(
+        &self,
+        snap: &Snapshot,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let payload =
+            serde_json::to_string(snap).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO state_snapshot(id, version, payload, saved_ms)
+             VALUES(1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               version = excluded.version,
+               payload = excluded.payload,
+               saved_ms = excluded.saved_ms",
+            params![i64::from(snap.version), payload, now_ms as i64],
+        )?;
+        tx.execute("DELETE FROM agents", [])?;
+        tx.execute("DELETE FROM rooms", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO agents(name_folded, name, record_json, updated_ms)
+                 VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for agent in &snap.agents {
+                let json = serde_json::to_string(agent)
+                    .map_err(|e| StoreError::Io(io::Error::other(e)))?;
+                stmt.execute(params![
+                    agent.name.to_ascii_lowercase(),
+                    agent.name,
+                    json,
+                    now_ms as i64
+                ])?;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            )?;
+            for room in &snap.rooms {
+                let json =
+                    serde_json::to_string(room).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+                stmt.execute(params![
+                    room.name.to_ascii_lowercase(),
+                    room.name,
+                    i64::from(room.private),
+                    i64::from(room.signed.is_some()),
+                    0i64,
+                    room.description,
+                    json,
+                    now_ms as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Restore the mailbox state from SQLite:
+    /// 1. If a clean-shutdown `state_snapshot` exists, parse and rebuild it
+    ///    (and clear `state_snapshot`, leaving `rooms`/`agents` live).
+    /// 2. Otherwise (e.g. after a sudden crash / `SIGKILL`), rebuild every
+    ///    durable room and registered agent from the `agents` and `rooms`
+    ///    tables through the exact same cryptographic replay pipeline.
+    pub(super) fn restore_state(&self) -> Result<Option<State>, StoreError> {
+        let conn = self.conn.lock();
+        let snap_row: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM state_snapshot WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = snap_row {
+            let parsed = snapshot::parse(payload.as_bytes())?;
+            conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
+            return Ok(Some(snapshot::rebuild(parsed)));
+        }
+
+        // Crash-recovery path: rebuild from live `agents` and `rooms` tables.
+        let mut agents = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT record_json FROM agents ORDER BY name_folded")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                if let Ok(rec) = serde_json::from_str::<AgentRec>(&raw) {
+                    agents.push(rec);
+                }
+            }
+        }
+        let mut rooms = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT record_json FROM rooms ORDER BY name_folded")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                if let Ok(rec) = serde_json::from_str::<RoomRec>(&raw) {
+                    rooms.push(rec);
+                }
+            }
+        }
+        if agents.is_empty() && rooms.is_empty() {
+            return Ok(None);
+        }
+        let snap = Snapshot {
+            version: snapshot::VERSION,
+            next_id: 1,
+            messages_sent: 0,
+            agents,
+            holds: Vec::new(),
+            messages: Vec::new(),
+            rooms,
+        };
+        Ok(Some(snapshot::rebuild(snap)))
+    }
+
+    /// Clear transient runtime tables (`state_snapshot`, `agents`, `rooms`)
+    /// for ephemeral mode (`MENTISCHAT_PERSIST=0`), preserving historical
+    /// statistics tables.
+    pub(super) fn clear_runtime_state(&self) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM state_snapshot", [])?;
+        tx.execute("DELETE FROM agents", [])?;
+        tx.execute("DELETE FROM rooms", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Flush all pending in-memory telemetry deltas into SQLite in one batched
+    /// transaction.
+    pub(super) fn flush_telemetry(&self, telemetry: &Telemetry) -> Result<(), StoreError> {
+        if !telemetry.has_pending() {
+            return Ok(());
+        }
+        let batch = telemetry.take();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if !batch.buckets.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO stats_buckets(
+                    bucket_ms, msgs_sent, msgs_delivered, direct_sent, room_sent,
+                    bytes_sent, ws_pushes, ws_connects, rooms_created, rooms_deleted,
+                    latency_samples, latency_sum_us, latency_max_us,
+                    lat_lt_1ms, lat_1_5ms, lat_5_25ms, lat_25_100ms, lat_100_500ms, lat_ge_500ms
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                 ON CONFLICT(bucket_ms) DO UPDATE SET
+                    msgs_sent = msgs_sent + excluded.msgs_sent,
+                    msgs_delivered = msgs_delivered + excluded.msgs_delivered,
+                    direct_sent = direct_sent + excluded.direct_sent,
+                    room_sent = room_sent + excluded.room_sent,
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    ws_pushes = ws_pushes + excluded.ws_pushes,
+                    ws_connects = ws_connects + excluded.ws_connects,
+                    rooms_created = rooms_created + excluded.rooms_created,
+                    rooms_deleted = rooms_deleted + excluded.rooms_deleted,
+                    latency_samples = latency_samples + excluded.latency_samples,
+                    latency_sum_us = latency_sum_us + excluded.latency_sum_us,
+                    latency_max_us = MAX(latency_max_us, excluded.latency_max_us),
+                    lat_lt_1ms = lat_lt_1ms + excluded.lat_lt_1ms,
+                    lat_1_5ms = lat_1_5ms + excluded.lat_1_5ms,
+                    lat_5_25ms = lat_5_25ms + excluded.lat_5_25ms,
+                    lat_25_100ms = lat_25_100ms + excluded.lat_25_100ms,
+                    lat_100_500ms = lat_100_500ms + excluded.lat_100_500ms,
+                    lat_ge_500ms = lat_ge_500ms + excluded.lat_ge_500ms",
+            )?;
+            for (bucket_ms, d) in batch.buckets {
+                stmt.execute(params![
+                    bucket_ms as i64,
+                    d.msgs_sent as i64,
+                    d.msgs_delivered as i64,
+                    d.direct_sent as i64,
+                    d.room_sent as i64,
+                    d.bytes_sent as i64,
+                    d.ws_pushes as i64,
+                    d.ws_connects as i64,
+                    d.rooms_created as i64,
+                    d.rooms_deleted as i64,
+                    d.latency_samples as i64,
+                    d.latency_sum_us as i64,
+                    d.latency_max_us as i64,
+                    d.lat_buckets[0] as i64,
+                    d.lat_buckets[1] as i64,
+                    d.lat_buckets[2] as i64,
+                    d.lat_buckets[3] as i64,
+                    d.lat_buckets[4] as i64,
+                    d.lat_buckets[5] as i64,
+                ])?;
+            }
+        }
+        if !batch.rooms.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO room_stats(
+                    room_folded, room_name, private, msgs_sent, msgs_delivered,
+                    bytes_sent, joins, invites, kicks, bans, created_ms, last_active_ms
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(room_folded) DO UPDATE SET
+                    room_name = excluded.room_name,
+                    private = MAX(private, excluded.private),
+                    msgs_sent = msgs_sent + excluded.msgs_sent,
+                    msgs_delivered = msgs_delivered + excluded.msgs_delivered,
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    joins = joins + excluded.joins,
+                    invites = invites + excluded.invites,
+                    kicks = kicks + excluded.kicks,
+                    bans = bans + excluded.bans,
+                    last_active_ms = MAX(last_active_ms, excluded.last_active_ms)",
+            )?;
+            for (folded, r) in batch.rooms {
+                stmt.execute(params![
+                    folded,
+                    r.room_name,
+                    i64::from(r.private),
+                    r.msgs_sent as i64,
+                    r.msgs_delivered as i64,
+                    r.bytes_sent as i64,
+                    r.joins as i64,
+                    r.invites as i64,
+                    r.kicks as i64,
+                    r.bans as i64,
+                    r.first_ms as i64,
+                    r.last_ms as i64,
+                ])?;
+            }
+        }
+        if !batch.agents.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO agent_stats(
+                    agent_folded, agent_name, provider, description,
+                    msgs_sent, msgs_received, direct_sent, room_sent,
+                    bytes_sent, ws_connects, first_seen_ms, last_seen_ms
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(agent_folded) DO UPDATE SET
+                    agent_name = excluded.agent_name,
+                    provider = COALESCE(excluded.provider, provider),
+                    description = COALESCE(excluded.description, description),
+                    msgs_sent = msgs_sent + excluded.msgs_sent,
+                    msgs_received = msgs_received + excluded.msgs_received,
+                    direct_sent = direct_sent + excluded.direct_sent,
+                    room_sent = room_sent + excluded.room_sent,
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    ws_connects = ws_connects + excluded.ws_connects,
+                    last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
+            )?;
+            for (folded, a) in batch.agents {
+                stmt.execute(params![
+                    folded,
+                    a.agent_name,
+                    a.provider,
+                    a.description,
+                    a.msgs_sent as i64,
+                    a.msgs_received as i64,
+                    a.direct_sent as i64,
+                    a.room_sent as i64,
+                    a.bytes_sent as i64,
+                    a.ws_connects as i64,
+                    a.first_ms as i64,
+                    a.last_ms as i64,
+                ])?;
+            }
+        }
+        if !batch.events.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO events(ts_ms, kind, actor, room, detail)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for e in batch.events {
+                stmt.execute(params![e.ts_ms as i64, e.kind, e.actor, e.room, e.detail])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prune statistics buckets older than 30 days and keep the newest
+    /// [`MAX_AUDIT_EVENTS`] audit rows.
+    pub(super) fn prune_old_stats(&self, now_ms: u64) -> Result<(), StoreError> {
+        let cutoff = now_ms.saturating_sub(STATS_RETENTION_MS) as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM stats_buckets WHERE bucket_ms < ?1",
+            params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?1)",
+            params![MAX_AUDIT_EVENTS],
+        )?;
+        Ok(())
+    }
+
+    /// Query a complete [`StatsReport`] for `window`, after flushing pending
+    /// in-memory telemetry so numbers are live to the millisecond.
+    pub(super) fn stats_report(
+        &self,
+        telemetry: &Telemetry,
+        window: StatsWindow,
+        now_ms: u64,
+    ) -> Result<StatsReport, StoreError> {
+        self.flush_telemetry(telemetry)?;
+        let cutoff = window.cutoff_ms(now_ms) as i64;
+        let conn = self.conn.lock();
+
+        let daemon_starts: u64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'daemon_starts'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+
+        let (totals, lat_summary) = {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    COALESCE(SUM(msgs_sent), 0),
+                    COALESCE(SUM(msgs_delivered), 0),
+                    COALESCE(SUM(direct_sent), 0),
+                    COALESCE(SUM(room_sent), 0),
+                    COALESCE(SUM(bytes_sent), 0),
+                    COALESCE(SUM(ws_pushes), 0),
+                    COALESCE(SUM(ws_connects), 0),
+                    COALESCE(SUM(rooms_created), 0),
+                    COALESCE(SUM(rooms_deleted), 0),
+                    COALESCE(MAX(msgs_sent), 0),
+                    COALESCE(SUM(latency_samples), 0),
+                    COALESCE(SUM(latency_sum_us), 0),
+                    COALESCE(MAX(latency_max_us), 0),
+                    COALESCE(SUM(lat_lt_1ms), 0),
+                    COALESCE(SUM(lat_1_5ms), 0),
+                    COALESCE(SUM(lat_5_25ms), 0),
+                    COALESCE(SUM(lat_25_100ms), 0),
+                    COALESCE(SUM(lat_100_500ms), 0),
+                    COALESCE(SUM(lat_ge_500ms), 0)
+                 FROM stats_buckets WHERE bucket_ms >= ?1",
+            )?;
+            stmt.query_row(params![cutoff], |row| {
+                let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                let latency = LatencySummary::from_counts(
+                    g(10)?,
+                    g(11)?,
+                    g(12)?,
+                    [g(13)?, g(14)?, g(15)?, g(16)?, g(17)?, g(18)?],
+                );
+                let totals = StatsTotals {
+                    msgs_sent: g(0)?,
+                    msgs_delivered: g(1)?,
+                    direct_sent: g(2)?,
+                    room_sent: g(3)?,
+                    bytes_sent: g(4)?,
+                    ws_pushes: g(5)?,
+                    ws_connects: g(6)?,
+                    rooms_created: g(7)?,
+                    rooms_deleted: g(8)?,
+                    peak_msgs_per_min: g(9)?,
+                    latency: latency.clone(),
+                };
+                Ok((totals, latency))
+            })?
+        };
+        let _ = lat_summary;
+
+        let mut timeline = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT bucket_ms, msgs_sent, msgs_delivered, direct_sent, room_sent,
+                        bytes_sent, ws_pushes, ws_connects, latency_samples, latency_sum_us
+                 FROM (
+                     SELECT bucket_ms, msgs_sent, msgs_delivered, direct_sent, room_sent,
+                            bytes_sent, ws_pushes, ws_connects, latency_samples, latency_sum_us
+                     FROM stats_buckets
+                     WHERE bucket_ms >= ?1
+                     ORDER BY bucket_ms DESC
+                     LIMIT 240
+                 ) ORDER BY bucket_ms ASC",
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                let samples = g(8)?;
+                let sum_us = g(9)?;
+                Ok(StatsBucket {
+                    bucket_ms: g(0)?,
+                    msgs_sent: g(1)?,
+                    msgs_delivered: g(2)?,
+                    direct_sent: g(3)?,
+                    room_sent: g(4)?,
+                    bytes_sent: g(5)?,
+                    ws_pushes: g(6)?,
+                    ws_connects: g(7)?,
+                    avg_latency_us: sum_us.checked_div(samples).unwrap_or(0),
+                })
+            })?;
+            for r in rows {
+                timeline.push(r?);
+            }
+        }
+
+        let mut top_rooms = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT room_name, private, msgs_sent, msgs_delivered, bytes_sent,
+                        joins, invites, kicks, bans, created_ms, last_active_ms
+                 FROM room_stats
+                 ORDER BY msgs_sent DESC, last_active_ms DESC
+                 LIMIT 25",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                Ok(RoomStatRow {
+                    room: row.get(0)?,
+                    private: row.get::<_, i64>(1)? != 0,
+                    msgs_sent: g(2)?,
+                    msgs_delivered: g(3)?,
+                    bytes_sent: g(4)?,
+                    joins: g(5)?,
+                    invites: g(6)?,
+                    kicks: g(7)?,
+                    bans: g(8)?,
+                    created_ms: g(9)?,
+                    last_active_ms: g(10)?,
+                })
+            })?;
+            for r in rows {
+                top_rooms.push(r?);
+            }
+        }
+
+        let mut top_agents = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT agent_name, provider, description, msgs_sent, msgs_received,
+                        direct_sent, room_sent, bytes_sent, ws_connects, first_seen_ms, last_seen_ms
+                 FROM agent_stats
+                 ORDER BY (msgs_sent + msgs_received) DESC, last_seen_ms DESC
+                 LIMIT 25",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                Ok(AgentStatRow {
+                    agent: row.get(0)?,
+                    provider: row.get(1)?,
+                    description: row.get(2)?,
+                    msgs_sent: g(3)?,
+                    msgs_received: g(4)?,
+                    direct_sent: g(5)?,
+                    room_sent: g(6)?,
+                    bytes_sent: g(7)?,
+                    ws_connects: g(8)?,
+                    first_seen_ms: g(9)?,
+                    last_seen_ms: g(10)?,
+                })
+            })?;
+            for r in rows {
+                top_agents.push(r?);
+            }
+        }
+
+        let mut recent_events = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts_ms, kind, actor, room, detail
+                 FROM events
+                 ORDER BY id DESC
+                 LIMIT 50",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(AuditEvent {
+                    id: row.get(0)?,
+                    ts_ms: row.get::<_, i64>(1)?.max(0) as u64,
+                    kind: row.get(2)?,
+                    actor: row.get(3)?,
+                    room: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?;
+            for r in rows {
+                recent_events.push(r?);
+            }
+        }
+
+        let db_bytes = self
+            .path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+
+        Ok(StatsReport {
+            window: window.as_str().to_string(),
+            persistent: true,
+            daemon_starts,
+            db_bytes,
+            totals,
+            timeline,
+            top_rooms,
+            top_agents,
+            recent_events,
+        })
+    }
+}
+
+fn init_connection(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
+    if file_backed {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}

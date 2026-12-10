@@ -39,6 +39,7 @@ use crate::signed::{deregister_payload, reclaim_payload};
 
 mod clock;
 mod convos;
+mod db;
 mod delivery;
 mod keyring;
 mod log;
@@ -57,6 +58,10 @@ mod stream;
 mod traffic;
 
 pub use clock::{now_rfc3339, rfc3339};
+pub use db::{
+    AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket, StatsReport, StatsTotals,
+    StatsWindow, Store, StoreError, STORE_FILE,
+};
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
@@ -158,6 +163,10 @@ pub struct Bus {
     clock: Clock,
     /// Whether messages sent and read are logged, and with how much of a body.
     traffic: traffic::Traffic,
+    /// Optional SQLite durable store for crash-safe rooms and statistics.
+    store: Option<db::Store>,
+    /// Low-overhead hot-path telemetry buffer flushed to [`store`](Self::store).
+    telemetry: db::Telemetry,
 }
 
 impl Bus {
@@ -194,7 +203,158 @@ impl Bus {
             data_dir: data_dir.to_path_buf(),
             clock: Clock::System,
             traffic: traffic::Traffic::default(),
+            store: None,
+            telemetry: db::Telemetry::default(),
         })
+    }
+
+    /// Attach a SQLite durable store at `path` (typically
+    /// `{data_dir}/mentischat.db`) in WAL mode.
+    ///
+    /// Restores rooms, agents, signed journals and retained mail from SQLite
+    /// when nothing was already restored from a legacy `snapshot.json`, or
+    /// migrates a restored legacy snapshot into SQLite. Subsequent room and
+    /// agent structural changes persist immediately for crash durability, and
+    /// traffic statistics flush in batches.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when the database cannot be opened, initialized or read.
+    pub fn with_store(mut self, path: &Path) -> Result<Self, StoreError> {
+        let store = db::Store::open(path)?;
+        self.attach_store(store)?;
+        Ok(self)
+    }
+
+    /// Attach an in-memory SQLite store (for tests and ephemeral telemetry).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when SQLite initialization fails.
+    pub fn with_memory_store(mut self) -> Result<Self, StoreError> {
+        let store = db::Store::open_in_memory()?;
+        self.attach_store(store)?;
+        Ok(self)
+    }
+
+    fn attach_store(&mut self, store: db::Store) -> Result<(), StoreError> {
+        let now = self.now_ms();
+        let _ = store.record_daemon_start(now)?;
+        let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
+        if has_legacy_state {
+            store.sync_live_entities(&self.state, now)?;
+        } else if let Some(restored) = store.restore_state()? {
+            // Preserve builder settings already applied to `self.state`.
+            let keyring = self.state.keyring.take();
+            let require_signatures = self.state.require_signatures;
+            let room_capacity = self.state.room_capacity;
+            let byte_budget = self.state.byte_budget;
+            self.state = restored;
+            self.state.keyring = keyring;
+            self.state.require_signatures = require_signatures;
+            self.state.room_capacity = room_capacity;
+            self.state.byte_budget = byte_budget;
+        }
+        self.store = Some(store);
+        self.telemetry
+            .record_event("daemon_started", None, None, None, now);
+        Ok(())
+    }
+
+    /// Flush accumulated in-memory telemetry deltas into SQLite (a no-op when
+    /// no store is attached or nothing is pending).
+    pub fn flush_stats(&self) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.flush_telemetry(&self.telemetry) {
+                tracing::warn!(error = %e, "could not flush telemetry to sqlite");
+            }
+        }
+    }
+
+    /// Prune expired statistics buckets and old audit events from SQLite.
+    pub fn prune_stats(&self) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.prune_old_stats(self.now_ms()) {
+                tracing::warn!(error = %e, "could not prune old sqlite stats");
+            }
+        }
+    }
+
+    /// Query statistics for `window` (`1h`, `24h`, `7d`, `all`), flushing any
+    /// pending in-memory deltas first when SQLite is attached.
+    pub fn stats_report(&self, window: StatsWindow) -> StatsReport {
+        let now = self.now_ms();
+        if let Some(store) = &self.store {
+            match store.stats_report(&self.telemetry, window, now) {
+                Ok(report) => return report,
+                Err(e) => {
+                    tracing::warn!(error = %e, "sqlite stats query failed; falling back to memory");
+                }
+            }
+        }
+        self.telemetry.snapshot_in_memory(window, now)
+    }
+
+    pub(super) fn persist_agent_by_key(&self, folded: &str) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let now = self.now_ms();
+        match self.state.roster.get(folded) {
+            Some(agent) => {
+                let rec = snapshot::agent_rec(&agent);
+                if let Err(e) = store.upsert_agent(&rec, now) {
+                    tracing::warn!(agent = folded, error = %e, "sqlite agent persist failed");
+                }
+            }
+            None => {
+                if let Err(e) = store.delete_agent(folded) {
+                    tracing::warn!(agent = folded, error = %e, "sqlite agent delete failed");
+                }
+            }
+        }
+    }
+
+    pub(super) fn persist_room_by_key(&self, folded: &str) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let now = self.now_ms();
+        match self.state.rooms.get(folded) {
+            Some(room) => {
+                let encrypted = room
+                    .inner
+                    .lock()
+                    .signed
+                    .as_ref()
+                    .is_some_and(|s| s.epoch > 0);
+                match snapshot::room_rec(&room) {
+                    Some(rec) => {
+                        if let Err(e) = store.upsert_room(&rec, encrypted, now) {
+                            tracing::warn!(room = folded, error = %e, "sqlite room persist failed");
+                        }
+                    }
+                    None => {
+                        if let Err(e) = store.delete_room(folded) {
+                            tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Err(e) = store.delete_room(folded) {
+                    tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_store_entities(&self) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.sync_live_entities(&self.state, self.now_ms()) {
+                tracing::warn!(error = %e, "sqlite entity sync failed");
+            }
+        }
     }
 
     /// Keep name-to-key bindings in the on-disk registry at `path`
@@ -501,6 +661,21 @@ impl Bus {
         let outcome = register_outcome(&agent, true);
         state.add_agent(key.clone(), Arc::new(agent));
         holds.remove(&key);
+        drop(holds);
+        self.persist_agent_by_key(&key);
+        self.telemetry.record_agent_meta(
+            &outcome.agent,
+            outcome.provider.as_deref(),
+            outcome.description.as_deref(),
+            now,
+        );
+        self.telemetry.record_event(
+            "agent_registered",
+            Some(&outcome.agent),
+            None,
+            outcome.provider.as_deref(),
+            now,
+        );
         Ok(outcome)
     }
 
@@ -570,10 +745,22 @@ impl Bus {
         // Only the registration that was checked: one that replaced it since
         // has not been proven.
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
-            Some((agent, discarded)) => Ok(DiscardOutcome {
-                agent: agent.name.to_string(),
-                discarded,
-            }),
+            Some((agent, discarded)) => {
+                let agent_name = agent.name.to_string();
+                self.persist_agent_by_key(&key);
+                self.sync_store_entities();
+                self.telemetry.record_event(
+                    "agent_deregistered",
+                    Some(&agent_name),
+                    None,
+                    None,
+                    self.now_ms(),
+                );
+                Ok(DiscardOutcome {
+                    agent: agent_name,
+                    discarded,
+                })
+            }
             None => Err(state.unregistered(name.as_str())),
         }
     }
@@ -677,6 +864,8 @@ impl Bus {
             self.now_ms(),
         )?;
         self.traffic.sent(&msg, traffic::Body::Plain);
+        self.telemetry
+            .record_direct_send(&msg.from, msg.body.len(), msg.created_ms);
         Ok(SendReceipt::new(&msg, Reach::Direct(heard)))
     }
 
@@ -745,6 +934,8 @@ impl Bus {
             }
         };
         self.traffic.sent(&msg, traffic::Body::Signed);
+        self.telemetry
+            .record_direct_send(&msg.from, body.len(), msg.created_ms);
         Ok(SendReceipt::new(&msg, Reach::Direct(heard)))
     }
 
@@ -834,8 +1025,17 @@ impl Bus {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
             Pulled::Nothing => Ok(None),
             Pulled::Batch(batch) => Ok(Some({
-                self.traffic
-                    .read(&agent.name, &batch.messages, self.now_ms());
+                let now = self.now_ms();
+                self.traffic.read(&agent.name, &batch.messages, now);
+                for m in &batch.messages {
+                    self.telemetry.record_delivery(
+                        &agent.name,
+                        m.room.as_deref(),
+                        false,
+                        m.created_ms,
+                        now,
+                    );
+                }
                 Taken {
                     agent: agent.name.clone(),
                     messages: batch.messages,
@@ -931,7 +1131,11 @@ impl Bus {
             .transpose()?
             .filter(|d| !d.is_empty());
         let (state, agent) = self.active(agent)?;
-        state.create_room(&agent, room, private, description)
+        let info = state.create_room(&agent, room, private, description)?;
+        self.persist_room_by_key(&room.folded());
+        self.telemetry
+            .record_room_created(&info.room, info.private, &agent.name, self.now_ms());
+        Ok(info)
     }
 
     /// Join `room`: a public room takes anyone, a private one only an agent
@@ -946,7 +1150,16 @@ impl Bus {
     /// not invited to); `shutting_down`.
     pub async fn join_room(&self, agent: &AgentName, room: &RoomName) -> Result<RoomInfo, MailErr> {
         let (state, agent) = self.active(agent)?;
-        state.join_room(&agent, room)
+        let info = state.join_room(&agent, room)?;
+        self.persist_room_by_key(&room.folded());
+        self.telemetry.record_room_membership(
+            &info.room,
+            "join",
+            Some(&agent.name),
+            None,
+            self.now_ms(),
+        );
+        Ok(info)
     }
 
     /// Let `invitee` join `room`, which only a member may do. The invitee
@@ -965,7 +1178,16 @@ impl Bus {
     ) -> Result<RoomInfo, MailErr> {
         let (state, agent) = self.active(agent)?;
         let invitee = state.agent(invitee.as_str(), Key::fold(invitee.as_str()).as_str())?;
-        state.invite(&agent, room, &invitee)
+        let info = state.invite(&agent, room, &invitee)?;
+        self.persist_room_by_key(&room.folded());
+        self.telemetry.record_room_membership(
+            &info.room,
+            "invite",
+            Some(&agent.name),
+            Some(&invitee.name),
+            self.now_ms(),
+        );
+        Ok(info)
     }
 
     /// Leave `room`; the room is deleted with its last member.
@@ -980,6 +1202,19 @@ impl Bus {
     ) -> Result<LeaveOutcome, MailErr> {
         let (state, agent) = self.active(agent)?;
         let deleted = state.leave_room(&agent, room)?;
+        self.persist_room_by_key(&room.folded());
+        if deleted {
+            self.telemetry
+                .record_room_deleted(room.as_str(), Some(&agent.name), self.now_ms());
+        } else {
+            self.telemetry.record_room_membership(
+                room.as_str(),
+                "leave",
+                Some(&agent.name),
+                None,
+                self.now_ms(),
+            );
+        }
         Ok(LeaveOutcome {
             room: room.to_string(),
             deleted,
@@ -1034,6 +1269,14 @@ impl Bus {
             signed::SendGate::Unsigned,
         )?;
         self.traffic.sent(&msg, traffic::Body::Plain);
+        let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
+        self.telemetry.record_room_send(
+            &msg.from,
+            room.as_str(),
+            private,
+            msg.body.len(),
+            msg.created_ms,
+        );
         Ok(SendReceipt::new(&msg, Reach::Room(heard)))
     }
 
@@ -1124,6 +1367,9 @@ impl Bus {
         }
         if !out.is_empty() {
             state.compact_convos();
+            if !out.dropped_agents.is_empty() {
+                self.sync_store_entities();
+            }
         }
         state.prune_invites();
         Ok(out)
@@ -1145,7 +1391,14 @@ impl Bus {
     /// startup, which also clears whatever a persisted run left. Parked pulls
     /// fail `unregistered`. Returns `(messages, agents)` removed.
     pub async fn clear(&self) -> Result<(i64, i64), MailErr> {
-        Ok(self.open()?.clear())
+        let cleared = self.open()?.clear();
+        if let Some(store) = &self.store {
+            if let Err(e) = store.clear_runtime_state() {
+                tracing::warn!(error = %e, "could not clear sqlite runtime state");
+            }
+        }
+        let _ = snapshot::remove_snapshot(&self.data_dir);
+        Ok(cleared)
     }
 
     /// Mark the bus closed: every parked waiter fails `shutting_down` and no
@@ -1159,14 +1412,21 @@ impl Bus {
         self.state.closed.store(true, Ordering::Relaxed);
         self.state.release_all_streams();
         self.state.clear();
+        if let Some(store) = &self.store {
+            if let Err(e) = store.clear_runtime_state() {
+                tracing::warn!(error = %e, "could not clear sqlite runtime state on shutdown");
+            }
+            if let Err(e) = store.flush_telemetry(&self.telemetry) {
+                tracing::warn!(error = %e, "could not flush telemetry on shutdown");
+            }
+        }
         Ok(())
     }
 
     /// Mark the bus closed like [`shutdown`](Self::shutdown) but keep the
-    /// roster and mail: write them to `{data_dir}/snapshot.json`
-    /// (`MENTISCHAT_PERSIST=1`), where the next [`Bus::new`] finds them. A
-    /// failure to write is logged and loses the mailbox, which is all a
-    /// crash would have done.
+    /// roster, rooms and mail: when a SQLite [`Store`] is attached, write the
+    /// full snapshot atomically and flush telemetry; otherwise write
+    /// `{data_dir}/snapshot.json`.
     pub async fn close(&self) {
         self.state.closed.store(true, Ordering::Relaxed);
         self.state.wake_all();
@@ -1174,7 +1434,14 @@ impl Bus {
         // flight is in it as unread mail.
         self.state.release_all_streams();
         let snapshot = snapshot::capture(&self.state);
-        if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_full_snapshot(&snapshot, self.now_ms()) {
+                tracing::error!(error = %e, "could not write the sqlite mailbox snapshot");
+            }
+            if let Err(e) = store.flush_telemetry(&self.telemetry) {
+                tracing::warn!(error = %e, "could not flush telemetry on close");
+            }
+        } else if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
             tracing::error!(error = %e, "could not write the mailbox snapshot");
         }
     }

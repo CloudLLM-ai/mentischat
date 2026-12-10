@@ -22,7 +22,7 @@ use ratatui::crossterm::{
 use super::rooms::{RoomAction, RoomActionOutcome};
 use super::terminal::{forward, scoped_panic_hook, PanicHook};
 use super::{Dashboard, Info, LogBuffer, MainTab};
-use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview};
+use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview, StatsReport, StatsWindow};
 use crate::config::RuntimeConfig;
 
 const REFRESH: Duration = Duration::from_millis(500);
@@ -124,6 +124,19 @@ pub type LiveRoomsSnapshot = (
     Option<(String, Vec<OperatorRoomMessage>)>,
 );
 
+/// Callbacks supplying live daemon state and executing signed room actions for
+/// [`run_live`].
+pub struct LiveFeeds<O, R, S, A> {
+    /// Returns the latest roster and message overview.
+    pub overview: O,
+    /// Returns live chatrooms and the currently selected room's messages.
+    pub live_rooms: R,
+    /// Returns a statistics report for the requested window.
+    pub live_stats: S,
+    /// Executes a signed operator room action from the Rooms tab.
+    pub on_room_action: A,
+}
+
 /// Like [`run`], backed by a shared [`RuntimeConfig`] so environment edits
 /// take effect live or trigger a daemon restart.
 ///
@@ -138,9 +151,12 @@ pub fn run_with_config(
     config: Arc<RuntimeConfig>,
 ) -> io::Result<bool> {
     run_live(
-        overview,
-        |_| None,
-        |_| Err("room management is unavailable in this view".into()),
+        LiveFeeds {
+            overview,
+            live_rooms: |_: Option<&str>| None,
+            live_stats: |_| None,
+            on_room_action: |_| Err("room management is unavailable in this view".into()),
+        },
         logs,
         info,
         running,
@@ -148,24 +164,28 @@ pub fn run_with_config(
     )
 }
 
-/// Full interactive terminal view with live chatroom streaming and signed
-/// operator room actions (invite, token mint, kick/ban/unban, create room).
+/// Full interactive terminal view with live chatroom streaming, SQLite stats,
+/// and signed operator room actions.
 ///
 /// # Errors
 ///
 /// Any terminal I/O failure.
-pub fn run_live(
-    mut overview: impl FnMut() -> Option<Overview>,
-    mut live_rooms: impl FnMut(Option<&str>) -> Option<LiveRoomsSnapshot>,
-    on_room_action: impl FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
+pub fn run_live<O, R, S, A>(
+    mut feeds: LiveFeeds<O, R, S, A>,
     logs: &LogBuffer,
     info: Info,
     running: &AtomicBool,
     config: Arc<RuntimeConfig>,
-) -> io::Result<bool> {
+) -> io::Result<bool>
+where
+    O: FnMut() -> Option<Overview>,
+    R: FnMut(Option<&str>) -> Option<LiveRoomsSnapshot>,
+    S: FnMut(StatsWindow) -> Option<StatsReport>,
+    A: FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
+{
     let mut dash = Dashboard::with_config(info, config)
         .with_clipboard(copy_to_system_clipboard)
-        .with_room_handler(on_room_action);
+        .with_room_handler(feeds.on_room_action);
     // ratatui's hook restores the terminal on a panic on *any* thread; the
     // view keeps drawing after a request handler panics, so scope it to this
     // thread and give every other thread the hook that was there before.
@@ -188,13 +208,18 @@ pub fn run_live(
                 REFRESH
             };
             if last_refresh.is_none_or(|t| t.elapsed() >= cadence) {
-                if let Some(fresh) = overview() {
+                if let Some(fresh) = (feeds.overview)() {
                     latest = fresh;
                 }
                 dash.update(logs.lines(), latest.clone());
                 let sel = dash.selected_room().map(str::to_string);
-                if let Some((rooms, msgs)) = live_rooms(sel.as_deref()) {
+                if let Some((rooms, msgs)) = (feeds.live_rooms)(sel.as_deref()) {
                     dash.update_rooms(rooms, msgs);
+                }
+                if dash.main_tab() == MainTab::Stats {
+                    if let Some(report) = (feeds.live_stats)(dash.stats_window()) {
+                        dash.update_stats(report);
+                    }
                 }
                 last_refresh = Some(Instant::now());
             }
@@ -202,6 +227,7 @@ pub fn run_live(
             if event::poll(POLL)? {
                 let prev_tab = dash.main_tab();
                 let prev_room = dash.selected_room().map(str::to_string);
+                let prev_win = dash.stats_window();
                 let mut needs_refresh = false;
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -218,6 +244,7 @@ pub fn run_live(
                 if needs_refresh
                     || dash.main_tab() != prev_tab
                     || dash.selected_room().map(str::to_string) != prev_room
+                    || dash.stats_window() != prev_win
                 {
                     last_refresh = None;
                 }

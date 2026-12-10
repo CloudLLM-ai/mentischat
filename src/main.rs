@@ -382,40 +382,44 @@ async fn run_daemon() -> ExitCode {
             let overview_handle = handle.clone();
             let rooms_bus = bus.clone();
             let rooms_handle = handle.clone();
+            let stats_bus = bus.clone();
             let action_bus = bus;
             let action_handle = handle;
             tui::run_guarded(
                 || {
                     tui::run_live(
-                        || overview_handle.block_on(overview_bus.overview()).ok(),
-                        move |selected| {
-                            let view = rooms_handle.block_on(rooms_bus.operator_view()).ok()?;
-                            let target = selected
-                                .and_then(|s| {
-                                    view.rooms
-                                        .iter()
-                                        .find(|r| r.room.eq_ignore_ascii_case(s))
-                                        .map(|r| r.room.clone())
-                                })
-                                .or_else(|| view.rooms.first().map(|r| r.room.clone()));
-                            let msgs = target.and_then(|name| {
-                                let parsed = mentischat::names::RoomName::parse(&name).ok()?;
-                                let list = rooms_handle
-                                    .block_on(rooms_bus.operator_room_messages(&parsed, 200))
-                                    .ok()?;
-                                Some((name, list))
-                            });
-                            Some((view.rooms, msgs))
-                        },
-                        move |action| {
-                            let op = op_handle
-                                .as_ref()
-                                .ok_or_else(|| "operator agent is unavailable".to_string())?;
-                            action_handle.block_on(tui::execute_room_action(
-                                &action_bus,
-                                op,
-                                action,
-                            ))
+                        tui::LiveFeeds {
+                            overview: || overview_handle.block_on(overview_bus.overview()).ok(),
+                            live_rooms: move |selected: Option<&str>| {
+                                let view = rooms_handle.block_on(rooms_bus.operator_view()).ok()?;
+                                let target = selected
+                                    .and_then(|s| {
+                                        view.rooms
+                                            .iter()
+                                            .find(|r| r.room.eq_ignore_ascii_case(s))
+                                            .map(|r| r.room.clone())
+                                    })
+                                    .or_else(|| view.rooms.first().map(|r| r.room.clone()));
+                                let msgs = target.and_then(|name| {
+                                    let parsed = mentischat::names::RoomName::parse(&name).ok()?;
+                                    let list = rooms_handle
+                                        .block_on(rooms_bus.operator_room_messages(&parsed, 200))
+                                        .ok()?;
+                                    Some((name, list))
+                                });
+                                Some((view.rooms, msgs))
+                            },
+                            live_stats: move |window| Some(stats_bus.stats_report(window)),
+                            on_room_action: move |action| {
+                                let op = op_handle
+                                    .as_ref()
+                                    .ok_or_else(|| "operator agent is unavailable".to_string())?;
+                                action_handle.block_on(tui::execute_room_action(
+                                    &action_bus,
+                                    op,
+                                    action,
+                                ))
+                            },
                         },
                         &logs,
                         info,

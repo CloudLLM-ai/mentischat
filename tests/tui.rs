@@ -1567,20 +1567,23 @@ fn left_and_right_arrows_switch_between_logs_and_rooms_tabs() {
     assert!(out.contains("←→ switch tab"), "{out}");
     assert_eq!(dash.main_tab(), MainTab::Logs);
 
-    // With 0 rooms, Right switches Logs -> Rooms and Left switches Rooms -> Logs.
+    // With 0 rooms, Right cycles Logs -> Rooms -> Stats -> Logs, and Left reverses.
     dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+    dash.on_key(KeyCode::Right, none);
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    dash.on_key(KeyCode::Left, none);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+    dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Left, none);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 
-    // Left on Logs also switches to Rooms, and Right with 0 rooms returns to Logs.
-    dash.on_key(KeyCode::Left, none);
-    assert_eq!(dash.main_tab(), MainTab::Rooms);
-    dash.on_key(KeyCode::Right, none);
-    assert_eq!(dash.main_tab(), MainTab::Logs);
-
-    // With rooms present, Right steps Logs -> Rooms (list) -> Participants -> Messages -> Logs,
-    // and Left steps back Messages -> Participants -> List -> Logs.
+    // With rooms present, Right steps Logs -> Rooms (list) -> Participants -> Messages -> Stats -> Logs,
+    // and Left steps back cleanly.
     dash.update_rooms(
         sample_rooms(),
         Some(("lobby".into(), sample_room_messages())),
@@ -1591,18 +1594,100 @@ fn left_and_right_arrows_switch_between_logs_and_rooms_tabs() {
     assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Right, none); // participants -> messages
     assert_eq!(dash.main_tab(), MainTab::Rooms);
+    dash.on_key(KeyCode::Right, none); // messages -> stats
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+    dash.on_key(KeyCode::Right, none); // stats -> logs
+    assert_eq!(dash.main_tab(), MainTab::Logs);
+
+    dash.on_key(KeyCode::Left, none); // logs -> stats
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+    dash.on_key(KeyCode::Left, none); // stats -> messages
+    assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Left, none); // messages -> participants
     assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Left, none); // participants -> list
     assert_eq!(dash.main_tab(), MainTab::Rooms);
     dash.on_key(KeyCode::Left, none); // list -> logs
     assert_eq!(dash.main_tab(), MainTab::Logs);
+}
 
-    dash.on_key(KeyCode::Right, none); // logs -> list
-    dash.on_key(KeyCode::Right, none); // list -> participants
-    dash.on_key(KeyCode::Right, none); // participants -> messages
-    dash.on_key(KeyCode::Right, none); // messages -> logs
-    assert_eq!(dash.main_tab(), MainTab::Logs);
+/// The Stats tab renders SQLite telemetry totals, latency histogram, top
+/// rooms/agents and audit events using only standard terminal palette colors,
+/// and supports clicking tabs/windows or pressing `3` / `w`.
+#[tokio::test]
+async fn stats_tab_renders_telemetry_and_switches_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(mentischat::bus::STORE_FILE);
+    let bus = Bus::new(&dir.path().join("bus"))
+        .unwrap()
+        .with_store(&db)
+        .unwrap();
+    bus.register(&AgentName::parse("Orion").unwrap())
+        .await
+        .unwrap();
+    bus.register(&AgentName::parse("Agy").unwrap())
+        .await
+        .unwrap();
+    bus.create_room(
+        &AgentName::parse("Orion").unwrap(),
+        &RoomName::parse("ops").unwrap(),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    bus.invite(
+        &AgentName::parse("Orion").unwrap(),
+        &RoomName::parse("ops").unwrap(),
+        &AgentName::parse("Agy").unwrap(),
+    )
+    .await
+    .unwrap();
+    bus.join_room(
+        &AgentName::parse("Agy").unwrap(),
+        &RoomName::parse("ops").unwrap(),
+    )
+    .await
+    .unwrap();
+    bus.send_room(
+        &AgentName::parse("Orion").unwrap(),
+        &RoomName::parse("ops").unwrap(),
+        "stats hello".into(),
+    )
+    .await
+    .unwrap();
+    bus.check_inbox(&AgentName::parse("Agy").unwrap(), 0)
+        .await
+        .unwrap();
+
+    let mut dash = dashboard();
+    let buf = painted(&mut dash, 120, 34);
+    let (sx, sy) = find(&buf, "Stats");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), sx, sy);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
+
+    dash.update_stats(bus.stats_report(dash.stats_window()));
+    let stats_buf = painted(&mut dash, 120, 34);
+    let text = rendered(&mut dash, 120, 34);
+    assert!(text.contains("SQLite"), "{text}");
+    assert!(text.contains("#ops"), "{text}");
+    assert!(text.contains("Orion"), "{text}");
+    assert!(text.contains("Latency Histogram"), "{text}");
+    assert!(text.contains("Recent Events"), "{text}");
+    for cell in &stats_buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // Window switches via click and via 'w' key.
+    let (hx, hy) = find(&stats_buf, "[1h]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), hx + 1, hy);
+    assert_eq!(dash.stats_window(), mentischat::bus::StatsWindow::Hour);
+    dash.on_key(KeyCode::Char('w'), KeyModifiers::NONE);
+    assert_eq!(dash.stats_window(), mentischat::bus::StatsWindow::Day);
+    dash.on_key(KeyCode::Char('3'), KeyModifiers::NONE);
+    assert_eq!(dash.main_tab(), MainTab::Stats);
 }
 
 /// The Rooms tab splits the left pane horizontally into Rooms (top) and

@@ -26,7 +26,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview, Role};
+use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview, Role, StatsReport, StatsWindow};
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 
 mod banner;
@@ -36,7 +36,7 @@ pub mod rooms;
 mod terminal;
 
 pub use log_buffer::LogBuffer;
-pub use painter::{run, run_live, run_with_config};
+pub use painter::{run, run_live, run_with_config, LiveFeeds};
 pub use rooms::{execute_room_action, RoomAction, RoomActionOutcome};
 pub use terminal::{run_guarded, scoped_panic_hook, PanicHook};
 
@@ -154,6 +154,8 @@ pub enum MainTab {
     Logs,
     /// Split-pane live chatroom viewer and access controls.
     Rooms,
+    /// Durable SQLite telemetry, latency histogram, and top rooms/agents.
+    Stats,
 }
 
 /// Callback invoked when the user clicks a copyable value in the TUI.
@@ -293,9 +295,15 @@ pub struct Dashboard {
     log_scroll: usize,
     /// Active tab in the top main panel (`Logs` or `Rooms`).
     main_tab: MainTab,
-    /// Clickable hit rects for the `Logs` and `Rooms` tabs on the panel border.
+    /// Clickable hit rects for the `Logs`, `Rooms`, and `Stats` tabs on the panel border.
     tab_logs_rect: Rect,
     tab_rooms_rect: Rect,
+    tab_stats_rect: Rect,
+    /// Selected window and latest telemetry snapshot for the `Stats` tab.
+    stats_window: StatsWindow,
+    stats_report: Option<StatsReport>,
+    stats_win_rects: [(StatsWindow, Rect); 4],
+    stats_scroll: usize,
     /// Last rendered inner rectangle of the Logs pane, for mouse click lookup.
     logs_inner: Rect,
     /// Live snapshot of rooms for the Chatrooms tab.
@@ -380,6 +388,16 @@ impl Dashboard {
             main_tab: MainTab::Logs,
             tab_logs_rect: Rect::default(),
             tab_rooms_rect: Rect::default(),
+            tab_stats_rect: Rect::default(),
+            stats_window: StatsWindow::Day,
+            stats_report: None,
+            stats_win_rects: [
+                (StatsWindow::Hour, Rect::default()),
+                (StatsWindow::Day, Rect::default()),
+                (StatsWindow::Week, Rect::default()),
+                (StatsWindow::All, Rect::default()),
+            ],
+            stats_scroll: 0,
             logs_inner: Rect::default(),
             rooms: Vec::new(),
             selected_room: None,
@@ -468,6 +486,16 @@ impl Dashboard {
     /// Name of the participant currently selected in the Chatrooms tab, if any.
     pub fn selected_participant(&self) -> Option<&str> {
         self.selected_participant.as_deref()
+    }
+
+    /// Selected time window for the Stats tab (`1h`, `24h`, `7d`, `all`).
+    pub fn stats_window(&self) -> StatsWindow {
+        self.stats_window
+    }
+
+    /// Update the live statistics snapshot rendered in the Stats tab.
+    pub fn update_stats(&mut self, report: StatsReport) {
+        self.stats_report = Some(report);
     }
 
     /// Update the live chatroom list and (optionally) the messages for the
@@ -745,6 +773,7 @@ impl Dashboard {
             " Logs ".to_string()
         };
         let rooms_label = format!(" Rooms ({}) ", self.rooms.len());
+        let stats_label = " Stats ";
         let focused = self.focus == Focus::Logs;
         let active_style = if focused {
             bold(Color::Yellow)
@@ -753,6 +782,7 @@ impl Dashboard {
         };
         let logs_w = logs_label.chars().count() as u16;
         let rooms_w = rooms_label.chars().count() as u16;
+        let stats_w = stats_label.chars().count() as u16;
         let tab_x = area.x.saturating_add(1);
         self.tab_logs_rect = if area.height > 0 && area.width > 2 {
             Rect::new(tab_x, area.y, logs_w.min(area.width.saturating_sub(2)), 1)
@@ -771,6 +801,17 @@ impl Dashboard {
         } else {
             Rect::default()
         };
+        let stats_x = rooms_x.saturating_add(rooms_w).saturating_add(1);
+        self.tab_stats_rect = if area.height > 0 && stats_x < right_edge {
+            Rect::new(
+                stats_x,
+                area.y,
+                stats_w.min(right_edge.saturating_sub(stats_x)),
+                1,
+            )
+        } else {
+            Rect::default()
+        };
         let title = Line::from(vec![
             Span::styled(
                 logs_label,
@@ -784,6 +825,15 @@ impl Dashboard {
             Span::styled(
                 rooms_label,
                 if self.main_tab == MainTab::Rooms {
+                    active_style
+                } else {
+                    secondary()
+                },
+            ),
+            Span::styled("│", secondary()),
+            Span::styled(
+                stats_label,
+                if self.main_tab == MainTab::Stats {
                     active_style
                 } else {
                     secondary()
@@ -820,7 +870,246 @@ impl Dashboard {
                 self.logs_inner = Rect::default();
                 self.draw_rooms(f, area);
             }
+            MainTab::Stats => {
+                self.logs_inner = Rect::default();
+                self.room_list_area = Rect::default();
+                self.room_participants_area = Rect::default();
+                self.room_msgs_area = Rect::default();
+                self.room_btn_invite = Rect::default();
+                self.room_btn_token = Rect::default();
+                self.room_btn_revoke = Rect::default();
+                self.room_btn_promote = Rect::default();
+                self.room_btn_demote = Rect::default();
+                self.room_btn_kick = Rect::default();
+                self.room_btn_ban = Rect::default();
+                self.room_btn_unban = Rect::default();
+                self.room_token_rect = Rect::default();
+                self.draw_stats(f, area);
+            }
         }
+    }
+
+    fn draw_stats(&mut self, f: &mut Frame, area: Rect) {
+        let block = self.main_panel_block(area);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        for (_, r) in &mut self.stats_win_rects {
+            *r = Rect::default();
+        }
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let [top_bar, kpi_bar, body_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .areas(inner);
+
+        // Top row: clickable window buttons [1h] [24h] [7d] [All] + store info.
+        let windows = [
+            (StatsWindow::Hour, "[1h]"),
+            (StatsWindow::Day, "[24h]"),
+            (StatsWindow::Week, "[7d]"),
+            (StatsWindow::All, "[All]"),
+        ];
+        let mut x = top_bar.x.saturating_add(1);
+        let max_x = top_bar.x.saturating_add(top_bar.width);
+        let mut bar_spans = vec![Span::raw(" ")];
+        for (idx, (win, label)) in windows.iter().enumerate() {
+            let w = label.chars().count() as u16;
+            if x.saturating_add(w) <= max_x {
+                self.stats_win_rects[idx] = (*win, Rect::new(x, top_bar.y, w, 1));
+                let style = if self.stats_window == *win {
+                    bold(Color::Yellow)
+                } else {
+                    secondary()
+                };
+                bar_spans.push(Span::styled(*label, style));
+                bar_spans.push(Span::raw(" "));
+                x = x.saturating_add(w).saturating_add(1);
+            }
+        }
+        let Some(report) = self.stats_report.clone() else {
+            bar_spans.push(Span::styled("loading stats…", secondary()));
+            f.render_widget(Paragraph::new(Line::from(bar_spans)), top_bar);
+            return;
+        };
+        let store_meta = if report.persistent {
+            format!(
+                "· SQLite ({}) · {} start(s)",
+                fmt_bytes_short(report.db_bytes),
+                report.daemon_starts
+            )
+        } else {
+            "· in-memory".to_string()
+        };
+        bar_spans.push(Span::styled(store_meta, secondary()));
+        f.render_widget(Paragraph::new(Line::from(bar_spans)), top_bar);
+
+        // Second row: KPI summary strip.
+        let t = &report.totals;
+        let lat = &t.latency;
+        let kpi = Line::from(vec![
+            Span::styled(" Sent ", secondary()),
+            Span::styled(t.msgs_sent.to_string(), bold(Color::Green)),
+            Span::styled(
+                format!(" ({}r/{}d)", t.room_sent, t.direct_sent),
+                secondary(),
+            ),
+            Span::styled("  Deliv ", secondary()),
+            Span::styled(t.msgs_delivered.to_string(), bold(Color::Cyan)),
+            Span::styled(
+                format!(" (ws:{} conn:{})", t.ws_pushes, t.ws_connects),
+                secondary(),
+            ),
+            Span::styled("  Lat ", secondary()),
+            Span::styled(fmt_us_short(lat.avg_us), bold(Color::Yellow)),
+            Span::styled(
+                format!(" p95≤{}ms max {}", lat.p95_ms, fmt_us_short(lat.max_us)),
+                secondary(),
+            ),
+            Span::styled(
+                format!(
+                    "  Peak {}/m  {}",
+                    t.peak_msgs_per_min,
+                    fmt_bytes_short(t.bytes_sent)
+                ),
+                secondary(),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(kpi), kpi_bar);
+
+        if body_area.height < 2 || body_area.width < 20 {
+            return;
+        }
+        let [left_col, right_col] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)]).areas(body_area);
+
+        // Left: Top Rooms + Latency Histogram.
+        let mut left_lines: Vec<Line> = vec![Line::from(Span::styled(
+            " Top Rooms (sent / deliv / J:I:K:B)",
+            bold(Color::Cyan),
+        ))];
+        if report.top_rooms.is_empty() {
+            left_lines.push(Line::from(Span::styled(
+                "  no room traffic yet",
+                secondary(),
+            )));
+        } else {
+            for r in report.top_rooms.iter().take(6) {
+                let tag = if r.private { "prv" } else { "pub" };
+                let tag_style = if r.private {
+                    Style::new().fg(Color::Magenta)
+                } else {
+                    Style::new().fg(Color::Cyan)
+                };
+                left_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(format!("{tag} "), tag_style),
+                    Span::styled(format!("#{}", plain(&r.room)), bold(Color::White)),
+                    Span::styled(
+                        format!(
+                            "  {} / {}  {}:{}:{}:{}",
+                            r.msgs_sent, r.msgs_delivered, r.joins, r.invites, r.kicks, r.bans
+                        ),
+                        secondary(),
+                    ),
+                ]));
+            }
+        }
+        left_lines.push(Line::from(Span::styled(
+            format!(" Latency Histogram ({} samples)", lat.samples),
+            bold(Color::Yellow),
+        )));
+        let labels = [
+            "<1ms   ", "1-5ms  ", "5-25ms ", "25-100 ", "100-500", ">=500ms",
+        ];
+        let max_b = lat.buckets.iter().copied().max().unwrap_or(0).max(1);
+        let bar_max = left_col.width.saturating_sub(20).clamp(4, 18) as usize;
+        for (idx, (lbl, &count)) in labels.iter().zip(&lat.buckets).enumerate() {
+            let filled = if count == 0 {
+                0
+            } else {
+                ((count as usize * bar_max) / max_b as usize).max(1)
+            };
+            let color = match idx {
+                0 | 1 => Color::Green,
+                2 | 3 => Color::Cyan,
+                4 => Color::Yellow,
+                _ => Color::Red,
+            };
+            left_lines.push(Line::from(vec![
+                Span::styled(format!("  {lbl} "), secondary()),
+                Span::styled("█".repeat(filled), Style::new().fg(color)),
+                Span::styled(format!(" {count}"), secondary()),
+            ]));
+        }
+        let left_block = Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::new().fg(Color::DarkGray));
+        let left_inner = left_block.inner(left_col);
+        f.render_widget(left_block, left_col);
+        f.render_widget(Paragraph::new(left_lines), left_inner);
+
+        // Right: Top Agents + Recent Events (scrollable).
+        let mut right_lines: Vec<Line> = vec![Line::from(Span::styled(
+            " Top Agents (sent / recv / ws)",
+            bold(Color::Green),
+        ))];
+        if report.top_agents.is_empty() {
+            right_lines.push(Line::from(Span::styled(
+                "  no agent traffic yet",
+                secondary(),
+            )));
+        } else {
+            for a in report.top_agents.iter().take(6) {
+                let prov = a
+                    .provider
+                    .as_deref()
+                    .map(|p| format!(" ({})", plain(p)))
+                    .unwrap_or_default();
+                right_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(plain(&a.agent), bold(Color::White)),
+                    Span::styled(prov, secondary()),
+                    Span::styled(
+                        format!(
+                            "  {} / {} / {}ws",
+                            a.msgs_sent, a.msgs_received, a.ws_connects
+                        ),
+                        secondary(),
+                    ),
+                ]));
+            }
+        }
+        right_lines.push(Line::from(Span::styled(
+            " Recent Events",
+            bold(Color::White),
+        )));
+        for ev in report.recent_events.iter().skip(self.stats_scroll).take(12) {
+            let room_str = ev
+                .room
+                .as_deref()
+                .map(|r| format!(" #{}", plain(r)))
+                .unwrap_or_default();
+            let actor_str = ev
+                .actor
+                .as_deref()
+                .map(|a| format!(" {}", plain(a)))
+                .unwrap_or_default();
+            let detail_str = ev
+                .detail
+                .as_deref()
+                .map(|d| format!(" ({})", plain(d)))
+                .unwrap_or_default();
+            right_lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(plain(&ev.kind), Style::new().fg(Color::Cyan)),
+                Span::styled(format!("{actor_str}{room_str}{detail_str}"), secondary()),
+            ]));
+        }
+        f.render_widget(Paragraph::new(right_lines), right_col);
     }
 
     fn draw_logs(&mut self, f: &mut Frame, area: Rect) {
@@ -1779,6 +2068,9 @@ impl Dashboard {
                     hint("x", "revoke"),
                     hint("n", "new"),
                 ],
+                (Focus::Logs, MainTab::Stats) => {
+                    vec![hint("↑↓", "scroll"), hint("←→", "tab"), hint("w", "window")]
+                }
                 (Focus::Agents, _) => vec![hint("↑↓", "select row")],
                 (Focus::Env, _) => vec![
                     hint("↑↓", "select"),
@@ -1863,6 +2155,17 @@ impl Dashboard {
                     };
                 }
             },
+            (Focus::Logs, MainTab::Stats) => {
+                let max_scroll = self
+                    .stats_report
+                    .as_ref()
+                    .map_or(0, |r| r.recent_events.len().saturating_sub(1));
+                self.stats_scroll = if up {
+                    self.stats_scroll.saturating_sub(by)
+                } else {
+                    self.stats_scroll.saturating_add(by).min(max_scroll)
+                };
+            }
             (Focus::Agents, _) => {
                 let last = self.overview.agents.len().saturating_sub(1);
                 let cur = self.table.selected().unwrap_or(0);
@@ -2588,6 +2891,24 @@ impl Dashboard {
                 } else if rect_contains(self.tab_rooms_rect, column, row) {
                     self.main_tab = MainTab::Rooms;
                     self.focus = Focus::Logs;
+                } else if rect_contains(self.tab_stats_rect, column, row) {
+                    self.main_tab = MainTab::Stats;
+                    self.focus = Focus::Logs;
+                } else if self.main_tab == MainTab::Stats
+                    && self
+                        .stats_win_rects
+                        .iter()
+                        .any(|(_, r)| rect_contains(*r, column, row))
+                {
+                    if let Some((win, _)) = self
+                        .stats_win_rects
+                        .iter()
+                        .find(|(_, r)| rect_contains(*r, column, row))
+                    {
+                        self.focus = Focus::Logs;
+                        self.stats_window = *win;
+                        self.stats_scroll = 0;
+                    }
                 } else if self.main_tab == MainTab::Logs
                     && rect_contains(self.logs_inner, column, row)
                 {
@@ -2754,6 +3075,19 @@ impl Dashboard {
                 self.main_tab = MainTab::Rooms;
                 self.focus = Focus::Logs;
             }
+            KeyCode::Char('3') => {
+                self.main_tab = MainTab::Stats;
+                self.focus = Focus::Logs;
+            }
+            KeyCode::Char('w') if self.focus == Focus::Logs && self.main_tab == MainTab::Stats => {
+                self.stats_window = match self.stats_window {
+                    StatsWindow::Hour => StatsWindow::Day,
+                    StatsWindow::Day => StatsWindow::Week,
+                    StatsWindow::Week => StatsWindow::All,
+                    StatsWindow::All => StatsWindow::Hour,
+                };
+                self.stats_scroll = 0;
+            }
             KeyCode::Char('e') => {
                 self.show_env = !self.show_env;
                 if self.show_env {
@@ -2789,8 +3123,15 @@ impl Dashboard {
             KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Logs => {
                 match self.main_tab {
                     MainTab::Logs => {
+                        self.main_tab = MainTab::Stats;
+                    }
+                    MainTab::Stats => {
                         self.main_tab = MainTab::Rooms;
-                        self.rooms_subfocus = RoomsSubFocus::List;
+                        self.rooms_subfocus = if self.rooms.is_empty() {
+                            RoomsSubFocus::List
+                        } else {
+                            RoomsSubFocus::Messages
+                        };
                     }
                     MainTab::Rooms => match self.rooms_subfocus {
                         RoomsSubFocus::Messages => {
@@ -2817,9 +3158,12 @@ impl Dashboard {
                         RoomsSubFocus::List
                         | RoomsSubFocus::Participants
                         | RoomsSubFocus::Messages => {
-                            self.main_tab = MainTab::Logs;
+                            self.main_tab = MainTab::Stats;
                         }
                     },
+                    MainTab::Stats => {
+                        self.main_tab = MainTab::Logs;
+                    }
                 }
             }
             KeyCode::Char('p') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
@@ -2863,6 +3207,7 @@ impl Dashboard {
                     match self.main_tab {
                         MainTab::Logs => self.log_scroll = self.logs.len(),
                         MainTab::Rooms => self.room_msg_scroll = 0,
+                        MainTab::Stats => self.stats_scroll = 0,
                     }
                 }
             }
@@ -2926,6 +3271,26 @@ fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
         }
     }
     rows
+}
+
+fn fmt_bytes_short(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn fmt_us_short(us: u64) -> String {
+    if us == 0 {
+        "0ms".into()
+    } else if us < 1000 {
+        format!("{us}µs")
+    } else {
+        format!("{:.1}ms", us as f64 / 1000.0)
+    }
 }
 
 fn env_row_style(entry: &EnvEntry) -> Style {

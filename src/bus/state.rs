@@ -112,11 +112,26 @@ impl AgentState {
     }
 }
 
+/// Metadata fields stored on a registered agent.
+#[derive(Debug, Clone, Default)]
+pub(super) struct AgentMeta {
+    pub provider: Option<String>,
+    pub description: Option<String>,
+    pub model_name: Option<String>,
+    pub model_version: Option<String>,
+    pub harness_name: Option<String>,
+    pub harness_version: Option<String>,
+}
+
 /// What changes about an agent while it is on the roster.
 #[derive(Debug)]
 pub(super) struct AgentState {
     pub provider: Option<String>,
     pub description: Option<String>,
+    pub model_name: Option<String>,
+    pub model_version: Option<String>,
+    pub harness_name: Option<String>,
+    pub harness_version: Option<String>,
     /// Start of this registration; `history` shows only mail created since.
     pub registered_ms: u64,
     pub last_seen_ms: u64,
@@ -194,8 +209,7 @@ impl Agent {
     pub(super) fn new(
         name: Arc<str>,
         gen: u64,
-        provider: Option<String>,
-        description: Option<String>,
+        meta: AgentMeta,
         registered_ms: u64,
         now_ms: u64,
     ) -> Self {
@@ -207,8 +221,12 @@ impl Agent {
             indexed: AtomicBool::new(false),
             takeover: tokio::sync::Notify::new(),
             inner: Mutex::new(AgentState {
-                provider,
-                description,
+                provider: meta.provider,
+                description: meta.description,
+                model_name: meta.model_name,
+                model_version: meta.model_version,
+                harness_name: meta.harness_name,
+                harness_version: meta.harness_version,
                 registered_ms,
                 last_seen_ms: now_ms,
                 unread: VecDeque::new(),

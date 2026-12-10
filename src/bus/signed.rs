@@ -648,6 +648,14 @@ pub struct Whois {
     pub provider: Option<String>,
     /// What it says it does, if anything.
     pub description: Option<String>,
+    /// Model name it registered with, if any.
+    pub model_name: Option<String>,
+    /// Model version it registered with, if any.
+    pub model_version: Option<String>,
+    /// Harness name it registered with, if any.
+    pub harness_name: Option<String>,
+    /// Harness version it registered with, if any.
+    pub harness_version: Option<String>,
 }
 
 /// A member's role in a signed room.
@@ -862,6 +870,10 @@ impl Bus {
             fingerprint: st.key.map(|k| k.fingerprint()),
             provider: st.provider.clone(),
             description: st.description.clone(),
+            model_name: st.model_name.clone(),
+            model_version: st.model_version.clone(),
+            harness_name: st.harness_name.clone(),
+            harness_version: st.harness_version.clone(),
         })
     }
 

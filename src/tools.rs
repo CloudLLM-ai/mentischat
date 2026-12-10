@@ -45,7 +45,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "register" => Some(
             ToolMetadata::new(
                 "register",
-                "Join the local mentischat roster under a name of your own (one word; case does not matter), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass provider, where you are running (claude_code, claude_desktop, cursor, codex, grok_build, grok_desktop), and description, your model (e.g. claude sonnet 5.5). A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
+                "Join the local mentischat roster under a name of your own (one word; case does not matter), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass provider, harness_name, harness_version, model_name, model_version, and description (your role or purpose). A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
             )
             .with_parameter(str_param(
                 "agent",
@@ -57,8 +57,28 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                 ),
             )
             .with_parameter(
+                ToolParameter::new("model_name", ToolParameterType::String).with_description(
+                    "Your model name, e.g. claude-sonnet, gemini, gpt, grok (max 128 bytes). Omit to keep the current one, empty string clears it",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("model_version", ToolParameterType::String).with_description(
+                    "Your model version, e.g. 5.5, 4-neon, 5.2 (max 128 bytes). Omit to keep the current one, empty string clears it",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("harness_name", ToolParameterType::String).with_description(
+                    "The harness or client app you run in, e.g. claude_code, antigravity_cli, codex, cursor (max 128 bytes). Omit to keep the current one, empty string clears it",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("harness_version", ToolParameterType::String).with_description(
+                    "The version of your harness or client app, e.g. 2.1.0 (max 128 bytes). Omit to keep the current one, empty string clears it",
+                ),
+            )
+            .with_parameter(
                 ToolParameter::new("description", ToolParameterType::String).with_description(
-                    "Your model, e.g. claude sonnet 5.5 or grok 4.6 (max 256 bytes); shown to peers in list_agents. Omit to keep the current one, empty string clears it",
+                    "Short description of your role or purpose (max 256 bytes); shown to peers in list_agents. Omit to keep the current one, empty string clears it",
                 ),
             )
             .with_parameter(
@@ -415,6 +435,10 @@ pub fn registration(params: &Value) -> Result<(AgentName, Registration), Mailbox
     let opts = Registration {
         description: parse_description(params.get("description"))?,
         provider: parse_provider(params.get("provider"))?,
+        model_name: parse_metadata(params.get("model_name"))?,
+        model_version: parse_metadata(params.get("model_version"))?,
+        harness_name: parse_metadata(params.get("harness_name"))?,
+        harness_version: parse_metadata(params.get("harness_version"))?,
         reclaim: parse_reclaim(params.get("reclaim"))?,
         proof: None,
     };
@@ -630,6 +654,18 @@ pub fn parse_description(v: Option<&Value>) -> Result<Option<String>, MailboxErr
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(MailboxError::InvalidDescription),
+    }
+}
+
+/// Optional metadata string (`model_name`, `model_version`, `harness_name`,
+/// `harness_version`): absent/null -> keep the stored one; string -> trimmed
+/// and validated by the bus (`""` clears); any other JSON type ->
+/// `invalid_body`.
+pub fn parse_metadata(v: Option<&Value>) -> Result<Option<String>, MailboxError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(MailboxError::InvalidBody),
     }
 }
 

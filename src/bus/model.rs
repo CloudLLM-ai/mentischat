@@ -84,6 +84,9 @@ const DEFAULT_AGENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_NAME_HOLD: Duration = Duration::from_secs(10 * 60);
 /// Maximum UTF-8 byte length of an agent's roster description.
 pub const MAX_DESCRIPTION_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of each agent metadata field (`model_name`,
+/// `model_version`, `harness_name`, `harness_version`).
+pub const MAX_METADATA_BYTES: usize = 128;
 
 /// Options of a `register` call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,6 +98,18 @@ pub struct Registration {
     pub description: Option<String>,
     /// The harness or app the agent runs in. `None` keeps the stored one.
     pub provider: Option<crate::names::Provider>,
+    /// Model family/name, e.g. `claude-sonnet`, `gemini`, `gpt` (`None` keeps
+    /// stored, `Some("")` clears).
+    pub model_name: Option<String>,
+    /// Model version/variant, e.g. `5.5`, `4-neon` (`None` keeps stored,
+    /// `Some("")` clears).
+    pub model_version: Option<String>,
+    /// Harness/client name, e.g. `claude_code`, `antigravity_cli`, `codex`
+    /// (`None` keeps stored, `Some("")` clears).
+    pub harness_name: Option<String>,
+    /// Harness/client version, e.g. `2.1.0` (`None` keeps stored, `Some("")`
+    /// clears).
+    pub harness_version: Option<String>,
     /// Take back a name that is registered or held: the caller says it is the
     /// agent that held it. Without this a taken name fails `name_taken`. A
     /// registered name is taken back only when its registration has a key and
@@ -239,6 +254,14 @@ pub struct RegisterOutcome {
     pub provider: Option<String>,
     /// The description now stored for this name, if any.
     pub description: Option<String>,
+    /// The model name now stored for this name, if any.
+    pub model_name: Option<String>,
+    /// The model version now stored for this name, if any.
+    pub model_version: Option<String>,
+    /// The harness name now stored for this name, if any.
+    pub harness_name: Option<String>,
+    /// The harness version now stored for this name, if any.
+    pub harness_version: Option<String>,
 }
 
 /// Roster entry.
@@ -251,6 +274,14 @@ pub struct RosterEntry {
     pub provider: Option<String>,
     /// What the agent said it is or does at `register`, if anything.
     pub description: Option<String>,
+    /// Model name the agent registered with, if any.
+    pub model_name: Option<String>,
+    /// Model version the agent registered with, if any.
+    pub model_version: Option<String>,
+    /// Harness name the agent registered with, if any.
+    pub harness_name: Option<String>,
+    /// Harness version the agent registered with, if any.
+    pub harness_version: Option<String>,
     /// UTC RFC 3339 timestamp of the last register / send / check_inbox /
     /// history.
     pub last_seen: String,
@@ -276,7 +307,7 @@ pub struct RosterListing {
 ///
 /// Built by [`crate::bus::Bus::overview`]. Read-only: producing it never touches
 /// `last_seen` or message state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentOverview {
     /// Agent name.
     pub name: String,
@@ -284,6 +315,14 @@ pub struct AgentOverview {
     pub provider: Option<String>,
     /// What the agent said it is or does at `register`, if anything.
     pub description: Option<String>,
+    /// Model name the agent registered with, if any.
+    pub model_name: Option<String>,
+    /// Model version the agent registered with, if any.
+    pub model_version: Option<String>,
+    /// Harness name the agent registered with, if any.
+    pub harness_name: Option<String>,
+    /// Harness version the agent registered with, if any.
+    pub harness_version: Option<String>,
     /// Whole seconds since the last `register` / `send` / `check_inbox`, never negative.
     pub seen_secs_ago: i64,
     /// Unread messages addressed to this agent.

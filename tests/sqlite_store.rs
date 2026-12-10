@@ -220,7 +220,20 @@ async fn telemetry_records_sends_deliveries_ws_latency_rooms_agents_and_persists
             .with_store(&db)
             .unwrap();
 
-        bus.register(&name("Orion")).await.unwrap();
+        bus.register_with(
+            &name("Orion"),
+            mentischat::bus::Registration {
+                provider: Some(mentischat::names::Provider::parse("claude_code").unwrap()),
+                description: Some("core reviewer".into()),
+                model_name: Some("claude-sonnet".into()),
+                model_version: Some("5.5".into()),
+                harness_name: Some("claude_code".into()),
+                harness_version: Some("1.9.0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         bus.register(&name("Agy")).await.unwrap();
         bus.create_room(&name("Orion"), &room("ops"), true, None)
             .await
@@ -298,6 +311,19 @@ async fn telemetry_records_sends_deliveries_ws_latency_rooms_agents_and_persists
     let after = bus.stats_report(StatsWindow::All);
     assert_eq!(after.daemon_starts, 2);
     assert_eq!(after.totals.msgs_sent, 2);
+
+    // Agent model/harness metadata survives SQLite restart.
+    let roster = bus.list_agents().await.unwrap();
+    let orion = roster
+        .agents
+        .iter()
+        .find(|a| a.name == "Orion")
+        .expect("Orion restored");
+    assert_eq!(orion.model_name.as_deref(), Some("claude-sonnet"));
+    assert_eq!(orion.model_version.as_deref(), Some("5.5"));
+    assert_eq!(orion.harness_name.as_deref(), Some("claude_code"));
+    assert_eq!(orion.harness_version.as_deref(), Some("1.9.0"));
+    assert_eq!(orion.description.as_deref(), Some("core reviewer"));
     assert!(after.db_bytes > 0);
 
     // Ephemeral clear removes runtime rooms/agents but preserves historical stats.

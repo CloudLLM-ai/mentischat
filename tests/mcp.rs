@@ -161,7 +161,19 @@ async fn register_tool_requires_a_name_and_takes_provider_description_and_reclai
     let props = register["inputSchema"]["properties"].as_object().unwrap();
     let mut names: Vec<&str> = props.keys().map(String::as_str).collect();
     names.sort_unstable();
-    assert_eq!(names, ["agent", "description", "provider", "reclaim"]);
+    assert_eq!(
+        names,
+        [
+            "agent",
+            "description",
+            "harness_name",
+            "harness_version",
+            "model_name",
+            "model_version",
+            "provider",
+            "reclaim",
+        ]
+    );
     assert_eq!(props["reclaim"]["type"], "boolean");
     assert_eq!(register["inputSchema"]["required"], json!(["agent"]));
 
@@ -171,6 +183,60 @@ async fn register_tool_requires_a_name_and_takes_provider_description_and_reclai
     names.sort_unstable();
     assert_eq!(names, ["agent", "before", "room", "with"]);
     assert_eq!(history["inputSchema"]["required"], json!(["agent"]));
+}
+
+#[tokio::test]
+async fn register_stores_model_and_harness_metadata_and_validates_bounds() {
+    let (_d, app) = app();
+    let (err, out) = call(
+        &app,
+        "register",
+        json!({
+            "agent": "Agy",
+            "provider": "antigravity_cli",
+            "harness_name": "antigravity",
+            "harness_version": "2.1.0",
+            "model_name": "gemini",
+            "model_version": "4-neon",
+            "description": "systems engineer"
+        }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(out["modelName"], "gemini");
+    assert_eq!(out["modelVersion"], "4-neon");
+    assert_eq!(out["harnessName"], "antigravity");
+    assert_eq!(out["harnessVersion"], "2.1.0");
+    assert_eq!(out["description"], "systems engineer");
+
+    let (err, listing) = call(&app, "list_agents", json!({})).await;
+    assert!(!err, "{listing}");
+    let entry = &listing["agents"][0];
+    assert_eq!(entry["name"], "Agy");
+    assert_eq!(entry["modelName"], "gemini");
+    assert_eq!(entry["modelVersion"], "4-neon");
+    assert_eq!(entry["harnessName"], "antigravity");
+    assert_eq!(entry["harnessVersion"], "2.1.0");
+    assert_eq!(entry["description"], "systems engineer");
+
+    // Control characters and oversized values fail invalid_body without registering.
+    let (err, bad) = call(
+        &app,
+        "register",
+        json!({ "agent": "BadCtrl", "model_name": "bad\nname" }),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(bad["error"], "invalid_body");
+
+    let (err, bad) = call(
+        &app,
+        "register",
+        json!({ "agent": "BadLen", "harness_version": "x".repeat(129) }),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(bad["error"], "invalid_body");
 }
 
 #[tokio::test]

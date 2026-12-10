@@ -20,7 +20,7 @@ use super::clock::Clock;
 use super::log::{json_len, Msg, Target};
 use super::rooms::{Member, Room, RoomState};
 use super::signed_persist::{replay, Replayed, SignedRec};
-use super::state::{convo_key, Agent, HeldKey, Hold, Key, State};
+use super::state::{convo_key, Agent, AgentMeta, HeldKey, Hold, Key, State};
 use super::{
     Bus, Retention, MAX_PENDING_PER_AGENT, MAX_ROOMS, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
     MAX_ROSTER, MAX_TOTAL_MESSAGES,
@@ -131,6 +131,14 @@ pub(super) struct AgentRec {
     pub(super) name: String,
     pub(super) provider: Option<String>,
     pub(super) description: Option<String>,
+    #[serde(default)]
+    pub(super) model_name: Option<String>,
+    #[serde(default)]
+    pub(super) model_version: Option<String>,
+    #[serde(default)]
+    pub(super) harness_name: Option<String>,
+    #[serde(default)]
+    pub(super) harness_version: Option<String>,
     registered_ms: u64,
     last_seen_ms: u64,
     /// The Ed25519 key bound to the name, with its proof of possession; verified
@@ -230,6 +238,10 @@ pub(super) fn agent_rec(a: &Agent) -> AgentRec {
         name: a.name.to_string(),
         provider: st.provider.clone(),
         description: st.description.clone(),
+        model_name: st.model_name.clone(),
+        model_version: st.model_version.clone(),
+        harness_name: st.harness_name.clone(),
+        harness_version: st.harness_version.clone(),
         registered_ms: st.registered_ms,
         last_seen_ms: st.last_seen_ms,
         key: st.key.zip(st.key_proof).map(|(k, p)| KeyRec {
@@ -478,16 +490,32 @@ fn restore_agents(state: &State, agents: Vec<AgentRec>) -> usize {
         let direct_counter = rec.direct_counter;
         let provider = rec.provider.map(|p| Provider::parse(&p));
         let description = rec.description.map(super::validate_description);
+        let model_name = rec.model_name.map(super::validate_metadata);
+        let model_version = rec.model_version.map(super::validate_metadata);
+        let harness_name = rec.harness_name.map(super::validate_metadata);
+        let harness_version = rec.harness_version.map(super::validate_metadata);
         skipped += usize::from(matches!(provider, Some(Err(_))));
         skipped += usize::from(matches!(description, Some(Err(_))));
+        skipped += usize::from(matches!(model_name, Some(Err(_))));
+        skipped += usize::from(matches!(model_version, Some(Err(_))));
+        skipped += usize::from(matches!(harness_name, Some(Err(_))));
+        skipped += usize::from(matches!(harness_version, Some(Err(_))));
         let gen = state.next_gen.fetch_add(1, Relaxed);
         let agent = Agent::new(
             rec.name.into(),
             gen,
-            provider
-                .and_then(Result::ok)
-                .map(|p| p.as_str().to_string()),
-            description.and_then(Result::ok).filter(|d| !d.is_empty()),
+            AgentMeta {
+                provider: provider
+                    .and_then(Result::ok)
+                    .map(|p| p.as_str().to_string()),
+                description: description.and_then(Result::ok).filter(|d| !d.is_empty()),
+                model_name: model_name.and_then(Result::ok).filter(|s| !s.is_empty()),
+                model_version: model_version.and_then(Result::ok).filter(|s| !s.is_empty()),
+                harness_name: harness_name.and_then(Result::ok).filter(|s| !s.is_empty()),
+                harness_version: harness_version
+                    .and_then(Result::ok)
+                    .filter(|s| !s.is_empty()),
+            },
             rec.registered_ms,
             rec.last_seen_ms,
         );

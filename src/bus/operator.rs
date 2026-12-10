@@ -26,6 +26,14 @@ pub struct OperatorAgent {
     pub provider: Option<String>,
     /// What it said it is, if anything.
     pub description: Option<String>,
+    /// Model name, if it said.
+    pub model_name: Option<String>,
+    /// Model version, if it said.
+    pub model_version: Option<String>,
+    /// Harness name, if it said.
+    pub harness_name: Option<String>,
+    /// Harness version, if it said.
+    pub harness_version: Option<String>,
     /// Whole seconds since it was last seen.
     pub seen_secs_ago: i64,
     /// Unread direct messages addressed to it.
@@ -140,6 +148,10 @@ impl Bus {
                     name: row.name,
                     provider: row.provider,
                     description: row.description,
+                    model_name: row.model_name,
+                    model_version: row.model_version,
+                    harness_name: row.harness_name,
+                    harness_version: row.harness_version,
                     seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                     queued: row.queued,
                     fingerprint: st.key.map(|k| k.fingerprint()),

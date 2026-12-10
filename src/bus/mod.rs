@@ -67,8 +67,8 @@ pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Reach, RegisterOutcome, Registration, Retention, RosterEntry, RosterListing,
     SendReceipt, Stats, SweepOutcome, MAX_BATCH, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES,
-    MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER, MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT,
-    MAX_WAIT_MS,
+    MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER, MAX_TOTAL_MESSAGES,
+    MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
 };
 pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
@@ -101,7 +101,7 @@ use delivery::{history_page, history_rows};
 use log::{json_len, Msg};
 use ownership::{ownership, Ownership};
 use park::{ParkGuard, Signal};
-use state::{Agent, Key, Page, Pulled, State};
+use state::{Agent, AgentMeta, Key, Page, Pulled, State};
 
 type MailErr = crate::errors::MailboxError;
 
@@ -554,6 +554,18 @@ impl Bus {
     ) -> Result<RegisterOutcome, MailErr> {
         let description = opts.description.map(validate_description).transpose()?;
         let provider = opts.provider.map(|p| p.as_str().to_string());
+        let model_name = opts.model_name.map(validate_metadata).transpose()?;
+        let model_version = opts.model_version.map(validate_metadata).transpose()?;
+        let harness_name = opts.harness_name.map(validate_metadata).transpose()?;
+        let harness_version = opts.harness_version.map(validate_metadata).transpose()?;
+        let meta = AgentMeta {
+            provider,
+            description,
+            model_name,
+            model_version,
+            harness_name,
+            harness_version,
+        };
         let state = self.open()?;
         let now = self.now_ms();
         let key = name.folded();
@@ -567,10 +579,18 @@ impl Bus {
                 };
                 let owned = ownership(name, bound, opts.proof, reclaim_payload)?;
                 if let Ownership::Proven(counter) = owned {
-                    let outcome = refresh_agent(&agent, counter, now, provider, description)?;
+                    let outcome = refresh_agent(&agent, counter, now, meta)?;
                     if let Some(ring) = &state.keyring {
                         persist(ring.raise_counter(&key, counter));
                     }
+                    drop(holds);
+                    self.persist_agent_by_key(&key);
+                    self.telemetry.record_agent_meta(
+                        &outcome.agent,
+                        outcome.provider.as_deref(),
+                        outcome.description.as_deref(),
+                        now,
+                    );
                     return Ok(outcome);
                 }
             }
@@ -635,16 +655,17 @@ impl Bus {
             });
         }
         let registered_ms = hold.map_or(now, |h| h.registered_ms);
-        let description = description.filter(|d| !d.is_empty());
+        let non_empty = |v: Option<String>| v.filter(|s| !s.is_empty());
+        let meta = AgentMeta {
+            provider: meta.provider,
+            description: non_empty(meta.description),
+            model_name: non_empty(meta.model_name),
+            model_version: non_empty(meta.model_version),
+            harness_name: non_empty(meta.harness_name),
+            harness_version: non_empty(meta.harness_version),
+        };
         let gen = state.next_gen.fetch_add(1, Ordering::Relaxed);
-        let agent = Agent::new(
-            name.as_str().into(),
-            gen,
-            provider,
-            description,
-            registered_ms,
-            now,
-        );
+        let agent = Agent::new(name.as_str().into(), gen, meta, registered_ms, now);
         {
             let mut st = agent.inner.lock();
             // A proven reclaim used `key_counter`; the next one must go above it.
@@ -793,6 +814,10 @@ impl Bus {
                 name: row.name,
                 provider: row.provider,
                 description: row.description,
+                model_name: row.model_name,
+                model_version: row.model_version,
+                harness_name: row.harness_name,
+                harness_version: row.harness_version,
                 last_seen: rfc3339_ms(row.last_seen_ms),
                 queued: row.queued,
             })
@@ -828,6 +853,10 @@ impl Bus {
                 name: row.name,
                 provider: row.provider,
                 description: row.description,
+                model_name: row.model_name,
+                model_version: row.model_version,
+                harness_name: row.harness_name,
+                harness_version: row.harness_version,
                 seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                 queued: row.queued,
             })
@@ -1475,6 +1504,14 @@ fn validate_description(raw: String) -> Result<String, MailErr> {
     Ok(trimmed.to_string())
 }
 
+fn validate_metadata(raw: String) -> Result<String, MailErr> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_METADATA_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(MailErr::InvalidBody);
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The outcome of registering `agent`, as stored.
 fn register_outcome(agent: &Agent, created: bool) -> RegisterOutcome {
     let st = agent.inner.lock();
@@ -1484,14 +1521,18 @@ fn register_outcome(agent: &Agent, created: bool) -> RegisterOutcome {
         last_seen: rfc3339_ms(st.last_seen_ms),
         provider: st.provider.clone(),
         description: st.description.clone(),
+        model_name: st.model_name.clone(),
+        model_version: st.model_version.clone(),
+        harness_name: st.harness_name.clone(),
+        harness_version: st.harness_version.clone(),
     }
 }
 
 /// Refresh a registered agent for a reclaim proven at `counter`: its
-/// `last_seen`, and its provider and description when given (`None` keeps
-/// the stored value; an empty description clears it). The counter is checked
-/// again under the agent's lock, as a KeyPackage publish may have raised the
-/// key's counter since the proof was checked.
+/// `last_seen`, and its provider, description and model/harness metadata when
+/// given (`None` keeps the stored value; an empty string clears it). The
+/// counter is checked again under the agent's lock, as a KeyPackage publish
+/// may have raised the key's counter since the proof was checked.
 ///
 /// # Errors
 ///
@@ -1500,8 +1541,7 @@ fn refresh_agent(
     agent: &Agent,
     counter: u64,
     now: u64,
-    provider: Option<String>,
-    description: Option<String>,
+    meta: AgentMeta,
 ) -> Result<RegisterOutcome, MailErr> {
     {
         let mut st = agent.inner.lock();
@@ -1513,11 +1553,23 @@ fn refresh_agent(
         }
         st.key_counter = counter;
         st.last_seen_ms = now;
-        if provider.is_some() {
-            st.provider = provider;
+        if meta.provider.is_some() {
+            st.provider = meta.provider;
         }
-        if let Some(description) = description {
+        if let Some(description) = meta.description {
             st.description = Some(description).filter(|d| !d.is_empty());
+        }
+        if let Some(v) = meta.model_name {
+            st.model_name = Some(v).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = meta.model_version {
+            st.model_version = Some(v).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = meta.harness_name {
+            st.harness_name = Some(v).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = meta.harness_version {
+            st.harness_version = Some(v).filter(|s| !s.is_empty());
         }
     }
     Ok(register_outcome(agent, false))
@@ -1528,6 +1580,10 @@ struct RosterRow {
     name: String,
     provider: Option<String>,
     description: Option<String>,
+    model_name: Option<String>,
+    model_version: Option<String>,
+    harness_name: Option<String>,
+    harness_version: Option<String>,
     last_seen_ms: u64,
     queued: i64,
 }
@@ -1538,6 +1594,10 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         name: agent.name.to_string(),
         provider: st.provider.clone(),
         description: st.description.clone(),
+        model_name: st.model_name.clone(),
+        model_version: st.model_version.clone(),
+        harness_name: st.harness_name.clone(),
+        harness_version: st.harness_version.clone(),
         last_seen_ms: st.last_seen_ms,
         queued: (st.unread.len() + st.leased_direct() + state.room_unread(agent, &st.rooms)) as i64,
     }

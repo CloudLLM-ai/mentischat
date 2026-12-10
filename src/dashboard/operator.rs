@@ -138,6 +138,8 @@ impl Operator {
                 let opts = Registration {
                     description: Some("the operator, acting from the dashboard".into()),
                     provider: Provider::parse("mentischat-dashboard").ok(),
+                    harness_name: Some("mentischat-dashboard".into()),
+                    harness_version: Some(env!("CARGO_PKG_VERSION").into()),
                     reclaim: true,
                     proof: Some(KeyProof {
                         counter: *counter,
@@ -145,6 +147,7 @@ impl Operator {
                             .keys
                             .sign(&reclaim_payload(self.name.as_str(), *counter)),
                     }),
+                    ..Registration::default()
                 };
                 bus.register_with(&self.name, opts).await?;
                 if bus.agent_key(&self.name).await?.is_some() {

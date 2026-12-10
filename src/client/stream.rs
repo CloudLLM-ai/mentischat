@@ -30,12 +30,13 @@ use crate::signed::Envelope;
 /// Maximum time to wait for a single send receipt over an open `/ws` socket.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Micro-grace when draining an empty stream with `wait_ms == 0`, so a push
-/// already in flight across loopback arrives before we report an empty inbox.
-const ZERO_WAIT_GRACE: Duration = Duration::from_millis(8);
+/// already in flight across loopback (including under loaded CI) arrives
+/// before we report an empty inbox.
+const ZERO_WAIT_GRACE: Duration = Duration::from_millis(40);
 /// Short quiet window on `wait_ms == 0` pulls so a second back-to-back frame
 /// held inside the daemon's 1 ms `/ws` coalescing window arrives in the same
 /// page.
-const COALESCE_SETTLE: Duration = Duration::from_millis(3);
+const COALESCE_SETTLE: Duration = Duration::from_millis(6);
 
 /// Standard system CA bundle paths tried when connecting `wss://` without
 /// `--ca-file`.

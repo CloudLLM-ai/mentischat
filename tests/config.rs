@@ -65,7 +65,7 @@ async fn live_env_updates_apply_immediately_without_requiring_restart() {
     cfg.attach_bus(bus.clone());
 
     assert!(!cfg.needs_restart());
-    assert!(!cfg.persist());
+    assert!(cfg.persist(), "MENTISCHAT_PERSIST defaults to 1");
 
     // MENTISCHAT_OBSERVE updates Bus::traffic_log live.
     let e = cfg.set(EnvKey::Observe, Some("0".into())).unwrap();
@@ -99,13 +99,18 @@ async fn live_env_updates_apply_immediately_without_requiring_restart() {
     cfg.set(EnvKey::ReadTtl, None).unwrap();
     assert_eq!(bus.retention().read_ttl, Duration::from_secs(24 * 3600));
 
-    // MENTISCHAT_PERSIST updates the shared AtomicBool live.
+    // MENTISCHAT_PERSIST updates the shared AtomicBool live (defaults to 1).
     let flag = cfg.persist_flag();
-    cfg.set(EnvKey::Persist, Some("1".into())).unwrap();
-    assert!(cfg.persist());
     assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
     cfg.set(EnvKey::Persist, Some("0".into())).unwrap();
     assert!(!cfg.persist());
+    assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+    cfg.set(EnvKey::Persist, Some("1".into())).unwrap();
+    assert!(cfg.persist());
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    // Resetting back to default restores persistent mode (1).
+    cfg.set(EnvKey::Persist, None).unwrap();
+    assert!(cfg.persist());
 
     assert!(!cfg.needs_restart());
     assert!(cfg.pending_restart_keys().is_empty());

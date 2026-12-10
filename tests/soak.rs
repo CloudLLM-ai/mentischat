@@ -349,8 +349,8 @@ fn run_soak(total: Duration, check_growth: bool) {
     let status = daemon.terminate();
     assert_eq!(status.code(), Some(0), "the first run stops cleanly");
     assert!(
-        dir.path().join("snapshot.json").exists(),
-        "persist kept the mailbox"
+        dir.path().join(mentischat::bus::STORE_FILE).exists(),
+        "persist kept the sqlite store"
     );
     daemon = start_daemon(dir.path(), port);
     let (status, health) = call(&addr, "GET", "/health", None);

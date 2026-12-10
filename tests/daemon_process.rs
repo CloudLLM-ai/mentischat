@@ -130,12 +130,14 @@ fn test_client_subcommand_help_and_usage_error() {
     assert!(err.starts_with("mentischat client:"));
 }
 
-/// A started daemon answers on the port it logged, takes mail, and a SIGTERM
-/// makes it exit 0 having wiped the mailbox from disk (no `MENTISCHAT_PERSIST`).
+/// With `MENTISCHAT_PERSIST=0`, a started daemon answers on the port it logged,
+/// takes mail, and a SIGTERM makes it exit 0 having wiped transient mailbox state.
 #[test]
 fn test_sigterm_wipes_the_mailbox_and_exits_zero() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let daemon = Running::start(command(dir.path()));
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0");
+    let daemon = Running::start(cmd);
     let addr = daemon.addr;
     assert!(addr.ip().is_loopback());
     assert_ne!(addr.port(), 0, "the log reports the port actually bound");
@@ -151,7 +153,15 @@ fn test_sigterm_wipes_the_mailbox_and_exits_zero() {
     assert_eq!(status.code(), Some(0), "a clean stop exits zero");
     assert!(
         !snapshot_file(dir.path()).exists(),
-        "a clean stop wipes the mailbox on disk"
+        "a clean stop wipes the legacy snapshot on disk"
+    );
+
+    // Starting again with default persistence finds no leftover mail or agents.
+    let second = Running::start(command(dir.path()));
+    let (_, agents) = http(second.addr, "GET", "/agents", None);
+    assert!(
+        !agents.contains("Orion"),
+        "ephemeral stop wiped state: {agents}"
     );
 }
 
@@ -218,69 +228,92 @@ fn test_second_instance_exits_and_leaves_the_first_alone() {
     );
 }
 
-/// With `MENTISCHAT_PERSIST=1` a clean stop keeps the mailbox and the next
-/// start serves it again.
+/// By default (`MENTISCHAT_PERSIST=1`), rooms, agents and mail persist in
+/// SQLite (`mentischat.db`) across both a clean restart AND a hard crash.
 #[test]
 fn test_persist_survives_a_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let persisted = || {
-        let mut cmd = command(dir.path());
-        cmd.env("MENTISCHAT_PERSIST", "1");
-        cmd
-    };
-    let first = Running::start(persisted());
+    let first = Running::start(command(dir.path()));
     enroll(first.addr, "Vega", &keys(1));
     enroll(first.addr, "Orion", &keys(2));
     assert_eq!(
         send_signed(first.addr, &keys(1), ("Vega", "Orion"), 1, "survive me").0,
         200
     );
-    assert_eq!(first.terminate().code(), Some(0));
-    assert!(snapshot_file(dir.path()).exists(), "persist keeps the file");
+    // Create a signed private room so we verify rooms survive restart by default.
+    let create_op = mentischat::signed::SignedOp::Create {
+        description: "durable room".into(),
+        public: false,
+    };
+    let sig = keys(1).sign(&create_op.payload("vault", "Vega", 1));
+    let create_body = serde_json::json!({
+        "agent": "Vega",
+        "room": "vault",
+        "op": "create",
+        "description": "durable room",
+        "public": false,
+        "counter": 1,
+        "signature": sig.to_hex(),
+    })
+    .to_string();
+    assert_eq!(
+        http(first.addr, "POST", "/signed/ops", Some(&create_body)).0,
+        200
+    );
 
-    let second = Running::start(persisted());
+    assert_eq!(first.terminate().code(), Some(0));
+    assert!(
+        dir.path().join(mentischat::bus::STORE_FILE).exists(),
+        "persist keeps mentischat.db"
+    );
+
+    let second = Running::start(command(dir.path()));
     let (status, body) = http(second.addr, "GET", "/inboxes/Orion", None);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("survive me"), "mail came back: {body}");
+    let (status, room_body) = http(second.addr, "GET", "/signed/rooms/vault?agent=Vega", None);
+    assert_eq!(status, 200, "private room survived restart: {room_body}");
+    assert!(room_body.contains("Vega"), "{room_body}");
 }
 
-/// Without persistence a start clears whatever a previous persistent run left
-/// behind (its snapshot, or a crashed run's), and says so.
+/// With `MENTISCHAT_PERSIST=0`, a start clears whatever a previous persistent
+/// run left behind, and says so.
 #[test]
 fn test_start_clears_what_a_crashed_run_left() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut cmd = command(dir.path());
-    cmd.env("MENTISCHAT_PERSIST", "1");
-    let left_behind = Running::start(cmd);
+    let left_behind = Running::start(command(dir.path()));
     assert_eq!(register(left_behind.addr, "Ghost").0, 200);
     assert_eq!(left_behind.terminate().code(), Some(0));
-    assert!(snapshot_file(dir.path()).exists());
+    assert!(dir.path().join(mentischat::bus::STORE_FILE).exists());
 
-    let fresh = Running::start(command(dir.path()));
+    let mut ephemeral = command(dir.path());
+    ephemeral.env("MENTISCHAT_PERSIST", "0");
+    let fresh = Running::start(ephemeral);
     fresh.wait_for_log("cleared mail and agents left by a previous run");
     let (_, body) = http(fresh.addr, "GET", "/agents", None);
     assert!(!body.contains("Ghost"), "{body}");
 }
 
-/// A snapshot this build cannot read is replaced at a normal start, but a
-/// persistent start refuses to run over it and names the file to delete.
+/// A legacy snapshot this build cannot read is refused under default
+/// persistence (naming the file to delete), and replaced under
+/// `MENTISCHAT_PERSIST=0`.
 #[test]
 fn test_corrupt_snapshot_is_replaced_or_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(snapshot_file(dir.path()), b"{ not a snapshot").expect("plant snapshot");
 
-    let mut persistent = command(dir.path());
-    persistent.env("MENTISCHAT_PERSIST", "1");
-    let (code, stderr) = run_to_exit(persistent);
+    let (code, stderr) = run_to_exit(command(dir.path()));
     assert_eq!(code, Some(1));
     assert!(stderr.contains("snapshot.json"), "names the file: {stderr}");
     assert!(snapshot_file(dir.path()).exists(), "the file is kept");
 
-    let daemon = Running::start(command(dir.path()));
+    let mut ephemeral = command(dir.path());
+    ephemeral.env("MENTISCHAT_PERSIST", "0");
+    let daemon = Running::start(ephemeral);
     let (status, _) = http(daemon.addr, "GET", "/health", None);
     assert_eq!(
         status, 200,
-        "a normal start replaces the unreadable snapshot"
+        "an ephemeral start replaces the unreadable snapshot"
     );
 }
 

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mentischat::bus::{Bus, Retention, SnapshotError};
 use mentischat::config::{plain_mode_enabled, traffic_log, RuntimeConfig};
@@ -36,8 +37,9 @@ Unread mail waits until it is read. Read mail is deleted MENTISCHAT_READ_TTL
 (default 24h) after it was read. Agents idle for MENTISCHAT_AGENT_TTL (default
 24h) leave the roster with the mail sent to them, and a name that leaves is
 held for MENTISCHAT_NAME_HOLD (default 10m). Values are seconds or a number with s, m,
-h or d. Everything is wiped at startup and on a clean stop unless
-MENTISCHAT_PERSIST=1.
+h or d. Rooms, agents, retained mail and statistics persist in SQLite
+(`mentischat.db`) across restarts by default (MENTISCHAT_PERSIST=1); set
+MENTISCHAT_PERSIST=0 to run ephemerally and wipe state at startup and shutdown.
 
 Every message and room operation must be signed by the sender's key; agents
 talk through `mentischat client run`, which signs for them. MENTISCHAT_UNSIGNED=1
@@ -152,8 +154,9 @@ async fn run_daemon() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // State lives for one server run unless MENTISCHAT_PERSIST=1.
-    let persist = std::env::var("MENTISCHAT_PERSIST").as_deref() == Ok("1");
+    // Rooms, mail and stats persist in SQLite (`mentischat.db`) by default;
+    // set MENTISCHAT_PERSIST=0 to run ephemerally and wipe on start/stop.
+    let persist = std::env::var("MENTISCHAT_PERSIST").as_deref() != Ok("0");
 
     let data_dir = match std::env::var("MENTISCHAT_DIR") {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -258,10 +261,23 @@ async fn run_daemon() -> ExitCode {
                     "key registry loaded"
                 );
             }
-            Arc::new(bus)
+            bus
         }
         Err(e) => {
             eprintln!("mentischat: key registry {}: {e}", registry.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Durable rooms, clean-stop state and statistics live in SQLite (WAL mode).
+    let store_path = data_dir.join(mentischat::bus::STORE_FILE);
+    let bus = match bus.with_store(&store_path) {
+        Ok(bus) => {
+            tracing::info!(file = %store_path.display(), "sqlite store opened");
+            Arc::new(bus)
+        }
+        Err(e) => {
+            eprintln!("mentischat: store {}: {e}", store_path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -284,6 +300,7 @@ async fn run_daemon() -> ExitCode {
     }
     runtime_config.attach_bus(bus.clone());
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
+    let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
 
     let quit = Arc::new(Notify::new());
     runtime_config.attach_daemon(quit.clone(), bound_addr);
@@ -422,6 +439,7 @@ async fn run_daemon() -> ExitCode {
     ))
     .await;
     sweeper.abort();
+    stats_flusher.abort();
     if let Some(task) = remote_server {
         task.abort();
         let _ = task.await;
@@ -549,6 +567,22 @@ async fn sweep_forever(bus: Arc<Bus>) {
             Err(mentischat::errors::MailboxError::ShuttingDown) => return,
             Err(e) => tracing::warn!(error = %e, "expiry sweep failed"),
         }
+        bus.prune_stats();
+    }
+}
+
+/// Periodically flush batched in-memory telemetry counters to SQLite while the
+/// daemon runs, keeping hot-path sends completely off disk.
+async fn flush_stats_forever(bus: Arc<Bus>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if bus.is_closed() {
+            return;
+        }
+        bus.flush_stats();
     }
 }
 

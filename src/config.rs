@@ -311,7 +311,7 @@ impl EnvKey {
             Self::ReadTtl => "24h",
             Self::AgentTtl => "24h",
             Self::NameHold => "10m",
-            Self::Persist => "0",
+            Self::Persist => "1",
             Self::ListenPort => "9480",
             Self::Dir => "~/.cloudllm/mentischat",
             Self::Plain => "0 (TUI on TTY)",
@@ -335,9 +335,11 @@ impl EnvKey {
             Self::ReadTtl => "Delete read mail after this duration (seconds or s/m/h/d)",
             Self::AgentTtl => "Drop idle agents after this duration (seconds or s/m/h/d)",
             Self::NameHold => "Hold a released name before others can claim it (s/m/h/d)",
-            Self::Persist => "Save snapshot.json on clean stop/restart (1) or wipe (0)",
+            Self::Persist => {
+                "Persist rooms, mail and stats in mentischat.db across restarts (1) or wipe (0)"
+            }
             Self::ListenPort => "Loopback TCP port on 127.0.0.1 (0 picks a free port)",
-            Self::Dir => "Directory for keys.jsonl, operator.key, dashboard.pin, snapshot.json",
+            Self::Dir => "Directory for mentischat.db, keys.jsonl, operator.key, dashboard.pin",
             Self::Plain => "Use plain log output (1) instead of interactive terminal view (0)",
             Self::Unsigned => "Accept unsigned local writes and rooms (1, dev only)",
             Self::Operator => "Agent name used by the web dashboard to sign room actions",
@@ -628,7 +630,7 @@ impl RuntimeConfig {
         let persist = boot
             .get(&EnvKey::Persist)
             .and_then(|v| v.as_deref())
-            .is_some_and(|v| v == "1");
+            .is_none_or(|v| v != "0");
         Self {
             inner: RwLock::new(ConfigInner {
                 current: boot.clone(),
@@ -795,7 +797,7 @@ impl RuntimeConfig {
                     LiveAction::Retention(bus, retention)
                 }
                 EnvKey::Persist => {
-                    let on = validated.as_deref() == Some("1");
+                    let on = validated.as_deref().is_none_or(|v| v != "0");
                     self.persist.store(on, Ordering::Relaxed);
                     LiveAction::None
                 }

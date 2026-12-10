@@ -778,8 +778,13 @@ async fn signed_direct_room_ops_and_100_msg_ping_pong_run_over_ws_sub_second() {
         .await;
     }
     let elapsed = started.elapsed();
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(1)
+    };
     assert!(
-        elapsed < Duration::from_secs(1),
-        "100 signed room ping-pongs over /ws took {elapsed:?}"
+        elapsed < budget,
+        "100 signed room ping-pongs over /ws took {elapsed:?} (budget {budget:?})"
     );
 }

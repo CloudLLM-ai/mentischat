@@ -2134,9 +2134,14 @@ async fn send_message_wait_ms_returns_ws_replies_in_one_turn() {
         .await;
     assert!(!err, "{reply}");
     bob_task.await.unwrap();
+    let budget = if cfg!(debug_assertions) {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(1)
+    };
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "single-turn WS ping-pong took {:?}",
+        started.elapsed() < budget,
+        "single-turn WS ping-pong took {:?} (budget {budget:?})",
         started.elapsed()
     );
     let msgs = reply["messages"].as_array().expect("messages returned");

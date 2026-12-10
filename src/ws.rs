@@ -58,6 +58,7 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, Message as Frame, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
@@ -140,7 +141,9 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
     let mut last_heard = Instant::now();
-    let mut last_push = Instant::now() - COALESCE;
+    let mut last_push = Instant::now()
+        .checked_sub(COALESCE)
+        .unwrap_or_else(Instant::now);
     loop {
         // Both are enabled before the inbox is looked at: a send, or a newer
         // stream, that lands in between is not missed.
@@ -163,6 +166,27 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
         match push_mail(bus, session, socket).await {
             Ok(true) => {
                 last_push = Instant::now();
+                // Under a steady flow this loop never reaches the select
+                // below, so look at the socket between pushes: a frame the
+                // peer already sent (an ack, a send, a pong) must not wait
+                // for the flow to pause.
+                if let Some(frame) = socket.recv().now_or_never() {
+                    let ended = match frame {
+                        None | Some(Err(_)) => Some(Ending::Dropped),
+                        Some(Ok(frame)) => {
+                            last_heard = Instant::now();
+                            on_frame(bus, session, socket, frame).await
+                        }
+                    };
+                    if let Some(ending) = ended {
+                        return ending;
+                    }
+                }
+                if ping.tick().now_or_never().is_some() {
+                    if let Some(ending) = on_ping(socket, last_heard).await {
+                        return ending;
+                    }
+                }
                 continue;
             }
             Ok(false) => {}

@@ -34,6 +34,7 @@ const SCHEMA_VERSION: i64 = 1;
 const BUCKET_MS: u64 = 60_000;
 const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_EVENTS: i64 = 5_000;
+const MAX_STAT_ROWS: i64 = 10_000;
 const MAX_PENDING_EVENTS: usize = 2_048;
 
 const SCHEMA_SQL: &str = "
@@ -905,16 +906,26 @@ impl Store {
     /// [`StoreError::Io`] or [`StoreError::Sqlite`] when the directory or
     /// database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
             }
         }
+        // Pre-create with mode 0600 so the database file is never world- or
+        // group-readable even briefly before SQLite initializes it.
+        let _ = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let conn = Connection::open(path)?;
         init_connection(&conn, true)?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        restrict_sidecar_perms(path);
         Ok(Self {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
@@ -1077,7 +1088,7 @@ impl Store {
                     room.name,
                     i64::from(room.private),
                     i64::from(room.signed.is_some()),
-                    0i64,
+                    i64::from(room_rec_is_encrypted(room)),
                     room.description,
                     json,
                     now_ms as i64,
@@ -1107,6 +1118,7 @@ impl Store {
                saved_ms = excluded.saved_ms",
             params![i64::from(snap.version), payload, now_ms as i64],
         )?;
+        upsert_next_id_tx(&tx, snap.next_id)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
         {
@@ -1138,7 +1150,7 @@ impl Store {
                     room.name,
                     i64::from(room.private),
                     i64::from(room.signed.is_some()),
-                    0i64,
+                    i64::from(room_rec_is_encrypted(room)),
                     room.description,
                     json,
                     now_ms as i64,
@@ -1146,6 +1158,10 @@ impl Store {
             }
         }
         tx.commit()?;
+        if let Some(path) = &self.path {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            restrict_sidecar_perms(path);
+        }
         Ok(())
     }
 
@@ -1157,6 +1173,14 @@ impl Store {
     ///    tables through the exact same cryptographic replay pipeline.
     pub(super) fn restore_state(&self) -> Result<Option<State>, StoreError> {
         let conn = self.conn.lock();
+        let stored_next_id: u64 = conn
+            .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .max(1);
         let snap_row: Option<String> = conn
             .query_row(
                 "SELECT payload FROM state_snapshot WHERE id = 1",
@@ -1165,7 +1189,8 @@ impl Store {
             )
             .optional()?;
         if let Some(payload) = snap_row {
-            let parsed = snapshot::parse(payload.as_bytes())?;
+            let mut parsed = snapshot::parse(payload.as_bytes())?;
+            parsed.next_id = parsed.next_id.max(stored_next_id);
             conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
             return Ok(Some(snapshot::rebuild(parsed)));
         }
@@ -1198,7 +1223,7 @@ impl Store {
         }
         let snap = Snapshot {
             version: snapshot::VERSION,
-            next_id: 1,
+            next_id: stored_next_id,
             messages_sent: 0,
             agents,
             holds: Vec::new(),
@@ -1218,18 +1243,29 @@ impl Store {
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
         tx.commit()?;
+        if let Some(path) = &self.path {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            restrict_sidecar_perms(path);
+        }
         Ok(())
     }
 
     /// Flush all pending in-memory telemetry deltas into SQLite in one batched
-    /// transaction.
-    pub(super) fn flush_telemetry(&self, telemetry: &Telemetry) -> Result<(), StoreError> {
-        if !telemetry.has_pending() {
+    /// transaction, also persisting the monotonic `next_id` message watermark.
+    pub(super) fn flush_telemetry(
+        &self,
+        telemetry: &Telemetry,
+        next_id: u64,
+    ) -> Result<(), StoreError> {
+        if !telemetry.has_pending() && next_id <= 1 {
             return Ok(());
         }
         let batch = telemetry.take();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        if next_id > 1 {
+            upsert_next_id_tx(&tx, next_id)?;
+        }
         if !batch.buckets.is_empty() {
             let mut stmt = tx.prepare(
                 "INSERT INTO stats_buckets(
@@ -1366,7 +1402,8 @@ impl Store {
         Ok(())
     }
 
-    /// Prune statistics buckets older than 30 days and keep the newest
+    /// Prune statistics buckets, stale room/agent stat rows older than 30 days
+    /// (and excess rows beyond [`MAX_STAT_ROWS`]), and keep the newest
     /// [`MAX_AUDIT_EVENTS`] audit rows.
     pub(super) fn prune_old_stats(&self, now_ms: u64) -> Result<(), StoreError> {
         let cutoff = now_ms.saturating_sub(STATS_RETENTION_MS) as i64;
@@ -1374,6 +1411,26 @@ impl Store {
         conn.execute(
             "DELETE FROM stats_buckets WHERE bucket_ms < ?1",
             params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM room_stats WHERE last_active_ms < ?1",
+            params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM room_stats WHERE room_folded NOT IN (
+                 SELECT room_folded FROM room_stats ORDER BY last_active_ms DESC LIMIT ?1
+             )",
+            params![MAX_STAT_ROWS],
+        )?;
+        conn.execute(
+            "DELETE FROM agent_stats WHERE last_seen_ms < ?1",
+            params![cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM agent_stats WHERE agent_folded NOT IN (
+                 SELECT agent_folded FROM agent_stats ORDER BY last_seen_ms DESC LIMIT ?1
+             )",
+            params![MAX_STAT_ROWS],
         )?;
         conn.execute(
             "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?1)",
@@ -1389,8 +1446,9 @@ impl Store {
         telemetry: &Telemetry,
         window: StatsWindow,
         now_ms: u64,
+        next_id: u64,
     ) -> Result<StatsReport, StoreError> {
-        self.flush_telemetry(telemetry)?;
+        self.flush_telemetry(telemetry, next_id)?;
         let cutoff = window.cutoff_ms(now_ms) as i64;
         let conn = self.conn.lock();
 
@@ -1600,7 +1658,47 @@ fn init_connection(conn: &Connection, file_backed: bool) -> Result<(), StoreErro
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.execute_batch(SCHEMA_SQL)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
+}
+
+/// True when a serialized room's signed journal contains at least one MLS
+/// commit send (epoch > 0).
+fn room_rec_is_encrypted(room: &RoomRec) -> bool {
+    room.signed.as_ref().is_some_and(|s| {
+        s.journal
+            .iter()
+            .any(|op| op.kind == "send" && op.body.is_some())
+    })
+}
+
+/// Advance the persisted `next_id` watermark monotonically inside a transaction.
+fn upsert_next_id_tx(tx: &rusqlite::Transaction<'_>, next_id: u64) -> Result<(), StoreError> {
+    let prev: u64 = tx
+        .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let max_id = prev.max(next_id).max(1);
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('next_id', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![max_id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Tighten permissions on SQLite WAL/SHM sidecar files to `0600` when present.
+fn restrict_sidecar_perms(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["-wal", "-shm"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = std::path::PathBuf::from(os);
+        let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+    }
 }

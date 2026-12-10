@@ -282,7 +282,8 @@ impl Bus {
     /// no store is attached or nothing is pending).
     pub fn flush_stats(&self) {
         if let Some(store) = &self.store {
-            if let Err(e) = store.flush_telemetry(&self.telemetry) {
+            let next_id = self.state.next_id.0.load(Ordering::Relaxed);
+            if let Err(e) = store.flush_telemetry(&self.telemetry, next_id) {
                 tracing::warn!(error = %e, "could not flush telemetry to sqlite");
             }
         }
@@ -302,7 +303,8 @@ impl Bus {
     pub fn stats_report(&self, window: StatsWindow) -> StatsReport {
         let now = self.now_ms();
         if let Some(store) = &self.store {
-            match store.stats_report(&self.telemetry, window, now) {
+            let next_id = self.state.next_id.0.load(Ordering::Relaxed);
+            match store.stats_report(&self.telemetry, window, now, next_id) {
                 Ok(report) => return report,
                 Err(e) => {
                     tracing::warn!(error = %e, "sqlite stats query failed; falling back to memory");
@@ -1464,11 +1466,11 @@ impl Bus {
         self.state.release_all_streams();
         self.state.clear();
         if let Some(store) = &self.store {
+            if let Err(e) = store.flush_telemetry(&self.telemetry, 1) {
+                tracing::warn!(error = %e, "could not flush telemetry on shutdown");
+            }
             if let Err(e) = store.clear_runtime_state() {
                 tracing::warn!(error = %e, "could not clear sqlite runtime state on shutdown");
-            }
-            if let Err(e) = store.flush_telemetry(&self.telemetry) {
-                tracing::warn!(error = %e, "could not flush telemetry on shutdown");
             }
         }
         Ok(())
@@ -1486,11 +1488,11 @@ impl Bus {
         self.state.release_all_streams();
         let snapshot = snapshot::capture(&self.state);
         if let Some(store) = &self.store {
+            if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
+                tracing::warn!(error = %e, "could not flush telemetry on close");
+            }
             if let Err(e) = store.save_full_snapshot(&snapshot, self.now_ms()) {
                 tracing::error!(error = %e, "could not write the sqlite mailbox snapshot");
-            }
-            if let Err(e) = store.flush_telemetry(&self.telemetry) {
-                tracing::warn!(error = %e, "could not flush telemetry on close");
             }
         } else if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
             tracing::error!(error = %e, "could not write the mailbox snapshot");

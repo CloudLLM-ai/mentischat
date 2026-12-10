@@ -400,3 +400,165 @@ async fn a_deregister_reaches_the_store_without_a_clean_close() {
     let den = rooms.rooms.iter().find(|r| r.room == "den").expect("den");
     assert_eq!(den.members, 1, "Bob left den before the crash");
 }
+
+#[tokio::test]
+async fn crash_recovery_preserves_next_id_watermark_and_restricts_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("wm");
+    let db = data.join(STORE_FILE);
+    let pre_crash_id: u64;
+    {
+        let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+        bus.register(&name("Alice")).await.unwrap();
+        bus.register(&name("Bob")).await.unwrap();
+        for i in 0..5 {
+            bus.send(&name("Alice"), &name("Bob"), format!("msg {i}"))
+                .await
+                .unwrap();
+        }
+        let sent = bus
+            .send(&name("Alice"), &name("Bob"), "last pre-crash".into())
+            .await
+            .unwrap();
+        pre_crash_id = sent.id.parse().unwrap();
+        bus.flush_stats();
+
+        // Verify 0700 parent, 0600 db, and 0600 WAL/SHM sidecars if present.
+        assert_eq!(
+            std::fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for suffix in ["-wal", "-shm"] {
+            let mut os = db.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = std::path::PathBuf::from(os);
+            if sidecar.exists() {
+                assert_eq!(
+                    std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "sidecar {sidecar:?} must be 0600"
+                );
+            }
+        }
+        // Crash: drop without bus.close().
+    }
+
+    // Reopen: crash recovery must NOT reset next_id back to 1.
+    let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+    let post = bus
+        .send(&name("Alice"), &name("Bob"), "after crash".into())
+        .await
+        .unwrap();
+    let post_id: u64 = post.id.parse().unwrap();
+    assert!(
+        post_id > pre_crash_id,
+        "post-crash id {post_id} must exceed pre-crash id {pre_crash_id}"
+    );
+    bus.close().await;
+
+    // Clean shutdown runs wal_checkpoint(TRUNCATE): WAL is absent or 0 bytes.
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = std::path::PathBuf::from(wal_os);
+    if wal.exists() {
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            0,
+            "WAL should be truncated on clean shutdown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stats_windows_pruning_latency_buckets_and_in_memory_telemetry() {
+    assert_eq!(StatsWindow::parse(Some("1h")), StatsWindow::Hour);
+    assert_eq!(StatsWindow::parse(Some("hour")), StatsWindow::Hour);
+    assert_eq!(StatsWindow::parse(Some("24h")), StatsWindow::Day);
+    assert_eq!(StatsWindow::parse(Some("1d")), StatsWindow::Day);
+    assert_eq!(StatsWindow::parse(Some("day")), StatsWindow::Day);
+    assert_eq!(StatsWindow::parse(Some("7d")), StatsWindow::Week);
+    assert_eq!(StatsWindow::parse(Some("week")), StatsWindow::Week);
+    assert_eq!(StatsWindow::parse(Some("all")), StatsWindow::All);
+    assert_eq!(StatsWindow::parse(None), StatsWindow::All);
+    assert_eq!(StatsWindow::Hour.as_str(), "1h");
+    assert_eq!(StatsWindow::Day.as_str(), "24h");
+    assert_eq!(StatsWindow::Week.as_str(), "7d");
+    assert_eq!(StatsWindow::All.as_str(), "all");
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+
+    // 1. Exercise all 6 latency buckets + room/agent stats on an unbacked (in-memory) bus.
+    let c1 = clock.clone();
+    let mem_bus = Bus::new(&dir.path().join("mem_stats"))
+        .unwrap()
+        .with_clock(move || c1.load(Ordering::Relaxed));
+    mem_bus.register(&name("A")).await.unwrap();
+    mem_bus.register(&name("B")).await.unwrap();
+    mem_bus
+        .create_room(&name("A"), &room("lab"), false, Some("desc".into()))
+        .await
+        .unwrap();
+    mem_bus.join_room(&name("B"), &room("lab")).await.unwrap();
+    for delay_ms in [0u64, 2, 10, 50, 200, 700, 90_000] {
+        mem_bus
+            .send_room(&name("A"), &room("lab"), format!("d={delay_ms}"))
+            .await
+            .unwrap();
+        clock.fetch_add(delay_ms, Ordering::Relaxed);
+        let _ = mem_bus.check_inbox(&name("B"), 0).await.unwrap();
+    }
+    let mem_report = mem_bus.stats_report(StatsWindow::Hour);
+    assert!(!mem_report.persistent);
+    assert_eq!(mem_report.totals.latency.samples, 6);
+    assert_eq!(mem_report.totals.latency.buckets, [1, 1, 1, 1, 1, 1]);
+    assert!(mem_report.totals.latency.p99_ms >= 500);
+    assert!(!mem_report.top_rooms.is_empty());
+    assert!(!mem_report.top_agents.is_empty());
+    assert!(!mem_report.recent_events.is_empty());
+    // Also check Day & Week cutoff branches on in-memory report.
+    assert_eq!(mem_bus.stats_report(StatsWindow::Day).window, "24h");
+    assert_eq!(mem_bus.stats_report(StatsWindow::Week).window, "7d");
+
+    // 2. SQLite-backed pruning removes buckets, rooms & agents older than 30 days.
+    let data = dir.path().join("prune_db");
+    let db = data.join(STORE_FILE);
+    let c2 = clock.clone();
+    let bus = Bus::new(&data)
+        .unwrap()
+        .with_clock(move || c2.load(Ordering::Relaxed))
+        .with_store(&db)
+        .unwrap();
+    bus.register(&name("OldA")).await.unwrap();
+    bus.register(&name("OldB")).await.unwrap();
+    bus.create_room(&name("OldA"), &room("oldroom"), true, None)
+        .await
+        .unwrap();
+    bus.invite(&name("OldA"), &room("oldroom"), &name("OldB"))
+        .await
+        .unwrap();
+    bus.join_room(&name("OldB"), &room("oldroom"))
+        .await
+        .unwrap();
+    bus.send_room(&name("OldA"), &room("oldroom"), "hello".into())
+        .await
+        .unwrap();
+    bus.flush_stats();
+    assert_eq!(bus.stats_report(StatsWindow::All).totals.msgs_sent, 1);
+    assert_eq!(bus.stats_report(StatsWindow::All).top_rooms.len(), 1);
+
+    // Advance 31 days and prune: old bucket, old room_stats & old agent_stats are pruned.
+    clock.fetch_add(31 * 24 * 60 * 60 * 1000, Ordering::Relaxed);
+    bus.prune_stats();
+    let after = bus.stats_report(StatsWindow::All);
+    assert_eq!(after.totals.msgs_sent, 0);
+    assert!(after.top_rooms.is_empty());
+    assert!(after.top_agents.is_empty());
+
+    // Ephemeral shutdown clears runtime state and truncates WAL cleanly.
+    bus.shutdown().await.unwrap();
+}

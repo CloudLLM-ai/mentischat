@@ -42,6 +42,16 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(reference, want_ref);
                     assert_eq!(Some(&Value::Array(items)), o.get("items"));
                 }
+                ClientFrame::SignedOp { reference, item } => {
+                    assert_eq!(kind, Some("signed_op"));
+                    assert_eq!(reference, want_ref);
+                    assert!(item.is_object(), "a signed op is a JSON object");
+                }
+                ClientFrame::SignedOps { reference, items } => {
+                    assert_eq!(kind, Some("signed_ops"));
+                    assert_eq!(reference, want_ref);
+                    assert_eq!(Some(&Value::Array(items)), o.get("items"));
+                }
             }
         }
         Err(e) => {
@@ -51,7 +61,7 @@ fuzz_target!(|data: &[u8]| {
                 MailboxError::InvalidCursor => assert_eq!(kind, Some("ack")),
                 other => panic!("undocumented error {other:?}"),
             }
-            if kind == Some("batch") {
+            if matches!(kind, Some("batch" | "signed_ops")) {
                 let items = object.unwrap().get("items");
                 assert!(!matches!(items, Some(Value::Array(_))));
             }

@@ -410,3 +410,17 @@ async fn a_rotation_line_replays_and_compacts() {
     assert!(!raw.contains("\"rotate\""), "compacted: {raw}");
     assert!(raw.contains(&vega.keys.public().to_hex()));
 }
+
+/// A stream opened under the old key does not outlive a rotation: it is
+/// taken over, so whoever held the old key stops receiving mail.
+#[tokio::test]
+async fn a_rotation_ends_the_agents_open_streams() {
+    let (_d, bus) = fresh_bus("rotate-streams");
+    let (_alice, mut bob) = den(&bus).await;
+    let stream = bus.open_stream(&name("bob")).unwrap();
+    assert!(!stream.taken_over());
+    bob.rotate(&bus, Keypair::from_seed([23; 32]), 5)
+        .await
+        .unwrap();
+    assert!(stream.taken_over(), "the old key's stream is ended");
+}

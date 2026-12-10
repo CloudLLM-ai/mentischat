@@ -185,6 +185,18 @@ impl State {
         acked.into_iter().map(|l| l.msg).collect()
     }
 
+    /// End the streams of one agent: take back its leases and invalidate
+    /// them, as when it rotates its key and whoever held the old one must
+    /// stop receiving its mail.
+    pub(super) fn end_streams_of(&self, agent: &Agent) {
+        {
+            let mut st = agent.inner.lock();
+            release(agent, &mut st);
+            st.stream_epoch += 1;
+        }
+        agent.takeover.notify_waiters();
+    }
+
     /// End every stream: take back all leases and invalidate the streams, so a
     /// snapshot written next holds the mail they had in flight.
     pub(super) fn release_all_streams(&self) {

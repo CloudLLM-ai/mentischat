@@ -963,6 +963,7 @@ impl Bus {
             st.key_packages.clear();
             st.last_resort = None;
         }
+        state.end_streams_of(&found);
         let moved = state.rotate_in_rooms(&found.name, &rotation);
         self.persist_agent_by_key(Key::fold(&found.name).as_str());
         for room in &moved {

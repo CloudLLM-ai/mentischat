@@ -1680,3 +1680,40 @@ async fn stats_endpoint_returns_sqlite_telemetry_and_renders_stats_nav() {
         assert!(j["topAgents"].as_array().unwrap().len() >= 2);
     }
 }
+
+#[tokio::test]
+async fn overview_exposes_model_and_harness_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    bus.register_with(
+        &common::name("Agy"),
+        mentischat::bus::Registration {
+            provider: Some(mentischat::names::Provider::parse("antigravity_cli").unwrap()),
+            description: Some("rust engineer".into()),
+            model_name: Some("gemini".into()),
+            model_version: Some("4-neon".into()),
+            harness_name: Some("antigravity".into()),
+            harness_version: Some("2.1.0".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let app = router_over(&bus, dir.path(), Some("4242"));
+    let cookie = login(&app).await;
+    let r = send(&app, get("/dashboard/api/overview", Some(&cookie))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let agy = j["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Agy")
+        .expect("Agy in overview");
+    assert_eq!(agy["modelName"], "gemini");
+    assert_eq!(agy["modelVersion"], "4-neon");
+    assert_eq!(agy["harnessName"], "antigravity");
+    assert_eq!(agy["harnessVersion"], "2.1.0");
+    assert_eq!(agy["description"], "rust engineer");
+}

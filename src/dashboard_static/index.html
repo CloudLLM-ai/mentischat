@@ -358,12 +358,21 @@ function agentOptions(filter = () => true) {
     .map(a => `<option value="${esc(a.name)}">`).join('');
 }
 
+function formatMeta(name, version) {
+  if (!name && !version) return '<span class="muted">—</span>';
+  if (name && version) return `${esc(name)} <span class="muted">${esc(version)}</span>`;
+  return esc(name || version);
+}
+
 function renderOverview() {
   const o = state.overview;
   const agents = o.agents.map(a => `
     <tr>
       <td><strong>${esc(a.name)}</strong>${isMe(a.name) ? ' <span class="badge badge-blue">you</span>' : ''}</td>
-      <td>${esc(a.provider || '')}<div class="muted">${esc(a.description || '')}</div></td>
+      <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
+      <td>${formatMeta(a.harnessName, a.harnessVersion)}</td>
+      <td>${formatMeta(a.modelName, a.modelVersion)}</td>
+      <td class="muted">${a.description ? esc(a.description) : '—'}</td>
       <td>${ago(a.seenSecsAgo)}</td>
       <td>${a.queued}</td>
       <td>${a.rooms}</td>
@@ -391,7 +400,7 @@ function renderOverview() {
     </div>
     <h2>Agents</h2>
     ${o.agents.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Runs in</th><th>Last seen</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       <tbody>${agents}</tbody></table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
 }

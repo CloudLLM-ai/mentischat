@@ -83,6 +83,16 @@ fn ago(secs: i64) -> String {
     }
 }
 
+/// Format an optional `(name, version)` metadata pair for the agent table.
+fn format_name_version(name: &Option<String>, version: &Option<String>) -> Option<String> {
+    match (name.as_deref(), version.as_deref()) {
+        (Some(n), Some(v)) => Some(format!("{n} {v}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(v)) => Some(v.to_string()),
+        (None, None) => None,
+    }
+}
+
 /// Which pane the arrow keys scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -1800,33 +1810,56 @@ impl Dashboard {
             } else {
                 Span::styled("0", secondary())
             };
-            let or_dash = |text: &Option<String>| {
-                text.as_deref()
-                    .map_or_else(|| Span::styled("—", secondary()), |t| Span::raw(plain(t)))
+            let or_dash = |text: Option<&str>| {
+                text.map_or_else(|| Span::styled("—", secondary()), |t| Span::raw(plain(t)))
             };
+            let harness = format_name_version(&a.harness_name, &a.harness_version);
+            let model = format_name_version(&a.model_name, &a.model_version);
             Row::new([
                 Cell::from(plain(&a.name)),
-                Cell::from(or_dash(&a.provider)),
+                Cell::from(or_dash(a.provider.as_deref())),
+                Cell::from(or_dash(harness.as_deref())),
+                Cell::from(or_dash(model.as_deref())),
                 Cell::from(ago(a.seen_secs_ago)),
                 Cell::from(queued),
-                Cell::from(or_dash(&a.description)),
+                Cell::from(or_dash(a.description.as_deref())),
             ])
         });
-        let header = Row::new(["NAME", "PROVIDER", "LAST SEEN", "QUEUED", "DESCRIPTION"])
-            .style(bold(Color::Yellow));
-        let table = Table::new(
-            rows,
+        let header = Row::new([
+            "NAME",
+            "PROVIDER",
+            "HARNESS",
+            "MODEL",
+            "LAST SEEN",
+            "QUEUED",
+            "DESCRIPTION",
+        ])
+        .style(bold(Color::Yellow));
+        let widths = if area.width >= 135 {
             [
+                Constraint::Length(18),
+                Constraint::Length(15),
+                Constraint::Length(22),
                 Constraint::Length(24),
-                Constraint::Length(16),
-                Constraint::Length(12),
-                Constraint::Length(8),
+                Constraint::Length(10),
+                Constraint::Length(7),
                 Constraint::Fill(1),
-            ],
-        )
-        .header(header)
-        .block(block)
-        .highlight_spacing(HighlightSpacing::Always);
+            ]
+        } else {
+            [
+                Constraint::Length(13),
+                Constraint::Length(12),
+                Constraint::Length(14),
+                Constraint::Length(14),
+                Constraint::Length(10),
+                Constraint::Length(6),
+                Constraint::Fill(1),
+            ]
+        };
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(block)
+            .highlight_spacing(HighlightSpacing::Always);
         let table = if self.focus == Focus::Agents {
             table
                 .row_highlight_style(HIGHLIGHT)

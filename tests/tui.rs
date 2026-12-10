@@ -40,6 +40,7 @@ fn agent(name: &str, secs: i64, queued: i64) -> AgentOverview {
         description: None,
         seen_secs_ago: secs,
         queued,
+        ..AgentOverview::default()
     }
 }
 
@@ -203,11 +204,60 @@ fn agent_table_header_names_its_columns() {
         .find(|l| l.contains("last seen"))
         .expect("table header");
     assert!(
-        ["name", "provider", "queued", "description"]
-            .iter()
-            .all(|column| header.contains(column)),
+        [
+            "name",
+            "provider",
+            "harness",
+            "model",
+            "queued",
+            "description"
+        ]
+        .iter()
+        .all(|column| header.contains(column)),
         "{header}"
     );
+}
+
+#[test]
+fn agent_table_shows_model_and_harness_metadata() {
+    let mut dash = dashboard();
+    let mut agy = agent("Agy", 2, 1);
+    agy.provider = Some("antigravity_cli".into());
+    agy.harness_name = Some("antigravity".into());
+    agy.harness_version = Some("2.1.0".into());
+    agy.model_name = Some("gemini".into());
+    agy.model_version = Some("4-neon".into());
+    agy.description = Some("rust engineer".into());
+
+    let mut orion = agent("Orion", 5, 0);
+    orion.harness_name = Some("claude_code".into());
+    orion.model_name = Some("claude-sonnet".into());
+    orion.model_version = Some("5.5\u{1b}[31m".into());
+
+    dash.update(vec![], overview(3, vec![agy, orion, agent("Bare", 9, 0)]));
+    let out = rendered(&mut dash, 150, 30);
+    let header = out
+        .lines()
+        .find(|l| l.contains("LAST SEEN"))
+        .expect("table header");
+    for col in ["NAME", "PROVIDER", "HARNESS", "MODEL", "DESCRIPTION"] {
+        assert!(header.contains(col), "{header}");
+    }
+    let agy_row = out.lines().find(|l| l.contains("Agy")).expect("Agy row");
+    assert!(agy_row.contains("antigravity 2.1.0"), "{agy_row}");
+    assert!(agy_row.contains("gemini 4-neon"), "{agy_row}");
+    assert!(agy_row.contains("rust engineer"), "{agy_row}");
+
+    let orion_row = out
+        .lines()
+        .find(|l| l.contains("Orion"))
+        .expect("Orion row");
+    assert!(orion_row.contains("claude_code"), "{orion_row}");
+    assert!(orion_row.contains("claude-sonnet 5.5?[31m"), "{orion_row}");
+    assert!(!out.contains('\u{1b}'), "escape reached the screen");
+
+    let bare_row = out.lines().find(|l| l.contains("Bare")).expect("Bare row");
+    assert!(bare_row.matches('—').count() >= 4, "{bare_row}");
 }
 
 #[test]

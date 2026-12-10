@@ -104,14 +104,22 @@ fn format_room_error(operator: &Operator, room: &str, err: MailboxError) -> Stri
     match err {
         // Every non-create action checks `bus.room_encrypted` first, so a
         // subsequent `RoomNotFound` comes from private-room existence hiding
-        // when the operator is not a member of that room.
-        MailboxError::NotAnAdmin { .. }
-        | MailboxError::NotAMember { .. }
-        | MailboxError::RoomNotFound { .. } => format!(
+        // when the operator is not a member of that room. Only rewrite
+        // `NotAMember` when the operator itself is missing, not a target peer.
+        MailboxError::NotAnAdmin { .. } | MailboxError::RoomNotFound { .. } => format!(
             "{} is not an admin of #{room} (ask a room admin to invite & promote {}, or have them mint the invite)",
             operator.name(),
             operator.name()
         ),
+        MailboxError::NotAMember { ref agent, .. }
+            if agent.eq_ignore_ascii_case(operator.name().as_str()) =>
+        {
+            format!(
+                "{} is not an admin of #{room} (ask a room admin to invite & promote {}, or have them mint the invite)",
+                operator.name(),
+                operator.name()
+            )
+        }
         other => other.to_string(),
     }
 }

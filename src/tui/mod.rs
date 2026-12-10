@@ -47,11 +47,22 @@ pub(super) fn elapsed_clock(d: Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// Replaces control characters so client-supplied text cannot inject terminal
-/// escapes.
+/// Replaces control characters and Unicode bidirectional formatting characters
+/// so client-supplied text cannot inject terminal escapes or spoof direction.
 pub(super) fn plain(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+            {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -727,7 +738,7 @@ impl Dashboard {
             )
             .title_bottom(
                 Line::from(Span::styled(
-                    format!(" {} ", self.info.data_path),
+                    format!(" {} ", plain(&self.info.data_path)),
                     path_style,
                 ))
                 .right_aligned(),
@@ -1053,7 +1064,7 @@ impl Dashboard {
             let filled = if count == 0 {
                 0
             } else {
-                ((count as usize * bar_max) / max_b as usize).max(1)
+                (((u128::from(count) * bar_max as u128) / u128::from(max_b)) as usize).max(1)
             };
             let color = match idx {
                 0 | 1 => Color::Green,
@@ -2001,7 +2012,7 @@ impl Dashboard {
             let color = if *ok { Color::Green } else { Color::Red };
             let prefix = if *ok { "✓ " } else { "✗ " };
             Line::from(Span::styled(
-                format!("{prefix}{msg}"),
+                format!("{prefix}{}", plain(msg)),
                 Style::new().fg(color),
             ))
         } else if let Some(entry) = entries.get(selected) {
@@ -2690,6 +2701,7 @@ impl Dashboard {
                 if let Some((room_name, mode, cur)) = info {
                     let peers = self.revoke_candidates(&room_name, mode);
                     if !peers.is_empty() {
+                        let cur = cur.min(peers.len() - 1);
                         let next = if code == KeyCode::Up {
                             cur.checked_sub(1).unwrap_or(peers.len() - 1)
                         } else {
@@ -2847,11 +2859,13 @@ impl Dashboard {
         };
         let entry = self.config.entry(key);
         let next = match key.value_kind() {
-            ValueKind::Bool => match entry.current.as_deref() {
-                None | Some("0") => Some("1".to_string()),
-                Some("1") => Some("0".to_string()),
-                Some(_) => None,
-            },
+            ValueKind::Bool => {
+                if entry.effective == "1" {
+                    Some("0".to_string())
+                } else {
+                    Some("1".to_string())
+                }
+            }
             ValueKind::Observe => match entry.current.as_deref() {
                 None => Some("0".to_string()),
                 Some("0") => Some("1".to_string()),

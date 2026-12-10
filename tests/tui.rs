@@ -1970,3 +1970,524 @@ fn the_agents_tile_counts_the_whole_roster_past_the_rows_it_reads() {
         .collect();
     assert!(text.contains("70000"), "{text}");
 }
+
+#[tokio::test]
+async fn execute_room_action_covers_named_tokens_unregistered_bans_errors_and_target_not_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+
+    // Register Agy with a bound key, and Keyless without a bound key.
+    let agy_kp = Keypair::from_seed([7; 32]);
+    let agy_name = AgentName::parse("Agy").unwrap();
+    bus.register(&agy_name).await.unwrap();
+    let payload = register_key_payload("Agy", &agy_kp.public());
+    bus.register_key(&agy_name, agy_kp.public(), &agy_kp.sign(&payload))
+        .await
+        .unwrap();
+    bus.register(&AgentName::parse("Keyless").unwrap())
+        .await
+        .unwrap();
+
+    // Create #lab as operator; duplicate create returns room_exists (not rewritten as non-admin).
+    let created = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateRoom {
+            room: "lab".into(),
+            public: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(created, RoomActionOutcome::Message(m) if m.contains("private room #lab")));
+    let dup_err = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateRoom {
+            room: "lab".into(),
+            public: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !dup_err.contains("is not an admin"),
+        "duplicate create must not claim operator is not admin: {dup_err}"
+    );
+
+    // InviteAgent / CreateInviteToken reject keyless agents.
+    let keyless_inv = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::InviteAgent {
+            room: "lab".into(),
+            agent: "Keyless".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        keyless_inv.contains("no registered public key"),
+        "{keyless_inv}"
+    );
+    let keyless_tok = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateInviteToken {
+            room: "lab".into(),
+            agent: Some("Keyless".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        keyless_tok.contains("no registered public key"),
+        "{keyless_tok}"
+    );
+
+    // Named CreateInviteToken for Agy succeeds.
+    let named_tok = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::CreateInviteToken {
+            room: "lab".into(),
+            agent: Some("Agy".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(named_tok, RoomActionOutcome::InviteToken { message, token } if message.contains("for Agy") && token.starts_with("mci1."))
+    );
+
+    // BanPeer of an unregistered agent succeeds (handles MailboxError::Unregistered).
+    let ban_unreg = execute_room_action(
+        &bus,
+        &op,
+        RoomAction::BanPeer {
+            room: "lab".into(),
+            agent: "GhostPeer".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(ban_unreg, RoomActionOutcome::Message(m) if m.contains("banned GhostPeer")));
+
+    // Regression: operator IS admin of #lab, trying to promote/demote/kick a non-member
+    // must NOT falsely claim "operator is not an admin"!
+    for action in [
+        RoomAction::PromotePeer {
+            room: "lab".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::DemotePeer {
+            room: "lab".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::KickPeer {
+            room: "lab".into(),
+            agent: "Agy".into(),
+        },
+    ] {
+        let err = execute_room_action(&bus, &op, action).await.unwrap_err();
+        assert!(
+            !err.contains("is not an admin"),
+            "target non-member error must not blame operator: {err}"
+        );
+    }
+
+    // Nonexistent room returns "room 'missing' not found" across all actions.
+    for action in [
+        RoomAction::InviteAgent {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::CreateInviteToken {
+            room: "missing".into(),
+            agent: None,
+        },
+        RoomAction::KickPeer {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::BanPeer {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::UnbanPeer {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::PromotePeer {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::DemotePeer {
+            room: "missing".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::DeleteRoom {
+            room: "missing".into(),
+        },
+    ] {
+        let err = execute_room_action(&bus, &op, action).await.unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    // Agy creates a private room #agy-only; operator is not a member/admin -> helpful message.
+    let create_op = SignedOp::Create {
+        description: String::new(),
+        public: false,
+    };
+    let sig = agy_kp.sign(&create_op.payload("agy-only", "Agy", 1));
+    bus.signed_op(SignedRequest {
+        agent: agy_name.clone(),
+        room: RoomName::parse("agy-only").unwrap(),
+        counter: 1,
+        signature: sig,
+        op: create_op,
+    })
+    .await
+    .unwrap();
+    for action in [
+        RoomAction::InviteAgent {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::CreateInviteToken {
+            room: "agy-only".into(),
+            agent: None,
+        },
+        RoomAction::KickPeer {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::BanPeer {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::UnbanPeer {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::PromotePeer {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::DemotePeer {
+            room: "agy-only".into(),
+            agent: "Agy".into(),
+        },
+        RoomAction::DeleteRoom {
+            room: "agy-only".into(),
+        },
+    ] {
+        let err = execute_room_action(&bus, &op, action).await.unwrap_err();
+        assert!(err.contains("is not an admin of #agy-only"), "{err}");
+    }
+}
+
+#[test]
+fn tui_env_persist_space_toggle_and_bidi_sanitization() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    // MENTISCHAT_PERSIST defaults to "1" when unset.
+    assert_eq!(cfg.entry(EnvKey::Persist).effective, "1");
+
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+            data_path: "/tmp/\u{202E}evil\u{2066}path".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+    // Open env panel and navigate to MENTISCHAT_PERSIST.
+    dash.on_key(KeyCode::Char('e'), none);
+    let persist_idx = EnvKey::ALL
+        .iter()
+        .position(|k| *k == EnvKey::Persist)
+        .expect("Persist in EnvKey::ALL");
+    for _ in 0..persist_idx {
+        dash.on_key(KeyCode::Down, none);
+    }
+    // Space on unset default-on MENTISCHAT_PERSIST must toggle it to "0", then back to "1".
+    dash.on_key(KeyCode::Char(' '), none);
+    assert_eq!(cfg.entry(EnvKey::Persist).effective, "0");
+    dash.on_key(KeyCode::Char(' '), none);
+    assert_eq!(cfg.entry(EnvKey::Persist).effective, "1");
+
+    // Bidi override/isolate characters must be stripped from rendered output.
+    let out = rendered(&mut dash, 120, 34);
+    assert!(!out.contains('\u{202E}'), "RLO leaked into TUI: {out}");
+    assert!(!out.contains('\u{2066}'), "LRI leaked into TUI: {out}");
+}
+
+#[test]
+fn tui_rooms_prompts_create_revoke_delete_and_message_popup() {
+    use std::sync::Mutex;
+
+    let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = actions.clone();
+    let mut dash = dashboard().with_room_handler(move |act| {
+        recorded.lock().unwrap().push(act.clone());
+        Ok(RoomActionOutcome::Message(format!("ok: {act:?}")))
+    });
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.set_main_tab(MainTab::Rooms);
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE); // #secret
+    let none = KeyModifiers::NONE;
+
+    // 1. CreateRoom prompt: empty submit shows error, Tab toggles public/private, Backspace edits, Enter submits.
+    dash.on_key(KeyCode::Char('n'), none);
+    assert!(rendered(&mut dash, 120, 36).contains("New [private] room"));
+    dash.on_key(KeyCode::Enter, none); // empty -> status error
+    dash.on_key(KeyCode::Char('n'), none);
+    dash.on_key(KeyCode::Tab, none); // toggle to public
+    assert!(rendered(&mut dash, 120, 36).contains("New [public] room"));
+    for ch in "opsx".chars() {
+        dash.on_key(KeyCode::Char(ch), none);
+    }
+    dash.on_key(KeyCode::Backspace, none);
+    dash.on_key(KeyCode::Enter, none);
+
+    // Re-select #secret after CreateRoom switched selection to the newly created room.
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Down, none);
+
+    // 2. Revoke prompt ('x'): Tab cycles Kick -> Ban -> Unban, Up/Down cycles candidates, Esc cancels.
+    dash.on_key(KeyCode::Char('x'), none);
+    assert!(rendered(&mut dash, 120, 36).contains("[Kick] peer"));
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Up, none);
+    dash.on_key(KeyCode::Tab, none); // Ban
+    assert!(rendered(&mut dash, 120, 36).contains("[Ban] peer"));
+    dash.on_key(KeyCode::Tab, none); // Unban
+    assert!(rendered(&mut dash, 120, 36).contains("[Unban] peer"));
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::Enter, none);
+
+    // Re-open Revoke and cancel with Esc; also empty Revoke submit.
+    dash.on_key(KeyCode::Char('x'), none);
+    for _ in 0..20 {
+        dash.on_key(KeyCode::Backspace, none);
+    }
+    dash.on_key(KeyCode::Enter, none); // empty peer name error
+    dash.on_key(KeyCode::Char('x'), none);
+    dash.on_key(KeyCode::Esc, none);
+
+    // 3. DeleteRoom prompt ('D'): Enter keeps prompt open, 'n' cancels, 'y' deletes.
+    dash.on_key(KeyCode::Char('D'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Enter, none);
+    dash.on_key(KeyCode::Char('n'), none);
+    dash.on_key(KeyCode::Char('D'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('y'), none);
+
+    // Re-populate rooms so participant hotkeys & clicks can operate on #secret.
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.on_key(KeyCode::Down, none); // #secret
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+
+    // 4. Participant hotkeys 'd' (demote), 'b' (ban), 'u' (unban) + [Kick] & [Ban] clicks.
+    dash.on_key(KeyCode::Tab, none); // focus Participants
+    dash.on_key(KeyCode::Char('d'), none); // operator -> DemotePeer
+    dash.on_key(KeyCode::Down, none); // Vega -> member
+    dash.on_key(KeyCode::Char('b'), none); // BanPeer
+    let buf = painted(&mut dash, 120, 36);
+    let (kx, ky) = find(&buf, "[Kick]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), kx + 1, ky);
+    let (bx, by) = find(&buf, "[Ban]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), bx + 1, by);
+    dash.on_key(KeyCode::Down, none); // Orion (invited)
+    dash.on_key(KeyCode::Down, none); // Mallory (banned)
+    dash.on_key(KeyCode::Char('u'), none); // UnbanPeer
+
+    // 5. Room messages focus: PageUp/PageDown/Home/End, mouse wheel, Enter opens popup & Esc closes.
+    dash.on_key(KeyCode::Tab, none); // focus RoomMessages
+    dash.on_key(KeyCode::Home, none);
+    dash.on_key(KeyCode::End, none);
+    dash.on_key(KeyCode::PageUp, none);
+    dash.on_key(KeyCode::PageDown, none);
+    dash.on_key(KeyCode::Enter, none);
+    let pop = rendered(&mut dash, 120, 36);
+    assert!(pop.contains("Esc/Enter close"), "{pop}");
+    assert!(pop.contains("Reply from Vega"), "{pop}");
+    dash.on_key(KeyCode::Esc, none);
+
+    let got = actions.lock().unwrap().clone();
+    assert!(got.contains(&RoomAction::CreateRoom {
+        room: "ops".into(),
+        public: true,
+    }));
+    assert!(got.contains(&RoomAction::DeleteRoom {
+        room: "secret".into(),
+    }));
+    assert!(got.contains(&RoomAction::BanPeer {
+        room: "secret".into(),
+        agent: "Vega".into(),
+    }));
+    assert!(got.contains(&RoomAction::UnbanPeer {
+        room: "secret".into(),
+        agent: "Mallory".into(),
+    }));
+}
+
+#[test]
+fn tui_stats_tab_renders_empty_and_populated_reports_and_handles_window_clicks_and_scroll() {
+    use mentischat::bus::{
+        AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket, StatsReport,
+        StatsTotals, StatsWindow,
+    };
+
+    let mut dash = dashboard();
+    dash.set_main_tab(MainTab::Stats);
+    // Before any report arrives, renders the loading placeholder.
+    let loading = rendered(&mut dash, 120, 36);
+    assert!(
+        loading.contains("Loading") || loading.contains("Stats"),
+        "{loading}"
+    );
+
+    let report = StatsReport {
+        window: "24h".into(),
+        persistent: true,
+        daemon_starts: 4,
+        db_bytes: 16_384,
+        totals: StatsTotals {
+            msgs_sent: 1234,
+            msgs_delivered: 2468,
+            direct_sent: 234,
+            room_sent: 1000,
+            bytes_sent: 987_654,
+            ws_pushes: 2100,
+            ws_connects: 12,
+            rooms_created: 5,
+            rooms_deleted: 1,
+            peak_msgs_per_min: 180,
+            latency: LatencySummary {
+                samples: 1000,
+                avg_us: 1450,
+                max_us: 620_000,
+                p50_ms: 1,
+                p95_ms: 25,
+                p99_ms: 100,
+                buckets: [600, 250, 100, 35, 10, 5],
+            },
+        },
+        timeline: vec![
+            StatsBucket {
+                bucket_ms: 1_700_000_000_000,
+                msgs_sent: 12,
+                msgs_delivered: 24,
+                direct_sent: 2,
+                room_sent: 10,
+                bytes_sent: 1200,
+                ws_pushes: 20,
+                ws_connects: 2,
+                avg_latency_us: 900,
+            },
+            StatsBucket {
+                bucket_ms: 1_700_000_060_000,
+                msgs_sent: 48,
+                msgs_delivered: 96,
+                direct_sent: 8,
+                room_sent: 40,
+                bytes_sent: 4800,
+                ws_pushes: 80,
+                ws_connects: 1,
+                avg_latency_us: 1500,
+            },
+        ],
+        top_rooms: vec![RoomStatRow {
+            room: "mentis".into(),
+            private: true,
+            msgs_sent: 900,
+            msgs_delivered: 1800,
+            bytes_sent: 800_000,
+            joins: 4,
+            invites: 3,
+            kicks: 1,
+            bans: 0,
+            created_ms: 1_700_000_000_000,
+            last_active_ms: 1_700_000_060_000,
+        }],
+        top_agents: vec![AgentStatRow {
+            agent: "Agy".into(),
+            provider: Some("antigravity_cli".into()),
+            description: Some("Rust engineer".into()),
+            msgs_sent: 500,
+            msgs_received: 600,
+            direct_sent: 100,
+            room_sent: 400,
+            bytes_sent: 400_000,
+            ws_connects: 3,
+            first_seen_ms: 1_700_000_000_000,
+            last_seen_ms: 1_700_000_060_000,
+        }],
+        recent_events: vec![AuditEvent {
+            id: 1,
+            ts_ms: 1_700_000_060_000,
+            kind: "room_created".into(),
+            actor: Some("Orion".into()),
+            room: Some("mentis".into()),
+            detail: Some("private".into()),
+        }],
+    };
+    dash.update_stats(report);
+    let buf = painted(&mut dash, 120, 36);
+    let text = rendered(&mut dash, 120, 36);
+    assert!(text.contains("Latency Histogram"), "{text}");
+    assert!(text.contains("#mentis"), "{text}");
+    assert!(text.contains("Agy"), "{text}");
+    assert!(text.contains("room_created"), "{text}");
+    for cell in &buf.content {
+        for color in [cell.fg, cell.bg] {
+            assert!(!matches!(color, Color::Indexed(_) | Color::Rgb(..)));
+        }
+    }
+
+    // Click each window pill and verify stats_window updates.
+    for (label, expected) in [
+        ("[1h]", StatsWindow::Hour),
+        ("[24h]", StatsWindow::Day),
+        ("[7d]", StatsWindow::Week),
+        ("[All]", StatsWindow::All),
+    ] {
+        let cur = painted(&mut dash, 120, 36);
+        let (x, y) = find(&cur, label);
+        dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x + 1, y);
+        assert_eq!(dash.stats_window(), expected, "after clicking {label}");
+    }
+
+    // Scroll stats with keyboard ('w' cycles window too) and mouse wheel.
+    let none = KeyModifiers::NONE;
+    dash.on_key(KeyCode::Char('w'), none);
+    dash.on_key(KeyCode::Down, none);
+    dash.on_key(KeyCode::PageDown, none);
+    dash.on_key(KeyCode::End, none);
+    dash.on_key(KeyCode::Up, none);
+    dash.on_key(KeyCode::PageUp, none);
+    dash.on_key(KeyCode::Home, none);
+    dash.on_mouse(MouseEventKind::ScrollDown, 60, 15);
+    dash.on_mouse(MouseEventKind::ScrollUp, 60, 15);
+}

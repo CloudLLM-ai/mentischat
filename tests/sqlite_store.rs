@@ -562,3 +562,29 @@ async fn stats_windows_pruning_latency_buckets_and_in_memory_telemetry() {
     // Ephemeral shutdown clears runtime state and truncates WAL cleanly.
     bus.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn store_errors_describe_themselves_and_name_their_source() {
+    use std::error::Error;
+    let dir = tempfile::tempdir().unwrap();
+    let occupied = dir.path().join("db");
+    std::fs::create_dir_all(&occupied).unwrap();
+    let err = Bus::new(&dir.path().join("d"))
+        .unwrap()
+        .with_store(&occupied)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("store io:") || err.to_string().starts_with("sqlite store:")
+    );
+    assert!(err.source().is_some());
+    let io: mentischat::bus::StoreError = std::io::Error::other("disk").into();
+    assert_eq!(io.to_string(), "store io: disk");
+    assert!(io.source().is_some());
+    let sqlite: mentischat::bus::StoreError = rusqlite::Error::InvalidQuery.into();
+    assert!(sqlite.to_string().starts_with("sqlite store:"));
+    assert!(sqlite.source().is_some());
+    let snap: mentischat::bus::StoreError = mentischat::bus::SnapshotError::Version(9).into();
+    assert!(snap.to_string().starts_with("stored snapshot:"));
+    assert!(snap.source().is_some());
+}

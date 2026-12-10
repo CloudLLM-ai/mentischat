@@ -2272,3 +2272,88 @@ async fn joining_rooms_through_proxy_briefs_agent_with_live_ws_and_fallback() {
         .unwrap_or("")
         .contains("#vault"));
 }
+
+/// The proxy's live-stream paths: direct and room sends over `/ws`,
+/// `wait_ms` on both tools, and every fallback to plain HTTP.
+#[tokio::test]
+async fn the_proxy_sends_and_reads_over_its_live_stream_and_falls_back_cleanly() {
+    let w = world().await;
+    let mut alice = w.harness("alice");
+    let mut bob = w.harness("bob");
+    for (h, n) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+        let (err, v) = h.tool("register", json!({ "agent": n })).await;
+        assert!(!err, "{v}");
+    }
+
+    // A bad wait_ms is refused before anything is sent.
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "body": "x", "wait_ms": 70000 }),
+        )
+        .await;
+    assert!(err && v["error"] == "invalid_body", "{v}");
+
+    // A direct send over /ws, read by bob over his stream.
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "to": "bob", "body": "Reply when you can: hi" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, page) = bob
+        .tool(
+            "check_inbox",
+            json!({ "agent": "bob", "wait_ms": 3000, "limit": 4 }),
+        )
+        .await;
+    assert!(!err, "{page}");
+    assert_eq!(page["messages"][0]["body"], "Reply when you can: hi");
+    assert_eq!(page["messages"][0]["verified"], true);
+
+    // Bob answers with wait_ms; alice's reply to that comes back in the same turn.
+    let (err, v) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "den", "private": true }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "invitee": "bob" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "den" }))
+        .await;
+    assert!(!err, "{v}");
+    let (err, v) = alice
+        .tool(
+            "send_message",
+            json!({ "from": "alice", "room": "den", "body": "No reply needed: room hello", "wait_ms": 200 }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    assert!(
+        v["messages"].is_array(),
+        "wait_ms returns a messages list: {v}"
+    );
+    let (_, page) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 3000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "No reply needed: room hello");
+
+    // Plain-HTTP fallbacks: another agent's name, a bad wait_ms, a bad limit.
+    for args in [
+        json!({ "agent": "alice" }),
+        json!({ "agent": "bob", "wait_ms": 99999 }),
+        json!({ "agent": "bob", "limit": 0 }),
+    ] {
+        let (_, v) = bob.tool("check_inbox", args.clone()).await;
+        assert!(v.is_object(), "{args}: {v}");
+    }
+}

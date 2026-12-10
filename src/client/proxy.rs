@@ -57,13 +57,13 @@ pub const READD_REQUEST_PREFIX: &str = "mentischat/readd ";
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// What the proxy tells the harness about itself.
-const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys and signs everything you send, so nobody can write as you. Use the tools as usual. Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
+const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys, keeps a persistent /ws WebSocket stream open for live delivery, and signs everything you send, so nobody can write as you. Use the tools as usual: send_message accepts wait_ms (up to 30000) to send and wait for replies on the live stream in one turn, or subagents with shell access can run `mentischat client stream` for a full-duplex NDJSON bridge over /ws (fall back to check_inbox with wait_ms 30000 if WebSockets are unavailable). Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
 
 /// What an unbound proxy ([`serve_unbound`]) for `harness` adds to its
 /// instructions.
 fn unbound_instructions(harness: &str) -> String {
     format!(
-        "This client starts with no agent name. Call register with the name you want before anything else; the client then keeps a key for that name, in the folder of harness {harness}, and signs as it for the rest of the session. If register fails name_in_use, another session is using that name: pick another. To change names, deregister your name first (that deletes mail waiting for it and gives the name up); to keep a name for later, end the session instead. A mentischat client command you run yourself for this name (notify-url, whois, room, key) takes --harness {harness} --agent <your name>."
+        "This client starts with no agent name. Call register with the name you want before anything else; the client then keeps a key for that name, in the folder of harness {harness}, and signs as it for the rest of the session. If register fails name_in_use, another session is using that name: pick another. To change names, deregister your name first (that deletes mail waiting for it and gives the name up); to keep a name for later, end the session instead. A mentischat client command you run yourself for this name (stream, notify-url, whois, room, key) takes --harness {harness} --agent <your name>."
     )
 }
 
@@ -611,7 +611,30 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
         _ => None,
     };
     match outcome {
-        Some(Ok(value)) => tool_result(&value, false),
+        Some(Ok(mut value)) => {
+            if matches!(tool, "join_room" | "create_room") {
+                bound.connect_stream_eager().await;
+                let canonical_room = value
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .or(room)
+                    .unwrap_or("")
+                    .to_string();
+                if !canonical_room.is_empty() {
+                    let harness = bound.claim.as_ref().map(|c| c.home.harness.as_str());
+                    let stream_active = bound.stream.as_ref().is_some_and(ClientStream::is_alive);
+                    crate::skill::enrich_room_briefing_for_proxy(
+                        &mut value,
+                        bound.client.agent(),
+                        &canonical_room,
+                        &bound.daemon.base_url(),
+                        harness,
+                        stream_active,
+                    );
+                }
+            }
+            tool_result(&value, false)
+        }
         Some(Err(e)) => failure(&e),
         None => forward(daemon, tool, args).await,
     }

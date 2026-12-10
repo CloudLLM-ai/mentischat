@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use crate::bus::{Bus, KeyProof, SignedRequest};
+use crate::bus::{Bus, KeyProof, SignedOutcome, SignedRequest};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, RoomName};
 use crate::signed::{hex_decode_vec, OpKind, PublicKey, Signature, SignedOp};
@@ -227,6 +227,25 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
     })
 }
 
+/// Whether `op` enters a room (joining, redeeming an invite, or creating it),
+/// so the response should include [`crate::skill::room_briefing`].
+fn is_room_entry(op: &SignedOp) -> bool {
+    matches!(
+        op,
+        SignedOp::Join | SignedOp::Redeem { .. } | SignedOp::Create { .. }
+    )
+}
+
+fn signed_outcome_wire(outcome: &SignedOutcome, agent: &str, attach_briefing: bool) -> Value {
+    let mut wire = to_wire(outcome);
+    if attach_briefing {
+        if let SignedOutcome::Room(info) = outcome {
+            crate::skill::attach_room_briefing(&mut wire, agent, &info.room);
+        }
+    }
+    wire
+}
+
 /// `POST /signed/ops`: one signed room operation. `agent`, `room`, `op`,
 /// `counter` and `signature` are required, plus the fields the op signs:
 /// `description` and `public` (create, both optional), `invitee` and
@@ -240,7 +259,11 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
 /// `invalid_body`, `invalid_key` and `invalid_signature` for parameters that
 /// do not parse.
 pub async fn signed_op(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
-    Ok(to_wire(bus.signed_op(signed_request(params)?).await?))
+    let req = signed_request(params)?;
+    let agent = req.agent.as_str().to_string();
+    let brief = is_room_entry(&req.op);
+    let outcome = bus.signed_op(req).await?;
+    Ok(signed_outcome_wire(&outcome, &agent, brief))
 }
 
 /// The [`SignedRequest`] in a `POST /signed/ops` object.
@@ -279,15 +302,17 @@ pub async fn signed_ops(bus: &Bus, items: &[Value]) -> Result<Value, MailboxErro
     for (i, item) in items.iter().enumerate() {
         match signed_request(item) {
             Ok(request) => {
+                let agent = request.agent.as_str().to_string();
+                let brief = is_room_entry(&request.op);
                 good.push(request);
-                order.push(i);
+                order.push((i, agent, brief));
             }
             Err(e) => out[i] = e.to_json(),
         }
     }
-    for (i, result) in order.into_iter().zip(bus.signed_ops(good).await) {
+    for ((i, agent, brief), result) in order.into_iter().zip(bus.signed_ops(good).await) {
         out[i] = match result {
-            Ok(outcome) => to_wire(outcome),
+            Ok(outcome) => signed_outcome_wire(&outcome, &agent, brief),
             Err(e) => e.to_json(),
         };
     }

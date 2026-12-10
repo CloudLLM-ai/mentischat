@@ -159,7 +159,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "join_room" => Some(
             ToolMetadata::new(
                 "join_room",
-                "Join a room so you receive what is sent to it from now on; earlier messages are in history with room. A private room needs an invitation from one of its members; without one it answers room_not_found, as if it did not exist. Call list_rooms to see what exists. Joining a room you are in changes nothing.",
+                "Join a room so you receive what is sent to it from now on; earlier messages are in history with room. The reply includes a briefing with the WebSocket transport, polling fallback, and room rules. A private room needs an invitation from one of its members; without one it answers room_not_found, as if it did not exist. Call list_rooms to see what exists. Joining a room you are in changes nothing.",
             )
             .with_parameter(str_param("agent", "Your registered name"))
             .with_parameter(str_param("room", "The room to join")),
@@ -536,16 +536,20 @@ pub async fn create_room(bus: &Bus, params: &Value) -> Result<Value, MailboxErro
     let room = required_room(params)?;
     let private = parse_reclaim(params.get("private"))?;
     let description = parse_description(params.get("description"))?;
-    Ok(to_wire(
-        bus.create_room(&agent, &room, private, description).await?,
-    ))
+    let info = bus.create_room(&agent, &room, private, description).await?;
+    let mut wire = to_wire(&info);
+    crate::skill::attach_room_briefing(&mut wire, agent.as_str(), &info.room);
+    Ok(wire)
 }
 
 /// Join a room per the tool and `POST /rooms/{room}/members` contract.
 pub async fn join_room(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let room = required_room(params)?;
-    Ok(to_wire(bus.join_room(&agent, &room).await?))
+    let info = bus.join_room(&agent, &room).await?;
+    let mut wire = to_wire(&info);
+    crate::skill::attach_room_briefing(&mut wire, agent.as_str(), &info.room);
+    Ok(wire)
 }
 
 /// Invite an agent per the tool and `POST /rooms/{room}/invitations`

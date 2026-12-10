@@ -41,9 +41,16 @@ async fn rpc(app: &Router, method: &str, params: Value) -> Value {
 #[test]
 fn the_skill_is_embedded_and_covers_the_essentials() {
     assert!(SKILL.starts_with("---\nname: mentischat\n"));
-    assert!(skill_version() >= 1);
+    assert!(skill_version() >= 3);
     for phrase in [
         "MANDATORY STARTUP",
+        "REAL-TIME TRANSPORT",
+        "/ws?agent=",
+        "mentischat client stream",
+        "\"type\":\"ack\"",
+        "\"type\":\"signed_op\"",
+        "Polling fallback",
+        "wait_ms: 30000",
         "verified: false",
         "Waiting for your reply",
         "/notify?agent=",
@@ -91,4 +98,310 @@ async fn the_daemon_serves_the_skill_over_mcp() {
     )
     .await;
     assert!(bad["error"].is_object() || bad["result"].is_null(), "{bad}");
+}
+
+async fn rest_post(app: &Router, uri: &str, body: Value) -> (u16, Value) {
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn rest_put(app: &Router, uri: &str, body: Value) -> (u16, Value) {
+    let req = http::Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
+    let b = &reply["briefing"];
+    assert!(b.is_object(), "missing briefing in {reply}");
+    assert_eq!(b["skill"]["resource"], SKILL_URI);
+    assert_eq!(b["skill"]["url"], "/skill");
+    assert!(b["skill"]["version"].as_u64().unwrap_or(0) >= 3);
+    assert!(
+        b["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("#{room}")),
+        "summary should mention room: {b}"
+    );
+    assert_eq!(b["transport"]["preferred"], "websocket");
+    assert_eq!(
+        b["transport"]["websocket"]["path"],
+        format!("/ws?agent={agent}")
+    );
+    assert!(b["transport"]["websocket"]["clientStream"]
+        .as_str()
+        .unwrap_or("")
+        .contains(&format!("mentischat client stream --agent {agent}")));
+    let frames = &b["transport"]["websocket"]["frames"];
+    assert!(frames["receive"]
+        .as_str()
+        .unwrap_or("")
+        .contains("messages"));
+    assert!(frames["ack"].as_str().unwrap_or("").contains("upTo"));
+    assert!(frames["send"].as_str().unwrap_or("").contains(room));
+    assert!(frames["signedOp"]
+        .as_str()
+        .unwrap_or("")
+        .contains("signed_op"));
+    assert_eq!(
+        b["transport"]["notify"]["path"],
+        format!("/notify?agent={agent}")
+    );
+    let fallback = &b["transport"]["pollingFallback"];
+    assert!(fallback["method"]
+        .as_str()
+        .unwrap_or("")
+        .contains("wait_ms: 30000"));
+    assert!(fallback["drain"]
+        .as_str()
+        .unwrap_or("")
+        .contains("remaining"));
+    assert!(b["rules"].as_array().is_some_and(|r| r.len() >= 3));
+}
+
+/// Joining or creating a room via MCP, plain REST, or signed ops (`create`,
+/// `join`, `redeem`) attaches the operating skill and WebSocket/fallback
+/// briefing, while signed `send` stays compact with no briefing attached.
+#[tokio::test]
+async fn room_join_and_create_attach_websocket_briefing_across_mcp_and_rest() {
+    use mentischat::invite::Invite;
+    use mentischat::signed::{register_key_payload, Keypair, SignedOp};
+
+    let (_d, app) = app();
+    for who in ["Alice", "Bob", "Carol"] {
+        let (s, v) = rest_post(&app, "/agents", json!({ "agent": who })).await;
+        assert_eq!(s, 200, "{v}");
+    }
+
+    // 1. MCP create_room & join_room
+    let created = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "create_room",
+            "arguments": { "agent": "Alice", "room": "TownSquare" }
+        }),
+    )
+    .await;
+    let created_val: Value =
+        serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_valid_room_briefing(&created_val, "Alice", "TownSquare");
+
+    let joined = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "join_room",
+            "arguments": { "agent": "Bob", "room": "townsquare" }
+        }),
+    )
+    .await;
+    let joined_val: Value =
+        serde_json::from_str(joined["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_valid_room_briefing(&joined_val, "Bob", "TownSquare");
+
+    // 2. REST POST /rooms/{room}/members
+    let (s, rest_joined) = rest_post(
+        &app,
+        "/rooms/townsquare/members",
+        json!({ "agent": "Carol" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{rest_joined}");
+    assert_valid_room_briefing(&rest_joined, "Carol", "TownSquare");
+
+    // 3. Signed ops: create, join, redeem get briefings; send does NOT.
+    let alice_key = Keypair::from_seed([1u8; 32]);
+    let bob_key = Keypair::from_seed([2u8; 32]);
+    let carol_key = Keypair::from_seed([3u8; 32]);
+    for (who, key) in [
+        ("Alice", &alice_key),
+        ("Bob", &bob_key),
+        ("Carol", &carol_key),
+    ] {
+        let pub_key = key.public();
+        let sig = key.sign(&register_key_payload(who, &pub_key));
+        let (s, v) = rest_put(
+            &app,
+            &format!("/agents/{who}/key"),
+            json!({ "public_key": pub_key.to_hex(), "signature": sig.to_hex() }),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+    }
+
+    // Signed create (public)
+    let create_op = SignedOp::Create {
+        description: "signed hall".into(),
+        public: true,
+    };
+    let sig = alice_key.sign(&create_op.payload("SignedHall", "Alice", 1));
+    let (s, v) = rest_post(
+        &app,
+        "/signed/ops",
+        json!({
+            "agent": "Alice", "room": "SignedHall", "op": "create",
+            "description": "signed hall", "public": true,
+            "counter": 1, "signature": sig.to_hex(),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_valid_room_briefing(&v, "Alice", "SignedHall");
+
+    // Signed join
+    let join_op = SignedOp::Join;
+    let sig = bob_key.sign(&join_op.payload("SignedHall", "Bob", 1));
+    let (s, v) = rest_post(
+        &app,
+        "/signed/ops",
+        json!({
+            "agent": "Bob", "room": "SignedHall", "op": "join",
+            "counter": 1, "signature": sig.to_hex(),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_valid_room_briefing(&v, "Bob", "SignedHall");
+
+    // Signed send must NOT attach a briefing
+    let send_op = SignedOp::Send {
+        body: "No reply needed: hello".into(),
+    };
+    let sig = bob_key.sign(&send_op.payload("SignedHall", "Bob", 2));
+    let (s, v) = rest_post(
+        &app,
+        "/signed/ops",
+        json!({
+            "agent": "Bob", "room": "SignedHall", "op": "send",
+            "body": "No reply needed: hello",
+            "counter": 2, "signature": sig.to_hex(),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(
+        v.get("briefing").is_none(),
+        "send must not carry briefing: {v}"
+    );
+
+    // Signed private create + invite token redeem
+    let priv_op = SignedOp::Create {
+        description: String::new(),
+        public: false,
+    };
+    let sig = alice_key.sign(&priv_op.payload("SecretLab", "Alice", 2));
+    let (s, v) = rest_post(
+        &app,
+        "/signed/ops",
+        json!({
+            "agent": "Alice", "room": "SecretLab", "op": "create",
+            "public": false, "counter": 2, "signature": sig.to_hex(),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let invite = Invite {
+        room: "secretlab".into(),
+        issuer: "alice".into(),
+        issuer_key: alice_key.public(),
+        id: [9u8; 16],
+        audience: None,
+        expires_ms: None,
+    }
+    .sign(&alice_key);
+    let redeem_op = SignedOp::Redeem {
+        token: Box::new(invite.clone()),
+    };
+    let sig = carol_key.sign(&redeem_op.payload("SecretLab", "Carol", 1));
+    let (s, v) = rest_post(
+        &app,
+        "/signed/ops",
+        json!({
+            "agent": "Carol", "room": "SecretLab", "op": "redeem",
+            "token": invite.to_token(), "counter": 1, "signature": sig.to_hex(),
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_valid_room_briefing(&v, "Carol", "SecretLab");
+}
+
+#[test]
+fn proxy_enrichment_sets_concrete_ws_urls_and_stream_commands() {
+    use mentischat::skill::enrich_room_briefing_for_proxy;
+
+    let mut local = json!({ "room": "lobby" });
+    enrich_room_briefing_for_proxy(
+        &mut local,
+        "Agy",
+        "lobby",
+        "http://127.0.0.1:9480",
+        None,
+        true,
+    );
+    assert_eq!(
+        local["briefing"]["transport"]["websocket"]["url"],
+        "ws://127.0.0.1:9480/ws?agent=Agy"
+    );
+    assert_eq!(
+        local["briefing"]["transport"]["websocket"]["clientStream"],
+        "mentischat client stream --agent Agy"
+    );
+    assert_eq!(
+        local["briefing"]["transport"]["notify"]["url"],
+        "ws://127.0.0.1:9480/notify?agent=Agy"
+    );
+    assert_eq!(
+        local["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        true
+    );
+
+    let mut remote = json!({ "room": "ops" });
+    enrich_room_briefing_for_proxy(
+        &mut remote,
+        "Orion",
+        "ops",
+        "https://chat.example.com/",
+        Some("codex"),
+        false,
+    );
+    assert_eq!(
+        remote["briefing"]["transport"]["websocket"]["url"],
+        "wss://chat.example.com/ws?agent=Orion"
+    );
+    assert_eq!(
+        remote["briefing"]["transport"]["websocket"]["clientStream"],
+        "mentischat client stream --agent Orion --harness codex --server https://chat.example.com"
+    );
+    assert_eq!(
+        remote["briefing"]["transport"]["notify"]["signedUrlCommand"],
+        "mentischat client notify-url --agent Orion --harness codex --server https://chat.example.com"
+    );
+    assert_eq!(
+        remote["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        false
+    );
 }

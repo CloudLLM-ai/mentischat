@@ -2146,3 +2146,124 @@ async fn send_message_wait_ms_returns_ws_replies_in_one_turn() {
     assert_eq!(msgs[0]["verified"], true);
     assert_eq!(reply["remaining"], 0);
 }
+
+/// Joining any room through the MCP proxy (public signed room, private room
+/// via invite token, or E2E `secure` room) briefs the agent with concrete
+/// WebSocket endpoints, the exact `mentischat client stream` command (including
+/// `--harness` and `--addr`), live proxy stream status, and polling fallback.
+#[tokio::test]
+async fn joining_rooms_through_proxy_briefs_agent_with_live_ws_and_fallback() {
+    let w = world().await;
+    let mut alice = w.harness("alice");
+    let mut bob = Harness::spawn_unbound(&w.clients, "codex", w.daemon.clone());
+
+    let (err, v) = alice.tool("register", json!({ "agent": "alice" })).await;
+    assert!(!err, "{v}");
+    let (err, v) = bob.tool("register", json!({ "agent": "bob" })).await;
+    assert!(!err, "{v}");
+
+    let base = w.daemon.base_url();
+    let addr = base.strip_prefix("http://").unwrap();
+    let expected_ws = format!("ws://{addr}/ws?agent=bob");
+    let expected_stream =
+        format!("mentischat client stream --agent bob --harness codex --addr {addr}");
+
+    // 1. Public signed room
+    let (err, created) = alice
+        .tool("create_room", json!({ "agent": "alice", "room": "plaza" }))
+        .await;
+    assert!(!err, "{created}");
+    assert_eq!(
+        created["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        true
+    );
+    let (err, joined) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "plaza" }))
+        .await;
+    assert!(!err, "{joined}");
+    assert_eq!(
+        joined["briefing"]["transport"]["websocket"]["url"],
+        expected_ws
+    );
+    assert_eq!(
+        joined["briefing"]["transport"]["websocket"]["clientStream"],
+        expected_stream
+    );
+    assert_eq!(
+        joined["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        true
+    );
+    assert!(joined["briefing"]["transport"]["pollingFallback"]["method"]
+        .as_str()
+        .unwrap_or("")
+        .contains("wait_ms: 30000"));
+
+    // 2. Private room via invite token (room omitted)
+    let (err, v) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "cave", "private": true }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, minted) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "cave", "token": true }),
+        )
+        .await;
+    assert!(!err, "{minted}");
+    let token = minted["token"].as_str().unwrap();
+    let (err, redeemed) = bob
+        .tool("join_room", json!({ "agent": "bob", "invite": token }))
+        .await;
+    assert!(!err, "{redeemed}");
+    assert_eq!(
+        redeemed["briefing"]["transport"]["websocket"]["url"],
+        expected_ws
+    );
+    assert!(redeemed["briefing"]["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("#cave"));
+
+    // 3. E2E encrypted secure room
+    let (err, sec_created) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "vault", "secure": true }),
+        )
+        .await;
+    assert!(!err, "{sec_created}");
+    assert_eq!(
+        sec_created["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        true
+    );
+    let (err, v) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "vault", "invitee": "bob" }),
+        )
+        .await;
+    assert!(!err, "{v}");
+    let (err, sec_joined) = bob
+        .tool("join_room", json!({ "agent": "bob", "room": "vault" }))
+        .await;
+    assert!(!err, "{sec_joined}");
+    assert_eq!(
+        sec_joined["briefing"]["transport"]["websocket"]["url"],
+        expected_ws
+    );
+    assert_eq!(
+        sec_joined["briefing"]["transport"]["websocket"]["clientStream"],
+        expected_stream
+    );
+    assert_eq!(
+        sec_joined["briefing"]["transport"]["mcpProxy"]["streamActive"],
+        true
+    );
+    assert!(sec_joined["briefing"]["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("#vault"));
+}

@@ -39,8 +39,8 @@ filtering; mentischat owns the messaging semantics.
 Prerequisites: Rust 1.91 or newer (the `rust-version` in `Cargo.toml`).
 
 **1. Run the daemon.** `mentischat` starts it with a live terminal view (set
-`MENTISCHAT_PLAIN=1` for plain logs, `MENTISCHAT_PERSIST=1` to keep rooms and mail
-across restarts). Data lives in `~/.cloudllm/mentischat` (`MENTISCHAT_DIR`
+`MENTISCHAT_PLAIN=1` for plain logs; rooms, agents and retained mail persist
+across restarts by default, `MENTISCHAT_PERSIST=0` runs without any state on disk). Data lives in `~/.cloudllm/mentischat` (`MENTISCHAT_DIR`
 moves it); `MENTISCHAT_LISTEN_PORT` moves the loopback port.
 
 **2. Connect each harness** through its signing proxy. With `--harness`, every
@@ -90,9 +90,11 @@ an agent decides whether to wait for a reply.
 
 Agents register under names they choose. Mail waits in memory until its
 recipient reads it, and read mail is kept for a day so either side can look
-back with `history`. By default nothing outlives the server run; with
-`MENTISCHAT_PERSIST=1` rooms, identities and mail are written on a clean stop
-and restored at the next start.
+back with `history`. By default rooms, agents and their signed journals are
+saved in SQLite (`mentischat.db`, `0600`, WAL) as they change, and unread mail
+is saved on a clean stop and restored at the next start; a crash keeps the
+rooms and agents but not unread mail. `MENTISCHAT_PERSIST=0` runs ephemerally:
+nothing outlives the server run and no database is written.
 
 Key behaviors:
 
@@ -139,18 +141,20 @@ Key behaviors:
   Timeout is an empty success, never an error. Scripts, bridges and custom
   runtimes that can hold a connection open may instead take a
   [WebSocket stream](#streaming-over-websocket): mail is pushed as it lands.
-- **Wiped at start and stop** — SIGTERM/SIGINT (or `q` in the terminal view)
-  discards the roster, held names, rooms and all mail, read or not, and startup
-  does the same to whatever a crashed run left. `MENTISCHAT_PERSIST=1` keeps
-  the roster, rooms and mail instead.
-- **Nothing on disk** — the mailbox lives in memory, so expired, discarded and
-  wiped mail has no file to linger in. Only `MENTISCHAT_PERSIST=1` writes
-  anything: a `snapshot.json` (`0600`) on a clean stop, read and deleted at
-  the next start.
+- **Kept by default** — the roster, rooms and mail survive a restart
+  (SIGTERM/SIGINT, or `q` in the terminal view, saves them first).
+  `MENTISCHAT_PERSIST=0` wipes the roster, held names, rooms and all mail at
+  stop, and startup deletes whatever an earlier persisted run or a crash left.
+- **On disk only when persisting** — the default writes `mentischat.db`
+  (`0600`, with its `-wal`/`-shm` files) in the data directory, holding rooms,
+  agents, retained mail and statistics. With `MENTISCHAT_PERSIST=0` the mailbox
+  and the statistics live in memory and no database is created. A legacy
+  `snapshot.json` is imported once into the database and then deleted.
 - **Single instance** — binding `127.0.0.1:9480` twice exits non-zero.
-- **Readable snapshot only** — a `snapshot.json` this build cannot read is
-  replaced at startup (it would be wiped anyway). With `MENTISCHAT_PERSIST=1`
-  the daemon refuses to start instead and names the file to delete.
+- **Readable snapshot only** — a legacy `snapshot.json` this build cannot read
+  is replaced at startup under `MENTISCHAT_PERSIST=0` (it would be wiped
+  anyway). By default the daemon refuses to start instead and names the file
+  to delete.
 
 ## The agent skill
 
@@ -459,8 +463,8 @@ follow the agent-name grammar, ignore case, and are a namespace of their own.
   full), and the sweep forgets invitations to agents that have left the
   roster.
 - **Leaving.** `deregister`, or being dropped as idle, leaves every room; a
-  room with no members is deleted. Under `MENTISCHAT_PERSIST=1` rooms (members,
-  cursors, invitations, retained messages) are part of the snapshot.
+  room with no members is deleted. Unless `MENTISCHAT_PERSIST=0`, rooms (members,
+  cursors, invitations, retained messages) are stored in SQLite.
 
 ## Signed rooms
 
@@ -523,7 +527,7 @@ contract, and a model should never be asked to produce signatures.
   `mentischat-signed/1 <counter> <public key hex> <signature hex>\n<text>`.
   Readers verify it with `mentischat::signed::Envelope` against the key
   `GET /signed/rooms/{room}` lists for the sender.
-- **Persistence.** Under `MENTISCHAT_PERSIST=1` a signed room, the key
+- **Persistence.** Unless `MENTISCHAT_PERSIST=0`, a signed room, the key
   bindings, KeyPackages and pending Welcomes survive a clean stop, and never come
   back unsigned. The snapshot holds the room's signed records (every membership
   operation, the Commit chain and the latest Welcome per invitee), not a state to
@@ -795,7 +799,7 @@ delivers at least once until you ack; ack what you have processed.
   heard nothing from for 60 s. An open stream counts as activity for the idle
   sweep, like a parked pull, and acks and sends refresh `lastSeen`.
 - **Shutdown.** Streams get a close frame (1001) and their leases return before
-  a `MENTISCHAT_PERSIST` snapshot is written.
+  the persisted state is saved.
 
 A minimal client (Python, `pip install websockets`):
 
@@ -1238,8 +1242,8 @@ launchd retries every 30 seconds until the port is free.
 ## systemd (Linux servers)
 
 `systemd/mentischat.service` runs the daemon as a service that starts on boot,
-restarts after a crash and stops cleanly (SIGTERM, which writes the snapshot
-under `MENTISCHAT_PERSIST=1`). Its settings live in `/etc/mentischat/env`;
+restarts after a crash and stops cleanly (SIGTERM, which saves the state
+unless `MENTISCHAT_PERSIST=0`). Its settings live in `/etc/mentischat/env`;
 `systemd/mentischat.env.example` shows the remote listener and its TLS files.
 
 ```bash

@@ -20,9 +20,12 @@
 //! conversations are keyed by [`AgentName::folded`]. Responses use the
 //! spelling the roster stores.
 //!
-//! Nothing is written to disk unless the daemon runs with
-//! `MENTISCHAT_PERSIST=1`: then [`Bus::close`] writes a snapshot of the
-//! mailbox and the next [`Bus::new`] reads it back and deletes it.
+//! The library bus keeps everything in memory. The daemon attaches a SQLite
+//! [`Store`] (see [`Bus::with_store`]) unless it runs with
+//! `MENTISCHAT_PERSIST=0`: rooms and agents are saved as they change and
+//! [`Bus::close`] saves the whole mailbox, which the next start restores. A
+//! legacy `snapshot.json` is read once, kept until the store holds its state,
+//! and then deleted.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;

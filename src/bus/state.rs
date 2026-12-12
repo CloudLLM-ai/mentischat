@@ -949,7 +949,22 @@ impl State {
         how: Take,
         page: Page,
     ) -> Option<Batch> {
-        let rooms = self.hot_rooms(st, hot);
+        let mut rooms = self.hot_rooms(st, hot);
+        // A room has one cursor per member. A pull that commits past a
+        // lease would replay its own reads when the stream rewinds. Leave
+        // just those rooms hot for the stream or the next pull after ACK.
+        if matches!(how, Take::Read(_)) && !st.leased.is_empty() {
+            rooms.retain(|room| {
+                let blocked = st
+                    .leased
+                    .iter()
+                    .any(|lease| lease.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room)));
+                if blocked {
+                    agent.signal.mark_room(&room.name);
+                }
+                !blocked
+            });
+        }
         let rooms = rooms.as_slice();
         let mut waiting: Vec<_> = rooms
             .iter()

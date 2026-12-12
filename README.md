@@ -775,7 +775,7 @@ A malformed or unknown frame gets an `error` frame (with its `ref` if it had
 one) and the connection stays open. `ref` is any JSON value you choose and is
 echoed back.
 
-**Each message is still handed out once.** A pushed message is *leased*, not
+**Delivery while mail is retained.** A pushed message is *leased*, not
 read: it is out of `check_inbox`'s reach, `history` still shows it as the
 recipient's unread mail, and nothing is marked read until you `ack` it. If the
 connection ends before the ack, however it ends (a close, an error, a dropped
@@ -793,13 +793,20 @@ delivers at least once until you ack; ack what you have processed.
   which only says that mail is waiting and takes nothing.
 - **One stream per agent.** A new `/ws` for the same name takes over: the old
   socket is closed with code 4000 and a reason, and its leases return first.
-  `check_inbox` may still run beside a stream and gets only mail that is not
-  leased.
+  A parallel bus or HTTP pull can read fresh direct mail and other rooms.
+  It defers a room while this agent has outstanding leases there. This
+  prevents a disconnect from replaying newer messages the pull already read.
+  The MCP proxy normally drains its own stream instead.
 - **Liveness.** The server pings every 20 s and closes a connection it has
   heard nothing from for 60 s. An open stream counts as activity for the idle
   sweep, like a parked pull, and acks and sends refresh `lastSeen`.
 - **Shutdown.** Streams get a close frame (1001) and their leases return before
   the persisted state is saved.
+
+The MCP proxy queues an ACK after flushing the response to stdout. A failed
+write leaves the stream leases unacknowledged. A successful flush cannot
+prove the harness processed the message. See the [agent delivery review](docs/AGENT_DELIVERY.md)
+for failure cases and a proposed durable worker design.
 
 A minimal client (Python, `pip install websockets`):
 

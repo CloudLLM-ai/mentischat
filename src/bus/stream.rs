@@ -84,8 +84,11 @@ impl StreamSession {
 impl Drop for StreamSession {
     fn drop(&mut self) {
         let mut st = self.agent.inner.lock();
-        if st.stream_epoch == self.epoch {
+        if st.stream_epoch == self.epoch && !st.leased.is_empty() {
             release(&self.agent, &mut st);
+            drop(st);
+            self.agent.signal.notify.notify_waiters();
+            self.agent.signal.ring();
         }
     }
 }
@@ -182,6 +185,11 @@ impl State {
             .map(|l| l.msg.clone())
             .collect();
         self.mark_read(agent, &mut st, &direct, now);
+        drop(st);
+        // Other parked readers may now advance a previously leased room.
+        if agent.signal.parked() > 1 && acked.iter().any(|l| l.room.is_some()) {
+            agent.signal.notify.notify_waiters();
+        }
         acked.into_iter().map(|l| l.msg).collect()
     }
 

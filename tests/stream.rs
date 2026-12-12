@@ -367,3 +367,60 @@ async fn opening_a_stream_needs_a_registered_agent() {
     pair(&bus).await;
     assert!(bus.check_registered(&name("a")).is_ok());
 }
+
+#[tokio::test]
+async fn a_parallel_pull_cannot_advance_past_a_room_lease() {
+    let (_d, bus) = fresh_bus("mixed");
+    pair(&bus).await;
+    let room = RoomName::parse("mixed").unwrap();
+    bus.create_room(&name("a"), &room, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("b"), &room).await.unwrap();
+    let stream = open(&bus, "b");
+    bus.send_room(&name("a"), &room, "first".into())
+        .await
+        .unwrap();
+    let leased = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(bodies(&leased.messages), ["first"]);
+    bus.send_room(&name("a"), &room, "second".into())
+        .await
+        .unwrap();
+    bus.send(&name("a"), &name("b"), "direct".into())
+        .await
+        .unwrap();
+    let pulled = bus.check_inbox(&name("b"), 0).await.unwrap();
+    drop(stream);
+    let replay = bus.check_inbox(&name("b"), 0).await.unwrap();
+    assert_eq!(bodies(&replay.messages), ["first", "second"]);
+    assert_eq!(bodies(&pulled.messages), ["direct"]);
+}
+
+#[tokio::test]
+async fn ack_unblocks_a_deferred_room_without_another_send() {
+    let (_d, bus) = fresh_bus("deferred");
+    pair(&bus).await;
+    let room = RoomName::parse("mixed").unwrap();
+    bus.create_room(&name("a"), &room, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("b"), &room).await.unwrap();
+    let stream = open(&bus, "b");
+    bus.send_room(&name("a"), &room, "first".into())
+        .await
+        .unwrap();
+    let leased = bus.stream_push(&stream).unwrap().unwrap();
+    bus.send_room(&name("a"), &room, "second".into())
+        .await
+        .unwrap();
+    assert!(bus
+        .check_inbox(&name("b"), 0)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+    bus.stream_ack(&stream, leased.messages[0].id.parse().unwrap())
+        .unwrap();
+    let page = bus.check_inbox(&name("b"), 0).await.unwrap();
+    assert_eq!(bodies(&page.messages), ["second"]);
+}

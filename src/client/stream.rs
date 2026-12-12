@@ -149,6 +149,12 @@ impl ClientStream {
     /// [`ClientError::Daemon`] when the daemon rejects the upgrade with a
     /// contract error (e.g. `unregistered`).
     pub async fn connect(daemon: &Daemon, agent: &str) -> Result<Self, ClientError> {
+        tokio::time::timeout(RPC_TIMEOUT, Self::dial(daemon, agent))
+            .await
+            .map_err(|_| ClientError::Transport("websocket connection timed out".into()))?
+    }
+
+    async fn dial(daemon: &Daemon, agent: &str) -> Result<Self, ClientError> {
         let url_str = daemon.socket_url("/ws", agent)?;
         let parsed = reqwest::Url::parse(&url_str)
             .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
@@ -184,7 +190,10 @@ impl ClientStream {
         Ok(Self::from_socket(ws))
     }
 
-    fn from_socket(ws: WebSocketStream<Transport>) -> Self {
+    fn from_socket<S>(ws: WebSocketStream<S>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut sink, mut reader) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let (in_tx, in_rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -196,18 +205,28 @@ impl ClientStream {
         let alive_bg = alive.clone();
         tokio::spawn(async move {
             let mut close_reason: Option<String> = None;
+            // The daemon pings every 20s. Outgoing traffic cannot prove that
+            // the reverse path is healthy.
+            let silence = tokio::time::sleep(crate::ws::SILENCE_LIMIT);
+            tokio::pin!(silence);
             loop {
                 tokio::select! {
-                    msg = out_rx.recv() => {
-                        let Some(text) = msg else {
-                            let _ = sink.close().await;
+                    () = &mut silence => {
+                        close_reason = Some("websocket peer silent".into());
+                        break;
+                    }
+                    text = out_rx.recv() => {
+                        // Drain queued ACKs, then release the socket and its leases.
+                        let Some(text) = text else {
+                            let _ = tokio::time::timeout(RPC_TIMEOUT, sink.close()).await;
                             break;
                         };
-                        if sink.send(WsMessage::Text(text.into())).await.is_err() {
+                        if !matches!(tokio::time::timeout(RPC_TIMEOUT, sink.send(WsMessage::Text(text.into()))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
                     frame = reader.next() => {
+                        silence.as_mut().reset(tokio::time::Instant::now() + crate::ws::SILENCE_LIMIT);
                         match frame {
                             Some(Ok(WsMessage::Text(text))) => {
                                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
@@ -215,7 +234,7 @@ impl ClientStream {
                                 }
                             }
                             Some(Ok(WsMessage::Ping(payload))) => {
-                                if sink.send(WsMessage::Pong(payload)).await.is_err() {
+                                if !matches!(tokio::time::timeout(RPC_TIMEOUT, sink.send(WsMessage::Pong(payload))).await, Ok(Ok(()))) {
                                     break;
                                 }
                             }
@@ -530,15 +549,15 @@ fn msg_id(msg: &Value) -> Option<u64> {
 }
 
 async fn route_frame(
-    val: Value,
+    mut val: Value,
     inflight: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     incoming: &mpsc::UnboundedSender<StreamEvent>,
 ) {
     match val.get("type").and_then(Value::as_str) {
         Some("messages") => {
-            if let Some(arr) = val.get("messages").and_then(Value::as_array) {
+            if let Some(Value::Array(arr)) = val.get_mut("messages") {
                 if !arr.is_empty() {
-                    let _ = incoming.send(StreamEvent::Messages(arr.clone()));
+                    let _ = incoming.send(StreamEvent::Messages(std::mem::take(arr)));
                 }
             }
         }
@@ -767,9 +786,9 @@ pub async fn run_stdio(
     daemon: Daemon,
     policy: UpdatePolicy,
     input: impl AsyncBufRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
+    output: impl AsyncWrite + Unpin,
 ) -> Result<(), ClientError> {
-    let mut stream = match ClientStream::connect(&daemon, client.agent()).await {
+    let stream = match ClientStream::connect(&daemon, client.agent()).await {
         Ok(s) => s,
         Err(ClientError::Daemon { code, .. }) if code == "unregistered" => {
             client.register(true).await?;
@@ -778,6 +797,17 @@ pub async fn run_stdio(
         }
         Err(e) => return Err(e),
     };
+    bridge(client, daemon, policy, input, output, stream).await
+}
+
+async fn bridge(
+    mut client: Client,
+    daemon: Daemon,
+    policy: UpdatePolicy,
+    input: impl AsyncBufRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    mut stream: ClientStream,
+) -> Result<(), ClientError> {
     let mut keys = StreamKeyCache::default();
     write_ndjson(
         &mut output,
@@ -789,6 +819,7 @@ pub async fn run_stdio(
     )
     .await?;
 
+    // Lines retains partial input when the WebSocket wins select!.
     let mut lines = input.lines();
     loop {
         tokio::select! {
@@ -1041,4 +1072,72 @@ async fn write_ndjson(
         .flush()
         .await
         .map_err(|e| ClientError::Transport(format!("stdout flush: {e}")))
+}
+
+#[cfg(test)]
+pub(super) async fn test_pair() -> (ClientStream, WebSocketStream<tokio::io::DuplexStream>) {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (a, b) = tokio::io::duplex(8192);
+    let stream =
+        ClientStream::from_socket(WebSocketStream::from_raw_socket(a, Role::Client, None).await);
+    (
+        stream,
+        WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+    )
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_peer_expires_even_without_tcp_eof() {
+        let (mut stream, _peer) = test_pair().await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(crate::ws::SILENCE_LIMIT).await;
+        assert!(
+            matches!(stream.next_event().await, Some(StreamEvent::Closed(Some(reason))) if reason.contains("silent"))
+        );
+    }
+
+    #[tokio::test]
+    async fn push_mid_command_preserves_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new("127.0.0.1:9480".parse().unwrap());
+        let client = Client::open(
+            super::super::Identity::open(dir.path(), "Bob").unwrap(),
+            daemon.clone(),
+        )
+        .unwrap();
+        let (stream, mut peer) = test_pair().await;
+        let (mut writer, input) = tokio::io::duplex(512);
+        let (output, reader) = tokio::io::duplex(512);
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let task = tokio::spawn(bridge(
+            client,
+            daemon,
+            UpdatePolicy::default(),
+            tokio::io::BufReader::new(input),
+            output,
+            stream,
+        ));
+        lines.next_line().await.unwrap().unwrap();
+        writer.write_all(br#"{"ref":"half","#).await.unwrap();
+        tokio::task::yield_now().await;
+        peer.send(WsMessage::text(r#"{"type":"skipped","count":1}"#))
+            .await
+            .unwrap();
+        assert!(lines
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("skipped"));
+        writer.write_all(b"\"op\":\"invalid\"}\n").await.unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["ref"], "half");
+        drop(writer);
+        task.await.unwrap().unwrap();
+    }
 }

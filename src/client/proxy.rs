@@ -96,6 +96,7 @@ pub async fn serve(
         daemon,
         claim: None,
         stream: None,
+        reply_ack: None,
         keys: StreamKeyCache::default(),
     }));
     run(session, policy, input, output).await
@@ -154,6 +155,8 @@ struct Bound {
     claim: Option<Claim>,
     /// Persistent `/ws?agent=NAME` connection opened once registered.
     stream: Option<ClientStream>,
+    /// One request at a time. Commit its leases only after flushing the reply.
+    reply_ack: Option<u64>,
     /// Cached room/agent public keys for zero-HTTP signature verification.
     keys: StreamKeyCache,
 }
@@ -211,6 +214,14 @@ async fn run(
         };
         if let Some(reply) = handle(&mut session, &policy, &request).await {
             write(&mut output, &reply).await?;
+            if let Session::Bound(bound) = &mut session {
+                if let (Some(stream), Some(id)) = (&bound.stream, bound.reply_ack.take()) {
+                    if let Err(e) = stream.ack(id) {
+                        tracing::warn!(error = %e, "reply flushed but ack failed; expect redelivery");
+                        bound.stream = None;
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -361,6 +372,7 @@ async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
         daemon,
         claim,
         stream: None,
+        reply_ack: None,
         keys: StreamKeyCache::default(),
     };
     bound.connect_stream_eager().await;
@@ -1111,7 +1123,7 @@ async fn answer_readd_requests(client: &mut Client, messages: Vec<Value>) -> Vec
 
 /// Pull up to `limit` messages from the persistent `/ws` stream, verify
 /// signatures (using the cached keys), refresh any secure rooms, and
-/// acknowledge what was delivered.
+/// stage a cumulative acknowledgement for the stdio writer.
 async fn pull_from_stream(
     bound: &mut Bound,
     policy: &UpdatePolicy,
@@ -1139,11 +1151,6 @@ async fn pull_from_stream(
             Err(other) => return Err(other),
         }
     };
-    if let Some(up_to) = batch.max_id {
-        if let Some(stream) = bound.stream.as_ref() {
-            let _ = stream.ack(up_to);
-        }
-    }
     let secure = bound.client.secure_rooms();
     let plain: Vec<Value> = batch
         .messages
@@ -1176,6 +1183,7 @@ async fn pull_from_stream(
     if !warnings.is_empty() {
         page["warnings"] = json!(warnings);
     }
+    bound.reply_ack = batch.max_id;
     Ok(page)
 }
 
@@ -1353,6 +1361,55 @@ impl KeyCache {
         match pinned {
             Some(key) => Some(key),
             None => self.bound(client, agent).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn only_flushed_replies_ack_and_dropping_the_proxy_releases_the_socket() {
+        for broken in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::new("127.0.0.1:9480".parse().unwrap());
+            let client =
+                Client::open(Identity::open(dir.path(), "Bob").unwrap(), daemon.clone()).unwrap();
+            let (stream, mut peer) = super::super::stream::test_pair().await;
+            let session = Session::Bound(Box::new(Bound {
+                client,
+                daemon,
+                claim: None,
+                stream: Some(stream),
+                reply_ack: None,
+                keys: StreamKeyCache::default(),
+            }));
+            peer.send(Message::text(
+                r#"{"type":"messages","messages":[{"id":"42","from":"Alice","body":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+            let request = concat!(
+                r#"{"id":1,"method":"tools/call","params":{"name":"check_inbox","arguments":{"agent":"Bob","wait_ms":1000}}}"#,
+                "\n"
+            );
+            let (output, reader) = tokio::io::duplex(8192);
+            let _reader = (!broken).then_some(reader);
+            let result = run(session, UpdatePolicy::default(), request.as_bytes(), output).await;
+            assert_eq!(result.is_err(), broken);
+            let next = tokio::time::timeout(Duration::from_secs(2), peer.next())
+                .await
+                .expect("orphan socket");
+            if broken {
+                assert!(!matches!(next, Some(Ok(Message::Text(_)))));
+            } else {
+                let ack: Value =
+                    serde_json::from_str(next.unwrap().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(ack, json!({"type":"ack","upTo":42}));
+            }
         }
     }
 }

@@ -30,6 +30,14 @@ blocking pulls, retention sweeps, or anything a second task can touch at the
 same time. Prefer [`rust-engineer.md`](rust-engineer.md) for general style;
 measure with [`rust-criterion-benchmarking.md`](rust-criterion-benchmarking.md).
 
+## Cancellation and lifetime review for Tokio streams
+
+For each select branch, name the owner of partially consumed data when another branch wins. Keep a single `lines()` adapter outside the loop and select on `next_line()`. A cancelled `read_line` can lose a command prefix. Test with a partial JSON command, an intervening push, then the suffix.
+
+Match a channel receive as an Option and break on None. A Some-only pattern disables that branch on closure and can leave the socket answering pings indefinitely. Drain accepted ACKs on orderly shutdown, bound writes separately, and reset peer silence only on inbound frames. Test a silent peer with paused Tokio time and a blocked writer with a small duplex buffer.
+
+For cumulative ACKs, commit only a contiguous delivered prefix on its owning epoch. Run takeover during a blocked flush. Confirm stale ACKs have no effect, and verify that the new owner receives every uncommitted retained item.
+
 ## The core principle
 
 Lock granularity sets the throughput ceiling, and lock *discipline* sets the

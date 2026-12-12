@@ -30,6 +30,12 @@ Companion skills:
 
 ---
 
+## Fan-out and client hot paths
+
+Review `State::take_merged` and `Room::waiting` together. With R active rooms and page size P, the current path can gather R × P room candidates before truncation, then scan selected IDs for each waiting room. Measure candidates per delivered item, time under the agent lock, allocations and wake-to-push p99. Compare a bounded merge with the current sort for R = 1, 16, 128 and sparse versus full backlogs. Preserve byte caps, global ID order, skipped counts and rearming of nonempty rooms.
+
+On the client, trace ownership from JSON parse to queue to stdio. Move owned arrays when possible. Track bytes as well as queue lengths. Test slow output, dropped consumers and a silent network separately. A faster path that loses messages, delays control frames indefinitely or increases retained memory fails review.
+
 ## When to engage this skill
 
 - User asks for performance review, micro-optimizations, or "make it faster"

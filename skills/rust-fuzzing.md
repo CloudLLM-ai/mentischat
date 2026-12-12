@@ -32,6 +32,12 @@ prefix, the state machine that loses a message after
 exposes an API that outside callers drive in arbitrary order, gets fuzz
 targets. Every finding becomes an ordinary regression test.
 
+## MentisChat stream state machine
+
+Start with `ws_frame` for parsing and `bus_ops` for state. Extend a model with open, send, lease, partial ACK, replace, stale ACK, disconnect, evict and reopen. Track each recipient independently. Use a tiny room capacity, record self-sends separately and compare retained IDs and gap counts after every transition. An old epoch must never consume a new lease. After disconnect, each unacknowledged retained ID must be available again unless another consumer took it.
+
+For the bridge, generate byte partitions around UTF-8 characters and newline boundaries, inject a push between chunks, and compare the parsed commands with an uninterrupted run. Use in-memory duplex I/O, bounded operation counts and deterministic time. Include broken output before flush. Minimize failures to a byte sequence plus event schedule, then add a stable Tokio regression.
+
 ## Non-negotiables
 
 1. **Fuzz every trust boundary.** A function that takes bytes, strings, or
@@ -113,7 +119,7 @@ bench = false
 Raw bytes, for parsers:
 
 ```rust
-#![no_main]
+/* fuzz target */ #![no_main]
 use libfuzzer_sys::fuzz_target;
 use mycrate::names::AgentName;
 
@@ -133,11 +139,11 @@ model-based fuzzing: compare the real thing with a reference model simple
 enough to be obviously correct.
 
 ```rust
-#![no_main]
+/* fuzz target */ #![no_main]
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
-#[derive(Arbitrary, Debug)]
+/* generated operations */ #[derive(Arbitrary, Debug)]
 enum Op {
     Register(u8),          // small ids → many collisions, more interesting states
     Send { from: u8, to: u8, body: String },

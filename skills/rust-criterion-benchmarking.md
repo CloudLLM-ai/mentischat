@@ -25,15 +25,21 @@ intuition; let the numbers decide. Prefer [`rust-engineer.md`](rust-engineer.md)
 for general style and [`rust-performance-reviewer.md`](rust-performance-reviewer.md)
 for deciding *what* is worth measuring.
 
+## Separate delivery rates from model latency
+
+Start with `cargo bench --locked --bench bus -- room_fanout`. Its send case measures publication and wakeup. Its send_and_pull case includes recipient pulls. Neither measures WebSocket receipt. For a socket workload record enqueue, push, client decode, flush and observed ACK with monotonic timestamps on a common clock. Count accepted publications and recipient deliveries separately.
+
+Run a fixed offered rate alongside closed-loop ping-pong. Include one stalled reader, mixed DMs and room traffic, a reconnect burst and a working set beyond the lease window. Report p50/p95/p99, queue age, skipped and duplicate IDs, peak memory, and failures. Include timeouts in the outcome counts. A Criterion confidence interval for an aggregate estimate cannot supply per-message tail latency.
+
 ## Project setup
 
 ```toml
 # Cargo.toml
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
-name = "store"
+name = "bus"
 harness = false   # REQUIRED: disables the default test harness
 ```
 
@@ -44,7 +50,7 @@ a bench-only change.
 
 ```text
 benches/
-  store.rs       # one file per subsystem, harness = false
+  bus.rs  engine.rs  rest.rs  signed.rs
 tests/           # behavior tests live here, never in benches/
 ```
 
@@ -75,8 +81,8 @@ few KiB), not one-byte toys, and agent counts in the tens.
 ```rust
 //! Store benchmarks: send, pull and history on the in-memory mailbox.
 //!
-//! Run: cargo bench --bench store
-//! Report: target/criterion/report/index.html
+//! Run: cargo bench --bench bus
+//! Capture console output and retain target/criterion/
 
 use std::hint::black_box;
 
@@ -105,10 +111,10 @@ criterion_main!(benches);
 
 ## Async and contention benches
 
-- Async: build one runtime outside the loop and use `b.to_async(&rt)`
-  (`async_tokio` feature). Do not build a runtime per iteration.
+- Async: build one runtime outside the loop and use `rt.block_on`
+  around a batch, as in benches/bus.rs. Do not build a runtime per iteration.
 - Contention: `b.iter_custom(|iters| { ... })` spawning T workers that each
-  run `iters / T` operations, returning the total elapsed `Duration`. Report
+  run `iters / T` operations (distribute the remainder so the total is exact), returning the total elapsed `Duration`. Report
   T = 1, 2, 4, 8 so the scaling curve is visible.
 - Wake latency: time from `send` returning to the parked pull returning,
   measured inside `iter_custom`; a timeout or sleep inside the timed region
@@ -117,11 +123,11 @@ criterion_main!(benches);
 ## Running
 
 ```bash
-cargo bench --bench store                     # one file
-cargo bench --bench store -- pull             # one group (regex filter)
-cargo bench --bench store -- "pull/100"       # one case
-cargo bench --bench store -- --save-baseline before   # record
-cargo bench --bench store -- --baseline before        # compare against it
+cargo bench --bench bus                     # one file
+cargo bench --bench bus -- room_fanout      # one group (regex filter)
+cargo bench --bench bus -- "room_fanout/send_and_pull/16"       # one case
+cargo bench --bench bus -- --save-baseline before   # record
+cargo bench --bench bus -- --baseline before        # compare against it
 cargo bench 2>&1 | tee bench.txt              # capture: tee, not >
 ```
 
@@ -138,7 +144,7 @@ pull/100  time:   [12.31 µs 12.50 µs 12.67 µs]
 
 - The three numbers are the low / point estimate / high of the confidence
   interval.
-- `p > 0.05`: noise, not a change.
+- `p > 0.05`: insufficient evidence of change. Check interval width before claiming equivalence.
 - "Performance has regressed" compares against the last run, which may have
   been on an idle machine. It is a prompt to look, not a verdict.
 

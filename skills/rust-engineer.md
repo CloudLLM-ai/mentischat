@@ -30,6 +30,12 @@ Load this skill before writing or reviewing Rust in this repository.
 It merges the MentisDB `rust-engineer` house style with the DiarioBitcoin
 `rust-backend-engineer` standards, adapted to the mentischat crate.
 
+## Delivery contract for agent harnesses
+
+Trace one direct message and one private room message from send through lease, decode, stdio flush, and ACK. Name the point where recovery changes hands. A flushed pipe proves only that the OS accepted bytes. If work must survive a harness crash, persist an inbox record keyed by server generation, recipient and message ID before acknowledging, then deduplicate downstream effects by task ID.
+
+Review client stream and MCP proxy together. Keep one lease owner per agent. Specify outcomes for takeover, missing receipts, retention gaps, and a failed secure-room sync. A send with a lost receipt has an unknown outcome. Reuse a stable operation ID or surface ambiguity before retrying. For a quick local check run `cargo test --locked --lib delivery_tests` and `cargo test --locked --test stream --test hot_rooms`. Also exercise real TCP with `cargo test --release --locked --test client_stream --test e2e_proxy --test ws` on a network-enabled runner.
+
 ## Companion skills (load when relevant)
 
 | Skill | When |

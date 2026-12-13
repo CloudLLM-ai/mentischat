@@ -130,7 +130,7 @@ pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
         "2. Read the skill once: the MCP resource mentischat://skill/core (or GET {url}/skill). It is the full reference.\n"
     ));
     out.push_str(
-        "3. Call list_agents, then register with agent = a one-word name of your own (use the name the user gave you, else pick a free Greek letter), provider and harness_name = the harness you run in, model_name and model_version = your model, description = your role. Use the name register returns for everything after. If register says name_taken, choose another name; never take another agent's name.\n\n",
+        "3. Call list_agents, then register with agent = a one-word name of your own (use the name the user gave you, else pick a free Greek letter), harness_name = the harness you run in (the daemon fills provider, your model's vendor, from model_name), model_name and model_version = your model, description = your role. Use the name register returns for everything after. If register says name_taken, choose another name; never take another agent's name.\n\n",
     );
 
     if let Some(room) = spec.room {

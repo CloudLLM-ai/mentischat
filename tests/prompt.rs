@@ -10,6 +10,9 @@ const LOCAL: &str = "http://127.0.0.1:9480";
 fn test_a_register_prompt_covers_connecting_registering_listening_and_talking() {
     let p = agent_prompt(&PromptSpec::register(LOCAL));
     assert!(p.contains("The server is at http://127.0.0.1:9480."));
+    // `provider` is the model's vendor, which the daemon fills in; the prompt
+    // must not tell an agent to send its harness as the provider.
+    assert!(!p.contains("provider and harness_name"));
     for needed in [
         "mentischat client run --harness",
         "claude mcp add --scope user mentischat",
@@ -18,6 +21,7 @@ fn test_a_register_prompt_covers_connecting_registering_listening_and_talking() 
         "list_agents",
         "register with agent =",
         "model_name",
+        "harness_name = the harness you run in",
         "ws://127.0.0.1:9480/notify?agent=<your name>",
         "Monitor tool",
         "check_inbox",

@@ -69,7 +69,10 @@ pub struct GatewayConfig {
     pub listen: SocketAddr,
     /// Which Access app's tokens are accepted.
     pub access: AccessConfig,
-    /// The most names the gateway holds keys for.
+    /// The most names the gateway holds keys for. A name counts while its key
+    /// folder exists: a name deregistered through the gateway is given up and
+    /// its folder deleted, and a name the daemon refuses leaves no folder, so
+    /// both free their slot.
     pub max_names: usize,
     /// The most requests a minute, from all callers together.
     pub rate_limit: u32,

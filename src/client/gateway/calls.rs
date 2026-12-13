@@ -176,8 +176,23 @@ impl Gateway {
         self.names.remove(entry);
     }
 
+    /// Delete `name`'s key folder: a deregistered name is given up, so it no
+    /// longer counts against `--max-names` or gets bound on first use. The
+    /// daemon keeps the name held for a while, so it is not free to take at
+    /// once. The caller has already retired the entry, which dropped the
+    /// folder's session lock.
+    fn forget_key(&self, name: &str) {
+        let folder = self.home.dir().join(name.to_ascii_lowercase());
+        if has_identity(self.home.dir(), name) {
+            if let Err(e) = std::fs::remove_dir_all(&folder) {
+                tracing::warn!(name = %name, error = %e, "could not delete a deregistered name's key folder");
+            }
+        }
+    }
+
     /// After a call as a bound name: if it returned the proxy to unbound (the
-    /// name was deregistered), the name leaves the table and its lock drops.
+    /// name was deregistered), the name leaves the table, its lock drops and
+    /// its key folder is deleted.
     fn settle(
         &self,
         entry: &std::sync::Arc<Entry>,
@@ -187,6 +202,7 @@ impl Gateway {
     ) -> Value {
         if next.is_some() {
             self.retire(entry, slot);
+            self.forget_key(&entry.name);
         }
         result
     }

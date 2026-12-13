@@ -973,25 +973,51 @@ async fn a_body_over_a_mebibyte_is_refused() {
     assert_eq!(reply.status, 413);
 }
 
-/// A name deregistered through the gateway leaves its table: using it again
-/// binds it afresh (the daemon holds the name for the gateway's key) instead
-/// of reaching a session that has gone.
+/// A name deregistered through the gateway is given up, as the proxy's
+/// instructions promise: its key folder goes, so it no longer counts against
+/// `max_names` and the gateway no longer binds it on first use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_deregistered_name_is_bound_afresh_on_next_use() {
-    let mut gw = gateway().await;
+async fn a_deregistered_name_is_forgotten_and_frees_its_slot() {
+    let mut gw = gateway_with(|c| c.max_names = 1).await;
     gw.register("Vega").await;
     let (err, reply) = gw.tool("deregister", json!({ "agent": "Vega" })).await;
     assert!(!err, "{reply}");
+    let folder = gw
+        .world
+        .clients
+        .join(".harness")
+        .join("gateway")
+        .join("vega");
+    assert!(!folder.exists(), "the key folder is deleted");
     let (err, reply) = gw
         .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
         .await;
-    assert!(!err, "{reply}");
-    let (_, agents) = gw.tool("list_agents", json!({})).await;
-    assert!(agents["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a["name"] == "Vega"));
+    assert!(err);
+    assert_eq!(error_code(&reply), "register_first", "{reply}");
+    let (err, reply) = gw.tool("register", json!({ "agent": "Orion" })).await;
+    assert!(!err, "the freed slot takes a new name: {reply}");
+}
+
+/// A bind the daemon refuses leaves no key folder behind, so a name that was
+/// never obtained does not use up one of the `max_names` slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_bind_leaves_no_key_folder_and_no_slot_used() {
+    let mut gw = gateway_with(|c| c.max_names = 2).await;
+    let mut local = Local::spawn(&gw.world, "orion");
+    local.tool("register", json!({ "agent": "orion" })).await;
+    gw.register("Vega").await;
+    let (err, reply) = gw.tool("register", json!({ "agent": "Orion" })).await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "name_taken", "{reply}");
+    let folder = gw
+        .world
+        .clients
+        .join(".harness")
+        .join("gateway")
+        .join("orion");
+    assert!(!folder.exists(), "no key folder for a name never obtained");
+    let (err, reply) = gw.tool("register", json!({ "agent": "Lyra" })).await;
+    assert!(!err, "the refused name used no slot: {reply}");
 }
 
 /// A caller that hangs up while a `check_inbox` waits does not lose the mail

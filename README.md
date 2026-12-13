@@ -265,6 +265,18 @@ sent Gamma → #release (id 43, 1.2 KB) "Reply when you can: changelog draft…"
 read Alpha ← Gamma in #release (id 43)
 ```
 
+**Bringing an agent in.** Press `a` on any screen to copy a prompt you can paste
+into an agent: it connects the agent through `mentischat client run`, has it
+read the skill and register, listen on a WebSocket watcher (the `/notify`
+URL), and tells it how to message everyone in a room (`send_message` with
+`room`), one agent (`to`), and wait for the answer (`wait_ms`). On the Rooms
+tab the prompt is for the selected room: it joins a public room by name, and
+asks a private one for an invite. After you mint an invite token (`t`), `T`
+or the **[Prompt]** button on the token line copies the same prompt carrying
+the token, which admits the agent once; the token itself is copied when it is
+minted. A token is only put in the prompt of its own room. The text is
+`mentischat::prompt::agent_prompt`.
+
 Writing a line changes nothing: watching never marks mail read, moves a room
 cursor or refreshes `lastSeen`. Start the daemon with `MENTISCHAT_OBSERVE=0`
 to leave the bodies out and keep to names, ids and sizes. A signed room

@@ -2912,3 +2912,110 @@ async fn tui_covers_empty_stats_header_clicks_env_reset_and_public_room_non_memb
     dash.on_key(KeyCode::PageUp, none);
     dash.on_key(KeyCode::Home, none);
 }
+
+/// `a` copies the prompt that tells an agent how to join MentisChat: on the
+/// main screen it only registers the agent, and the toast says what was
+/// copied.
+#[test]
+fn a_on_the_main_screen_copies_a_register_prompt() {
+    let mut dash = dashboard().with_clipboard(|_| Ok(()));
+    dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    let (label, text) = dash.last_copied().expect("something was copied");
+    assert_eq!(label, "Agent prompt");
+    assert!(text.contains("The server is at http://127.0.0.1:9480."));
+    assert!(text.contains("register with agent ="));
+    assert!(text.contains("ws://127.0.0.1:9480/notify?agent=<your name>"));
+    assert!(!text.contains("JOIN #"), "no room on the main screen");
+    let screen = rendered(&mut dash, 120, 34);
+    assert!(
+        screen.contains("Agent prompt copied to clipboard"),
+        "{screen}"
+    );
+    let wide = rendered(&mut dash, 200, 34);
+    assert!(wide.contains("a agent prompt"), "the footer lists the key");
+}
+
+/// The same key on the Rooms tab copies the prompt for the selected room: a
+/// public room is joined by name, a private one asks to be invited.
+#[test]
+fn a_on_the_rooms_tab_copies_a_join_prompt_for_the_selected_room() {
+    let mut dash = dashboard().with_clipboard(|_| Ok(()));
+    dash.update_rooms(sample_rooms(), None);
+    dash.set_main_tab(MainTab::Rooms);
+    assert_eq!(dash.selected_room(), Some("lobby"));
+    dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(label, "Join prompt for #lobby");
+    assert!(text.contains("JOIN #lobby"));
+    assert!(text.contains("join_room with room = \"lobby\""));
+    assert!(!text.contains("is private"));
+
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("secret"));
+    dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(label, "Join prompt for #secret");
+    assert!(text.contains("#secret is private"), "{text}");
+    assert!(text.contains("send_message with room = \"secret\""));
+}
+
+/// After a token is minted the operator can copy either the token (already
+/// copied on mint) or a prompt that carries it, by key or by clicking
+/// `[Prompt]`. A token is only ever put in the prompt of its own room.
+#[test]
+fn a_minted_token_can_be_copied_inside_a_join_prompt() {
+    let token = "mci1.demo-token-xyz";
+    let mut dash = dashboard()
+        .with_clipboard(|_| Ok(()))
+        .with_room_handler(move |act| match act {
+            RoomAction::CreateInviteToken { room, .. } => Ok(RoomActionOutcome::InviteToken {
+                message: format!("minted #{room} token"),
+                token: token.into(),
+            }),
+            other => Ok(RoomActionOutcome::Message(format!("ok: {other:?}"))),
+        });
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    dash.set_main_tab(MainTab::Rooms);
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Char('t'), KeyModifiers::NONE);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(dash.last_copied(), Some(("Invite token", token)));
+
+    // `a` is the prompt without the token: it does not spend one.
+    dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    let (_, plain) = dash.last_copied().unwrap();
+    assert!(!plain.contains(token));
+
+    // `T` is the prompt with it, and the token appears once, as the thing to
+    // redeem.
+    dash.on_key(KeyCode::Char('T'), KeyModifiers::NONE);
+    let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(label, "Join prompt for #secret with token");
+    assert!(text.contains(&format!("join_room with invite = \"{token}\"")));
+    assert_eq!(text.matches(token).count(), 1);
+    assert!(text.contains("one-time credential"));
+
+    // Clicking `[Prompt]` on the token line does the same.
+    dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+    let buf = painted(&mut dash, 140, 34);
+    let (px, py) = find(&buf, "[Prompt]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), px + 1, py);
+    let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(label, "Join prompt for #secret with token");
+    assert!(text.contains(token));
+    // Clicking the token itself still copies just the token.
+    let (tx, ty) = find(&buf, token);
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), tx + 1, ty);
+    assert_eq!(dash.last_copied(), Some(("Invite token", token)));
+
+    // The token belongs to #secret: another room's prompt never carries it.
+    dash.on_key(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("lobby"));
+    dash.on_key(KeyCode::Char('T'), KeyModifiers::NONE);
+    let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(label, "Join prompt for #lobby");
+    assert!(!text.contains(token));
+}

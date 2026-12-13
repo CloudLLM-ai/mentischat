@@ -263,6 +263,8 @@ enum CopyTarget {
     EnvValue(EnvKey),
     LogPopup,
     InviteToken,
+    AgentPrompt,
+    InvitePrompt,
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +356,8 @@ pub struct Dashboard {
     room_btn_ban: Rect,
     room_btn_unban: Rect,
     room_token_rect: Rect,
+    /// Last rendered `[Prompt]` button beside a freshly minted token.
+    room_token_prompt_rect: Rect,
     /// Inline prompt / feedback / minted token for the Chatrooms tab.
     room_prompt: Option<RoomPrompt>,
     room_status: Option<(bool, String)>,
@@ -439,6 +443,7 @@ impl Dashboard {
             room_btn_ban: Rect::default(),
             room_btn_unban: Rect::default(),
             room_token_rect: Rect::default(),
+            room_token_prompt_rect: Rect::default(),
             room_prompt: None,
             room_status: None,
             last_invite_token: None,
@@ -633,6 +638,45 @@ impl Dashboard {
         self.copy_feedback.as_ref().is_some_and(|fb| {
             fb.error.is_none() && fb.at.elapsed() < COPY_TOAST_TTL && &fb.target == target
         })
+    }
+
+    /// Copy the prompt that tells an agent how to join MentisChat (see
+    /// [`crate::prompt`]).
+    ///
+    /// On the Rooms tab with a room selected it is the prompt to join that
+    /// room, with the invite token last minted for it when `with_token` is
+    /// set; everywhere else it is the prompt that only registers the agent.
+    fn copy_agent_prompt(&mut self, with_token: bool) {
+        let url = self.info.url.clone();
+        let room = (self.main_tab == MainTab::Rooms)
+            .then(|| self.selected_room_index().map(|i| &self.rooms[i]))
+            .flatten()
+            .map(|r| (r.room.clone(), !r.public || r.encrypted));
+        let Some((room, private)) = room else {
+            let text = crate::prompt::agent_prompt(&crate::prompt::PromptSpec::register(&url));
+            self.copy_value(CopyTarget::AgentPrompt, "Agent prompt", text);
+            return;
+        };
+        let token = with_token
+            .then(|| self.last_invite_token.clone())
+            .flatten()
+            .filter(|(tok_room, _)| tok_room.eq_ignore_ascii_case(&room))
+            .map(|(_, token)| token);
+        let mut spec = crate::prompt::PromptSpec::room(&url, &room, private);
+        if let Some(token) = token.as_deref() {
+            spec = spec.with_token(token);
+        }
+        let label = if token.is_some() {
+            format!("Join prompt for #{room} with token")
+        } else {
+            format!("Join prompt for #{room}")
+        };
+        let target = if token.is_some() {
+            CopyTarget::InvitePrompt
+        } else {
+            CopyTarget::AgentPrompt
+        };
+        self.copy_value(target, label, crate::prompt::agent_prompt(&spec));
     }
 
     fn copy_value(&mut self, target: CopyTarget, label: impl Into<String>, value: String) {
@@ -831,6 +875,7 @@ impl Dashboard {
                 self.room_btn_ban = Rect::default();
                 self.room_btn_unban = Rect::default();
                 self.room_token_rect = Rect::default();
+                self.room_token_prompt_rect = Rect::default();
                 self.draw_logs(f, area);
             }
             MainTab::Rooms => {
@@ -852,6 +897,7 @@ impl Dashboard {
                 self.room_btn_ban = Rect::default();
                 self.room_btn_unban = Rect::default();
                 self.room_token_rect = Rect::default();
+                self.room_token_prompt_rect = Rect::default();
                 self.draw_stats(f, area);
             }
         }
@@ -1117,6 +1163,7 @@ impl Dashboard {
         self.room_btn_ban = Rect::default();
         self.room_btn_unban = Rect::default();
         self.room_token_rect = Rect::default();
+        self.room_token_prompt_rect = Rect::default();
         if inner.height == 0 || inner.width == 0 {
             self.room_list_area = Rect::default();
             self.room_participants_area = Rect::default();
@@ -1491,15 +1538,30 @@ impl Dashboard {
         }
         if let Some((tok_room, token)) = &self.last_invite_token {
             if room.is_some_and(|r| r.room.eq_ignore_ascii_case(tok_room)) {
-                self.room_token_rect = area;
                 let style = if self.is_copy_selected(&CopyTarget::InviteToken) {
                     bold(Color::Green).add_modifier(Modifier::REVERSED)
                 } else {
                     bold(Color::Green)
                 };
+                let prefix = " ✓ Token (click to copy): ";
+                let button = "  [Prompt]";
+                let token_w = (prefix.chars().count() + plain(token).chars().count()) as u16;
+                let button_w = button.chars().count() as u16;
+                self.room_token_rect = Rect::new(area.x, area.y, token_w.min(area.width), 1);
+                self.room_token_prompt_rect = if token_w.saturating_add(button_w) <= area.width {
+                    Rect::new(area.x.saturating_add(token_w), area.y, button_w, 1)
+                } else {
+                    Rect::default()
+                };
+                let prompt_style = if self.is_copy_selected(&CopyTarget::InvitePrompt) {
+                    bold(Color::Cyan).add_modifier(Modifier::REVERSED)
+                } else {
+                    bold(Color::Cyan)
+                };
                 let line = Line::from(vec![
-                    Span::styled(" ✓ Token (click to copy): ", secondary()),
+                    Span::styled(prefix, secondary()),
                     Span::styled(plain(token), style),
+                    Span::styled(button, prompt_style),
                 ]);
                 f.render_widget(Paragraph::new(line), area);
                 return;
@@ -1519,9 +1581,9 @@ impl Dashboard {
         }
         let hint = match room {
             Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
-                " n new room · view-only (not admin of this room) · Click msg to view/copy"
+                " n new room · a prompt · view-only (not admin of this room) · Click msg to view/copy"
             }
-            _ => " i invite · t token · p/d role · x revoke · D del · n new · Click msg/peer",
+            _ => " i invite · t token · a prompt · p/d role · x revoke · D del · n new · Click msg/peer",
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
@@ -2114,6 +2176,7 @@ impl Dashboard {
                 ]);
             }
             common.push(hint("q", "quit"));
+            common.push(hint("a", "agent prompt"));
         }
         let mut spans = Vec::new();
         for pair in pane_hints.into_iter().chain(common) {
@@ -3033,6 +3096,10 @@ impl Dashboard {
                     self.rooms_subfocus = RoomsSubFocus::Participants;
                     self.action_unban_selected();
                 } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_token_prompt_rect, column, row)
+                {
+                    self.copy_agent_prompt(true);
+                } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_token_rect, column, row)
                 {
                     if let Some((_, token)) = self.last_invite_token.clone() {
@@ -3160,6 +3227,8 @@ impl Dashboard {
                 };
                 self.stats_scroll = 0;
             }
+            KeyCode::Char('a') => self.copy_agent_prompt(false),
+            KeyCode::Char('T') if self.main_tab == MainTab::Rooms => self.copy_agent_prompt(true),
             KeyCode::Char('e') => {
                 self.show_env = !self.show_env;
                 if self.show_env {

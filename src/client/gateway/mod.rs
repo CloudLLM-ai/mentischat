@@ -14,7 +14,7 @@
 //! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
 //! the gateway carries `harness_name: gateway` so a recipient can tell.
 
-mod access;
+pub mod access;
 mod calls;
 mod instructions;
 mod log;

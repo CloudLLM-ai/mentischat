@@ -293,6 +293,16 @@ const state = {
 let renderSeq = 0;
 
 let toastTimer = null;
+// Copy the prompt that tells an agent how to register (no room) or join a
+// room, with an invite token when given. The server writes the text.
+async function copyPrompt(room, token) {
+  try {
+    const r = await post('/prompt', room ? { room, token: token || undefined } : {});
+    try { await navigator.clipboard.writeText(r.prompt); toast('agent prompt copied'); }
+    catch { toast('the browser refused the clipboard', false); }
+  } catch (e) { toast(e.message, false); }
+}
+
 function toast(text, ok = true) {
   const t = $('toast');
   t.textContent = (ok ? '✓ ' : '✗ ') + text;
@@ -410,6 +420,7 @@ function renderOverview() {
       <span class="label">Dashboard URL</span>
       <code id="dash-url">${esc(dashUrl)}</code>
       <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button>
+      <button class="btn btn-sm" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>
     </div>
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
@@ -424,6 +435,8 @@ function renderOverview() {
       <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       <tbody>${agents}</tbody></table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
+
+  $('copy-agent-prompt').addEventListener('click', () => copyPrompt());
 }
 
 function renderRooms() {
@@ -502,6 +515,7 @@ function renderRoom() {
   app.innerHTML = `
     <p><a href="#rooms">← Rooms</a></p>
     <h1>#${esc(r.room)} ${roomBadges(r)}</h1>
+    <p><button class="btn btn-sm" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button></p>
     ${r.description ? `<p>${esc(r.description)}</p>` : ''}
     <div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'}" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <span>${standingText}</span>
@@ -561,6 +575,7 @@ function renderRoom() {
   const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', ev => { ev.preventDefault(); roomOp(op, String(new FormData(f).get('agent')).trim()); }); };
   bind('invite', 'invite');
   bind('ban', 'ban');
+  $('copy-join-prompt').addEventListener('click', () => copyPrompt(r.room));
   const tf = $('token-form');
   if (tf) tf.addEventListener('submit', async ev => {
     ev.preventDefault();
@@ -584,11 +599,13 @@ function showToken(t) {
   out.innerHTML = `<textarea id="token-text" class="grow" rows="4" readonly style="width:100%;margin-top:10px;font-family:monospace" aria-label="Invite to copy">${esc(share)}</textarea>
     <div class="form-row" style="margin-top:6px;justify-content:space-between"><span class="muted">${esc(who)}; ${esc(when)}</span>
       <span><button class="btn btn-sm" id="token-copy" type="button">Copy</button>
+      <button class="btn btn-sm" id="token-prompt" type="button" title="Copy a prompt for an agent that includes this token">Copy prompt</button>
       <button class="btn btn-sm" id="token-revoke" type="button">Revoke</button></span></div>`;
   $('token-copy').addEventListener('click', async () => {
     const box = $('token-text');
     try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
   });
+  $('token-prompt').addEventListener('click', () => copyPrompt(t.room, t.token));
   $('token-revoke').addEventListener('click', async () => {
     state.token = null;
     await roomOp('revoke_invite', null, { id: t.id });

@@ -1972,3 +1972,67 @@ async fn the_env_panel_cannot_set_the_dashboard_pin() {
     assert_eq!(r.status, 403, "{}", r.body);
     assert_eq!(r.json()["error"], "pin_via_pin_form");
 }
+
+/// The dashboard writes the prompt an operator pastes into an agent: one that
+/// registers, one that joins a room (public by name, private by invite), one
+/// that carries an invite token, and refusals for an unknown room. The page
+/// does not decide whether a room is private, and the token travels in the
+/// body, never the URL.
+#[tokio::test]
+async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
+    let (_d, _bus, app) = app_with(Some("4242"));
+    let cookie = login(&app).await;
+    for (room, public) in [("lobby", true), ("vault", false)] {
+        let r = act(
+            &app,
+            &cookie,
+            "/rooms",
+            json!({ "room": room, "public": public }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+
+    // Registering only: no room section.
+    let r = act(&app, &cookie, "/prompt", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("register with agent ="), "{p}");
+    assert!(!p.contains("JOIN #"), "{p}");
+
+    // A public room is joined by name.
+    let r = act(&app, &cookie, "/prompt", json!({ "room": "lobby" })).await;
+    let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("JOIN #lobby") && p.contains("join_room"), "{p}");
+    assert!(!p.contains("mci1."), "{p}");
+
+    // A private room without a token asks for an invite; the case of the
+    // name does not matter and the page's say-so is not needed.
+    let r = act(&app, &cookie, "/prompt", json!({ "room": "VAULT" })).await;
+    let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("JOIN #vault") && p.contains("invite"), "{p}");
+
+    // A token is carried once, for its own room.
+    let r = act(
+        &app,
+        &cookie,
+        "/prompt",
+        json!({ "room": "vault", "token": "mci1.testtoken" }),
+    )
+    .await;
+    let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert_eq!(p.matches("mci1.testtoken").count(), 1, "{p}");
+
+    // A token without a room is not printed.
+    let r = act(&app, &cookie, "/prompt", json!({ "token": "mci1.testtoken" })).await;
+    assert!(!r.body.contains("mci1.testtoken"), "{}", r.body);
+
+    // Unknown or malformed rooms are refused; a session is required.
+    let r = act(&app, &cookie, "/prompt", json!({ "room": "nowhere" })).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert_eq!(r.json()["error"], "room_not_found");
+    let r = act(&app, &cookie, "/prompt", json!({ "room": "bad room" })).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = act(&app, "not-a-session", "/prompt", json!({})).await;
+    assert_eq!(r.status, 401, "{}", r.body);
+}

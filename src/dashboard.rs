@@ -52,6 +52,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::prompt::{agent_prompt, PromptSpec};
 use crate::bus::{Bus, Message};
 use crate::config::{ConfigError, RuntimeConfig};
 use crate::errors::MailboxError;
@@ -422,6 +423,55 @@ fn client_key(addr: IpAddr) -> IpAddr {
     }
 }
 
+/// What `POST /dashboard/api/prompt` is asked for.
+#[derive(Deserialize)]
+struct PromptBody {
+    /// The room the prompt joins; the prompt only registers when absent.
+    room: Option<String>,
+    /// An invite token for `room` to put in the prompt. Ignored without a
+    /// room. It goes in the body, not the URL, so it stays out of logs.
+    token: Option<String>,
+}
+
+/// `POST /dashboard/api/prompt {"room"?, "token"?}`: the text an operator
+/// pastes into an agent so it registers (and joins `room`), as the terminal
+/// view's `a` and `T` copy it. The server address is the one the dashboard
+/// advertises; whether the room is private is read from the roster, not
+/// trusted from the page. An unknown room is `room_not_found`.
+async fn api_prompt(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(body): Json<PromptBody>,
+) -> Response {
+    let url = ctx.advertised_url(&headers);
+    let Some(room) = body.room else {
+        return Json(json!({ "prompt": agent_prompt(&PromptSpec::register(&url)) }))
+            .into_response();
+    };
+    let room = match RoomName::parse(&room) {
+        Ok(room) => room,
+        Err(e) => return error(&e),
+    };
+    let view = match ctx.bus.operator_view().await {
+        Ok(view) => view,
+        Err(e) => return error(&e),
+    };
+    let Some(found) = view
+        .rooms
+        .iter()
+        .find(|r| r.room.eq_ignore_ascii_case(room.as_str()))
+    else {
+        return error(&MailboxError::RoomNotFound {
+            room: room.to_string(),
+        });
+    };
+    let mut spec = PromptSpec::room(&url, &found.room, !found.public);
+    if let Some(token) = body.token.as_deref() {
+        spec = spec.with_token(token);
+    }
+    Json(json!({ "prompt": agent_prompt(&spec) })).into_response()
+}
+
 /// The dashboard's routes, to merge into the daemon's router (which adds the
 /// loopback and browser checks).
 pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
@@ -447,6 +497,7 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
         .route("/rooms", post(api_create_room))
         .route("/rooms/{room}/messages", get(api_room_messages))
         .route("/rooms/{room}/invites", post(api_create_invite))
+        .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))

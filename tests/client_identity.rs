@@ -384,3 +384,70 @@ fn an_unopenable_lock_file_is_a_storage_error() {
         "another session is using Red"
     );
 }
+
+/// A client directory that cannot be created (a file is in the way) is a
+/// storage error naming the path, not a panic.
+#[test]
+fn a_client_dir_blocked_by_a_file_is_a_storage_error() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let blocker = root.path().join("clients");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    for result in [
+        Identity::open(&blocker, "Vega").map(|_| ()),
+        Identity::open_locked(&blocker, "Vega").map(|_| ()),
+    ] {
+        match result {
+            Err(ClientError::Storage(m)) => assert!(m.contains("clients"), "{m}"),
+            other => panic!("expected a storage error, got {other:?}"),
+        }
+    }
+}
+
+/// A key file that is a directory is unreadable, not "missing": no fresh key
+/// is minted over it.
+#[test]
+fn an_unreadable_key_file_is_not_replaced_by_a_new_key() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("vega");
+    std::fs::create_dir_all(dir.join("identity.key")).unwrap();
+    match Identity::open(root.path(), "Vega") {
+        Err(ClientError::Storage(m)) => assert!(m.contains("identity.key"), "{m}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+    assert!(dir.join("identity.key").is_dir(), "left as it was");
+}
+
+/// A staged rotation key left by a crash is damaged or unreadable: staging
+/// again reports it instead of overwriting it; finishing with nothing staged
+/// fails.
+#[test]
+fn rotation_staging_reports_a_damaged_next_key_and_finish_needs_a_staged_one() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut id = Identity::open(root.path(), "Vega").expect("create");
+    let next = id.dir().join("identity.key.next");
+
+    std::fs::write(&next, "not hex\n").unwrap();
+    std::fs::set_permissions(&next, PermissionsExt::from_mode(0o600)).unwrap();
+    match id.stage_rotation() {
+        Err(ClientError::Storage(m)) => assert!(m.contains("identity.key.next"), "{m}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&next).unwrap(), "not hex\n");
+
+    std::fs::remove_file(&next).unwrap();
+    std::fs::create_dir(&next).unwrap();
+    match id.stage_rotation() {
+        Err(ClientError::Storage(m)) => assert!(m.contains("identity.key.next"), "{m}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+    std::fs::remove_dir(&next).unwrap();
+
+    // Stage properly, drop the file behind the identity's back, then finish.
+    let staged = id.stage_rotation().expect("stage");
+    id.abandon_rotation();
+    assert!(!next.exists());
+    match id.finish_rotation(staged) {
+        Err(ClientError::Storage(m)) => assert!(m.contains("identity.key"), "{m}"),
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+}

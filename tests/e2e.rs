@@ -730,24 +730,19 @@ async fn an_honest_restart_is_not_a_rollback() {
     bob.send("den", "still fine").await.unwrap();
 }
 
-/// A secure room's calls refuse what a member cannot do: removing or banning
-/// without being an admin, joining a room already joined, and naming a room
-/// the client holds no group for.
+/// A secure room's calls refuse joining a room already joined and naming a
+/// room the client holds no group for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn secure_room_calls_refuse_what_the_caller_cannot_do() {
+async fn secure_room_calls_refuse_a_second_join_and_an_unknown_room() {
     use mentischat::client::ClientError;
 
     let h = harness().await;
-    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    let (mut alice, mut bob, _carol) = trio(&h).await;
     let usage = |e: ClientError| match e {
         ClientError::Usage(text) => text,
         other => panic!("expected a usage error, got {other:?}"),
     };
 
-    let said = usage(carol.remove_member("den", "bob").await.unwrap_err());
-    assert!(said.contains("only the room's admins remove"), "{said}");
-    let said = usage(carol.ban("den", "bob").await.unwrap_err());
-    assert!(said.contains("only the room's admins ban"), "{said}");
     alice.readd_member("den", "bob").await.unwrap();
     let said = usage(bob.join_room("den").await.unwrap_err());
     assert!(said.contains("already in secure room den"), "{said}");

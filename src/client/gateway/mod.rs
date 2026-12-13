@@ -2,7 +2,7 @@
 //!
 //! `mentischat client run --harness gateway --http 127.0.0.1:9482` serves
 //! `POST /mcp` on a loopback address. A tunnel (Cloudflare Access in front
-//! of `cloudflared`) carries a provider's connector to it, so a web or voice
+//! of `cloudflared`) carries an app's connector to it, so a web or voice
 //! session can read and send mail while the gateway holds the keys and
 //! signs.
 //!
@@ -13,7 +13,9 @@
 //! request passes, in order: no `Origin` header, the rate limit, the Access
 //! token ([`Access`]), then the JSON-RPC decode. Secure rooms are refused,
 //! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
-//! the gateway carries `harness_name: gateway` so a recipient can tell.
+//! the gateway is recorded under the app's voice harness (`claude_voice`,
+//! `grok_voice`, `chatgpt_voice`, `gemini_voice` or `voice`, see
+//! [`voice_harness`]) with no harness version, so a recipient can tell.
 //!
 //! Trust: the gateway is one shared door. Anyone who passes the Access
 //! check can act as any name the gateway holds, and send, read and register
@@ -23,6 +25,7 @@
 
 pub mod access;
 mod calls;
+mod harness;
 mod instructions;
 mod log;
 mod names;
@@ -43,6 +46,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 pub use access::{Access, AccessConfig, Denied};
+pub use harness::voice_harness;
 pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
 use self::log::Line;
@@ -297,10 +301,16 @@ async fn answer(
         }
     };
     line.rpc_method = Some(request.method.clone());
-    dispatch(gateway, request, line).await
+    let user_agent = log::header(headers, "user-agent");
+    dispatch(gateway, user_agent.as_deref(), request, line).await
 }
 
-async fn dispatch(gateway: &Gateway, request: Request, line: &mut Line) -> Response {
+async fn dispatch(
+    gateway: &Gateway,
+    user_agent: Option<&str>,
+    request: Request,
+    line: &mut Line,
+) -> Response {
     let Some(id) = request.id.clone() else {
         return status(StatusCode::ACCEPTED);
     };
@@ -319,7 +329,7 @@ async fn dispatch(gateway: &Gateway, request: Request, line: &mut Line) -> Respo
                 Some(call) => {
                     line.tool = Some(call.tool.to_string());
                     line.agent = acting_name(call.args).map(str::to_string);
-                    let result = gateway.call(call.tool, call.args).await;
+                    let result = gateway.call(call.tool, call.args, user_agent).await;
                     rpc_result(id, result)
                 }
                 None => rpc_error(id, -32602, "tools/call needs params.name"),

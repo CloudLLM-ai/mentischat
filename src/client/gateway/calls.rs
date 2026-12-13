@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::instructions::{missing_name_hint, refused_name_hint};
 use super::names::{Entry, Slot};
 use super::request::acting_name;
-use super::{Gateway, HARNESS, MAX_WAIT_MS};
+use super::{voice_harness, Gateway, MAX_WAIT_MS};
 use crate::client::handler::{bind, call_bound, forward, tool_result, Session};
 use crate::client::has_identity;
 
@@ -23,27 +23,26 @@ const NAME_REFUSALS: [&str; 5] = [
 
 impl Gateway {
     /// Run one tool call and return its MCP result.
-    pub(super) async fn call(&self, tool: &str, args: &Value) -> Value {
+    pub(super) async fn call(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
         let args = prepared(args);
         if let Some(refusal) = secure_refusal(tool, &args) {
             return refusal;
         }
         let result = match tool {
-            "register" => self.register(args.clone()).await,
+            "register" => self.register(args.clone(), user_agent).await,
             // The one tool that takes no acting agent: the daemon's public
             // roster, forwarded as an unbound proxy forwards it. (`list_rooms`
             // shows an agent the private rooms it may see, so it acts as one.)
             "list_agents" => forward(self.home.daemon(), tool, &args).await,
-            _ => self.act(tool, &args).await,
+            _ => self.act(tool, &args, user_agent).await,
         };
         self.with_hint(result, acting_name(&args))
     }
 
     /// `register`: bind the name (or refresh a bound one), as the proxy does
-    /// for a harness, after forcing the fields the caller may not choose.
-    async fn register(&self, mut args: Value) -> Value {
-        args["harness_name"] = json!(HARNESS);
-        args["harness_version"] = json!(env!("CARGO_PKG_VERSION"));
+    /// for a harness, after setting the fields the caller may not choose.
+    async fn register(&self, mut args: Value, user_agent: Option<&str>) -> Value {
+        set_harness(&mut args, user_agent);
         let Some(name) = acting_name(&args).map(str::to_string) else {
             // No usable name: the daemon refuses it, and no folder is made.
             return forward(self.home.daemon(), "register", &args).await;
@@ -72,7 +71,7 @@ impl Gateway {
     }
 
     /// Any other tool: run it as the name in its `agent` or `from` argument.
-    async fn act(&self, tool: &str, args: &Value) -> Value {
+    async fn act(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
         let Some(name) = acting_name(args).map(str::to_string) else {
             let hint = missing_name_hint(&self.held());
             return tool_result(
@@ -107,8 +106,8 @@ impl Gateway {
                 // memory (after a restart): the caller
                 // carries on without registering, so take the name back
                 // with a signed reclaim.
-                let reclaim = json!({ "agent": name, "reclaim": true, "harness_name": HARNESS,
-                    "harness_version": env!("CARGO_PKG_VERSION") });
+                let mut reclaim = json!({ "agent": name, "reclaim": true });
+                set_harness(&mut reclaim, user_agent);
                 let bound = self.bind_vacant(&entry, &mut slot, &reclaim).await;
                 if bound["isError"] == true {
                     // The daemon refused the reclaim: the name is registered
@@ -224,6 +223,15 @@ fn add_hint(mut result: Value, hint: &str) -> Value {
         result["content"][0]["text"] = json!(body.to_string());
     }
     result
+}
+
+/// Record the app on `args` (a `register` or a reclaim): the harness name
+/// comes from the request's `User-Agent`, and the harness version is the
+/// empty string, which clears one an earlier registration stored. Whatever
+/// the caller sent for either is replaced.
+fn set_harness(args: &mut Value, user_agent: Option<&str>) {
+    args["harness_name"] = json!(voice_harness(user_agent));
+    args["harness_version"] = json!("");
 }
 
 /// `args` as an object with the wait capped, so a caller cannot park a call

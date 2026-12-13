@@ -113,6 +113,8 @@ struct Gw {
     running: Option<Running>,
     http: reqwest::Client,
     next_id: u64,
+    /// The `User-Agent` the connector sends, when a test sets one.
+    user_agent: Option<&'static str>,
 }
 
 async fn gateway() -> Gw {
@@ -135,6 +137,7 @@ async fn gateway_with(tweak: impl FnOnce(&mut GatewayConfig)) -> Gw {
             .build()
             .unwrap(),
         next_id: 1,
+        user_agent: None,
     }
 }
 
@@ -160,6 +163,9 @@ impl Gw {
         body: &str,
     ) -> Reply {
         let mut request = self.http.request(method, self.url()).body(body.to_string());
+        if let Some(agent) = self.user_agent {
+            request = request.header("user-agent", agent);
+        }
         if let Some(token) = token {
             request = request.header("cf-access-jwt-assertion", token);
         }
@@ -242,6 +248,30 @@ impl Local {
             BufReader::new(proxy_in),
             proxy_out,
         ));
+        Self {
+            writer: to_proxy,
+            reader: BufReader::new(from_proxy),
+            next_id: 1,
+        }
+    }
+
+    /// A proxy with no agent yet, keeping its keys in `harness`'s folder.
+    fn spawn_unbound(world: &World, harness: &str) -> Self {
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        let (clients, harness) = (world.clients.clone(), harness.to_string());
+        let daemon = world.daemon.clone();
+        tokio::spawn(async move {
+            proxy::serve_unbound(
+                &clients,
+                &harness,
+                daemon,
+                UpdatePolicy::default(),
+                BufReader::new(proxy_in),
+                proxy_out,
+            )
+            .await
+        });
         Self {
             writer: to_proxy,
             reader: BufReader::new(from_proxy),
@@ -510,27 +540,87 @@ async fn a_gateway_name_sends_and_reads_verified_mail() {
     assert_eq!(page["messages"][0]["verified"], true);
 }
 
-/// `harness_name` and `harness_version` are the gateway's whatever the
-/// caller sends.
+/// The harness a name is recorded under comes from the connector's
+/// `User-Agent`, with no harness version, whatever `harness_name` and
+/// `harness_version` the caller sends; `model_name` passes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_harness_a_caller_sends_is_overwritten() {
+async fn the_harness_follows_the_user_agent_and_carries_no_version() {
     let mut gw = gateway().await;
-    let (err, reply) = gw
+    let apps = [
+        ("Claude-User", "Vega", "claude_voice"),
+        ("grok-connectors-manager/0.1.0", "Orion", "grok_voice"),
+        ("openai-mcp/1.0.0", "Lyra", "chatgpt_voice"),
+        ("Google", "Rigel", "gemini_voice"),
+        ("curl/8.0", "Deneb", "voice"),
+    ];
+    for (agent, name, _) in apps {
+        gw.user_agent = Some(agent);
+        let (err, reply) = gw
+            .tool(
+                "register",
+                json!({ "agent": name, "harness_name": "x", "harness_version": "1.0",
+                        "model_name": "some-model" }),
+            )
+            .await;
+        assert!(!err, "{reply}");
+    }
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    for (_, name, harness) in apps {
+        let row = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed"));
+        assert_eq!(row["harnessName"], harness, "{row}");
+        assert_eq!(row["harnessVersion"], Value::Null, "{row}");
+        assert_eq!(row["modelName"], "some-model", "{row}");
+    }
+}
+
+/// A row that already has a harness version loses it when the gateway
+/// registers the name again, and a held name taken back on first use is
+/// recorded under the harness of the request that took it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_harness_version_is_cleared_and_a_reclaim_records_the_app() {
+    let mut gw = gateway().await;
+    // An earlier registration of Vega with this key, with a version.
+    let mut earlier = Local::spawn_unbound(&gw.world, "gateway");
+    let (err, reply) = earlier
         .tool(
             "register",
-            json!({ "agent": "Vega", "harness_name": "claude_code", "harness_version": "9.9" }),
+            json!({ "agent": "Vega", "harness_name": "old", "harness_version": "1.0" }),
         )
         .await;
     assert!(!err, "{reply}");
+    drop(earlier);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    gw.user_agent = Some("Claude-User");
+    gw.register("Vega").await;
+    let row = |agents: &Value| {
+        agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "Vega")
+            .cloned()
+            .expect("Vega is listed")
+    };
     let (_, agents) = gw.tool("list_agents", json!({})).await;
-    let vega = agents["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "Vega")
-        .expect("Vega is listed");
-    assert_eq!(vega["harnessName"], "gateway", "{vega}");
-    assert_eq!(vega["harnessVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(row(&agents)["harnessName"], "claude_voice");
+    assert_eq!(row(&agents)["harnessVersion"], Value::Null);
+
+    gw.running.take().unwrap().stop().await;
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    gw.user_agent = Some("grok-connectors-manager/0.1.0");
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{reply}");
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    assert_eq!(row(&agents)["harnessName"], "grok_voice");
+    assert_eq!(row(&agents)["harnessVersion"], Value::Null);
 }
 
 /// A name the gateway has not been given is `register_first`, and tells

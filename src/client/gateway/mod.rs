@@ -78,6 +78,11 @@ pub struct GatewayConfig {
     pub rate_limit: u32,
 }
 
+/// The most tool calls the gateway runs at once, waiting ones included. A call
+/// past it is refused `503` with `Retry-After`, so callers cannot queue
+/// without bound behind a name's lock or the daemon.
+pub const MAX_IN_FLIGHT: usize = 64;
+
 /// Default for [`GatewayConfig::max_names`].
 pub const DEFAULT_MAX_NAMES: usize = 16;
 
@@ -90,6 +95,8 @@ struct Gateway {
     policy: UpdatePolicy,
     names: NameTable,
     max_names: usize,
+    /// One permit per tool call in flight, see [`MAX_IN_FLIGHT`].
+    in_flight: Arc<tokio::sync::Semaphore>,
     access: Access,
     /// Every request is counted against one address: behind a tunnel,
     /// `cloudflared` makes every caller a loopback connection, so the peer
@@ -131,6 +138,7 @@ pub async fn bind(
         policy,
         names: NameTable::new(),
         max_names: config.max_names,
+        in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
         access: Access::new(config.access)?,
         limiter: Limiter::new(config.rate_limit),
         started: Instant::now(),
@@ -317,29 +325,37 @@ async fn dispatch(
     let Some(id) = request.id.clone() else {
         return status(StatusCode::ACCEPTED);
     };
-    let reply =
-        if let Some(reply) = answer_without_session(Some(&request.method), &id, &request.params) {
-            reply
-        } else if request.method == "initialize" {
-            initialize(gateway, &request, line)
-        } else if request.method == "tools/list" {
-            match tools_list(gateway.home.daemon()).await {
-                Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
-                Err(e) => rpc_error(id, -32603, &e.to_string()),
+    let reply = if let Some(reply) =
+        answer_without_session(Some(&request.method), &id, &request.params)
+    {
+        reply
+    } else if request.method == "initialize" {
+        initialize(gateway, &request, line)
+    } else if request.method == "tools/list" {
+        match tools_list(gateway.home.daemon()).await {
+            Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
+            Err(e) => rpc_error(id, -32603, &e.to_string()),
+        }
+    } else if request.method == "tools/call" {
+        match request.tool_call() {
+            Some(call) => {
+                let Ok(permit) = gateway.in_flight.clone().try_acquire_owned() else {
+                    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    return response;
+                };
+                line.tool = Some(call.tool.to_string());
+                line.agent = acting_name(call.args).map(str::to_string);
+                let result = call_detached(gateway, call.tool, call.args, user_agent, permit).await;
+                rpc_result(id, result)
             }
-        } else if request.method == "tools/call" {
-            match request.tool_call() {
-                Some(call) => {
-                    line.tool = Some(call.tool.to_string());
-                    line.agent = acting_name(call.args).map(str::to_string);
-                    let result = call_detached(gateway, call.tool, call.args, user_agent).await;
-                    rpc_result(id, result)
-                }
-                None => rpc_error(id, -32602, "tools/call needs params.name"),
-            }
-        } else {
-            rpc_error(id, -32601, "method not found")
-        };
+            None => rpc_error(id, -32602, "tools/call needs params.name"),
+        }
+    } else {
+        rpc_error(id, -32601, "method not found")
+    };
     line.note_outcome(&reply);
     json_reply(StatusCode::OK, &reply)
 }
@@ -357,11 +373,14 @@ async fn call_detached(
     tool: &str,
     args: &Value,
     user_agent: Option<&str>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Value {
     let (reply, answer) = tokio::sync::oneshot::channel();
     let (gateway, tool, args) = (gateway.clone(), tool.to_string(), args.clone());
     let user_agent = user_agent.map(str::to_string);
     tokio::spawn(async move {
+        // Held until the call itself ends, even when its request is gone.
+        let _permit = permit;
         let result = gateway.call(&tool, &args, user_agent.as_deref()).await;
         if let Err(result) = reply.send(result) {
             gateway.park_undelivered(&tool, &args, &result).await;

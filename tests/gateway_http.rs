@@ -1057,3 +1057,86 @@ async fn mail_pulled_for_a_caller_that_hung_up_is_delivered_next_call() {
     assert_eq!(page["messages"][0]["body"], "while you were gone", "{page}");
     assert_eq!(page["messages"][0]["verified"], true);
 }
+
+/// A caller waiting for mail as a name does not hold that name up: a
+/// `send_message` as the same name goes through at once instead of queuing
+/// behind the wait, and the waiting call still gets mail that arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_check_inbox_does_not_block_a_send_as_the_same_name() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let (token, url, http) = (gw.access.token(), gw.url(), gw.http.clone());
+    let waiting = tokio::spawn(async move {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "check_inbox",
+                        "arguments": { "agent": "Vega", "wait_ms": 4000 } } });
+        let reply = http
+            .post(url)
+            .header("cf-access-jwt-assertion", token)
+            .body(request.to_string())
+            .send()
+            .await
+            .unwrap();
+        reply.json::<Value>().await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let (err, receipt) = gw
+        .tool(
+            "send_message",
+            json!({ "from": "Vega", "to": "local", "body": "not stuck" }),
+        )
+        .await;
+    assert!(!err, "{receipt}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "the send waited {:?} behind the long poll",
+        started.elapsed()
+    );
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "for the waiter" }),
+        )
+        .await;
+    let reply = waiting.await.unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let page: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(page["messages"][0]["body"], "for the waiter", "{page}");
+}
+
+/// Waiting calls cannot pile up without bound: past the gateway's cap on
+/// calls in flight, a request is refused 503 at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_past_the_in_flight_cap_are_refused_503() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let mut waiters = Vec::new();
+    for id in 0..80u64 {
+        let (token, url, http) = (gw.access.token(), gw.url(), gw.http.clone());
+        waiters.push(tokio::spawn(async move {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "check_inbox",
+                            "arguments": { "agent": "Vega", "wait_ms": 1500 } } });
+            http.post(url)
+                .header("cf-access-jwt-assertion", token)
+                .body(request.to_string())
+                .send()
+                .await
+                .map(|r| r.status().as_u16())
+        }));
+    }
+    let mut refused = 0;
+    for waiter in waiters {
+        if waiter.await.unwrap().unwrap() == 503 {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 1, "some calls past the cap are refused");
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "the gateway serves again once they finish: {reply}");
+}

@@ -2,7 +2,10 @@
 //! name's key, and the rules that make the gateway safer than a local client:
 //! the forced harness fields, the wait cap, and no secure rooms.
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use super::instructions::{missing_name_hint, refused_name_hint};
 use super::names::{Entry, Slot};
@@ -20,6 +23,20 @@ const NAME_REFUSALS: [&str; 5] = [
     "register_first",
     "name_limit",
 ];
+
+/// How often a waiting `check_inbox` looks again; the most a waiter's first
+/// message is late by.
+const POLL_EVERY: Duration = Duration::from_millis(150);
+
+/// Whether a `check_inbox` result carries messages, or reports skipped ones.
+fn has_mail(result: &Value) -> bool {
+    let page = result["content"][0]["text"]
+        .as_str()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok());
+    page.is_some_and(|p| {
+        p["messages"].as_array().is_some_and(|m| !m.is_empty()) || p["skipped"].is_u64()
+    })
+}
 
 impl Gateway {
     /// Run one tool call and return its MCP result.
@@ -43,7 +60,7 @@ impl Gateway {
     /// the name's next `check_inbox` hands it over. Anything but a successful
     /// `check_inbox` has nothing to keep.
     pub(super) async fn park_undelivered(&self, tool: &str, args: &Value, result: &Value) {
-        if tool != "check_inbox" || result["isError"] == true {
+        if tool != "check_inbox" || result["isError"] == true || !has_mail(result) {
             return;
         }
         let page = result["content"][0]["text"]
@@ -93,7 +110,35 @@ impl Gateway {
     }
 
     /// Any other tool: run it as the name in its `agent` or `from` argument.
+    ///
+    /// A `check_inbox` that waits does not hold its name's lock while it
+    /// waits (that would queue a `send_message` as the same name behind it for
+    /// up to [`MAX_WAIT_MS`]): it checks without waiting, lets go of the lock,
+    /// and checks again every [`POLL_EVERY`] until mail comes or the wait is
+    /// over.
     async fn act(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+        let wait = args
+            .get("wait_ms")
+            .and_then(crate::tools::uint)
+            .filter(|ms| *ms > 0);
+        let (true, Some(wait)) = (tool == "check_inbox", wait) else {
+            return self.act_once(tool, args, user_agent).await;
+        };
+        let deadline = Instant::now() + Duration::from_millis(wait);
+        let mut now_args = args.clone();
+        now_args["wait_ms"] = json!(0);
+        loop {
+            let result = self.act_once(tool, &now_args, user_agent).await;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || result["isError"] == true || has_mail(&result) {
+                return result;
+            }
+            tokio::time::sleep(left.min(POLL_EVERY)).await;
+        }
+    }
+
+    /// One call as a name, holding the name's lock for the call alone.
+    async fn act_once(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
         let Some(name) = acting_name(args).map(str::to_string) else {
             let hint = missing_name_hint(&self.held());
             return tool_result(

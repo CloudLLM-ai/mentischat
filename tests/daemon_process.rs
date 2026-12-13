@@ -1146,3 +1146,88 @@ fn daemon_reports_startup_errors_and_discards_corrupt_snapshot_when_ephemeral() 
     let status = daemon.terminate();
     assert!(status.success(), "{status:?}");
 }
+
+/// `client key rotate` refuses while the agent is in an end-to-end encrypted
+/// room, because that room's group knows the current key, and leaves the key
+/// file as it was.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_client_key_rotate_refuses_while_in_a_secure_room() {
+    use mentischat::client::{Client, Daemon, Identity};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clients = dir.path().join("clients");
+    let daemon = Running::start(command(&dir.path().join("daemon")));
+    let mut vega = Client::open(
+        Identity::open(&clients, "Vega").unwrap(),
+        Daemon::new(daemon.addr),
+    )
+    .unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        vega.register(false).await.unwrap();
+        vega.enroll().await.unwrap();
+        vega.create_room("den", "a secure room").await.unwrap();
+    });
+    let before = std::fs::read(clients.join("vega").join("identity.key")).unwrap();
+
+    let addr = daemon.addr.to_string();
+    let (code, _, err) = run_client(
+        &clients,
+        &["key", "rotate", "--agent", "Vega", "--addr", &addr],
+        "",
+    );
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("end-to-end encrypted room den"), "{err}");
+    assert_eq!(
+        std::fs::read(clients.join("vega").join("identity.key")).unwrap(),
+        before
+    );
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// A rotation the daemon refuses (its bound key is not the one in the key
+/// file) fails with the daemon's reason and discards the staged key, and a
+/// rotation whose new key the daemon already holds is finished without a
+/// second request.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_client_key_rotate_abandons_a_refused_rotation_and_finishes_an_interrupted_one() {
+    use mentischat::client::Identity;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clients = dir.path().join("clients");
+    let daemon = Running::start(command(&dir.path().join("daemon")));
+    let addr = daemon.addr.to_string();
+    let rotate = || {
+        run_client(
+            &clients,
+            &["key", "rotate", "--agent", "Vega", "--addr", &addr],
+            "",
+        )
+    };
+    let (code, _, err) = run_client(&clients, &["key", "init", "--agent", "Vega"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let staged = clients.join("vega").join("identity.key.next");
+
+    // The daemon binds another key to Vega, so it refuses the rotation.
+    enroll(daemon.addr, "Vega", &keys(9));
+    let (code, _, err) = rotate();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.starts_with("mentischat client:"), "{err}");
+    assert!(!staged.exists(), "a refused rotation leaves no staged key");
+
+    // A second agent: the daemon already holds the key staged for it.
+    let (code, _, err) = run_client(&clients, &["key", "init", "--agent", "Orion"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let identity = Identity::open(&clients, "Orion").unwrap();
+    let next = identity.stage_rotation().unwrap();
+    enroll(daemon.addr, "Orion", next.keypair());
+    let (code, out, err) = run_client(
+        &clients,
+        &["key", "rotate", "--agent", "Orion", "--addr", &addr],
+        "",
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("finished an interrupted rotation"), "{out}");
+    assert_eq!(daemon.terminate().code(), Some(0));
+}

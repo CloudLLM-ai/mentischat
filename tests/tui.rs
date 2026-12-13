@@ -29,7 +29,6 @@ fn dashboard() -> Dashboard {
     Dashboard::new(Info {
         version: "9.9.9".into(),
         url: "http://127.0.0.1:9480".into(),
-        data_path: "/tmp/mentischat".into(),
     })
 }
 
@@ -132,8 +131,8 @@ fn renders_banner_tiles_logs_and_agents_in_order() {
         out.find(s)
             .unwrap_or_else(|| panic!("missing {s:?}\n{out}"))
     };
-    assert!(at("█") < at("LISTEN"));
-    assert!(at("LISTEN") < at("MESSAGES SENT") && at("MESSAGES SENT") < at("AGENTS"));
+    assert!(at("█") < at("DASHBOARD"));
+    assert!(at("DASHBOARD") < at("MESSAGES SENT") && at("MESSAGES SENT") < at("AGENTS"));
     assert!(at("AGENTS") < at("UPTIME") && at("UPTIME") < at("Logs"));
     assert!(at("Logs") < at("POST /messages 200"));
     assert!(at("POST /messages 200") < at("Registered agents (2)"));
@@ -154,11 +153,11 @@ fn each_tile_shows_its_own_value() {
     let out = rendered(&mut dash, 100, 30);
     let labels = out
         .lines()
-        .find(|l| l.contains("LISTEN"))
+        .find(|l| l.contains("DASHBOARD"))
         .expect("tile labels");
     let values = out
         .lines()
-        .nth(out.lines().position(|l| l.contains("LISTEN")).unwrap() + 1)
+        .nth(out.lines().position(|l| l.contains("DASHBOARD")).unwrap() + 1)
         .expect("tile values");
     // Character columns, not byte offsets: box-drawing characters are 3 bytes.
     let col = |line: &str, needle: &str| {
@@ -175,7 +174,10 @@ fn each_tile_shows_its_own_value() {
         col(labels, "AGENTS"),
         col(labels, "UPTIME"),
     );
-    assert!(col(values, "http://127.0.0.1:9480") < sent_label, "{out}");
+    assert!(
+        col(values, "http://127.0.0.1:9480/dashboard") < sent_label,
+        "{out}"
+    );
     assert!(
         between(values, sent_label, agents_label).contains("37"),
         "{out}"
@@ -443,6 +445,32 @@ fn only_terminal_palette_colors_are_used() {
     }
 }
 
+/// The banner's bottom border carries no text: the dashboard URL lives in the
+/// DASHBOARD tile and the data folder is not shown at all.
+#[test]
+fn banner_bottom_border_shows_neither_the_dashboard_url_nor_the_data_folder() {
+    let mut dash = dashboard();
+    let big = rendered(&mut dash, 110, 36);
+    let small = rendered(&mut dash, 100, 30);
+    for out in [big, small] {
+        assert!(!out.contains("Dashboard:"), "{out}");
+        assert!(!out.contains("/tmp/mentischat"), "{out}");
+        let tile_top = out
+            .lines()
+            .position(|l| l.contains("DASHBOARD"))
+            .expect("DASHBOARD tile");
+        let border = out
+            .lines()
+            .take(tile_top)
+            .last()
+            .expect("banner bottom border");
+        assert!(
+            border.chars().all(|c| matches!(c, '╰' | '╯' | '─' | ' ')),
+            "banner bottom border has text: {border:?}"
+        );
+    }
+}
+
 #[test]
 fn panels_are_dark_gray_and_the_focused_one_is_bold_yellow() {
     let mut dash = sample();
@@ -452,7 +480,7 @@ fn panels_are_dark_gray_and_the_focused_one_is_bold_yellow() {
         buf[(0, y)].clone()
     };
     for title in [
-        "╭ LISTEN",
+        "╭ DASHBOARD",
         "╭ MESSAGES SENT",
         "╭ Logs",
         "╭ Registered agents",
@@ -764,7 +792,6 @@ async fn env_panel_edits_live_and_triggers_restart_on_pending_change() {
         Info {
             version: "9.9.9".into(),
             url: "http://127.0.0.1:9480".into(),
-            data_path: dir.path().display().to_string(),
         },
         cfg.clone(),
     );
@@ -818,7 +845,6 @@ fn env_editor_handles_cancel_masking_reset_errors_and_backtab() {
         Info {
             version: "9.9.9".into(),
             url: "http://127.0.0.1:9480".into(),
-            data_path: "/tmp/mentischat".into(),
         },
         cfg.clone(),
     );
@@ -942,8 +968,8 @@ fn clicking_a_log_entry_opens_full_popup_that_closes_cleanly() {
     rendered(&mut dash, 20, 6);
 }
 
-/// Clicking the Dashboard URL, Listen URL, Data folder, environment variable
-/// names/values, or an open log entry (`[Copy]` or body) auto-selects the
+/// Clicking the DASHBOARD tile, environment variable names/values, or an open
+/// log entry (`[Copy]` or body) auto-selects the
 /// clicked item, sends its value to the clipboard sink, and shows a centered
 /// bottom toast notification. Secret PIN values are never copied.
 #[test]
@@ -963,7 +989,6 @@ fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
         Info {
             version: "9.9.9".into(),
             url: "http://127.0.0.1:9480".into(),
-            data_path: "/tmp/mentischat".into(),
         },
         cfg,
     )
@@ -979,7 +1004,7 @@ fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
 
     let buf = painted(&mut dash, 120, 40);
 
-    // 1. Click Dashboard URL on banner bottom-left.
+    // 1. Click the DASHBOARD tile.
     let (dx, dy) = find(&buf, "http://127.0.0.1:9480/dashboard");
     dash.on_mouse(MouseEventKind::Down(MouseButton::Left), dx, dy);
     assert_eq!(
@@ -989,7 +1014,7 @@ fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
     let after_dash = painted(&mut dash, 120, 40);
     assert!(
         after_dash[(dx, dy)].modifier.contains(Modifier::REVERSED),
-        "clicked Dashboard URL auto-selects"
+        "clicked DASHBOARD tile auto-selects"
     );
     let toast_row = row_text(&after_dash, 38);
     assert!(
@@ -1007,30 +1032,15 @@ fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
         }
     }
 
-    // 2. Click Listen URL tile.
-    let (lx, ly) = find(&buf, "● http://127.0.0.1:9480");
-    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), lx + 2, ly);
+    // 2. A click on the tile's blank space beside the URL also copies it.
+    let (tile_x, _) = find(&buf, "╭ DASHBOARD");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), tile_x + 1, dy);
     assert_eq!(
         dash.last_copied(),
-        Some(("Listen URL", "http://127.0.0.1:9480"))
-    );
-    let after_listen = rendered(&mut dash, 120, 40);
-    assert!(
-        after_listen.contains("Listen URL copied to clipboard"),
-        "{after_listen}"
+        Some(("Dashboard URL", "http://127.0.0.1:9480/dashboard"))
     );
 
-    // 3. Click Data folder on banner bottom-right.
-    let (px, py) = find(&buf, "/tmp/mentischat");
-    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), px, py);
-    assert_eq!(dash.last_copied(), Some(("Data folder", "/tmp/mentischat")));
-    let after_path = rendered(&mut dash, 120, 40);
-    assert!(
-        after_path.contains("Data folder copied to clipboard"),
-        "{after_path}"
-    );
-
-    // 4. Open Env panel and click a variable name, then its value column.
+    // 3. Open Env panel and click a variable name, then its value column.
     dash.on_key(KeyCode::Char('e'), KeyModifiers::NONE);
     let env_buf = painted(&mut dash, 120, 46);
     let (vx, vy) = find(&env_buf, "MENTISCHAT_READ_TTL");
@@ -1065,7 +1075,7 @@ fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
         "secret PIN must never be copied"
     );
 
-    // 5. Close Env, open log entry popup, copy via [Copy] button and via body click, then close via [×].
+    // 4. Close Env, open log entry popup, copy via [Copy] button and via body click, then close via [×].
     dash.on_key(KeyCode::Char('e'), KeyModifiers::NONE);
     dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
     assert!(dash.log_popup_open());
@@ -1179,6 +1189,72 @@ fn sample_room_messages() -> Vec<OperatorRoomMessage> {
             encrypted: false,
         },
     ]
+}
+
+/// A room message that is unsigned, unverified or end-to-end encrypted says so
+/// in the list and in its full view, and the agent table shows an agent last
+/// seen hours or days ago and a model or harness known by name or version
+/// alone.
+#[test]
+fn room_messages_and_agent_rows_flag_what_they_hold() {
+    let message = |id, signed, verified, encrypted| OperatorRoomMessage {
+        id,
+        from: format!("Sender{id}"),
+        created_at: "2026-12-08T15:10:00.000Z".into(),
+        text: Some(format!("body number {id}")),
+        signed,
+        verified,
+        encrypted,
+    };
+    let mut dash = dashboard();
+    dash.update(
+        vec![],
+        overview(
+            3,
+            vec![
+                AgentOverview {
+                    model_name: Some("claude".into()),
+                    harness_version: Some("2.1.0".into()),
+                    ..agent("hourly", 7200, 0)
+                },
+                AgentOverview {
+                    model_version: Some("5.5".into()),
+                    harness_name: Some("codex".into()),
+                    ..agent("daily", 3 * 86_400, 0)
+                },
+            ],
+        ),
+    );
+    let table = rendered(&mut dash, 140, 34);
+    for expected in ["2h ago", "3d ago", "claude", "2.1.0", "5.5", "codex"] {
+        assert!(table.contains(expected), "{expected}: {table}");
+    }
+
+    dash.update_rooms(sample_rooms(), None);
+    dash.set_main_tab(MainTab::Rooms);
+    dash.update_rooms(
+        sample_rooms(),
+        Some((
+            "lobby".into(),
+            vec![
+                message(1, false, false, false),
+                message(2, true, false, false),
+                message(3, true, true, true),
+            ],
+        )),
+    );
+    let list = rendered(&mut dash, 140, 34);
+    assert!(list.contains("[unsigned] body number 1"), "{list}");
+    assert!(list.contains("[unverified] body number 2"), "{list}");
+    assert!(list.contains("<end-to-end encrypted>"), "{list}");
+
+    // Enter on the newest message opens it in full, with the same flags.
+    let none = KeyModifiers::NONE;
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::Enter, none);
+    let popup = rendered(&mut dash, 140, 34);
+    assert!(popup.contains("<end-to-end encrypted>"), "{popup}");
 }
 
 /// The top main panel offers clickable `Logs | Rooms` tabs; clicking `Rooms`
@@ -2205,7 +2281,6 @@ fn tui_env_persist_space_toggle_and_bidi_sanitization() {
         Info {
             version: "9.9.9".into(),
             url: "http://127.0.0.1:9480".into(),
-            data_path: "/tmp/\u{202E}evil\u{2066}path".into(),
         },
         cfg.clone(),
     );
@@ -2226,7 +2301,12 @@ fn tui_env_persist_space_toggle_and_bidi_sanitization() {
     assert_eq!(cfg.entry(EnvKey::Persist).effective, "1");
 
     // Bidi override/isolate characters must be stripped from rendered output.
+    let mut logs = LogBuffer::new();
+    writeln!(logs, " INFO path /tmp/\u{202E}evil\u{2066}path").unwrap();
+    dash.update(logs.lines(), Overview::default());
+    dash.on_key(KeyCode::Char('e'), none);
     let out = rendered(&mut dash, 120, 34);
+    assert!(out.contains("/tmp/?evil?path"), "{out}");
     assert!(!out.contains('\u{202E}'), "RLO leaked into TUI: {out}");
     assert!(!out.contains('\u{2066}'), "LRI leaked into TUI: {out}");
 }
@@ -2739,7 +2819,6 @@ async fn tui_covers_empty_stats_header_clicks_env_reset_and_public_room_non_memb
         Info {
             version: "9.9.9".into(),
             url: "http://127.0.0.1:9480".into(),
-            data_path: "/tmp/mentischat".into(),
         },
         cfg.clone(),
     );

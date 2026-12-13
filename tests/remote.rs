@@ -1006,3 +1006,51 @@ fn a_server_url_is_checked_before_anything_is_sent() {
     let missing = Daemon::remote("https://x.example", Some(std::path::Path::new("/no/ca")));
     assert!(missing.is_err());
 }
+
+/// Any signed agent reads the roster and takes a key package, a read of rooms
+/// must name its agent, and a registration over MCP counts against the same
+/// per-address limit as one over REST.
+#[tokio::test]
+async fn any_signed_agent_reads_the_roster_and_mcp_registrations_are_limited() {
+    let s = server();
+    let alice = Keypair::from_seed([1; 32]);
+    enroll(&s, "alice", &alice).await;
+    let ts = now_ms();
+
+    let (status, v) = send(&s, call("GET", "/agents")).await;
+    assert_eq!(status, 401, "{v}");
+    let (status, v) = send(&s, call("GET", "/agents").signed("alice", &alice, ts, 1)).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["agents"].is_array(), "{v}");
+    let (status, v) = send(
+        &s,
+        call("POST", "/agents/alice/keypackages/take").signed("alice", &alice, ts, 2),
+    )
+    .await;
+    assert_ne!(status, 401, "{v}");
+
+    let (status, v) = send(&s, call("GET", "/rooms").signed("alice", &alice, ts, 3)).await;
+    assert_eq!(
+        (status, v["reason"].as_str()),
+        (403, Some("agent is required")),
+        "{v}"
+    );
+
+    let mut limited = None;
+    for i in 0..40 {
+        let register = rpc(
+            "tools/call",
+            json!({ "name": "register", "arguments": { "agent": format!("mcp{i}") } }),
+        );
+        let (status, _) = send(
+            &s,
+            call("POST", "/mcp").body(register).from("198.51.100.30"),
+        )
+        .await;
+        if status == 429 {
+            limited = Some(i);
+            break;
+        }
+    }
+    assert!(limited.is_some_and(|i| i >= 30), "{limited:?}");
+}

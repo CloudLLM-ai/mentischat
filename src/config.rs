@@ -172,7 +172,15 @@ pub enum EnvKey {
     /// How long a released name is held (`10m` default).
     #[serde(rename = "MENTISCHAT_NAME_HOLD")]
     NameHold,
-    /// Persist mailbox snapshot across clean stops (`0` or `1`).
+    /// Persist rooms, agents, retained mail and statistics across restarts
+    /// (`0` or `1`).
+    ///
+    /// On by default: state lives in `mentischat.db` (SQLite) in the data
+    /// directory and survives a restart. `0` runs ephemeral: nothing is
+    /// written to disk, a database left by an earlier persisted run is
+    /// deleted at startup, and mail and agents are cleared at shutdown. The
+    /// startup choice comes from the boot value; changing it while running
+    /// only decides whether shutdown keeps or wipes the state.
     #[serde(rename = "MENTISCHAT_PERSIST")]
     Persist,
     /// Loopback listen port (`9480` default).

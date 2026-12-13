@@ -1,12 +1,13 @@
 //! WebSocket client frames: `ws::parse_frame` against a reference reading of
 //! the documented grammar. Only `invalid_body` and `invalid_cursor` come
 //! back, and the frame's `ref` is echoed on every error that had an object
-//! to read it from.
+//! to read it from. An `ack` with a `ref` is answered with an `acked` frame
+//! that echoes the `ref` and the id.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use mentischat::errors::MailboxError;
-use mentischat::ws::{parse_frame, ClientFrame};
+use mentischat::ws::{acked_frame, parse_frame, ClientFrame};
 use serde_json::Value;
 
 fuzz_target!(|data: &[u8]| {
@@ -31,6 +32,12 @@ fuzz_target!(|data: &[u8]| {
                         _ => None,
                     };
                     assert_eq!(Some(up_to), expect, "upTo read as an id");
+                    if let Some(r) = &reference {
+                        let reply = acked_frame(up_to, r);
+                        assert_eq!(reply["type"], "acked");
+                        assert_eq!(&reply["ref"], r, "ref echoed on the reply");
+                        assert_eq!(reply["upTo"], up_to.to_string());
+                    }
                 }
                 ClientFrame::Send { reference, item } => {
                     assert_eq!(kind, Some("send"));

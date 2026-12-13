@@ -149,6 +149,64 @@ async fn an_ack_marks_it_read_and_it_is_not_delivered_again() {
     assert!(page.messages.is_empty(), "never redelivered");
 }
 
+/// An `ack` with a `ref` is answered with `acked` only after it has been
+/// applied: `history` already shows the mail as read when the reply arrives.
+/// An `ack` without a `ref` is not answered at all.
+#[tokio::test]
+async fn an_ack_with_a_ref_is_answered_once_the_mail_is_read() {
+    let s = server().await;
+    let mut ws = connect(&s, "b").await;
+    let id_of = |frame: &Value| -> u64 {
+        frame["messages"][0]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    s.bus
+        .send(&name("a"), &name("b"), "one".into())
+        .await
+        .unwrap();
+    let first = id_of(&next(&mut ws).await.unwrap());
+
+    say(&mut ws, json!({"type": "ack", "upTo": first, "ref": "r1"})).await;
+    let reply = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (
+            reply["type"].as_str(),
+            &reply["ref"],
+            reply["upTo"].as_str()
+        ),
+        (
+            Some("acked"),
+            &json!("r1"),
+            Some(first.to_string().as_str())
+        )
+    );
+    let sent = s.bus.history(&name("a"), None, None).await.unwrap();
+    assert!(
+        sent.messages[0].read_at.is_some(),
+        "read by the time acked arrives"
+    );
+
+    s.bus
+        .send(&name("a"), &name("b"), "two".into())
+        .await
+        .unwrap();
+    let second = id_of(&next(&mut ws).await.unwrap());
+    say(&mut ws, json!({"type": "ack", "upTo": second})).await;
+    say(
+        &mut ws,
+        json!({"type": "send", "ref": 1, "to": "a", "body": "barrier"}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut ws).await.unwrap()["type"],
+        "receipt",
+        "an ack with no ref gets no reply"
+    );
+}
+
 #[tokio::test]
 async fn unacknowledged_mail_comes_back_by_pull_and_by_a_new_stream() {
     let s = server().await;
@@ -839,4 +897,82 @@ async fn frames_are_read_between_pushes_while_mail_flows() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut again = connect(&s, "a").await;
     assert!(next(&mut again).await.is_some());
+}
+
+/// A signed frame acts only as the stream's own agent: naming another agent,
+/// or naming one that is not a string, is refused with the frame's `ref`, and
+/// the stream stays open.
+#[tokio::test]
+async fn signed_op_frames_cannot_act_as_another_agent() {
+    let s = server().await;
+    let mut ws = connect(&s, "a").await;
+    for agent in [json!("b"), json!(5)] {
+        say(
+            &mut ws,
+            json!({"type": "signed_op", "ref": 1, "agent": agent, "op": "join"}),
+        )
+        .await;
+        let refused = next(&mut ws).await.unwrap();
+        assert_eq!(
+            (refused["type"].as_str(), refused["error"].as_str()),
+            (Some("error"), Some("invalid_body")),
+            "{refused}"
+        );
+        assert_eq!(refused["ref"], 1);
+    }
+    say(
+        &mut ws,
+        json!({"type": "send", "ref": 2, "to": "b", "body": "still open"}),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await.unwrap()["type"], "receipt");
+}
+
+/// A `signed_ops` batch answers each refused item in its own slot, refuses an
+/// empty or oversized batch or a non-list `items` as a whole, and so does a
+/// `batch` whose `items` is not a list.
+#[tokio::test]
+async fn signed_ops_batches_report_each_refusal_and_refuse_bad_shapes() {
+    let s = server().await;
+    let mut ws = connect(&s, "a").await;
+
+    say(
+        &mut ws,
+        json!({"type": "signed_ops", "ref": "mixed", "items": [{"agent": "b"}, 3]}),
+    )
+    .await;
+    let mixed = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (mixed["type"].as_str(), &mixed["ref"]),
+        (Some("signed_ops"), &json!("mixed"))
+    );
+    let results = mixed["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results.iter().all(|r| r["error"] == "invalid_body"),
+        "{mixed}"
+    );
+
+    let oversized: Vec<Value> = (0..257).map(|_| json!({"op": "join"})).collect();
+    for (reference, items) in [
+        (json!(1), json!([])),
+        (json!(2), json!(oversized)),
+        (json!(3), json!("not a list")),
+    ] {
+        say(
+            &mut ws,
+            json!({"type": "signed_ops", "ref": reference, "items": items}),
+        )
+        .await;
+        let refused = next(&mut ws).await.unwrap();
+        assert_eq!(refused["error"], "invalid_body", "{refused}");
+        assert_eq!(refused["ref"], reference);
+    }
+
+    say(&mut ws, json!({"type": "batch", "ref": 4, "items": "x"})).await;
+    let refused = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (refused["error"].as_str(), &refused["ref"]),
+        (Some("invalid_body"), &json!(4))
+    );
 }

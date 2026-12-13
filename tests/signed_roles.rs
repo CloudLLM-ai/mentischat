@@ -733,3 +733,69 @@ fn the_journal_refuses_faked_admin_operations() {
     records.push(drop);
     assert_eq!(verify(records).unwrap_err(), "malformed drop record");
 }
+
+/// A run of signed sends in a batch fails as a whole, with the same error for
+/// each, when its sender is not registered, has no key, or is not in the room;
+/// a bad signature or an empty body fails that send alone.
+#[tokio::test]
+async fn a_batch_of_signed_sends_reports_why_each_one_failed() {
+    let (_d, bus) = fresh_bus("batch");
+    let (alice, bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    alice.enroll(&bus).await;
+    bob.enroll(&bus).await;
+    alice.op(&bus, "den", 1, create(true)).await.unwrap();
+
+    let send = |who: &Actor, room: &str, counter: u64, body: &str| {
+        let op = SignedOp::Send { body: body.into() };
+        SignedRequest {
+            agent: name(who.name),
+            room: common::room(room),
+            counter,
+            signature: who.keys.sign(&op.payload(room, who.name, counter)),
+            op,
+        }
+    };
+    let code = |r: &Result<SignedOutcome, MailboxError>| r.as_ref().err().map(|e| e.code());
+
+    // Not registered at all.
+    let ghost = Actor::new("ghost", 3);
+    let results = bus
+        .signed_ops(vec![
+            send(&ghost, "den", 1, "a"),
+            send(&ghost, "den", 2, "b"),
+        ])
+        .await;
+    assert_eq!(
+        results.iter().map(code).collect::<Vec<_>>(),
+        [Some("unregistered"), Some("unregistered")]
+    );
+
+    // Registered, but no key bound.
+    register(&bus, &["keyless"]).await;
+    let keyless = Actor::new("keyless", 4);
+    let results = bus.signed_ops(vec![send(&keyless, "den", 1, "a")]).await;
+    assert_eq!(code(&results[0]), Some("key_required"));
+
+    // Bound, but not in the room.
+    let results = bus
+        .signed_ops(vec![send(&bob, "den", 1, "a"), send(&bob, "den", 2, "b")])
+        .await;
+    assert_eq!(code(&results[0]), code(&results[1]));
+    assert!(results[0].is_err());
+
+    // One bad signature and one empty body among good sends.
+    let mut forged = send(&alice, "den", 4, "forged");
+    forged.signature = alice.keys.sign(b"something else");
+    let results = bus
+        .signed_ops(vec![
+            send(&alice, "den", 2, "first"),
+            forged,
+            send(&alice, "den", 3, " "),
+            send(&alice, "den", 5, "last"),
+        ])
+        .await;
+    assert!(results[0].is_ok(), "{:?}", results[0]);
+    assert_eq!(code(&results[1]), Some("invalid_signature"));
+    assert_eq!(code(&results[2]), Some("invalid_body"));
+    assert!(results[3].is_ok(), "{:?}", results[3]);
+}

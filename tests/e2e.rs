@@ -729,3 +729,59 @@ async fn an_honest_restart_is_not_a_rollback() {
     bob.sync("den").await.unwrap();
     bob.send("den", "still fine").await.unwrap();
 }
+
+/// A secure room's calls refuse joining a room already joined and naming a
+/// room the client holds no group for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secure_room_calls_refuse_a_second_join_and_an_unknown_room() {
+    use mentischat::client::ClientError;
+
+    let h = harness().await;
+    let (mut alice, mut bob, _carol) = trio(&h).await;
+    let usage = |e: ClientError| match e {
+        ClientError::Usage(text) => text,
+        other => panic!("expected a usage error, got {other:?}"),
+    };
+
+    alice.readd_member("den", "bob").await.unwrap();
+    let said = usage(bob.join_room("den").await.unwrap_err());
+    assert!(said.contains("already in secure room den"), "{said}");
+
+    let said = usage(bob.sync("nowhere").await.unwrap_err());
+    assert!(said.contains("no secure room nowhere"), "{said}");
+    assert!(bob.take_unread("nowhere").unwrap().is_empty());
+    // The rollback checks ask the daemon first, then the local groups.
+    for result in [
+        bob.check_rollback("nowhere").await,
+        bob.accept_rollback("nowhere").await,
+    ] {
+        match result.unwrap_err() {
+            ClientError::Usage(text) => assert!(text.contains("no secure room nowhere"), "{text}"),
+            ClientError::Daemon { code, .. } => assert_eq!(code, "room_not_found"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(bob.group_members("nowhere").is_err());
+    assert!(bob.unread_counts().contains_key("den"));
+}
+
+/// Only an admin of a signed room mints an invite for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_signed_rooms_admin_creates_invites() {
+    use mentischat::client::ClientError;
+
+    let h = harness().await;
+    let mut alice = h.client("alice").await;
+    let mut bob = h.client("bob").await;
+    alice
+        .create_signed_room("lobby", "a public room", true)
+        .await
+        .unwrap();
+    bob.join_signed("lobby").await.unwrap();
+    let refused = bob.create_invite("lobby", None, None).await.unwrap_err();
+    assert!(
+        matches!(&refused, ClientError::Usage(text) if text.contains("only an admin of lobby")),
+        "{refused:?}"
+    );
+    assert!(alice.create_invite("lobby", None, None).await.is_ok());
+}

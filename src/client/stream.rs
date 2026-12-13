@@ -29,6 +29,9 @@ use crate::signed::Envelope;
 
 /// Maximum time to wait for a single send receipt over an open `/ws` socket.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long [`ClientStream::ack_confirmed`] waits for the daemon's `acked`
+/// reply before it treats the daemon as one that does not send them.
+const ACK_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Micro-grace when draining an empty stream with `wait_ms == 0`, so a push
 /// already in flight across loopback (including under loaded CI) arrives
 /// before we report an empty inbox.
@@ -137,6 +140,8 @@ pub struct ClientStream {
     next_ref: u64,
     pending: VecDeque<Value>,
     skipped: u64,
+    agent: String,
+    ack_receipts: bool,
 }
 
 impl ClientStream {
@@ -181,10 +186,10 @@ impl ClientStream {
             .await
             .map_err(ws_handshake_error)?;
 
-        Ok(Self::from_socket(ws))
+        Ok(Self::from_socket(ws, agent))
     }
 
-    fn from_socket(ws: WebSocketStream<Transport>) -> Self {
+    fn from_socket(ws: WebSocketStream<Transport>, agent: &str) -> Self {
         let (mut sink, mut reader) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let (in_tx, in_rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -243,6 +248,8 @@ impl ClientStream {
             next_ref: 0,
             pending: VecDeque::new(),
             skipped: 0,
+            agent: agent.to_string(),
+            ack_receipts: true,
         }
     }
 
@@ -352,7 +359,20 @@ impl ClientStream {
     ///
     /// [`ClientError::Daemon`] when the daemon answers with an `error` frame,
     /// or [`ClientError::Transport`] if the socket closed or timed out.
-    pub async fn request(&mut self, mut frame: Value) -> Result<Value, ClientError> {
+    pub async fn request(&mut self, frame: Value) -> Result<Value, ClientError> {
+        match self.roundtrip(frame, RPC_TIMEOUT).await? {
+            Waited::Reply(reply) => reply_body(reply),
+            Waited::TimedOut => Err(ClientError::Transport("websocket request timed out".into())),
+        }
+    }
+
+    /// Send `frame` with a fresh `ref` and wait up to `timeout` for the reply
+    /// that carries it.
+    async fn roundtrip(
+        &mut self,
+        mut frame: Value,
+        timeout: Duration,
+    ) -> Result<Waited, ClientError> {
         self.next_ref = self.next_ref.saturating_add(1);
         let id = self.next_ref;
         if let Some(obj) = frame.as_object_mut() {
@@ -370,37 +390,14 @@ impl ClientStream {
             self.inflight.lock().await.remove(&id);
             return Err(ClientError::Transport("websocket stream closed".into()));
         }
-        let reply = match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => return Err(ClientError::Transport("websocket stream closed".into())),
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => Ok(Waited::Reply(reply)),
+            Ok(Err(_)) => Err(ClientError::Transport("websocket stream closed".into())),
             Err(_) => {
                 self.inflight.lock().await.remove(&id);
-                return Err(ClientError::Transport("websocket request timed out".into()));
+                Ok(Waited::TimedOut)
             }
-        };
-        if reply.get("type").and_then(Value::as_str) == Some("error") {
-            let code = reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let mut body = reply;
-            if let Some(obj) = body.as_object_mut() {
-                obj.remove("type");
-                obj.remove("ref");
-            }
-            return Err(ClientError::Daemon {
-                status: 400,
-                code,
-                body,
-            });
         }
-        let mut out = reply;
-        if let Some(obj) = out.as_object_mut() {
-            obj.remove("type");
-            obj.remove("ref");
-        }
-        Ok(out)
     }
 
     /// Acknowledge all pushed messages with id `<= up_to`.
@@ -412,6 +409,33 @@ impl ClientStream {
         self.outbound
             .send(json!({ "type": "ack", "upTo": up_to }).to_string())
             .map_err(|_| ClientError::Transport("websocket stream closed".into()))
+    }
+
+    /// Acknowledge all pushed messages with id `<= up_to` and wait until the
+    /// daemon has applied it, so the mail is read when this returns.
+    ///
+    /// The ack carries a `ref` and the daemon answers with `acked`. A daemon
+    /// that does not answer within two seconds is taken not to send them: the
+    /// first such timeout is logged once, and every later ack on this stream
+    /// is sent plain without waiting. A new stream starts waiting again.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Transport`] when the socket has closed, or
+    /// [`ClientError::Daemon`] when the daemon refuses the ack.
+    pub async fn ack_confirmed(&mut self, up_to: u64) -> Result<(), ClientError> {
+        if !self.ack_receipts {
+            return self.ack(up_to);
+        }
+        let frame = json!({ "type": "ack", "upTo": up_to });
+        match self.roundtrip(frame, ACK_RECEIPT_TIMEOUT).await? {
+            Waited::Reply(reply) => reply_body(reply).map(|_| ()),
+            Waited::TimedOut => {
+                self.ack_receipts = false;
+                tracing::warn!(agent = %self.agent, "ack receipt timeout; acks are sent without waiting");
+                Ok(())
+            }
+        }
     }
 
     /// Wait for the next raw [`StreamEvent`] pushed by the daemon.
@@ -524,6 +548,40 @@ impl ClientStream {
     }
 }
 
+/// What [`ClientStream::roundtrip`] found when it waited for a reply.
+enum Waited {
+    Reply(Value),
+    TimedOut,
+}
+
+/// A reply frame's body without its `type` and `ref`, or the daemon error it
+/// carries.
+fn reply_body(reply: Value) -> Result<Value, ClientError> {
+    if reply.get("type").and_then(Value::as_str) == Some("error") {
+        let code = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let mut body = reply;
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("type");
+            obj.remove("ref");
+        }
+        return Err(ClientError::Daemon {
+            status: 400,
+            code,
+            body,
+        });
+    }
+    let mut out = reply;
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("type");
+        obj.remove("ref");
+    }
+    Ok(out)
+}
+
 fn msg_id(msg: &Value) -> Option<u64> {
     msg.get("id")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
@@ -549,7 +607,7 @@ async fn route_frame(
                 }
             }
         }
-        Some("receipt") | Some("error") | Some("batch") | Some("signed_ops") => {
+        Some("receipt") | Some("error") | Some("batch") | Some("signed_ops") | Some("acked") => {
             if let Some(id) = val.get("ref").and_then(Value::as_u64) {
                 if let Some(tx) = inflight.lock().await.remove(&id) {
                     let _ = tx.send(val);

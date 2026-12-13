@@ -226,6 +226,51 @@ async fn the_pin_guards_the_page_and_the_api() {
     assert_eq!((r.status, r.location()), (303, "/dashboard"));
 }
 
+/// The dashboard, login and setup pages carry the MentisChat logo as inline
+/// markup (the same paths as `logo.svg`, hidden from screen readers) and no
+/// longer the speech-bubble emoji.
+#[tokio::test]
+async fn every_dashboard_page_shows_the_logo_instead_of_the_emoji() {
+    let logo = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dashboard_static/logo.svg"
+    ))
+    .unwrap();
+    let paths: Vec<&str> = logo
+        .split("<path ")
+        .skip(1)
+        .map(|p| p.split("/>").next().unwrap())
+        .collect();
+    assert!(paths.len() >= 2, "logo.svg has its paths");
+
+    let (_d, _bus, app) = app_with(Some("4242"));
+    let cookie = send(&app, login_form("4242")).await.cookie().unwrap();
+    let (_d2, _bus2, fresh) = app_with(None);
+    let pages = [
+        (
+            "dashboard",
+            send(&app, get("/dashboard", Some(&cookie))).await,
+        ),
+        ("login", send(&app, get("/dashboard/login", None)).await),
+        ("setup", send(&fresh, get("/dashboard/setup", None)).await),
+    ];
+    for (name, page) in pages {
+        assert_eq!(page.status, 200, "{name}");
+        assert!(page.body.contains("<svg"), "{name} has no logo");
+        assert!(
+            page.body.contains("aria-hidden=\"true\""),
+            "{name} logo is not hidden from screen readers"
+        );
+        assert!(
+            !page.body.contains('\u{1F4AC}'),
+            "{name} still has the emoji"
+        );
+        for path in &paths {
+            assert!(page.body.contains(path), "{name} lacks a logo path");
+        }
+    }
+}
+
 /// Logging out ends the session on the server, not only in the browser.
 #[tokio::test]
 async fn logout_ends_the_session() {
@@ -259,6 +304,73 @@ async fn wrong_pins_are_limited() {
     assert_eq!(r.status, 429);
     let wait: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(wait > 0);
+}
+
+/// Wrong PINs sent to the change-PIN route count against the same limit as
+/// wrong logins, and the refusal says how long to wait.
+#[tokio::test]
+async fn wrong_current_pins_on_the_pin_change_route_are_limited() {
+    let (_d, _bus, app) = app_with(None);
+    let cookie = send(&app, setup_form("hunter22", "hunter22"))
+        .await
+        .cookie()
+        .unwrap();
+    let change = |current: &str| {
+        post_json(
+            "/dashboard/api/pin",
+            Some(&cookie),
+            json!({ "current": current, "new": "fresh-pin" }),
+            Some(ORIGIN),
+            true,
+        )
+    };
+    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
+        assert_eq!(send(&app, change("wrong-pin")).await.status, 403);
+    }
+    let r = send(&app, change("hunter22")).await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (429, json!("rate_limited"))
+    );
+    assert!(
+        r.headers["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+}
+
+/// Failed logins from an IPv6 client are counted against it alone: an IPv4
+/// client is not limited by them.
+#[tokio::test]
+async fn failed_logins_from_an_ipv6_client_do_not_limit_an_ipv4_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(&dir.path().join("dash")).unwrap());
+    let app = mentischat::build_router_with(
+        bus.clone(),
+        DashboardConfig {
+            pin: Some("4242".into()),
+            dir: Some(dir.path().join("dash")),
+            operator: None,
+            secure_cookies: false,
+            ..Default::default()
+        },
+    );
+    let login_from = |peer: &str, pin: &str| {
+        let mut req = login_form(pin);
+        let peer: std::net::IpAddr = peer.parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::new(peer, 40000)));
+        send(&app, req)
+    };
+    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
+        assert_eq!(login_from("::1", "0000").await.status, 303);
+    }
+    assert_eq!(login_from("::1", "4242").await.status, 429);
+    // Another IPv4 client is not affected.
+    assert_eq!(login_from("127.0.0.1", "4242").await.status, 303);
 }
 
 /// Posts must come from the dashboard's own page: the right `Origin` (or
@@ -1277,6 +1389,30 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     assert_eq!(
         (r.status, r.json()["error"].clone()),
         (403, json!("not_an_admin")),
+        "{}",
+        r.body
+    );
+}
+
+/// An invite bound to an agent needs that agent's key: a registered agent
+/// with none is refused with `key_required`.
+#[tokio::test]
+async fn an_invite_for_an_agent_without_a_key_is_refused() {
+    let (_d, bus, app) = app_with(Some("4242"));
+    let cookie = login(&app).await;
+    let r = act(&app, &cookie, "/rooms", json!({ "room": "vault" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    bus.register(&common::name("Keyless")).await.unwrap();
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/vault/invites",
+        json!({ "for": "Keyless" }),
+    )
+    .await;
+    assert_eq!(
+        (r.json()["error"].as_str(), r.status >= 400),
+        (Some("key_required"), true),
         "{}",
         r.body
     );

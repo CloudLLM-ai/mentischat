@@ -80,6 +80,32 @@ impl Harness {
         reply
     }
 
+    /// `check_inbox` until a message whose body is `body` has been read, or
+    /// five seconds pass; the page that held it, or the last page.
+    ///
+    /// A message sent to an agent whose stream is being re-opened can reach
+    /// its proxy after a short `wait_ms` has run out.
+    async fn inbox_until(&mut self, agent: &str, body: &str) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (err, page) = self
+                .tool(
+                    "check_inbox",
+                    json!({ "agent": agent, "limit": 8, "wait_ms": 100 }),
+                )
+                .await;
+            assert!(!err, "{page}");
+            let found = page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["body"] == body);
+            if found || std::time::Instant::now() >= deadline {
+                return page;
+            }
+        }
+    }
+
     /// A tool call: `(is_error, parsed JSON text)`.
     async fn tool(&mut self, name: &str, args: Value) -> (bool, Value) {
         let reply = self
@@ -2461,13 +2487,15 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         )
         .await;
     assert!(!err, "{v}");
-    let (err, v) = bob
-        .tool(
-            "check_inbox",
-            json!({ "agent": "bob", "limit": 8, "wait_ms": 50 }),
-        )
-        .await;
-    assert!(!err, "{v}");
+    let inbox = bob.inbox_until("bob", "dm for history").await;
+    assert!(
+        inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["body"] == "dm for history"),
+        "{inbox}"
+    );
     let (err, v) = alice
         .tool("leave_room", json!({ "agent": "alice", "room": "tiny" }))
         .await;
@@ -2485,7 +2513,7 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         "{room_hist}"
     );
     let (err, dm_hist) = bob
-        .tool("history", json!({ "agent": "bob", "peer": "alice" }))
+        .tool("history", json!({ "agent": "bob", "with": "alice" }))
         .await;
     assert!(!err, "{dm_hist}");
     assert!(
@@ -2532,10 +2560,8 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         .await;
     assert!(!err, "{inbox}");
     assert_eq!(inbox["messages"][0]["verified"], false, "{inbox}");
-    // Let the /ws ack frame reach the bus before querying read history.
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     let (err, h) = carol
-        .tool("history", json!({ "agent": "carol", "peer": "raw" }))
+        .tool("history", json!({ "agent": "carol", "with": "raw" }))
         .await;
     assert!(!err, "{h}");
     assert_eq!(h["messages"][0]["verified"], false, "{h}");

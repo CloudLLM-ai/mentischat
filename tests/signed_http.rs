@@ -600,3 +600,66 @@ async fn an_array_of_signed_ops_is_applied_in_order_and_fails_one_by_one() {
         assert_eq!((s, v["error"].as_str()), (400, Some("invalid_body")));
     }
 }
+
+/// Each signed op names its own fields, and one that does not parse is a
+/// client error before any signature is looked at: a bad token, invite id,
+/// key or welcome (not hex), a description that is not text, or a `public`
+/// that is not a boolean.
+#[tokio::test]
+async fn signed_op_fields_that_do_not_parse_are_client_errors() {
+    let (_d, app) = app();
+    let ak = Keypair::from_seed([1; 32]);
+    enroll(&app, "alice", &ak).await;
+    let signed = |op: &str, extra: Value| {
+        let mut body = json!({
+            "op": op, "agent": "alice", "room": "ops",
+            "counter": 1, "signature": ak.sign(b"anything").to_hex(),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+    let key = Keypair::from_seed([2; 32]).public().to_hex();
+    for (op, extra, expected) in [
+        ("redeem", json!({ "token": "not a token" }), "invalid_body"),
+        ("revoke_invite", json!({ "id": "zz" }), "invalid_body"),
+        ("create", json!({ "description": 5 }), "invalid_description"),
+        ("create", json!({ "public": "yes" }), "invalid_body"),
+        (
+            "invite",
+            json!({ "invitee": "bob", "invitee_key": "zz" }),
+            "invalid_key",
+        ),
+        (
+            "ban",
+            json!({ "target": "bob", "target_key": "zz" }),
+            "invalid_key",
+        ),
+        (
+            "welcome",
+            json!({ "target": "bob", "welcome": "zz" }),
+            "invalid_body",
+        ),
+        ("send", json!({ "body": 5 }), "invalid_body"),
+    ] {
+        let (status, v) = call(&app, "POST", "/signed/ops", Some(signed(op, extra))).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some(expected)),
+            "{op}: {v}"
+        );
+    }
+    // A key that parses but is not alice's fails on the signature, not the shape.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/signed/ops",
+        Some(signed(
+            "invite",
+            json!({ "invitee": "bob", "invitee_key": key }),
+        )),
+    )
+    .await;
+    assert_ne!(status, 400);
+}

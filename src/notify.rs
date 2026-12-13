@@ -33,9 +33,9 @@
 //!   mail waits there until the agent next calls a tool). Exact.
 //! - `from`: up to [`MAX_DIGEST_NAMES`](crate::bus::MAX_DIGEST_NAMES)
 //!   distinct senders (direct mail first, then room mail).
-//! - `rooms`: up to that many rooms with unread mail, as the rooms were
+//! - `rooms`: up to that many rooms with waiting mail, as the rooms were
 //!   created. Empty when everything is direct mail.
-//! - `newest`: the id of the newest unread message, a decimal string like
+//! - `newest`: the id of the newest waiting message, a decimal string like
 //!   every message id.
 //!
 //! Liveness uses WebSocket ping and pong control frames (the server pings

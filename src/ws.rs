@@ -18,14 +18,19 @@
 //!   leased, not read, until acknowledged (see [`crate::bus`] streams).
 //! - `{"type":"skipped","count":N}`: room messages pushed out of a full room
 //!   before they could be delivered.
+//! - `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that
+//!   carried a `ref`, sent after the acknowledgement has been applied, so the
+//!   messages up to `ID` are read (`history` shows them) when it arrives. An
+//!   `ack` without a `ref` gets no reply; one that fails gets an `error`
+//!   frame, with its `ref` if it had one.
 //! - `{"type":"receipt","ref":..,...}` and `{"type":"error","ref":..,"error":..}`:
 //!   the reply to a `send`, with the `send_message` receipt or the contract
 //!   error. `{"type":"batch","ref":..,"results":[...]}`: the replies to a
 //!   `batch`, one per item in order.
 //!
 //! Client to server:
-//! - `{"type":"ack","upTo":ID}`: everything pushed with an id up to `ID` is
-//!   now read. Cumulative. At most 1000 messages / 4 MiB are in flight; pushing
+//! - `{"type":"ack","upTo":ID,"ref"?:..}`: everything pushed with an id up to
+//!   `ID` is now read. Cumulative. At most 1000 messages / 4 MiB are in flight; pushing
 //!   pauses until acks free the window.
 //! - `{"type":"send","ref":..,"to":NAME|"room":NAME,"body":TEXT,"counter"?:N,"signature"?:HEX}`:
 //!   like `POST /messages`, from this stream's agent (a `from` is ignored).
@@ -299,6 +304,17 @@ async fn send_push(socket: &mut WebSocket, push: PushFrame) -> Result<(), ()> {
     Ok(())
 }
 
+/// `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that carried
+/// a `ref`, sent once the acknowledgement has been applied. `upTo` is the id
+/// acknowledged, as a string like every other message id on the wire.
+pub fn acked_frame(up_to: u64, reference: &Value) -> Value {
+    typed(
+        "acked",
+        json!({ "upTo": up_to.to_string() }),
+        Some(reference),
+    )
+}
+
 /// An `error` frame for `e`, carrying the request's `ref` if it had one.
 fn error_frame(e: &MailboxError, reference: Option<&Value>) -> Value {
     typed("error", e.to_json(), reference)
@@ -324,7 +340,7 @@ pub enum ClientFrame {
     Ack {
         /// The highest message id acknowledged.
         up_to: u64,
-        /// The frame's `ref`, echoed on an error.
+        /// The frame's `ref`, echoed on the `acked` reply or on an error.
         reference: Option<Value>,
     },
     /// `{"type":"send","to"|"room":..,"body":..}`: one send from this
@@ -421,10 +437,10 @@ pub fn parse_frame(text: &str) -> Result<ClientFrame, FrameError> {
 async fn reply_to(bus: &Bus, session: &StreamSession, text: &str) -> Option<Value> {
     match parse_frame(text) {
         Err(e) => Some(error_frame(&e.error, e.reference.as_ref())),
-        Ok(ClientFrame::Ack { up_to, reference }) => bus
-            .stream_ack(session, up_to)
-            .err()
-            .map(|e| error_frame(&e, reference.as_ref())),
+        Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack(session, up_to) {
+            Ok(_) => reference.map(|r| acked_frame(up_to, &r)),
+            Err(e) => Some(error_frame(&e, reference.as_ref())),
+        },
         Ok(ClientFrame::Send { reference, item }) => {
             Some(send_one(bus, session, &item, reference.as_ref()).await)
         }

@@ -30,9 +30,10 @@ impl Gateway {
         }
         let result = match tool {
             "register" => self.register(args.clone()).await,
-            // These two take no acting agent: they are the daemon's public
-            // listings, forwarded as an unbound proxy forwards them.
-            "list_agents" | "list_rooms" => forward(self.home.daemon(), tool, &args).await,
+            // The one tool that takes no acting agent: the daemon's public
+            // roster, forwarded as an unbound proxy forwards it. (`list_rooms`
+            // shows an agent the private rooms it may see, so it acts as one.)
+            "list_agents" => forward(self.home.daemon(), tool, &args).await,
             _ => self.act(tool, &args).await,
         };
         self.with_hint(result, acting_name(&args))
@@ -170,7 +171,13 @@ impl Gateway {
     /// The refusal for a new name when the folder already holds the most
     /// names allowed, listing the names so the agent can use one.
     fn name_limit(&self, name: &str) -> Option<Value> {
-        let held = self.held();
+        // The name being registered may already show in the list, as an
+        // entry that is mid-bind: it does not count against itself.
+        let held: Vec<String> = self
+            .held()
+            .into_iter()
+            .filter(|n| !n.eq_ignore_ascii_case(name))
+            .collect();
         if has_identity(self.home.dir(), name) || held.len() < self.max_names {
             return None;
         }

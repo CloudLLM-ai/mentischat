@@ -993,3 +993,41 @@ async fn a_deregistered_name_is_bound_afresh_on_next_use() {
         .iter()
         .any(|a| a["name"] == "Vega"));
 }
+
+/// A caller that hangs up while a `check_inbox` waits does not lose the mail
+/// that arrives meanwhile: the call finishes without its caller, and what it
+/// pulled is held for the name's next `check_inbox`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_pulled_for_a_caller_that_hung_up_is_delivered_next_call() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let request = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "check_inbox",
+                    "arguments": { "agent": "Vega", "wait_ms": 5000 } } });
+    let hung_up = gw
+        .http
+        .post(gw.url())
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(request.to_string())
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(hung_up.is_err(), "the caller gives up first");
+    let (err, receipt) = local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "while you were gone" }),
+        )
+        .await;
+    assert!(!err, "{receipt}");
+    // Time for the orphaned call to pull the mail and find nobody to hand it to.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (err, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+        .await;
+    assert!(!err, "{page}");
+    assert_eq!(page["messages"][0]["body"], "while you were gone", "{page}");
+    assert_eq!(page["messages"][0]["verified"], true);
+}

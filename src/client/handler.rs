@@ -62,9 +62,21 @@ pub(super) struct Bound {
     stream: Option<ClientStream>,
     /// Cached room/agent public keys for zero-HTTP signature verification.
     keys: StreamKeyCache,
+    /// A `check_inbox` page whose caller hung up before it arrived; the next
+    /// `check_inbox` as this agent returns its messages first.
+    parked: Option<Value>,
 }
 
 impl Bound {
+    /// Hold `page` (a finished `check_inbox` page nobody received) for the
+    /// next `check_inbox`; pages parked twice are joined, oldest first.
+    pub(super) fn park_page(&mut self, page: Value) {
+        self.parked = Some(match self.parked.take() {
+            Some(earlier) => join_pages(earlier, page),
+            None => page,
+        });
+    }
+
     /// Ensure a live `/ws` stream is open for this bound agent.
     async fn ensure_stream_connected(&mut self) -> Result<(), ClientError> {
         let alive = self.stream.as_ref().is_some_and(ClientStream::is_alive);
@@ -137,6 +149,7 @@ impl Session {
             claim: None,
             stream: None,
             keys: StreamKeyCache::default(),
+            parked: None,
         }))
     }
 
@@ -314,6 +327,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         claim,
         stream: None,
         keys: StreamKeyCache::default(),
+        parked: None,
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
@@ -1154,14 +1168,44 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
             }
         },
     };
-    match pull_from_stream(bound, policy, limit, Duration::from_millis(wait_ms)).await {
-        Ok(page) => tool_result(&page, false),
+    // Mail parked for a caller that hung up goes first, and with it in hand
+    // there is no reason to wait for more.
+    let parked = bound.parked.take();
+    let wait = if parked.is_some() {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(wait_ms)
+    };
+    match pull_from_stream(bound, policy, limit, wait).await {
+        Ok(page) => tool_result(
+            &match parked {
+                Some(earlier) => join_pages(earlier, page),
+                None => page,
+            },
+            false,
+        ),
+        Err(e) if parked.is_some() => {
+            // The pull failed: still hand over what was held.
+            tracing::warn!(error = %e, "pull failed; returning the mail held for this agent");
+            let page = parked.unwrap_or(Value::Null);
+            tool_result(&page, false)
+        }
         Err(ClientError::Daemon { .. } | ClientError::Transport(_)) => {
             bound.stream = None;
             check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await
         }
         Err(e) => failure(&e),
     }
+}
+
+/// Two `check_inbox` pages as one: `earlier`'s messages first, `later`'s
+/// counters and extras otherwise.
+fn join_pages(earlier: Value, later: Value) -> Value {
+    let mut page = later;
+    let mut messages = earlier["messages"].as_array().cloned().unwrap_or_default();
+    messages.extend(page["messages"].as_array().cloned().unwrap_or_default());
+    page["messages"] = json!(messages);
+    page
 }
 
 /// HTTP fallback for `check_inbox` (foreign agent, invalid parameters, or

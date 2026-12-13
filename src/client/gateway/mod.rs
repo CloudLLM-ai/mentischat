@@ -252,7 +252,7 @@ async fn mcp(
 }
 
 async fn answer(
-    gateway: &Gateway,
+    gateway: &Arc<Gateway>,
     method: &Method,
     headers: &HeaderMap,
     body: Body,
@@ -306,7 +306,7 @@ async fn answer(
 }
 
 async fn dispatch(
-    gateway: &Gateway,
+    gateway: &Arc<Gateway>,
     user_agent: Option<&str>,
     request: Request,
     line: &mut Line,
@@ -329,7 +329,7 @@ async fn dispatch(
                 Some(call) => {
                     line.tool = Some(call.tool.to_string());
                     line.agent = acting_name(call.args).map(str::to_string);
-                    let result = gateway.call(call.tool, call.args, user_agent).await;
+                    let result = call_detached(gateway, call.tool, call.args, user_agent).await;
                     rpc_result(id, result)
                 }
                 None => rpc_error(id, -32602, "tools/call needs params.name"),
@@ -339,6 +339,37 @@ async fn dispatch(
         };
     line.note_outcome(&reply);
     json_reply(StatusCode::OK, &reply)
+}
+
+/// Run a tool call to the end even if its HTTP request is dropped.
+///
+/// A caller that hangs up (a timeout, a closed tab) makes the server drop the
+/// request's future. A `check_inbox` dropped between pulling mail off the
+/// stream and acknowledging it would lose that mail, so the call runs in its
+/// own task and the request only waits for its answer. When nobody is left
+/// to take the answer, [`Gateway::park_undelivered`] keeps it for the name's
+/// next `check_inbox`.
+async fn call_detached(
+    gateway: &Arc<Gateway>,
+    tool: &str,
+    args: &Value,
+    user_agent: Option<&str>,
+) -> Value {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let (gateway, tool, args) = (gateway.clone(), tool.to_string(), args.clone());
+    let user_agent = user_agent.map(str::to_string);
+    tokio::spawn(async move {
+        let result = gateway.call(&tool, &args, user_agent.as_deref()).await;
+        if let Err(result) = reply.send(result) {
+            gateway.park_undelivered(&tool, &args, &result).await;
+        }
+    });
+    answer.await.unwrap_or_else(|_| {
+        super::handler::tool_result(
+            &json!({ "error": "internal", "message": "the call did not finish" }),
+            true,
+        )
+    })
 }
 
 /// The `initialize` reply. The gateway keeps no session, so it issues no

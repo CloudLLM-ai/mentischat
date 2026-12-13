@@ -39,6 +39,28 @@ impl Gateway {
         self.with_hint(result, acting_name(&args))
     }
 
+    /// Keep the page a `check_inbox` produced for a caller that hung up, so
+    /// the name's next `check_inbox` hands it over. Anything but a successful
+    /// `check_inbox` has nothing to keep.
+    pub(super) async fn park_undelivered(&self, tool: &str, args: &Value, result: &Value) {
+        if tool != "check_inbox" || result["isError"] == true {
+            return;
+        }
+        let page = result["content"][0]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok());
+        let (Some(page), Some(name)) = (page, acting_name(args)) else {
+            return;
+        };
+        let Some(entry) = self.names.get(name) else {
+            return;
+        };
+        let mut slot = entry.slot.lock().await;
+        if let Slot::Bound(bound) = &mut *slot {
+            bound.park_page(page);
+        }
+    }
+
     /// `register`: bind the name (or refresh a bound one), as the proxy does
     /// for a harness, after setting the fields the caller may not choose.
     async fn register(&self, mut args: Value, user_agent: Option<&str>) -> Value {

@@ -3,6 +3,8 @@
 //! about.
 #![allow(dead_code)]
 
+#[cfg(feature = "e2e")]
+pub mod access;
 pub mod process;
 
 use std::sync::atomic::{AtomicU64, Ordering};

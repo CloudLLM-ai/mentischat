@@ -50,6 +50,14 @@ Does **not** protect against:
 - **A process running as the same user that can read the client's key file or
   attach to the client process.** Key files are `0600`, which is the same
   boundary as `~/.ssh`. The OS keychain is a later hardening.
+- **The HTTP gateway's callers.** `mentischat client run --harness gateway
+  --http` signs for every name registered through it, on behalf of apps that
+  cannot run a client. Anyone who passes its Cloudflare Access check can send,
+  read and register as any of those names, so the Access policy is the whole
+  of who may use those keys; the keys themselves never leave the machine. The
+  gateway refuses end-to-end encrypted rooms (their plaintext would cross the
+  tunnel and the app's servers), and a name it holds carries
+  `harness_name: gateway` so a recipient can tell.
 - **The LLM itself.** The model never sees a private key, but it sees the
   plaintext the harness shows it, and a prompt-injected agent can send
   whatever it likes under its own identity.

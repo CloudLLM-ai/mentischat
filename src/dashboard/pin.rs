@@ -185,3 +185,92 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     f.sync_all()?;
     fs::rename(&tmp, path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mc-pin-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn debug_never_shows_the_pin() {
+        let pin = Pin::load(Some("hunter2hunter2".into()), None);
+        let shown = format!("{pin:?}");
+        assert_eq!(shown, "Pin(Env)");
+        assert!(!shown.contains("hunter2"));
+    }
+
+    #[test]
+    fn env_pin_matches_and_cannot_be_changed() {
+        let mut pin = Pin::load(Some("secret-pin".into()), None);
+        assert_eq!(pin.source(), PinSource::Env);
+        assert!(pin.matches("secret-pin"));
+        assert!(!pin.matches("secret-pio"));
+        assert_eq!(pin.set("another-pin"), Err(PinRefused::FromEnv));
+    }
+
+    #[test]
+    fn unset_pin_matches_nothing_and_enforces_length() {
+        let mut pin = Pin::load(None, None);
+        assert_eq!(pin.source(), PinSource::Unset);
+        assert!(!pin.matches(""));
+        assert_eq!(pin.set("short"), Err(PinRefused::Length));
+        assert_eq!(
+            pin.set(&"x".repeat(MAX_PIN_CHARS + 1)),
+            Err(PinRefused::Length)
+        );
+        assert_eq!(pin.source(), PinSource::Unset);
+        // No file: the PIN is kept in memory only.
+        pin.set("memory-only").unwrap();
+        assert_eq!(pin.source(), PinSource::Dashboard);
+        assert!(pin.matches("memory-only"));
+    }
+
+    #[test]
+    fn a_saved_pin_is_hashed_and_reloaded() {
+        let d = dir("saved");
+        let mut pin = Pin::load(None, Some(&d));
+        pin.set("correct horse").unwrap();
+        let text = fs::read_to_string(d.join(PIN_FILE)).unwrap();
+        assert!(text.starts_with("v1 ") && !text.contains("correct horse"));
+        let again = Pin::load(None, Some(&d));
+        assert_eq!(again.source(), PinSource::Dashboard);
+        assert!(again.matches("correct horse") && !again.matches("wrong horse"));
+        // An env PIN wins over the file.
+        assert_eq!(
+            Pin::load(Some("env-pin-1".into()), Some(&d)).source(),
+            PinSource::Env
+        );
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn unreadable_pin_files_are_ignored() {
+        let d = dir("bad");
+        for text in ["", "v2 aa bb\n", "v1 zz zz\n", "v1 00 00\n", "v1 a b c d\n"] {
+            fs::write(d.join(PIN_FILE), text).unwrap();
+            assert_eq!(
+                Pin::load(None, Some(&d)).source(),
+                PinSource::Unset,
+                "{text:?}"
+            );
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_as_storage() {
+        let d = dir("storage");
+        // The PIN file's directory is a regular file, so it cannot be written.
+        let blocker = d.join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let mut pin = Pin::load(None, Some(&blocker));
+        assert_eq!(pin.set("long enough"), Err(PinRefused::Storage));
+        assert_eq!(pin.source(), PinSource::Unset);
+        fs::remove_dir_all(d).unwrap();
+    }
+}

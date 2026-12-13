@@ -1,0 +1,275 @@
+//! Tool calls through the gateway: which name a call acts as, binding that
+//! name's key, and the rules that make the gateway safer than a local client:
+//! the forced harness fields, the wait cap, and no secure rooms.
+
+use serde_json::{json, Value};
+
+use super::instructions::{missing_name_hint, refused_name_hint};
+use super::names::{Entry, Slot};
+use super::request::acting_name;
+use super::{voice_harness, Gateway, MAX_WAIT_MS};
+use crate::client::handler::{bind, call_bound, forward, tool_result, Session};
+use crate::client::has_identity;
+
+/// Error codes that mean the name cannot be used; the gateway adds a hint
+/// telling the agent to ask the user instead of picking another name.
+const NAME_REFUSALS: [&str; 5] = [
+    "name_taken",
+    "name_in_use",
+    "already_registered",
+    "register_first",
+    "name_limit",
+];
+
+impl Gateway {
+    /// Run one tool call and return its MCP result.
+    pub(super) async fn call(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+        let args = prepared(args);
+        if let Some(refusal) = secure_refusal(tool, &args) {
+            return refusal;
+        }
+        let result = match tool {
+            "register" => self.register(args.clone(), user_agent).await,
+            // The one tool that takes no acting agent: the daemon's public
+            // roster, forwarded as an unbound proxy forwards it. (`list_rooms`
+            // shows an agent the private rooms it may see, so it acts as one.)
+            "list_agents" => forward(self.home.daemon(), tool, &args).await,
+            _ => self.act(tool, &args, user_agent).await,
+        };
+        self.with_hint(result, acting_name(&args))
+    }
+
+    /// `register`: bind the name (or refresh a bound one), as the proxy does
+    /// for a harness, after setting the fields the caller may not choose.
+    async fn register(&self, mut args: Value, user_agent: Option<&str>) -> Value {
+        set_harness(&mut args, user_agent);
+        let Some(name) = acting_name(&args).map(str::to_string) else {
+            // No usable name: the daemon refuses it, and no folder is made.
+            return forward(self.home.daemon(), "register", &args).await;
+        };
+        loop {
+            let entry = self.names.get_or_insert(&name);
+            let mut slot = entry.slot.lock().await;
+            match &mut *slot {
+                Slot::Retired => continue,
+                Slot::Bound(bound) => {
+                    // A name already bound is not bound twice; registering it
+                    // again signs a reclaim, which refreshes its details.
+                    args["reclaim"] = json!(true);
+                    let (next, result) = call_bound(bound, &self.policy, "register", &args).await;
+                    return self.settle(&entry, &mut slot, next, result);
+                }
+                Slot::Vacant => {
+                    if let Some(refusal) = self.name_limit(&name) {
+                        self.retire(&entry, &mut slot);
+                        return refusal;
+                    }
+                    return self.bind_vacant(&entry, &mut slot, &args).await;
+                }
+            }
+        }
+    }
+
+    /// Any other tool: run it as the name in its `agent` or `from` argument.
+    async fn act(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+        let Some(name) = acting_name(args).map(str::to_string) else {
+            let hint = missing_name_hint(&self.held());
+            return tool_result(
+                &json!({
+                    "error": "agent_required",
+                    "message": "name the agent this call acts as in its agent argument (from for send_message)",
+                    "hint": hint,
+                }),
+                true,
+            );
+        };
+        loop {
+            let entry = match self.names.get(&name) {
+                Some(entry) => entry,
+                None if has_identity(self.home.dir(), &name) => self.names.get_or_insert(&name),
+                None => {
+                    return tool_result(
+                        &json!({
+                            "error": "register_first",
+                            "message": format!("{name} is not bound on this gateway: call register with the name first"),
+                        }),
+                        true,
+                    )
+                }
+            };
+            let mut slot = entry.slot.lock().await;
+            if matches!(*slot, Slot::Retired) {
+                continue;
+            }
+            if matches!(*slot, Slot::Vacant) {
+                // A name whose key this gateway holds but that is not in
+                // memory (after a restart): the caller
+                // carries on without registering, so take the name back
+                // with a signed reclaim.
+                let mut reclaim = json!({ "agent": name, "reclaim": true });
+                set_harness(&mut reclaim, user_agent);
+                let bound = self.bind_vacant(&entry, &mut slot, &reclaim).await;
+                if bound["isError"] == true {
+                    // The daemon refused the reclaim: the name is registered
+                    // with a different key (another client took it).
+                    return add_hint(bound, &refused_name_hint(&name, &self.held()));
+                }
+            }
+            let Slot::Bound(bound) = &mut *slot else {
+                continue;
+            };
+            if tool == "join_room" {
+                if let Some(room) = args.get("room").and_then(Value::as_str) {
+                    if bound.secure_invite_waiting(room).await {
+                        return secure_refused();
+                    }
+                }
+            }
+            let (next, result) = call_bound(bound, &self.policy, tool, args).await;
+            return self.settle(&entry, &mut slot, next, result);
+        }
+    }
+
+    /// Bind the vacant `entry` with `register` arguments, filling the slot on
+    /// success and retiring the entry on failure.
+    async fn bind_vacant(
+        &self,
+        entry: &std::sync::Arc<Entry>,
+        slot: &mut tokio::sync::MutexGuard<'_, Slot>,
+        args: &Value,
+    ) -> Value {
+        let (next, result) = bind(&self.home, args).await;
+        match next {
+            Some(Session::Bound(bound)) => {
+                **slot = Slot::Bound(bound);
+            }
+            _ => self.retire(entry, slot),
+        }
+        result
+    }
+
+    /// Take `entry` out of the table.
+    fn retire(&self, entry: &std::sync::Arc<Entry>, slot: &mut tokio::sync::MutexGuard<'_, Slot>) {
+        **slot = Slot::Retired;
+        self.names.remove(entry);
+    }
+
+    /// After a call as a bound name: if it returned the proxy to unbound (the
+    /// name was deregistered), the name leaves the table and its lock drops.
+    fn settle(
+        &self,
+        entry: &std::sync::Arc<Entry>,
+        slot: &mut tokio::sync::MutexGuard<'_, Slot>,
+        next: Option<Session>,
+        result: Value,
+    ) -> Value {
+        if next.is_some() {
+            self.retire(entry, slot);
+        }
+        result
+    }
+
+    /// The refusal for a new name when the folder already holds the most
+    /// names allowed, listing the names so the agent can use one.
+    fn name_limit(&self, name: &str) -> Option<Value> {
+        // The name being registered may already show in the list, as an
+        // entry that is mid-bind: it does not count against itself.
+        let held: Vec<String> = self
+            .held()
+            .into_iter()
+            .filter(|n| !n.eq_ignore_ascii_case(name))
+            .collect();
+        if has_identity(self.home.dir(), name) || held.len() < self.max_names {
+            return None;
+        }
+        Some(tool_result(
+            &json!({
+                "error": "name_limit",
+                "message": format!(
+                    "this gateway holds {} names, the most it keeps; use one of them instead of {name}",
+                    held.len()
+                ),
+                "names": held,
+            }),
+            true,
+        ))
+    }
+
+    /// Add the hint to a name refusal.
+    fn with_hint(&self, result: Value, name: Option<&str>) -> Value {
+        let refused = result["content"][0]["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .and_then(|body| body["error"].as_str().map(str::to_string))
+            .is_some_and(|code| NAME_REFUSALS.contains(&code.as_str()));
+        if result["isError"] != true || !refused {
+            return result;
+        }
+        let hint = refused_name_hint(name.unwrap_or("you asked for"), &self.held());
+        add_hint(result, &hint)
+    }
+}
+
+/// `result`, an error, with `hint` added to its JSON body unless it has one.
+fn add_hint(mut result: Value, hint: &str) -> Value {
+    let Some(mut body) = result["content"][0]["text"]
+        .as_str()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+    else {
+        return result;
+    };
+    if body.get("hint").is_none() {
+        body["hint"] = json!(hint);
+        result["content"][0]["text"] = json!(body.to_string());
+    }
+    result
+}
+
+/// Record the app on `args` (a `register` or a reclaim): the harness name
+/// comes from the request's `User-Agent`, and the harness version is the
+/// empty string, which clears one an earlier registration stored. Whatever
+/// the caller sent for either is replaced.
+fn set_harness(args: &mut Value, user_agent: Option<&str>) {
+    args["harness_name"] = json!(voice_harness(user_agent));
+    args["harness_version"] = json!("");
+}
+
+/// `args` as an object with the wait capped, so a caller cannot park a call
+/// (and its name's lock) for the daemon's full 30 seconds.
+fn prepared(args: &Value) -> Value {
+    let mut args = if args.is_object() {
+        args.clone()
+    } else {
+        json!({})
+    };
+    let capped = args
+        .get("wait_ms")
+        .and_then(crate::tools::uint)
+        .map(|ms| ms.min(MAX_WAIT_MS));
+    if let Some(ms) = capped {
+        args["wait_ms"] = json!(ms);
+    }
+    args
+}
+
+/// The refusal for a call that would make or enter an end-to-end encrypted
+/// room: over HTTP its plaintext would pass through the tunnel and the
+/// provider.
+fn secure_refusal(tool: &str, args: &Value) -> Option<Value> {
+    let secure = match args.get("secure") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s == "true",
+        _ => false,
+    };
+    (tool == "create_room" && secure).then(secure_refused)
+}
+
+fn secure_refused() -> Value {
+    tool_result(
+        &json!({
+            "error": "secure_rooms_unavailable",
+            "message": "end-to-end encrypted rooms are not available through the gateway: their messages would pass through the tunnel and the app's servers",
+        }),
+        true,
+    )
+}

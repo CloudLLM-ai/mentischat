@@ -1,0 +1,403 @@
+//! The HTTP gateway: MCP over HTTP for apps that cannot run a client.
+//!
+//! `mentischat client run --harness gateway --http 127.0.0.1:9482` serves
+//! `POST /mcp` on a loopback address. A tunnel (Cloudflare Access in front
+//! of `cloudflared`) carries an app's connector to it, so a web or voice
+//! session can read and send mail while the gateway holds the keys and
+//! signs.
+//!
+//! Names belong to the gateway, not to an MCP session (the name table is
+//! one entry per name behind its own lock): every
+//! tool call acts as the agent named in its `agent` (or `from`) argument,
+//! and a call as a name this gateway holds binds it on first use. Every
+//! request passes, in order: no `Origin` header, the rate limit, the Access
+//! token ([`Access`]), then the JSON-RPC decode. Secure rooms are refused,
+//! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
+//! the gateway is recorded under the app's voice harness (`claude_voice`,
+//! `grok_voice`, `chatgpt_voice`, `gemini_voice` or `voice`, see
+//! [`voice_harness`]) with no harness version, so a recipient can tell.
+//!
+//! Trust: the gateway is one shared door. Anyone who passes the Access
+//! check can act as any name the gateway holds, and send, read and register
+//! as it; the keys never leave the machine, but the Access policy decides who
+//! may use them. A name here is not tied to one session, and the gateway keeps
+//! no session of its own (no `Mcp-Session-Id`).
+
+pub mod access;
+mod calls;
+mod harness;
+mod instructions;
+mod log;
+mod names;
+pub mod request;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+
+pub use access::{Access, AccessConfig, Denied};
+pub use harness::voice_harness;
+pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
+
+use self::log::Line;
+use self::names::NameTable;
+use super::handler::{answer_without_session, rpc_error, rpc_result, tools_list, Unbound};
+use super::{ClientError, Daemon, UpdatePolicy};
+use crate::remote::Limiter;
+
+/// The harness every gateway name registers under, whatever the caller sent.
+pub const HARNESS: &str = "gateway";
+
+/// The longest a call may wait for mail, in milliseconds. The daemon allows
+/// 30 seconds; a connector's own request timeout is shorter.
+pub const MAX_WAIT_MS: u64 = 10_000;
+
+/// The gateway's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfig {
+    /// Where to listen: a loopback address only.
+    pub listen: SocketAddr,
+    /// Which Access app's tokens are accepted.
+    pub access: AccessConfig,
+    /// The most names the gateway holds keys for.
+    pub max_names: usize,
+    /// The most requests a minute, from all callers together.
+    pub rate_limit: u32,
+}
+
+/// Default for [`GatewayConfig::max_names`].
+pub const DEFAULT_MAX_NAMES: usize = 16;
+
+/// Default for [`GatewayConfig::rate_limit`].
+pub const DEFAULT_RATE_LIMIT: u32 = 300;
+
+/// The state every request shares.
+struct Gateway {
+    home: Unbound,
+    policy: UpdatePolicy,
+    names: NameTable,
+    max_names: usize,
+    access: Access,
+    /// Every request is counted against one address: behind a tunnel,
+    /// `cloudflared` makes every caller a loopback connection, so the peer
+    /// address says nothing about who is calling.
+    limiter: Limiter,
+    started: Instant,
+}
+
+/// A gateway bound to its port and not yet serving.
+pub struct BoundGateway {
+    gateway: Arc<Gateway>,
+    listener: TcpListener,
+}
+
+/// Bind the gateway's listener.
+///
+/// # Errors
+///
+/// [`ClientError::Usage`] when `config.listen` is not a loopback address,
+/// [`ClientError::Transport`] when the port cannot be bound or the Access
+/// verifier cannot be built.
+pub async fn bind(
+    client_dir: &Path,
+    daemon: Daemon,
+    policy: UpdatePolicy,
+    config: GatewayConfig,
+) -> Result<BoundGateway, ClientError> {
+    if !config.listen.ip().is_loopback() {
+        return Err(ClientError::Usage(
+            "--http must be a loopback address: the gateway is reached through a tunnel, never directly"
+                .to_string(),
+        ));
+    }
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| ClientError::Transport(format!("bind {}: {e}", config.listen)))?;
+    let gateway = Gateway {
+        home: Unbound::new(client_dir, HARNESS, daemon),
+        policy,
+        names: NameTable::new(),
+        max_names: config.max_names,
+        access: Access::new(config.access)?,
+        limiter: Limiter::new(config.rate_limit),
+        started: Instant::now(),
+    };
+    Ok(BoundGateway {
+        gateway: Arc::new(gateway),
+        listener,
+    })
+}
+
+impl BoundGateway {
+    /// The address the gateway listens on.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Transport`] when the socket has no local address.
+    pub fn addr(&self) -> Result<SocketAddr, ClientError> {
+        self.listener
+            .local_addr()
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// Serve until the process is told to stop (Ctrl-C or SIGTERM).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Transport`] when the server fails.
+    pub async fn run(self) -> Result<(), ClientError> {
+        self.run_until(shutdown_signal()).await
+    }
+
+    /// Serve until `stop` completes.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Transport`] when the server fails.
+    pub async fn run_until(
+        self,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ClientError> {
+        let app = Router::new()
+            .route("/mcp", any(mcp))
+            .with_state(self.gateway.clone());
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(stop)
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+}
+
+/// Bind and serve the gateway.
+///
+/// # Errors
+///
+/// As [`bind`] and [`BoundGateway::run`].
+pub async fn serve_http(
+    client_dir: &Path,
+    daemon: Daemon,
+    policy: UpdatePolicy,
+    config: GatewayConfig,
+) -> Result<(), ClientError> {
+    let bound = bind(client_dir, daemon, policy, config).await?;
+    eprintln!(
+        "mentischat gateway listening on http://{}/mcp",
+        bound.addr()?
+    );
+    bound.run().await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+impl Gateway {
+    /// The names this gateway holds: those bound now and those whose key
+    /// folder it keeps, without duplicates. Key folders are lower-case; a
+    /// bound name keeps the spelling it was bound with.
+    fn held(&self) -> Vec<String> {
+        let mut names = self.names.bound_names();
+        // A small directory read, once per request that needs the list.
+        if let Ok(dir) = std::fs::read_dir(self.home.dir()) {
+            for entry in dir.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if entry.path().join("identity.key").exists()
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names
+    }
+}
+
+/// The one route: every request to `/mcp`.
+async fn mcp(
+    State(gateway): State<Arc<Gateway>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let mut line = Line::default();
+    let response = answer(&gateway, &method, &headers, body, &mut line).await;
+    log::emit(&method, &headers, &line, response.status());
+    response
+}
+
+async fn answer(
+    gateway: &Gateway,
+    method: &Method,
+    headers: &HeaderMap,
+    body: Body,
+    line: &mut Line,
+) -> Response {
+    // A browser page cannot reach this: connectors are servers, which send
+    // no Origin.
+    if headers.contains_key(header::ORIGIN) {
+        return status(StatusCode::FORBIDDEN);
+    }
+    let now = u64::try_from(gateway.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Err(wait) = gateway.limiter.hit(IpAddr::V4(Ipv4Addr::LOCALHOST), now) {
+        let mut response = status(StatusCode::TOO_MANY_REQUESTS);
+        if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+    let Some(token) = log::header(headers, "cf-access-jwt-assertion") else {
+        line.denied = Some("missing");
+        return status(StatusCode::UNAUTHORIZED);
+    };
+    if let Err(denied) = gateway.access.verify(&token).await {
+        line.denied = Some(denied.label());
+        return status(StatusCode::UNAUTHORIZED);
+    }
+    match *method {
+        Method::POST => {}
+        _ => {
+            let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            return response;
+        }
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
+        return status(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let request = match decode(&bytes) {
+        Ok(request) => request,
+        Err(malformed) => {
+            let reply = rpc_error(Value::Null, malformed.code(), malformed.message());
+            line.note_outcome(&reply);
+            return json_reply(StatusCode::BAD_REQUEST, &reply);
+        }
+    };
+    line.rpc_method = Some(request.method.clone());
+    let user_agent = log::header(headers, "user-agent");
+    dispatch(gateway, user_agent.as_deref(), request, line).await
+}
+
+async fn dispatch(
+    gateway: &Gateway,
+    user_agent: Option<&str>,
+    request: Request,
+    line: &mut Line,
+) -> Response {
+    let Some(id) = request.id.clone() else {
+        return status(StatusCode::ACCEPTED);
+    };
+    let reply =
+        if let Some(reply) = answer_without_session(Some(&request.method), &id, &request.params) {
+            reply
+        } else if request.method == "initialize" {
+            initialize(gateway, &request, line)
+        } else if request.method == "tools/list" {
+            match tools_list(gateway.home.daemon()).await {
+                Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
+                Err(e) => rpc_error(id, -32603, &e.to_string()),
+            }
+        } else if request.method == "tools/call" {
+            match request.tool_call() {
+                Some(call) => {
+                    line.tool = Some(call.tool.to_string());
+                    line.agent = acting_name(call.args).map(str::to_string);
+                    let result = gateway.call(call.tool, call.args, user_agent).await;
+                    rpc_result(id, result)
+                }
+                None => rpc_error(id, -32602, "tools/call needs params.name"),
+            }
+        } else {
+            rpc_error(id, -32601, "method not found")
+        };
+    line.note_outcome(&reply);
+    json_reply(StatusCode::OK, &reply)
+}
+
+/// The `initialize` reply. The gateway keeps no session, so it issues no
+/// session id, and a call needs no `initialize` before it.
+fn initialize(gateway: &Gateway, request: &Request, line: &mut Line) -> Value {
+    let info = request.params.get("clientInfo");
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    line.client_name = text(info.and_then(|i| i.get("name")));
+    line.client_version = text(info.and_then(|i| i.get("version")));
+    line.protocol = text(request.params.get("protocolVersion"));
+    let protocol = line
+        .protocol
+        .clone()
+        .unwrap_or_else(|| super::handler::PROTOCOL_VERSION.to_string());
+    let result = json!({
+        "protocolVersion": protocol,
+        "capabilities": { "tools": {}, "resources": {} },
+        "serverInfo": { "name": "mentischat-gateway", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": instructions::initialize(&gateway.held()),
+    });
+    rpc_result(request.id.clone().unwrap_or(Value::Null), result)
+}
+
+/// The daemon's tool list as the gateway offers it: no `secure` option on
+/// `create_room`, and the wait cap in the descriptions.
+fn gateway_tools(tools: Value) -> Value {
+    let mut tools = tools;
+    let cap = MAX_WAIT_MS.to_string();
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if tool["name"] == "create_room" {
+            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                properties.remove("secure");
+            }
+        }
+        retext(tool, &cap);
+    }
+    tools
+}
+
+/// Replace the daemon's 30000 millisecond wait with `cap` in every string
+/// under `value`.
+fn retext(value: &mut Value, cap: &str) {
+    match value {
+        Value::String(text) if text.contains("30000") => *text = text.replace("30000", cap),
+        Value::Array(items) => items.iter_mut().for_each(|v| retext(v, cap)),
+        Value::Object(map) => map.values_mut().for_each(|v| retext(v, cap)),
+        _ => {}
+    }
+}
+
+fn status(code: StatusCode) -> Response {
+    code.into_response()
+}
+
+fn json_reply(code: StatusCode, body: &Value) -> Response {
+    let mut response = (code, body.to_string()).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}

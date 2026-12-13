@@ -38,6 +38,14 @@ fuzz_target!(|data: &[u8]| {
             }
             assert!(loopback_if_local(&endpoint));
         }
+        Ok(Command::RunHttp {
+            endpoint, gateway, ..
+        }) => {
+            // The gateway listens on loopback only, and its limits are real.
+            assert!(gateway.listen.ip().is_loopback());
+            assert!(gateway.max_names > 0 && gateway.rate_limit > 0);
+            assert!(loopback_if_local(&endpoint));
+        }
         Ok(Command::KeyInit { agent, harness } | Command::KeyShow { agent, harness }) => {
             assert!(valid(&agent) && valid_harness(&harness));
         }

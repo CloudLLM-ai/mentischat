@@ -76,6 +76,17 @@ pub enum RoomAction {
         /// Room to delete.
         room: String,
     },
+    /// Join a room as the operator (`SignedOp::Join`): accepts an invitation,
+    /// or joins a public room. The same signed op the web dashboard sends.
+    JoinRoom {
+        /// Room to join.
+        room: String,
+    },
+    /// Leave a room as the operator (`SignedOp::Leave`).
+    LeaveRoom {
+        /// Room to leave.
+        room: String,
+    },
 }
 
 /// Result of a successful [`RoomAction`].
@@ -299,6 +310,30 @@ pub async fn execute_room_action(
                 "demoted {target} in #{room}"
             )))
         }
+        RoomAction::JoinRoom { room } => {
+            let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+            check_not_encrypted_for_join(bus, &room)?;
+            operator
+                .act(bus, &room, SignedOp::Join)
+                .await
+                .map_err(|e| format_join_error(operator, room.as_str(), e))?;
+            Ok(RoomActionOutcome::Message(format!(
+                "joined #{room} as {}",
+                operator.name()
+            )))
+        }
+        RoomAction::LeaveRoom { room } => {
+            let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+            check_room_exists(bus, &room)?;
+            operator
+                .act(bus, &room, SignedOp::Leave)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(RoomActionOutcome::Message(format!(
+                "left #{room} ({} is no longer a member)",
+                operator.name()
+            )))
+        }
         RoomAction::DeleteRoom { room } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
             check_room_exists(bus, &room)?;
@@ -308,6 +343,29 @@ pub async fn execute_room_action(
                 .map_err(|e| format_room_error(operator, room.as_str(), e))?;
             Ok(RoomActionOutcome::Message(format!("deleted room #{room}")))
         }
+    }
+}
+
+fn check_not_encrypted_for_join(bus: &Bus, room: &RoomName) -> Result<(), String> {
+    match bus.room_encrypted(room).map_err(|e| e.to_string())? {
+        Some(true) => Err(format!(
+            "#{room} is end-to-end encrypted: joining is done by a member's client (mentischat client), not the TUI"
+        )),
+        Some(false) => Ok(()),
+        None => Err(format!("room '{room}' not found")),
+    }
+}
+
+/// Explain a refused join in terms of what the operator can do next, rather
+/// than the admin-centric message the management actions use.
+fn format_join_error(operator: &Operator, room: &str, err: MailboxError) -> String {
+    match err {
+        MailboxError::RoomNotFound { .. } => format!(
+            "#{room} is private and {} is not invited (ask a room admin to invite {})",
+            operator.name(),
+            operator.name()
+        ),
+        other => other.to_string(),
     }
 }
 

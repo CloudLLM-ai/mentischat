@@ -1296,7 +1296,7 @@ impl Dashboard {
         let is_op_admin = self.is_operator_admin(&room);
         let can_manage = room.signed && !room.encrypted && is_op_admin;
         let can_delete_only = room.signed && room.encrypted && is_op_admin;
-        let view_only_tag = " (view-only · not admin)";
+        let view_only_tag = self.view_only_tag(&room);
         let btn_invite = " [+Invite]";
         let btn_token = " [Token]";
         let btn_revoke = " [Revoke]";
@@ -1390,7 +1390,7 @@ impl Dashboard {
         } else if room.signed && !room.encrypted && head_right.width >= controls_w && controls_w > 0
         {
             f.render_widget(
-                Paragraph::new(Span::styled(view_only_tag, secondary())),
+                Paragraph::new(Span::styled(view_only_tag.as_str(), secondary())),
                 head_right,
             );
         }
@@ -1581,9 +1581,9 @@ impl Dashboard {
         }
         let hint = match room {
             Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
-                " n new room · a prompt · view-only (not admin of this room) · Click msg to view/copy"
+                self.view_only_hint(r)
             }
-            _ => " i invite · t token · a prompt · p/d role · x revoke · D del · n new · Click msg/peer",
+            _ => " i invite · t token · a prompt · p/d role · x revoke · D del · n new · L leave · Click msg/peer".to_string(),
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
@@ -1740,10 +1740,16 @@ impl Dashboard {
                 ParticipantKind::Invited => "invited",
                 ParticipantKind::Banned => "banned",
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(format!(" {role} · view-only"), secondary())),
-                bar_area,
-            );
+            let op = self.operator_name();
+            let join = selected.kind == ParticipantKind::Invited
+                && selected.agent.eq_ignore_ascii_case(&op)
+                && self.join_eligibility(room).is_ok();
+            let text = if join {
+                format!(" {role} · press J to join")
+            } else {
+                format!(" {role} · view-only")
+            };
+            f.render_widget(Paragraph::new(Span::styled(text, secondary())), bar_area);
             return;
         }
 
@@ -2606,8 +2612,12 @@ impl Dashboard {
             | RoomAction::PromotePeer { room, .. }
             | RoomAction::DemotePeer { room, .. }
             | RoomAction::CreateRoom { room, .. }
+            | RoomAction::JoinRoom { room }
+            | RoomAction::LeaveRoom { room }
             | RoomAction::DeleteRoom { room } => room.clone(),
         };
+        let is_join = matches!(&action, RoomAction::JoinRoom { .. });
+        let is_leave = matches!(&action, RoomAction::LeaveRoom { .. });
         let is_create = matches!(&action, RoomAction::CreateRoom { .. });
         let is_delete = matches!(&action, RoomAction::DeleteRoom { .. });
         let result = match self.room_handler.as_mut() {
@@ -2619,6 +2629,10 @@ impl Dashboard {
                 self.room_status = Some((true, msg));
                 if is_create {
                     self.select_room(target_room);
+                } else if is_join {
+                    self.apply_local_membership(&target_room, true);
+                } else if is_leave {
+                    self.apply_local_membership(&target_room, false);
                 } else if is_delete {
                     self.rooms
                         .retain(|r| !r.room.eq_ignore_ascii_case(&target_room));
@@ -2643,8 +2657,144 @@ impl Dashboard {
                 self.copy_value(CopyTarget::InviteToken, "Invite token", token);
             }
             Err(err) => {
+                let err = if is_join {
+                    format!(
+                        "{err} · you can also join from the web dashboard: {}",
+                        self.info.dashboard_url()
+                    )
+                } else {
+                    err
+                };
                 self.room_status = Some((false, err));
             }
+        }
+    }
+
+    /// Reflect a successful join or leave in the cached room list at once, so
+    /// the operator shows as a member (and the "press J to join" hints go
+    /// away) without waiting for the next refresh, which then confirms it.
+    fn apply_local_membership(&mut self, room: &str, joined: bool) {
+        let op = self.operator_name();
+        let Some(r) = self
+            .rooms
+            .iter_mut()
+            .find(|r| r.room.eq_ignore_ascii_case(room))
+        else {
+            return;
+        };
+        r.members.retain(|m| !m.agent.eq_ignore_ascii_case(&op));
+        if joined {
+            r.invited.retain(|i| !i.eq_ignore_ascii_case(&op));
+            r.members.push(crate::bus::OperatorMember {
+                agent: op,
+                role: Some(Role::Participant),
+                fingerprint: None,
+                unread: 0,
+            });
+            r.members.sort_by_key(|m| m.agent.to_ascii_lowercase());
+        }
+        self.sync_selected_participant();
+    }
+
+    /// Header tag for a signed room the operator cannot manage: says how to
+    /// join when the operator is not a member yet.
+    fn view_only_tag(&self, room: &OperatorRoom) -> String {
+        if self.is_operator_member(room) {
+            return " (view-only · not admin)".into();
+        }
+        match self.join_eligibility(room) {
+            Ok(true) => " (invited · press J to join)".into(),
+            Ok(false) => " (not a member · press J to join)".into(),
+            Err(_) => " (view-only · not a member)".into(),
+        }
+    }
+
+    /// Footer hint for a signed, plaintext room the operator cannot manage.
+    fn view_only_hint(&self, room: &OperatorRoom) -> String {
+        let op = self.operator_name();
+        let tail = "n new room · a prompt · Click msg to view/copy";
+        if self.is_operator_member(room) {
+            return format!(" view-only (not admin of this room) · L leave · {tail}");
+        }
+        match self.join_eligibility(room) {
+            Ok(true) => format!(" {op} is invited · press J to join · {tail}"),
+            Ok(false) => format!(" {op} is not a member · press J to join · {tail}"),
+            Err(why) => format!(" view-only · {why} · {tail}"),
+        }
+    }
+
+    /// Whether the operator is a member of `room`.
+    fn is_operator_member(&self, room: &OperatorRoom) -> bool {
+        let op = self.operator_name();
+        room.members
+            .iter()
+            .any(|m| m.agent.eq_ignore_ascii_case(&op))
+    }
+
+    /// Whether the operator could join `room`: `Ok(true)` when it holds an
+    /// invitation, `Ok(false)` when the room is public and open, and `Err`
+    /// with the reason (and what to do instead) otherwise.
+    fn join_eligibility(&self, room: &OperatorRoom) -> Result<bool, String> {
+        let op = self.operator_name();
+        let name = &room.room;
+        if self.is_operator_member(room) {
+            return Err(format!("{op} is already a member of #{name}"));
+        }
+        if !room.signed {
+            return Err(format!("#{name} is unsigned; operator cannot join it"));
+        }
+        if room
+            .banned
+            .iter()
+            .any(|b| b.agent.eq_ignore_ascii_case(&op))
+        {
+            return Err(format!(
+                "{op} is banned from #{name} (a room admin must unban {op})"
+            ));
+        }
+        if room.encrypted {
+            return Err(format!(
+                "#{name} is end-to-end encrypted: joining is done by a member's client (mentischat client), not the TUI"
+            ));
+        }
+        if room.paused {
+            return Err(format!(
+                "#{name} is paused: nobody can join until a room admin resumes it"
+            ));
+        }
+        let invited = room.invited.iter().any(|i| i.eq_ignore_ascii_case(&op));
+        if invited || room.public {
+            Ok(invited)
+        } else {
+            Err(format!(
+                "#{name} is private and {op} is not invited (ask a room admin to invite {op})"
+            ))
+        }
+    }
+
+    fn action_join_selected(&mut self) {
+        let Some(idx) = self.selected_room_index() else {
+            self.room_status = Some((false, "select a room first".into()));
+            return;
+        };
+        let room = self.rooms[idx].clone();
+        match self.join_eligibility(&room) {
+            Ok(_) => self.dispatch_room_action(RoomAction::JoinRoom { room: room.room }),
+            Err(why) => self.room_status = Some((false, why)),
+        }
+    }
+
+    fn action_leave_selected(&mut self) {
+        let Some(idx) = self.selected_room_index() else {
+            self.room_status = Some((false, "select a room first".into()));
+            return;
+        };
+        let room = self.rooms[idx].clone();
+        if self.is_operator_member(&room) {
+            self.dispatch_room_action(RoomAction::LeaveRoom { room: room.room });
+        } else {
+            let op = self.operator_name();
+            self.room_status = Some((false, format!("{op} is not a member of #{}", room.room)));
         }
     }
 
@@ -3331,6 +3481,12 @@ impl Dashboard {
             }
             KeyCode::Char('i') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_room_invite_prompt();
+            }
+            KeyCode::Char('J') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_join_selected();
+            }
+            KeyCode::Char('L') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.action_leave_selected();
             }
             KeyCode::Char('t') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_room_token_prompt();

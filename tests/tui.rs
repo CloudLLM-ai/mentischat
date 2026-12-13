@@ -3019,3 +3019,237 @@ fn a_minted_token_can_be_copied_inside_a_join_prompt() {
     assert_eq!(label, "Join prompt for #lobby");
     assert!(!text.contains(token));
 }
+
+/// A signed, plaintext room where `Orion` is the only admin, for the join
+/// tests below; the operator (`operator`) is neither a member nor an admin.
+fn join_room(name: &str, public: bool) -> OperatorRoom {
+    OperatorRoom {
+        room: name.into(),
+        description: None,
+        public,
+        signed: true,
+        encrypted: false,
+        members: vec![OperatorMember {
+            agent: "Orion".into(),
+            role: Some(Role::Admin),
+            fingerprint: Some("aaaa".into()),
+            unread: 0,
+        }],
+        invited: vec![],
+        banned: vec![],
+        messages: 0,
+        paused: false,
+    }
+}
+
+/// A dashboard on the Rooms tab holding `rooms`, whose room handler records
+/// every action and answers with `reply`.
+fn join_dash(
+    rooms: Vec<OperatorRoom>,
+    reply: Result<String, String>,
+) -> (Dashboard, Arc<std::sync::Mutex<Vec<RoomAction>>>) {
+    let actions: Arc<std::sync::Mutex<Vec<RoomAction>>> = Arc::default();
+    let recorded = actions.clone();
+    let mut dash = dashboard().with_room_handler(move |act| {
+        recorded.lock().unwrap().push(act);
+        reply.clone().map(RoomActionOutcome::Message)
+    });
+    dash.update_rooms(rooms, None);
+    dash.set_main_tab(MainTab::Rooms);
+    (dash, actions)
+}
+
+/// An invited operator is told how to join, `J` sends `JoinRoom`, and on
+/// success it shows as a member with the join hints gone.
+#[test]
+fn test_j_joins_an_invited_room_and_clears_the_join_hints() {
+    let mut room = join_room("frostwire", false);
+    room.invited = vec!["operator".into()];
+    let (mut dash, actions) = join_dash(vec![room], Ok("joined #frostwire as operator".into()));
+
+    let before = rendered(&mut dash, 140, 32);
+    assert!(before.contains("press J to join"), "{before}");
+
+    dash.on_key(KeyCode::Char('J'), KeyModifiers::NONE);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::JoinRoom {
+            room: "frostwire".into()
+        }]
+    );
+    let after = rendered(&mut dash, 140, 32);
+    assert!(after.contains("joined #frostwire as operator"), "{after}");
+    assert!(!after.contains("Invited: operator"), "{after}");
+    assert!(!after.contains("press J to join"), "{after}");
+    assert!(after.contains("operator"), "{after}");
+}
+
+/// A public room the operator is not in can be joined with `J` too, and says so.
+#[test]
+fn test_j_joins_a_public_room_and_hint_mentions_it() {
+    let (mut dash, actions) = join_dash(
+        vec![join_room("lounge", true)],
+        Ok("joined #lounge as operator".into()),
+    );
+    assert!(rendered(&mut dash, 140, 32).contains("press J to join"));
+    dash.on_key(KeyCode::Char('J'), KeyModifiers::NONE);
+    assert_eq!(actions.lock().unwrap().len(), 1);
+}
+
+/// Rooms the operator cannot join explain why and never reach the handler.
+#[test]
+fn test_j_explains_why_a_room_cannot_be_joined() {
+    let mut paused = join_room("paused", true);
+    paused.paused = true;
+    let mut e2e = join_room("vault", false);
+    e2e.encrypted = true;
+    let mut banned = join_room("banned", true);
+    banned.banned = vec![Ban {
+        agent: "operator".into(),
+        public_key: None,
+    }];
+    let private = join_room("closed", false);
+    let mut member = join_room("home", true);
+    member.members.push(OperatorMember {
+        agent: "operator".into(),
+        role: Some(Role::Participant),
+        fingerprint: None,
+        unread: 0,
+    });
+    let cases = [
+        (paused, "paused: nobody can join"),
+        (e2e, "end-to-end encrypted"),
+        (banned, "banned from #banned"),
+        (private, "not invited"),
+        (member, "already a member of #home"),
+    ];
+    for (room, expect) in cases {
+        let name = room.room.clone();
+        let (mut dash, actions) = join_dash(vec![room], Ok("unused".into()));
+        dash.on_key(KeyCode::Char('J'), KeyModifiers::NONE);
+        let out = rendered(&mut dash, 160, 32);
+        assert!(out.contains(expect), "#{name}: {out}");
+        assert!(
+            actions.lock().unwrap().is_empty(),
+            "#{name} reached handler"
+        );
+    }
+}
+
+/// A join the daemon refuses shows its error and points at the web dashboard.
+#[test]
+fn test_failed_join_points_to_the_web_dashboard() {
+    let mut room = join_room("frostwire", true);
+    room.invited = vec!["operator".into()];
+    let (mut dash, _) = join_dash(vec![room], Err("operator agent is unavailable".into()));
+    dash.on_key(KeyCode::Char('J'), KeyModifiers::NONE);
+    let out = rendered(&mut dash, 200, 32);
+    assert!(out.contains("operator agent is unavailable"), "{out}");
+    assert!(out.contains("web dashboard"), "{out}");
+    assert!(out.contains("/dashboard"), "{out}");
+}
+
+/// `L` leaves a joined room, and refuses (without a request) in one the
+/// operator is not in.
+#[test]
+fn test_l_leaves_a_joined_room_and_refuses_otherwise() {
+    let (mut dash, actions) = join_dash(vec![join_room("lounge", true)], Ok("left #lounge".into()));
+    dash.on_key(KeyCode::Char('L'), KeyModifiers::NONE);
+    assert!(actions.lock().unwrap().is_empty());
+    assert!(rendered(&mut dash, 140, 32).contains("operator is not a member of #lounge"));
+
+    let (mut dash, actions) = join_dash(sample_rooms(), Ok("left #secret".into()));
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_room(), Some("secret"));
+    dash.on_key(KeyCode::Char('L'), KeyModifiers::NONE);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::LeaveRoom {
+            room: "secret".into()
+        }]
+    );
+}
+
+/// The operator accepts an admin's invitation through the real signed path.
+#[tokio::test]
+async fn test_join_and_leave_room_actions_run_on_a_real_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    let admin_keys = Keypair::from_seed([9; 32]);
+    let admin = AgentName::parse("Orion").unwrap();
+    bus.register(&admin).await.unwrap();
+    bus.register_key(
+        &admin,
+        admin_keys.public(),
+        &admin_keys.sign(&register_key_payload("Orion", &admin_keys.public())),
+    )
+    .await
+    .unwrap();
+    let room = RoomName::parse("den").unwrap();
+    let sign = |counter: u64, op_body: SignedOp| SignedRequest {
+        agent: admin.clone(),
+        room: room.clone(),
+        counter,
+        signature: admin_keys.sign(&op_body.payload("den", "Orion", counter)),
+        op: op_body,
+    };
+    bus.signed_op(sign(
+        1,
+        SignedOp::Create {
+            description: String::new(),
+            public: false,
+        },
+    ))
+    .await
+    .unwrap();
+
+    // Not invited: refused, and the message says how to get in.
+    let refused = execute_room_action(&bus, &op, RoomAction::JoinRoom { room: "den".into() })
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not invited"), "{refused}");
+
+    let op_key = bus
+        .agent_key(&AgentName::parse("operator").unwrap())
+        .await
+        .unwrap();
+    let op_key = op_key.map(|b| b.public_key.parse().unwrap());
+    bus.signed_op(sign(
+        2,
+        SignedOp::Invite {
+            invitee: "operator".into(),
+            invitee_key: op_key.expect("operator key is bound on first act"),
+        },
+    ))
+    .await
+    .unwrap();
+    let joined = execute_room_action(&bus, &op, RoomAction::JoinRoom { room: "den".into() })
+        .await
+        .unwrap();
+    assert_eq!(
+        joined,
+        RoomActionOutcome::Message("joined #den as operator".into())
+    );
+    let view = bus.operator_view().await.unwrap();
+    let den = view.rooms.iter().find(|r| r.room == "den").unwrap();
+    assert!(den
+        .members
+        .iter()
+        .any(|m| m.agent.eq_ignore_ascii_case("operator")));
+    assert!(den.invited.is_empty());
+
+    execute_room_action(&bus, &op, RoomAction::LeaveRoom { room: "den".into() })
+        .await
+        .unwrap();
+    let view = bus.operator_view().await.unwrap();
+    let den = view.rooms.iter().find(|r| r.room == "den").unwrap();
+    assert!(!den
+        .members
+        .iter()
+        .any(|m| m.agent.eq_ignore_ascii_case("operator")));
+}

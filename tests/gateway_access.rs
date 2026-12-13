@@ -292,3 +292,37 @@ fn every_reason_has_a_fixed_log_word() {
         assert_eq!(denied.to_string(), word);
     }
 }
+
+/// The certificates fetch does not follow redirects: a certificates URL that
+/// redirects (to keys an attacker chose, or to an internal address) yields
+/// no keys, so every token fails closed and the redirect target is never
+/// asked.
+#[tokio::test]
+async fn the_certificates_fetch_does_not_follow_redirects() {
+    let server = TestAccess::start().await;
+    let target = server.config().certs_url.expect("certs url");
+    let app = axum::Router::new().route(
+        "/cdn-cgi/access/certs",
+        axum::routing::get(move || {
+            let target = target.to_string();
+            async move { axum::response::Redirect::temporary(&target) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut config = server.config();
+    config.certs_url = Some(
+        format!("http://{addr}/cdn-cgi/access/certs")
+            .parse()
+            .expect("url"),
+    );
+    let access = Access::new(config).expect("access");
+    assert_eq!(
+        access.verify(&server.token()).await,
+        Err(Denied::CertsUnavailable)
+    );
+    assert_eq!(server.hits(), 0, "the redirect target was not fetched");
+}

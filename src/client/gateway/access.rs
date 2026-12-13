@@ -233,6 +233,11 @@ impl Access {
         validation.validate_nbf = true;
         let http = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
+            // The keys come from the one URL Access publishes them at; a
+            // redirect is never a legitimate answer, and following one would
+            // let a hijacked response point the fetch at keys or hosts of
+            // its choosing.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ClientError::Transport(format!("Access certificates client: {e}")))?;
         Ok(Self {

@@ -397,8 +397,8 @@ async fn only_post_is_served() {
 async fn requests_over_the_rate_limit_are_answered_429() {
     let gw = gateway_with(|c| c.rate_limit = 3).await;
     let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-    assert_eq!(gw.post(None, &ping).await.status, 401);
     let token = gw.access.token();
+    assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
     assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
     assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
     let limited = gw.post(Some(&token), &ping).await;
@@ -1139,4 +1139,23 @@ async fn calls_past_the_in_flight_cap_are_refused_503() {
         .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
         .await;
     assert!(!err, "the gateway serves again once they finish: {reply}");
+}
+
+/// Requests with no valid Access token cannot use up the callers' share of
+/// the rate limit: they are counted in a bucket of their own (and answered
+/// 429 once it is full), while a valid caller is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthenticated_requests_do_not_starve_valid_callers() {
+    let gw = gateway_with(|c| c.rate_limit = 3).await;
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    for _ in 0..3 {
+        assert_eq!(gw.post(None, &ping).await.status, 401);
+    }
+    assert_eq!(
+        gw.post(None, &ping).await.status,
+        429,
+        "their own bucket is full"
+    );
+    let token = gw.access.token();
+    assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
 }

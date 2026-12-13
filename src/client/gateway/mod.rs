@@ -10,8 +10,9 @@
 //! one entry per name behind its own lock): every
 //! tool call acts as the agent named in its `agent` (or `from`) argument,
 //! and a call as a name this gateway holds binds it on first use. Every
-//! request passes, in order: no `Origin` header, the rate limit, the Access
-//! token ([`Access`]), then the JSON-RPC decode. Secure rooms are refused,
+//! request passes, in order: no `Origin` header, the Access token ([`Access`]), the
+//! rate limit (valid callers share one bucket, requests with no valid token
+//! another of the same size, so they cannot starve valid callers), then the JSON-RPC decode. Secure rooms are refused,
 //! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
 //! the gateway is recorded under the app's voice harness (`claude_voice`,
 //! `grok_voice`, `chatgpt_voice`, `gemini_voice` or `voice`, see
@@ -74,7 +75,8 @@ pub struct GatewayConfig {
     /// its folder deleted, and a name the daemon refuses leaves no folder, so
     /// both free their slot.
     pub max_names: usize,
-    /// The most requests a minute, from all callers together.
+    /// The most requests a minute, from all callers together; requests with
+    /// no valid Access token have a bucket of the same size to themselves.
     pub rate_limit: u32,
 }
 
@@ -102,6 +104,8 @@ struct Gateway {
     /// `cloudflared` makes every caller a loopback connection, so the peer
     /// address says nothing about who is calling.
     limiter: Limiter,
+    /// The same limit, counted apart, for requests with no valid token.
+    failures: Limiter,
     started: Instant,
 }
 
@@ -141,6 +145,7 @@ pub async fn bind(
         in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
         access: Access::new(config.access)?,
         limiter: Limiter::new(config.rate_limit),
+        failures: Limiter::new(config.rate_limit),
         started: Instant::now(),
     };
     Ok(BoundGateway {
@@ -275,19 +280,33 @@ async fn answer(
         return status(StatusCode::FORBIDDEN);
     }
     let now = u64::try_from(gateway.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if let Err(wait) = gateway.limiter.hit(IpAddr::V4(Ipv4Addr::LOCALHOST), now) {
+    // The token is checked first and the two kinds of request are counted in
+    // separate buckets, so callers with no valid token cannot use up the
+    // limit the valid ones share.
+    let verdict = match log::header(headers, "cf-access-jwt-assertion") {
+        None => Err("missing"),
+        Some(token) => gateway
+            .access
+            .verify(&token)
+            .await
+            .map(|_| ())
+            .map_err(|denied| denied.label()),
+    };
+    let bucket = if verdict.is_ok() {
+        &gateway.limiter
+    } else {
+        &gateway.failures
+    };
+    if let Err(wait) = bucket.hit(IpAddr::V4(Ipv4Addr::LOCALHOST), now) {
         let mut response = status(StatusCode::TOO_MANY_REQUESTS);
         if let Ok(value) = HeaderValue::from_str(&wait.to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
+        line.denied = verdict.err();
         return response;
     }
-    let Some(token) = log::header(headers, "cf-access-jwt-assertion") else {
-        line.denied = Some("missing");
-        return status(StatusCode::UNAUTHORIZED);
-    };
-    if let Err(denied) = gateway.access.verify(&token).await {
-        line.denied = Some(denied.label());
+    if let Err(word) = verdict {
+        line.denied = Some(word);
         return status(StatusCode::UNAUTHORIZED);
     }
     match *method {

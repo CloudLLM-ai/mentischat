@@ -574,10 +574,14 @@ impl Bus {
         opts: Registration,
     ) -> Result<RegisterOutcome, MailErr> {
         let description = opts.description.map(validate_description).transpose()?;
-        let provider = opts.provider.map(|p| p.as_str().to_string());
+        // `provider` is the model's vendor, inferred when not given; a harness
+        // sent as `provider` by an older client is read as the harness.
+        let resolved =
+            crate::provider::resolve(opts.provider, opts.model_name.as_deref(), opts.harness_name);
+        let provider = resolved.provider.map(|p| p.as_str().to_string());
         let model_name = opts.model_name.map(validate_metadata).transpose()?;
         let model_version = opts.model_version.map(validate_metadata).transpose()?;
-        let harness_name = opts.harness_name.map(validate_metadata).transpose()?;
+        let harness_name = resolved.harness_name.map(validate_metadata).transpose()?;
         let harness_version = opts.harness_version.map(validate_metadata).transpose()?;
         let meta = AgentMeta {
             provider,

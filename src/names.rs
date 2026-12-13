@@ -127,9 +127,10 @@ impl fmt::Display for RoomName {
     }
 }
 
-/// The harness or app an agent runs in (`claude_code`, `cursor`), lowercased.
-/// A label on the roster entry, shown in `list_agents` and the terminal view;
-/// it plays no part in the name.
+/// The vendor of an agent's model (`anthropic`, `xai`, `openai`, `google`),
+/// lowercased. A label on the roster entry, shown in `list_agents` and the
+/// terminal view; it plays no part in the name. See [`crate::provider`] for
+/// how `register` fills it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Provider(String);
 

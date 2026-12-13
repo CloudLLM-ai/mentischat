@@ -270,13 +270,13 @@ async fn register_takes_a_chosen_name_and_refuses_a_taken_one() {
         &mut app,
         post(
             "/agents",
-            r#"{"agent":"Vega","provider":"Claude_Code","description":"cli"}"#,
+            r#"{"agent":"Vega","provider":"Anthropic","description":"cli"}"#,
         ),
     )
     .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["agent"], "Vega");
-    assert_eq!(v["provider"], "claude_code");
+    assert_eq!(v["provider"], "anthropic");
     assert_eq!(v["created"], true);
 
     let (s, v) = send(&mut app, post("/agents", r#"{"agent":"vega"}"#)).await;

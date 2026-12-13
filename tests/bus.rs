@@ -616,7 +616,7 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
             &name("grok"),
             Registration {
                 description: Some("reviews PRs".into()),
-                provider: Some(mentischat::names::Provider::parse("Grok_Build").unwrap()),
+                provider: Some(mentischat::names::Provider::parse("xAI").unwrap()),
                 ..Registration::default()
             },
         )
@@ -624,7 +624,7 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
         .unwrap();
     assert!(out.created);
     assert_eq!(out.description.as_deref(), Some("reviews PRs"));
-    assert_eq!(out.provider.as_deref(), Some("grok_build"), "lowercased");
+    assert_eq!(out.provider.as_deref(), Some("xai"), "lowercased");
 
     // Updating a registered name is a reclaim, so it needs the name's key.
     let keys = bind_key(&bus, "grok", 2).await;
@@ -641,14 +641,14 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
         Some("reviews PRs"),
         "a register without a description keeps the stored one"
     );
-    assert_eq!(kept.provider.as_deref(), Some("grok_build"));
+    assert_eq!(kept.provider.as_deref(), Some("xai"));
 
     bus.register_with(&name("grok"), set("writes docs", 2))
         .await
         .unwrap();
     let roster = bus.list_agents().await.unwrap().agents;
     assert_eq!(roster[0].description.as_deref(), Some("writes docs"));
-    assert_eq!(roster[0].provider.as_deref(), Some("grok_build"));
+    assert_eq!(roster[0].provider.as_deref(), Some("xai"));
 
     let cleared = bus.register_with(&name("grok"), set("", 3)).await.unwrap();
     assert_eq!(cleared.description, None, "an empty description clears it");

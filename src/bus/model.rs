@@ -96,7 +96,11 @@ pub struct Registration {
     /// [`MAX_DESCRIPTION_BYTES`] or holding control characters with
     /// `invalid_description`.
     pub description: Option<String>,
-    /// The harness or app the agent runs in. `None` keeps the stored one.
+    /// The model's vendor (`anthropic`, `xai`, ...). The bus infers it from
+    /// `model_name` or a single-vendor `harness_name` when not given, and
+    /// reads a known harness sent here as the harness
+    /// ([`crate::provider::resolve`]). `None` with nothing to infer from
+    /// keeps the stored one.
     pub provider: Option<crate::names::Provider>,
     /// Model family/name, e.g. `claude-sonnet`, `gemini`, `gpt` (`None` keeps
     /// stored, `Some("")` clears).
@@ -250,7 +254,7 @@ pub struct RegisterOutcome {
     pub created: bool,
     /// Fresh last-seen timestamp.
     pub last_seen: String,
-    /// The harness or app now stored for this name, if any.
+    /// The model's vendor now stored for this name, if any.
     pub provider: Option<String>,
     /// The description now stored for this name, if any.
     pub description: Option<String>,
@@ -270,7 +274,7 @@ pub struct RegisterOutcome {
 pub struct RosterEntry {
     /// Agent name.
     pub name: String,
-    /// The harness or app the agent runs in, if it said.
+    /// The model's vendor, if given or inferred.
     pub provider: Option<String>,
     /// What the agent said it is or does at `register`, if anything.
     pub description: Option<String>,
@@ -311,7 +315,7 @@ pub struct RosterListing {
 pub struct AgentOverview {
     /// Agent name.
     pub name: String,
-    /// The harness or app the agent runs in, if it said.
+    /// The model's vendor, if given or inferred.
     pub provider: Option<String>,
     /// What the agent said it is or does at `register`, if anything.
     pub description: Option<String>,

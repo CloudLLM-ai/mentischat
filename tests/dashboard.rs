@@ -2024,7 +2024,13 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     assert_eq!(p.matches("mci1.testtoken").count(), 1, "{p}");
 
     // A token without a room is not printed.
-    let r = act(&app, &cookie, "/prompt", json!({ "token": "mci1.testtoken" })).await;
+    let r = act(
+        &app,
+        &cookie,
+        "/prompt",
+        json!({ "token": "mci1.testtoken" }),
+    )
+    .await;
     assert!(!r.body.contains("mci1.testtoken"), "{}", r.body);
 
     // Unknown or malformed rooms are refused; a session is required.

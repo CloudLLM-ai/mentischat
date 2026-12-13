@@ -52,11 +52,11 @@ use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::prompt::{agent_prompt, PromptSpec};
 use crate::bus::{Bus, Message};
 use crate::config::{ConfigError, RuntimeConfig};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, RoomName};
+use crate::prompt::{agent_prompt, PromptSpec};
 use crate::signed::{hex_decode, hex_encode, Envelope, PublicKey, SignedOp};
 use crate::tui::LogBuffer;
 

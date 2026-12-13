@@ -162,7 +162,7 @@ async fn history_needs_a_registered_name() {
     match bus.history(&name("ghost"), None, None).await {
         Err(MailboxError::Unregistered { agent, known }) => {
             assert_eq!(agent, "ghost");
-            assert_eq!(known, ["a"]);
+            assert_eq!(known, ["A"]);
         }
         other => panic!("expected unregistered, got {other:?}"),
     }
@@ -240,7 +240,7 @@ async fn with_and_before_page_back_through_one_conversation() {
             .history(&name("a"), Some(&name("b")), before)
             .await
             .unwrap();
-        assert!(page.messages.iter().all(|m| m.to == "b"), "only a ↔ b");
+        assert!(page.messages.iter().all(|m| m.to == "B"), "only a ↔ b");
         walked.splice(0..0, page.messages.iter().map(|m| m.body.clone()));
         before = page.next;
         if before.is_none() {

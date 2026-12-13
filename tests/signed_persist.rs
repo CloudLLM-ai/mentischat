@@ -543,7 +543,7 @@ async fn membership_and_epoch_come_only_from_verified_records() {
         .await
         .unwrap();
     let names: Vec<&str> = info.members.iter().map(|m| m.agent.as_str()).collect();
-    assert_eq!(names, ["alice", "bob"]);
+    assert_eq!(names, ["Alice", "Bob"]);
     assert_eq!(info.invited, ["carol"]);
     assert_eq!(info.epoch, 2);
     let err = back
@@ -564,7 +564,7 @@ async fn a_key_binding_with_a_bad_proof_is_dropped() {
     busy(&bus).await;
     let mut s = snapshot_value(&bus);
     let agents = s["agents"].as_array_mut().unwrap();
-    let alice = agents.iter_mut().find(|a| a["name"] == "alice").unwrap();
+    let alice = agents.iter_mut().find(|a| a["name"] == "Alice").unwrap();
     let bob_key = Keypair::from_seed([2; 32]).public().to_hex();
     alice["key"]["public_key"] = json!(bob_key);
     let back = bus_from(&s);
@@ -603,7 +603,7 @@ async fn tampered_retained_messages_reject_the_room() {
             .unwrap()
             .to_string();
         den_record(&mut s)["messages"][i]["from"] =
-            json!(if from == "alice" { "bob" } else { "alice" });
+            json!(if from == "Alice" { "Bob" } else { "Alice" });
         assert!(
             den_gone(&bus_from(&s)).await,
             "re-attributed message {i} accepted"

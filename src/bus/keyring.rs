@@ -211,6 +211,11 @@ impl KeyRing {
         self.entries.lock().get(key).map(|(_, b)| *b)
     }
 
+    /// The name as it was bound, for the folded name `key`, if any.
+    pub fn spelling(&self, key: &str) -> Option<String> {
+        self.entries.lock().get(key).map(|(name, _)| name.clone())
+    }
+
     /// Whether the folded name `key` is reserved by a binding.
     pub fn contains(&self, key: &str) -> bool {
         self.entries.lock().contains_key(key)

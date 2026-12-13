@@ -309,12 +309,12 @@ async fn an_open_stream_keeps_its_agent_off_the_idle_sweep() {
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
     assert_eq!(
         out.dropped_agents,
-        ["a"],
+        ["A"],
         "b has a stream, like a parked pull"
     );
     drop(stream);
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
-    assert_eq!(out.dropped_agents, ["b"]);
+    assert_eq!(out.dropped_agents, ["B"]);
 }
 
 #[tokio::test]

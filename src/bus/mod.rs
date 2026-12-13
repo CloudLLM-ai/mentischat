@@ -625,6 +625,7 @@ impl Bus {
         let hold = holds.get(&key).filter(|h| h.until_ms > now).cloned();
         // A name the key registry holds is reserved for its key, held or not.
         let ring = state.keyring.as_ref().and_then(|r| r.get(&key));
+        let ring_spelling = ring.and(state.keyring.as_ref().and_then(|r| r.spelling(&key)));
         let key_counter = match (&hold, ring) {
             (_, Some(bound)) => {
                 let owned = if opts.reclaim {
@@ -690,7 +691,10 @@ impl Bus {
             harness_version: non_empty(meta.harness_version),
         };
         let gen = state.next_gen.fetch_add(1, Ordering::Relaxed);
-        let agent = Agent::new(name.as_str().into(), gen, meta, registered_ms, now);
+        // A name the key registry holds keeps the spelling it was bound with;
+        // any other new name is stored capitalised.
+        let spelling = ring_spelling.unwrap_or_else(|| name.capitalised());
+        let agent = Agent::new(spelling.into(), gen, meta, registered_ms, now);
         {
             let mut st = agent.inner.lock();
             // A proven reclaim used `key_counter`; the next one must go above it.

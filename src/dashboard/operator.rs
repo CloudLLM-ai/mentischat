@@ -184,11 +184,11 @@ impl Operator {
         Ok(())
     }
 
-    /// Whether the roster entry for the operator's name has the configured
-    /// spelling, the operator's provider and no harness.
+    /// Whether the roster entry for the operator's name has the spelling a
+    /// new registration of it gets, the operator's provider and no harness.
     async fn registered_as_configured(&self, bus: &Bus) -> Result<bool, MailboxError> {
         let entry = bus.whois(&self.name).await?;
-        Ok(entry.agent == self.name.as_str()
+        Ok(entry.agent == self.name.capitalised()
             && entry.provider.as_deref() == Some(OPERATOR_PROVIDER)
             && entry.harness_name.is_none())
     }

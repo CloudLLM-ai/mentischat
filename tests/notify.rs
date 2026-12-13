@@ -112,7 +112,7 @@ async fn test_a_send_wakes_the_socket_with_a_metadata_only_frame() {
     let frame = next(&mut ws).await;
     assert_eq!(frame["type"], "mail");
     assert_eq!(frame["unread"], 1);
-    assert_eq!(frame["from"], json!(["a"]));
+    assert_eq!(frame["from"], json!(["A"]));
     assert_eq!(frame["rooms"], json!([]));
     assert!(frame["newest"].as_str().unwrap().parse::<u64>().is_ok());
     let text = frame.to_string();
@@ -171,7 +171,7 @@ async fn test_cooldown_spaces_frames_and_the_next_one_covers_everything() {
     assert!(started.elapsed() + SETTLE >= COOLDOWN - Duration::from_millis(500));
     assert_eq!(first["unread"], 1);
     assert_eq!(second["unread"], 3);
-    assert_eq!(second["from"], json!(["a", "c"]));
+    assert_eq!(second["from"], json!(["A", "C"]));
 }
 
 /// A watch that was re-armed after mail landed hears about it at once.
@@ -185,7 +185,7 @@ async fn test_pending_mail_is_announced_on_connect() {
         .await
         .expect("immediately, not after the settle window");
     assert_eq!(frame["unread"], 2);
-    assert_eq!(frame["from"], json!(["a", "c"]));
+    assert_eq!(frame["from"], json!(["A", "C"]));
 }
 
 /// With nothing waiting, connecting says nothing: no text heartbeat.
@@ -279,7 +279,7 @@ async fn test_room_mail_notifies_members_but_not_the_sender() {
     let frame = next(&mut b).await;
     assert_eq!(frame["unread"], 1);
     assert_eq!(frame["rooms"], json!(["ops"]));
-    assert_eq!(frame["from"], json!(["a"]));
+    assert_eq!(frame["from"], json!(["A"]));
     silent_for(&mut a, SETTLE * 4).await;
 }
 
@@ -455,7 +455,7 @@ async fn test_a_watcher_announces_mail_a_stream_holds() {
         .expect("the watcher announces mail held on the stream");
     assert_eq!(mail["type"], "mail");
     assert_eq!(mail["unread"], 1);
-    assert_eq!(mail["from"][0], "a");
+    assert_eq!(mail["from"][0], "A");
 
     // Room mail taken by the stream counts too, and names its room.
     let ops = RoomName::parse("ops").unwrap();
@@ -542,7 +542,7 @@ async fn test_receipts_over_rest_and_ws_report_notified() {
     let _watching = watch(&s, "b").await;
     let loud = call(post(r#"{"from":"a","to":"b","body":"y"}"#)).await;
     assert_eq!(loud["notified"], true);
-    assert_eq!(loud["from"], "a");
+    assert_eq!(loud["from"], "A");
 
     // The /ws send receipt carries it too.
     let mut sender = stream(&s, "a").await;
@@ -573,6 +573,6 @@ async fn test_an_open_notify_socket_keeps_its_agent_through_the_idle_sweep() {
     let _ws = watch(&s, "b").await;
     clock.advance(Duration::from_secs(7_200));
     let dropped = s.bus.sweep().await.unwrap().dropped_agents;
-    assert!(dropped.contains(&"a".to_string()));
+    assert!(dropped.contains(&"A".to_string()));
     assert!(!dropped.contains(&"b".to_string()), "{dropped:?}");
 }

@@ -121,7 +121,7 @@ async fn a_rotated_key_takes_over_in_every_room() {
         .signed_room_info(&name("alice"), &room("den"))
         .await
         .unwrap();
-    let entry = info.members.iter().find(|m| m.agent == "bob").unwrap();
+    let entry = info.members.iter().find(|m| m.agent == "Bob").unwrap();
     assert_eq!(entry.public_key, bob.keys.public().to_hex());
     assert_eq!(entry.fingerprint, bob.keys.public().fingerprint());
 
@@ -272,7 +272,7 @@ async fn a_rotation_survives_a_restart() {
         .signed_room_info(&name("alice"), &room("den"))
         .await
         .expect("the room replays");
-    let entry = info.members.iter().find(|m| m.agent == "bob").unwrap();
+    let entry = info.members.iter().find(|m| m.agent == "Bob").unwrap();
     assert_eq!(entry.public_key, bob.keys.public().to_hex());
     bob.say(&back, "den", 4, "after the restart").await.unwrap();
 }

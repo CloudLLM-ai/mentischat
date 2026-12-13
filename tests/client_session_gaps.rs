@@ -171,7 +171,7 @@ async fn re_add_requests_are_throttled_and_room_lists_follow_leaving() {
     assert!(!bob.is_admin("den").await.unwrap());
     assert_eq!(
         bob.admin_name("den").await.unwrap().as_deref(),
-        Some("alice")
+        Some("Alice")
     );
     assert_eq!(alice.admin_name("den").await.unwrap(), None);
 
@@ -315,7 +315,7 @@ async fn a_message_relabelled_as_another_sender_is_not_trusted() {
         .await
         .into_iter()
         .rev()
-        .find(|(from, _)| from == "alice")
+        .find(|(from, _)| from == "Alice")
         .unwrap()
         .1;
 
@@ -454,7 +454,7 @@ async fn reclaiming_and_deregistering_retry_when_the_key_counter_fell_behind() {
         .unwrap();
 
     let again = alice.reclaim(&json!({"provider": "test"})).await.unwrap();
-    assert_eq!(again["agent"], "alice");
+    assert_eq!(again["agent"], "Alice");
 
     // Push it ahead again, then leave: the proof is retried above it.
     let ahead = ahead + 1_000_000_000;

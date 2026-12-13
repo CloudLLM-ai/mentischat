@@ -67,7 +67,7 @@ async fn a_room_has_a_name_a_creator_and_members_who_joined() {
         .unwrap();
     assert_eq!(info.room, "Lobby");
     assert_eq!(info.description.as_deref(), Some("chat"));
-    assert_eq!(info.members, ["a"]);
+    assert_eq!(info.members, ["A"]);
 
     assert!(matches!(
         bus.create_room(&name("b"), &room("lobby"), false, None)
@@ -75,7 +75,7 @@ async fn a_room_has_a_name_a_creator_and_members_who_joined() {
         Err(MailboxError::RoomExists { .. })
     ));
     let joined = bus.join_room(&name("b"), &room("LOBBY")).await.unwrap();
-    assert_eq!(joined.members, ["a", "b"]);
+    assert_eq!(joined.members, ["A", "B"]);
     assert_eq!(
         bus.join_room(&name("b"), &room("lobby")).await.unwrap(),
         joined,
@@ -131,7 +131,7 @@ async fn a_private_room_is_invite_only_and_unlisted() {
     assert_eq!(seen("b").await, ["den", "plaza"], "invitees see it");
     assert_eq!(seen("c").await, ["plaza"]);
     let joined = bus.join_room(&name("b"), &room("den")).await.unwrap();
-    assert_eq!(joined.members, ["a", "b"]);
+    assert_eq!(joined.members, ["A", "B"]);
     assert!(matches!(
         bus.invite(&name("a"), &room("den"), &name("ghost")).await,
         Err(MailboxError::Unregistered { .. })
@@ -176,7 +176,7 @@ async fn room_messages_carry_room_and_direct_mail_keeps_to() {
     let msgs = page["messages"].as_array().unwrap();
     assert_eq!(msgs[0]["room"], "lobby");
     assert!(msgs[0].get("to").is_none(), "{msgs:?}");
-    assert_eq!(msgs[1]["to"], "b");
+    assert_eq!(msgs[1]["to"], "B");
     assert!(msgs[1].get("room").is_none());
     assert!(page.get("skipped").is_none(), "skipped only when > 0");
 }
@@ -372,7 +372,7 @@ async fn an_idle_agent_dropped_by_the_sweep_leaves_its_rooms() {
         .unwrap();
     bus.join_room(&name("b"), &room("lobby")).await.unwrap();
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
-    assert_eq!(out.dropped_agents, ["a", "b"]);
+    assert_eq!(out.dropped_agents, ["A", "B"]);
     bus.register(&name("a")).await.expect_err("held");
     bus.register_with(&name("a"), common::reclaim())
         .await

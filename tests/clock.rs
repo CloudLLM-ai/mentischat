@@ -54,5 +54,5 @@ async fn test_sweep_drops_idle_agents_by_the_injected_clock() {
     bus.register(&name("alpha")).await.unwrap();
     now.fetch_add(2_000, Ordering::Relaxed);
     let out = bus.sweep().await.unwrap();
-    assert_eq!(out.dropped_agents, vec!["alpha".to_string()]);
+    assert_eq!(out.dropped_agents, vec!["Alpha".to_string()]);
 }

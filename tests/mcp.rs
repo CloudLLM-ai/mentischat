@@ -133,7 +133,7 @@ async fn tool_call_after_rest_register_proves_shared_bus() {
     assert_eq!(status, 200);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(parsed["agents"][0]["name"], "opencode");
+    assert_eq!(parsed["agents"][0]["name"], "Opencode");
     assert_eq!(resp["result"]["isError"], false);
 }
 
@@ -305,7 +305,7 @@ async fn send_message_receipt_reports_notified_over_mcp() {
     };
     let plain = send("No reply needed: one").await;
     assert_eq!(plain["notified"], false);
-    assert_eq!(plain["from"], "grok");
+    assert_eq!(plain["from"], "Grok");
     // Drain it, then park a pull and send again.
     rpc(
         &app,
@@ -839,9 +839,9 @@ async fn two_agents_talk_in_a_room_through_the_tools() {
     assert!(!err, "{room}");
     assert_eq!(room["room"], "Lobby");
     assert_eq!(room["private"], false);
-    assert_eq!(room["members"], json!(["a"]));
+    assert_eq!(room["members"], json!(["A"]));
     let (_, joined) = call(&app, "join_room", json!({"agent": "b", "room": "lobby"})).await;
-    assert_eq!(joined["members"], json!(["a", "b"]));
+    assert_eq!(joined["members"], json!(["A", "B"]));
 
     let (err, receipt) = call(
         &app,
@@ -855,7 +855,7 @@ async fn two_agents_talk_in_a_room_through_the_tools() {
 
     let (_, page) = call(&app, "check_inbox", json!({"agent": "b"})).await;
     assert_eq!(page["messages"][0]["room"], "Lobby", "{page}");
-    assert_eq!(page["messages"][0]["from"], "a");
+    assert_eq!(page["messages"][0]["from"], "A");
     assert!(page["messages"][0].get("to").is_none());
     assert_eq!(page["remaining"], 0);
 

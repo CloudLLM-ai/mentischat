@@ -183,18 +183,18 @@ async fn the_founder_is_admin_and_joiners_are_participants() {
     let (_d, bus) = fresh_bus("roles-founder");
     den(&bus).await;
     assert_eq!(
-        roles(&bus, "bob", "den").await,
+        roles(&bus, "Bob", "den").await,
         pairs(&[
-            ("alice", Role::Admin),
-            ("bob", Role::Participant),
-            ("carol", Role::Participant),
+            ("Alice", Role::Admin),
+            ("Bob", Role::Participant),
+            ("Carol", Role::Participant),
         ])
     );
     let info = bus
         .signed_room_info(&name("carol"), &room("den"))
         .await
         .unwrap();
-    assert_eq!(info.admins, ["alice"]);
+    assert_eq!(info.admins, ["Alice"]);
     assert!(!info.public);
 }
 
@@ -228,7 +228,7 @@ async fn only_admins_manage_the_room() {
             .await
             .unwrap()
             .admins,
-        ["alice", "bob"]
+        ["Alice", "Bob"]
     );
 
     alice
@@ -267,8 +267,8 @@ async fn the_member_seated_longest_inherits_the_room() {
     let (alice, bob, carol, dave) = den(&bus).await;
     alice.op(&bus, "den", 4, SignedOp::Leave).await.unwrap();
     assert_eq!(
-        roles(&bus, "carol", "den").await,
-        pairs(&[("bob", Role::Admin), ("carol", Role::Participant)])
+        roles(&bus, "Carol", "den").await,
+        pairs(&[("Bob", Role::Admin), ("Carol", Role::Participant)])
     );
     bob.op(&bus, "den", 2, bob.invite(&dave)).await.unwrap();
 
@@ -278,8 +278,8 @@ async fn the_member_seated_longest_inherits_the_room() {
         .await
         .unwrap();
     assert_eq!(
-        roles(&bus, "carol", "den").await,
-        pairs(&[("bob", Role::Participant), ("carol", Role::Admin)]),
+        roles(&bus, "Carol", "den").await,
+        pairs(&[("Bob", Role::Participant), ("Carol", Role::Admin)]),
         "an explicit admin outranks the seating rule"
     );
     carol
@@ -288,7 +288,7 @@ async fn the_member_seated_longest_inherits_the_room() {
         .unwrap();
     assert_eq!(
         roles(&bus, "carol", "den").await,
-        pairs(&[("bob", Role::Admin), ("carol", Role::Participant)])
+        pairs(&[("Bob", Role::Admin), ("Carol", Role::Participant)])
     );
 }
 
@@ -396,8 +396,8 @@ async fn a_public_room_is_listed_and_open_to_keyed_agents() {
         .unwrap();
     assert!(info.public);
     assert_eq!(
-        roles(&bus, "alice", "lobby").await,
-        pairs(&[("alice", Role::Admin), ("bob", Role::Participant)])
+        roles(&bus, "Alice", "lobby").await,
+        pairs(&[("Alice", Role::Admin), ("Bob", Role::Participant)])
     );
 
     // Banned, bob is out and cannot come back by himself.
@@ -435,11 +435,11 @@ async fn roles_bans_and_visibility_survive_a_restart() {
 
     let back = Bus::from_snapshot_bytes(&bus.snapshot_bytes()).expect("restores");
     assert_eq!(
-        roles(&back, "bob", "den").await,
+        roles(&back, "Bob", "den").await,
         pairs(&[
-            ("alice", Role::Admin),
-            ("bob", Role::Participant),
-            ("carol", Role::Admin),
+            ("Alice", Role::Admin),
+            ("Bob", Role::Participant),
+            ("Carol", Role::Admin),
         ])
     );
     let info = back
@@ -487,8 +487,8 @@ async fn an_idle_member_can_rejoin_and_the_room_still_restores() {
     bob.op(&bus, "lobby", 2, SignedOp::Join).await.unwrap();
     let back = Bus::from_snapshot_bytes(&bus.snapshot_bytes()).expect("restores");
     assert_eq!(
-        roles(&back, "alice", "lobby").await,
-        pairs(&[("alice", Role::Admin), ("bob", Role::Participant)]),
+        roles(&back, "Alice", "lobby").await,
+        pairs(&[("Alice", Role::Admin), ("Bob", Role::Participant)]),
         "the rejoined member replays"
     );
 }

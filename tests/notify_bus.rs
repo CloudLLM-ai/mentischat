@@ -157,7 +157,7 @@ async fn test_digest_summarizes_direct_and_room_mail() {
         .unwrap();
     let digest = bus.notify_digest(&socket).unwrap();
     assert_eq!(digest.unread, 3);
-    assert_eq!(digest.from, ["a", "c"]);
+    assert_eq!(digest.from, ["A", "C"]);
     assert_eq!(digest.rooms, ["ops"]);
     assert_eq!(digest.newest.to_string(), last.id);
 }
@@ -263,12 +263,12 @@ async fn test_open_notify_socket_keeps_the_agent_through_the_idle_sweep() {
     let socket = bus.open_notify(&name("b")).unwrap();
     clock.advance(Duration::from_secs(3_600));
     let out = bus.sweep().await.unwrap();
-    assert_eq!(out.dropped_agents, ["a"], "only the agent with no socket");
+    assert_eq!(out.dropped_agents, ["A"], "only the agent with no socket");
     bus.notify_touch(&socket);
     drop(socket);
     assert!(bus.sweep().await.unwrap().dropped_agents.is_empty());
     clock.advance(Duration::from_secs(3_600));
-    assert_eq!(bus.sweep().await.unwrap().dropped_agents, ["b"]);
+    assert_eq!(bus.sweep().await.unwrap().dropped_agents, ["B"]);
 }
 
 /// A socket learns when its agent leaves: the event fires and the digest

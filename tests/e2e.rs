@@ -132,18 +132,18 @@ async fn three_clients_share_a_group_and_the_daemon_sees_only_ciphertext() {
         .unwrap();
     assert_eq!(
         inbox(&mut bob, "den").await,
-        ["alice: the launch code is 7-4-1"]
+        ["Alice: the launch code is 7-4-1"]
     );
     assert_eq!(
         inbox(&mut carol, "den").await,
         [
-            "alice: the launch code is 7-4-1",
-            "bob: copy that, rotating the staging key"
+            "Alice: the launch code is 7-4-1",
+            "Bob: copy that, rotating the staging key"
         ]
     );
     assert_eq!(
         inbox(&mut alice, "den").await,
-        ["bob: copy that, rotating the staging key"]
+        ["Bob: copy that, rotating the staging key"]
     );
 
     let (epoch_a, mut members_a) = alice.group_members("den").unwrap();
@@ -187,7 +187,7 @@ async fn a_removed_member_cannot_decrypt_later_messages() {
     let h = harness().await;
     let (mut alice, mut bob, mut carol) = trio(&h).await;
     alice.send("den", "before removal").await.unwrap();
-    assert_eq!(inbox(&mut carol, "den").await, ["alice: before removal"]);
+    assert_eq!(inbox(&mut carol, "den").await, ["Alice: before removal"]);
 
     // Control: carol can still read a message from before the removal that she
     // has not synced, so the failures below are about the removal itself.
@@ -212,9 +212,9 @@ async fn a_removed_member_cannot_decrypt_later_messages() {
     assert_eq!(
         inbox(&mut bob, "den").await,
         [
-            "alice: before removal",
-            "alice: last words before removal",
-            "alice: after removal: the new plan"
+            "Alice: before removal",
+            "Alice: last words before removal",
+            "Alice: after removal: the new plan"
         ]
     );
     // The daemon no longer lets carol read the room at all.
@@ -275,7 +275,7 @@ async fn the_owner_prunes_members_who_left() {
     let pruned = alice.prune("den").await.unwrap();
     assert_eq!(pruned, ["carol"]);
     alice.send("den", "carol is gone").await.unwrap();
-    assert_eq!(inbox(&mut bob, "den").await, ["alice: carol is gone"]);
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: carol is gone"]);
     let stored = h.stored_bodies("den", "alice").await;
     for (from, body) in stored.iter().filter(|(_, b)| b.contains("mls/1 app")) {
         let read = carol.try_decrypt("den", from, body);
@@ -317,7 +317,7 @@ async fn racing_commits_converge_on_one_group() {
 
     dave.send("den", "everyone here?").await.unwrap();
     for c in [&mut alice, &mut bob, &mut carol, &mut erin] {
-        assert_eq!(inbox(c, "den").await, ["dave: everyone here?"]);
+        assert_eq!(inbox(c, "den").await, ["Dave: everyone here?"]);
     }
 }
 
@@ -331,10 +331,10 @@ async fn a_restarted_client_keeps_its_groups() {
     alice.send("den", "back after a restart").await.unwrap();
     assert_eq!(
         inbox(&mut bob, "den").await,
-        ["alice: back after a restart"]
+        ["Alice: back after a restart"]
     );
     bob.send("den", "welcome back").await.unwrap();
-    assert_eq!(inbox(&mut alice, "den").await, ["bob: welcome back"]);
+    assert_eq!(inbox(&mut alice, "den").await, ["Bob: welcome back"]);
     assert_eq!(alice.secure_rooms(), ["den"]);
 }
 
@@ -350,7 +350,7 @@ async fn a_late_member_reads_from_its_epoch_on() {
     dave.join_room("den").await.unwrap();
     bob.sync("den").await.unwrap();
     alice.send("den", "fresh news").await.unwrap();
-    assert_eq!(inbox(&mut dave, "den").await, ["alice: fresh news"]);
+    assert_eq!(inbox(&mut dave, "den").await, ["Alice: fresh news"]);
     assert_eq!(dave.history("den").len(), 1);
 }
 
@@ -401,8 +401,8 @@ async fn a_drained_agent_is_still_added_by_its_last_resort_package() {
 
     alice.send("one", "first room").await.unwrap();
     carol.send("two", "second room").await.unwrap();
-    assert_eq!(inbox(&mut bob, "one").await, ["alice: first room"]);
-    assert_eq!(inbox(&mut bob, "two").await, ["carol: second room"]);
+    assert_eq!(inbox(&mut bob, "one").await, ["Alice: first room"]);
+    assert_eq!(inbox(&mut bob, "two").await, ["Carol: second room"]);
 }
 
 /// Adding an agent that never published anything fails clearly.
@@ -512,13 +512,13 @@ async fn a_self_update_locks_out_someone_holding_stolen_state() {
     assert_eq!(
         inbox(&mut carol, "den").await,
         [
-            "alice: before the update",
-            "alice: after the update: rotate everything"
+            "Alice: before the update",
+            "Alice: after the update: rotate everything"
         ]
     );
     assert!(inbox(&mut bob, "den")
         .await
-        .contains(&"alice: after the update: rotate everything".to_string()));
+        .contains(&"Alice: after the update: rotate everything".to_string()));
 
     let wire = h.stored_bodies("den", "alice").await;
     let (from, body) = wire.last().unwrap();
@@ -580,7 +580,7 @@ async fn the_update_policy_fires_by_count_by_time_and_on_joining() {
     alice.send("den", "still readable").await.unwrap();
     assert!(inbox(&mut bob, "den")
         .await
-        .contains(&"alice: still readable".to_string()));
+        .contains(&"Alice: still readable".to_string()));
     assert!(!alice.maybe_self_update("nowhere", &by_count).await.unwrap());
 }
 
@@ -592,7 +592,7 @@ async fn a_client_that_fell_behind_is_re_added_and_reads_again() {
     let h = harness_with_capacity(6).await;
     let (mut alice, _bob, mut carol) = trio(&h).await;
     alice.send("den", "carol reads this").await.unwrap();
-    assert_eq!(inbox(&mut carol, "den").await, ["alice: carol reads this"]);
+    assert_eq!(inbox(&mut carol, "den").await, ["Alice: carol reads this"]);
 
     for _ in 0..8 {
         alice.self_update("den").await.unwrap();
@@ -612,11 +612,11 @@ async fn a_client_that_fell_behind_is_re_added_and_reads_again() {
     alice.readd_member("den", "carol").await.unwrap();
     carol.join_room("den").await.unwrap();
     alice.send("den", "welcome back").await.unwrap();
-    assert_eq!(inbox(&mut carol, "den").await, ["alice: welcome back"]);
+    assert_eq!(inbox(&mut carol, "den").await, ["Alice: welcome back"]);
     carol.send("den", "thanks").await.unwrap();
     assert!(inbox(&mut alice, "den")
         .await
-        .contains(&"carol: thanks".to_string()));
+        .contains(&"Carol: thanks".to_string()));
     let (_, mut names) = alice.group_members("den").unwrap();
     names.sort();
     assert_eq!(

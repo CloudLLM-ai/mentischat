@@ -304,7 +304,6 @@ async fn send_push(socket: &mut WebSocket, push: PushFrame) -> Result<(), ()> {
     Ok(())
 }
 
-/// An `error` frame for `e`, carrying the request's `ref` if it had one.
 /// `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that carried
 /// a `ref`, sent once the acknowledgement has been applied. `upTo` is the id
 /// acknowledged, as a string like every other message id on the wire.
@@ -316,6 +315,7 @@ pub fn acked_frame(up_to: u64, reference: &Value) -> Value {
     )
 }
 
+/// An `error` frame for `e`, carrying the request's `ref` if it had one.
 fn error_frame(e: &MailboxError, reference: Option<&Value>) -> Value {
     typed("error", e.to_json(), reference)
 }

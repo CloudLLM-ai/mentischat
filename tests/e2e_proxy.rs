@@ -106,31 +106,6 @@ impl Harness {
         }
     }
 
-    /// `history` with `with` until its page holds a message whose body is
-    /// `body`, or five seconds pass; the last page either way.
-    ///
-    /// A read message reaches `history` when the proxy's acknowledgement
-    /// reaches the daemon, which happens after the `check_inbox` that read
-    /// it has returned.
-    async fn history_with_until(&mut self, agent: &str, with: &str, body: &str) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let (err, page) = self
-                .tool("history", json!({ "agent": agent, "with": with }))
-                .await;
-            assert!(!err, "{page}");
-            let found = page["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|m| m["body"] == body);
-            if found || std::time::Instant::now() >= deadline {
-                return page;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }
-
     /// A tool call: `(is_error, parsed JSON text)`.
     async fn tool(&mut self, name: &str, args: Value) -> (bool, Value) {
         let reply = self
@@ -2537,9 +2512,10 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
             .any(|m| m["verified"] == true),
         "{room_hist}"
     );
-    let dm_hist = bob
-        .history_with_until("bob", "alice", "dm for history")
+    let (err, dm_hist) = bob
+        .tool("history", json!({ "agent": "bob", "with": "alice" }))
         .await;
+    assert!(!err, "{dm_hist}");
     assert!(
         dm_hist["messages"]
             .as_array()
@@ -2584,8 +2560,9 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         .await;
     assert!(!err, "{inbox}");
     assert_eq!(inbox["messages"][0]["verified"], false, "{inbox}");
-    let h = carol
-        .history_with_until("carol", "raw", "plain unsigned")
+    let (err, h) = carol
+        .tool("history", json!({ "agent": "carol", "with": "raw" }))
         .await;
+    assert!(!err, "{h}");
     assert_eq!(h["messages"][0]["verified"], false, "{h}");
 }

@@ -1042,8 +1042,8 @@ async fn pull_from_stream(
         }
     };
     if let Some(up_to) = batch.max_id {
-        if let Some(stream) = bound.stream.as_ref() {
-            let _ = stream.ack(up_to);
+        if let Some(stream) = bound.stream.as_mut() {
+            let _ = stream.ack_confirmed(up_to).await;
         }
     }
     let secure = bound.client.secure_rooms();

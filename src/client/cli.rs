@@ -396,7 +396,9 @@ pub fn parse_with(
     match (words.as_slice(), agent) {
         (["run"], agent) if http.is_some() => {
             if agent.is_some() || harness.as_deref() != Some(HARNESS) {
-                return Err(err("--http serves the gateway: pass --harness gateway only"));
+                return Err(err(
+                    "--http serves the gateway: pass --harness gateway only",
+                ));
             }
             let (Some(team), Some(audience)) = (access_team, access_aud) else {
                 return Err(err(

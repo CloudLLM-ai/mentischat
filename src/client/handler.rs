@@ -93,10 +93,7 @@ impl Bound {
         let Ok(room) = RoomName::parse(room) else {
             return false;
         };
-        let path = format!(
-            "/signed/rooms/{room}/welcome?agent={}",
-            self.client.agent()
-        );
+        let path = format!("/signed/rooms/{room}/welcome?agent={}", self.client.agent());
         matches!(
             self.daemon.call("GET", &path, None).await,
             Ok(reply) if reply.get("welcome").and_then(Value::as_str).is_some()

@@ -209,7 +209,10 @@ impl Gateway {
         if !NAME_REFUSALS.contains(&code) || body.get("hint").is_some() {
             return result;
         }
-        body["hint"] = json!(refused_name_hint(name.unwrap_or("you asked for"), &self.held()));
+        body["hint"] = json!(refused_name_hint(
+            name.unwrap_or("you asked for"),
+            &self.held()
+        ));
         result["content"][0]["text"] = json!(body.to_string());
         result
     }

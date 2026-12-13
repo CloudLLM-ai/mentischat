@@ -102,7 +102,11 @@ impl NameTable {
         let entries: Vec<Arc<Entry>> = self.entries.lock().values().cloned().collect();
         let mut names: Vec<String> = entries
             .iter()
-            .filter(|e| e.slot.try_lock().map_or(true, |s| matches!(*s, Slot::Bound(_))))
+            .filter(|e| {
+                e.slot
+                    .try_lock()
+                    .map_or(true, |s| matches!(*s, Slot::Bound(_)))
+            })
             .map(|e| e.name.clone())
             .collect();
         names.sort_by_key(|n| n.to_ascii_lowercase());

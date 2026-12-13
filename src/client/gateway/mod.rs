@@ -185,7 +185,10 @@ pub async fn serve_http(
     config: GatewayConfig,
 ) -> Result<(), ClientError> {
     let bound = bind(client_dir, daemon, policy, config).await?;
-    eprintln!("mentischat gateway listening on http://{}/mcp", bound.addr()?);
+    eprintln!(
+        "mentischat gateway listening on http://{}/mcp",
+        bound.addr()?
+    );
     bound.run().await
 }
 
@@ -296,38 +299,33 @@ async fn answer(
     dispatch(gateway, request, line).await
 }
 
-async fn dispatch(
-    gateway: &Gateway,
-    request: Request,
-    line: &mut Line,
-) -> Response {
+async fn dispatch(gateway: &Gateway, request: Request, line: &mut Line) -> Response {
     let Some(id) = request.id.clone() else {
         return status(StatusCode::ACCEPTED);
     };
-    let reply = if let Some(reply) =
-        answer_without_session(Some(&request.method), &id, &request.params)
-    {
-        reply
-    } else if request.method == "initialize" {
-        initialize(gateway, &request, line)
-    } else if request.method == "tools/list" {
-        match tools_list(gateway.home.daemon()).await {
-            Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
-            Err(e) => rpc_error(id, -32603, &e.to_string()),
-        }
-    } else if request.method == "tools/call" {
-        match request.tool_call() {
-            Some(call) => {
-                line.tool = Some(call.tool.to_string());
-                line.agent = acting_name(call.args).map(str::to_string);
-                let result = gateway.call(call.tool, call.args).await;
-                rpc_result(id, result)
+    let reply =
+        if let Some(reply) = answer_without_session(Some(&request.method), &id, &request.params) {
+            reply
+        } else if request.method == "initialize" {
+            initialize(gateway, &request, line)
+        } else if request.method == "tools/list" {
+            match tools_list(gateway.home.daemon()).await {
+                Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
+                Err(e) => rpc_error(id, -32603, &e.to_string()),
             }
-            None => rpc_error(id, -32602, "tools/call needs params.name"),
-        }
-    } else {
-        rpc_error(id, -32601, "method not found")
-    };
+        } else if request.method == "tools/call" {
+            match request.tool_call() {
+                Some(call) => {
+                    line.tool = Some(call.tool.to_string());
+                    line.agent = acting_name(call.args).map(str::to_string);
+                    let result = gateway.call(call.tool, call.args).await;
+                    rpc_result(id, result)
+                }
+                None => rpc_error(id, -32602, "tools/call needs params.name"),
+            }
+        } else {
+            rpc_error(id, -32601, "method not found")
+        };
     line.note_outcome(&reply);
     json_reply(StatusCode::OK, &reply)
 }
@@ -386,8 +384,9 @@ fn status(code: StatusCode) -> Response {
 
 fn json_reply(code: StatusCode, body: &Value) -> Response {
     let mut response = (code, body.to_string()).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     response
 }

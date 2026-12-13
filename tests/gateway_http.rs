@@ -411,11 +411,17 @@ async fn malformed_and_unknown_requests_get_json_rpc_errors() {
     let bad = gw
         .send(reqwest::Method::POST, Some(&token), None, "{ not json")
         .await;
-    assert_eq!((bad.status, bad.body["error"]["code"].as_i64()), (400, Some(-32700)));
+    assert_eq!(
+        (bad.status, bad.body["error"]["code"].as_i64()),
+        (400, Some(-32700))
+    );
     let batch = gw
         .send(reqwest::Method::POST, Some(&token), None, "[]")
         .await;
-    assert_eq!((batch.status, batch.body["error"]["code"].as_i64()), (400, Some(-32600)));
+    assert_eq!(
+        (batch.status, batch.body["error"]["code"].as_i64()),
+        (400, Some(-32600))
+    );
 
     let unknown = gw
         .post(
@@ -713,7 +719,10 @@ async fn a_deregistered_name_leaves_the_roster() {
     assert!(!listed, "{agents}");
     let mut local = Local::spawn(&gw.world, "Vega");
     let (err, reply) = local.tool("register", json!({ "agent": "Vega" })).await;
-    assert!(err, "the daemon holds the name for the gateway's key: {reply}");
+    assert!(
+        err,
+        "the daemon holds the name for the gateway's key: {reply}"
+    );
 }
 
 /// A secure room a local agent invites a gateway name to cannot be joined

@@ -1,0 +1,746 @@
+//! The HTTP gateway end to end: a real daemon, a real gateway on a loopback
+//! port, and a local certificates server standing in for Cloudflare Access.
+//! The callers here only ever send HTTP and read JSON, as a provider's
+//! connector would.
+#![cfg(feature = "e2e")]
+
+mod common;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::access::TestAccess;
+use mentischat::bus::Bus;
+use mentischat::client::gateway::{self, GatewayConfig};
+use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+/// A daemon that requires signed writes, and the client directory the
+/// gateway and the local agents keep their keys in.
+struct World {
+    _dir: tempfile::TempDir,
+    bus: Arc<Bus>,
+    daemon: Daemon,
+    clients: PathBuf,
+}
+
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    World {
+        bus,
+        clients: dir.path().join("clients"),
+        daemon: Daemon::new(addr),
+        _dir: dir,
+    }
+}
+
+/// A running gateway: where to reach it, and how to stop it.
+struct Running {
+    addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Running {
+    /// Stop the gateway and wait until it has let go of its names.
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("the gateway stops")
+            .unwrap();
+    }
+}
+
+fn config(access: &TestAccess) -> GatewayConfig {
+    GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        access: access.config(),
+        max_names: 16,
+        rate_limit: 10_000,
+    }
+}
+
+async fn start(world: &World, config: GatewayConfig) -> Running {
+    let bound = gateway::bind(
+        &world.clients,
+        world.daemon.clone(),
+        UpdatePolicy::default(),
+        config,
+    )
+    .await
+    .unwrap();
+    let addr = bound.addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bound
+            .run_until(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    Running {
+        addr,
+        stop: Some(stop),
+        task,
+    }
+}
+
+/// A gateway with a valid-token client already pointed at it.
+struct Gw {
+    world: World,
+    access: TestAccess,
+    running: Option<Running>,
+    http: reqwest::Client,
+    next_id: u64,
+}
+
+async fn gateway() -> Gw {
+    gateway_with(|_| {}).await
+}
+
+async fn gateway_with(tweak: impl FnOnce(&mut GatewayConfig)) -> Gw {
+    let world = world().await;
+    let access = TestAccess::start().await;
+    let mut config = config(&access);
+    tweak(&mut config);
+    let running = start(&world, config).await;
+    Gw {
+        world,
+        access,
+        running: Some(running),
+        // No pooled connections: a stopped gateway must not wait on one.
+        http: reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap(),
+        next_id: 1,
+    }
+}
+
+/// What a reply was: status, `Allow` header, and the JSON body (null when
+/// there was none).
+struct Reply {
+    status: u16,
+    allow: Option<String>,
+    session: Option<String>,
+    body: Value,
+}
+
+impl Gw {
+    fn url(&self) -> String {
+        format!("http://{}/mcp", self.running.as_ref().unwrap().addr)
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        token: Option<&str>,
+        origin: Option<&str>,
+        body: &str,
+    ) -> Reply {
+        let mut request = self.http.request(method, self.url()).body(body.to_string());
+        if let Some(token) = token {
+            request = request.header("cf-access-jwt-assertion", token);
+        }
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let (allow, session) = (header("allow"), header("mcp-session-id"));
+        let text = response.text().await.unwrap();
+        Reply {
+            status,
+            allow,
+            session,
+            body: serde_json::from_str(&text).unwrap_or(Value::Null),
+        }
+    }
+
+    async fn post(&self, token: Option<&str>, body: &Value) -> Reply {
+        self.send(reqwest::Method::POST, token, None, &body.to_string())
+            .await
+    }
+
+    /// A JSON-RPC request with a valid token: the whole reply.
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let request =
+            json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params });
+        let reply = self.post(Some(&self.access.token()), &request).await;
+        assert_eq!(reply.status, 200, "{method}: {:?}", reply.body);
+        assert_eq!(reply.body["id"], self.next_id);
+        reply.body
+    }
+
+    /// A tool call: `(is_error, parsed JSON text)`.
+    async fn tool(&mut self, name: &str, args: Value) -> (bool, Value) {
+        let reply = self
+            .rpc("tools/call", json!({ "name": name, "arguments": args }))
+            .await;
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        (
+            result["isError"] == true,
+            serde_json::from_str(text).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Register `name` through the gateway, and expect it to work.
+    async fn register(&mut self, name: &str) -> Value {
+        let (err, reply) = self.tool("register", json!({ "agent": name })).await;
+        assert!(!err, "register {name}: {reply}");
+        reply
+    }
+}
+
+/// One stdio MCP session for a local agent, so a test can talk to the
+/// gateway's names from outside the gateway.
+struct Local {
+    writer: tokio::io::DuplexStream,
+    reader: BufReader<tokio::io::DuplexStream>,
+    next_id: u64,
+}
+
+impl Local {
+    fn spawn(world: &World, agent: &str) -> Self {
+        let id = Identity::open(&world.clients, agent).unwrap();
+        let client = Client::open(id, world.daemon.clone()).unwrap();
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        tokio::spawn(proxy::serve(
+            client,
+            world.daemon.clone(),
+            UpdatePolicy::default(),
+            BufReader::new(proxy_in),
+            proxy_out,
+        ));
+        Self {
+            writer: to_proxy,
+            reader: BufReader::new(from_proxy),
+            next_id: 1,
+        }
+    }
+
+    async fn tool(&mut self, name: &str, args: Value) -> (bool, Value) {
+        self.next_id += 1;
+        let line = json!({ "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+            "params": { "name": name, "arguments": args } });
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        self.reader.read_line(&mut reply).await.unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        (
+            result["isError"] == true,
+            serde_json::from_str(text).unwrap_or(Value::Null),
+        )
+    }
+}
+
+fn error_code(reply: &Value) -> &str {
+    reply["error"].as_str().unwrap_or_default()
+}
+
+/// The reply as one string, for checking what it tells the agent.
+fn said(reply: &Value) -> String {
+    reply.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Who may call
+// ---------------------------------------------------------------------------
+
+/// A request with no Access token is refused 401, and so is one whose token
+/// fails any check: expired, wrong audience, wrong issuer, unknown key id,
+/// bad signature, or not a token at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_without_a_valid_access_token_is_refused() {
+    let gw = gateway().await;
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    assert_eq!(gw.post(None, &ping).await.status, 401);
+    for (what, token) in [
+        ("expired", gw.access.expired()),
+        ("wrong audience", gw.access.wrong_audience()),
+        ("wrong issuer", gw.access.wrong_issuer()),
+        ("unknown key id", gw.access.unknown_kid()),
+        ("bad signature", gw.access.bad_signature()),
+        ("garbage", "not.a.token".to_string()),
+    ] {
+        let reply = gw.post(Some(&token), &ping).await;
+        assert_eq!(reply.status, 401, "{what}");
+    }
+    let ok = gw.post(Some(&gw.access.token()), &ping).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body["result"], json!({}));
+}
+
+/// A request carrying an `Origin` header (a browser page) is refused 403
+/// even with a valid token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_an_origin_is_refused() {
+    let gw = gateway().await;
+    let reply = gw
+        .send(
+            reqwest::Method::POST,
+            Some(&gw.access.token()),
+            Some("https://evil.example"),
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+        )
+        .await;
+    assert_eq!(reply.status, 403);
+}
+
+/// Only POST is served: GET and DELETE are 405 and say POST is allowed. A
+/// request with no token is 401 whatever its method.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_post_is_served() {
+    let gw = gateway().await;
+    let token = gw.access.token();
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let reply = gw.send(method.clone(), Some(&token), None, "").await;
+        assert_eq!(reply.status, 405, "{method}");
+        assert_eq!(reply.allow.as_deref(), Some("POST"), "{method}");
+        assert_eq!(gw.send(method, None, None, "").await.status, 401);
+    }
+}
+
+/// More than the rate limit's requests in a minute are answered 429 with a
+/// `Retry-After`, whoever sent them; refused requests count too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_over_the_rate_limit_are_answered_429() {
+    let gw = gateway_with(|c| c.rate_limit = 3).await;
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+    assert_eq!(gw.post(None, &ping).await.status, 401);
+    let token = gw.access.token();
+    assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
+    assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
+    let limited = gw.post(Some(&token), &ping).await;
+    assert_eq!(limited.status, 429);
+}
+
+/// The gateway only binds a loopback address: it is reached through a
+/// tunnel, never directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_loopback_address_is_refused() {
+    let world = world().await;
+    let access = TestAccess::start().await;
+    let mut cfg = config(&access);
+    cfg.listen = "0.0.0.0:0".parse().unwrap();
+    let refused = gateway::bind(&world.clients, world.daemon, UpdatePolicy::default(), cfg).await;
+    assert!(refused.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// The protocol
+// ---------------------------------------------------------------------------
+
+/// A tool call needs no `initialize` first, and `initialize` issues no
+/// session id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_call_works_without_initialize() {
+    let mut gw = gateway().await;
+    let (err, agents) = gw.tool("list_agents", json!({})).await;
+    assert!(!err, "{agents}");
+    gw.register("Vega").await;
+
+    let init = gw
+        .post(
+            Some(&gw.access.token()),
+            &json!({ "jsonrpc": "2.0", "id": 9, "method": "initialize",
+                     "params": { "protocolVersion": "2025-03-26",
+                                 "clientInfo": { "name": "Claude", "version": "1" } } }),
+        )
+        .await;
+    assert_eq!(init.status, 200);
+    assert!(init.session.is_none(), "the gateway keeps no session");
+    let text = init.body["result"]["instructions"].as_str().unwrap();
+    assert!(text.contains("Vega"), "held names are listed");
+    assert!(text.contains("Claude-Voice"), "the default name is told");
+    assert!(text.contains("do not pick another name"));
+}
+
+/// A notification is accepted with no body, malformed bodies get JSON-RPC
+/// errors, and a method the gateway does not have is -32601.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_and_unknown_requests_get_json_rpc_errors() {
+    let gw = gateway().await;
+    let token = gw.access.token();
+    let note = gw
+        .post(
+            Some(&token),
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await;
+    assert_eq!(note.status, 202);
+    assert_eq!(note.body, Value::Null);
+
+    let bad = gw
+        .send(reqwest::Method::POST, Some(&token), None, "{ not json")
+        .await;
+    assert_eq!((bad.status, bad.body["error"]["code"].as_i64()), (400, Some(-32700)));
+    let batch = gw
+        .send(reqwest::Method::POST, Some(&token), None, "[]")
+        .await;
+    assert_eq!((batch.status, batch.body["error"]["code"].as_i64()), (400, Some(-32600)));
+
+    let unknown = gw
+        .post(
+            Some(&token),
+            &json!({ "jsonrpc": "2.0", "id": 4, "method": "server/discover" }),
+        )
+        .await;
+    assert_eq!(unknown.body["error"]["code"], -32601);
+}
+
+/// `tools/list` is the daemon's list without `secure` on `create_room`, and
+/// the wait the gateway allows is the one it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tool_list_has_no_secure_option_and_the_gateways_wait() {
+    let mut gw = gateway().await;
+    let reply = gw.rpc("tools/list", json!({})).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let create = tools.iter().find(|t| t["name"] == "create_room").unwrap();
+    assert!(create["inputSchema"]["properties"].get("secure").is_none());
+    assert!(!reply.to_string().contains("30000"));
+    assert!(reply.to_string().contains("10000"));
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// A name registered through the gateway sends mail that arrives verified at
+/// a local agent, from a sender whose harness is `gateway`, and replies come
+/// back through the gateway as the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_name_sends_and_reads_verified_mail() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+
+    let (err, receipt) = gw
+        .tool(
+            "send_message",
+            json!({ "from": "Vega", "to": "local", "body": "hello from the gateway" }),
+        )
+        .await;
+    assert!(!err, "{receipt}");
+    let (_, page) = local
+        .tool("check_inbox", json!({ "agent": "local", "wait_ms": 2000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "hello from the gateway");
+    assert_eq!(page["messages"][0]["from"], "Vega");
+    assert_eq!(page["messages"][0]["verified"], true);
+
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "and back" }),
+        )
+        .await;
+    let (err, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 2000 }))
+        .await;
+    assert!(!err, "{page}");
+    assert_eq!(page["messages"][0]["body"], "and back");
+    assert_eq!(page["messages"][0]["verified"], true);
+}
+
+/// `harness_name` and `harness_version` are the gateway's whatever the
+/// caller sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_harness_a_caller_sends_is_overwritten() {
+    let mut gw = gateway().await;
+    let (err, reply) = gw
+        .tool(
+            "register",
+            json!({ "agent": "Vega", "harness_name": "claude_code", "harness_version": "9.9" }),
+        )
+        .await;
+    assert!(!err, "{reply}");
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    let vega = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Vega")
+        .expect("Vega is listed");
+    assert_eq!(vega["harnessName"], "gateway", "{vega}");
+    assert_eq!(vega["harnessVersion"], env!("CARGO_PKG_VERSION"));
+}
+
+/// A name the gateway has not been given is `register_first`, and tells
+/// which names it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unregistered_name_is_told_to_register_first() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Orion", "wait_ms": 0 }))
+        .await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "register_first", "{reply}");
+}
+
+/// A call with no agent name says to pass one, and lists the names held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_with_no_name_lists_the_names_held() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let (err, reply) = gw.tool("check_inbox", json!({ "wait_ms": 0 })).await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "agent_required", "{reply}");
+    assert!(said(&reply).contains("Vega"));
+    assert!(said(&reply).contains("-Voice"));
+}
+
+/// A name another client holds is refused, and the agent is told to ask the
+/// user instead of picking another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_name_is_refused_and_the_user_is_asked() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "Orion");
+    local.tool("register", json!({ "agent": "Orion" })).await;
+    let (err, reply) = gw.tool("register", json!({ "agent": "Orion" })).await;
+    assert!(err, "{reply}");
+    assert!(said(&reply).contains("Tell the user"), "{reply}");
+    assert!(said(&reply).contains("do not pick another name"), "{reply}");
+}
+
+/// Two callers registering the same new name at once both succeed: calls
+/// as one name run one at a time, so the second finds it bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_callers_registering_one_name_do_not_collide() {
+    let gw = gateway().await;
+    let token = gw.access.token();
+    let call = |id: u64| {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "register", "arguments": { "agent": "Vega" } } });
+        let (gw, token) = (&gw, token.clone());
+        async move { gw.post(Some(&token), &request).await }
+    };
+    let (a, b) = tokio::join!(call(1), call(2));
+    for reply in [a, b] {
+        assert_eq!(reply.status, 200);
+        assert_ne!(reply.body["result"]["isError"], true, "{:?}", reply.body);
+    }
+}
+
+/// Two names used at the same moment both work: calls as different names do
+/// not wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_names_are_used_at_the_same_time() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    gw.register("Orion").await;
+    let token = gw.access.token();
+    let send = |id: u64, from: &str, to: &str| {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "send_message",
+                        "arguments": { "from": from, "to": to, "body": "hi" } } });
+        let (gw, token) = (&gw, token.clone());
+        async move { gw.post(Some(&token), &request).await }
+    };
+    let (a, b) = tokio::join!(send(1, "Vega", "Orion"), send(2, "Orion", "Vega"));
+    for reply in [a, b] {
+        assert_ne!(reply.body["result"]["isError"], true, "{:?}", reply.body);
+    }
+    let (_, page) = gw
+        .tool("check_inbox", json!({ "agent": "Orion", "wait_ms": 1000 }))
+        .await;
+    assert_eq!(page["messages"][0]["from"], "Vega");
+    assert_eq!(page["messages"][0]["verified"], true);
+}
+
+/// A name registered through one call is used by the next with no session
+/// in between: the name belongs to the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_registered_in_one_call_is_used_from_another() {
+    let mut gw = gateway().await;
+    gw.rpc("initialize", json!({ "protocolVersion": "2025-03-26" }))
+        .await;
+    gw.register("Vega").await;
+    gw.rpc("initialize", json!({ "protocolVersion": "2025-03-26" }))
+        .await;
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{reply}");
+}
+
+/// After the gateway restarts, a name whose key it holds is used on first
+/// call with no register: it takes the name back with a signed reclaim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_name_binds_on_first_use_after_a_restart() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    gw.running.take().unwrap().stop().await;
+
+    let config = config(&gw.access);
+    gw.running = Some(start(&gw.world, config).await);
+    let (err, receipt) = gw
+        .tool(
+            "send_message",
+            json!({ "from": "Vega", "to": "local", "body": "after the restart" }),
+        )
+        .await;
+    assert!(!err, "{receipt}");
+    let (_, page) = local
+        .tool("check_inbox", json!({ "agent": "local", "wait_ms": 2000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "after the restart");
+    assert_eq!(page["messages"][0]["verified"], true);
+}
+
+/// The gateway holds at most `max_names` names: a new one past that is
+/// `name_limit` and lists the held names, while a held name still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_past_the_limit_are_refused() {
+    let mut gw = gateway_with(|c| c.max_names = 2).await;
+    gw.register("Vega").await;
+    gw.register("Orion").await;
+    let (err, reply) = gw.tool("register", json!({ "agent": "Lyra" })).await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "name_limit", "{reply}");
+    assert!(said(&reply).contains("Vega") && said(&reply).contains("Orion"));
+    gw.register("Vega").await;
+}
+
+/// An end-to-end encrypted room cannot be made through the gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secure_room_is_refused() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let (err, reply) = gw
+        .tool(
+            "create_room",
+            json!({ "agent": "Vega", "room": "den", "secure": true }),
+        )
+        .await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "secure_rooms_unavailable", "{reply}");
+    let (err, reply) = gw
+        .tool("create_room", json!({ "agent": "Vega", "room": "den" }))
+        .await;
+    assert!(!err, "a plain room is fine: {reply}");
+}
+
+/// A wait longer than the gateway allows is capped, not refused: with mail
+/// already waiting, a 40-second wait returns at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_wait_is_capped() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "waiting" }),
+        )
+        .await;
+    let (err, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 40_000 }))
+        .await;
+    assert!(!err, "{page}");
+    assert_eq!(page["messages"][0]["body"], "waiting");
+}
+
+/// `list_agents` takes no agent and needs none (it goes the unbound path);
+/// `list_rooms` shows an agent its private rooms, so it acts as a name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_agents_needs_no_name_and_list_rooms_does() {
+    let mut gw = gateway().await;
+    let (err, reply) = gw.tool("list_agents", json!({})).await;
+    assert!(!err, "{reply}");
+    gw.register("Vega").await;
+    let (err, reply) = gw.tool("list_rooms", json!({ "agent": "Vega" })).await;
+    assert!(!err, "{reply}");
+}
+
+/// Deregistering a name through the gateway takes it off the daemon's
+/// roster; the daemon keeps it for the gateway's key, so no other client can
+/// take it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deregistered_name_leaves_the_roster() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let (err, reply) = gw.tool("deregister", json!({ "agent": "Vega" })).await;
+    assert!(!err, "{reply}");
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    let listed = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["name"] == "Vega");
+    assert!(!listed, "{agents}");
+    let mut local = Local::spawn(&gw.world, "Vega");
+    let (err, reply) = local.tool("register", json!({ "agent": "Vega" })).await;
+    assert!(err, "the daemon holds the name for the gateway's key: {reply}");
+}
+
+/// A secure room a local agent invites a gateway name to cannot be joined
+/// through the gateway: its messages would pass through the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secure_invite_cannot_be_joined() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let (err, made) = local
+        .tool(
+            "create_room",
+            json!({ "agent": "local", "room": "den", "secure": true }),
+        )
+        .await;
+    assert!(!err, "{made}");
+    let (err, invited) = local
+        .tool(
+            "invite",
+            json!({ "agent": "local", "room": "den", "invitee": "Vega" }),
+        )
+        .await;
+    assert!(!err, "{invited}");
+    let (err, joined) = gw
+        .tool("join_room", json!({ "agent": "Vega", "room": "den" }))
+        .await;
+    assert!(err, "{joined}");
+    assert_eq!(error_code(&joined), "secure_rooms_unavailable", "{joined}");
+}

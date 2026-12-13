@@ -1,6 +1,6 @@
-//! `provider` is the model's vendor: kept when given, inferred from the model
-//! or a single-vendor harness, and an older client's harness-as-provider read
-//! as the harness. Through `resolve` and through `register`.
+//! `provider` is the model's vendor: set from the model when it names one, else
+//! kept when given, and an older client's harness-as-provider read as the
+//! harness. Through `resolve` and through `register`.
 
 mod common;
 
@@ -238,4 +238,28 @@ async fn an_old_skills_provider_claude_code_registers_as_a_harness_with_and_with
     let both = register("Rigel", Some("claude_code")).await;
     assert_eq!(both.provider, None);
     assert_eq!(both.harness_name.as_deref(), Some("claude_code"));
+}
+
+/// The names the HTTP gateway registers with are harnesses: they never become
+/// the provider, and the model still names the vendor.
+#[test]
+fn the_gateways_voice_harnesses_stay_harnesses() {
+    use mentischat::client::gateway::voice_harness;
+    for agent in [
+        Some("Claude-User"),
+        Some("grok-connectors-manager/0.1.0"),
+        Some("openai-mcp/1.0.0"),
+        Some("Google"),
+        Some("curl/8.0"),
+        None,
+    ] {
+        let harness = voice_harness(agent);
+        assert!(is_harness(harness), "{harness}");
+        let r = resolve(None, None, Some(harness.to_string()));
+        assert_eq!(r.provider, None, "{harness}");
+        assert_eq!(r.harness_name.as_deref(), Some(harness));
+        let r = resolve(None, Some("claude-opus"), Some(harness.to_string()));
+        assert_eq!(vendor(&r), Some("anthropic"), "{harness}");
+        assert_eq!(r.harness_name.as_deref(), Some(harness));
+    }
 }

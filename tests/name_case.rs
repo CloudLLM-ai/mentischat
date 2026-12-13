@@ -174,3 +174,81 @@ async fn a_released_name_takes_the_spelling_of_its_next_registration() {
         .expect("reclaim in the hold");
     assert_eq!(out.agent, "Vega", "a new registration, so capitalised");
 }
+
+/// Open a bus over `data` with the SQLite store, register `vega` and `orion`,
+/// then stop it cleanly or drop it as a crash would. `Orion` is then rewritten
+/// in the database as an older version stored it, in lower case: its row, and
+/// the restart snapshot a clean stop leaves.
+async fn restart_fixture(data: &std::path::Path, clean: bool) {
+    use mentischat::bus::STORE_FILE;
+    let db = data.join(STORE_FILE);
+    {
+        let bus = Bus::new(data).expect("bus").with_store(&db).expect("store");
+        bus.register(&name("vega")).await.expect("register");
+        bus.register(&name("orion")).await.expect("register");
+        assert_eq!(
+            bus.whois(&name("orion")).await.expect("whois").agent,
+            "Orion"
+        );
+        if clean {
+            bus.close().await;
+        }
+    }
+    let conn = rusqlite::Connection::open(&db).expect("open the database");
+    let rows = conn
+        .execute(
+            "UPDATE agents SET name = 'orion', record_json = json_set(record_json, '$.name', 'orion') \
+             WHERE name_folded = 'orion'",
+            [],
+        )
+        .expect("rewrite the row");
+    assert_eq!(rows, 1);
+    if clean {
+        let snapshots = conn
+            .execute(
+                "UPDATE state_snapshot SET payload = replace(payload, '\"name\":\"Orion\"', '\"name\":\"orion\"')",
+                [],
+            )
+            .expect("rewrite the snapshot");
+        assert_eq!(snapshots, 1, "a clean stop leaves a restart snapshot");
+    }
+}
+
+async fn both_spellings_after_a_restart(data: &std::path::Path) {
+    use mentischat::bus::STORE_FILE;
+    let bus = Bus::new(data)
+        .expect("bus")
+        .with_store(&data.join(STORE_FILE))
+        .expect("store");
+    let mut roster = spelled(&bus).await;
+    roster.sort();
+    assert_eq!(roster, ["Vega", "orion"], "each keeps its spelling");
+    assert_eq!(bus.whois(&name("VEGA")).await.expect("whois").agent, "Vega");
+    assert_eq!(
+        bus.whois(&name("Orion")).await.expect("whois").agent,
+        "orion"
+    );
+    let err = bus.register(&name("ORION")).await.expect_err("taken");
+    assert!(matches!(err, MailboxError::NameTaken { .. }), "{err:?}");
+    bus.close().await;
+}
+
+/// Spellings survive a clean stop and restart over a real data directory: a
+/// name registered now is stored capitalised, a row an older version stored in
+/// lower case keeps its spelling, and either is found by any spelling.
+#[tokio::test]
+async fn both_spellings_survive_a_clean_restart_over_the_sqlite_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    restart_fixture(&data, true).await;
+    both_spellings_after_a_restart(&data).await;
+}
+
+/// The same after a crash, which restores from the agent rows.
+#[tokio::test]
+async fn both_spellings_survive_a_crash_over_the_sqlite_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    restart_fixture(&data, false).await;
+    both_spellings_after_a_restart(&data).await;
+}

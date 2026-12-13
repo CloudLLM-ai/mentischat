@@ -49,24 +49,25 @@ fn every_model_prefix_names_its_vendor() {
 }
 
 #[test]
-fn every_single_vendor_harness_names_its_vendor() {
-    let rows = [
-        ("claude_code", Some("anthropic")),
-        ("claude_desktop", Some("anthropic")),
-        ("grok_build", Some("xai")),
-        ("codex", Some("openai")),
-        ("cursor", None),
-        ("opencode", None),
-        ("antigravity", None),
-        ("antigravity_cli", None),
-        ("gateway", None),
-        ("mentischat-dashboard", None),
+fn every_known_harness_is_listed_and_infers_no_vendor() {
+    let harnesses = [
+        "claude_code",
+        "claude_desktop",
+        "grok_build",
+        "codex",
+        "cursor",
+        "opencode",
+        "antigravity",
+        "antigravity_cli",
+        "gateway",
+        "mentischat-dashboard",
     ];
-    assert_eq!(rows.len(), HARNESSES.len(), "every harness is tested");
-    for (harness, want) in rows {
+    assert_eq!(harnesses.len(), HARNESSES.len(), "every harness is tested");
+    for harness in harnesses {
         assert!(is_harness(harness), "{harness}");
+        // The provider comes from the model or an explicit value only.
         let r = resolve(None, None, Some(harness.to_string()));
-        assert_eq!(vendor(&r), want, "{harness}");
+        assert_eq!(r.provider, None, "{harness}");
         assert_eq!(r.harness_name.as_deref(), Some(harness));
     }
     assert!(is_harness("Claude_Code"), "without case");
@@ -85,7 +86,7 @@ fn an_explicit_vendor_is_kept_whatever_the_model_or_harness() {
 }
 
 #[test]
-fn the_model_decides_before_the_harness() {
+fn the_model_names_the_vendor_whatever_the_harness() {
     let r = resolve(None, Some("gemini-3"), Some("claude_code".into()));
     assert_eq!(vendor(&r), Some("google"));
     let r = resolve(None, Some("claude-opus"), Some("opencode".into()));
@@ -94,22 +95,21 @@ fn the_model_decides_before_the_harness() {
 
 #[test]
 fn a_harness_sent_as_provider_by_an_older_client_is_read_as_the_harness() {
-    // No harness_name: the provider becomes it.
-    let r = resolve(p("Claude_Code"), None, None);
+    // No harness_name: the provider becomes it, and the model names the vendor.
+    let r = resolve(p("Claude_Code"), Some("claude-opus"), None);
     assert_eq!(vendor(&r), Some("anthropic"));
     assert_eq!(r.harness_name.as_deref(), Some("claude_code"));
     let r = resolve(p("cursor"), Some("grok-4"), None);
     assert_eq!(vendor(&r), Some("xai"));
     assert_eq!(r.harness_name.as_deref(), Some("cursor"));
-    let r = resolve(p("opencode"), None, None);
-    assert_eq!(vendor(&r), None, "a multi-vendor harness infers nothing");
-    assert_eq!(r.harness_name.as_deref(), Some("opencode"));
+    // Without a model, nothing names the vendor.
+    let r = resolve(p("claude_code"), None, None);
+    assert_eq!(vendor(&r), None);
+    assert_eq!(r.harness_name.as_deref(), Some("claude_code"));
     // A harness_name too: it is kept and the harness-valued provider dropped.
     let r = resolve(p("claude_code"), None, Some("cursor".into()));
     assert_eq!(vendor(&r), None);
     assert_eq!(r.harness_name.as_deref(), Some("cursor"));
-    let r = resolve(p("grok_build"), None, Some("grok_build".into()));
-    assert_eq!(vendor(&r), Some("xai"));
 }
 
 #[test]
@@ -142,6 +142,7 @@ async fn register_stores_the_inferred_vendor_and_keeps_it_when_nothing_implies_o
             &name("Rigel"),
             Registration {
                 provider: p("grok_build"),
+                model_name: Some("grok-4".into()),
                 ..Registration::default()
             },
         )

@@ -529,8 +529,9 @@ async fn register_over_mcp_takes_a_chosen_name_and_suggests_free_ones() {
     assert_eq!(one["result"]["isError"], false, "{one}");
     assert_eq!(out(&one)["agent"], "Orion");
     assert_eq!(out(&one)["created"], true);
-    // A harness sent as the provider is read as the harness; the vendor is inferred.
-    assert_eq!(out(&one)["provider"], "anthropic");
+    // A harness sent as the provider is read as the harness, and without a
+    // model nothing names the vendor.
+    assert_eq!(out(&one)["provider"], Value::Null);
     assert_eq!(out(&one)["description"], "reviews PRs");
 
     let (_, two) = rpc(&app, "tools/call", call(json!({"agent": "orion"}))).await;
@@ -565,7 +566,7 @@ async fn register_over_mcp_takes_a_chosen_name_and_suggests_free_ones() {
     let roster: Value =
         serde_json::from_str(list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(roster["agents"][0]["description"], "reviews PRs");
-    assert_eq!(roster["agents"][0]["provider"], "anthropic");
+    assert_eq!(roster["agents"][0]["provider"], Value::Null);
     assert_eq!(roster["agents"][0]["harnessName"], "claude_code");
     assert_eq!(roster["agents"][0]["queued"], 0);
     assert_eq!(roster["suggestions"].as_array().unwrap().len(), 5);

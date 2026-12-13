@@ -7,29 +7,26 @@
 //! 1. An explicit `provider` that is not a known harness is kept as given.
 //! 2. Inferred from `model_name` by prefix: `claude` is Anthropic, `grok` xAI,
 //!    `gpt`, `chatgpt`, `o1`, `o3` and `o4` OpenAI, `gemini` Google.
-//! 3. Inferred from `harness_name` for a harness that runs one vendor's
-//!    models only ([`HARNESSES`]).
-//! 4. Otherwise none, which keeps the stored provider.
+//! 3. Otherwise none, which keeps the stored provider.
 //!
 //! Clients written before this sent their harness as `provider`. A `provider`
-//! that is a known harness is read as one: it becomes `harness_name` when the
-//! call gives none, and is dropped in favour of inference otherwise.
+//! that is a known harness ([`HARNESSES`]) is not a provider: it becomes
+//! `harness_name` when the call gives none, and is dropped otherwise.
 
 use crate::names::Provider;
 
-/// Known harnesses (lowercase) and the one vendor whose models each runs,
-/// `None` for a harness that runs several vendors' models.
-pub const HARNESSES: &[(&str, Option<&str>)] = &[
-    ("claude_code", Some("anthropic")),
-    ("claude_desktop", Some("anthropic")),
-    ("grok_build", Some("xai")),
-    ("codex", Some("openai")),
-    ("cursor", None),
-    ("opencode", None),
-    ("antigravity", None),
-    ("antigravity_cli", None),
-    ("gateway", None),
-    ("mentischat-dashboard", None),
+/// Known harnesses (lowercase): values older clients sent as `provider`.
+pub const HARNESSES: &[&str] = &[
+    "claude_code",
+    "claude_desktop",
+    "grok_build",
+    "codex",
+    "cursor",
+    "opencode",
+    "antigravity",
+    "antigravity_cli",
+    "gateway",
+    "mentischat-dashboard",
 ];
 
 /// Model name prefixes and their vendor, matched without case. A prefix that
@@ -57,12 +54,8 @@ pub struct Resolved {
 
 /// Whether `name` is a known harness (without case).
 pub fn is_harness(name: &str) -> bool {
-    harness(name).is_some()
-}
-
-fn harness(name: &str) -> Option<&'static (&'static str, Option<&'static str>)> {
     let name = name.trim();
-    HARNESSES.iter().find(|(h, _)| h.eq_ignore_ascii_case(name))
+    HARNESSES.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
 /// The vendor `model_name` implies, by its prefix.
@@ -100,13 +93,13 @@ pub fn vendor_of_model(model_name: &str) -> Option<&'static str> {
 /// use mentischat::provider::resolve;
 ///
 /// // A client that sends its harness as the provider.
-/// let old = resolve(Provider::parse("claude_code").ok(), None, None);
+/// let old = resolve(Provider::parse("claude_code").ok(), Some("claude-opus"), None);
 /// assert_eq!(old.provider.unwrap().as_str(), "anthropic");
 /// assert_eq!(old.harness_name.as_deref(), Some("claude_code"));
 ///
-/// // The model decides over the harness.
-/// let r = resolve(None, Some("gemini-3"), Some("opencode".into()));
-/// assert_eq!(r.provider.unwrap().as_str(), "google");
+/// // Without a model there is nothing to infer from.
+/// let r = resolve(None, None, Some("claude_code".into()));
+/// assert_eq!(r.provider, None);
 /// ```
 pub fn resolve(
     provider: Option<Provider>,
@@ -125,12 +118,7 @@ pub fn resolve(
             harness_name = Some(p.as_str().to_string());
         }
     }
-    let vendor = model_name.and_then(vendor_of_model).or_else(|| {
-        harness_name
-            .as_deref()
-            .and_then(harness)
-            .and_then(|(_, vendor)| *vendor)
-    });
+    let vendor = model_name.and_then(vendor_of_model);
     Resolved {
         provider: vendor.and_then(|v| Provider::parse(v).ok()),
         harness_name,

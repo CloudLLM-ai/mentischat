@@ -306,6 +306,31 @@ async fn a_request_without_a_valid_access_token_is_refused() {
     assert_eq!(ok.body["result"], json!({}));
 }
 
+/// Only the `Cf-Access-Jwt-Assertion` header is an Access token: the same
+/// valid token sent as a bearer token or as the `CF_Authorization` cookie is
+/// not accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_access_header_counts_as_a_token() {
+    let gw = gateway().await;
+    let token = gw.access.token();
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+    for (name, value) in [
+        ("authorization", format!("Bearer {token}")),
+        ("cookie", format!("CF_Authorization={token}")),
+        ("cf-access-token", token.clone()),
+    ] {
+        let response = gw
+            .http
+            .post(gw.url())
+            .header(name, value)
+            .body(ping.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401, "{name}");
+    }
+}
+
 /// A request carrying an `Origin` header (a browser page) is refused 403
 /// even with a valid token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -697,6 +722,9 @@ async fn list_agents_needs_no_name_and_list_rooms_does() {
     gw.register("Vega").await;
     let (err, reply) = gw.tool("list_rooms", json!({ "agent": "Vega" })).await;
     assert!(!err, "{reply}");
+    let (err, reply) = gw.tool("list_rooms", json!({})).await;
+    assert!(err);
+    assert_eq!(error_code(&reply), "agent_required", "{reply}");
 }
 
 /// Deregistering a name through the gateway takes it off the daemon's
@@ -750,4 +778,128 @@ async fn a_secure_invite_cannot_be_joined() {
         .await;
     assert!(err, "{joined}");
     assert_eq!(error_code(&joined), "secure_rooms_unavailable", "{joined}");
+}
+
+/// A name whose key the gateway holds but that another client now holds at
+/// the daemon is refused clearly each time it is used: no loop, and the
+/// refusal does not leave the key folder locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_name_that_another_client_took_is_refused_not_looped() {
+    let mut gw = gateway().await;
+    // The gateway has a key for Orion but never registered it.
+    let home = mentischat::client::harness_dir(&gw.world.clients, "gateway");
+    Identity::open(&home, "Orion").unwrap();
+    let mut local = Local::spawn(&gw.world, "Orion");
+    let (err, made) = local.tool("register", json!({ "agent": "Orion" })).await;
+    assert!(!err, "{made}");
+
+    for _ in 0..2 {
+        let call = gw.tool("check_inbox", json!({ "agent": "Orion", "wait_ms": 0 }));
+        let (err, reply) = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the refusal comes back");
+        assert!(err, "{reply}");
+        assert_eq!(error_code(&reply), "invalid_signature", "{reply}");
+        assert!(said(&reply).contains("Tell the user"), "{reply}");
+    }
+}
+
+/// A gateway that stops while a call is waiting on a name releases the key
+/// folder's lock: the next gateway binds the same name at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_during_a_call_leaves_no_lock_behind() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let token = gw.access.token();
+    let url = gw.url();
+    let waiting = {
+        let http = gw.http.clone();
+        tokio::spawn(async move {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "check_inbox",
+                            "arguments": { "agent": "Vega", "wait_ms": 1500 } } });
+            http.post(url)
+                .header("cf-access-jwt-assertion", token)
+                .body(request.to_string())
+                .send()
+                .await
+                .map(|r| r.status().as_u16())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gw.running.take().unwrap().stop().await;
+    let _ = waiting.await;
+
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{reply}");
+}
+
+/// A request that carries an `Mcp-Session-Id` the gateway never issued is
+/// served exactly like one without, and a different id each time makes no
+/// difference: the gateway does not read the header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_session_id_it_never_issued_is_ignored() {
+    let gw = gateway().await;
+    let token = gw.access.token();
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "list_agents", "arguments": {} } })
+    .to_string();
+    for id in ["a1b2c3", "ffffffff00000000", "not even hex"] {
+        let post = gw
+            .http
+            .post(gw.url())
+            .header("cf-access-jwt-assertion", &token)
+            .header("mcp-session-id", id)
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status().as_u16(), 200, "{id}");
+        let reply: Value = serde_json::from_str(&post.text().await.unwrap()).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let probe = gw
+            .http
+            .get(gw.url())
+            .header("cf-access-jwt-assertion", &token)
+            .header("mcp-session-id", id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.status().as_u16(), 405, "{id}");
+    }
+}
+
+/// A body over a mebibyte is refused 413 before it is read in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_over_a_mebibyte_is_refused() {
+    let gw = gateway().await;
+    let big = "a".repeat((1 << 20) + 1);
+    let reply = gw
+        .send(reqwest::Method::POST, Some(&gw.access.token()), None, &big)
+        .await;
+    assert_eq!(reply.status, 413);
+}
+
+/// A name deregistered through the gateway leaves its table: using it again
+/// binds it afresh (the daemon holds the name for the gateway's key) instead
+/// of reaching a session that has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deregistered_name_is_bound_afresh_on_next_use() {
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+    let (err, reply) = gw.tool("deregister", json!({ "agent": "Vega" })).await;
+    assert!(!err, "{reply}");
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{reply}");
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    assert!(agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["name"] == "Vega"));
 }

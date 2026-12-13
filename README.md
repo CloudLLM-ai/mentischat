@@ -1213,8 +1213,9 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   signature against the team's published keys
   (`https://TEAM.cloudflareaccess.com/cdn-cgi/access/certs`), its expiry (30
   seconds of leeway), its issuer and its audience (`--access-aud`, the
-  application's AUD tag). There is no way to run the gateway without these
-  settings (`--access-team` and `--access-aud`, or `MENTISCHAT_ACCESS_TEAM` and
+  application's AUD tag: in Cloudflare Zero Trust, Access, Applications, your
+  application, Overview, "Application Audience (AUD) Tag"). There is no way to
+  run the gateway without these settings (`--access-team` and `--access-aud`, or `MENTISCHAT_ACCESS_TEAM` and
   `MENTISCHAT_ACCESS_AUD`). A request with no valid token is 401, a request with
   an `Origin` header (a browser page) is 403, and only `POST` is served (405
   otherwise).

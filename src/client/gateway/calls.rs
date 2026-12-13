@@ -111,7 +111,9 @@ impl Gateway {
                     "harness_version": env!("CARGO_PKG_VERSION") });
                 let bound = self.bind_vacant(&entry, &mut slot, &reclaim).await;
                 if bound["isError"] == true {
-                    return bound;
+                    // The daemon refused the reclaim: the name is registered
+                    // with a different key (another client took it).
+                    return add_hint(bound, &refused_name_hint(&name, &self.held()));
                 }
             }
             let Slot::Bound(bound) = &mut *slot else {
@@ -195,27 +197,33 @@ impl Gateway {
     }
 
     /// Add the hint to a name refusal.
-    fn with_hint(&self, mut result: Value, name: Option<&str>) -> Value {
-        if result["isError"] != true {
-            return result;
-        }
-        let Some(mut body) = result["content"][0]["text"]
+    fn with_hint(&self, result: Value, name: Option<&str>) -> Value {
+        let refused = result["content"][0]["text"]
             .as_str()
             .and_then(|t| serde_json::from_str::<Value>(t).ok())
-        else {
-            return result;
-        };
-        let code = body["error"].as_str().unwrap_or_default();
-        if !NAME_REFUSALS.contains(&code) || body.get("hint").is_some() {
+            .and_then(|body| body["error"].as_str().map(str::to_string))
+            .is_some_and(|code| NAME_REFUSALS.contains(&code.as_str()));
+        if result["isError"] != true || !refused {
             return result;
         }
-        body["hint"] = json!(refused_name_hint(
-            name.unwrap_or("you asked for"),
-            &self.held()
-        ));
-        result["content"][0]["text"] = json!(body.to_string());
-        result
+        let hint = refused_name_hint(name.unwrap_or("you asked for"), &self.held());
+        add_hint(result, &hint)
     }
+}
+
+/// `result`, an error, with `hint` added to its JSON body unless it has one.
+fn add_hint(mut result: Value, hint: &str) -> Value {
+    let Some(mut body) = result["content"][0]["text"]
+        .as_str()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+    else {
+        return result;
+    };
+    if body.get("hint").is_none() {
+        body["hint"] = json!(hint);
+        result["content"][0]["text"] = json!(body.to_string());
+    }
+    result
 }
 
 /// `args` as an object with the wait capped, so a caller cannot park a call

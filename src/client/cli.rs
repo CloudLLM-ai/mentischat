@@ -125,7 +125,7 @@ pub enum Command {
         /// When to refresh the client's key in each secure room.
         update: UpdatePolicy,
     },
-    /// Serve the HTTP gateway (see [`gateway`](super::gateway)).
+    /// Serve the HTTP gateway (see [`gateway`]).
     RunHttp {
         /// Where the daemon is.
         endpoint: Endpoint,

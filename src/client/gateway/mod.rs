@@ -6,7 +6,8 @@
 //! session can read and send mail while the gateway holds the keys and
 //! signs.
 //!
-//! Names belong to the gateway, not to an MCP session (see [`names`]): every
+//! Names belong to the gateway, not to an MCP session (the name table is
+//! one entry per name behind its own lock): every
 //! tool call acts as the agent named in its `agent` (or `from`) argument,
 //! and a call as a name this gateway holds binds it on first use. Every
 //! request passes, in order: no `Origin` header, the rate limit, the Access

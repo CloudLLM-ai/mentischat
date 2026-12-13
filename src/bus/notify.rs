@@ -14,8 +14,9 @@
 //!   or a stream, which share a [`tokio::sync::Notify`] that wakes only
 //!   one);
 //! - summarize what is waiting ([`Bus::notify_digest`]): the count, who from,
-//!   which rooms, and the newest id. Never a body, so secure-room ciphertext
-//!   and the delivery contract are untouched.
+//!   which rooms, and the newest id, counting mail an open stream has leased
+//!   and the agent has not acknowledged. Never a body, so secure-room
+//!   ciphertext and the delivery contract are untouched.
 //!
 //! Up to [`MAX_NOTIFY_PER_AGENT`] sockets may be open for one name; they
 //! coexist with each other, with a stream and with parked pulls.
@@ -29,23 +30,24 @@ use super::state::{Agent, Key, State};
 use super::{Bus, MailErr, MAX_DIGEST_NAMES, MAX_NOTIFY_PER_AGENT};
 use crate::names::AgentName;
 
-/// What is waiting for an agent in `check_inbox`, as a notify frame reports
-/// it: a summary, never message bodies.
+/// What is waiting for an agent, as a notify frame reports it: a summary,
+/// never message bodies.
 ///
-/// Counts what `check_inbox` would return now. Mail a stream has leased is
-/// not counted (the stream's consumer has it), and mail the agent sent itself
-/// never is.
+/// Counts what `check_inbox` would return now plus the mail an open stream has
+/// leased and the agent has not acknowledged, direct and room. Mail the agent
+/// sent itself is never counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailDigest {
-    /// Unread messages, direct and room together. Exact.
+    /// Waiting messages, direct and room together, leased mail included.
+    /// Exact.
     pub unread: usize,
     /// Up to [`MAX_DIGEST_NAMES`] distinct senders, direct mail first, then
     /// room mail by room.
     pub from: Vec<String>,
-    /// Up to [`MAX_DIGEST_NAMES`] names of rooms with unread mail, as the
+    /// Up to [`MAX_DIGEST_NAMES`] names of rooms with waiting mail, as the
     /// rooms were created.
     pub rooms: Vec<String>,
-    /// Id of the newest unread message (0 when `unread` is 0). Two digests
+    /// Id of the newest waiting message (0 when `unread` is 0). Two digests
     /// with the same `newest` and no `check_inbox` between them describe the
     /// same mail, which is how a socket avoids telling the agent twice.
     pub newest: u64,
@@ -133,7 +135,8 @@ impl Bus {
 }
 
 impl State {
-    /// [`MailDigest`] of `agent`'s unread mail; `None` when it has left.
+    /// [`MailDigest`] of the mail waiting for `agent`; `None` when it has
+    /// left.
     ///
     /// Locks the agent, copies what it needs, and releases it before looking
     /// at any room (a room's lock is taken after an agent's, never held

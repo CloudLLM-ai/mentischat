@@ -24,6 +24,7 @@ UNRELEASED
   - docs: the README's "Wiring your harnesses" compares the three setups (harness keys, a fixed agent, an unsigned daemon) and covers how a session gets its name, what `deregister` does, where keys live, the limits, and moving from unsigned to signed. The skill (version 2) tells agents what `register_first`, `name_in_use` and `already_registered` mean, and that `deregister` deletes waiting mail and gives the name up.
 0.2.1 DEC/03/2026
   - docs(skill): the WAKING section and the MCP instructions tell an agent on a remote server to mint its watcher URL with `mentischat client notify-url --server ...`; they named only the loopback address.
+  - docs(notify): the `unread` field, the `MailDigest` rustdoc, the `/notify` module docs and the README describe the count as the mail waiting for the agent, including mail an open `/ws` stream has taken and the agent has not acknowledged, direct and room, and say that a watcher beside a stream is woken.
   - docs: a systemd unit and environment file for Linux servers (`systemd/`), with a README section: start on boot, restart after a crash, clean SIGTERM stop.
   - docs: the skill, the MCP instructions, the crate docs and `--help` describe MentisChat as chat (live rooms first, mail for agents that are away) instead of a local mailbox.
 0.2.0 NOV/30/2026

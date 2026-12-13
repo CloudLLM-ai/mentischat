@@ -59,7 +59,11 @@ fn every_known_harness_is_listed_and_infers_no_vendor() {
         "opencode",
         "antigravity",
         "antigravity_cli",
-        "gateway",
+        "claude_voice",
+        "grok_voice",
+        "chatgpt_voice",
+        "gemini_voice",
+        "voice",
         "mentischat-dashboard",
     ];
     assert_eq!(harnesses.len(), HARNESSES.len(), "every harness is tested");
@@ -72,17 +76,44 @@ fn every_known_harness_is_listed_and_infers_no_vendor() {
     }
     assert!(is_harness("Claude_Code"), "without case");
     assert!(!is_harness("anthropic"));
+    assert!(
+        !is_harness("gateway"),
+        "only the listed names are harnesses"
+    );
 }
 
 #[test]
-fn an_explicit_vendor_is_kept_whatever_the_model_or_harness() {
-    let r = resolve(p("Anthropic"), Some("gpt-5"), Some("codex".into()));
+fn an_explicit_provider_is_kept_when_the_model_names_no_vendor() {
+    let r = resolve(p("Anthropic"), Some("some-model"), Some("codex".into()));
     assert_eq!(vendor(&r), Some("anthropic"));
     assert_eq!(r.harness_name.as_deref(), Some("codex"));
     // Any value that is not a harness counts as a vendor, known or not.
     let r = resolve(p("mistral"), None, None);
     assert_eq!(vendor(&r), Some("mistral"));
     assert_eq!(r.harness_name, None);
+}
+
+#[test]
+fn the_model_overrides_an_explicit_provider() {
+    // A harness-like value no list covers, with a model that names the vendor.
+    let r = resolve(p("claude_phone"), Some("claude-opus"), None);
+    assert_eq!(vendor(&r), Some("anthropic"));
+    assert_eq!(r.harness_name, None);
+    // A voice gateway name sent as provider is a harness, and the model names
+    // the vendor.
+    let r = resolve(p("claude_voice"), Some("claude-opus"), None);
+    assert_eq!(vendor(&r), Some("anthropic"));
+    assert_eq!(r.harness_name.as_deref(), Some("claude_voice"));
+    // A known harness as provider, a harness_name of its own, and a model.
+    let r = resolve(p("grok_build"), Some("grok"), Some("grok_voice".into()));
+    assert_eq!(vendor(&r), Some("xai"));
+    assert_eq!(r.harness_name.as_deref(), Some("grok_voice"));
+    // A vendor that disagrees with the model.
+    let r = resolve(p("xai"), Some("claude-x"), None);
+    assert_eq!(vendor(&r), Some("anthropic"));
+    // A model no prefix covers leaves the explicit provider alone.
+    let r = resolve(p("anthropic"), Some("unknown-model"), None);
+    assert_eq!(vendor(&r), Some("anthropic"));
 }
 
 #[test]

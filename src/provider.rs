@@ -4,14 +4,17 @@
 //! `google`, ...), and `harness_name` the app the agent runs in. On
 //! `register` the daemon fills the provider by [`resolve`], first match wins:
 //!
-//! 1. An explicit `provider` that is not a known harness is kept as given.
-//! 2. Inferred from `model_name` by prefix: `claude` is Anthropic, `grok` xAI,
-//!    `gpt`, `chatgpt`, `o1`, `o3` and `o4` OpenAI, `gemini` Google.
+//! 1. The vendor of `model_name`, by prefix: `claude` is Anthropic, `grok`
+//!    xAI, `gpt`, `chatgpt`, `o1`, `o3` and `o4` OpenAI, `gemini` Google. It
+//!    overrides an explicit `provider`.
+//! 2. An explicit `provider`, unless it is a known harness name.
 //! 3. Otherwise none, which keeps the stored provider.
 //!
 //! Clients written before this sent their harness as `provider`. A `provider`
 //! that is a known harness ([`HARNESSES`]) is not a provider: it becomes
-//! `harness_name` when the call gives none, and is dropped otherwise.
+//! `harness_name` when the call gives none, and is dropped otherwise. A value
+//! no list covers (`claude_voice`) is a provider unless the model names the
+//! vendor.
 
 use crate::names::Provider;
 
@@ -25,7 +28,11 @@ pub const HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "antigravity_cli",
-    "gateway",
+    "claude_voice",
+    "grok_voice",
+    "chatgpt_voice",
+    "gemini_voice",
+    "voice",
     "mentischat-dashboard",
 ];
 
@@ -107,20 +114,18 @@ pub fn resolve(
     harness_name: Option<String>,
 ) -> Resolved {
     let mut harness_name = harness_name;
-    if let Some(p) = provider {
-        if !is_harness(p.as_str()) {
-            return Resolved {
-                provider: Some(p),
-                harness_name,
-            };
-        }
-        if harness_name.is_none() {
+    let explicit = provider.filter(|p| {
+        let harness = is_harness(p.as_str());
+        if harness && harness_name.is_none() {
             harness_name = Some(p.as_str().to_string());
         }
-    }
-    let vendor = model_name.and_then(vendor_of_model);
+        !harness
+    });
+    let vendor = model_name
+        .and_then(vendor_of_model)
+        .and_then(|v| Provider::parse(v).ok());
     Resolved {
-        provider: vendor.and_then(|v| Provider::parse(v).ok()),
+        provider: vendor.or(explicit),
         harness_name,
     }
 }

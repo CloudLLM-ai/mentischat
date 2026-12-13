@@ -246,8 +246,8 @@ for it per message. Recording and reading it changes nothing in the mailbox.
 ## Terminal view
 
 Started from a terminal, the daemon paints a live view: the **MENTIS CHAT**
-banner (a one-line title on short terminals), four tiles — where it is
-**listening**, **messages sent** since the daemon started, **agents**
+banner (a one-line title on short terminals), four tiles — the **dashboard**
+URL (click it to copy), **messages sent** since the daemon started, **agents**
 registered, and **uptime** — a **Logs** pane (MCP tool calls and a line for
 each message sent and read), and a **Registered agents** table with each
 agent's provider, last seen, unread mail and description. The table reads the

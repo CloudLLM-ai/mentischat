@@ -386,7 +386,6 @@ async fn run_daemon() -> ExitCode {
         let info = tui::Info {
             version: env!("CARGO_PKG_VERSION").into(),
             url: format!("http://{bound_addr}"),
-            data_path: data_dir.display().to_string(),
         };
         // The view runs on its own OS thread, so it may block on the bus.
         std::thread::spawn(move || {

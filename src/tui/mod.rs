@@ -66,15 +66,13 @@ pub(super) fn plain(s: &str) -> String {
         .collect()
 }
 
-/// Static facts shown in the banner.
+/// Static facts shown in the banner and the tile row.
 pub struct Info {
     /// Crate version, shown top right of the banner.
     pub version: String,
-    /// Listen URL, for example `http://127.0.0.1:9480`.
+    /// Listen URL, for example `http://127.0.0.1:9480`. The `DASHBOARD` tile
+    /// shows the dashboard URL derived from it ([`Info::dashboard_url`]).
     pub url: String,
-    /// Data directory (where `snapshot.json` goes under `MENTISCHAT_PERSIST=1`),
-    /// shown bottom right.
-    pub data_path: String,
 }
 
 impl Info {
@@ -261,8 +259,6 @@ enum RoomPrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyTarget {
     DashboardUrl,
-    ListenUrl,
-    DataPath,
     EnvKey(EnvKey),
     EnvValue(EnvKey),
     LogPopup,
@@ -304,7 +300,6 @@ struct LogPopup {
 /// let mut dash = Dashboard::new(Info {
 ///     version: "0.1.0".into(),
 ///     url: "http://127.0.0.1:9480".into(),
-///     data_path: "/tmp/mentischat".into(),
 /// });
 /// let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
 /// term.draw(|f| dash.render(f)).unwrap();
@@ -365,10 +360,8 @@ pub struct Dashboard {
     last_invite_token: Option<(String, String)>,
     /// Optional handler executing room actions (`Operator` in the daemon).
     room_handler: Option<RoomActionHandler>,
-    /// Last rendered clickable rectangles for banner and tile values.
+    /// Last rendered clickable rectangle of the `DASHBOARD` tile.
     dashboard_url_rect: Rect,
-    data_path_rect: Rect,
-    listen_url_rect: Rect,
     /// Last rendered Environment table rectangle and top-row offset.
     env_table_area: Rect,
     env_table_offset: usize,
@@ -451,8 +444,6 @@ impl Dashboard {
             last_invite_token: None,
             room_handler: None,
             dashboard_url_rect: Rect::default(),
-            data_path_rect: Rect::default(),
-            listen_url_rect: Rect::default(),
             env_table_area: Rect::default(),
             env_table_offset: 0,
             log_popup: None,
@@ -680,69 +671,13 @@ impl Dashboard {
                 Span::styled(spaced(chat), bold(Color::Cyan)),
             ])]
         };
-        let dash_url = self.info.dashboard_url();
-        let dash_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
-            bold(Color::Cyan).add_modifier(Modifier::REVERSED)
-        } else {
-            bold(Color::Cyan)
-        };
-        let path_style = if self.is_copy_selected(&CopyTarget::DataPath) {
-            Style::new()
-                .fg(Color::White)
-                .add_modifier(Modifier::REVERSED)
-        } else {
-            secondary()
-        };
-
-        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        let inner_w = area.width.saturating_sub(2);
-        let dash_prefix = " Dashboard: ";
-        let dash_text_w = (dash_prefix.chars().count() + dash_url.chars().count() + 1) as u16;
-        let dash_w = dash_text_w.min(inner_w);
-        self.dashboard_url_rect = if area.height > 0 && dash_w > 0 {
-            Rect::new(area.x.saturating_add(1), bottom_y, dash_w, 1)
-        } else {
-            Rect::default()
-        };
-
-        let path_text_w = (self.info.data_path.chars().count() + 2) as u16;
-        let path_w = path_text_w.min(inner_w);
-        let path_x = area
-            .x
-            .saturating_add(area.width.saturating_sub(1))
-            .saturating_sub(path_w);
-        let dash_end = self
-            .dashboard_url_rect
-            .x
-            .saturating_add(self.dashboard_url_rect.width);
-        self.data_path_rect = if area.height > 0 && path_w > 0 && path_x >= dash_end {
-            Rect::new(path_x, bottom_y, path_w, 1)
-        } else {
-            Rect::default()
-        };
-
-        let block = panel(false)
-            .title_top(
-                Line::from(Span::styled(
-                    format!(" v{} ", self.info.version),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ))
-                .right_aligned(),
-            )
-            .title_bottom(
-                Line::from(vec![
-                    Span::styled(dash_prefix, secondary()),
-                    Span::styled(format!("{dash_url} "), dash_style),
-                ])
-                .left_aligned(),
-            )
-            .title_bottom(
-                Line::from(Span::styled(
-                    format!(" {} ", plain(&self.info.data_path)),
-                    path_style,
-                ))
-                .right_aligned(),
-            );
+        let block = panel(false).title_top(
+            Line::from(Span::styled(
+                format!(" v{} ", self.info.version),
+                Style::new().add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
         f.render_widget(
             Paragraph::new(lines)
                 .alignment(Alignment::Center)
@@ -753,29 +688,29 @@ impl Dashboard {
 
     fn draw_tiles(&mut self, f: &mut Frame, area: Rect) {
         let tiles = [
-            ("LISTEN", self.info.url.clone()),
+            ("DASHBOARD", self.info.dashboard_url()),
             ("MESSAGES SENT", self.overview.messages_sent.to_string()),
             ("AGENTS", self.overview.agents_total.to_string()),
             ("UPTIME", elapsed_clock(self.started.elapsed())),
         ];
         let areas: [Rect; 4] = Layout::horizontal([
-            Constraint::Fill(5),
+            Constraint::Fill(6),
             Constraint::Fill(4),
             Constraint::Fill(3),
             Constraint::Fill(3),
         ])
         .areas(area);
-        self.listen_url_rect = areas[0];
-        let listen_style = if self.is_copy_selected(&CopyTarget::ListenUrl) {
+        self.dashboard_url_rect = areas[0];
+        let dashboard_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::new().add_modifier(Modifier::BOLD)
         };
         for ((label, value), area) in tiles.into_iter().zip(areas) {
-            let value = if label == "LISTEN" {
+            let value = if label == "DASHBOARD" {
                 Line::from(vec![
                     Span::styled("● ", bold(Color::Green)),
-                    Span::styled(value, listen_style),
+                    Span::styled(value, dashboard_style),
                 ])
             } else {
                 Line::from(Span::styled(
@@ -2975,9 +2910,9 @@ impl Dashboard {
         false
     }
 
-    /// Applies one mouse event: clicking copyable values (Dashboard URL,
-    /// Listen URL, Data folder, environment variable names/values, or an open
-    /// log entry / `[Copy]`) auto-selects and copies them to the clipboard;
+    /// Applies one mouse event: clicking copyable values (the `DASHBOARD`
+    /// tile, environment variable names/values, or an open log entry /
+    /// `[Copy]`) auto-selects and copies them to the clipboard;
     /// clicking a visible log row opens its full popup; clicking `[×]` or
     /// outside the popup closes it; scroll wheel scrolls the popup or pane.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
@@ -3017,12 +2952,6 @@ impl Dashboard {
                 if rect_contains(self.dashboard_url_rect, column, row) {
                     let url = self.info.dashboard_url();
                     self.copy_value(CopyTarget::DashboardUrl, "Dashboard URL", url);
-                } else if rect_contains(self.data_path_rect, column, row) {
-                    let path = self.info.data_path.clone();
-                    self.copy_value(CopyTarget::DataPath, "Data folder", path);
-                } else if rect_contains(self.listen_url_rect, column, row) {
-                    let url = self.info.url.clone();
-                    self.copy_value(CopyTarget::ListenUrl, "Listen URL", url);
                 } else if rect_contains(self.tab_logs_rect, column, row) {
                     self.main_tab = MainTab::Logs;
                     self.focus = Focus::Logs;

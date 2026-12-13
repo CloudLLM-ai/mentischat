@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::commands::{self, Parsed, RoomCommand};
 use super::stream::{ClientStream, StreamKeyCache};
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
-use crate::names::AgentName;
+use crate::names::{AgentName, RoomName};
 use crate::signed::Envelope;
 
 /// How often a client that fell behind asks an admin to re-add it.
@@ -23,7 +23,7 @@ const READD_REQUEST_EVERY: std::time::Duration = std::time::Duration::from_secs(
 pub const READD_REQUEST_PREFIX: &str = "mentischat/readd ";
 
 /// MCP protocol version answered when the client names none.
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(super) const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// What the proxy tells the harness about itself.
 const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys, keeps a persistent /ws WebSocket stream open for live delivery, and signs everything you send, so nobody can write as you. Use the tools as usual: send_message accepts wait_ms (up to 30000) to send and wait for replies on the live stream in one turn, or subagents with shell access can run `mentischat client stream` for a full-duplex NDJSON bridge over /ws (fall back to check_inbox with wait_ms 30000 if WebSockets are unavailable). Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
@@ -86,9 +86,49 @@ impl Bound {
     }
 }
 
+impl Bound {
+    /// Whether an end-to-end encrypted room is waiting for this agent to join:
+    /// the daemon holds a Welcome for it in `room`.
+    pub(super) async fn secure_invite_waiting(&self, room: &str) -> bool {
+        let Ok(room) = RoomName::parse(room) else {
+            return false;
+        };
+        let path = format!(
+            "/signed/rooms/{room}/welcome?agent={}",
+            self.client.agent()
+        );
+        matches!(
+            self.daemon.call("GET", &path, None).await,
+            Ok(reply) if reply.get("welcome").and_then(Value::as_str).is_some()
+        )
+    }
+}
+
 struct Claim {
     _lock: SessionLock,
     home: Unbound,
+}
+
+impl Unbound {
+    /// The state of a proxy with no agent yet: `harness`'s key folder under
+    /// `client_dir`, and the daemon to talk to.
+    pub(super) fn new(client_dir: &Path, harness: &str, daemon: Daemon) -> Self {
+        Self {
+            dir: harness_dir(client_dir, harness),
+            harness: harness.to_string(),
+            daemon,
+        }
+    }
+
+    /// The folder holding this harness's keys, one subfolder per agent.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The daemon this proxy talks to, unsigned.
+    pub(super) fn daemon(&self) -> Daemon {
+        self.daemon.clone()
+    }
 }
 
 impl Session {
@@ -106,11 +146,7 @@ impl Session {
     /// A session with no agent yet, which takes its name at `register` and
     /// keeps that name's key in `harness`'s folder under `client_dir`.
     pub(super) fn unbound(client_dir: &Path, harness: &str, daemon: Daemon) -> Self {
-        Self::Unbound(Unbound {
-            dir: harness_dir(client_dir, harness),
-            harness: harness.to_string(),
-            daemon,
-        })
+        Self::Unbound(Unbound::new(client_dir, harness, daemon))
     }
 
     fn daemon(&self) -> Daemon {
@@ -125,7 +161,7 @@ pub(super) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
+pub(super) fn rpc_result(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
@@ -137,8 +173,34 @@ pub(super) async fn handle(
 ) -> Option<Value> {
     let id = request.get("id").cloned()?;
     let params = request.get("params").cloned().unwrap_or(Value::Null);
-    Some(match request.get("method").and_then(Value::as_str) {
+    let method = request.get("method").and_then(Value::as_str);
+    if let Some(reply) = answer_without_session(method, &id, &params) {
+        return Some(reply);
+    }
+    Some(match method {
         Some("initialize") => rpc_result(id, initialize(&params, session)),
+        Some("tools/list") => match tools_list(session.daemon()).await {
+            Ok(tools) => rpc_result(id, json!({ "tools": tools })),
+            Err(e) => rpc_error(id, -32603, &e.to_string()),
+        },
+        Some("tools/call") => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            rpc_result(id, call(session, policy, name, &args).await)
+        }
+        _ => rpc_error(id, -32601, "method not found"),
+    })
+}
+
+/// The methods whose answer does not depend on who is asking: `ping` and
+/// the skill resource. `None` for every other method.
+pub(super) fn answer_without_session(
+    method: Option<&str>,
+    id: &Value,
+    params: &Value,
+) -> Option<Value> {
+    let id = id.clone();
+    Some(match method {
         Some("ping") => rpc_result(id, json!({})),
         Some("resources/list") => {
             rpc_result(id, json!({ "resources": [crate::skill::resource()] }))
@@ -155,16 +217,7 @@ pub(super) async fn handle(
             Some(_) => rpc_error(id, -32002, "resource not found"),
             None => rpc_error(id, -32602, "resources/read requires params.uri"),
         },
-        Some("tools/list") => match tools_list(session.daemon()).await {
-            Ok(tools) => rpc_result(id, json!({ "tools": tools })),
-            Err(e) => rpc_error(id, -32603, &e.to_string()),
-        },
-        Some("tools/call") => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            rpc_result(id, call(session, policy, name, &args).await)
-        }
-        _ => rpc_error(id, -32601, "method not found"),
+        _ => return None,
     })
 }
 
@@ -215,7 +268,7 @@ async fn call_unbound(home: &Unbound, tool: &str, args: &Value) -> (Option<Sessi
 /// is using the name, and the daemon accepts the reclaim only when the name is
 /// bound to this folder's key; when it does not, the agent gets the original
 /// `name_taken`.
-async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
+pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
     let Some(agent) = arg(args, "agent").filter(|a| AgentName::parse(a).is_ok()) else {
         return (None, forward(home.daemon.clone(), "register", args).await);
     };
@@ -272,7 +325,7 @@ async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Value) {
 /// A tool call as the bound agent. A proxy whose agent chose its name refuses
 /// to `register` a second one, and returns to unbound once its name is
 /// deregistered.
-async fn call_bound(
+pub(super) async fn call_bound(
     bound: &mut Bound,
     policy: &UpdatePolicy,
     tool: &str,
@@ -333,7 +386,7 @@ fn initialize(params: &Value, session: &Session) -> Value {
 
 /// The daemon's tools, with `secure` added to `create_room`, and `register`
 /// and `deregister` describing what this client can prove.
-async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
+pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
     let reply = mcp_call(daemon, "tools/list", json!({})).await?;
     let mut tools = reply["tools"].clone();
     for tool in tools.as_array_mut().into_iter().flatten() {
@@ -416,7 +469,7 @@ async fn mcp_call(daemon: Daemon, method: &str, params: Value) -> Result<Value, 
 }
 
 /// An MCP tool result carrying `value` as text.
-fn tool_result(value: &Value, is_error: bool) -> Value {
+pub(super) fn tool_result(value: &Value, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": value.to_string() }], "isError": is_error })
 }
 
@@ -449,7 +502,7 @@ fn is_own_name(client: &Client, args: &Value) -> bool {
 }
 
 /// A string argument, if present and non-empty.
-fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -716,7 +769,7 @@ async fn invite_signed(
 }
 
 /// Forward a call to the daemon untouched.
-async fn forward(daemon: Daemon, tool: &str, args: &Value) -> Value {
+pub(super) async fn forward(daemon: Daemon, tool: &str, args: &Value) -> Value {
     match mcp_call(
         daemon,
         "tools/call",

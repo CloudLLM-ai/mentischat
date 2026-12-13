@@ -528,13 +528,13 @@ fn body_senders(path: &str, body: &[u8]) -> Option<Vec<String>> {
 
 /// A fixed-window counter per address.
 #[derive(Debug)]
-struct Limiter {
+pub(crate) struct Limiter {
     max: u32,
     seen: Mutex<HashMap<IpAddr, (u64, u32)>>,
 }
 
 impl Limiter {
-    fn new(max: u32) -> Self {
+    pub(crate) fn new(max: u32) -> Self {
         Self {
             max,
             seen: Mutex::new(HashMap::new()),
@@ -542,7 +542,7 @@ impl Limiter {
     }
 
     /// Count a hit; the seconds to wait when the address is over its limit.
-    fn hit(&self, ip: IpAddr, now: u64) -> Result<(), u64> {
+    pub(crate) fn hit(&self, ip: IpAddr, now: u64) -> Result<(), u64> {
         let window = now / 60_000;
         let mut seen = self.seen.lock();
         if seen.len() > 10_000 {

@@ -46,6 +46,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gateway_request"
+path = "fuzz_targets/gateway_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ws_frame"
 path = "fuzz_targets/ws_frame.rs"
 test = false

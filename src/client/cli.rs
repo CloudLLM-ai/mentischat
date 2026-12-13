@@ -17,6 +17,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
+use super::gateway::{
+    self, AccessConfig, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS,
+};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -30,6 +33,10 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                              [--update-messages N] [--update-minutes M]
        mentischat client run --harness NAME [--addr HOST:PORT | --server URL]
                              [--update-messages N] [--update-minutes M]
+       mentischat client run --harness gateway --http 127.0.0.1:PORT
+                             --access-team TEAM --access-aud AUD
+                             [--max-names N] [--rate-limit PER_MINUTE]
+                             [--addr HOST:PORT | --server URL]
        mentischat client key init|show [--harness NAME] --agent NAME
        mentischat client key import [--harness NAME] --agent NAME
                                     --seed-file PATH [--public-key HEX]
@@ -51,6 +58,15 @@ run   serve MCP over stdio for one agent, signing and encrypting for secure
       <client dir>/.harness/NAME/, so one harness's sessions can each take a
       name that no other harness's keys can take; one session at a time holds
       a name
+run --harness gateway --http ADDR
+      serve MCP over HTTP (POST /mcp) on a loopback address for apps that
+      cannot run a client, such as a web or voice chat reached through a
+      tunnel. The gateway holds the keys and signs for every name registered
+      through it (at most --max-names, default 16), refuses end-to-end
+      encrypted rooms, caps waits at 10 seconds, and accepts only requests
+      carrying a valid Cloudflare Access token for --access-team and
+      --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD), at
+      most --rate-limit requests a minute (default 300)
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`
@@ -108,6 +124,15 @@ pub enum Command {
         endpoint: Endpoint,
         /// When to refresh the client's key in each secure room.
         update: UpdatePolicy,
+    },
+    /// Serve the HTTP gateway (see [`gateway`]).
+    RunHttp {
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// When to refresh the client's key in each secure room.
+        update: UpdatePolicy,
+        /// The gateway's listener, access and limits.
+        gateway: GatewayConfig,
     },
     /// Create the identity if missing, then print its public key.
     KeyInit {
@@ -277,6 +302,11 @@ pub fn parse_with(
     let mut update = UpdatePolicy::default();
     let mut seed_file = None;
     let mut expected = None;
+    let mut http: Option<SocketAddr> = None;
+    let mut access_team = var("MENTISCHAT_ACCESS_TEAM").filter(|v| !v.is_empty());
+    let mut access_aud = var("MENTISCHAT_ACCESS_AUD").filter(|v| !v.is_empty());
+    let mut max_names = DEFAULT_MAX_NAMES;
+    let mut rate_limit = DEFAULT_RATE_LIMIT;
     let mut it = flags.into_iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -311,6 +341,32 @@ pub fn parse_with(
                     .map_err(|_| err("--update-minutes is not a whole number"))?;
                 update.interval = std::time::Duration::from_secs(minutes.saturating_mul(60));
             }
+            "--http" => {
+                let parsed: SocketAddr =
+                    value.parse().map_err(|_| err("--http is not HOST:PORT"))?;
+                if !parsed.ip().is_loopback() {
+                    return Err(err(
+                        "--http must be a loopback address: the gateway is reached through a tunnel",
+                    ));
+                }
+                http = Some(parsed);
+            }
+            "--access-team" => access_team = Some(value.clone()),
+            "--access-aud" => access_aud = Some(value.clone()),
+            "--max-names" => {
+                max_names = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| err("--max-names is not a positive whole number"))?;
+            }
+            "--rate-limit" => {
+                rate_limit = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| err("--rate-limit is not a positive whole number"))?;
+            }
             "--seed-file" => seed_file = Some(PathBuf::from(value)),
             "--public-key" => {
                 expected = Some(
@@ -338,6 +394,32 @@ pub fn parse_with(
     let harness = valid(harness, "--harness is not a valid name")?;
     let words: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
     match (words.as_slice(), agent) {
+        (["run"], agent) if http.is_some() => {
+            if agent.is_some() || harness.as_deref() != Some(HARNESS) {
+                return Err(err(
+                    "--http serves the gateway: pass --harness gateway only",
+                ));
+            }
+            let (Some(team), Some(audience)) = (access_team, access_aud) else {
+                return Err(err(
+                    "--http needs --access-team and --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD): the gateway has no unguarded mode",
+                ));
+            };
+            Ok(Command::RunHttp {
+                endpoint,
+                update,
+                gateway: GatewayConfig {
+                    listen: http.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    access: AccessConfig {
+                        team,
+                        audience,
+                        certs_url: None,
+                    },
+                    max_names,
+                    rate_limit,
+                },
+            })
+        }
         (["run"], agent) => Ok(Command::Run {
             identity: match (agent, harness) {
                 (Some(agent), None) => RunAs::Agent(agent),
@@ -583,6 +665,11 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))
         }
+        Command::RunHttp {
+            endpoint,
+            update,
+            gateway,
+        } => gateway::serve_http(&root, endpoint.daemon()?, update, gateway).await,
         Command::Run {
             identity: RunAs::Agent(agent),
             endpoint,

@@ -22,7 +22,7 @@ use crate::signed::Envelope;
 pub struct OperatorAgent {
     /// The name as registered.
     pub name: String,
-    /// The harness or app, if it said.
+    /// The model's vendor, if given or inferred.
     pub provider: Option<String>,
     /// What it said it is, if anything.
     pub description: Option<String>,

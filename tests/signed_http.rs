@@ -422,7 +422,7 @@ async fn roles_rotation_and_whois_over_rest() {
     let (status, v) = call(&app, "GET", "/signed/rooms/lobby?agent=bob", None).await;
     assert_eq!(status, 200);
     assert_eq!(v["public"], true);
-    assert_eq!(v["admins"], json!(["alice"]));
+    assert_eq!(v["admins"], json!(["Alice"]));
     assert_eq!(v["members"][1]["role"], "participant");
     assert_eq!(v["members"][1]["fingerprint"], bob.public().fingerprint());
 

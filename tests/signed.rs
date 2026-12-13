@@ -426,13 +426,13 @@ async fn signed_messages_preview_their_text_but_never_ciphertext() {
     let lines = traffic_lines(&logs);
     assert_eq!(lines.len(), 4, "{lines:?}");
     assert!(
-        lines[0].starts_with("sent alice → #ops (id ")
+        lines[0].starts_with("sent Alice → #ops (id ")
             && lines[0].ends_with(", signed) \"No reply needed: deploy done\""),
         "{lines:?}"
     );
     assert!(lines[1].ends_with(", signed)"), "{lines:?}");
     assert!(
-        lines[2].starts_with("read bob ← alice in #ops (id "),
+        lines[2].starts_with("read Bob ← Alice in #ops (id "),
         "{lines:?}"
     );
     assert!(logs.lines().iter().all(|l| !l.contains("deadbeef")));
@@ -463,15 +463,15 @@ async fn signed_messages_arrive_as_verifiable_envelopes() {
         .signed_room_info(&name("bob"), &room("ops"))
         .await
         .unwrap();
-    let alice_entry = info.members.iter().find(|m| m.agent == "alice").unwrap();
+    let alice_entry = info.members.iter().find(|m| m.agent == "Alice").unwrap();
     assert_eq!(alice_entry.public_key, env.key.to_hex());
-    assert_eq!(info.admins, ["alice"]);
+    assert_eq!(info.admins, ["Alice"]);
     assert_eq!(
         info.members
             .iter()
             .map(|m| m.agent.as_str())
             .collect::<Vec<_>>(),
-        ["alice", "bob"]
+        ["Alice", "Bob"]
     );
 }
 
@@ -905,7 +905,7 @@ async fn the_longest_seated_member_is_admin_once_the_last_admin_leaves() {
         .signed_room_info(&name("bob"), &room("ops"))
         .await
         .unwrap();
-    assert_eq!(info.admins, ["bob"]);
+    assert_eq!(info.admins, ["Bob"]);
     bob.say(&bus, "ops", 2, "carrying on").await.unwrap();
     // Alice is gone, so there is nobody to remove.
     let err = bob

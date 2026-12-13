@@ -59,7 +59,7 @@ async fn agent_routes_happy_path() {
     assert_eq!(v["created"], true);
 
     let (_, v) = send(&mut app, req("GET", "/agents")).await;
-    assert_eq!(v["agents"][0]["name"], "grok");
+    assert_eq!(v["agents"][0]["name"], "Grok");
     assert!(v["agents"][0]["lastSeen"].as_str().is_some());
 
     send(&mut app, post("/agents", r#"{"agent":"codex"}"#)).await;
@@ -192,7 +192,7 @@ async fn error_status_codes_map() {
     let (s, v) = send(&mut app, req("GET", "/inboxes/ghost")).await;
     assert_eq!(s, 404);
     assert_eq!(v["error"], "unregistered");
-    assert_eq!(v["known"], serde_json::json!(["a"]));
+    assert_eq!(v["known"], serde_json::json!(["A"]));
 
     // 400 invalid_wait via query string.
     send(&mut app, post("/agents", r#"{"agent":"b"}"#)).await;
@@ -270,13 +270,13 @@ async fn register_takes_a_chosen_name_and_refuses_a_taken_one() {
         &mut app,
         post(
             "/agents",
-            r#"{"agent":"Vega","provider":"Claude_Code","description":"cli"}"#,
+            r#"{"agent":"Vega","provider":"Anthropic","description":"cli"}"#,
         ),
     )
     .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["agent"], "Vega");
-    assert_eq!(v["provider"], "claude_code");
+    assert_eq!(v["provider"], "anthropic");
     assert_eq!(v["created"], true);
 
     let (s, v) = send(&mut app, post("/agents", r#"{"agent":"vega"}"#)).await;
@@ -340,7 +340,7 @@ async fn history_route_pages_and_rejects_bad_cursors() {
     );
     let bytes = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
     let page: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(page["agent"], "a");
+    assert_eq!(page["agent"], "A");
     assert_eq!(page["messages"].as_array().unwrap().len(), 8);
     assert_eq!(page["messages"][0]["body"], "m2");
     assert!(page["messages"][0]["readAt"].is_null(), "unread so far");
@@ -432,12 +432,12 @@ async fn room_routes_happy_path() {
     .await;
     assert_eq!(
         (s, &v["room"], &v["members"]),
-        (200, &Value::from("Lobby"), &Value::from(vec!["a"]))
+        (200, &Value::from("Lobby"), &Value::from(vec!["A"]))
     );
 
     let (s, v) = send(&mut app, post("/rooms/lobby/members", r#"{"agent":"b"}"#)).await;
     assert_eq!(s, 200);
-    assert_eq!(v["members"], serde_json::json!(["a", "b"]));
+    assert_eq!(v["members"], serde_json::json!(["A", "B"]));
 
     let (s, v) = send(
         &mut app,
@@ -577,9 +577,9 @@ async fn agents_and_rooms_list_in_pages_over_rest() {
     let (s, page) = send(&mut app, req("GET", "/agents?limit=2")).await;
     assert_eq!(s, 200);
     assert_eq!(page["agents"].as_array().unwrap().len(), 2);
-    assert_eq!(page["next"], "n1");
+    assert_eq!(page["next"], "N1");
     let (_, page) = send(&mut app, req("GET", "/agents?limit=2&after=n1")).await;
-    assert_eq!(page["agents"][0]["name"], "n2");
+    assert_eq!(page["agents"][0]["name"], "N2");
     let (_, last) = send(&mut app, req("GET", "/agents?after=n3")).await;
     assert_eq!(last["agents"].as_array().unwrap().len(), 1);
     assert!(last.get("next").is_none());
@@ -643,14 +643,14 @@ async fn batch_send_applies_each_item_like_post_messages_and_answers_in_order() 
     assert_eq!(s, 200);
     let results = v.as_array().unwrap();
     assert_eq!(results.len(), 7);
-    assert_eq!(results[0]["to"], "b");
+    assert_eq!(results[0]["to"], "B");
     assert!(results[0]["id"].as_str().is_some());
     assert_eq!(results[1]["error"], "unregistered");
     assert_eq!(results[2]["room"], "lobby");
     assert_eq!(results[3]["error"], "invalid_body");
     assert_eq!(results[4]["error"], "invalid_body");
     assert_eq!(results[5]["error"], "invalid_body");
-    assert_eq!(results[6]["to"], "b");
+    assert_eq!(results[6]["to"], "B");
 
     let (_, page) = send(&mut app, req("GET", "/inboxes/b")).await;
     let bodies: Vec<&str> = page["messages"]

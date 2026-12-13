@@ -133,7 +133,7 @@ async fn tool_call_after_rest_register_proves_shared_bus() {
     assert_eq!(status, 200);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(parsed["agents"][0]["name"], "opencode");
+    assert_eq!(parsed["agents"][0]["name"], "Opencode");
     assert_eq!(resp["result"]["isError"], false);
 }
 
@@ -305,7 +305,7 @@ async fn send_message_receipt_reports_notified_over_mcp() {
     };
     let plain = send("No reply needed: one").await;
     assert_eq!(plain["notified"], false);
-    assert_eq!(plain["from"], "grok");
+    assert_eq!(plain["from"], "Grok");
     // Drain it, then park a pull and send again.
     rpc(
         &app,
@@ -529,7 +529,9 @@ async fn register_over_mcp_takes_a_chosen_name_and_suggests_free_ones() {
     assert_eq!(one["result"]["isError"], false, "{one}");
     assert_eq!(out(&one)["agent"], "Orion");
     assert_eq!(out(&one)["created"], true);
-    assert_eq!(out(&one)["provider"], "claude_code");
+    // A harness sent as the provider is read as the harness, and without a
+    // model nothing names the vendor.
+    assert_eq!(out(&one)["provider"], Value::Null);
     assert_eq!(out(&one)["description"], "reviews PRs");
 
     let (_, two) = rpc(&app, "tools/call", call(json!({"agent": "orion"}))).await;
@@ -564,7 +566,8 @@ async fn register_over_mcp_takes_a_chosen_name_and_suggests_free_ones() {
     let roster: Value =
         serde_json::from_str(list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(roster["agents"][0]["description"], "reviews PRs");
-    assert_eq!(roster["agents"][0]["provider"], "claude_code");
+    assert_eq!(roster["agents"][0]["provider"], Value::Null);
+    assert_eq!(roster["agents"][0]["harnessName"], "claude_code");
     assert_eq!(roster["agents"][0]["queued"], 0);
     assert_eq!(roster["suggestions"].as_array().unwrap().len(), 5);
 }
@@ -836,9 +839,9 @@ async fn two_agents_talk_in_a_room_through_the_tools() {
     assert!(!err, "{room}");
     assert_eq!(room["room"], "Lobby");
     assert_eq!(room["private"], false);
-    assert_eq!(room["members"], json!(["a"]));
+    assert_eq!(room["members"], json!(["A"]));
     let (_, joined) = call(&app, "join_room", json!({"agent": "b", "room": "lobby"})).await;
-    assert_eq!(joined["members"], json!(["a", "b"]));
+    assert_eq!(joined["members"], json!(["A", "B"]));
 
     let (err, receipt) = call(
         &app,
@@ -852,7 +855,7 @@ async fn two_agents_talk_in_a_room_through_the_tools() {
 
     let (_, page) = call(&app, "check_inbox", json!({"agent": "b"})).await;
     assert_eq!(page["messages"][0]["room"], "Lobby", "{page}");
-    assert_eq!(page["messages"][0]["from"], "a");
+    assert_eq!(page["messages"][0]["from"], "A");
     assert!(page["messages"][0].get("to").is_none());
     assert_eq!(page["remaining"], 0);
 

@@ -54,7 +54,7 @@ async fn idle_agents_drop_off_the_roster_with_their_unread_mail() {
         .unwrap();
 
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
-    assert_eq!(out.dropped_agents, ["a", "b"]);
+    assert_eq!(out.dropped_agents, ["A", "B"]);
     assert_eq!(out.discarded, 1);
     assert_eq!(bus.stats().await.unwrap(), stats(0, 0, 0));
     assert!(matches!(
@@ -73,7 +73,7 @@ async fn an_agent_with_a_parked_pull_is_never_dropped() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
-    assert_eq!(out.dropped_agents, ["a"], "b is waiting right now");
+    assert_eq!(out.dropped_agents, ["A"], "b is waiting right now");
     bus.send(&name("b"), &name("b"), "still here".into())
         .await
         .unwrap();
@@ -212,7 +212,7 @@ async fn deregister_and_idle_drop_delete_read_mail_too() {
         .unwrap();
     bus.check_inbox(&name("b"), 0).await.unwrap();
     let out = bus.sweep_at(later(2 * 3600)).await.unwrap();
-    assert_eq!(out.dropped_agents, ["a", "b"]);
+    assert_eq!(out.dropped_agents, ["A", "B"]);
     assert_eq!(out.discarded, 1);
     assert_eq!(bus.stats().await.unwrap(), stats(0, 0, 0));
 }
@@ -338,7 +338,7 @@ async fn sending_counts_as_activity_for_the_agent_ttl() {
     let out = bus.sweep_at(at).await.unwrap();
     assert_eq!(
         out.dropped_agents,
-        ["listener"],
+        ["Listener"],
         "talker stays: it just sent"
     );
 }

@@ -214,7 +214,7 @@ async fn the_send_contract_takes_a_signature() {
     )
     .await
     .unwrap();
-    assert_eq!(reply["to"], "orion");
+    assert_eq!(reply["to"], "Orion");
     let half = mentischat::tools::send_message(
         &bus,
         &json!({ "from": "vega", "to": "orion", "body": "hi", "counter": 2 }),

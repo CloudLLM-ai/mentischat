@@ -104,7 +104,7 @@ async fn mail_is_pushed_the_moment_it_lands() {
     assert_eq!(frame["type"], "messages");
     assert_eq!(bodies(&frame), ["hello"]);
     assert!(frame["messages"][0]["readAt"].is_null());
-    assert_eq!(frame["messages"][0]["to"], "b");
+    assert_eq!(frame["messages"][0]["to"], "B");
 }
 
 #[tokio::test]
@@ -397,8 +397,8 @@ async fn send_and_batch_frames_reply_with_their_ref() {
         (receipt["type"].as_str(), &receipt["ref"]),
         (Some("receipt"), &json!("r-1"))
     );
-    assert_eq!(receipt["from"], "a");
-    assert_eq!(receipt["to"], "b");
+    assert_eq!(receipt["from"], "A");
+    assert_eq!(receipt["to"], "B");
     assert!(receipt["id"].is_string());
 
     // The stream's identity is fixed: a `from` in the frame is ignored.
@@ -407,7 +407,7 @@ async fn send_and_batch_frames_reply_with_their_ref() {
         json!({"type": "send", "ref": 2, "from": "c", "to": "b", "body": "x"}),
     )
     .await;
-    assert_eq!(next(&mut ws).await.unwrap()["from"], "a");
+    assert_eq!(next(&mut ws).await.unwrap()["from"], "A");
 
     say(
         &mut ws,

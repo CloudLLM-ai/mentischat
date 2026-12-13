@@ -44,13 +44,13 @@ async fn send_between_two_names() {
         .send(&name("a"), &name("b"), "hello".into())
         .await
         .unwrap();
-    assert_eq!(receipt.from, "a");
-    assert_eq!(receipt.to, "b");
+    assert_eq!(receipt.from, "A");
+    assert_eq!(receipt.to, "B");
 
     let page = bus.check_inbox(&name("b"), 0).await.unwrap();
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].body, "hello");
-    assert_eq!(page.messages[0].from, "a");
+    assert_eq!(page.messages[0].from, "A");
     assert_eq!(page.remaining, 0);
 }
 
@@ -124,7 +124,7 @@ async fn unregistered_operations_fail_with_known_roster() {
     match &err {
         MailboxError::Unregistered { agent, known } => {
             assert_eq!(agent, "ghost");
-            assert_eq!(known, &vec!["known".to_string()]);
+            assert_eq!(known, &vec!["Known".to_string()]);
         }
         other => panic!("expected unregistered, got {other:?}"),
     }
@@ -176,7 +176,7 @@ async fn per_recipient_queue_cap_hits_queue_full() {
         .unwrap_err();
     match err {
         MailboxError::QueueFull { to, pending } => {
-            assert_eq!(to, "victim");
+            assert_eq!(to, "Victim");
             assert_eq!(pending, 1024);
         }
         other => panic!("expected queue_full, got {other:?}"),
@@ -298,7 +298,7 @@ async fn ninth_waiter_fails_too_many_waiters() {
     let ninth = bus.check_inbox(&name("b"), 2_000).await;
     match ninth {
         Err(MailboxError::TooManyWaiters { agent, waiting }) => {
-            assert_eq!(agent, "b");
+            assert_eq!(agent, "B");
             assert_eq!(waiting, 8);
         }
         other => panic!("expected too_many_waiters, got {other:?}"),
@@ -531,7 +531,7 @@ async fn overview_reports_queue_depth_and_age_sorted_by_name() {
 
     let overview = bus.overview().await.unwrap();
     let names: Vec<&str> = overview.agents.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["grok", "opencode"], "sorted by name");
+    assert_eq!(names, ["Grok", "Opencode"], "sorted by name");
     assert_eq!(overview.agents[0].queued, 0);
     assert_eq!(overview.agents[1].queued, 2);
     assert!(overview
@@ -616,7 +616,7 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
             &name("grok"),
             Registration {
                 description: Some("reviews PRs".into()),
-                provider: Some(mentischat::names::Provider::parse("Grok_Build").unwrap()),
+                provider: Some(mentischat::names::Provider::parse("xAI").unwrap()),
                 ..Registration::default()
             },
         )
@@ -624,7 +624,7 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
         .unwrap();
     assert!(out.created);
     assert_eq!(out.description.as_deref(), Some("reviews PRs"));
-    assert_eq!(out.provider.as_deref(), Some("grok_build"), "lowercased");
+    assert_eq!(out.provider.as_deref(), Some("xai"), "lowercased");
 
     // Updating a registered name is a reclaim, so it needs the name's key.
     let keys = bind_key(&bus, "grok", 2).await;
@@ -641,14 +641,14 @@ async fn description_and_provider_are_set_kept_and_cleared_by_register() {
         Some("reviews PRs"),
         "a register without a description keeps the stored one"
     );
-    assert_eq!(kept.provider.as_deref(), Some("grok_build"));
+    assert_eq!(kept.provider.as_deref(), Some("xai"));
 
     bus.register_with(&name("grok"), set("writes docs", 2))
         .await
         .unwrap();
     let roster = bus.list_agents().await.unwrap().agents;
     assert_eq!(roster[0].description.as_deref(), Some("writes docs"));
-    assert_eq!(roster[0].provider.as_deref(), Some("grok_build"));
+    assert_eq!(roster[0].provider.as_deref(), Some("xai"));
 
     let cleared = bus.register_with(&name("grok"), set("", 3)).await.unwrap();
     assert_eq!(cleared.description, None, "an empty description clears it");
@@ -706,7 +706,7 @@ async fn list_agents_reports_queue_depth_without_delivering() {
     }
     let roster = bus.list_agents().await.unwrap().agents;
     let queued: Vec<(String, i64)> = roster.iter().map(|e| (e.name.clone(), e.queued)).collect();
-    assert_eq!(queued, [("a".to_string(), 0), ("b".to_string(), 3)]);
+    assert_eq!(queued, [("A".to_string(), 0), ("B".to_string(), 3)]);
 
     let page = bus.check_inbox(&name("b"), 0).await.unwrap();
     assert_eq!(page.messages.len(), 3, "listing did not consume anything");

@@ -453,7 +453,7 @@ async fn the_overview_and_activity_show_the_mailbox() {
     assert_eq!(o["signaturesRequired"], true);
     assert_eq!(o["dashboard"]["pinSource"], "env");
     assert_eq!(o["dashboard"]["previews"], true);
-    assert_eq!(o["dashboard"]["operator"]["name"], "operator");
+    assert_eq!(o["dashboard"]["operator"]["name"], "Operator");
     let vega = Keypair::from_seed([1; 32]).public();
     let row = o["agents"]
         .as_array()
@@ -713,14 +713,14 @@ async fn the_operator_runs_rooms_from_the_dashboard() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let o = overview().await;
-    assert_eq!(role_in(&o, "ops", "operator").as_deref(), Some("admin"));
+    assert_eq!(role_in(&o, "ops", "Operator").as_deref(), Some("admin"));
     assert_eq!(room_of(&o, "ops")["public"], true);
     let op_fp = o["dashboard"]["operator"]["fingerprint"].clone();
     let me = o["agents"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["name"] == "operator")
+        .find(|a| a["name"] == "Operator")
         .unwrap();
     assert_eq!(me["fingerprint"], op_fp, "registered with its key");
 
@@ -998,7 +998,7 @@ async fn the_operator_is_durable() {
     clock.advance(Retention::default().agent_ttl + Duration::from_secs(60));
     let swept = bus.sweep().await.unwrap();
     assert!(
-        !swept.dropped_agents.iter().any(|a| a == "operator"),
+        !swept.dropped_agents.iter().any(|a| a == "Operator"),
         "{swept:?}"
     );
     drop(dir);
@@ -1267,7 +1267,7 @@ fn debug_output_keeps_secrets() {
         ..Default::default()
     };
     let text = format!("{:?}", mentischat::dashboard::Dashboard::new(bus, config));
-    assert!(text.contains("Env") && text.contains("operator"), "{text}");
+    assert!(text.contains("Env") && text.contains("Operator"), "{text}");
     assert!(!text.contains("sekrit"), "{text}");
     let seed = std::fs::read_to_string(
         dir.path()
@@ -1309,7 +1309,7 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     assert_eq!(r.status, 200, "{}", r.body);
     let bearer = r.json();
     assert_eq!(bearer["room"], "vault");
-    assert_eq!(bearer["issuer"], "operator");
+    assert_eq!(bearer["issuer"], "Operator");
     assert!(bearer["token"].as_str().unwrap().starts_with("mci1."));
     assert!(bearer["server"].as_str().unwrap().starts_with("http://"));
     assert!(bearer["publicKey"].is_null() && bearer["expiresAtMs"].is_null());
@@ -1456,7 +1456,7 @@ async fn the_operator_pauses_resumes_and_deletes_rooms() {
             .unwrap()
             .messages
             .iter()
-            .filter(|m| m.from == "operator")
+            .filter(|m| m.from == "Operator")
             .count()
     };
 
@@ -1474,9 +1474,9 @@ async fn the_operator_pauses_resumes_and_deletes_rooms() {
         .await
         .unwrap();
     let notice = page.messages.last().unwrap();
-    assert_eq!(notice.from, "operator");
+    assert_eq!(notice.from, "Operator");
     assert!(
-        notice.body.contains("paused by operator") && notice.body.contains("release freeze"),
+        notice.body.contains("paused by Operator") && notice.body.contains("release freeze"),
         "{}",
         notice.body
     );

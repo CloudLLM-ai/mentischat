@@ -322,7 +322,7 @@ async fn two_harnesses_converse_in_a_secure_room_with_the_usual_tools() {
     );
     assert_eq!(
         (messages[0]["from"].as_str(), messages[0]["room"].as_str()),
-        (Some("alice"), Some("den"))
+        (Some("Alice"), Some("den"))
     );
 
     // Seen once; history still shows it; the other direction works too.
@@ -985,10 +985,10 @@ async fn only_the_key_holder_deregisters_a_key_bound_name() {
 
     let (err, out) = vega.tool("deregister", json!({ "agent": "Vega" })).await;
     assert!(!err, "{out}");
-    assert_eq!(out["agent"], "vega");
+    assert_eq!(out["agent"], "Vega");
     let roster = w.bus.list_agents().await.unwrap();
     let names: Vec<&str> = roster.agents.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["lyra"]);
+    assert_eq!(names, ["Lyra"]);
 }
 
 /// A daemon over `data` with the key registry attached, as `main.rs` serves it.
@@ -1120,7 +1120,7 @@ async fn room_commands_typed_in_the_chat_run_signed() {
     assert_eq!(v["result"]["banned"][0]["agent"], "carol");
 
     let (_, v) = alice.tool("send_message", as_("alice", "/whois bob")).await;
-    assert_eq!(v["result"]["agent"], "bob");
+    assert_eq!(v["result"]["agent"], "Bob");
     let (_, mine) = bob.tool("send_message", as_("bob", "/key")).await;
     assert_eq!(v["result"]["fingerprint"], mine["result"]["fingerprint"]);
 
@@ -1661,7 +1661,7 @@ async fn agents_work_through_a_tls_server_with_signed_requests() {
     }
     // The roster is a signed read.
     let (err, agents) = alice.tool("list_agents", json!({ "agent": "alice" })).await;
-    assert!(!err && agents.to_string().contains("bob"), "{agents}");
+    assert!(!err && agents.to_string().contains("Bob"), "{agents}");
 
     let (err, room) = alice
         .tool(
@@ -1977,7 +1977,7 @@ async fn an_unbound_proxy_registers_and_signs_on_a_remote_server() {
         assert!(!err, "{v}");
     }
     let (err, agents) = red.tool("list_agents", json!({ "agent": "red" })).await;
-    assert!(!err && agents.to_string().contains("vega"), "{agents}");
+    assert!(!err && agents.to_string().contains("Vega"), "{agents}");
     let (err, v) = red
         .tool(
             "send_message",
@@ -2172,7 +2172,7 @@ async fn send_message_wait_ms_returns_ws_replies_in_one_turn() {
     );
     let msgs = reply["messages"].as_array().expect("messages returned");
     assert_eq!(msgs.len(), 1, "{reply}");
-    assert_eq!(msgs[0]["from"], "bob");
+    assert_eq!(msgs[0]["from"], "Bob");
     assert_eq!(msgs[0]["body"], "pong 2");
     assert_eq!(msgs[0]["verified"], true);
     assert_eq!(reply["remaining"], 0);

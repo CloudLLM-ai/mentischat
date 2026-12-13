@@ -8,9 +8,9 @@ use crate::errors::MailboxError;
 pub const MAX_NAME_LEN: usize = 63;
 
 /// A roster name: 1–63 chars, starting `[a-zA-Z0-9]`, then
-/// `[a-zA-Z0-9._-]`. The roster keeps the spelling it was registered with
-/// but compares names without regard to case, so `Vega` and `vega` are the
-/// same agent. A new registration must also not be numbered (see
+/// `[a-zA-Z0-9._-]`. The roster compares names without regard to case, so
+/// `Vega` and `vega` are the same agent. It stores a new name with its first
+/// letter uppercased ([`AgentName::capitalised`]) and keeps that spelling. A new registration must also not be numbered (see
 /// [`AgentName::is_numbered`]); that rule is the roster's, not the
 /// grammar's, so stored mail and existing registrations under such a name
 /// stay valid.
@@ -55,6 +55,29 @@ impl AgentName {
     /// The name lowercased: the form two spellings of one name share.
     pub fn folded(&self) -> String {
         self.0.to_ascii_lowercase()
+    }
+
+    /// The spelling a new registration is stored under: the first character
+    /// uppercased when it is an ASCII letter, the rest as given. A name that
+    /// starts with a digit is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::names::AgentName;
+    ///
+    /// let spelled = |raw: &str| AgentName::parse(raw).unwrap().capitalised();
+    /// assert_eq!(spelled("vega"), "Vega");
+    /// assert_eq!(spelled("claude-voice"), "Claude-voice");
+    /// assert_eq!(spelled("vEGA"), "VEGA");
+    /// assert_eq!(spelled("7up"), "7up");
+    /// ```
+    pub fn capitalised(&self) -> String {
+        let mut chars = self.0.chars();
+        match chars.next() {
+            Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+            None => String::new(),
+        }
     }
 
     /// Whether the name ends in `.`, `_` or `-` followed only by digits
@@ -127,9 +150,10 @@ impl fmt::Display for RoomName {
     }
 }
 
-/// The harness or app an agent runs in (`claude_code`, `cursor`), lowercased.
-/// A label on the roster entry, shown in `list_agents` and the terminal view;
-/// it plays no part in the name.
+/// The vendor of an agent's model (`anthropic`, `xai`, `openai`, `google`),
+/// lowercased. A label on the roster entry, shown in `list_agents` and the
+/// terminal view; it plays no part in the name. See [`crate::provider`] for
+/// how `register` fills it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Provider(String);
 

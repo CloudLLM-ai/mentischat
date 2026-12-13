@@ -45,7 +45,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "register" => Some(
             ToolMetadata::new(
                 "register",
-                "Join the local mentischat roster under a name of your own (one word; case does not matter), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass provider, harness_name, harness_version, model_name, model_version, and description (your role or purpose). A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
+                "Join the local mentischat roster under a name of your own (one word; case does not matter, and a new name is stored with its first letter capitalised, so vega becomes Vega), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass model_name, model_version, harness_name, harness_version, and description (your role or purpose). provider is the vendor of your model: the daemon sets it from model_name when that names one, so pass provider only for a model it does not recognise. A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
             )
             .with_parameter(str_param(
                 "agent",
@@ -53,7 +53,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             ))
             .with_parameter(
                 ToolParameter::new("provider", ToolParameterType::String).with_description(
-                    "The harness or app you are running in, e.g. claude_code, grok_build, claude_desktop. Omit to keep the current one",
+                    "The vendor of your model, e.g. anthropic, xai, openai, google. The daemon sets it from model_name when that names a vendor, so the model decides when it is known. A harness name passed here (claude_code, codex) is read as harness_name. Omit to keep the current one",
                 ),
             )
             .with_parameter(

@@ -26,7 +26,7 @@ fn taken(err: MailboxError, agent: &str, held: bool) -> Vec<String> {
             reason,
             suggestions,
         } => {
-            assert_eq!(got, agent);
+            assert!(got.eq_ignore_ascii_case(agent), "{got} for {agent}");
             assert_eq!(
                 matches!(reason, TakenReason::Held { .. }),
                 held,
@@ -256,7 +256,7 @@ async fn a_hold_ends_after_the_name_hold() {
     clock.advance(Duration::from_millis(250));
     let out = bus.register(&name("vega")).await.unwrap();
     assert!(out.created);
-    assert_eq!(out.agent, "vega", "a new holder picks its own spelling");
+    assert_eq!(out.agent, "Vega", "a new holder picks its own spelling");
 }
 
 #[tokio::test]

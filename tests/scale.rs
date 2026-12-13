@@ -32,7 +32,7 @@ async fn list_agents_pages_through_a_large_roster() {
 
     let first = bus.list_agents().await.unwrap();
     assert_eq!(first.agents.len(), MAX_PAGE);
-    assert_eq!(first.next.as_deref(), Some("agent00255"));
+    assert_eq!(first.next.as_deref(), Some("Agent00255"));
     assert!(
         !first.suggestions.is_empty(),
         "suggestions come with every page"
@@ -49,7 +49,7 @@ async fn list_agents_pages_through_a_large_roster() {
             None => break,
         }
     }
-    let expected: Vec<String> = (0..600).map(|i| format!("agent{i:05}")).collect();
+    let expected: Vec<String> = (0..600).map(|i| format!("Agent{i:05}")).collect();
     assert_eq!(seen, expected, "every agent once, in order");
 }
 
@@ -72,7 +72,7 @@ async fn unregistered_lists_a_bounded_roster_and_name_taken_still_suggests() {
     match bus.check_inbox(&name("ghost"), 0).await {
         Err(MailboxError::Unregistered { known, .. }) => {
             assert_eq!(known.len(), 256, "the first 256 names");
-            assert_eq!(known[0], "agent00000");
+            assert_eq!(known[0], "Agent00000");
         }
         other => panic!("{other:?}"),
     }

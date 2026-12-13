@@ -574,10 +574,14 @@ impl Bus {
         opts: Registration,
     ) -> Result<RegisterOutcome, MailErr> {
         let description = opts.description.map(validate_description).transpose()?;
-        let provider = opts.provider.map(|p| p.as_str().to_string());
+        // `provider` is the model's vendor, inferred when not given; a harness
+        // sent as `provider` by an older client is read as the harness.
+        let resolved =
+            crate::provider::resolve(opts.provider, opts.model_name.as_deref(), opts.harness_name);
+        let provider = resolved.provider.map(|p| p.as_str().to_string());
         let model_name = opts.model_name.map(validate_metadata).transpose()?;
         let model_version = opts.model_version.map(validate_metadata).transpose()?;
-        let harness_name = opts.harness_name.map(validate_metadata).transpose()?;
+        let harness_name = resolved.harness_name.map(validate_metadata).transpose()?;
         let harness_version = opts.harness_version.map(validate_metadata).transpose()?;
         let meta = AgentMeta {
             provider,
@@ -621,6 +625,7 @@ impl Bus {
         let hold = holds.get(&key).filter(|h| h.until_ms > now).cloned();
         // A name the key registry holds is reserved for its key, held or not.
         let ring = state.keyring.as_ref().and_then(|r| r.get(&key));
+        let ring_spelling = ring.and(state.keyring.as_ref().and_then(|r| r.spelling(&key)));
         let key_counter = match (&hold, ring) {
             (_, Some(bound)) => {
                 let owned = if opts.reclaim {
@@ -686,7 +691,10 @@ impl Bus {
             harness_version: non_empty(meta.harness_version),
         };
         let gen = state.next_gen.fetch_add(1, Ordering::Relaxed);
-        let agent = Agent::new(name.as_str().into(), gen, meta, registered_ms, now);
+        // A name the key registry holds keeps the spelling it was bound with;
+        // any other new name is stored capitalised.
+        let spelling = ring_spelling.unwrap_or_else(|| name.capitalised());
+        let agent = Agent::new(spelling.into(), gen, meta, registered_ms, now);
         {
             let mut st = agent.inner.lock();
             // A proven reclaim used `key_counter`; the next one must go above it.

@@ -258,7 +258,7 @@ async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
             reclaim: true,
             proof: Some(proof),
             provider: (!text.is_empty())
-                .then(|| mentischat::names::Provider::parse("claude_code").unwrap()),
+                .then(|| mentischat::names::Provider::parse("anthropic").unwrap()),
             description: Some(text.clone()),
             model_name: Some(text.clone()),
             model_version: Some(text.clone()),
@@ -274,7 +274,7 @@ async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
         .await
         .unwrap();
     let entry = row(&bus).await;
-    assert_eq!(entry.provider.as_deref(), Some("claude_code"));
+    assert_eq!(entry.provider.as_deref(), Some("anthropic"));
     for value in [
         &entry.description,
         &entry.model_name,
@@ -289,7 +289,7 @@ async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
         .await
         .unwrap();
     let entry = row(&bus).await;
-    assert_eq!(entry.provider.as_deref(), Some("claude_code"), "kept");
+    assert_eq!(entry.provider.as_deref(), Some("anthropic"), "kept");
     for value in [
         &entry.description,
         &entry.model_name,

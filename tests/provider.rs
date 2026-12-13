@@ -173,3 +173,38 @@ async fn register_stores_the_inferred_vendor_and_keeps_it_when_nothing_implies_o
         .expect("reclaim");
     assert_eq!(kept.provider.as_deref(), Some("anthropic"));
 }
+
+#[tokio::test]
+async fn an_old_skills_provider_claude_code_registers_as_a_harness_with_and_without_harness_name() {
+    let (_d, bus) = fresh_bus("provider_old_skill");
+    let register = |agent: &'static str, harness_name: Option<&'static str>| {
+        let bus = bus.clone();
+        async move {
+            bus.register_with(
+                &name(agent),
+                Registration {
+                    provider: p("claude_code"),
+                    harness_name: harness_name.map(str::to_string),
+                    ..Registration::default()
+                },
+            )
+            .await
+            .expect("register");
+            bus.list_agents()
+                .await
+                .expect("roster")
+                .agents
+                .into_iter()
+                .find(|a| a.name == agent)
+                .expect("listed")
+        }
+    };
+    // Form 1: provider claude_code and no harness_name.
+    let alone = register("Vega", None).await;
+    assert_eq!(alone.provider, None, "no model, so no vendor");
+    assert_eq!(alone.harness_name.as_deref(), Some("claude_code"));
+    // Form 2: provider claude_code and harness_name claude_code.
+    let both = register("Rigel", Some("claude_code")).await;
+    assert_eq!(both.provider, None);
+    assert_eq!(both.harness_name.as_deref(), Some("claude_code"));
+}

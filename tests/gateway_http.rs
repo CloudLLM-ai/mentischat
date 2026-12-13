@@ -1159,3 +1159,27 @@ async fn unauthenticated_requests_do_not_starve_valid_callers() {
     let token = gw.access.token();
     assert_eq!(gw.post(Some(&token), &ping).await.status, 200);
 }
+
+/// A caller that sends its headers and then stalls on the body does not hold
+/// the connection open for ever: the gateway answers 408 once the read time
+/// limit passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_request_body_is_answered_408() {
+    let gw = gateway().await;
+    let mut socket = tokio::net::TcpStream::connect(gw.running.as_ref().unwrap().addr)
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: gateway\r\nContent-Length: 200\r\ncf-access-jwt-assertion: {}\r\n\r\n{{\"jsonrpc\"",
+        gw.access.token()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    let read = tokio::time::timeout(
+        gateway::READ_TIMEOUT + Duration::from_secs(5),
+        BufReader::new(socket).read_line(&mut answer),
+    )
+    .await;
+    assert!(read.is_ok(), "the gateway gave up on the stalled body");
+    assert!(answer.contains("408"), "{answer}");
+}

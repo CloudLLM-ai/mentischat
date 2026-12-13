@@ -80,6 +80,13 @@ pub struct GatewayConfig {
     pub rate_limit: u32,
 }
 
+/// The longest the gateway waits for a request's body once its headers have
+/// passed the Access check. A caller that stalls gets `408` and the
+/// connection is closed. (Slow *headers* are the tunnel's to refuse:
+/// `cloudflared` reads and forwards whole requests, and the gateway listens
+/// on loopback only.)
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The most tool calls the gateway runs at once, waiting ones included. A call
 /// past it is refused `503` with `Retry-After`, so callers cannot queue
 /// without bound behind a name's lock or the daemon.
@@ -319,8 +326,11 @@ async fn answer(
             return response;
         }
     }
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY).await else {
-        return status(StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = match tokio::time::timeout(READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return status(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => return status(StatusCode::REQUEST_TIMEOUT),
     };
     let request = match decode(&bytes) {
         Ok(request) => request,

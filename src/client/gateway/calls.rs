@@ -22,10 +22,8 @@ const NAME_REFUSALS: [&str; 5] = [
 ];
 
 impl Gateway {
-    /// Run one tool call and return its MCP result. `default` is the name
-    /// this app usually registers (see [`default_name`](super::default_name)),
-    /// used only in the text of an error.
-    pub(super) async fn call(&self, tool: &str, args: &Value, default: Option<&str>) -> Value {
+    /// Run one tool call and return its MCP result.
+    pub(super) async fn call(&self, tool: &str, args: &Value) -> Value {
         let args = prepared(args);
         if let Some(refusal) = secure_refusal(tool, &args) {
             return refusal;
@@ -35,7 +33,7 @@ impl Gateway {
             // These two take no acting agent: they are the daemon's public
             // listings, forwarded as an unbound proxy forwards them.
             "list_agents" | "list_rooms" => forward(self.home.daemon(), tool, &args).await,
-            _ => self.act(tool, &args, default).await,
+            _ => self.act(tool, &args).await,
         };
         self.with_hint(result, acting_name(&args))
     }
@@ -58,7 +56,6 @@ impl Gateway {
                     // A name already bound is not bound twice; registering it
                     // again signs a reclaim, which refreshes its details.
                     args["reclaim"] = json!(true);
-                    self.names.touch(&entry);
                     let (next, result) = call_bound(bound, &self.policy, "register", &args).await;
                     return self.settle(&entry, &mut slot, next, result);
                 }
@@ -74,9 +71,9 @@ impl Gateway {
     }
 
     /// Any other tool: run it as the name in its `agent` or `from` argument.
-    async fn act(&self, tool: &str, args: &Value, default: Option<&str>) -> Value {
+    async fn act(&self, tool: &str, args: &Value) -> Value {
         let Some(name) = acting_name(args).map(str::to_string) else {
-            let hint = missing_name_hint(&self.held(), default);
+            let hint = missing_name_hint(&self.held());
             return tool_result(
                 &json!({
                     "error": "agent_required",
@@ -106,7 +103,7 @@ impl Gateway {
             }
             if matches!(*slot, Slot::Vacant) {
                 // A name whose key this gateway holds but that is not in
-                // memory (after a restart, or an idle sweep): the caller
+                // memory (after a restart): the caller
                 // carries on without registering, so take the name back
                 // with a signed reclaim.
                 let reclaim = json!({ "agent": name, "reclaim": true, "harness_name": HARNESS,
@@ -126,7 +123,6 @@ impl Gateway {
                     }
                 }
             }
-            self.names.touch(&entry);
             let (next, result) = call_bound(bound, &self.policy, tool, args).await;
             return self.settle(&entry, &mut slot, next, result);
         }
@@ -144,7 +140,6 @@ impl Gateway {
         match next {
             Some(Session::Bound(bound)) => {
                 **slot = Slot::Bound(bound);
-                self.names.touch(entry);
             }
             _ => self.retire(entry, slot),
         }

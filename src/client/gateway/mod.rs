@@ -13,6 +13,12 @@
 //! token ([`Access`]), then the JSON-RPC decode. Secure rooms are refused,
 //! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
 //! the gateway carries `harness_name: gateway` so a recipient can tell.
+//!
+//! Trust: the gateway is one shared door. Anyone who passes the Access
+//! check can act as any name the gateway holds, and send, read and register
+//! as it; the keys never leave the machine, but the Access policy decides who
+//! may use them. A name here is not tied to one session, and the gateway keeps
+//! no session of its own (no `Mcp-Session-Id`).
 
 pub mod access;
 mod calls;
@@ -24,7 +30,7 @@ pub mod request;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -36,7 +42,6 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 pub use access::{Access, AccessConfig, Denied};
-pub use instructions::default_name;
 pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
 use self::log::Line;
@@ -51,12 +56,6 @@ pub const HARNESS: &str = "gateway";
 /// The longest a call may wait for mail, in milliseconds. The daemon allows
 /// 30 seconds; a connector's own request timeout is shorter.
 pub const MAX_WAIT_MS: u64 = 10_000;
-
-/// How long a name may go unused before it leaves the table.
-const IDLE: Duration = Duration::from_secs(30 * 60);
-
-/// How often the table is swept for idle names.
-const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// The gateway's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,15 +163,13 @@ impl BoundGateway {
         self,
         stop: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<(), ClientError> {
-        let sweeper = tokio::spawn(sweep_idle(self.gateway.clone()));
         let app = Router::new()
             .route("/mcp", any(mcp))
             .with_state(self.gateway.clone());
-        let served = axum::serve(self.listener, app)
+        axum::serve(self.listener, app)
             .with_graceful_shutdown(stop)
-            .await;
-        sweeper.abort();
-        served.map_err(|e| ClientError::Transport(e.to_string()))
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))
     }
 }
 
@@ -209,14 +206,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn sweep_idle(gateway: Arc<Gateway>) {
-    let mut tick = tokio::time::interval(SWEEP_EVERY);
-    loop {
-        tick.tick().await;
-        gateway.names.sweep(IDLE);
-    }
-}
-
 impl Gateway {
     /// The names this gateway holds: those bound now and those whose key
     /// folder it keeps, without duplicates. Key folders are lower-case; a
@@ -248,10 +237,7 @@ async fn mcp(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let mut line = Line {
-        session: log::header(&headers, "mcp-session-id"),
-        ..Line::default()
-    };
+    let mut line = Line::default();
     let response = answer(&gateway, &method, &headers, body, &mut line).await;
     log::emit(&method, &headers, &line, response.status());
     response
@@ -287,12 +273,11 @@ async fn answer(
     }
     match *method {
         Method::POST => {}
-        Method::DELETE => return status(StatusCode::OK),
         _ => {
             let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("POST, DELETE"));
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
             return response;
         }
     }
@@ -304,32 +289,27 @@ async fn answer(
         Err(malformed) => {
             let reply = rpc_error(Value::Null, malformed.code(), malformed.message());
             line.note_outcome(&reply);
-            return json_reply(StatusCode::BAD_REQUEST, &reply, None);
+            return json_reply(StatusCode::BAD_REQUEST, &reply);
         }
     };
     line.rpc_method = Some(request.method.clone());
-    dispatch(gateway, headers, request, line).await
+    dispatch(gateway, request, line).await
 }
 
 async fn dispatch(
     gateway: &Gateway,
-    headers: &HeaderMap,
     request: Request,
     line: &mut Line,
 ) -> Response {
-    let user_agent = log::header(headers, "user-agent");
     let Some(id) = request.id.clone() else {
         return status(StatusCode::ACCEPTED);
     };
-    let mut session = None;
     let reply = if let Some(reply) =
         answer_without_session(Some(&request.method), &id, &request.params)
     {
         reply
     } else if request.method == "initialize" {
-        let (reply, new_session) = initialize(gateway, &request, user_agent.as_deref(), line);
-        session = Some(new_session);
-        reply
+        initialize(gateway, &request, line)
     } else if request.method == "tools/list" {
         match tools_list(gateway.home.daemon()).await {
             Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
@@ -340,8 +320,7 @@ async fn dispatch(
             Some(call) => {
                 line.tool = Some(call.tool.to_string());
                 line.agent = acting_name(call.args).map(str::to_string);
-                let default = default_name(None, user_agent.as_deref());
-                let result = gateway.call(call.tool, call.args, default).await;
+                let result = gateway.call(call.tool, call.args).await;
                 rpc_result(id, result)
             }
             None => rpc_error(id, -32602, "tools/call needs params.name"),
@@ -350,23 +329,17 @@ async fn dispatch(
         rpc_error(id, -32601, "method not found")
     };
     line.note_outcome(&reply);
-    json_reply(StatusCode::OK, &reply, session.as_deref())
+    json_reply(StatusCode::OK, &reply)
 }
 
-/// The `initialize` reply and the new `Mcp-Session-Id`. The id is never
-/// required on later requests.
-fn initialize(
-    gateway: &Gateway,
-    request: &Request,
-    user_agent: Option<&str>,
-    line: &mut Line,
-) -> (Value, String) {
+/// The `initialize` reply. The gateway keeps no session, so it issues no
+/// session id, and a call needs no `initialize` before it.
+fn initialize(gateway: &Gateway, request: &Request, line: &mut Line) -> Value {
     let info = request.params.get("clientInfo");
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
     line.client_name = text(info.and_then(|i| i.get("name")));
     line.client_version = text(info.and_then(|i| i.get("version")));
     line.protocol = text(request.params.get("protocolVersion"));
-    let default = default_name(request.client_name(), user_agent);
     let protocol = line
         .protocol
         .clone()
@@ -375,13 +348,9 @@ fn initialize(
         "protocolVersion": protocol,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "mentischat-gateway", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": instructions::initialize(&gateway.held(), default),
+        "instructions": instructions::initialize(&gateway.held()),
     });
-    let id = request.id.clone().unwrap_or(Value::Null);
-    (
-        rpc_result(id, result),
-        uuid::Uuid::new_v4().simple().to_string(),
-    )
+    rpc_result(request.id.clone().unwrap_or(Value::Null), result)
 }
 
 /// The daemon's tool list as the gateway offers it: no `secure` option on
@@ -415,13 +384,10 @@ fn status(code: StatusCode) -> Response {
     code.into_response()
 }
 
-fn json_reply(code: StatusCode, body: &Value, session: Option<&str>) -> Response {
+fn json_reply(code: StatusCode, body: &Value) -> Response {
     let mut response = (code, body.to_string()).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(Ok(value)) = session.map(HeaderValue::from_str) {
-        response.headers_mut().insert("mcp-session-id", value);
-    }
     response
 }

@@ -1,7 +1,7 @@
 //! The gateway's request log: one line per request on stderr.
 //!
 //! A line records the HTTP method, the JSON-RPC method, the tool, the agent
-//! the call acts as, the `Mcp-Session-Id`, the app's `clientInfo`, whether the
+//! the call acts as, the app's `clientInfo`, whether the
 //! `Cf-Access-Jwt-Assertion` and `Authorization` headers were present (never
 //! their values), why Access refused a request (a fixed word), the `User-Agent`, the status
 //! and how the call ended (`is_error`, the tool's error code, the JSON-RPC
@@ -20,7 +20,6 @@ pub(super) struct Line {
     pub(super) rpc_method: Option<String>,
     pub(super) tool: Option<String>,
     pub(super) agent: Option<String>,
-    pub(super) session: Option<String>,
     pub(super) client_name: Option<String>,
     pub(super) client_version: Option<String>,
     pub(super) protocol: Option<String>,
@@ -88,15 +87,13 @@ pub(super) fn field(value: Option<&str>) -> String {
 pub(super) fn emit(method: &Method, headers: &HeaderMap, line: &Line, status: StatusCode) {
     let text = |v: &Option<String>| field(v.as_deref());
     eprintln!(
-        "{time} http={method} rpc={rpc} tool={tool} agent={agent} session={session} \
-         client_name={client_name} client_version={client_version} protocol={protocol} \
+        "{time} http={method} rpc={rpc} tool={tool} agent={agent} client_name={client_name} client_version={client_version} protocol={protocol} \
          is_error={is_error} tool_error={tool_error} rpc_error={rpc_error} \
          cf_access_jwt={jwt} authorization={auth} denied={denied} user_agent={ua} status={status}",
         time = crate::bus::now_rfc3339(),
         rpc = text(&line.rpc_method),
         tool = text(&line.tool),
         agent = text(&line.agent),
-        session = text(&line.session),
         client_name = text(&line.client_name),
         client_version = text(&line.client_version),
         protocol = text(&line.protocol),

@@ -107,14 +107,6 @@ impl Request {
         let args = self.params.get("arguments").unwrap_or(&Value::Null);
         Some(ToolCall { tool, args })
     }
-
-    /// The `clientInfo.name` an `initialize` request carries.
-    pub fn client_name(&self) -> Option<&str> {
-        if self.method != "initialize" {
-            return None;
-        }
-        self.params.get("clientInfo")?.get("name")?.as_str()
-    }
 }
 
 /// The agent a tool call acts as: its `agent` argument, or `from` for a send,

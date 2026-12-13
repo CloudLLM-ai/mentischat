@@ -2,7 +2,7 @@
 //! dashboard is signed with.
 //!
 //! The daemon still holds no agent's key. This is a key of its own, for an
-//! agent of its own (`operator` unless `MENTISCHAT_OPERATOR` names another),
+//! agent of its own (`Operator` unless `MENTISCHAT_OPERATOR` names another),
 //! and it obeys the room rules like any agent: it is admin of the rooms it
 //! creates, and in a room an agent created it can manage only after an admin
 //! promotes it. Every operation it signs is journaled and verified exactly as
@@ -25,12 +25,14 @@ use crate::errors::MailboxError;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::names::{AgentName, Provider, RoomName};
 use crate::signed::{
-    direct_payload, hex_decode, hex_encode, reclaim_payload, register_key_payload, Keypair,
-    PublicKey, SignedOp,
+    deregister_payload, direct_payload, hex_decode, hex_encode, reclaim_payload,
+    register_key_payload, Keypair, PublicKey, SignedOp,
 };
 
 /// The operator's name when `MENTISCHAT_OPERATOR` is unset.
-pub const DEFAULT_OPERATOR: &str = "operator";
+pub const DEFAULT_OPERATOR: &str = "Operator";
+/// The provider the operator registers with: the stored form of "MentisChat".
+pub const OPERATOR_PROVIDER: &str = "mentischat";
 /// The seed file under the data directory.
 pub const OPERATOR_KEY_FILE: &str = "operator.key";
 
@@ -122,45 +124,73 @@ impl Operator {
     /// Put the operator on the roster with its key bound, if it is not
     /// already: reclaim the name with a proof when the key registry holds it,
     /// register it otherwise, then bind the key. Marks it resident.
+    ///
+    /// A name already bound to the operator's key but registered with another
+    /// spelling (`operator` for `Operator`), provider or harness is
+    /// deregistered with the key's proof and registered again as configured.
+    /// That deletes the mail waiting for it and takes it out of its rooms, as
+    /// any deregister does.
     async fn ensure(&self, bus: &Bus, counter: &mut u64) -> Result<(), MailboxError> {
         bus.keep_resident(&self.name);
         let mine = self.keys.public();
-        match bus.agent_key(&self.name).await {
-            Ok(Some(bound)) if bound.public_key == mine.to_hex() => return Ok(()),
+        let registered = match bus.agent_key(&self.name).await {
+            Ok(Some(bound)) if bound.public_key == mine.to_hex() => {
+                if self.registered_as_configured(bus).await? {
+                    return Ok(());
+                }
+                *counter = micros_now().max(*counter + 1);
+                let proof = KeyProof {
+                    counter: *counter,
+                    signature: self
+                        .keys
+                        .sign(&deregister_payload(self.name.as_str(), *counter)),
+                };
+                bus.deregister_with(&self.name, Some(proof)).await?;
+                bus.keep_resident(&self.name);
+                false
+            }
             Ok(Some(_)) => {
                 return Err(MailboxError::KeyConflict {
                     agent: self.name.to_string(),
                 })
             }
-            Ok(None) => {}
-            Err(MailboxError::Unregistered { .. }) => {
-                *counter = micros_now().max(*counter + 1);
-                let opts = Registration {
-                    description: Some("the operator, acting from the dashboard".into()),
-                    provider: Provider::parse("mentischat-dashboard").ok(),
-                    harness_name: Some("mentischat-dashboard".into()),
-                    harness_version: Some(env!("CARGO_PKG_VERSION").into()),
-                    reclaim: true,
-                    proof: Some(KeyProof {
-                        counter: *counter,
-                        signature: self
-                            .keys
-                            .sign(&reclaim_payload(self.name.as_str(), *counter)),
-                    }),
-                    ..Registration::default()
-                };
-                bus.register_with(&self.name, opts).await?;
-                if bus.agent_key(&self.name).await?.is_some() {
-                    return Ok(());
-                }
-            }
+            Ok(None) => true,
+            Err(MailboxError::Unregistered { .. }) => false,
             Err(e) => return Err(e),
+        };
+        if !registered {
+            *counter = micros_now().max(*counter + 1);
+            let opts = Registration {
+                description: Some("the operator, acting from the dashboard".into()),
+                provider: Provider::parse(OPERATOR_PROVIDER).ok(),
+                reclaim: true,
+                proof: Some(KeyProof {
+                    counter: *counter,
+                    signature: self
+                        .keys
+                        .sign(&reclaim_payload(self.name.as_str(), *counter)),
+                }),
+                ..Registration::default()
+            };
+            bus.register_with(&self.name, opts).await?;
+            if bus.agent_key(&self.name).await?.is_some() {
+                return Ok(());
+            }
         }
         let proof = self
             .keys
             .sign(&register_key_payload(self.name.as_str(), &mine));
         bus.register_key(&self.name, mine, &proof).await?;
         Ok(())
+    }
+
+    /// Whether the roster entry for the operator's name has the configured
+    /// spelling, the operator's provider and no harness.
+    async fn registered_as_configured(&self, bus: &Bus) -> Result<bool, MailboxError> {
+        let entry = bus.whois(&self.name).await?;
+        Ok(entry.agent == self.name.as_str()
+            && entry.provider.as_deref() == Some(OPERATOR_PROVIDER)
+            && entry.harness_name.is_none())
     }
 
     /// Sign and apply one room operation as the operator, retrying once with

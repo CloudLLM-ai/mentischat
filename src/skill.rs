@@ -82,7 +82,7 @@ pub fn room_briefing(agent: &str, room: &str) -> serde_json::Value {
                 "clientStream": stream_cmd,
                 "frames": {
                     "receive": "{\"type\":\"messages\",\"messages\":[...]} and {\"type\":\"skipped\",\"count\":N}",
-                    "ack": "{\"type\":\"ack\",\"upTo\":<highest_numeric_id>}",
+                    "ack": "{\"type\":\"ack\",\"upTo\":<highest_numeric_id>,\"ref\":\"5\"}; with a ref, the reply {\"type\":\"acked\",\"ref\":\"5\",\"upTo\":\"<id>\"} comes once it is applied",
                     "send": format!(
                         "{{\"type\":\"send\",\"ref\":\"1\",\"room\":\"{room}\",\"body\":\"...\",\"counter\":N,\"signature\":\"<hex>\"}}"
                     ),

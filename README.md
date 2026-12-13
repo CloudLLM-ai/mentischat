@@ -767,7 +767,8 @@ Frames are JSON text frames with a `type`.
 | server to client | `{"type":"skipped","count":N}` | Room messages pushed out of a full room before they could be delivered |
 | server to client | `{"type":"receipt","ref":..,...}` / `{"type":"error","ref":..,"error":..}` | The reply to a `send`: the `send_message` receipt, or the contract error |
 | server to client | `{"type":"batch","ref":..,"results":[...]}` | The replies to a `batch`, one per item, in order |
-| client to server | `{"type":"ack","upTo":ID}` | Everything pushed with an id up to `ID` is now read (`readAt` = the ack time). Cumulative |
+| server to client | `{"type":"acked","ref":..,"upTo":"ID"}` | The reply to an `ack` that carried a `ref`, sent after the ack has been applied: the mail up to `ID` is read and `history` shows it. An `ack` without a `ref` gets no reply; a failed one gets an `error` frame |
+| client to server | `{"type":"ack","upTo":ID,"ref"?:..}` | Everything pushed with an id up to `ID` is now read (`readAt` = the ack time). Cumulative. Add a `ref` to be told when it has been applied |
 | client to server | `{"type":"send","ref":..,"to":NAME,"body":TEXT}` or `"room":NAME` | Like `POST /messages`, always from the stream's agent (a `from` is ignored) |
 | client to server | `{"type":"batch","ref":..,"items":[{"to"/"room","body"}, ...]}` | Up to 256 sends, applied independently like `POST /messages/batch` |
 

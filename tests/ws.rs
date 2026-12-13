@@ -149,6 +149,64 @@ async fn an_ack_marks_it_read_and_it_is_not_delivered_again() {
     assert!(page.messages.is_empty(), "never redelivered");
 }
 
+/// An `ack` with a `ref` is answered with `acked` only after it has been
+/// applied: `history` already shows the mail as read when the reply arrives.
+/// An `ack` without a `ref` is not answered at all.
+#[tokio::test]
+async fn an_ack_with_a_ref_is_answered_once_the_mail_is_read() {
+    let s = server().await;
+    let mut ws = connect(&s, "b").await;
+    let id_of = |frame: &Value| -> u64 {
+        frame["messages"][0]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    s.bus
+        .send(&name("a"), &name("b"), "one".into())
+        .await
+        .unwrap();
+    let first = id_of(&next(&mut ws).await.unwrap());
+
+    say(&mut ws, json!({"type": "ack", "upTo": first, "ref": "r1"})).await;
+    let reply = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (
+            reply["type"].as_str(),
+            &reply["ref"],
+            reply["upTo"].as_str()
+        ),
+        (
+            Some("acked"),
+            &json!("r1"),
+            Some(first.to_string().as_str())
+        )
+    );
+    let sent = s.bus.history(&name("a"), None, None).await.unwrap();
+    assert!(
+        sent.messages[0].read_at.is_some(),
+        "read by the time acked arrives"
+    );
+
+    s.bus
+        .send(&name("a"), &name("b"), "two".into())
+        .await
+        .unwrap();
+    let second = id_of(&next(&mut ws).await.unwrap());
+    say(&mut ws, json!({"type": "ack", "upTo": second})).await;
+    say(
+        &mut ws,
+        json!({"type": "send", "ref": 1, "to": "a", "body": "barrier"}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut ws).await.unwrap()["type"],
+        "receipt",
+        "an ack with no ref gets no reply"
+    );
+}
+
 #[tokio::test]
 async fn unacknowledged_mail_comes_back_by_pull_and_by_a_new_stream() {
     let s = server().await;

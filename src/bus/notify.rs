@@ -139,20 +139,40 @@ impl State {
     /// at any room (a room's lock is taken after an agent's, never held
     /// across another).
     fn digest(&self, agent: &Arc<Agent>) -> Option<MailDigest> {
-        let (direct, rooms) = {
+        let (direct, leased, rooms) = {
             let st = agent.inner.lock();
             if st.removed {
                 return None;
             }
             let direct: Vec<(u64, Arc<str>)> =
                 st.unread.iter().map(|m| (m.id, m.from.clone())).collect();
-            (direct, st.rooms.clone())
+            // Mail a `/ws` stream has taken is still unread until it is
+            // acknowledged, so it is still waiting for the agent: without it
+            // a watcher beside a stream (every client since 0.3.0) never
+            // sees the mail the stream took and never wakes anyone.
+            let leased: Vec<(u64, Arc<str>, Option<Arc<str>>)> = st
+                .leased
+                .iter()
+                .map(|l| {
+                    (
+                        l.msg.id,
+                        l.msg.from.clone(),
+                        l.room.as_ref().map(|r| r.name.clone()),
+                    )
+                })
+                .collect();
+            (direct, leased, st.rooms.clone())
         };
         let mut digest = MailDigest {
-            unread: direct.len(),
+            unread: direct.len() + leased.len(),
             from: Vec::new(),
             rooms: Vec::new(),
-            newest: direct.last().map_or(0, |(id, _)| *id),
+            newest: direct
+                .iter()
+                .map(|(id, _)| *id)
+                .chain(leased.iter().map(|(id, _, _)| *id))
+                .max()
+                .unwrap_or(0),
         };
         let add_sender = |from: &mut Vec<String>, sender: &str| {
             if from.len() < MAX_DIGEST_NAMES && !from.iter().any(|f| f.eq_ignore_ascii_case(sender))
@@ -163,13 +183,25 @@ impl State {
         for (_, from) in &direct {
             add_sender(&mut digest.from, from);
         }
+        for (_, from, room) in &leased {
+            add_sender(&mut digest.from, from);
+            if let Some(room) = room {
+                if digest.rooms.len() < MAX_DIGEST_NAMES
+                    && !digest.rooms.iter().any(|r| r.as_str() == &**room)
+                {
+                    digest.rooms.push(room.to_string());
+                }
+            }
+        }
         for room in rooms {
             let Some(seen) = room.digest(agent) else {
                 continue;
             };
             digest.unread += seen.unread;
             digest.newest = digest.newest.max(seen.newest);
-            if digest.rooms.len() < MAX_DIGEST_NAMES {
+            if digest.rooms.len() < MAX_DIGEST_NAMES
+                && !digest.rooms.iter().any(|r| r.as_str() == &*room.name)
+            {
                 digest.rooms.push(room.name.to_string());
             }
             for sender in &seen.senders {

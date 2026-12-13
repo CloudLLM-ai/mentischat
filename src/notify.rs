@@ -27,8 +27,10 @@
 //! {"type":"mail","unread":3,"from":["Vega","Orion"],"rooms":["ops"],"newest":"1042"}
 //! ```
 //!
-//! - `unread`: how many messages `check_inbox` would return now, direct and
-//!   room together. Exact.
+//! - `unread`: how many messages are waiting for the agent, direct and room
+//!   together, including mail an open `/ws` stream has taken but the agent
+//!   has not acknowledged yet (a client keeps such a stream open, and its
+//!   mail waits there until the agent next calls a tool). Exact.
 //! - `from`: up to [`MAX_DIGEST_NAMES`](crate::bus::MAX_DIGEST_NAMES)
 //!   distinct senders (direct mail first, then room mail).
 //! - `rooms`: up to that many rooms with unread mail, as the rooms were

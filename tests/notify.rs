@@ -435,6 +435,48 @@ async fn test_a_notify_socket_and_a_stream_coexist() {
         .is_some());
 }
 
+/// Regression: mail a `/ws` stream has taken (leased) is still waiting for
+/// the agent, so a notify socket must announce it. Since 0.3.0 every client
+/// keeps a stream open, so the watcher used to see zero unread and never woke
+/// anyone, for direct mail and for room mail alike.
+#[tokio::test]
+async fn test_a_watcher_announces_mail_a_stream_holds() {
+    let s = server().await;
+    let mut ws = stream(&s, "b").await;
+    let mut notify = watch(&s, "b").await;
+    s.bus
+        .send(&name("a"), &name("b"), "direct".into())
+        .await
+        .unwrap();
+    let pushed = frame_within(&mut ws, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(pushed["messages"][0]["body"], "direct");
+    let mail = frame_within(&mut notify, Duration::from_secs(3))
+        .await
+        .expect("the watcher announces mail held on the stream");
+    assert_eq!(mail["type"], "mail");
+    assert_eq!(mail["unread"], 1);
+    assert_eq!(mail["from"][0], "a");
+
+    // Room mail taken by the stream counts too, and names its room.
+    let ops = RoomName::parse("ops").unwrap();
+    s.bus
+        .create_room(&name("a"), &ops, false, None)
+        .await
+        .unwrap();
+    s.bus.join_room(&name("b"), &ops).await.unwrap();
+    s.bus
+        .send_room(&name("a"), &ops, "to the room".into())
+        .await
+        .unwrap();
+    let pushed = frame_within(&mut ws, Duration::from_secs(3)).await.unwrap();
+    assert_eq!(pushed["messages"][0]["body"], "to the room");
+    let mail = frame_within(&mut notify, Duration::from_secs(5))
+        .await
+        .expect("the watcher announces room mail held on the stream");
+    assert_eq!(mail["unread"], 2);
+    assert_eq!(mail["rooms"][0], "ops");
+}
+
 /// When the agent leaves the roster the socket is closed with a reason.
 #[tokio::test]
 async fn test_the_socket_closes_when_its_agent_leaves() {

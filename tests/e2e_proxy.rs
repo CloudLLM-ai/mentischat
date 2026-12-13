@@ -2589,3 +2589,39 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         .await;
     assert_eq!(h["messages"][0]["verified"], false, "{h}");
 }
+
+/// Through the proxy, a secure room takes `leave_room`, and refuses an invite
+/// token (tokens are for rooms that are not end-to-end encrypted); an invite
+/// token needs a room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secure_room_is_left_with_leave_room_and_takes_no_invite_token() {
+    let w = world().await;
+    let mut alice = w.harness("alice");
+    let (err, body) = alice.tool("register", json!({ "agent": "alice" })).await;
+    assert!(!err, "{body}");
+    let (err, room) = alice
+        .tool(
+            "create_room",
+            json!({ "agent": "alice", "room": "den", "secure": true }),
+        )
+        .await;
+    assert!(!err, "{room}");
+
+    let (err, refused) = alice
+        .tool(
+            "invite",
+            json!({ "agent": "alice", "room": "den", "token": true }),
+        )
+        .await;
+    assert!(err, "{refused}");
+    let (err, refused) = alice
+        .tool("invite", json!({ "agent": "alice", "token": true }))
+        .await;
+    assert!(err, "{refused}");
+
+    let (err, left) = alice
+        .tool("leave_room", json!({ "agent": "alice", "room": "den" }))
+        .await;
+    assert!(!err, "{left}");
+    assert_eq!(left["room"], "den");
+}

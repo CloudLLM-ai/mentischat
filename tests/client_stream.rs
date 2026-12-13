@@ -775,3 +775,59 @@ async fn room_dead_socket_replay_and_cli_parse_errors() {
         .to_vec();
     assert!(parse(&bad_room).is_err());
 }
+
+/// The stdio bridge names the missing argument of each room operation: join
+/// needs a room or an invite, create and leave need a room, invite needs a
+/// room and an invitee, and a message needs a body.
+#[tokio::test]
+async fn run_stdio_names_the_missing_argument_of_each_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        axum::serve(
+            mentischat::low_latency_listener(listener),
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let daemon = Daemon::new(addr);
+    let client = Client::open(
+        Identity::open(&dir.path().join("clients"), "Agy").unwrap(),
+        daemon.clone(),
+    )
+    .unwrap();
+    let mut agy = StreamHarness::spawn(client, daemon);
+    assert_eq!(agy.next_of_type("ready").await["agent"], "Agy");
+
+    for (cmd, missing) in [
+        (json!({ "op": "join", "ref": "a" }), "room or invite"),
+        (json!({ "op": "create", "ref": "b" }), "room is required"),
+        (json!({ "op": "invite", "ref": "c" }), "room is required"),
+        (
+            json!({ "op": "invite", "room": "den", "ref": "d" }),
+            "invitee is required",
+        ),
+        (json!({ "op": "leave", "ref": "e" }), "room is required"),
+        (json!({ "to": "Orion", "ref": "f" }), "body is required"),
+    ] {
+        let reference = cmd["ref"].clone();
+        agy.send_cmd(cmd).await;
+        let refused = agy.next_of_type("error").await;
+        assert_eq!(refused["ref"], reference, "{refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(missing),
+            "{refused}"
+        );
+    }
+}

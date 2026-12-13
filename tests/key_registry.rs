@@ -236,3 +236,76 @@ fn reclaim_proof_vector_for_client_authors() {
         "c5c64aa7475ac23461747e0206eba212fb0f3d7ccff0133ec5cbd55e23e8dd56ba2e4cdd345856db29a04dd7f191d9434f7e6d98a40c96134fd7640e7dbb810a"
     );
 }
+
+/// A reclaim proven by the bound key refreshes the agent's details: a value
+/// given replaces the stored one, an empty string clears it, and a counter
+/// that is not above the key's last is refused as stale.
+#[tokio::test]
+async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = bus(dir.path());
+    let vega = keys(7);
+    bus.register(&name("Vega")).await.unwrap();
+    bind(&bus, "Vega", &vega).await.unwrap();
+
+    let reclaim_with = |counter: u64, text: &str| {
+        let text = text.to_string();
+        let proof = KeyProof {
+            counter,
+            signature: vega.sign(&reclaim_payload("Vega", counter)),
+        };
+        Registration {
+            reclaim: true,
+            proof: Some(proof),
+            provider: (!text.is_empty())
+                .then(|| mentischat::names::Provider::parse("claude_code").unwrap()),
+            description: Some(text.clone()),
+            model_name: Some(text.clone()),
+            model_version: Some(text.clone()),
+            harness_name: Some(text.clone()),
+            harness_version: Some(text),
+        }
+    };
+    async fn row(bus: &Bus) -> mentischat::bus::RosterEntry {
+        bus.list_agents().await.unwrap().agents.remove(0)
+    }
+
+    bus.register_with(&name("Vega"), reclaim_with(5, "first"))
+        .await
+        .unwrap();
+    let entry = row(&bus).await;
+    assert_eq!(entry.provider.as_deref(), Some("claude_code"));
+    for value in [
+        &entry.description,
+        &entry.model_name,
+        &entry.model_version,
+        &entry.harness_name,
+        &entry.harness_version,
+    ] {
+        assert_eq!(value.as_deref(), Some("first"));
+    }
+
+    bus.register_with(&name("Vega"), reclaim_with(6, ""))
+        .await
+        .unwrap();
+    let entry = row(&bus).await;
+    assert_eq!(entry.provider.as_deref(), Some("claude_code"), "kept");
+    for value in [
+        &entry.description,
+        &entry.model_name,
+        &entry.model_version,
+        &entry.harness_name,
+        &entry.harness_version,
+    ] {
+        assert_eq!(value, &None);
+    }
+
+    let stale = bus
+        .register_with(&name("Vega"), reclaim_with(6, "again"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale, MailboxError::StaleCounter { last: 6, .. }),
+        "{stale:?}"
+    );
+}

@@ -840,3 +840,81 @@ async fn frames_are_read_between_pushes_while_mail_flows() {
     let mut again = connect(&s, "a").await;
     assert!(next(&mut again).await.is_some());
 }
+
+/// A signed frame acts only as the stream's own agent: naming another agent,
+/// or naming one that is not a string, is refused with the frame's `ref`, and
+/// the stream stays open.
+#[tokio::test]
+async fn signed_op_frames_cannot_act_as_another_agent() {
+    let s = server().await;
+    let mut ws = connect(&s, "a").await;
+    for agent in [json!("b"), json!(5)] {
+        say(
+            &mut ws,
+            json!({"type": "signed_op", "ref": 1, "agent": agent, "op": "join"}),
+        )
+        .await;
+        let refused = next(&mut ws).await.unwrap();
+        assert_eq!(
+            (refused["type"].as_str(), refused["error"].as_str()),
+            (Some("error"), Some("invalid_body")),
+            "{refused}"
+        );
+        assert_eq!(refused["ref"], 1);
+    }
+    say(
+        &mut ws,
+        json!({"type": "send", "ref": 2, "to": "b", "body": "still open"}),
+    )
+    .await;
+    assert_eq!(next(&mut ws).await.unwrap()["type"], "receipt");
+}
+
+/// A `signed_ops` batch answers each refused item in its own slot, refuses an
+/// empty or oversized batch or a non-list `items` as a whole, and so does a
+/// `batch` whose `items` is not a list.
+#[tokio::test]
+async fn signed_ops_batches_report_each_refusal_and_refuse_bad_shapes() {
+    let s = server().await;
+    let mut ws = connect(&s, "a").await;
+
+    say(
+        &mut ws,
+        json!({"type": "signed_ops", "ref": "mixed", "items": [{"agent": "b"}, 3]}),
+    )
+    .await;
+    let mixed = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (mixed["type"].as_str(), &mixed["ref"]),
+        (Some("signed_ops"), &json!("mixed"))
+    );
+    let results = mixed["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results.iter().all(|r| r["error"] == "invalid_body"),
+        "{mixed}"
+    );
+
+    let oversized: Vec<Value> = (0..257).map(|_| json!({"op": "join"})).collect();
+    for (reference, items) in [
+        (json!(1), json!([])),
+        (json!(2), json!(oversized)),
+        (json!(3), json!("not a list")),
+    ] {
+        say(
+            &mut ws,
+            json!({"type": "signed_ops", "ref": reference, "items": items}),
+        )
+        .await;
+        let refused = next(&mut ws).await.unwrap();
+        assert_eq!(refused["error"], "invalid_body", "{refused}");
+        assert_eq!(refused["ref"], reference);
+    }
+
+    say(&mut ws, json!({"type": "batch", "ref": 4, "items": "x"})).await;
+    let refused = next(&mut ws).await.unwrap();
+    assert_eq!(
+        (refused["error"].as_str(), &refused["ref"]),
+        (Some("invalid_body"), &json!(4))
+    );
+}

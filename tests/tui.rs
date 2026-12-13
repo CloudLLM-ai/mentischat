@@ -1191,6 +1191,72 @@ fn sample_room_messages() -> Vec<OperatorRoomMessage> {
     ]
 }
 
+/// A room message that is unsigned, unverified or end-to-end encrypted says so
+/// in the list and in its full view, and the agent table shows an agent last
+/// seen hours or days ago and a model or harness known by name or version
+/// alone.
+#[test]
+fn room_messages_and_agent_rows_flag_what_they_hold() {
+    let message = |id, signed, verified, encrypted| OperatorRoomMessage {
+        id,
+        from: format!("Sender{id}"),
+        created_at: "2026-12-08T15:10:00.000Z".into(),
+        text: Some(format!("body number {id}")),
+        signed,
+        verified,
+        encrypted,
+    };
+    let mut dash = dashboard();
+    dash.update(
+        vec![],
+        overview(
+            3,
+            vec![
+                AgentOverview {
+                    model_name: Some("claude".into()),
+                    harness_version: Some("2.1.0".into()),
+                    ..agent("hourly", 7200, 0)
+                },
+                AgentOverview {
+                    model_version: Some("5.5".into()),
+                    harness_name: Some("codex".into()),
+                    ..agent("daily", 3 * 86_400, 0)
+                },
+            ],
+        ),
+    );
+    let table = rendered(&mut dash, 140, 34);
+    for expected in ["2h ago", "3d ago", "claude", "2.1.0", "5.5", "codex"] {
+        assert!(table.contains(expected), "{expected}: {table}");
+    }
+
+    dash.update_rooms(sample_rooms(), None);
+    dash.set_main_tab(MainTab::Rooms);
+    dash.update_rooms(
+        sample_rooms(),
+        Some((
+            "lobby".into(),
+            vec![
+                message(1, false, false, false),
+                message(2, true, false, false),
+                message(3, true, true, true),
+            ],
+        )),
+    );
+    let list = rendered(&mut dash, 140, 34);
+    assert!(list.contains("[unsigned] body number 1"), "{list}");
+    assert!(list.contains("[unverified] body number 2"), "{list}");
+    assert!(list.contains("<end-to-end encrypted>"), "{list}");
+
+    // Enter on the newest message opens it in full, with the same flags.
+    let none = KeyModifiers::NONE;
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::Enter, none);
+    let popup = rendered(&mut dash, 140, 34);
+    assert!(popup.contains("<end-to-end encrypted>"), "{popup}");
+}
+
 /// The top main panel offers clickable `Logs | Rooms` tabs; clicking `Rooms`
 /// opens a split chatroom viewer with public/private badges on the left and
 /// live messages on the right, using only terminal palette colors.

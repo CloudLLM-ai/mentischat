@@ -114,13 +114,11 @@ pub fn resolve(
     harness_name: Option<String>,
 ) -> Resolved {
     let mut harness_name = harness_name;
-    let explicit = provider.filter(|p| {
-        let harness = is_harness(p.as_str());
-        if harness && harness_name.is_none() {
-            harness_name = Some(p.as_str().to_string());
-        }
-        !harness
-    });
+    let harness_provider = provider.as_ref().is_some_and(|p| is_harness(p.as_str()));
+    if let (true, Some(p), None) = (harness_provider, &provider, &harness_name) {
+        harness_name = Some(p.as_str().to_string());
+    }
+    let explicit = provider.filter(|_| !harness_provider);
     let vendor = model_name
         .and_then(vendor_of_model)
         .and_then(|v| Provider::parse(v).ok());

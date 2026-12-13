@@ -21,6 +21,7 @@ use std::fmt;
 
 pub mod cli;
 pub mod commands;
+mod handler;
 pub mod http;
 pub mod identity;
 pub mod proxy;

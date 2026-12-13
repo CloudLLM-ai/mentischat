@@ -38,6 +38,7 @@ pub mod instructions;
 pub mod invite;
 pub mod names;
 pub mod notify;
+pub mod prompt;
 pub mod remote;
 pub mod rest;
 pub mod signed;

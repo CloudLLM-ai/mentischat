@@ -24,7 +24,6 @@ use tokio::task::JoinHandle;
 /// gateway and the local agents keep their keys in.
 struct World {
     _dir: tempfile::TempDir,
-    bus: Arc<Bus>,
     daemon: Daemon,
     clients: PathBuf,
 }
@@ -38,7 +37,7 @@ async fn world() -> World {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = mentischat::build_router(bus.clone());
+    let app = mentischat::build_router(bus);
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -48,7 +47,6 @@ async fn world() -> World {
         .ok();
     });
     World {
-        bus,
         clients: dir.path().join("clients"),
         daemon: Daemon::new(addr),
         _dir: dir,

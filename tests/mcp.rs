@@ -203,6 +203,7 @@ async fn register_stores_model_and_harness_metadata_and_validates_bounds() {
     )
     .await;
     assert!(!err, "{out}");
+    assert_eq!(out["guide"]["markdown"], mentischat::skill::SKILL);
     assert_eq!(out["modelName"], "gemini");
     assert_eq!(out["modelVersion"], "4-neon");
     assert_eq!(out["harnessName"], "antigravity");

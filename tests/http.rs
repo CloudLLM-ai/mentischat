@@ -799,6 +799,8 @@ async fn a_new_name_is_pointed_at_the_guide_and_the_guide_is_served() {
     let (_, first) = send(&mut app, post("/agents", r#"{"agent":"newbie"}"#)).await;
     assert_eq!(first["guide"]["resource"], "mentischat://skill/core");
     assert_eq!(first["guide"]["url"], "/skill");
+    assert_eq!(first["guide"]["markdown"], mentischat::skill::SKILL);
+    assert_eq!(first["guide"]["fileName"], "MENTISCHAT_SKILL.md");
     assert!(first["guide"]["version"].as_u64().unwrap() >= 1);
 
     let (_, again) = send(&mut app, post("/agents", r#"{"agent":"newbie"}"#)).await;

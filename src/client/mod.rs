@@ -24,6 +24,7 @@ pub mod commands;
 pub mod http;
 pub mod identity;
 pub mod proxy;
+pub mod receiver;
 pub mod session;
 pub mod stream;
 

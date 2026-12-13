@@ -134,6 +134,7 @@ pub struct ClientStream {
     incoming: mpsc::UnboundedReceiver<StreamEvent>,
     inflight: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     alive: Arc<AtomicBool>,
+    replaced: Arc<AtomicBool>,
     next_ref: u64,
     pending: VecDeque<Value>,
     skipped: u64,
@@ -203,6 +204,8 @@ impl ClientStream {
 
         let inflight_bg = inflight.clone();
         let alive_bg = alive.clone();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let replaced_bg = replaced.clone();
         tokio::spawn(async move {
             let mut close_reason: Option<String> = None;
             // The daemon pings every 20s. Outgoing traffic cannot prove that
@@ -239,6 +242,9 @@ impl ClientStream {
                                 }
                             }
                             Some(Ok(WsMessage::Close(frame))) => {
+                                if frame.as_ref().is_some_and(|f| u16::from(f.code)==4000) {
+                                    replaced_bg.store(true, Ordering::Release);
+                                }
                                 close_reason = frame.map(|f| f.reason.to_string());
                                 break;
                             }
@@ -259,10 +265,15 @@ impl ClientStream {
             incoming: in_rx,
             inflight,
             alive,
+            replaced,
             next_ref: 0,
             pending: VecDeque::new(),
             skipped: 0,
         }
+    }
+
+    pub(super) fn replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     /// True while the underlying WebSocket task is still connected.
@@ -543,7 +554,7 @@ impl ClientStream {
     }
 }
 
-fn msg_id(msg: &Value) -> Option<u64> {
+pub(super) fn msg_id(msg: &Value) -> Option<u64> {
     msg.get("id")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
@@ -813,6 +824,7 @@ async fn bridge(
         &mut output,
         &json!({
             "type": "ready",
+            "guide": crate::skill::guide(),
             "agent": client.agent(),
             "server": daemon.base_url(),
         }),
@@ -918,7 +930,7 @@ async fn bridge(
     Ok(())
 }
 
-async fn handle_stdio_command(
+pub(super) async fn handle_stdio_command(
     client: &mut Client,
     stream: &mut ClientStream,
     policy: &UpdatePolicy,

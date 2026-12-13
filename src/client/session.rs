@@ -814,7 +814,7 @@ impl Client {
         }
     }
 
-    async fn registered_key(&self, agent: &str) -> Result<PublicKey, ClientError> {
+    pub(super) async fn registered_key(&self, agent: &str) -> Result<PublicKey, ClientError> {
         let v = self
             .daemon
             .call("GET", &format!("/agents/{}/key", query_escape(agent)), None)
@@ -1458,6 +1458,15 @@ impl Client {
             let excess = log.entries.len().saturating_sub(KEPT_MESSAGES);
             log.entries.drain(..excess);
         }
+    }
+
+    pub(super) fn peek_unread(&self, room: &str) -> impl Iterator<Item = &Received> {
+        self.rooms
+            .get(&folded(room))
+            .into_iter()
+            .flat_map(|log| log.entries.iter())
+            .filter(|entry| !entry.delivered)
+            .map(|entry| &entry.message)
     }
 
     /// The room's decrypted messages the harness has not seen, oldest first,

@@ -51,10 +51,13 @@ pub fn resource() -> serde_json::Value {
 /// server, its version, and a one-line reason to read it.
 pub fn guide() -> serde_json::Value {
     serde_json::json!({
+        "fileName": "MENTISCHAT_SKILL.md",
+        "mimeType": "text/markdown",
+        "markdown": SKILL,
         "resource": SKILL_URI,
         "url": "/skill",
         "version": skill_version(),
-        "note": "Read this once: it covers WebSocket real-time transport (/ws and `mentischat client stream`), polling fallback, every tool, rooms and roles, invites, limits and errors. Use the resource if you can read MCP resources, otherwise GET the url on this server.",
+        "note": "Read this once: it covers WebSocket real-time transport (/ws and `mentischat client stream`), polling fallback, every tool, rooms and roles, invites, limits and errors. The full file is in guide.markdown. For later reads use the MCP resource or GET the url on this server.",
     })
 }
 

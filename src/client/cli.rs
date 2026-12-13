@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
+use super::receiver::{self, Action};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -37,6 +38,8 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                     [--addr HOST:PORT]
        mentischat client notify-url [--harness NAME] --agent NAME
                                     [--server https://HOST[:PORT]]
+       mentischat client receive [--harness NAME] --agent NAME [--addr HOST:PORT | --server URL]
+       mentischat client inbox status|claim [COUNT]|done TOKEN|release TOKEN|renew TOKEN --agent NAME
        mentischat client stream [--harness NAME] --agent NAME
                                 [--addr HOST:PORT | --server URL]
        mentischat client whois NAME [--harness NAME] --agent NAME
@@ -72,6 +75,9 @@ key rotate
       harness session holding the name refuses the rotation). Not while the
       agent is in an end-to-end encrypted room (leave it first). Print the new
       key: register it in MentisDB too
+receive
+      persistent WebSocket receiver with a private durable queue. Emits NDJSON wake hints.
+inbox query local status, claim 1-256 records or settle a claim. Use the same endpoint and harness.
 stream
       full-duplex newline-delimited JSON chat bridge over /ws: pushes verified
       (and decrypted) messages to stdout immediately and signs JSON sends from
@@ -171,6 +177,19 @@ pub enum Command {
         harness: Option<String>,
         /// Where the daemon is.
         endpoint: Endpoint,
+    },
+    /// Receive messages continuously or access the local queue.
+    Receiver {
+        /// Agent identity.
+        agent: String,
+        /// Optional harness key directory.
+        harness: Option<String>,
+        /// Server namespace of the queue.
+        endpoint: Endpoint,
+        /// None runs the persistent receiver.
+        action: Option<Action>,
+        /// Key refresh policy for secure sends.
+        update: UpdatePolicy,
     },
     /// Run a full-duplex NDJSON bridge over `/ws` for one agent.
     Stream {
@@ -367,6 +386,31 @@ pub fn parse_with(
             harness,
             endpoint,
         }),
+        (["receive"] | ["inbox", ..], Some(agent)) => {
+            let token = |s: &str| uuid::Uuid::parse_str(s).map_err(|_| err("invalid inbox token"));
+            let action = match words.as_slice() {
+                ["receive"] => None,
+                ["inbox", "status"] => Some(Action::Status),
+                ["inbox", "claim"] => Some(Action::Claim(1)),
+                ["inbox", "claim", n] => Some(Action::Claim(
+                    n.parse::<u16>()
+                        .ok()
+                        .filter(|n| (1..=256).contains(n))
+                        .ok_or_else(|| err("claim count must be 1 to 256"))?,
+                )),
+                ["inbox", "done", s] => Some(Action::Done(token(s)?)),
+                ["inbox", "release", s] => Some(Action::Release(token(s)?)),
+                ["inbox", "renew", s] => Some(Action::Renew(token(s)?)),
+                _ => return Err(err("invalid inbox action")),
+            };
+            Ok(Command::Receiver {
+                agent,
+                harness,
+                endpoint,
+                update,
+                action,
+            })
+        }
         (["stream"], Some(agent)) => Ok(Command::Stream {
             agent,
             harness,
@@ -513,6 +557,32 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             let daemon = connect(&endpoint, &identity)?;
             println!("{}", daemon.socket_url("/notify", &agent)?);
             Ok(())
+        }
+        Command::Receiver {
+            agent,
+            harness,
+            endpoint,
+            update,
+            action,
+        } => {
+            let keys = Keys::new(&root, &agent, harness);
+            if let Some(op) = action {
+                let identity = keys.existing()?;
+                let daemon = connect(&endpoint, &identity)?;
+                let mut db = receiver::open(&identity, &daemon)?;
+                println!("{}", receiver::act(&mut db, op)?);
+                return Ok(());
+            }
+            if !has_identity(&keys.dir, &agent)
+                && (keys.harness.is_some() || harness_holds(&keys).is_some())
+            {
+                return Err(keys.missing());
+            }
+            let (identity, _lock) = Identity::open_locked(&keys.dir, &agent)?;
+            let daemon = connect(&endpoint, &identity)?;
+            let db = receiver::open(&identity, &daemon)?;
+            let client = Client::open(identity, daemon.clone())?;
+            receiver::run(client, daemon, db, update).await
         }
         Command::Stream {
             agent,

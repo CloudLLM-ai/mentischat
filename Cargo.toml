@@ -39,6 +39,10 @@ cloudllm_mcp = { version = "=0.4.1", features = ["server"] }
 # Ed25519 for signed rooms: the same scheme and raw key bytes as MentisDB. 2.x
 # (not 3.x) so the OpenMLS stack of phase 2 shares one copy.
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast"] }
+# Local wall-clock time for the terminal view: reads the system time zone
+# (and, on Windows, its bundled zone data) safely in a multithreaded process,
+# which the `time` crate's local offset does not.
+jiff = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 # MLS (RFC 9420) for end-to-end encrypted rooms. Client only (feature `e2e`).
 # 0.9 / 0.6: the 0.8 / 0.5 stack locked hpke-rs 0.6, whose optional libcrux

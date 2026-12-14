@@ -3294,3 +3294,42 @@ fn test_the_agents_table_says_who_is_listening() {
     assert!(row("Twin").contains("shared"), "{}", row("Twin"));
     assert!(!row("Live").contains("shared") && !row("Live").contains("away"));
 }
+
+/// Regression: room messages in the terminal view showed the UTC clock
+/// (characters 11..19 of `created_at`), so an operator in Denver saw London
+/// time. `local_clock` converts to the given zone; the view passes the system
+/// zone. Unparseable text keeps the old slice fallback.
+#[test]
+fn room_message_clock_is_local_time_not_utc() {
+    use jiff::tz::{offset, TimeZone};
+    use mentischat::tui::local_clock;
+
+    let at = "2026-12-08T15:10:05.000Z";
+    assert_eq!(local_clock(at, &TimeZone::fixed(offset(-7))), "08:10:05");
+    assert_eq!(local_clock(at, &TimeZone::fixed(offset(9))), "00:10:05");
+    assert_eq!(local_clock(at, &TimeZone::UTC), "15:10:05");
+    assert_eq!(
+        local_clock("2026-12-08T15:10:05.000+02:00", &TimeZone::UTC),
+        "13:10:05"
+    );
+    assert_eq!(
+        local_clock("not a time at all!!", &TimeZone::UTC),
+        "at all!!"
+    );
+    assert_eq!(local_clock("short", &TimeZone::UTC), "short");
+}
+
+/// Plain log lines carry a local timestamp with its UTC offset.
+#[test]
+fn local_timer_writes_an_offset_timestamp() {
+    use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
+
+    let mut out = String::new();
+    mentischat::tui::LocalTimer
+        .format_time(&mut Writer::new(&mut out))
+        .unwrap();
+    // 2026-12-14T14:22:01.123-07:00
+    assert_eq!(out.len(), 29, "{out}");
+    assert!(matches!(&out[23..24], "+" | "-"), "{out}");
+    assert_eq!(&out[26..27], ":", "{out}");
+}

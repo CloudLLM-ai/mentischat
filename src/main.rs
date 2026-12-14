@@ -128,6 +128,7 @@ async fn run_daemon() -> ExitCode {
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_target(false)
+            .with_timer(mentischat::tui::LocalTimer)
             .compact()
             .with_writer(logs.clone().and(std::io::stdout))
             .init();

@@ -3657,8 +3657,58 @@ fn centered_popup(area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn short_clock(rfc3339: &str) -> &str {
-    rfc3339.get(11..19).unwrap_or(rfc3339)
+/// Timestamps for the daemon's plain log lines (`MENTISCHAT_PLAIN=1` or no
+/// terminal) in local time with its UTC offset, such as
+/// `2026-12-14T14:22:01.123-07:00`, instead of `tracing-subscriber`'s default
+/// UTC. The offset keeps lines from different zones comparable.
+///
+/// # Examples
+///
+/// ```
+/// tracing_subscriber::fmt()
+///     .with_timer(mentischat::tui::LocalTimer)
+///     .finish();
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        let now = jiff::Zoned::now();
+        write!(w, "{}", now.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z"))
+    }
+}
+
+/// A message's RFC 3339 UTC timestamp as `HH:MM:SS` on the machine's local
+/// clock (the system time zone, read once and cached).
+fn short_clock(rfc3339: &str) -> String {
+    local_clock(rfc3339, &jiff::tz::TimeZone::system())
+}
+
+/// `rfc3339` (any RFC 3339 instant, such as a message's `created_at`) as
+/// `HH:MM:SS` wall-clock time in `tz`.
+///
+/// The terminal view passes the system time zone, so room messages show the
+/// operator's local time rather than UTC. Text that does not parse as an
+/// RFC 3339 instant falls back to its `HH:MM:SS` slice (characters 11..19),
+/// or to the whole text when it is shorter.
+///
+/// # Examples
+///
+/// ```
+/// use jiff::tz::{offset, TimeZone};
+/// use mentischat::tui::local_clock;
+///
+/// let denver = TimeZone::fixed(offset(-7));
+/// assert_eq!(local_clock("2026-12-08T15:10:05.000Z", &denver), "08:10:05");
+/// assert_eq!(local_clock("2026-12-08T15:10:05.000Z", &TimeZone::UTC), "15:10:05");
+/// assert_eq!(local_clock("garbage", &denver), "garbage");
+/// ```
+pub fn local_clock(rfc3339: &str, tz: &jiff::tz::TimeZone) -> String {
+    match rfc3339.parse::<jiff::Timestamp>() {
+        Ok(t) => t.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string(),
+        Err(_) => rfc3339.get(11..19).unwrap_or(rfc3339).to_string(),
+    }
 }
 
 fn sender_palette_color(name: &str) -> Color {

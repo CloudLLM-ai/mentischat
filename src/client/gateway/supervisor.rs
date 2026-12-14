@@ -209,8 +209,11 @@ where
                     }
                 }
             }
-            Ok(Err(e)) => (RetryReason::BindFailed, e.to_string()),
-            Err(_) => (RetryReason::BindFailed, "the start timed out".to_string()),
+            Ok(Err(e)) => (RetryReason::BindFailed, detail_of(&e)),
+            Err(_) => (
+                RetryReason::TimedOut,
+                format!("no answer within {} s", LAUNCH_TIMEOUT.as_secs()),
+            ),
         };
         let delay = backoff.next_delay(unit_random());
         announce_retry(&link, reason, delay, &detail, failing);
@@ -267,9 +270,19 @@ async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> 
 fn ended(done: Result<Result<(), ClientError>, JoinError>) -> (RetryReason, String) {
     match done {
         Ok(Ok(())) => (RetryReason::Ended, "the server returned".to_string()),
-        Ok(Err(e)) => (RetryReason::Ended, e.to_string()),
+        Ok(Err(e)) => (RetryReason::Ended, detail_of(&e)),
         Err(e) if e.is_panic() => (RetryReason::Panicked, e.to_string()),
         Err(e) => (RetryReason::Ended, e.to_string()),
+    }
+}
+
+/// What a failure says, without the "daemon unreachable" that a transport
+/// error's own text starts with: the gateway's bind and serve errors are not
+/// about the daemon.
+fn detail_of(e: &ClientError) -> String {
+    match e {
+        ClientError::Transport(m) => m.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -303,10 +316,11 @@ fn announce_retry(
     detail: &str,
     repeat: bool,
 ) {
-    link.publish(GatewayState::Retrying {
+    link.publish(GatewayState::retrying(
         reason,
-        next_at: SystemTime::now() + delay,
-    });
+        detail,
+        SystemTime::now() + delay,
+    ));
     if repeat {
         tracing::debug!(reason = reason.as_str(), error = %detail, "the gateway is still not serving");
     } else {

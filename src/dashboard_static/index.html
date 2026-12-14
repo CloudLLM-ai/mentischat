@@ -412,7 +412,7 @@ function gatewayLine(g) {
   if (!g || g.state === 'off') return '<span class="muted">not configured</span>';
   const tone = { serving: 'badge-green', starting: 'badge-blue', retrying: 'badge-yellow', stopped: 'badge-red' }[g.state] || 'badge-blue';
   const more = g.state === 'serving' ? ` on <code>${esc(g.addr)}</code>`
-    : g.state === 'retrying' ? ` in ${esc(g.retryInSecs)}s: ${esc(g.reason)}` : '';
+    : g.state === 'retrying' ? ` in ${esc(g.retryInSecs)}s: ${esc(g.detail || g.reason)}` : '';
   return `<span class="badge ${tone}">${esc(g.state)}</span>${more}`;
 }
 

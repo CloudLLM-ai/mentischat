@@ -17,12 +17,17 @@ use tokio::sync::watch;
 
 use crate::{ACCESS_AUD_VAR, ACCESS_TEAM_VAR, GATEWAY_ADDR_VAR};
 
-/// Why the gateway is waiting to start again. A closed set: the detail of the
-/// failure goes to the log, never to a status anyone can read.
+/// The longest detail a retry carries, in characters.
+pub const MAX_DETAIL_CHARS: usize = 200;
+
+/// Why the gateway is waiting to start again: a closed set, with the error's
+/// own text beside it in [`GatewayState::Retrying`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryReason {
     /// Its address could not be bound or its listener could not be built.
     BindFailed,
+    /// Starting it took longer than the start's time limit.
+    TimedOut,
     /// It stopped serving without being told to.
     Ended,
     /// Its task panicked.
@@ -34,6 +39,7 @@ impl RetryReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BindFailed => "could not start listening",
+            Self::TimedOut => "the start timed out",
             Self::Ended => "stopped serving",
             Self::Panicked => "task panicked",
         }
@@ -52,10 +58,16 @@ pub enum GatewayState {
         /// The address it listens on.
         addr: SocketAddr,
     },
-    /// Not serving; trying again at `next_at`.
+    /// Not serving; trying again at `next_at`. Build it with
+    /// [`GatewayState::retrying`].
     Retrying {
         /// Why it is not serving.
         reason: RetryReason,
+        /// The error's text (the address that is in use, say), at most
+        /// [`MAX_DETAIL_CHARS`] characters on one line; empty when there is
+        /// none. It comes from bind and serve errors, which name an address
+        /// or an OS error and carry no token or header value.
+        detail: String,
         /// When the next attempt starts.
         next_at: SystemTime,
     },
@@ -64,34 +76,65 @@ pub enum GatewayState {
 }
 
 impl GatewayState {
+    /// A retry at `next_at`, with `detail` cut to [`MAX_DETAIL_CHARS`]
+    /// characters and its control characters (line breaks included) made
+    /// spaces.
+    pub fn retrying(reason: RetryReason, detail: &str, next_at: SystemTime) -> Self {
+        let detail = detail
+            .chars()
+            .take(MAX_DETAIL_CHARS)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        Self::Retrying {
+            reason,
+            detail,
+            next_at,
+        }
+    }
+
     /// The state as the JSON object `/health` and the dashboard carry. A
-    /// retry reports the whole seconds left at `now`.
+    /// retry reports the whole seconds left at `now`, and its detail.
     pub fn to_json(&self, now: SystemTime) -> Value {
         match self {
             Self::Off => json!({ "state": "off" }),
             Self::Starting => json!({ "state": "starting" }),
             Self::Serving { addr } => json!({ "state": "serving", "addr": addr.to_string() }),
-            Self::Retrying { reason, next_at } => json!({
+            Self::Retrying {
+                reason,
+                detail,
+                next_at,
+            } => json!({
                 "state": "retrying",
                 "reason": reason.as_str(),
+                "detail": detail,
                 "retryInSecs": next_at.duration_since(now).unwrap_or(Duration::ZERO).as_secs(),
             }),
             Self::Stopped => json!({ "state": "stopped" }),
         }
     }
 
-    /// The state as one line for the terminal view.
+    /// The state as one line for the terminal view: a retry shows its detail,
+    /// or its reason when it has none.
     pub fn summary(&self, now: SystemTime) -> String {
         match self {
             Self::Off => "off".to_string(),
             Self::Starting => "starting".to_string(),
             Self::Serving { addr } => format!("serving {addr}"),
-            Self::Retrying { reason, next_at } => {
+            Self::Retrying {
+                reason,
+                detail,
+                next_at,
+            } => {
                 let secs = next_at
                     .duration_since(now)
                     .unwrap_or(Duration::ZERO)
                     .as_secs();
-                format!("retrying in {secs}s: {}", reason.as_str())
+                let why = if detail.is_empty() {
+                    reason.as_str()
+                } else {
+                    detail
+                };
+                format!("retrying in {secs}s: {why}")
             }
             Self::Stopped => "stopped".to_string(),
         }

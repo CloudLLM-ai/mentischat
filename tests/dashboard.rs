@@ -2137,14 +2137,19 @@ async fn health_and_overview_report_each_gateway_state() {
         assert_eq!(overview, want);
     }
 
-    cfg.gateway().publish(GatewayState::Retrying {
-        reason: RetryReason::BindFailed,
-        next_at: SystemTime::now() + Duration::from_secs(20),
-    });
+    cfg.gateway().publish(GatewayState::retrying(
+        RetryReason::BindFailed,
+        "bind 127.0.0.1:9482: Address already in use",
+        SystemTime::now() + Duration::from_secs(20),
+    ));
     let (health, overview) = gateway(&app, cookie).await;
     for seen in [health, overview] {
         assert_eq!(seen["state"], "retrying");
         assert_eq!(seen["reason"], RetryReason::BindFailed.as_str());
+        assert_eq!(
+            seen["detail"],
+            "bind 127.0.0.1:9482: Address already in use"
+        );
         let secs = seen["retryInSecs"].as_u64().unwrap();
         assert!((18..=20).contains(&secs), "{seen}");
     }

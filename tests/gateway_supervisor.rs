@@ -25,6 +25,14 @@ fn addr() -> SocketAddr {
     "127.0.0.1:9482".parse().unwrap()
 }
 
+/// The detail of a retrying state.
+fn detail(state: &GatewayState) -> &str {
+    match state {
+        GatewayState::Retrying { detail, .. } => detail,
+        other => panic!("not retrying: {other:?}"),
+    }
+}
+
 /// Wait until the link's state satisfies `pred`, and return it.
 async fn until(link: &GatewayLink, pred: impl Fn(&GatewayState) -> bool) -> GatewayState {
     let mut state = link.subscribe();
@@ -166,6 +174,8 @@ async fn a_gateway_that_cannot_start_is_retried_until_it_can() {
         }
     });
     let first = until(&link, retrying(RetryReason::BindFailed)).await;
+    // The detail is the bind error's own words, not the daemon's.
+    assert_eq!(detail(&first), "bind 127.0.0.1:9482: address in use");
     // The first wait is half a second to a second.
     let wait = seconds_until(&first);
     assert!(wait <= INITIAL_BACKOFF, "{wait:?}");
@@ -197,7 +207,8 @@ async fn a_start_that_never_finishes_counts_as_a_failure() {
     let supervisor = supervise(link.clone(), std::future::pending);
     until(&link, |s| matches!(s, GatewayState::Starting)).await;
     tokio::time::sleep(LAUNCH_TIMEOUT + Duration::from_secs(1)).await;
-    until(&link, retrying(RetryReason::BindFailed)).await;
+    let state = until(&link, retrying(RetryReason::TimedOut)).await;
+    assert_eq!(detail(&state), "no answer within 10 s");
     supervisor.shutdown().await;
 }
 
@@ -215,6 +226,7 @@ async fn a_gateway_task_that_ends_is_started_again_after_the_backoff() {
     });
     until(&link, serving).await;
     let ended = until(&link, retrying(RetryReason::Ended)).await;
+    assert_eq!(detail(&ended), "the server returned");
     assert!(seconds_until(&ended) <= INITIAL_BACKOFF);
     until(&link, serving).await;
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -229,7 +241,8 @@ async fn a_gateway_task_that_panics_is_started_again() {
         let task = if n == 0 { Task::Panics } else { Task::Obeys };
         Ok(launched(task, dropped.clone()))
     });
-    until(&link, retrying(RetryReason::Panicked)).await;
+    let state = until(&link, retrying(RetryReason::Panicked)).await;
+    assert!(detail(&state).contains("panicked"), "{}", detail(&state));
     until(&link, serving).await;
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     supervisor.shutdown().await;
@@ -264,7 +277,7 @@ async fn the_backoff_starts_over_after_a_gateway_served_for_a_while() {
         unreachable!()
     };
     let after_short_service = until(&link, |s| {
-        matches!(s, GatewayState::Retrying { reason: RetryReason::Ended, next_at } if *next_at != first)
+        matches!(s, GatewayState::Retrying { reason: RetryReason::Ended, next_at, .. } if *next_at != first)
     })
     .await;
     let wait = seconds_until(&after_short_service);
@@ -376,7 +389,17 @@ async fn the_real_gateway_follows_its_port_and_its_switch() {
         config(listen),
     );
 
-    until(&link, retrying(RetryReason::BindFailed)).await;
+    let state = until(&link, retrying(RetryReason::BindFailed)).await;
+    assert!(
+        detail(&state).contains(&listen.to_string()),
+        "the detail names the address: {}",
+        detail(&state)
+    );
+    assert!(
+        detail(&state).to_lowercase().contains("in use"),
+        "{}",
+        detail(&state)
+    );
     drop(blocker);
     assert_eq!(
         until(&link, serving).await,

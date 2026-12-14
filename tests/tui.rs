@@ -3540,11 +3540,12 @@ async fn the_gateway_tile_follows_the_supervisor_state() {
         (GatewayState::Serving { addr }, "serving 127.0.0.1:9482"),
         (GatewayState::Stopped, "stopped"),
         (
-            GatewayState::Retrying {
-                reason: RetryReason::BindFailed,
-                next_at: SystemTime::now() + Duration::from_secs(20),
-            },
-            "retrying in",
+            GatewayState::retrying(
+                RetryReason::BindFailed,
+                "bind 127.0.0.1:9482: Address already in use",
+                SystemTime::now() + Duration::from_secs(20),
+            ),
+            "Address already in use",
         ),
     ] {
         cfg.gateway().publish(state);

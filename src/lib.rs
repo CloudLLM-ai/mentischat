@@ -217,8 +217,17 @@ pub fn build_router_with(
             .allow(loopback)
             .unwrap_or_else(|e| panic!("mentischat: IP filter rejected {loopback}: {e}"));
     }
-    app(bus.clone(), BIND_ADDR, ip_filter)
-        .merge(dashboard::router(bus, dashboard))
+    let gateway = dashboard
+        .config
+        .as_ref()
+        .map(|config| config.gateway().clone());
+    let router = app(bus.clone(), BIND_ADDR, ip_filter).merge(dashboard::router(bus, dashboard));
+    // `/health` reports the gateway only where the runtime configuration is.
+    let router = match gateway {
+        Some(link) => router.layer(axum::Extension(link)),
+        None => router,
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(loopback_headers))
         .layer(middleware::from_fn(loopback_only))

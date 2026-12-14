@@ -40,7 +40,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -784,6 +784,7 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
                 "url": ctx.advertised_url(&headers),
                 "needsRestart": ctx.config.needs_restart(),
                 "canRestart": ctx.config.can_restart(),
+                "gateway": ctx.config.gateway().state().to_json(SystemTime::now()),
                 "retention": {
                     "readTtlSecs": retention.read_ttl.as_secs(),
                     "agentTtlSecs": retention.agent_ttl.as_secs(),

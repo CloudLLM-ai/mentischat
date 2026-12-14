@@ -14,11 +14,12 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
 use crate::bus::Bus;
 use crate::errors::MailboxError;
+use crate::gateway_link::GatewayLink;
 
 type Ctx = Arc<Bus>;
 
@@ -401,15 +402,23 @@ async fn signed_room(
     ))
 }
 
-/// `GET /health` — `{ ok, agents, pending, read }`; counts only.
-async fn health(State(bus): State<Ctx>) -> Reply {
+/// `GET /health` — `{ ok, agents, pending, read }`, counts only, and on the
+/// loopback listener of a daemon, `gateway`: the HTTP gateway's state (see
+/// [`GatewayState::to_json`](crate::gateway_link::GatewayState::to_json)). The
+/// remote listener and a router built without a runtime configuration carry
+/// no `gateway` field.
+async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLink>>>) -> Reply {
     let stats = bus.stats().await?;
-    Ok(Json(json!({
+    let mut body = json!({
         "ok": true,
         "agents": stats.agents,
         "pending": stats.unread,
         "read": stats.read,
-    })))
+    });
+    if let Some(Extension(link)) = gateway {
+        body["gateway"] = link.state().to_json(std::time::SystemTime::now());
+    }
+    Ok(Json(body))
 }
 
 /// Unknown REST path.

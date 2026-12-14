@@ -2077,3 +2077,75 @@ async fn the_overview_says_who_is_listening() {
     assert!(page.body.contains("<th>Listening</th>"), "the column");
     assert!(page.body.contains("listenBadge("), "the badge");
 }
+
+/// `/health` and the dashboard overview say what the HTTP gateway is doing,
+/// in the same words, in each of its states; `/health` says only that a
+/// daemon without a gateway has none.
+#[tokio::test]
+async fn health_and_overview_report_each_gateway_state() {
+    use mentischat::gateway_link::{GatewayState, RetryReason};
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&app).await;
+
+    let gateway = |app: &Router, cookie: String| {
+        let app = app.clone();
+        async move {
+            let health = send(&app, get("/health", None)).await.json();
+            let overview = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+                .await
+                .json();
+            (
+                health["gateway"].clone(),
+                overview["dashboard"]["gateway"].clone(),
+            )
+        }
+    };
+
+    let (health, overview) = gateway(&app, cookie.clone()).await;
+    assert_eq!(health, json!({ "state": "off" }));
+    assert_eq!(overview, health);
+
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    for (state, want) in [
+        (GatewayState::Starting, json!({ "state": "starting" })),
+        (
+            GatewayState::Serving { addr },
+            json!({ "state": "serving", "addr": "127.0.0.1:9482" }),
+        ),
+        (GatewayState::Stopped, json!({ "state": "stopped" })),
+    ] {
+        cfg.gateway().publish(state);
+        let (health, overview) = gateway(&app, cookie.clone()).await;
+        assert_eq!(health, want);
+        assert_eq!(overview, want);
+    }
+
+    cfg.gateway().publish(GatewayState::Retrying {
+        reason: RetryReason::BindFailed,
+        next_at: SystemTime::now() + Duration::from_secs(20),
+    });
+    let (health, overview) = gateway(&app, cookie).await;
+    for seen in [health, overview] {
+        assert_eq!(seen["state"], "retrying");
+        assert_eq!(seen["reason"], RetryReason::BindFailed.as_str());
+        let secs = seen["retryInSecs"].as_u64().unwrap();
+        assert!((18..=20).contains(&secs), "{seen}");
+    }
+}

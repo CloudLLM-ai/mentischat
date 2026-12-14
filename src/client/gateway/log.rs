@@ -1,4 +1,4 @@
-//! The gateway's request log: one line per request on stderr.
+//! The gateway's request log: one `tracing` event per request.
 //!
 //! A line records the HTTP method, the JSON-RPC method, the tool, the agent
 //! the call acts as, the app's `clientInfo`, whether the
@@ -86,32 +86,30 @@ pub(super) fn field(value: Option<&str>) -> String {
     }
 }
 
-/// Write the line for one request to stderr.
+/// Log the line for one request.
 pub(super) fn emit(method: &Method, headers: &HeaderMap, line: &Line, status: StatusCode) {
     let text = |v: &Option<String>| field(v.as_deref());
-    eprintln!(
-        "{time} http={method} rpc={rpc} tool={tool} agent={agent} client_name={client_name} client_version={client_version} protocol={protocol} \
-         is_error={is_error} tool_error={tool_error} rpc_error={rpc_error} \
-         cf_access_jwt={jwt} authorization={auth} email={email} denied={denied} user_agent={ua} status={status}",
-        time = crate::bus::now_rfc3339(),
-        rpc = text(&line.rpc_method),
-        tool = text(&line.tool),
-        agent = text(&line.agent),
-        client_name = text(&line.client_name),
-        client_version = text(&line.client_version),
-        protocol = text(&line.protocol),
-        is_error = line
+    tracing::info!(
+        http = %method,
+        rpc = %text(&line.rpc_method),
+        tool = %text(&line.tool),
+        agent = %text(&line.agent),
+        client_name = %text(&line.client_name),
+        client_version = %text(&line.client_version),
+        protocol = %text(&line.protocol),
+        is_error = %line
             .is_error
             .map_or_else(|| "-".to_string(), |b| b.to_string()),
-        tool_error = text(&line.tool_error),
-        rpc_error = line
+        tool_error = %text(&line.tool_error),
+        rpc_error = %line
             .rpc_error
             .map_or_else(|| "-".to_string(), |c| c.to_string()),
-        jwt = headers.contains_key("cf-access-jwt-assertion"),
-        auth = headers.contains_key(axum::http::header::AUTHORIZATION),
-        email = text(&line.email),
-        denied = line.denied.unwrap_or("-"),
-        ua = field(header(headers, "user-agent").as_deref()),
+        cf_access_jwt = headers.contains_key("cf-access-jwt-assertion"),
+        authorization = headers.contains_key(axum::http::header::AUTHORIZATION),
+        email = %text(&line.email),
+        denied = %line.denied.unwrap_or("-"),
+        user_agent = %field(header(headers, "user-agent").as_deref()),
         status = status.as_u16(),
+        "gateway request"
     );
 }

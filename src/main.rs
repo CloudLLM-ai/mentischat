@@ -90,7 +90,18 @@ async fn run_client(args: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match cli::parse(&args) {
-        Ok(command) => ExitCode::from(cli::run(command).await as u8),
+        Ok(command) => {
+            // The gateway logs through `tracing`; a gateway run on its own
+            // writes that log to stderr.
+            if matches!(command, cli::Command::RunHttp { .. }) {
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_writer(std::io::stderr)
+                    .init();
+            }
+            ExitCode::from(cli::run(command).await as u8)
+        }
         Err(e) => {
             eprintln!("mentischat client: {e}\n\n{}", cli::USAGE);
             ExitCode::from(2)

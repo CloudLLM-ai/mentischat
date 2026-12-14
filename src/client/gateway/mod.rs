@@ -343,10 +343,7 @@ pub async fn serve_http(
     config: GatewayConfig,
 ) -> Result<(), ClientError> {
     let bound = bind(client_dir, daemon, policy, config).await?;
-    eprintln!(
-        "mentischat gateway listening on http://{}/mcp",
-        bound.addr()?
-    );
+    tracing::info!(addr = %bound.addr()?, "serving the gateway at /mcp");
     bound.run().await
 }
 

@@ -2,8 +2,9 @@
 //!
 //! Access forwards every request it lets through with a signed
 //! `Cf-Access-Jwt-Assertion` header. The gateway checks that token itself, so
-//! a misrouted tunnel or another process on the machine cannot use its keys.
-//! A token passes only with:
+//! a misrouted tunnel or a process of another user on the machine cannot use
+//! its keys. A process of the same user does not need the gateway: it can read
+//! the key files the gateway signs with. A token passes only with:
 //!
 //! - an RS256 signature by a key the team publishes at
 //!   `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`;

@@ -1307,9 +1307,15 @@ fn test_the_gateway_is_served_beside_loopback() {
     let daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
     let gateway = gateway_addr(&daemon);
     assert_ne!(gateway, daemon.addr);
+    let serving = daemon.wait_for_log("the gateway is serving");
+    assert!(serving.contains(&gateway.to_string()), "{serving}");
 
     let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
     assert_eq!(http(gateway, "POST", "/mcp", Some(ping)).0, 401);
+    // Each request is logged, with its status and why it was refused.
+    let request = daemon.wait_for_log("gateway request");
+    assert!(request.contains("status=401"), "{request}");
+    assert!(request.contains("http=POST"), "{request}");
     let browser = [("Origin", "https://evil.example")];
     assert_eq!(
         http_with(gateway, "POST", "/mcp", &browser, Some(ping)).0,
@@ -1427,6 +1433,62 @@ fn test_the_gateway_switch_closes_and_reopens_its_port_while_agents_send() {
     settle_state("serving");
     send();
     assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// `client run --harness gateway --http ADDR` serves the gateway on its own
+/// until it is told to stop, and then exits cleanly.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_standalone_gateway_listens_until_it_is_stopped() {
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut gateway = Kill(
+        Command::new(common::process::BIN)
+            .args(["client", "run", "--harness", "gateway", "--http"])
+            .arg(addr.to_string())
+            .args(["--access-team", "aseryx", "--access-aud", "abc123"])
+            .env("MENTISCHAT_CLIENT_DIR", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the gateway"),
+    );
+    // The port is bound before the server is built, so wait for it to answer.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        common::process::try_http(addr, "POST", "/mcp", Some(ping)),
+        Ok((401, _))
+    ) {
+        assert!(Instant::now() < deadline, "the gateway never answered");
+        assert!(
+            gateway.0.try_wait().expect("poll").is_none(),
+            "the gateway exited before it answered"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = Command::new("kill")
+        .args(["-TERM", &gateway.0.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(stopped.success());
+    assert_eq!(common::process::wait_exit(&mut gateway.0).code(), Some(0));
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
 }
 
 /// Without `MENTISCHAT_GATEWAY_ADDR` there is no gateway line, even with the

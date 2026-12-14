@@ -56,6 +56,10 @@ const SYSTEM_CA_PATHS: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",
 ];
 
+/// The WebSocket close code the daemon uses when a newer stream for the same
+/// agent replaces this one (see `ws::stop_reason`).
+const REPLACED_CLOSE_CODE: u16 = 4000;
+
 /// Either a plain TCP socket (`ws://`) or a TLS-wrapped socket (`wss://`).
 enum Transport {
     Plain(TcpStream),
@@ -137,6 +141,9 @@ pub struct ClientStream {
     incoming: mpsc::UnboundedReceiver<StreamEvent>,
     inflight: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     alive: Arc<AtomicBool>,
+    /// Set when the daemon closed the socket because a newer stream for the
+    /// same agent replaced it (close code 4000).
+    replaced: Arc<AtomicBool>,
     next_ref: u64,
     pending: VecDeque<Value>,
     skipped: u64,
@@ -196,9 +203,11 @@ impl ClientStream {
         let inflight: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let replaced = Arc::new(AtomicBool::new(false));
 
         let inflight_bg = inflight.clone();
         let alive_bg = alive.clone();
+        let replaced_bg = replaced.clone();
         tokio::spawn(async move {
             let mut close_reason: Option<String> = None;
             loop {
@@ -225,6 +234,10 @@ impl ClientStream {
                                 }
                             }
                             Some(Ok(WsMessage::Close(frame))) => {
+                                replaced_bg.store(
+                                    frame.as_ref().is_some_and(|f| u16::from(f.code) == REPLACED_CLOSE_CODE),
+                                    Ordering::Release,
+                                );
                                 close_reason = frame.map(|f| f.reason.to_string());
                                 break;
                             }
@@ -245,12 +258,19 @@ impl ClientStream {
             incoming: in_rx,
             inflight,
             alive,
+            replaced,
             next_ref: 0,
             pending: VecDeque::new(),
             skipped: 0,
             agent: agent.to_string(),
             ack_receipts: true,
         }
+    }
+
+    /// True when the daemon closed this stream because a newer stream for the
+    /// same agent took its place: another session is using the name.
+    pub fn was_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     /// True while the underlying WebSocket task is still connected.

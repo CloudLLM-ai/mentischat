@@ -65,6 +65,32 @@ pub(super) struct Bound {
     /// A `check_inbox` page whose caller hung up before it arrived; the next
     /// `check_inbox` as this agent returns its messages first.
     parked: Option<Value>,
+    /// Set when another session took this agent's stream: until then the
+    /// proxy does not open a new one, so it does not cut the other session's
+    /// stream in turn (see [`name_shared`]).
+    yielded_until: Option<std::time::Instant>,
+}
+
+/// How long a proxy whose stream another session took leaves that stream
+/// alone before it tries again.
+const YIELD_TO_OTHER_SESSION: Duration = Duration::from_secs(60);
+
+/// What a proxy tells its agent when another session is using its name: two
+/// sessions on one name cut each other's stream and share one inbox, so
+/// whichever reads first takes the mail meant for the other.
+fn name_shared_message(agent: &str) -> String {
+    format!(
+        "name_shared: another session is using the name {agent}: it took this session's stream, so mail for {agent} goes to whichever session reads first. Register under your own name (one session, one name); this session reads over HTTP and leaves the other's stream alone for a minute"
+    )
+}
+
+/// The error behind [`name_shared_message`].
+fn name_shared(agent: &str) -> ClientError {
+    ClientError::Daemon {
+        status: 409,
+        code: "name_shared".into(),
+        body: json!({ "error": "name_shared", "message": name_shared_message(agent), "agent": agent }),
+    }
 }
 
 impl Bound {
@@ -150,6 +176,7 @@ impl Session {
             stream: None,
             keys: StreamKeyCache::default(),
             parked: None,
+            yielded_until: None,
         }))
     }
 
@@ -328,6 +355,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         stream: None,
         keys: StreamKeyCache::default(),
         parked: None,
+        yielded_until: None,
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
@@ -1084,6 +1112,22 @@ async fn pull_from_stream(
     limit: usize,
     wait: Duration,
 ) -> Result<Value, ClientError> {
+    if bound
+        .yielded_until
+        .is_some_and(|until| std::time::Instant::now() < until)
+    {
+        return Err(name_shared(bound.client.agent()));
+    }
+    if bound
+        .stream
+        .as_ref()
+        .is_some_and(|s| !s.is_alive() && s.was_replaced())
+    {
+        // Replaced while idle: do not open a new stream over the other's.
+        bound.stream = None;
+        bound.yielded_until = Some(std::time::Instant::now() + YIELD_TO_OTHER_SESSION);
+        return Err(name_shared(bound.client.agent()));
+    }
     bound.ensure_stream_connected().await?;
     let batch = {
         let stream = bound
@@ -1092,8 +1136,15 @@ async fn pull_from_stream(
             .ok_or_else(|| ClientError::Transport("websocket stream unavailable".into()))?;
         match stream.pull(limit, wait).await {
             Ok(batch) => batch,
+            Err(ClientError::Transport(_)) if stream.was_replaced() => {
+                // Another session took the stream. Taking it back would cut
+                // theirs in turn, forever: say so and leave it alone.
+                bound.stream = None;
+                bound.yielded_until = Some(std::time::Instant::now() + YIELD_TO_OTHER_SESSION);
+                return Err(name_shared(bound.client.agent()));
+            }
             Err(ClientError::Transport(_)) => {
-                // Reconnect once if the daemon restarted or replaced the stream.
+                // Reconnect once if the daemon restarted.
                 bound.stream = None;
                 bound.ensure_stream_connected().await?;
                 let stream = bound
@@ -1190,12 +1241,38 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
             let page = parked.unwrap_or(Value::Null);
             tool_result(&page, false)
         }
+        Err(shared @ ClientError::Daemon { .. }) if matches!(&shared, ClientError::Daemon { code, .. } if code == "name_shared") =>
+        {
+            // The mail still comes, over HTTP (which takes no stream from
+            // anyone), with the reason this session has no stream of its own.
+            let page =
+                check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+            with_warning(page, &name_shared_message(bound.client.agent()))
+        }
         Err(ClientError::Daemon { .. } | ClientError::Transport(_)) => {
             bound.stream = None;
             check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await
         }
         Err(e) => failure(&e),
     }
+}
+
+/// `result` (an MCP tool result carrying a JSON object) with `warning` added
+/// to its `warnings`; a result that is not a JSON object is returned as it was.
+fn with_warning(result: Value, warning: &str) -> Value {
+    let is_error = result["isError"] == true;
+    let Some(mut page) = result["content"][0]["text"]
+        .as_str()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .filter(Value::is_object)
+    else {
+        return result;
+    };
+    match page["warnings"].as_array_mut() {
+        Some(list) => list.push(json!(warning)),
+        None => page["warnings"] = json!([warning]),
+    }
+    tool_result(&page, is_error)
 }
 
 /// Two `check_inbox` pages as one: `earlier`'s messages first, `later`'s

@@ -519,3 +519,44 @@ async fn a_re_add_with_no_admin_left_to_ask_is_logged_and_does_not_break_the_inb
     let seen = logs.lines().join("\n");
     assert!(seen.contains("no other admin to ask"), "{seen}");
 }
+
+/// Two sessions on one name used to cut each other's `/ws` stream forever:
+/// each read found its stream replaced, reconnected and so replaced the
+/// other's. A proxy whose stream was taken over now reads over HTTP, leaves
+/// the newer stream alone for a while, and tells its agent why (`name_shared`
+/// in `warnings`), so one session keeps working and the other is told.
+#[tokio::test]
+async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back() {
+    use mentischat::client::stream::ClientStream;
+    let w = world().await;
+    let mut first = w.harness("alice");
+    let mut bob = w.harness("bob");
+    first.ok("register", json!({ "agent": "alice" })).await;
+    bob.ok("register", json!({ "agent": "bob" })).await;
+    // The proxy holds its stream once it has read.
+    let quiet = first
+        .ok("check_inbox", json!({ "agent": "alice", "wait_ms": 0 }))
+        .await;
+    assert!(quiet.get("warnings").is_none(), "{quiet}");
+
+    // The other session on the same name opens its stream.
+    let other = ClientStream::connect(&w.daemon, "alice").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(other.is_alive());
+
+    bob.ok(
+        "send_message",
+        json!({ "from": "bob", "to": "alice", "body": "hello" }),
+    )
+    .await;
+    for _ in 0..2 {
+        let page = first
+            .ok("check_inbox", json!({ "agent": "alice", "wait_ms": 0 }))
+            .await;
+        let warnings = page["warnings"].to_string();
+        assert!(warnings.contains("name_shared"), "{page}");
+        assert!(warnings.contains("another session"), "{page}");
+        assert!(warnings.contains("own name"), "{page}");
+        assert!(other.is_alive(), "the newer stream was left alone");
+    }
+}

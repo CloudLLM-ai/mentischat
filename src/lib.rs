@@ -34,6 +34,7 @@ pub mod client;
 pub mod config;
 pub mod dashboard;
 pub mod errors;
+pub mod gateway_link;
 pub mod instructions;
 pub mod invite;
 pub mod names;

@@ -91,6 +91,19 @@ impl Running {
 
     /// Send SIGTERM and wait for the process to exit.
     pub fn terminate(mut self) -> ExitStatus {
+        self.stop()
+    }
+
+    /// [`terminate`](Self::terminate), and every line it logged that was not
+    /// read yet, up to its exit.
+    pub fn terminate_with_log(mut self) -> (ExitStatus, Vec<String>) {
+        let status = self.stop();
+        let mut log = self.drain_log();
+        log.extend(self.lines.iter());
+        (status, log)
+    }
+
+    fn stop(&mut self) -> ExitStatus {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
@@ -106,10 +119,11 @@ impl Running {
         lines
     }
 
-    /// Block until a logged line (at startup or later) contains `needle`.
-    pub fn wait_for_log(&self, needle: &str) {
-        if self.startup_log.iter().any(|l| l.contains(needle)) {
-            return;
+    /// Block until a logged line (at startup or later) contains `needle`, and
+    /// return that line.
+    pub fn wait_for_log(&self, needle: &str) -> String {
+        if let Some(line) = self.startup_log.iter().find(|l| l.contains(needle)) {
+            return line.clone();
         }
         let deadline = Instant::now() + STARTUP;
         loop {
@@ -119,7 +133,7 @@ impl Running {
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("the daemon never logged '{needle}'"));
             if line.contains(needle) {
-                return;
+                return line;
             }
         }
     }

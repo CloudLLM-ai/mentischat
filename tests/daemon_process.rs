@@ -1273,13 +1273,10 @@ fn test_client_key_rotate_abandons_a_refused_rotation_and_finishes_an_interrupte
     assert_eq!(daemon.terminate().code(), Some(0));
 }
 
-/// The gateway's address from the daemon's startup log.
+/// The gateway's address, from the line the daemon logs when it listens.
 #[cfg(feature = "e2e")]
-fn gateway_addr(log: &[String]) -> SocketAddr {
-    let line = log
-        .iter()
-        .find(|l| l.contains("gateway listening"))
-        .unwrap_or_else(|| panic!("no gateway line in {log:?}"));
+fn gateway_addr(daemon: &Running) -> SocketAddr {
+    let line = daemon.wait_for_log("gateway listening");
     line.split("addr=")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
@@ -1307,8 +1304,8 @@ fn gateway_command(dir: &Path, addr: &str) -> Command {
 fn test_the_gateway_is_served_beside_loopback() {
     use common::process::http_with;
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
-    let gateway = gateway_addr(&daemon.drain_log());
+    let daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
+    let gateway = gateway_addr(&daemon);
     assert_ne!(gateway, daemon.addr);
 
     let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
@@ -1319,7 +1316,16 @@ fn test_the_gateway_is_served_beside_loopback() {
         403
     );
     assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
-    assert_eq!(daemon.terminate().code(), Some(0));
+    // A stop closes the gateway's port before the daemon exits, and says so.
+    let (status, log) = daemon.terminate_with_log();
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        log.iter().any(|l| l.contains("the gateway is stopped")),
+        "{log:?}"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&gateway, std::time::Duration::from_secs(1)).is_err()
+    );
 }
 
 /// Without `MENTISCHAT_GATEWAY_ADDR` there is no gateway line, even with the
@@ -1372,12 +1378,8 @@ fn test_a_busy_gateway_port_leaves_the_daemon_serving() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut daemon = Running::start(gateway_command(dir.path(), &addr));
-    let log = daemon.drain_log();
-    assert!(
-        log.iter().any(|l| l.contains("the gateway is not serving")),
-        "{log:?}"
-    );
+    let daemon = Running::start(gateway_command(dir.path(), &addr));
+    daemon.wait_for_log("the gateway is not serving");
     assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
     assert_eq!(daemon.terminate().code(), Some(0));
 }

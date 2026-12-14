@@ -59,8 +59,9 @@ MENTISCHAT_GATEWAY_ADDR=127.0.0.1:PORT with MENTISCHAT_ACCESS_TEAM and
 MENTISCHAT_ACCESS_AUD (the Cloudflare Access app in front of a tunnel to that
 address). The daemon then serves the HTTP gateway there, which signs for the
 names registered through it; `mentischat client run --harness gateway --http`
-runs it alone. The settings are checked at start; a port that is in use is
-logged and the daemon serves on without the gateway.
+runs it alone. The settings are checked at start; a gateway that cannot bind
+its port, or that stops, is logged and started again after a wait of 1 to 30
+seconds while the daemon serves on.
 
 The web dashboard is at http://127.0.0.1:9480/dashboard: agents, rooms with
 their roles, fingerprints and bans, and live traffic, and the console to create
@@ -217,11 +218,18 @@ async fn run_daemon() -> ExitCode {
     };
 
     // The gateway's settings fail fast too; a gateway port that cannot be
-    // bound does not (see `serve_gateway`).
+    // bound does not (the supervisor retries it).
     #[cfg(feature = "e2e")]
     let gateway =
         match mentischat::client::gateway::GatewayConfig::from_env(|var| std::env::var(var).ok()) {
-            Ok(config) => config,
+            Ok(Some(config)) => match mentischat::client::default_client_dir() {
+                Ok(dir) => Some((config, dir)),
+                Err(e) => {
+                    eprintln!("mentischat: the gateway's key folder: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            Ok(None) => None,
             Err(e) => {
                 eprintln!("mentischat: {e}");
                 return ExitCode::from(2);
@@ -402,10 +410,14 @@ async fn run_daemon() -> ExitCode {
         None => None,
     };
     #[cfg(feature = "e2e")]
-    let gateway_server = match gateway {
-        Some(config) => serve_gateway(config, bound_addr).await,
-        None => None,
-    };
+    let gateway_server = gateway.map(|(config, dir)| {
+        mentischat::client::gateway::supervisor::serve(
+            runtime_config.gateway().clone(),
+            dir,
+            bound_addr,
+            config,
+        )
+    });
     let shutdown_bus = bus.clone();
 
     tracing::info!(
@@ -529,9 +541,8 @@ async fn run_daemon() -> ExitCode {
         let _ = task.await;
     }
     #[cfg(feature = "e2e")]
-    if let Some(task) = gateway_server {
-        task.abort();
-        let _ = task.await;
+    if let Some(supervisor) = gateway_server {
+        supervisor.shutdown().await;
     }
     running.store(false, Ordering::Relaxed);
     if let Some(view) = view {
@@ -631,34 +642,6 @@ async fn serve_remote(
             }
         }),
     })
-}
-
-/// Bind and serve the HTTP gateway (see `mentischat::client::gateway`) on its
-/// own task, as a client of this daemon on `daemon`. A gateway that cannot
-/// start is logged and the daemon serves on without it: local agents must not
-/// go down for a web and voice problem.
-#[cfg(feature = "e2e")]
-async fn serve_gateway(
-    config: mentischat::client::gateway::GatewayConfig,
-    daemon: SocketAddr,
-) -> Option<tokio::task::JoinHandle<()>> {
-    use mentischat::client::{default_client_dir, gateway, Daemon, UpdatePolicy};
-    let started = async {
-        let dir = default_client_dir()?;
-        gateway::bind(&dir, Daemon::new(daemon), UpdatePolicy::default(), config).await
-    };
-    let bound = match started.await {
-        Ok(bound) => bound,
-        Err(e) => {
-            tracing::error!(error = %e, "the gateway is not serving; the daemon keeps serving local agents");
-            return None;
-        }
-    };
-    Some(tokio::spawn(async move {
-        if let Err(e) = bound.run_until(std::future::pending()).await {
-            tracing::error!(error = %e, "the gateway stopped");
-        }
-    }))
 }
 
 /// Expire read mail and idle agents on the retention's interval until the

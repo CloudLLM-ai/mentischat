@@ -1,0 +1,315 @@
+//! Keeps the HTTP gateway serving beside the daemon.
+//!
+//! One task owns the gateway's life. While the gateway is wanted it binds and
+//! serves; when it fails to bind, stops on its own or panics, the task waits
+//! out a backoff and starts it again, and when the operator switches it off
+//! (or the daemon is stopping) it closes the listener and waits for the
+//! switch to turn it on. What it is doing is published on the daemon's
+//! [`GatewayLink`]. The gateway itself is unchanged: this module wraps
+//! [`super::bind`] and [`super::BoundGateway::run_until`].
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::{oneshot, watch};
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::{sleep, timeout, Instant};
+
+use super::{bind, GatewayConfig};
+use crate::client::{ClientError, Daemon, UpdatePolicy};
+use crate::gateway_link::{GatewayLink, GatewayState, RetryReason};
+
+/// The wait before the first retry, before jitter.
+pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The longest wait between attempts, before jitter.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How long a gateway must have been serving before its next failure starts
+/// the backoff over.
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(300);
+
+/// The longest a start may take before it counts as a failure.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a gateway told to stop has to finish before it is aborted. Either
+/// way its listener is closed when the wait ends.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest [`Supervisor::shutdown`] waits for the gateway to stop.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The waits between attempts: the step doubles from [`INITIAL_BACKOFF`] to
+/// [`MAX_BACKOFF`], and each wait is a random point between half the step and
+/// the step, so no wait is shorter than half a second and a failing start can
+/// never spin.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    step: Duration,
+}
+
+impl Backoff {
+    /// A backoff at its first step.
+    pub const fn new() -> Self {
+        Self {
+            step: INITIAL_BACKOFF,
+        }
+    }
+
+    /// The wait before the next attempt, placed in its range by `unit` (0 for
+    /// the shortest, 1 for the longest); the step then doubles.
+    pub fn next_delay(&mut self, unit: f64) -> Duration {
+        let step = self.step;
+        self.step = (step * 2).min(MAX_BACKOFF);
+        let unit = if unit.is_finite() {
+            unit.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let half = step / 2;
+        half + half.mul_f64(unit)
+    }
+
+    /// Start over at the first step.
+    pub fn reset(&mut self) {
+        self.step = INITIAL_BACKOFF;
+    }
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A gateway that is listening.
+pub struct Launched {
+    /// The address it listens on.
+    pub addr: SocketAddr,
+    /// Tells it to stop: sending, or dropping this, starts its graceful stop.
+    pub stop: oneshot::Sender<()>,
+    /// Its serving task, which ends when it stops or fails.
+    pub task: JoinHandle<Result<(), ClientError>>,
+}
+
+/// Aborts the task it holds when dropped, so a gateway never outlives the
+/// supervisor that started it.
+struct AbortOnDrop(JoinHandle<Result<(), ClientError>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The running supervisor.
+#[derive(Debug)]
+pub struct Supervisor {
+    link: Arc<GatewayLink>,
+    task: JoinHandle<()>,
+}
+
+impl Supervisor {
+    /// Stop the gateway for good: switch it off, wait (at most
+    /// [`SHUTDOWN_TIMEOUT`]) until its listener is closed, then end the
+    /// supervisor.
+    pub async fn shutdown(self) {
+        let _ = self.link.set_wanted(false);
+        let mut state = self.link.subscribe();
+        let stopped = timeout(SHUTDOWN_TIMEOUT, async {
+            state
+                .wait_for(|s| matches!(s, GatewayState::Stopped))
+                .await
+                .is_ok()
+        })
+        .await;
+        if !matches!(stopped, Ok(true)) {
+            tracing::warn!("the gateway did not stop in time; ending it");
+        }
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// Supervise the gateway `config` describes: its key folder is `client_dir`
+/// and it reaches the daemon on `daemon`.
+pub fn serve(
+    link: Arc<GatewayLink>,
+    client_dir: PathBuf,
+    daemon: SocketAddr,
+    config: GatewayConfig,
+) -> Supervisor {
+    supervise(link, move || {
+        let (dir, config) = (client_dir.clone(), config.clone());
+        async move {
+            let bound = bind(&dir, Daemon::new(daemon), UpdatePolicy::default(), config).await?;
+            let addr = bound.addr()?;
+            let (stop, stopped) = oneshot::channel();
+            let task = tokio::spawn(bound.run_until(async move {
+                let _ = stopped.await;
+            }));
+            Ok(Launched { addr, stop, task })
+        }
+    })
+}
+
+/// Keep what `launch` starts running while the link wants it. `launch` runs
+/// once per attempt.
+pub fn supervise<L, F>(link: Arc<GatewayLink>, launch: L) -> Supervisor
+where
+    L: Fn() -> F + Send + 'static,
+    F: Future<Output = Result<Launched, ClientError>> + Send + 'static,
+{
+    link.configure();
+    let task = tokio::spawn(run(link.clone(), launch));
+    Supervisor { link, task }
+}
+
+async fn run<L, F>(link: Arc<GatewayLink>, launch: L)
+where
+    L: Fn() -> F,
+    F: Future<Output = Result<Launched, ClientError>>,
+{
+    let mut wanted = link.watch_wanted();
+    let mut backoff = Backoff::new();
+    // Whether the last attempt failed and the failure was logged.
+    let mut failing = false;
+    loop {
+        if !*wanted.borrow_and_update() {
+            announce(&link, GatewayState::Stopped);
+            if wanted.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        announce(&link, GatewayState::Starting);
+        let (reason, detail) = match timeout(LAUNCH_TIMEOUT, launch()).await {
+            Ok(Ok(launched)) => {
+                let started = Instant::now();
+                failing = false;
+                announce(
+                    &link,
+                    GatewayState::Serving {
+                        addr: launched.addr,
+                    },
+                );
+                match serve_until(&mut wanted, launched).await {
+                    Served::Switched => {
+                        backoff.reset();
+                        continue;
+                    }
+                    Served::Ended(reason, detail) => {
+                        if started.elapsed() >= HEALTHY_AFTER {
+                            backoff.reset();
+                        }
+                        (reason, detail)
+                    }
+                }
+            }
+            Ok(Err(e)) => (RetryReason::BindFailed, e.to_string()),
+            Err(_) => (RetryReason::BindFailed, "the start timed out".to_string()),
+        };
+        let delay = backoff.next_delay(unit_random());
+        announce_retry(&link, reason, delay, &detail, failing);
+        failing = true;
+        tokio::select! {
+            () = sleep(delay) => {}
+            changed = wanted.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// How serving ended.
+enum Served {
+    /// The gateway is no longer wanted, and its listener is closed.
+    Switched,
+    /// It ended on its own, for this reason and with this detail.
+    Ended(RetryReason, String),
+}
+
+/// Serve until the gateway ends or is no longer wanted. A gateway told to
+/// stop has [`STOP_TIMEOUT`] to finish and is aborted after that, so its
+/// listener is closed when this returns.
+async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> Served {
+    let Launched { stop, task, .. } = launched;
+    let mut task = AbortOnDrop(task);
+    loop {
+        tokio::select! {
+            done = &mut task.0 => {
+                let (reason, detail) = ended(done);
+                return Served::Ended(reason, detail);
+            }
+            changed = wanted.changed() => {
+                if changed.is_ok() && *wanted.borrow_and_update() {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    let _ = stop.send(());
+    if timeout(STOP_TIMEOUT, &mut task.0).await.is_err() {
+        tracing::warn!("the gateway did not stop in time; aborting it");
+        task.0.abort();
+        let _ = (&mut task.0).await;
+    }
+    Served::Switched
+}
+
+/// Why a serving task finished.
+fn ended(done: Result<Result<(), ClientError>, JoinError>) -> (RetryReason, String) {
+    match done {
+        Ok(Ok(())) => (RetryReason::Ended, "the server returned".to_string()),
+        Ok(Err(e)) => (RetryReason::Ended, e.to_string()),
+        Err(e) if e.is_panic() => (RetryReason::Panicked, e.to_string()),
+        Err(e) => (RetryReason::Ended, e.to_string()),
+    }
+}
+
+/// A random number in `0..1`, for the backoff's jitter.
+fn unit_random() -> f64 {
+    const BITS: u32 = 53;
+    let low = uuid::Uuid::new_v4().as_u128() as u64 & ((1 << BITS) - 1);
+    low as f64 / (1u64 << BITS) as f64
+}
+
+/// Publish `state` and log it when it is a change. A start is not logged:
+/// what follows it, serving or a failure, is.
+fn announce(link: &GatewayLink, state: GatewayState) {
+    if !link.publish(state.clone()) {
+        return;
+    }
+    match state {
+        GatewayState::Serving { addr } => tracing::info!(%addr, "the gateway is serving"),
+        GatewayState::Stopped => tracing::info!("the gateway is stopped"),
+        _ => tracing::debug!(?state, "the gateway changed state"),
+    }
+}
+
+/// Publish a retry in `delay`. The first failure since the gateway last
+/// served is logged with its detail; the ones that follow are not, so a
+/// gateway that cannot start does not fill the log.
+fn announce_retry(
+    link: &GatewayLink,
+    reason: RetryReason,
+    delay: Duration,
+    detail: &str,
+    repeat: bool,
+) {
+    link.publish(GatewayState::Retrying {
+        reason,
+        next_at: SystemTime::now() + delay,
+    });
+    if repeat {
+        tracing::debug!(reason = reason.as_str(), error = %detail, "the gateway is still not serving");
+    } else {
+        tracing::warn!(reason = reason.as_str(), error = %detail, "the gateway is not serving; it will retry");
+    }
+}

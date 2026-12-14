@@ -31,6 +31,7 @@ use tokio::sync::Notify;
 use crate::bus::{parse_duration, Bus, Retention, TrafficLog};
 use crate::dashboard::pin::{MAX_PIN_CHARS, MIN_PIN_CHARS};
 use crate::dashboard::DashboardConfig;
+use crate::gateway_link::GatewayLink;
 use crate::names::AgentName;
 use crate::remote::remote_config;
 use crate::{listen_addr, BIND_ADDR};
@@ -640,6 +641,7 @@ pub struct RuntimeConfig {
     use_view: bool,
     persist: Arc<AtomicBool>,
     restart_requested: Arc<AtomicBool>,
+    gateway: Arc<GatewayLink>,
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -688,7 +690,14 @@ impl RuntimeConfig {
             use_view,
             persist: Arc::new(AtomicBool::new(persist)),
             restart_requested: Arc::new(AtomicBool::new(false)),
+            gateway: GatewayLink::new(),
         }
+    }
+
+    /// The HTTP gateway's state and on/off switch, shared with the supervisor
+    /// that runs it.
+    pub fn gateway(&self) -> &Arc<GatewayLink> {
+        &self.gateway
     }
 
     /// Attach the live [`Bus`] so updates to [`ApplyMode::Live`] variables

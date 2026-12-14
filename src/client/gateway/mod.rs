@@ -31,6 +31,7 @@ mod instructions;
 mod log;
 mod names;
 pub mod request;
+pub mod supervisor;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;

@@ -1,5 +1,0 @@
-# `cargo mutants` over any file, judged by every test (about 2 minutes a
-# mutant). Use it with `--config .cargo/mutants-all.toml`; the default,
-# .cargo/mutants.toml, covers only src/bus/notify.rs and src/bus/delivery.rs.
-
-profile = "mutants"

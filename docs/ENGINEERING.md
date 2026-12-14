@@ -354,31 +354,45 @@ to the `cells!` list, and name the cells under the promise it guards in
 
 ## Mutation testing
 
-`.cargo/mutants.toml`, `.cargo/mutants-all.toml`.
+`.cargo/mutants.toml`.
 
 [cargo-mutants](https://mutants.rs) (`cargo install cargo-mutants`) changes one
 expression at a time and runs the tests; a mutant the tests do not fail on is a
 behaviour nothing checks. It is run by hand, not by CI.
 
 ```bash
-cargo mutants -j 2                                                  # notify.rs and delivery.rs
-cargo mutants --config .cargo/mutants-all.toml -j 2 -f src/FILE.rs  # any other file
+cargo mutants -j 2 -f src/FILE.rs                       # judged by every test
+cargo mutants -j 2 -f src/FILE.rs -- --test A --test B  # judged by those test targets
 ```
 
-The default configuration examines `src/bus/notify.rs` (the `/notify` digest
-and sessions) and `src/bus/delivery.rs` (history) and runs only the test
-targets that exercise them: about 30 seconds a mutant instead of the 2 minutes
-the whole suite takes, and about 15 minutes for the two files with two jobs.
-`.cargo/mutants-all.toml` runs every test, for any other file. Both build with
-`[profile.mutants]`, a test profile without debug information, which makes the
-build directory a third smaller (1.5 GB instead of 2.4 GB) for each parallel
-job.
+`.cargo/mutants.toml` sets `profile = "mutants"` (see `[profile.mutants]` in
+`Cargo.toml`), a test profile without debug information. It builds in the same
+time and makes the build directory each parallel job copies a third smaller
+(1.5 GB instead of 2.4 GB).
+
+Every test for every mutant takes about 2 minutes a mutant. A module is
+usually covered by a few test targets, and a mutant is caught as soon as one
+fails, so pass those targets after `--`. The worked example is the two modules
+that wake agents and read history, `src/bus/notify.rs` and `src/bus/delivery.rs`:
+
+```bash
+cargo mutants -j 2 -f src/bus/notify.rs -f src/bus/delivery.rs -- \
+  --lib --test notify --test notify_bus --test presence --test history \
+  --test http --test ws --test stream --test bus --test rooms --test soak \
+  --test journeys
+```
+
+That is about 30 seconds a mutant and about 15 minutes for the 53 mutants of the
+two files with two jobs. Find a module's targets by searching `tests/` for its
+public functions and routes; check that the unmutated tree passes the same
+arguments (`cargo test -- ...`) before trusting a run, because a target left out
+makes a covered mutant look missed.
 
 A surviving mutant is either a missing test or an equivalent change. The one
-survivor in the two default files is `delivery.rs`'s `rows.len() < want` read as
-`<=`: the loop is allowed one more row, but `page_from_newest` takes at most
-`MAX_BATCH` rows and `next` is set whenever more than that are left, so the extra
-row changes nothing the caller sees.
+survivor in the example is `delivery.rs`'s `rows.len() < want` read as `<=`: the
+loop is allowed one more row, but `page_from_newest` takes at most `MAX_BATCH`
+rows and `next` is set whenever more than that are left, so the extra row
+changes nothing the caller sees.
 
 ## Adopting this in another crate
 

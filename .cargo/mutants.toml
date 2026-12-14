@@ -1,32 +1,6 @@
-# Defaults for `cargo mutants`: the fast setup for the two modules below.
-#
-# A mutant in src/bus/notify.rs (the /notify digest and sessions) or in
-# src/bus/delivery.rs (history) is caught by the test targets listed here, which run in about
-# 30 seconds instead of the 2 minutes the whole suite takes, so a run over both
-# modules takes about 15 minutes with two jobs:
-#
-#   cargo mutants -j 2
-#
-# For any other file use .cargo/mutants-all.toml, which runs every test:
-#
-#   cargo mutants --config .cargo/mutants-all.toml -j 2 -f src/FILE.rs
+# Defaults for `cargo mutants`: test builds without debug information, which
+# keeps the build directory each parallel job copies at 1.5 GB instead of 2.4 GB.
+# The recipe for running one module against only the tests that cover it is
+# in docs/ENGINEERING.md, "Mutation testing".
 
-examine_globs = ["src/bus/notify.rs", "src/bus/delivery.rs"]
-additional_cargo_test_args = [
-  "--lib",
-  "--test", "notify",
-  "--test", "notify_bus",
-  "--test", "presence",
-  "--test", "history",
-  "--test", "http",
-  "--test", "ws",
-  "--test", "stream",
-  "--test", "bus",
-  "--test", "rooms",
-  "--test", "soak",
-  "--test", "journeys",
-]
-
-# Test builds without debug information: the same build time and behaviour,
-# and a target directory of 1.5 GB instead of 2.4 GB for every parallel job.
 profile = "mutants"

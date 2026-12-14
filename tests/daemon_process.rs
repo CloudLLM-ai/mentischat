@@ -940,7 +940,18 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
 
+    #[cfg(feature = "e2e")]
+    let gateway_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    };
+
     let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(feature = "e2e")]
+    let mut cmd = gateway_command(dir.path(), &format!("127.0.0.1:{gateway_port}"));
+    #[cfg(not(feature = "e2e"))]
     let mut cmd = command(dir.path());
     cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string())
         .env("MENTISCHAT_DASHBOARD_PIN", "testpin123456")
@@ -1038,6 +1049,22 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(verified, "restarted daemon did not serve updated operator");
+
+    // The restarted daemon serves the gateway on the same address.
+    #[cfg(feature = "e2e")]
+    {
+        let gateway = SocketAddr::from(([127, 0, 0, 1], gateway_port));
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = None;
+        while status.is_none() && std::time::Instant::now() < deadline {
+            status = common::process::try_http(gateway, "POST", "/mcp", Some(ping))
+                .ok()
+                .map(|(code, _)| code);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(status, Some(401), "the restarted daemon serves the gateway");
+    }
 
     let status = daemon.terminate();
     assert!(status.success(), "clean shutdown after restart: {status:?}");

@@ -41,7 +41,7 @@ async fn rpc(app: &Router, method: &str, params: Value) -> Value {
 #[test]
 fn the_skill_is_embedded_and_covers_the_essentials() {
     assert!(SKILL.starts_with("---\nname: mentischat\n"));
-    assert!(skill_version() >= 5);
+    assert!(skill_version() >= 7);
     for phrase in [
         "MANDATORY STARTUP",
         "REAL-TIME TRANSPORT",
@@ -64,6 +64,11 @@ fn the_skill_is_embedded_and_covers_the_essentials() {
         "JOINING FROM A PROMPT",
         "`T` adds the invite token",
         "already taken but you have not read",
+        "WORK WITH THE OTHERS",
+        "One session, one name",
+        "Claim before you start",
+        "presence.listening",
+        "ends its turn with nothing open",
     ] {
         assert!(SKILL.contains(phrase), "{phrase:?}");
     }
@@ -189,6 +194,11 @@ fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
     assert!(rules.contains("send_message with room"), "{rules}");
     assert!(rules.contains("send_message with to"), "{rules}");
     assert!(rules.contains("wait_ms"), "{rules}");
+    // ... and how to work with the others: claims are not "No reply needed",
+    // an agent keeps its watcher open, and names are not shared.
+    assert!(rules.contains("Claim before you start"), "{rules}");
+    assert!(rules.contains("watcher"), "{rules}");
+    assert!(rules.contains("one name"), "{rules}");
 }
 
 /// Joining or creating a room via MCP, plain REST, or signed ops (`create`,

@@ -2287,6 +2287,11 @@ impl Dashboard {
         if self.env_edit.is_none() && self.log_popup.is_none() && self.room_prompt.is_none() {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
+            match self.config.gateway().state() {
+                GatewayState::Off => {}
+                GatewayState::Stopped => common.push(hint("g", "gateway on")),
+                _ => common.push(hint("g", "gateway off")),
+            }
             if needs_restart {
                 common.push([
                     Span::styled("R", bold(Color::Yellow)),
@@ -3591,6 +3596,14 @@ impl Dashboard {
                     self.focus = Focus::Env;
                 } else if self.focus == Focus::Env {
                     self.focus = Focus::Logs;
+                }
+            }
+            KeyCode::Char('g') => {
+                let link = self.config.gateway();
+                if let Err(e) = link.set_wanted(!link.wanted()) {
+                    self.show_env = true;
+                    self.focus = Focus::Env;
+                    self.env_status = Some((false, e.to_string()));
                 }
             }
             KeyCode::Char('R') if self.config.needs_restart() => {

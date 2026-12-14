@@ -416,6 +416,13 @@ function gatewayLine(g) {
   return `<span class="badge ${tone}">${esc(g.state)}</span>${more}`;
 }
 
+// The switch beside the gateway's state: off while it runs, on while it is stopped.
+function gatewaySwitch(g) {
+  if (!g || g.state === 'off') return '';
+  const on = g.state === 'stopped';
+  return ` <button class="btn btn-sm" type="button" data-act="gateway" data-wanted="${on ? '1' : '0'}" title="Until the daemon next starts">${on ? 'Switch on' : 'Switch off'}</button>`;
+}
+
 function renderOverview() {
   const o = state.overview;
   const agents = o.agents.map(a => `
@@ -452,7 +459,7 @@ function renderOverview() {
       <div class="stat"><div class="label">Unread</div><div class="value">${o.unread}</div></div>
       <div class="stat"><div class="label">Read, kept</div><div class="value">${o.read}</div></div>
     </div>
-    ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}</p>` : ''}
+    ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
     <h2>Agents</h2>
     ${o.agents.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
@@ -1147,7 +1154,7 @@ function renderSettings() {
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
             <dt>Read mail kept</dt><dd>${span(d.retention.readTtlSecs)}</dd>
             <dt>Idle agents kept</dt><dd>${span(d.retention.agentTtlSecs)}</dd>
-            <dt>HTTP gateway</dt><dd>${gatewayLine(d.gateway)}</dd>
+            <dt>HTTP gateway</dt><dd>${gatewayLine(d.gateway)}${gatewaySwitch(d.gateway)}</dd>
           </dl>
         </div>
       </div>
@@ -1256,6 +1263,14 @@ const ACTIONS = {
       toast('Restarting mentischat…');
       const target = plan.nextUrl || (location.origin + '/dashboard');
       setTimeout(() => { location.href = target; }, 1200);
+    } catch (e) { toast(e.message, false); }
+  },
+  async gateway(el) {
+    const wanted = el.dataset.wanted === '1';
+    try {
+      await post('/gateway', { wanted });
+      toast(wanted ? 'Switching the gateway on' : 'Switching the gateway off');
+      setTimeout(() => refreshOverview(true), 700);
     } catch (e) { toast(e.message, false); }
   },
   async sweep() {

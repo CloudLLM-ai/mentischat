@@ -1328,6 +1328,107 @@ fn test_the_gateway_is_served_beside_loopback() {
     );
 }
 
+/// The dashboard's gateway switch closes the gateway's port and opens it
+/// again, `/health` follows, and a local agent keeps sending throughout.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_switch_closes_and_reopens_its_port_while_agents_send() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+    let gateway = probe.local_addr().unwrap();
+    drop(probe);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = gateway_command(dir.path(), &gateway.to_string());
+    cmd.env("MENTISCHAT_DASHBOARD_PIN", "testpin123456");
+    let daemon = Running::start(cmd);
+    let addr = daemon.addr;
+    assert_eq!(gateway_addr(&daemon), gateway);
+
+    let listening =
+        |on: bool| TcpStream::connect_timeout(&gateway, Duration::from_millis(300)).is_ok() == on;
+    let settle = |on: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !listening(on) {
+            assert!(Instant::now() < deadline, "the port never went to {on}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let state = || -> String {
+        let (status, body) = http(addr, "GET", "/health", None);
+        assert_eq!(status, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        v["gateway"]["state"].as_str().unwrap_or("").to_string()
+    };
+    let settle_state = |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state() != want {
+            assert!(Instant::now() < deadline, "the state never became {want}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let raw = |req: String| -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(common::process::STARTUP)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").expect("http split");
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head.to_string(), body.to_string())
+    };
+    let form = "pin=testpin123456";
+    let (status, head, _) = raw(format!(
+        "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    ));
+    assert_eq!(status, 303, "{head}");
+    let cookie = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("set-cookie")
+                .then(|| v.trim().split(';').next().unwrap_or("").to_string())
+        })
+        .expect("session cookie");
+    let switch = |wanted: bool| {
+        let body = format!(r#"{{"wanted":{wanted}}}"#);
+        raw(format!(
+            "POST /dashboard/api/gateway HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nX-MentisChat-Dashboard: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    };
+
+    let (a, b) = (keys(1), keys(2));
+    enroll(addr, "ana", &a);
+    enroll(addr, "ben", &b);
+    let mut counter = 0;
+    let mut send = || {
+        counter += 1;
+        let (status, reply) = send_signed(addr, &a, ("ana", "ben"), counter, "still here");
+        assert_eq!(status, 200, "{reply}");
+    };
+
+    settle(true);
+    settle_state("serving");
+    send();
+
+    let (status, _, body) = switch(false);
+    assert_eq!(status, 200, "{body}");
+    settle(false);
+    settle_state("stopped");
+    send();
+
+    let (status, _, body) = switch(true);
+    assert_eq!(status, 200, "{body}");
+    settle(true);
+    settle_state("serving");
+    send();
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
 /// Without `MENTISCHAT_GATEWAY_ADDR` there is no gateway line, even with the
 /// Access settings present.
 #[cfg(feature = "e2e")]

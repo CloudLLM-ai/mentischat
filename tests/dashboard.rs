@@ -2149,3 +2149,78 @@ async fn health_and_overview_report_each_gateway_state() {
         assert!((18..=20).contains(&secs), "{seen}");
     }
 }
+
+/// The gateway switch changes what the supervisor is asked for, is refused
+/// with a reason while no gateway is configured, and is refused outright
+/// through the remote listener.
+#[tokio::test]
+async fn the_gateway_switch_is_local_only_and_needs_a_gateway() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = |cfg: &Arc<mentischat::config::RuntimeConfig>| DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let local = mentischat::build_router_with(bus.clone(), config(&cfg))
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&local).await;
+    let switch = |app: Router, cookie: String, wanted: bool| async move {
+        send(
+            &app,
+            post_json(
+                "/dashboard/api/gateway",
+                Some(&cookie),
+                serde_json::json!({ "wanted": wanted }),
+                Some(ORIGIN),
+                true,
+            ),
+        )
+        .await
+    };
+
+    // No gateway configured: refused with the reason.
+    let r = switch(local.clone(), cookie.clone(), true).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["error"], "gateway_not_configured");
+    assert!(r.json()["message"]
+        .as_str()
+        .unwrap()
+        .contains("MENTISCHAT_GATEWAY_ADDR"));
+    assert_eq!(cfg.gateway().state(), GatewayState::Off);
+
+    // A configured gateway: off and on set what the supervisor is asked for.
+    cfg.gateway().publish(GatewayState::Starting);
+    let r = switch(local.clone(), cookie.clone(), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(cfg.gateway().wanted());
+    let r = switch(local.clone(), cookie.clone(), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["wanted"], false);
+    assert_eq!(r.json()["gateway"]["state"], "starting");
+    assert!(!cfg.gateway().wanted());
+    let r = switch(local.clone(), cookie, true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(cfg.gateway().wanted());
+
+    // A session reached through the remote listener cannot hold the switch.
+    let remote = mentischat::dashboard::router(bus, config(&cfg))
+        .layer(MockConnectInfo(SocketAddr::from(([203, 0, 113, 9], 40000))));
+    let cookie = login(&remote).await;
+    let r = switch(remote, cookie, false).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.json()["error"], "local_only");
+    assert!(
+        cfg.gateway().wanted(),
+        "the refused request changed nothing"
+    );
+}

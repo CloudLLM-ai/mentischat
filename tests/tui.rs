@@ -3553,3 +3553,47 @@ async fn the_gateway_tile_follows_the_supervisor_state() {
         assert!(out.contains(want), "{want}: {out}");
     }
 }
+
+/// `g` switches the gateway off and on, and says why it cannot when no
+/// gateway is configured; the hint names what the key does now.
+#[tokio::test]
+async fn the_g_key_switches_the_gateway() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+
+    // Not configured: no hint, and the key says why.
+    let out = rendered(&mut dash, 160, 40);
+    assert!(
+        !out.contains("gateway off") && !out.contains("gateway on"),
+        "{out}"
+    );
+    dash.on_key(KeyCode::Char('g'), none);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("MENTISCHAT_GATEWAY_ADDR"), "{out}");
+
+    // Configured and serving: the key asks for off, the hint then offers on.
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    cfg.gateway().publish(GatewayState::Serving { addr });
+    cfg.gateway().set_wanted(true).unwrap();
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(!cfg.gateway().wanted());
+    cfg.gateway().publish(GatewayState::Stopped);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway on"), "{out}");
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(cfg.gateway().wanted());
+}

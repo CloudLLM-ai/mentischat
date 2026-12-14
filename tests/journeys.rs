@@ -168,6 +168,18 @@ impl World {
     }
 
     /// The messages the daemon holds unread, across every agent.
+    /// How many `/ws` streams the daemon holds open for `agent`.
+    async fn streams(&self, agent: &str) -> u64 {
+        let roster = self.get("/agents").await;
+        roster["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["name"] == agent)
+            .and_then(|a| a["presence"]["streams"].as_u64())
+            .unwrap_or(0)
+    }
+
     async fn pending(&self) -> u64 {
         self.get("/health").await["pending"]
             .as_u64()
@@ -711,6 +723,19 @@ async fn wake_while_held(transport: Transport) {
         Transport::Stream => Some(world.wire(RECEIVER).await),
         _ => None,
     };
+    if let Some(proxy) = proxy.as_mut() {
+        // The proxy opens its stream with its first call; the mail must find
+        // that stream open, or it waits in the queue and is not held at all.
+        let (err, page) = proxy
+            .tool("check_inbox", json!({"agent": RECEIVER, "limit": 8}))
+            .await;
+        assert!(!err, "{page}");
+    }
+    world
+        .until("the daemon to hold the stream", || async {
+            world.streams(RECEIVER).await == 1
+        })
+        .await;
     let mut watcher = world.watcher(RECEIVER).await;
 
     bravo

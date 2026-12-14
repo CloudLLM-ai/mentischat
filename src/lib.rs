@@ -76,6 +76,10 @@ pub const BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 
 /// asks the OS for a free port (the daemon logs the address it got).
 pub const LISTEN_PORT_VAR: &str = "MENTISCHAT_LISTEN_PORT";
 
+/// The environment variable that makes the daemon serve the HTTP gateway:
+/// the loopback `HOST:PORT` to listen on. Unset, there is no gateway.
+pub const GATEWAY_ADDR_VAR: &str = "MENTISCHAT_GATEWAY_ADDR";
+
 /// Why [`listen_addr`] refused the value of [`LISTEN_PORT_VAR`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenPortError(pub String);

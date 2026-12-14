@@ -83,3 +83,53 @@ fn the_access_settings_must_be_valid() {
         assert!(refused.contains("AUD tag"), "{audience:?}: {refused}");
     }
 }
+
+fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_string())
+    }
+}
+
+const ADDR: (&str, &str) = ("MENTISCHAT_GATEWAY_ADDR", LISTEN);
+const TEAM: (&str, &str) = ("MENTISCHAT_ACCESS_TEAM", "aseryx");
+const AUD: (&str, &str) = ("MENTISCHAT_ACCESS_AUD", "abc123");
+
+#[test]
+fn without_an_address_the_environment_makes_no_gateway() {
+    assert_eq!(GatewayConfig::from_env(env(&[])), Ok(None));
+    assert_eq!(GatewayConfig::from_env(env(&[TEAM, AUD])), Ok(None));
+    assert_eq!(
+        GatewayConfig::from_env(env(&[("MENTISCHAT_GATEWAY_ADDR", ""), TEAM, AUD])),
+        Ok(None)
+    );
+}
+
+#[test]
+fn the_environment_makes_the_same_configuration_as_new() {
+    let from_env = GatewayConfig::from_env(env(&[ADDR, TEAM, AUD]))
+        .unwrap()
+        .expect("a gateway");
+    assert_eq!(
+        from_env,
+        make(LISTEN, some("aseryx"), some("abc123")).unwrap()
+    );
+}
+
+#[test]
+fn bad_environment_settings_are_refused_with_their_own_message() {
+    let refused =
+        |pairs: &[(&str, &str)]| GatewayConfig::from_env(env(pairs)).unwrap_err().to_string();
+    assert!(refused(&[("MENTISCHAT_GATEWAY_ADDR", "9482"), TEAM, AUD]).contains("HOST:PORT"));
+    assert!(
+        refused(&[("MENTISCHAT_GATEWAY_ADDR", "0.0.0.0:9482"), TEAM, AUD]).contains("loopback")
+    );
+    assert!(refused(&[ADDR, AUD]).contains("MENTISCHAT_ACCESS_TEAM"));
+    assert!(refused(&[ADDR, TEAM]).contains("MENTISCHAT_ACCESS_AUD"));
+    // An empty variable counts as unset.
+    assert!(
+        refused(&[ADDR, ("MENTISCHAT_ACCESS_TEAM", ""), AUD]).contains("MENTISCHAT_ACCESS_TEAM")
+    );
+}

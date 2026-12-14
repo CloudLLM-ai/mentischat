@@ -17,7 +17,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
-use super::gateway::{self, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS};
+use super::gateway::{
+    self, GatewayConfig, ACCESS_AUD_VAR, ACCESS_TEAM_VAR, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT,
+    HARNESS,
+};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -301,8 +304,8 @@ pub fn parse_with(
     let mut seed_file = None;
     let mut expected = None;
     let mut http: Option<SocketAddr> = None;
-    let mut access_team = var("MENTISCHAT_ACCESS_TEAM").filter(|v| !v.is_empty());
-    let mut access_aud = var("MENTISCHAT_ACCESS_AUD").filter(|v| !v.is_empty());
+    let mut access_team = var(ACCESS_TEAM_VAR).filter(|v| !v.is_empty());
+    let mut access_aud = var(ACCESS_AUD_VAR).filter(|v| !v.is_empty());
     let mut max_names = DEFAULT_MAX_NAMES;
     let mut rate_limit = DEFAULT_RATE_LIMIT;
     let mut it = flags.into_iter();

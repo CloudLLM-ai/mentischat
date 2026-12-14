@@ -146,8 +146,7 @@ impl GatewayConfig {
         require_loopback(listen)?;
         let (Some(team), Some(audience)) = (team, audience) else {
             return Err(GatewayConfigError(
-                "the gateway needs the Access team and AUD tag (MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD, or --access-team and --access-aud): it has no unguarded mode"
-                    .to_string(),
+                format!("the gateway needs the Access team and AUD tag ({ACCESS_TEAM_VAR} and {ACCESS_AUD_VAR}, or --access-team and --access-aud): it has no unguarded mode"),
             ));
         };
         let access = AccessConfig {
@@ -162,6 +161,57 @@ impl GatewayConfig {
             max_names,
             rate_limit,
         })
+    }
+}
+
+/// The environment variable holding the Access team name.
+pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";
+
+/// The environment variable holding the Access app's AUD tag.
+pub const ACCESS_AUD_VAR: &str = "MENTISCHAT_ACCESS_AUD";
+
+impl GatewayConfig {
+    /// The daemon's gateway settings from `var`: [`crate::GATEWAY_ADDR_VAR`]
+    /// (`HOST:PORT`, unset or empty means no gateway), [`ACCESS_TEAM_VAR`]
+    /// and [`ACCESS_AUD_VAR`], with the default name and rate limits.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError`] for an address that is not `HOST:PORT`, and
+    /// whatever [`GatewayConfig::new`] refuses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::client::gateway::GatewayConfig;
+    ///
+    /// assert!(GatewayConfig::from_env(|_| None).unwrap().is_none());
+    /// let env = |k: &str| match k {
+    ///     "MENTISCHAT_GATEWAY_ADDR" => Some("127.0.0.1:9482".to_string()),
+    ///     "MENTISCHAT_ACCESS_TEAM" => Some("aseryx".to_string()),
+    ///     "MENTISCHAT_ACCESS_AUD" => Some("aud-tag".to_string()),
+    ///     _ => None,
+    /// };
+    /// assert!(GatewayConfig::from_env(env).unwrap().is_some());
+    /// ```
+    pub fn from_env(
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, GatewayConfigError> {
+        let get = |name: &str| var(name).filter(|v| !v.is_empty());
+        let Some(raw) = get(crate::GATEWAY_ADDR_VAR) else {
+            return Ok(None);
+        };
+        let listen = raw.parse().map_err(|_| {
+            GatewayConfigError(format!("{} must be HOST:PORT", crate::GATEWAY_ADDR_VAR))
+        })?;
+        Self::new(
+            listen,
+            get(ACCESS_TEAM_VAR),
+            get(ACCESS_AUD_VAR),
+            DEFAULT_MAX_NAMES,
+            DEFAULT_RATE_LIMIT,
+        )
+        .map(Some)
     }
 }
 

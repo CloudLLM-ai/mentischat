@@ -10,6 +10,7 @@
 //! with OpenSSL 3.3 (`openssl pkeyutl -sign -rawin` on the DER-wrapped seed), so
 //! they pin Ed25519 itself and not this crate's use of it.
 
+#[cfg(feature = "e2e")]
 use mentischat::client::cli::suggested_key_id;
 use mentischat::signed::{
     hex_decode, hex_decode_vec, hex_encode, key_packages_payload, register_key_payload, Keypair,
@@ -133,13 +134,18 @@ fn vectors() -> Vec<(&'static str, Vec<u8>, String)> {
 }
 
 #[test]
-fn the_seed_gives_the_pinned_public_key_and_key_id() {
+fn the_seed_gives_the_pinned_public_key() {
     let keys = Keypair::from_seed(seed());
     assert_eq!(keys.public().to_hex(), PUBLIC_KEY);
     assert_eq!(
         keys.public().to_hex().parse::<PublicKey>(),
         Ok(keys.public())
     );
+}
+
+#[cfg(feature = "e2e")]
+#[test]
+fn the_suggested_key_id_is_the_name_and_the_date() {
     assert_eq!(suggested_key_id("alice", "202610"), "alice-202610");
 }
 

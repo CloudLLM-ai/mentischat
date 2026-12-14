@@ -242,6 +242,7 @@ async fn an_old_skills_provider_claude_code_registers_as_a_harness_with_and_with
 
 /// The names the HTTP gateway registers with are harnesses: they never become
 /// the provider, and the model still names the vendor.
+#[cfg(feature = "e2e")]
 #[test]
 fn the_gateways_voice_harnesses_stay_harnesses() {
     use mentischat::client::gateway::voice_harness;

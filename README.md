@@ -1273,7 +1273,12 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   logged (`the gateway is not serving`) and the daemon serves local agents
   without the gateway. The gateway reaches the daemon over loopback like any
   client, keeps its keys in `<client dir>/.harness/gateway/`, and stops with the
-  daemon. The keys of its names are loaded in the daemon's process.
+  daemon. The keys of its names are loaded in the daemon's process. A call in
+  flight when the daemon stops is cut. Mail a `check_inbox` has pulled and
+  acknowledged but not yet returned, and a page held for a caller that hung up,
+  is not returned after the restart; mail not yet acknowledged goes back to the
+  daemon's inbox. A restart from the dashboard serves the gateway again on the
+  same address.
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,

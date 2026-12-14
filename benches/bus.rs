@@ -78,23 +78,30 @@ async fn fill_to_cap(bus: &Bus, body: &str) {
 }
 
 /// Send `iters` messages `sender` -> `reader`, pulling each one back, and
-/// return the time it took.
+/// return the time it took. Once the clock has stopped, it checks that every
+/// message came back.
 async fn send_and_pull(bus: &Bus, iters: u64, body: &str) -> Duration {
     let (sender, reader) = (name("sender"), name("reader"));
+    let mut delivered = 0u64;
     let started = Instant::now();
     for _ in 0..iters {
         bus.send(&sender, &reader, body.to_string())
             .await
             .expect("send");
-        black_box(bus.check_inbox(&reader, 0).await.expect("pull"));
+        let page = bus.check_inbox(&reader, 0).await.expect("pull");
+        delivered += page.messages.len() as u64;
+        black_box(page);
     }
-    started.elapsed()
+    let elapsed = started.elapsed();
+    assert_eq!(delivered, iters, "every message sent was pulled back");
+    elapsed
 }
 
 /// `tasks` pairs of agents on worker threads, together sending and pulling
 /// exactly `iters` messages (the first `iters % tasks` pairs do one more), at
 /// the same time; the time from the start signal to the last pair finishing.
-/// Registration and task spawn happen before the clock starts.
+/// Registration and task spawn happen before the clock starts, and the count
+/// of delivered messages is checked after it stops.
 async fn contended(bus: std::sync::Arc<Bus>, tasks: u64, iters: u64, body: &str) -> Duration {
     // Read mail from the previous call would pile up toward the row cap.
     bus.clear().await.expect("clear");
@@ -109,20 +116,27 @@ async fn contended(bus: std::sync::Arc<Bus>, tasks: u64, iters: u64, body: &str)
         let share = iters / tasks + u64::from(t < iters % tasks);
         workers.push(tokio::spawn(async move {
             start.wait().await;
+            let mut delivered = 0u64;
             for _ in 0..share {
                 bus.send(&sender, &reader, body.clone())
                     .await
                     .expect("send");
-                black_box(bus.check_inbox(&reader, 0).await.expect("pull"));
+                let page = bus.check_inbox(&reader, 0).await.expect("pull");
+                delivered += page.messages.len() as u64;
+                black_box(page);
             }
+            delivered
         }));
     }
     start.wait().await;
     let started = Instant::now();
+    let mut delivered = 0u64;
     for worker in workers {
-        worker.await.expect("worker");
+        delivered += worker.await.expect("worker");
     }
-    started.elapsed()
+    let elapsed = started.elapsed();
+    assert_eq!(delivered, iters, "every message sent was pulled back");
+    elapsed
 }
 
 /// Worker threads for the contention runtime: one per core.
@@ -168,7 +182,8 @@ async fn room_with(bus: &Bus, members: usize) -> RoomName {
 }
 
 /// `iters` messages from `m0` to the room, each followed by every other
-/// member pulling it (`pull`), or just the sends, and the time it took.
+/// member pulling it (`pull`), or just the sends, and the time it took. Once
+/// the clock has stopped it checks that every member got every message.
 async fn fan_out(
     bus: &Bus,
     room: &RoomName,
@@ -179,6 +194,7 @@ async fn fan_out(
 ) -> Duration {
     let sender = name("m0");
     let readers: Vec<AgentName> = (1..members).map(|i| name(&format!("m{i}"))).collect();
+    let mut delivered = 0u64;
     let started = Instant::now();
     for _ in 0..iters {
         bus.send_room(&sender, room, body.to_string())
@@ -186,11 +202,41 @@ async fn fan_out(
             .expect("send");
         if pull {
             for reader in &readers {
-                black_box(bus.check_inbox(reader, 0).await.expect("pull"));
+                let page = bus.check_inbox(reader, 0).await.expect("pull");
+                delivered += page.messages.len() as u64;
+                black_box(page);
             }
         }
     }
-    started.elapsed()
+    let elapsed = started.elapsed();
+    if pull {
+        assert_eq!(
+            delivered,
+            iters * readers.len() as u64,
+            "every member pulled every message"
+        );
+    } else {
+        // Nobody pulled while the clock ran: each member's backlog holds the
+        // messages, or says how many the room's capacity pushed out.
+        for reader in &readers {
+            let accounted = drain(bus, reader).await;
+            assert_eq!(accounted, iters, "{reader:?} was sent every message");
+        }
+    }
+    elapsed
+}
+
+/// Pull everything waiting for `agent`: the messages it got and the ones its
+/// full rooms say it missed.
+async fn drain(bus: &Bus, agent: &AgentName) -> u64 {
+    let mut accounted = 0u64;
+    loop {
+        let page = bus.check_inbox(agent, 0).await.expect("drain");
+        accounted += page.messages.len() as u64 + page.skipped;
+        if page.remaining == 0 {
+            return accounted;
+        }
+    }
 }
 
 /// Room fan-out: one sender, rooms of 2, 16 and 128 members. `send` is the

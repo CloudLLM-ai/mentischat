@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 /// gateway and the local agents keep their keys in.
 struct World {
     _dir: tempfile::TempDir,
+    bus: Arc<Bus>,
     daemon: Daemon,
     clients: PathBuf,
 }
@@ -37,7 +38,7 @@ async fn world() -> World {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = mentischat::build_router(bus);
+    let app = mentischat::build_router(bus.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -48,6 +49,7 @@ async fn world() -> World {
     });
     World {
         clients: dir.path().join("clients"),
+        bus,
         daemon: Daemon::new(addr),
         _dir: dir,
     }
@@ -746,6 +748,182 @@ async fn a_held_name_binds_on_first_use_after_a_restart() {
         .await;
     assert_eq!(page["messages"][0]["body"], "after the restart");
     assert_eq!(page["messages"][0]["verified"], true);
+}
+
+/// What the roster says is attending to `name`'s mail.
+async fn presence_of(world: &World, name: &str) -> mentischat::bus::Presence {
+    world
+        .bus
+        .list_agents()
+        .await
+        .unwrap()
+        .agents
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("{name} is not on the roster"))
+        .presence
+}
+
+/// Wait until `name` has exactly `streams` streams open.
+async fn settle_streams(world: &World, name: &str, streams: usize) -> mentischat::bus::Presence {
+    for _ in 0..100 {
+        let presence = presence_of(world, name).await;
+        if presence.streams == streams {
+            return presence;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{name} never had {streams} stream(s)");
+}
+
+/// A name the gateway holds has one stream, is listening, and is not taken
+/// for two sessions fighting over it, however often and however long its
+/// `check_inbox` calls wait; a call as it never warns `name_shared`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_name_is_listening_and_never_looks_shared() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    gw.register("Lyra").await;
+
+    for round in 0..3 {
+        for name in ["Vega", "Lyra"] {
+            local
+                .tool(
+                    "send_message",
+                    json!({ "from": "local", "to": name, "body": format!("round {round}") }),
+                )
+                .await;
+            let (err, page) = gw
+                .tool("check_inbox", json!({ "agent": name, "wait_ms": 1000 }))
+                .await;
+            assert!(!err, "{page}");
+            assert_eq!(page["messages"][0]["body"], format!("round {round}"));
+            assert!(
+                page["warnings"].is_null(),
+                "{name} warned about itself: {page}"
+            );
+        }
+        // An empty wait too: it parks on the stream and times out.
+        let (_, page) = gw
+            .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 200 }))
+            .await;
+        assert!(page["warnings"].is_null(), "{page}");
+    }
+    for name in ["Vega", "Lyra"] {
+        let presence = settle_streams(&gw.world, name, 1).await;
+        assert!(presence.listening, "{name}: {presence:?}");
+        assert_eq!(presence.takeovers, 0, "{name}: {presence:?}");
+        assert!(!presence.shared(), "{name}");
+    }
+}
+
+/// A gateway that is stopped and started again takes its names back without
+/// the roster calling them shared: the old stream is closed before the new
+/// one opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_gateway_does_not_make_its_names_look_shared() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "before" }),
+        )
+        .await;
+    let (_, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "before");
+    settle_streams(&gw.world, "Vega", 1).await;
+
+    gw.running.take().unwrap().stop().await;
+    let away = settle_streams(&gw.world, "Vega", 0).await;
+    assert!(
+        !away.listening,
+        "a stopped gateway listens to nothing: {away:?}"
+    );
+
+    let config = config(&gw.access);
+    gw.running = Some(start(&gw.world, config).await);
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "after" }),
+        )
+        .await;
+    let (_, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "after");
+    assert!(page["warnings"].is_null(), "{page}");
+    let back = settle_streams(&gw.world, "Vega", 1).await;
+    assert!(back.listening && !back.shared(), "{back:?}");
+}
+
+/// A gateway ended while one of its calls still waits keeps that call's name
+/// until the call ends: the new gateway is told the name is in use, nothing
+/// opens a second stream, so the roster never calls the name shared, and the
+/// name works on the new gateway once the old call is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_held_by_a_call_in_flight_is_not_taken_over_by_a_restart() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let (token, url, http) = (gw.access.token(), gw.url(), gw.http.clone());
+    let waiting = tokio::spawn(async move {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "check_inbox",
+                        "arguments": { "agent": "Vega", "wait_ms": 2000 } } });
+        let _ = http
+            .post(url)
+            .header("cf-access-jwt-assertion", token)
+            .body(request.to_string())
+            .send()
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(presence_of(&gw.world, "Vega").await.streams, 1);
+
+    // End the gateway the way a supervisor does when a stop is outlasted: the
+    // call keeps running on its own task.
+    gw.running.take().unwrap().task.abort();
+    let config = config(&gw.access);
+    gw.running = Some(start(&gw.world, config).await);
+    let (err, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 200 }))
+        .await;
+    assert!(err, "{page}");
+    assert_eq!(page["error"], "name_in_use", "{page}");
+    let presence = presence_of(&gw.world, "Vega").await;
+    assert_eq!(presence.streams, 1, "no second stream: {presence:?}");
+    assert!(!presence.shared(), "{presence:?}");
+
+    waiting.await.unwrap();
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "after the old call" }),
+        )
+        .await;
+    let mut page = Value::Null;
+    for _ in 0..40 {
+        let (err, reply) = gw
+            .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 200 }))
+            .await;
+        if !err {
+            page = reply;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(page["messages"][0]["body"], "after the old call", "{page}");
+    assert!(page["warnings"].is_null(), "{page}");
+    assert!(!presence_of(&gw.world, "Vega").await.shared());
 }
 
 /// The gateway holds at most `max_names` names: a new one past that is

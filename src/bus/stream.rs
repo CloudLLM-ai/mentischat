@@ -237,6 +237,7 @@ impl Bus {
     pub fn open_stream(&self, name: &AgentName) -> Result<StreamSession, MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
+        agent.signal.note_takeover();
         let parked = ParkGuard::held(agent.signal.clone());
         let epoch = state
             .stream_open(&agent)

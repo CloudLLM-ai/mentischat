@@ -42,6 +42,8 @@ pub struct OperatorAgent {
     pub fingerprint: Option<String>,
     /// How many rooms it is in.
     pub rooms: usize,
+    /// What is attending to its mail right now.
+    pub presence: super::Presence,
 }
 
 /// One member of a room as the operator sees it.
@@ -156,6 +158,7 @@ impl Bus {
                     queued: row.queued,
                     fingerprint: st.key.map(|k| k.fingerprint()),
                     rooms: st.rooms.len(),
+                    presence: row.presence,
                 }
             })
             .collect();

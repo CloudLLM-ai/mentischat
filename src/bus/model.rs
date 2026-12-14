@@ -291,6 +291,51 @@ pub struct RosterEntry {
     pub last_seen: String,
     /// Unread messages addressed to this agent.
     pub queued: i64,
+    /// Whether the agent is listening for mail right now (see [`Presence`]).
+    pub presence: Presence,
+}
+
+/// What is attending to one agent's mail right now: the answer to "if I send
+/// it something, will it hear it, or does it wait until the agent next
+/// looks?". An agent that registered and then ended its turn has nothing open
+/// and is not [`listening`](Presence::listening); its mail waits.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::Presence;
+///
+/// let away = Presence::default();
+/// assert!(!away.listening);
+/// assert!(!away.shared());
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Presence {
+    /// Whether anything below is open: a stream, a notify watcher or a
+    /// waiting `check_inbox`.
+    pub listening: bool,
+    /// Open `/ws` streams (the signing proxy keeps one per agent). A new
+    /// stream takes over the old one, so more than one is only momentary.
+    pub streams: usize,
+    /// Open `/notify` watchers (what an agent's Monitor tool holds).
+    pub watchers: usize,
+    /// `check_inbox` calls parked waiting for mail.
+    pub pulls: usize,
+    /// Times a stream was opened while another was still open since the
+    /// daemon started: two sessions using one name, each cutting the other's
+    /// stream and competing for the same inbox. It only goes up.
+    pub takeovers: u64,
+}
+
+impl Presence {
+    /// Whether the name looks shared: a stream was taken over by another
+    /// while it was open. One session that reconnects after its stream died
+    /// does not count, because a dead stream is closed before the next one
+    /// opens.
+    pub fn shared(&self) -> bool {
+        self.takeovers > 0
+    }
 }
 
 /// Wire shape of `list_agents`: the roster and some names free to take.
@@ -331,6 +376,8 @@ pub struct AgentOverview {
     pub seen_secs_ago: i64,
     /// Unread messages addressed to this agent.
     pub queued: i64,
+    /// Whether the agent is listening for mail right now (see [`Presence`]).
+    pub presence: Presence,
 }
 
 /// The whole picture the terminal view needs in one read: the roster and how

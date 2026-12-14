@@ -1,11 +1,13 @@
 //! Parked `check_inbox` pulls: one [`Signal`] per agent, a [`Notify`] senders
 //! poke and a count of the pulls waiting on it.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
+
+use super::model::Presence;
 
 /// The rooms an agent may have unread or skipped mail in, so a pull looks at
 /// those instead of every room the agent is in.
@@ -51,6 +53,13 @@ pub(super) struct Signal {
     /// Notify sockets open right now (see [`WatchGuard`]). Raised and
     /// lowered only by a [`WatchGuard`].
     watchers: AtomicUsize,
+    /// Streams open right now: the subset of `parked` that never times out.
+    /// A new stream takes over the one before it, which then ends, so more
+    /// than one only lasts the moment the old one notices.
+    streams: AtomicUsize,
+    /// Streams opened while another was still open: two sessions using one
+    /// name. Only ever raised.
+    takeovers: AtomicU64,
     /// A counter bumped once per event a notify socket should look at: mail
     /// landed for the agent, or the agent left or the bus closed. A socket
     /// keeps its own receiver, so any number of sockets each see every bump
@@ -66,6 +75,8 @@ impl Default for Signal {
             parked: AtomicUsize::new(0),
             hot: Mutex::new(Hot::default()),
             watchers: AtomicUsize::new(0),
+            streams: AtomicUsize::new(0),
+            takeovers: AtomicU64::new(0),
             mail: watch::channel(0).0,
         }
     }
@@ -99,6 +110,32 @@ impl Signal {
     /// Notify sockets open right now.
     pub(super) fn watching(&self) -> usize {
         self.watchers.load(Relaxed)
+    }
+
+    /// Streams open right now.
+    pub(super) fn streams(&self) -> usize {
+        self.streams.load(Relaxed)
+    }
+
+    /// What is attending to this agent's mail right now, as one value.
+    pub(super) fn presence(&self) -> Presence {
+        let streams = self.streams();
+        let watchers = self.watching();
+        let pulls = self.parked().saturating_sub(streams);
+        Presence {
+            listening: streams + watchers + pulls > 0,
+            streams,
+            watchers,
+            pulls,
+            takeovers: self.takeovers.load(Relaxed),
+        }
+    }
+
+    /// Note that a stream is opening while `streams()` says another is open.
+    pub(super) fn note_takeover(&self) {
+        if self.streams() > 0 {
+            self.takeovers.fetch_add(1, Relaxed);
+        }
     }
 
     /// True when something is attending to this agent's mail right now: a
@@ -170,6 +207,8 @@ impl Drop for WatchGuard {
 #[derive(Debug)]
 pub(super) struct ParkGuard {
     signal: Arc<Signal>,
+    /// Whether this guard is a stream, which is also counted in `streams`.
+    stream: bool,
 }
 
 impl ParkGuard {
@@ -178,7 +217,11 @@ impl ParkGuard {
     /// and the sweep leaves its agent alone.
     pub(super) fn held(signal: Arc<Signal>) -> Self {
         signal.parked.fetch_add(1, Relaxed);
-        Self { signal }
+        signal.streams.fetch_add(1, Relaxed);
+        Self {
+            signal,
+            stream: true,
+        }
     }
 
     /// Count a pull as parked on `signal`, unless `max` are parked already
@@ -189,7 +232,10 @@ impl ParkGuard {
     /// of skipping the wake because nobody was counted yet.
     pub(super) fn try_new(signal: Arc<Signal>, max: usize) -> Result<Self, usize> {
         let before = signal.parked.fetch_add(1, Relaxed);
-        let guard = Self { signal };
+        let guard = Self {
+            signal,
+            stream: false,
+        };
         if before >= max {
             return Err(before);
         }
@@ -200,5 +246,8 @@ impl ParkGuard {
 impl Drop for ParkGuard {
     fn drop(&mut self) {
         self.signal.parked.fetch_sub(1, Relaxed);
+        if self.stream {
+            self.signal.streams.fetch_sub(1, Relaxed);
+        }
     }
 }

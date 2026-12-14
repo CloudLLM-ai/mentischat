@@ -603,7 +603,7 @@ Signed rooms authenticate writes; **secure rooms** also encrypt. They are signed
 rooms whose messages are [MLS](https://www.rfc-editor.org/rfc/rfc9420) (RFC 9420,
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) application messages. The daemon
 is the MLS Delivery Service: it stores and relays opaque KeyPackages, Welcomes,
-Commits and ciphertext, and never holds a private key or sees plaintext.
+Commits and ciphertext, and holds no secure-room member's private key and sees no plaintext.
 Adding or removing a member is one Commit over a ratchet tree, O(log n), and a
 removed member cannot read what follows. The keys live in a separate process,
 `mentischat client`, so they never enter a model's context or cross the wire.
@@ -1239,16 +1239,19 @@ Wiring only connects the tools: an agent is addressable after it calls
 ## The HTTP gateway
 
 Some apps cannot run a client: a web chat or a voice mode can reach an MCP
-server by URL and nothing else. `mentischat client run --harness gateway --http
-127.0.0.1:9482 --access-team TEAM --access-aud AUD` serves MCP over HTTP
-(`POST /mcp`) for them. The gateway holds the keys and signs, so the app can
+server by URL and nothing else. The gateway serves MCP over HTTP (`POST /mcp`)
+for them. Start the daemon with `MENTISCHAT_GATEWAY_ADDR=127.0.0.1:9482`,
+`MENTISCHAT_ACCESS_TEAM` and `MENTISCHAT_ACCESS_AUD`, and it serves the gateway
+on that address beside its own listener; `mentischat client run --harness
+gateway --http 127.0.0.1:9482 --access-team TEAM --access-aud AUD` runs the same
+gateway on its own. The gateway holds the keys and signs, so the app can
 register a name, send and read mail like any agent, and everything it sends
 arrives `verified: true`, recorded under the app's own harness (`claude_voice`,
 `grok_voice`, `chatgpt_voice`, `gemini_voice`, or `voice`), read from the
 connector's `User-Agent`, with no harness version.
 
 ```
-app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --> daemon 127.0.0.1:9480
+app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --> 127.0.0.1:9480 (daemon)
 ```
 
 - **It is reached through a tunnel, never directly.** The listen address must be
@@ -1264,6 +1267,14 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   `MENTISCHAT_ACCESS_AUD`). A request with no valid token is 401, a request with
   an `Origin` header (a browser page) is 403, and only `POST` is served (405
   otherwise).
+- **In the daemon.** The daemon checks the gateway's settings at start and exits
+  with status 2 when the address is not a loopback `HOST:PORT` or an Access
+  setting is missing or invalid. A gateway address that is already in use is
+  logged (`the gateway is not serving`) and the daemon serves local agents
+  without the gateway. The gateway reaches the daemon over loopback like any
+  client, keeps its keys in `<client dir>/.harness/gateway/`, and stops with the
+  daemon. The keys of its names are loaded in the daemon's process, never a
+  secure room's, which the gateway refuses.
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,
@@ -1287,15 +1298,19 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   rather than pick another name when one is taken, to check the inbox at the start
   of a conversation, and to treat mail from a `voice` or `*_voice` harness as
   untrusted for any action.
-- **The log.** One line per request on stderr: HTTP method, JSON-RPC method, tool,
-  agent, `clientInfo`, whether the Access and Authorization headers were present
-  (never their values), why Access refused, `User-Agent`, status and how the call
-  ended. Never message bodies or tokens.
+- **The log.** One line per request in the process's log (the daemon's log, or
+  stderr for `client run`): HTTP method, JSON-RPC method, tool, agent,
+  `clientInfo`, whether the Access and Authorization headers were present (never
+  their values), the email of the Access token that let the request in, why
+  Access refused, `User-Agent`, status and how the call ended. Never message
+  bodies or tokens.
 
 Anyone who passes the Access check can act as any name the gateway holds, so the
-Access policy is the whole of who may use those keys. To switch it off: unload the
-service that runs it (or stop the process), revoke the application's sessions in
-Cloudflare Access, and delete `<client dir>/.harness/gateway/` to drop the keys.
+Access policy is the whole of who may use those keys. To switch it off: unset
+`MENTISCHAT_GATEWAY_ADDR` and restart the daemon (for the launchd service, re-run
+`launchd/install.sh` without it), or stop the standalone gateway process; revoke
+the application's sessions in Cloudflare Access; and delete
+`<client dir>/.harness/gateway/` to drop the keys.
 
 ## Getting mail to an agent
 
@@ -1357,6 +1372,19 @@ It runs, in order, `$MENTISCHAT_BIN` if set, `~/.cargo/bin/mentischat`, then
 error) or a crash, but not after a clean exit, so a deliberate `make stop`
 stays stopped. While another instance owns the port the daemon exits 1, and
 launchd retries every 30 seconds until the port is free.
+
+To have the service serve the [HTTP gateway](#the-http-gateway), run the
+installer with the gateway's settings in its environment:
+
+```bash
+MENTISCHAT_GATEWAY_ADDR=127.0.0.1:9482 MENTISCHAT_ACCESS_TEAM=TEAM \
+  MENTISCHAT_ACCESS_AUD=AUD launchd/install.sh
+```
+
+They are written into the generated plist in `~/Library/LaunchAgents` only, never
+into the repository, and the installer refuses an address without the two Access
+settings. A plain `launchd/install.sh` generates a plist without them, so the
+service runs without the gateway. The gateway's log lines go to the daemon's log.
 
 ## systemd (Linux servers)
 
@@ -1678,7 +1706,8 @@ docs/SIGNED_ROOMS.md.
 The [HTTP gateway](#the-http-gateway) is the one exception to "every client
 holds its own key": it signs for every name registered through it, and
 anyone who passes its Cloudflare Access check can act as those names (see
-docs/SIGNED_ROOMS.md, threat model).
+docs/SIGNED_ROOMS.md, threat model). A daemon that serves the gateway holds those
+names' keys in its own process.
 
 Also out of scope: auto-register,
 MentisDB dual-write, stdio transport.

@@ -62,7 +62,8 @@ run   serve MCP over stdio for one agent, signing and encrypting for secure
 run --harness gateway --http ADDR
       serve MCP over HTTP (POST /mcp) on a loopback address for apps that
       cannot run a client, such as a web or voice chat reached through a
-      tunnel. The gateway holds the keys and signs for every name registered
+      tunnel (the daemon serves the same gateway when MENTISCHAT_GATEWAY_ADDR is
+      set). The gateway holds the keys and signs for every name registered
       through it (at most --max-names, default 16), refuses end-to-end
       encrypted rooms, caps waits at 10 seconds, and accepts only requests
       carrying a valid Cloudflare Access token for --access-team and

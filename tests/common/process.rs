@@ -201,13 +201,20 @@ fn try_http_with(
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
-    write!(
+    let sent = write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    );
+    // A server that refuses a request before reading its body may reset the
+    // connection after it has answered; the answer is still the result.
+    let mut bytes = Vec::new();
+    let read = stream.read_to_end(&mut bytes);
+    if bytes.is_empty() {
+        sent?;
+        read?;
+    }
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
     let malformed = || std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed reply");
     let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(malformed)?;
     let status = head

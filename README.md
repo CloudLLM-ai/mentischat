@@ -1269,11 +1269,14 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   otherwise).
 - **In the daemon.** The daemon checks the gateway's settings at start and exits
   with status 2 when the address is not a loopback `HOST:PORT` or an Access
-  setting is missing or invalid. A gateway address that is already in use is
-  logged (`the gateway is not serving`) and the daemon serves local agents
-  without the gateway. The gateway reaches the daemon over loopback like any
-  client, keeps its keys in `<client dir>/.harness/gateway/`, and stops with the
-  daemon. The keys of its names are loaded in the daemon's process. A call in
+  setting is missing or invalid. A supervisor runs the gateway: one that cannot
+  bind its address (already in use, say), or that ends or panics, is logged once
+  (`the gateway is not serving; it will retry`) and started again after a wait
+  that doubles from 1 second to 30 with jitter and starts over once the gateway
+  has served for five minutes. Local agents are served throughout. The gateway
+  reaches the daemon over loopback like any client and keeps its keys in
+  `<client dir>/.harness/gateway/`. The daemon closes the gateway's
+  port before it exits, waiting at most ten seconds. The keys of its names are loaded in the daemon's process. A call in
   flight when the daemon stops is cut. Mail a `check_inbox` has pulled and
   acknowledged but not yet returned, and a page held for a caller that hung up,
   is not returned after the restart; mail not yet acknowledged goes back to the

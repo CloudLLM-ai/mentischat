@@ -362,3 +362,18 @@ fn restart_validation_refuses_a_gateway_this_build_cannot_serve() {
         Err(ConfigError::InvalidRestartConfig(m)) if m.contains("needs the client")
     ));
 }
+
+/// Each variable has a description of its own, and the gateway's say what the
+/// variable is for.
+#[test]
+fn every_variable_has_its_own_description() {
+    let all: Vec<&str> = EnvKey::ALL.iter().map(|k| k.description()).collect();
+    assert!(all.iter().all(|d| !d.is_empty()));
+    let mut unique = all.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), all.len(), "{all:?}");
+    assert!(EnvKey::GatewayAddr.description().contains("loopback"));
+    assert!(EnvKey::AccessTeam.description().contains("Access"));
+    assert!(EnvKey::AccessAud.description().contains("Access"));
+}

@@ -73,6 +73,23 @@ fn both_access_settings_are_needed() {
 }
 
 #[test]
+fn a_team_name_may_hold_lower_case_letters_digits_and_hyphens() {
+    for team in ["a", "team1", "1", "a-b", "-", "team-1-x", &"a".repeat(63)] {
+        assert!(
+            make(LISTEN, some(team), some("abc123")).is_ok(),
+            "{team} is a team name"
+        );
+    }
+    for team in ["Team", "a_b", "a b", "a1.b"] {
+        assert_eq!(
+            make(LISTEN, some(team), some("abc123")).unwrap_err(),
+            GatewayConfigError::BadTeam,
+            "{team}"
+        );
+    }
+}
+
+#[test]
 fn the_access_settings_must_be_valid() {
     for team in ["", "Has.Dots", "evil.example/", &"a".repeat(64)] {
         let refused = make(LISTEN, some(team), some("abc123")).unwrap_err();

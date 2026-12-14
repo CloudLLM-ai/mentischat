@@ -80,6 +80,14 @@ pub const LISTEN_PORT_VAR: &str = "MENTISCHAT_LISTEN_PORT";
 /// the loopback `HOST:PORT` to listen on. Unset, there is no gateway.
 pub const GATEWAY_ADDR_VAR: &str = "MENTISCHAT_GATEWAY_ADDR";
 
+/// The environment variable holding the Cloudflare Access team name that
+/// guards the HTTP gateway.
+pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";
+
+/// The environment variable holding the AUD tag of the Access app that guards
+/// the HTTP gateway.
+pub const ACCESS_AUD_VAR: &str = "MENTISCHAT_ACCESS_AUD";
+
 /// Why [`listen_addr`] refused the value of [`LISTEN_PORT_VAR`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenPortError(pub String);

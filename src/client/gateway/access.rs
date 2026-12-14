@@ -68,8 +68,9 @@ impl AccessConfig {
     ///
     /// # Errors
     ///
-    /// [`GatewayConfigError`] when `team` is not a team name (1 to 63
-    /// lower-case letters, digits and `-`) or `audience` is empty.
+    /// [`GatewayConfigError::BadTeam`] when `team` is not a team name (1 to
+    /// 63 lower-case letters, digits and `-`), and
+    /// [`GatewayConfigError::EmptyAudience`] when `audience` is empty.
     pub fn validate(&self) -> Result<(), GatewayConfigError> {
         let valid_team = !self.team.is_empty()
             && self.team.len() <= 63
@@ -78,15 +79,10 @@ impl AccessConfig {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         if !valid_team {
-            return Err(GatewayConfigError(
-                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'"
-                    .to_string(),
-            ));
+            return Err(GatewayConfigError::BadTeam);
         }
         if self.audience.trim().is_empty() {
-            return Err(GatewayConfigError(
-                "the Access audience (AUD tag) is empty".to_string(),
-            ));
+            return Err(GatewayConfigError::EmptyAudience);
         }
         Ok(())
     }

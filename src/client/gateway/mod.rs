@@ -81,12 +81,38 @@ pub struct GatewayConfig {
 }
 
 /// Why the gateway's settings were refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayConfigError(pub String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayConfigError {
+    /// The listen address is not a loopback address.
+    NotLoopback,
+    /// [`crate::GATEWAY_ADDR_VAR`] is not `HOST:PORT`.
+    AddrNotHostPort,
+    /// The Access team or the AUD tag is not set.
+    AccessMissing,
+    /// The Access team is not a Cloudflare team name.
+    BadTeam,
+    /// The Access AUD tag is empty.
+    EmptyAudience,
+}
 
 impl std::fmt::Display for GatewayConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::NotLoopback => f.write_str(
+                "the gateway address must be a loopback address: the gateway is reached through a tunnel, never directly",
+            ),
+            Self::AddrNotHostPort => write!(f, "{} must be HOST:PORT", crate::GATEWAY_ADDR_VAR),
+            Self::AccessMissing => write!(
+                f,
+                "the gateway needs the Access team and AUD tag ({} and {}, or --access-team and --access-aud): it has no unguarded mode",
+                crate::ACCESS_TEAM_VAR,
+                crate::ACCESS_AUD_VAR
+            ),
+            Self::BadTeam => f.write_str(
+                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'",
+            ),
+            Self::EmptyAudience => f.write_str("the Access audience (AUD tag) is empty"),
+        }
     }
 }
 
@@ -98,10 +124,7 @@ fn require_loopback(listen: SocketAddr) -> Result<(), GatewayConfigError> {
     if listen.ip().is_loopback() {
         Ok(())
     } else {
-        Err(GatewayConfigError(
-            "the gateway address must be a loopback address: the gateway is reached through a tunnel, never directly"
-                .to_string(),
-        ))
+        Err(GatewayConfigError::NotLoopback)
     }
 }
 
@@ -145,9 +168,7 @@ impl GatewayConfig {
     ) -> Result<Self, GatewayConfigError> {
         require_loopback(listen)?;
         let (Some(team), Some(audience)) = (team, audience) else {
-            return Err(GatewayConfigError(
-                format!("the gateway needs the Access team and AUD tag ({ACCESS_TEAM_VAR} and {ACCESS_AUD_VAR}, or --access-team and --access-aud): it has no unguarded mode"),
-            ));
+            return Err(GatewayConfigError::AccessMissing);
         };
         let access = AccessConfig {
             team,
@@ -162,23 +183,16 @@ impl GatewayConfig {
             rate_limit,
         })
     }
-}
 
-/// The environment variable holding the Access team name.
-pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";
-
-/// The environment variable holding the Access app's AUD tag.
-pub const ACCESS_AUD_VAR: &str = "MENTISCHAT_ACCESS_AUD";
-
-impl GatewayConfig {
     /// The daemon's gateway settings from `var`: [`crate::GATEWAY_ADDR_VAR`]
-    /// (`HOST:PORT`, unset or empty means no gateway), [`ACCESS_TEAM_VAR`]
-    /// and [`ACCESS_AUD_VAR`], with the default name and rate limits.
+    /// (`HOST:PORT`, unset or empty means no gateway),
+    /// [`crate::ACCESS_TEAM_VAR`] and [`crate::ACCESS_AUD_VAR`], with the
+    /// default name and rate limits.
     ///
     /// # Errors
     ///
-    /// [`GatewayConfigError`] for an address that is not `HOST:PORT`, and
-    /// whatever [`GatewayConfig::new`] refuses.
+    /// [`GatewayConfigError::AddrNotHostPort`] for an address that is not
+    /// `HOST:PORT`, and whatever [`GatewayConfig::new`] refuses.
     ///
     /// # Examples
     ///
@@ -201,13 +215,13 @@ impl GatewayConfig {
         let Some(raw) = get(crate::GATEWAY_ADDR_VAR) else {
             return Ok(None);
         };
-        let listen = raw.parse().map_err(|_| {
-            GatewayConfigError(format!("{} must be HOST:PORT", crate::GATEWAY_ADDR_VAR))
-        })?;
+        let listen = raw
+            .parse()
+            .map_err(|_| GatewayConfigError::AddrNotHostPort)?;
         Self::new(
             listen,
-            get(ACCESS_TEAM_VAR),
-            get(ACCESS_AUD_VAR),
+            get(crate::ACCESS_TEAM_VAR),
+            get(crate::ACCESS_AUD_VAR),
             DEFAULT_MAX_NAMES,
             DEFAULT_RATE_LIMIT,
         )

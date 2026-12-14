@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 
 use mentischat::client::gateway::{
-    AccessConfig, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT,
+    AccessConfig, GatewayConfig, GatewayConfigError, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT,
 };
 
 const LISTEN: &str = "127.0.0.1:9482";
@@ -22,7 +22,7 @@ fn make(
     listen: &str,
     team: Option<String>,
     audience: Option<String>,
-) -> Result<GatewayConfig, String> {
+) -> Result<GatewayConfig, GatewayConfigError> {
     GatewayConfig::new(
         addr(listen),
         team,
@@ -30,7 +30,6 @@ fn make(
         DEFAULT_MAX_NAMES,
         DEFAULT_RATE_LIMIT,
     )
-    .map_err(|e| e.to_string())
 }
 
 #[test]
@@ -57,7 +56,7 @@ fn valid_settings_make_the_configuration() {
 fn only_a_loopback_address_is_accepted() {
     for listen in ["0.0.0.0:9482", "192.168.1.5:9482", "[::]:9482"] {
         let refused = make(listen, some("aseryx"), some("abc123")).unwrap_err();
-        assert!(refused.contains("loopback"), "{listen}: {refused}");
+        assert_eq!(refused, GatewayConfigError::NotLoopback, "{listen}");
     }
 }
 
@@ -65,9 +64,10 @@ fn only_a_loopback_address_is_accepted() {
 fn both_access_settings_are_needed() {
     for (team, audience) in [(None, None), (some("aseryx"), None), (None, some("abc123"))] {
         let refused = make(LISTEN, team.clone(), audience.clone()).unwrap_err();
-        assert!(
-            refused.contains("MENTISCHAT_ACCESS_TEAM") && refused.contains("--access-aud"),
-            "{team:?} {audience:?}: {refused}"
+        assert_eq!(
+            refused,
+            GatewayConfigError::AccessMissing,
+            "{team:?} {audience:?}"
         );
     }
 }
@@ -76,11 +76,11 @@ fn both_access_settings_are_needed() {
 fn the_access_settings_must_be_valid() {
     for team in ["", "Has.Dots", "evil.example/", &"a".repeat(64)] {
         let refused = make(LISTEN, some(team), some("abc123")).unwrap_err();
-        assert!(refused.contains("team name"), "{team}: {refused}");
+        assert_eq!(refused, GatewayConfigError::BadTeam, "{team}");
     }
     for audience in ["", "   "] {
         let refused = make(LISTEN, some("aseryx"), some(audience)).unwrap_err();
-        assert!(refused.contains("AUD tag"), "{audience:?}: {refused}");
+        assert_eq!(refused, GatewayConfigError::EmptyAudience, "{audience:?}");
     }
 }
 
@@ -119,17 +119,32 @@ fn the_environment_makes_the_same_configuration_as_new() {
 }
 
 #[test]
-fn bad_environment_settings_are_refused_with_their_own_message() {
-    let refused =
-        |pairs: &[(&str, &str)]| GatewayConfig::from_env(env(pairs)).unwrap_err().to_string();
-    assert!(refused(&[("MENTISCHAT_GATEWAY_ADDR", "9482"), TEAM, AUD]).contains("HOST:PORT"));
-    assert!(
-        refused(&[("MENTISCHAT_GATEWAY_ADDR", "0.0.0.0:9482"), TEAM, AUD]).contains("loopback")
+fn bad_environment_settings_are_refused_with_their_own_error() {
+    let refused = |pairs: &[(&str, &str)]| GatewayConfig::from_env(env(pairs)).unwrap_err();
+    assert_eq!(
+        refused(&[("MENTISCHAT_GATEWAY_ADDR", "9482"), TEAM, AUD]),
+        GatewayConfigError::AddrNotHostPort
     );
-    assert!(refused(&[ADDR, AUD]).contains("MENTISCHAT_ACCESS_TEAM"));
-    assert!(refused(&[ADDR, TEAM]).contains("MENTISCHAT_ACCESS_AUD"));
+    assert_eq!(
+        refused(&[("MENTISCHAT_GATEWAY_ADDR", "0.0.0.0:9482"), TEAM, AUD]),
+        GatewayConfigError::NotLoopback
+    );
+    assert_eq!(refused(&[ADDR, AUD]), GatewayConfigError::AccessMissing);
+    assert_eq!(refused(&[ADDR, TEAM]), GatewayConfigError::AccessMissing);
     // An empty variable counts as unset.
-    assert!(
-        refused(&[ADDR, ("MENTISCHAT_ACCESS_TEAM", ""), AUD]).contains("MENTISCHAT_ACCESS_TEAM")
+    assert_eq!(
+        refused(&[ADDR, ("MENTISCHAT_ACCESS_TEAM", ""), AUD]),
+        GatewayConfigError::AccessMissing
     );
+}
+
+#[test]
+fn each_error_names_what_to_change() {
+    let text = |e: GatewayConfigError| e.to_string();
+    assert!(text(GatewayConfigError::NotLoopback).contains("loopback"));
+    assert!(text(GatewayConfigError::AddrNotHostPort).contains("MENTISCHAT_GATEWAY_ADDR"));
+    let missing = text(GatewayConfigError::AccessMissing);
+    assert!(missing.contains("MENTISCHAT_ACCESS_TEAM") && missing.contains("--access-aud"));
+    assert!(text(GatewayConfigError::BadTeam).contains("team name"));
+    assert!(text(GatewayConfigError::EmptyAudience).contains("AUD tag"));
 }

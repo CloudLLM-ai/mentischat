@@ -3545,7 +3545,7 @@ async fn the_gateway_tile_follows_the_supervisor_state() {
                 "bind 127.0.0.1:9482: Address already in use",
                 SystemTime::now() + Duration::from_secs(20),
             ),
-            "Address already in use",
+            "bind 127.0.0.1:9482: Address already in",
         ),
     ] {
         cfg.gateway().publish(state);

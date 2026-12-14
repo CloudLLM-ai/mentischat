@@ -35,6 +35,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
 use serde::Deserialize;
 
+use super::GatewayConfigError;
 use crate::client::ClientError;
 
 /// How long one certificates fetch may take.
@@ -60,6 +61,35 @@ pub struct AccessConfig {
     /// `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`; tests pass
     /// a local server.
     pub certs_url: Option<reqwest::Url>,
+}
+
+impl AccessConfig {
+    /// Check the settings without building a verifier.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError`] when `team` is not a team name (1 to 63
+    /// lower-case letters, digits and `-`) or `audience` is empty.
+    pub fn validate(&self) -> Result<(), GatewayConfigError> {
+        let valid_team = !self.team.is_empty()
+            && self.team.len() <= 63
+            && self
+                .team
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid_team {
+            return Err(GatewayConfigError(
+                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'"
+                    .to_string(),
+            ));
+        }
+        if self.audience.trim().is_empty() {
+            return Err(GatewayConfigError(
+                "the Access audience (AUD tag) is empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Why a token was refused.
@@ -206,27 +236,14 @@ impl Access {
     /// assert!(Access::new(config("evil.example/")).is_err());
     /// ```
     pub fn new(config: AccessConfig) -> Result<Self, ClientError> {
+        config
+            .validate()
+            .map_err(|e| ClientError::Usage(e.to_string()))?;
         let AccessConfig {
             team,
             audience,
             certs_url,
         } = config;
-        let valid_team = !team.is_empty()
-            && team.len() <= 63
-            && team
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid_team {
-            return Err(ClientError::Usage(
-                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'"
-                    .to_string(),
-            ));
-        }
-        if audience.trim().is_empty() {
-            return Err(ClientError::Usage(
-                "the Access audience (AUD tag) is empty".to_string(),
-            ));
-        }
         let issuer = format!("https://{team}.cloudflareaccess.com");
         let certs_url = match certs_url {
             Some(url) => url,

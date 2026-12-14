@@ -80,6 +80,91 @@ pub struct GatewayConfig {
     pub rate_limit: u32,
 }
 
+/// Why the gateway's settings were refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfigError(pub String);
+
+impl std::fmt::Display for GatewayConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GatewayConfigError {}
+
+/// Refuse a listen address that is not loopback: the gateway is reached
+/// through a tunnel, never directly.
+fn require_loopback(listen: SocketAddr) -> Result<(), GatewayConfigError> {
+    if listen.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(GatewayConfigError(
+            "the gateway address must be a loopback address: the gateway is reached through a tunnel, never directly"
+                .to_string(),
+        ))
+    }
+}
+
+impl GatewayConfig {
+    /// The settings for a gateway on `listen`, guarded by the Access app
+    /// `team` and `audience` name. Every start path builds its settings here.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError`] for an address that is not loopback, a missing
+    /// Access team or audience (the gateway has no unguarded mode), or an
+    /// Access team or audience that is not valid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::client::gateway::{GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT};
+    ///
+    /// let listen = "127.0.0.1:9482".parse().unwrap();
+    /// let team = Some("aseryx".to_string());
+    /// let audience = Some("aud-tag".to_string());
+    /// let config = GatewayConfig::new(
+    ///     listen,
+    ///     team.clone(),
+    ///     audience.clone(),
+    ///     DEFAULT_MAX_NAMES,
+    ///     DEFAULT_RATE_LIMIT,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(config.listen, listen);
+    /// let open = "0.0.0.0:9482".parse().unwrap();
+    /// assert!(GatewayConfig::new(open, team, audience, 16, 300).is_err());
+    /// assert!(GatewayConfig::new(listen, None, None, 16, 300).is_err());
+    /// ```
+    pub fn new(
+        listen: SocketAddr,
+        team: Option<String>,
+        audience: Option<String>,
+        max_names: usize,
+        rate_limit: u32,
+    ) -> Result<Self, GatewayConfigError> {
+        require_loopback(listen)?;
+        let (Some(team), Some(audience)) = (team, audience) else {
+            return Err(GatewayConfigError(
+                "the gateway needs the Access team and AUD tag (MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD, or --access-team and --access-aud): it has no unguarded mode"
+                    .to_string(),
+            ));
+        };
+        let access = AccessConfig {
+            team,
+            audience,
+            certs_url: None,
+        };
+        access.validate()?;
+        Ok(Self {
+            listen,
+            access,
+            max_names,
+            rate_limit,
+        })
+    }
+}
+
 /// The longest the gateway waits for a request's body once its headers have
 /// passed the Access check. A caller that stalls gets `408` and the
 /// connection is closed. (Slow *headers* are the tunnel's to refuse:
@@ -135,12 +220,7 @@ pub async fn bind(
     policy: UpdatePolicy,
     config: GatewayConfig,
 ) -> Result<BoundGateway, ClientError> {
-    if !config.listen.ip().is_loopback() {
-        return Err(ClientError::Usage(
-            "--http must be a loopback address: the gateway is reached through a tunnel, never directly"
-                .to_string(),
-        ));
-    }
+    require_loopback(config.listen).map_err(|e| ClientError::Usage(e.to_string()))?;
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| ClientError::Transport(format!("bind {}: {e}", config.listen)))?;

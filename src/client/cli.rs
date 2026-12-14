@@ -17,9 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
-use super::gateway::{
-    self, AccessConfig, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS,
-};
+use super::gateway::{self, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -342,14 +340,7 @@ pub fn parse_with(
                 update.interval = std::time::Duration::from_secs(minutes.saturating_mul(60));
             }
             "--http" => {
-                let parsed: SocketAddr =
-                    value.parse().map_err(|_| err("--http is not HOST:PORT"))?;
-                if !parsed.ip().is_loopback() {
-                    return Err(err(
-                        "--http must be a loopback address: the gateway is reached through a tunnel",
-                    ));
-                }
-                http = Some(parsed);
+                http = Some(value.parse().map_err(|_| err("--http is not HOST:PORT"))?);
             }
             "--access-team" => access_team = Some(value.clone()),
             "--access-aud" => access_aud = Some(value.clone()),
@@ -400,24 +391,14 @@ pub fn parse_with(
                     "--http serves the gateway: pass --harness gateway only",
                 ));
             }
-            let (Some(team), Some(audience)) = (access_team, access_aud) else {
-                return Err(err(
-                    "--http needs --access-team and --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD): the gateway has no unguarded mode",
-                ));
-            };
+            let listen = http.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+            let gateway =
+                GatewayConfig::new(listen, access_team, access_aud, max_names, rate_limit)
+                    .map_err(|e| err(&e.to_string()))?;
             Ok(Command::RunHttp {
                 endpoint,
                 update,
-                gateway: GatewayConfig {
-                    listen: http.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
-                    access: AccessConfig {
-                        team,
-                        audience,
-                        certs_url: None,
-                    },
-                    max_names,
-                    rate_limit,
-                },
+                gateway,
             })
         }
         (["run"], agent) => Ok(Command::Run {

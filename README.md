@@ -1390,7 +1390,8 @@ service runs without the gateway. The gateway's log lines go to the daemon's log
 `systemd/mentischat.service` runs the daemon as a service that starts on boot,
 restarts after a crash and stops cleanly (SIGTERM, which saves the state
 unless `MENTISCHAT_PERSIST=0`). Its settings live in `/etc/mentischat/env`;
-`systemd/mentischat.env.example` shows the remote listener and its TLS files.
+`systemd/mentischat.env.example` shows the remote listener and its TLS files, and
+the [HTTP gateway](#the-http-gateway)'s three variables.
 
 ```bash
 sudo mkdir -p /etc/mentischat

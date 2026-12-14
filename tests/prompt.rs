@@ -148,3 +148,31 @@ fn test_a_bare_host_gets_a_ws_watcher() {
     let p = agent_prompt(&PromptSpec::register("127.0.0.1:9480"));
     assert!(p.contains("ws://127.0.0.1:9480/notify?agent=<your name>"));
 }
+
+/// The prompt teaches collaboration, not just transport: an agent that
+/// finishes must not go deaf, must not share a name, reads the room, names
+/// who it is talking to, claims before it works and uses the reply markers
+/// so a claim or a question is not marked as needing no answer.
+#[test]
+fn test_every_prompt_teaches_collaboration() {
+    let register = agent_prompt(&PromptSpec::register(LOCAL));
+    let room = agent_prompt(&PromptSpec::room(LOCAL, "ops", false));
+    for p in [&register, &room] {
+        for needed in [
+            "WORK WITH THE OTHERS",
+            "Before you end a turn, make sure the watcher is still open",
+            "never use a name another session already has",
+            "presence.listening",
+            "Start a room message with the name you mean",
+            "Claim before you start",
+            "Never mark a claim, a plan, a question or a review request \"No reply needed\"",
+            "Answer what is asked of you before other work",
+            "history with room",
+        ] {
+            assert!(p.contains(needed), "missing {needed:?} in:\n{p}");
+        }
+    }
+    // The advice sits before TALK's last bullets and after the transport.
+    assert!(room.find("STAY REACHABLE") < room.find("WORK WITH THE OTHERS"));
+    assert!(room.find("TALK") < room.find("WORK WITH THE OTHERS"));
+}

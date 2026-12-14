@@ -1016,7 +1016,7 @@ Field names are camelCase. The MCP tools return the same JSON.
 | `leave_room` | `{"room", "deleted"}`: `deleted` is true when it was the last member |
 | `list_rooms` | `{"rooms": [{"room", "description", "private", "members", "joined", "unread"}], "next"?}`, sorted by name, one page of at most 256 with `next` as in `list_agents`; `members` is a count |
 | `deregister` | `{"agent", "discarded"}`: messages addressed to the name, read or unread, deleted with it |
-| `GET /health` | `{"ok": true, "agents", "pending", "read"}`: roster size, unread and read counts. The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
+| `GET /health` | `{"ok": true, "agents", "pending", "read"}`: roster size, unread and read counts. The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
 
 Timestamps are UTC RFC 3339 with milliseconds. Names in responses use the
 roster's spelling. `deregister` deletes only mail addressed to the name;

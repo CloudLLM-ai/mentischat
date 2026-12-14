@@ -352,6 +352,34 @@ To add a journey, write the function, add its row to the matrix and its cells
 to the `cells!` list, and name the cells under the promise it guards in
 `docs/INVARIANTS.md`.
 
+## Mutation testing
+
+`.cargo/mutants.toml`, `.cargo/mutants-all.toml`.
+
+[cargo-mutants](https://mutants.rs) (`cargo install cargo-mutants`) changes one
+expression at a time and runs the tests; a mutant the tests do not fail on is a
+behaviour nothing checks. It is run by hand, not by CI.
+
+```bash
+cargo mutants -j 2                                                  # notify.rs and delivery.rs
+cargo mutants --config .cargo/mutants-all.toml -j 2 -f src/FILE.rs  # any other file
+```
+
+The default configuration examines `src/bus/notify.rs` (the `/notify` digest
+and sessions) and `src/bus/delivery.rs` (history) and runs only the test
+targets that exercise them: about 30 seconds a mutant instead of the 2 minutes
+the whole suite takes, and about 15 minutes for the two files with two jobs.
+`.cargo/mutants-all.toml` runs every test, for any other file. Both build with
+`[profile.mutants]`, a test profile without debug information, which makes the
+build directory a third smaller (1.5 GB instead of 2.4 GB) for each parallel
+job.
+
+A surviving mutant is either a missing test or an equivalent change. The one
+survivor in the two default files is `delivery.rs`'s `rows.len() < want` read as
+`<=`: the loop is allowed one more row, but `page_from_newest` takes at most
+`MAX_BATCH` rows and `next` is set whenever more than that are left, so the extra
+row changes nothing the caller sees.
+
 ## Adopting this in another crate
 
 To copy the pipeline to `cloudllm-dht` or `mentisdb`:

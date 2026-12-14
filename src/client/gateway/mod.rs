@@ -285,10 +285,12 @@ pub async fn bind(
         failures: Limiter::new(config.rate_limit),
         started: Instant::now(),
     };
-    Ok(BoundGateway {
+    let bound = BoundGateway {
         gateway: Arc::new(gateway),
         listener,
-    })
+    };
+    tracing::info!(addr = %bound.addr()?, "gateway listening at /mcp");
+    Ok(bound)
 }
 
 impl BoundGateway {
@@ -342,9 +344,7 @@ pub async fn serve_http(
     policy: UpdatePolicy,
     config: GatewayConfig,
 ) -> Result<(), ClientError> {
-    let bound = bind(client_dir, daemon, policy, config).await?;
-    tracing::info!(addr = %bound.addr()?, "serving the gateway at /mcp");
-    bound.run().await
+    bind(client_dir, daemon, policy, config).await?.run().await
 }
 
 async fn shutdown_signal() {

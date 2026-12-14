@@ -26,6 +26,9 @@ pub fn command(data_dir: &Path) -> Command {
         "MENTISCHAT_NAME_HOLD",
         "MENTISCHAT_OBSERVE",
         "MENTISCHAT_UNSIGNED",
+        "MENTISCHAT_GATEWAY_ADDR",
+        "MENTISCHAT_ACCESS_TEAM",
+        "MENTISCHAT_ACCESS_AUD",
     ] {
         cmd.env_remove(var);
     }
@@ -166,12 +169,41 @@ pub fn try_http(
     path: &str,
     body: Option<&str>,
 ) -> std::io::Result<(u16, String)> {
+    try_http_with(addr, method, path, &[], body)
+}
+
+/// [`http`] with extra request headers.
+///
+/// # Panics
+///
+/// On any I/O failure.
+pub fn http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    try_http_with(addr, method, path, headers, body).expect("the daemon answers")
+}
+
+fn try_http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(STARTUP))?;
     let body = body.unwrap_or("");
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     let mut raw = String::new();

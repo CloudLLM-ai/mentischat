@@ -771,19 +771,22 @@ fn try_plain(addr: SocketAddr) -> std::io::Result<(u16, String)> {
     common::process::try_http(addr, "GET", "/health", None)
 }
 
+/// Run the daemon with `envs` until it exits by itself, and check its exit
+/// code and that its stderr says `needle`.
+fn refused(envs: &[(&str, &str)], code: i32, needle: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let (got, stderr) = run_to_exit(cmd);
+    assert_eq!(got, Some(code), "{envs:?}: {stderr}");
+    assert!(stderr.contains(needle), "{envs:?}: {stderr}");
+}
+
 /// The remote settings that cannot work stop the daemon before it serves.
 #[test]
 fn test_bad_remote_configuration_exits_before_serving() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let refused = |envs: &[(&str, &str)], code: i32, needle: &str| {
-        let mut cmd = command(dir.path());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let (got, stderr) = run_to_exit(cmd);
-        assert_eq!(got, Some(code), "{envs:?}: {stderr}");
-        assert!(stderr.contains(needle), "{envs:?}: {stderr}");
-    };
     // A remote dashboard with no remote listener to put it on.
     refused(
         &[("MENTISCHAT_REMOTE_DASHBOARD", "1")],
@@ -1230,4 +1233,124 @@ fn test_client_key_rotate_abandons_a_refused_rotation_and_finishes_an_interrupte
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("finished an interrupted rotation"), "{out}");
     assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// The gateway's address from the daemon's startup log.
+#[cfg(feature = "e2e")]
+fn gateway_addr(log: &[String]) -> SocketAddr {
+    let line = log
+        .iter()
+        .find(|l| l.contains("gateway listening"))
+        .unwrap_or_else(|| panic!("no gateway line in {log:?}"));
+    line.split("addr=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse().ok())
+        .unwrap_or_else(|| panic!("no address in {line}"))
+}
+
+/// The gateway settings as a daemon's environment: `addr` and a made-up
+/// Access app, with the client folder inside `dir`.
+#[cfg(feature = "e2e")]
+fn gateway_command(dir: &Path, addr: &str) -> Command {
+    let mut cmd = command(dir);
+    cmd.env("MENTISCHAT_GATEWAY_ADDR", addr)
+        .env("MENTISCHAT_ACCESS_TEAM", "aseryx")
+        .env("MENTISCHAT_ACCESS_AUD", "abc123")
+        .env("MENTISCHAT_CLIENT_DIR", dir.join("client"));
+    cmd
+}
+
+/// `MENTISCHAT_GATEWAY_ADDR` makes the daemon serve the HTTP gateway on a
+/// second listener, which wants an Access token and refuses browsers, while
+/// loopback is exactly as it was.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_is_served_beside_loopback() {
+    use common::process::http_with;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
+    let gateway = gateway_addr(&daemon.drain_log());
+    assert_ne!(gateway, daemon.addr);
+
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    assert_eq!(http(gateway, "POST", "/mcp", Some(ping)).0, 401);
+    let browser = [("Origin", "https://evil.example")];
+    assert_eq!(
+        http_with(gateway, "POST", "/mcp", &browser, Some(ping)).0,
+        403
+    );
+    assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// Without `MENTISCHAT_GATEWAY_ADDR` there is no gateway line, even with the
+/// Access settings present.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_no_gateway_without_its_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = gateway_command(dir.path(), "");
+    cmd.env("MENTISCHAT_GATEWAY_ADDR", "");
+    let mut daemon = Running::start(cmd);
+    let log = daemon.drain_log();
+    assert!(!log.iter().any(|l| l.contains("gateway")), "{log:?}");
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// Gateway settings that cannot work stop the daemon before it serves.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_bad_gateway_configuration_exits_before_serving() {
+    let team = ("MENTISCHAT_ACCESS_TEAM", "aseryx");
+    let aud = ("MENTISCHAT_ACCESS_AUD", "abc123");
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "0.0.0.0:9482"), team, aud],
+        2,
+        "loopback",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "9482"), team, aud],
+        2,
+        "HOST:PORT",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0"), aud],
+        2,
+        "MENTISCHAT_ACCESS_TEAM",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0"), team],
+        2,
+        "MENTISCHAT_ACCESS_AUD",
+    );
+}
+
+/// A gateway port that is taken is logged, and the daemon serves local agents
+/// without a gateway.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_a_busy_gateway_port_leaves_the_daemon_serving() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = Running::start(gateway_command(dir.path(), &addr));
+    let log = daemon.drain_log();
+    assert!(
+        log.iter().any(|l| l.contains("the gateway is not serving")),
+        "{log:?}"
+    );
+    assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// A build without the client cannot serve a gateway, and says so.
+#[cfg(not(feature = "e2e"))]
+#[test]
+fn test_a_build_without_the_client_refuses_a_gateway() {
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0")],
+        2,
+        "needs the client",
+    );
 }

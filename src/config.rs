@@ -105,6 +105,8 @@ pub enum ValueKind {
     Path,
     /// Valid MentisChat agent name.
     AgentName,
+    /// Free text.
+    Text,
     /// Sensitive value masked in UI and logs.
     Secret,
 }
@@ -131,6 +133,7 @@ impl fmt::Display for ValueKind {
             Self::SocketAddr => "socket_addr",
             Self::Path => "path",
             Self::AgentName => "agent_name",
+            Self::Text => "text",
             Self::Secret => "secret",
         })
     }
@@ -148,6 +151,7 @@ impl FromStr for ValueKind {
             "socket_addr" => Ok(Self::SocketAddr),
             "path" => Ok(Self::Path),
             "agent_name" => Ok(Self::AgentName),
+            "text" => Ok(Self::Text),
             "secret" => Ok(Self::Secret),
             other => Err(ParseValueKindError(other.to_owned())),
         }
@@ -216,6 +220,15 @@ pub enum EnvKey {
     /// Also serve the web dashboard on the remote listener (`0` or `1`).
     #[serde(rename = "MENTISCHAT_REMOTE_DASHBOARD")]
     RemoteDashboard,
+    /// HTTP gateway bind address (`HOST:PORT`, loopback only).
+    #[serde(rename = "MENTISCHAT_GATEWAY_ADDR")]
+    GatewayAddr,
+    /// Cloudflare Access team name that guards the HTTP gateway.
+    #[serde(rename = "MENTISCHAT_ACCESS_TEAM")]
+    AccessTeam,
+    /// AUD tag of the Cloudflare Access app that guards the HTTP gateway.
+    #[serde(rename = "MENTISCHAT_ACCESS_AUD")]
+    AccessAud,
 }
 
 /// Error returned when parsing an [`EnvKey`] from a string fails.
@@ -250,6 +263,9 @@ impl EnvKey {
         Self::TlsKey,
         Self::RemotePlaintext,
         Self::RemoteDashboard,
+        Self::GatewayAddr,
+        Self::AccessTeam,
+        Self::AccessAud,
     ];
 
     /// The exact environment variable name.
@@ -271,6 +287,9 @@ impl EnvKey {
             Self::TlsKey => "MENTISCHAT_TLS_KEY",
             Self::RemotePlaintext => "MENTISCHAT_REMOTE_PLAINTEXT",
             Self::RemoteDashboard => "MENTISCHAT_REMOTE_DASHBOARD",
+            Self::GatewayAddr => crate::GATEWAY_ADDR_VAR,
+            Self::AccessTeam => crate::ACCESS_TEAM_VAR,
+            Self::AccessAud => crate::ACCESS_AUD_VAR,
         }
     }
 
@@ -290,7 +309,10 @@ impl EnvKey {
             | Self::TlsCert
             | Self::TlsKey
             | Self::RemotePlaintext
-            | Self::RemoteDashboard => ApplyMode::Restart,
+            | Self::RemoteDashboard
+            | Self::GatewayAddr
+            | Self::AccessTeam
+            | Self::AccessAud => ApplyMode::Restart,
         }
     }
 
@@ -308,7 +330,8 @@ impl EnvKey {
             Self::Dir | Self::TlsCert | Self::TlsKey => ValueKind::Path,
             Self::Operator => ValueKind::AgentName,
             Self::DashboardPin => ValueKind::Secret,
-            Self::RemoteAddr => ValueKind::SocketAddr,
+            Self::RemoteAddr | Self::GatewayAddr => ValueKind::SocketAddr,
+            Self::AccessTeam | Self::AccessAud => ValueKind::Text,
         }
     }
 
@@ -331,6 +354,8 @@ impl EnvKey {
             Self::TlsKey => "(unset)",
             Self::RemotePlaintext => "0",
             Self::RemoteDashboard => "0",
+            Self::GatewayAddr => "(off)",
+            Self::AccessTeam | Self::AccessAud => "(unset)",
         }
     }
 
@@ -357,6 +382,9 @@ impl EnvKey {
             Self::TlsKey => "PEM private key for the remote listener",
             Self::RemotePlaintext => "Serve remote listener without TLS behind a proxy (0/1)",
             Self::RemoteDashboard => "Serve the web dashboard on the remote listener (0/1)",
+            Self::GatewayAddr => "HTTP gateway HOST:PORT for keyless apps (loopback only; needs both Access settings)",
+            Self::AccessTeam => "Cloudflare Access team name that guards the HTTP gateway",
+            Self::AccessAud => "AUD tag of the Cloudflare Access app that guards the HTTP gateway",
         }
     }
 
@@ -545,7 +573,9 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
             })?;
             Ok(Some(val))
         }
-        EnvKey::Dir | EnvKey::TlsCert | EnvKey::TlsKey => Ok(Some(val)),
+        EnvKey::Dir | EnvKey::TlsCert | EnvKey::TlsKey | EnvKey::AccessTeam | EnvKey::AccessAud => {
+            Ok(Some(val))
+        }
         EnvKey::Operator => {
             AgentName::parse(&val).map_err(|_| ConfigError::InvalidValue {
                 key,
@@ -568,6 +598,14 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
                 .map_err(|_| ConfigError::InvalidValue {
                     key,
                     message: "must be HOST:PORT (for example 0.0.0.0:9481)".into(),
+                })?;
+            Ok(Some(val))
+        }
+        EnvKey::GatewayAddr => {
+            val.parse::<SocketAddr>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    key,
+                    message: "must be HOST:PORT (for example 127.0.0.1:9482)".into(),
                 })?;
             Ok(Some(val))
         }
@@ -848,8 +886,9 @@ impl RuntimeConfig {
     ///
     /// [`ConfigError::InvalidRestartConfig`] when a combination of settings
     /// would be refused at boot (for example `MENTISCHAT_REMOTE_ADDR` without
-    /// TLS or `MENTISCHAT_REMOTE_PLAINTEXT=1`, or remote dashboard without a
-    /// 12+ character PIN).
+    /// TLS or `MENTISCHAT_REMOTE_PLAINTEXT=1`, remote dashboard without a
+    /// 12+ character PIN, or `MENTISCHAT_GATEWAY_ADDR` without both Access
+    /// settings).
     pub fn validate_for_restart(&self) -> Result<(), ConfigError> {
         let snapshot: BTreeMap<EnvKey, Option<String>> = self.inner.read().current.clone();
         let lookup = |name: &str| {
@@ -866,6 +905,15 @@ impl RuntimeConfig {
         if remote.is_some() && unsigned {
             return Err(ConfigError::InvalidRestartConfig(
                 "MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1".into(),
+            ));
+        }
+        #[cfg(feature = "e2e")]
+        crate::client::gateway::GatewayConfig::from_env(lookup)
+            .map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
+        #[cfg(not(feature = "e2e"))]
+        if lookup(crate::GATEWAY_ADDR_VAR).is_some() {
+            return Err(ConfigError::InvalidRestartConfig(
+                crate::GATEWAY_NEEDS_CLIENT.into(),
             ));
         }
         DashboardConfig::from_env(lookup)

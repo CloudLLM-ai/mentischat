@@ -80,6 +80,11 @@ pub const LISTEN_PORT_VAR: &str = "MENTISCHAT_LISTEN_PORT";
 /// the loopback `HOST:PORT` to listen on. Unset, there is no gateway.
 pub const GATEWAY_ADDR_VAR: &str = "MENTISCHAT_GATEWAY_ADDR";
 
+/// Why a daemon built without the `e2e` feature cannot serve the HTTP gateway,
+/// which [`GATEWAY_ADDR_VAR`] asks for.
+#[cfg(not(feature = "e2e"))]
+pub const GATEWAY_NEEDS_CLIENT: &str = "MENTISCHAT_GATEWAY_ADDR needs the client, which this build lacks (compiled without the `e2e` feature)";
+
 /// The environment variable holding the Cloudflare Access team name that
 /// guards the HTTP gateway.
 pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";

@@ -33,6 +33,7 @@ fn enum_display_and_from_str_roundtrips() {
         ValueKind::SocketAddr,
         ValueKind::Path,
         ValueKind::AgentName,
+        ValueKind::Text,
         ValueKind::Secret,
     ] {
         let s = kind.to_string();
@@ -275,4 +276,89 @@ async fn validation_rejects_bad_values_and_incoherent_restart_configs() {
     tokio::time::timeout(Duration::from_millis(50), quit.notified())
         .await
         .expect("quit notified on immediate restart");
+}
+
+/// The HTTP gateway's variables are in the registry, restart-required, and
+/// staging them marks a restart pending.
+#[test]
+fn the_gateway_variables_are_listed_and_staged_for_restart() {
+    let names = [
+        "MENTISCHAT_GATEWAY_ADDR",
+        "MENTISCHAT_ACCESS_TEAM",
+        "MENTISCHAT_ACCESS_AUD",
+    ];
+    for name in names {
+        let key: EnvKey = name.parse().expect("a registered variable");
+        assert!(EnvKey::ALL.contains(&key), "{name}");
+        assert_eq!(key.apply_mode(), ApplyMode::Restart, "{name}");
+        assert!(!key.is_secret(), "{name}");
+    }
+    assert_eq!(EnvKey::GatewayAddr.value_kind(), ValueKind::SocketAddr);
+    assert_eq!(EnvKey::AccessTeam.value_kind(), ValueKind::Text);
+
+    let cfg = RuntimeConfig::from_env(|_| None, false);
+    assert!(cfg.set(EnvKey::GatewayAddr, Some("9482".into())).is_err());
+    let entry = cfg
+        .set(EnvKey::AccessTeam, Some("aseryx".into()))
+        .expect("a team name");
+    assert!(entry.pending_restart);
+    assert_eq!(entry.current.as_deref(), Some("aseryx"));
+    cfg.set(EnvKey::AccessAud, Some("abc123".into())).unwrap();
+    cfg.set(EnvKey::GatewayAddr, Some("127.0.0.1:9482".into()))
+        .unwrap();
+    let overrides = cfg.restart_env_overrides();
+    for (name, value) in [
+        ("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482"),
+        ("MENTISCHAT_ACCESS_TEAM", "aseryx"),
+        ("MENTISCHAT_ACCESS_AUD", "abc123"),
+    ] {
+        let found = overrides.iter().find(|(k, _)| *k == name).expect(name);
+        assert_eq!(found.1.as_deref(), Some(value), "{name}");
+    }
+}
+
+/// A gateway address without both Access settings, or on a non-loopback
+/// address, is refused before the restart: the daemon would exit 2 on boot.
+#[cfg(feature = "e2e")]
+#[test]
+fn restart_validation_refuses_gateway_settings_the_daemon_would_refuse() {
+    let cfg = RuntimeConfig::from_env(|_| None, false);
+    assert!(cfg.validate_for_restart().is_ok());
+
+    cfg.set(EnvKey::GatewayAddr, Some("127.0.0.1:9482".into()))
+        .unwrap();
+    assert!(matches!(
+        cfg.validate_for_restart(),
+        Err(ConfigError::InvalidRestartConfig(m)) if m.contains("Access")
+    ));
+    cfg.set(EnvKey::AccessTeam, Some("aseryx".into())).unwrap();
+    assert!(cfg.validate_for_restart().is_err());
+    cfg.set(EnvKey::AccessAud, Some("abc123".into())).unwrap();
+    assert!(cfg.validate_for_restart().is_ok());
+
+    cfg.set(EnvKey::GatewayAddr, Some("0.0.0.0:9482".into()))
+        .unwrap();
+    assert!(matches!(
+        cfg.validate_for_restart(),
+        Err(ConfigError::InvalidRestartConfig(m)) if m.contains("loopback")
+    ));
+    cfg.set(EnvKey::GatewayAddr, Some("127.0.0.1:9482".into()))
+        .unwrap();
+    cfg.set(EnvKey::AccessTeam, Some("Not A Team".into()))
+        .unwrap();
+    assert!(cfg.validate_for_restart().is_err());
+}
+
+/// A build without the client refuses a gateway address before the restart, as
+/// the daemon would at boot.
+#[cfg(not(feature = "e2e"))]
+#[test]
+fn restart_validation_refuses_a_gateway_this_build_cannot_serve() {
+    let cfg = RuntimeConfig::from_env(|_| None, false);
+    cfg.set(EnvKey::GatewayAddr, Some("127.0.0.1:9482".into()))
+        .unwrap();
+    assert!(matches!(
+        cfg.validate_for_restart(),
+        Err(ConfigError::InvalidRestartConfig(m)) if m.contains("needs the client")
+    ));
 }

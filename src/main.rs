@@ -229,10 +229,7 @@ async fn run_daemon() -> ExitCode {
         };
     #[cfg(not(feature = "e2e"))]
     if std::env::var(mentischat::GATEWAY_ADDR_VAR).is_ok_and(|v| !v.is_empty()) {
-        eprintln!(
-            "mentischat: {} needs the client, which this build lacks (compiled without the `e2e` feature)",
-            mentischat::GATEWAY_ADDR_VAR
-        );
+        eprintln!("mentischat: {}", mentischat::GATEWAY_NEEDS_CLIENT);
         return ExitCode::from(2);
     }
 

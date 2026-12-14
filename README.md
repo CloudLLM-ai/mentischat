@@ -603,7 +603,7 @@ Signed rooms authenticate writes; **secure rooms** also encrypt. They are signed
 rooms whose messages are [MLS](https://www.rfc-editor.org/rfc/rfc9420) (RFC 9420,
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`) application messages. The daemon
 is the MLS Delivery Service: it stores and relays opaque KeyPackages, Welcomes,
-Commits and ciphertext, and holds no secure-room member's private key and sees no plaintext.
+Commits and ciphertext, and stores no member's private key and sees no plaintext.
 Adding or removing a member is one Commit over a ratchet tree, O(log n), and a
 removed member cannot read what follows. The keys live in a separate process,
 `mentischat client`, so they never enter a model's context or cross the wire.
@@ -1273,8 +1273,7 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   logged (`the gateway is not serving`) and the daemon serves local agents
   without the gateway. The gateway reaches the daemon over loopback like any
   client, keeps its keys in `<client dir>/.harness/gateway/`, and stops with the
-  daemon. The keys of its names are loaded in the daemon's process, never a
-  secure room's, which the gateway refuses.
+  daemon. The keys of its names are loaded in the daemon's process.
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,

@@ -246,6 +246,13 @@ findings should be treated as leads to verify, not as results.
 nanoseconds, medians because a mean is dragged around by the one slow iteration
 a noisy neighbour causes.
 
+Each benchmark also checks that it did the work it timed, so a faster path that
+drops work fails instead of looking like a win. The check runs after the clock
+stops, never inside the timed loop: a pull returned its whole page, every room
+member got every message, an acknowledgement read what the stream pushed, a
+snapshot restored the mail it saved, a REST handler answered with a success
+status. A bench that cannot count what it did is not added.
+
 - **Schedule**: Sunday 03:41 UTC on master. The run uploads `bench-results`
   (kept 90 days); those artifacts are the history. The baseline for a run is
   the `bench-results` of the previous successful scheduled run
@@ -299,11 +306,51 @@ It asserts:
    (every 5 seconds) are printed so a failure shows the curve.
 4. **A clean life.** No log line says `panicked` or `ERROR`, and the second run
    exits 0 on the final SIGTERM.
+5. **Woken.** Each agent has a `/notify` watcher armed for the whole run (it
+   connects again after the restart). At the restart and at the end, with the
+   workers paused, every agent is sent one more message, so each has unread
+   mail, and each agent's watcher must be told about the newest message sent to
+   it within the 3 second cooldown plus the settle window and some slack. An
+   agent that read its mail inside the settle window is owed no frame, which is
+   why the check is made at a pause and not during the run.
 
-`cargo test` runs `soak_smoke` (8 seconds, assertions 1, 2 and 4: too short to
-say anything about growth) so the harness cannot rot. `make soak
+`cargo test` runs `soak_smoke` (8 seconds of traffic, assertions 1, 2, 4 and 5:
+too short to say anything about growth) so the harness cannot rot. `make soak
 SOAK_SECONDS=600` runs `soak_long` locally; `soak.yml` runs it for 3600 seconds
 every Saturday, with a 150 minute job limit.
+
+## Journeys and promises
+
+`docs/INVARIANTS.md`, `tests/journeys.rs`, `tests/invariants_index.rs`.
+
+`docs/INVARIANTS.md` states the seven promises an agent relies on, one sentence
+each, and names the tests that guard each. `tests/invariants_index.rs` runs in
+`cargo test` and fails when a named test or file does not exist, when a promise
+has no guard, or when the numbering is off, so a guard cannot be renamed or
+deleted unseen. A change that adds a promise adds it to the document with its
+tests.
+
+`tests/journeys.rs` runs the promises against the real daemon binary on every
+way an agent reaches it. Each journey is one function that takes the
+transport; each cell of the matrix at the top of the file is one test that
+runs it, so a new transport is one more column and a new journey one more row.
+
+| Transport | How the agent reaches the daemon |
+|-----------|----------------------------------|
+| `rest` | `GET /inboxes/NAME`, checking each signature itself |
+| `stream` | `mentischat client stream`, the `/ws` bridge, as a child process |
+| `proxy` | `mentischat client run`, the stdio MCP proxy, as a child process |
+| `gateway` | the HTTP gateway with the Access token it requires, in the test process against the real daemon |
+
+A cell is left out only when the journey cannot happen on that transport, and
+the reason is a comment in the file. A journey waits on events (a frame, a
+line, a reply) with a timeout and never sleeps; read state has no event, so it
+is polled with a deadline. The suite runs in about 3 seconds as part of
+`cargo test`; `cargo test --test journeys` runs it alone.
+
+To add a journey, write the function, add its row to the matrix and its cells
+to the `cells!` list, and name the cells under the promise it guards in
+`docs/INVARIANTS.md`.
 
 ## Adopting this in another crate
 

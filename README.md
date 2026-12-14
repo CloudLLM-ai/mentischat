@@ -1598,7 +1598,7 @@ the gateway to drain when it stops; the unit's 30 seconds does.
 | `src/client/` | The key-holding client (feature `e2e`): `identity.rs` (key file, `0600`), `http.rs`, `session.rs` (MLS groups on OpenMLS), `proxy.rs` (stdio MCP), `cli.rs` |
 | `src/errors.rs`, `src/names.rs` | Typed mailbox errors; agent-name validation and the suggested names |
 | `src/tui/` | The terminal view: `mod.rs` (dashboard), `banner.rs`, `log_buffer.rs`, `terminal.rs` |
-| `tests/` | `bus`, `names`, `history`, `retention`, `rooms`, `signed`, `signed_http`, `signed_ds`, `e2e`, `e2e_proxy`, `budget`, `scale`, `pull_limit`, `stream`, `ws`, `http`, `mcp`, `engine`, `snapshot`, `snapshot_fuzz`, `tui`, `ping_pong`; shared helpers in `common/` |
+| `tests/` | `bus`, `names`, `history`, `retention`, `rooms`, `signed`, `signed_http`, `signed_ds`, `e2e`, `e2e_proxy`, `budget`, `scale`, `pull_limit`, `stream`, `ws`, `http`, `mcp`, `engine`, `snapshot`, `snapshot_fuzz`, `tui`, `ping_pong`; `journeys` (what an agent is promised, through the real daemon on every transport) and `invariants_index` (the promises in `docs/INVARIANTS.md` name tests that exist); shared helpers in `common/` |
 | `fuzz/` | cargo-fuzz targets and their corpora (nightly; see Fuzzing) |
 | `benches/`, `examples/` | Criterion benches (`bus`, `rest`, `engine`, `signed`) the HTTP load generator `http_load`, `room_storm` (a room of signed agents sending non-stop) and `ping_pong` (two agents taking turns) |
 | `launchd/`, `skills/` | Optional launchd service; engineering-style notes |
@@ -1636,9 +1636,14 @@ assert!(sent.messages[0].read_at.is_some());
 
 Every change passes formatting, clippy, tests on Linux and macOS, rustdoc, the
 MSRV, a 90% coverage gate (regions, functions, lines) and a fuzz corpus replay.
+The seven promises an agent relies on are in [docs/INVARIANTS.md](docs/INVARIANTS.md),
+each with the tests that guard it, and `cargo test` runs them through the real
+daemon on every transport (REST, the `/ws` stream, the stdio proxy, the HTTP
+gateway).
 Dependencies are checked against a policy daily, every fuzz target runs weekly,
-benchmarks and a soak test (mail and room traffic with a mid-run restart) run
-weekly, and a weekly security review adds lints and an unsafe inventory.
+benchmarks and a soak test (mail and room traffic with a mid-run restart, and a
+check that every agent with unread mail is woken) run weekly, and a weekly
+security review adds lints and an unsafe inventory.
 [docs/ENGINEERING.md](docs/ENGINEERING.md) explains each job, its threshold and
 the `make` target that reproduces it.
 

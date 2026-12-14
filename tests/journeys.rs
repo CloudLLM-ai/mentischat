@@ -710,6 +710,13 @@ async fn wake(transport: Transport) {
 /// wire protocol with no acknowledgement. `client stream` acknowledges the
 /// moment it prints a message, which can be inside the watcher's settle
 /// window, and then there is nothing left to be woken for.
+///
+/// Two watchers are checked. The first is armed before the send, so whether it
+/// counts the message in the queue or in the stream's lease depends on how
+/// quickly the stream takes it. The second is armed after the first has been
+/// woken, when the stream holds the mail for certain, and the daemon announces
+/// waiting mail to a watcher the moment it connects: a count of the queue
+/// alone finds nothing to announce.
 async fn wake_while_held(transport: Transport) {
     let world = World::start().await;
     let mut bravo = world.enrolled(SENDER).await;
@@ -751,6 +758,11 @@ async fn wake_while_held(transport: Transport) {
     let wake = woken(&mut watcher).await;
     assert_eq!(wake["unread"], 1, "{wake}");
     assert_eq!(wake["from"][0], SENDER, "{wake}");
+
+    let mut late = world.watcher(RECEIVER).await;
+    let told = woken(&mut late).await;
+    assert_eq!(told["unread"], 1, "{told}");
+    assert_eq!(told["from"][0], SENDER, "{told}");
 
     if let Some(proxy) = proxy.as_mut() {
         let (err, page) = proxy

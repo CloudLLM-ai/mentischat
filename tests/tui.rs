@@ -3253,3 +3253,44 @@ async fn test_join_and_leave_room_actions_run_on_a_real_bus() {
         .iter()
         .any(|m| m.agent.eq_ignore_ascii_case("operator")));
 }
+
+/// The agents table says who is listening: `live` for an agent with a stream,
+/// watcher or parked pull open, `away` for one with nothing open (its mail
+/// waits), and `shared` for a name two sessions are fighting over, whether
+/// or not it is listening right now.
+#[test]
+fn test_the_agents_table_says_who_is_listening() {
+    use mentischat::bus::Presence;
+    let mut dash = dashboard();
+    let mut live = agent("Live", 2, 0);
+    live.presence = Presence {
+        listening: true,
+        streams: 1,
+        ..Presence::default()
+    };
+    let away = agent("Gone", 3000, 7);
+    let mut shared = agent("Twin", 1, 0);
+    shared.presence = Presence {
+        listening: true,
+        streams: 1,
+        takeovers: 3,
+        ..Presence::default()
+    };
+    dash.update(vec![], overview(0, vec![live, away, shared]));
+    let out = rendered(&mut dash, 150, 30);
+    let header = out
+        .lines()
+        .find(|l| l.contains("LAST SEEN"))
+        .expect("table header");
+    assert!(header.contains("LISTEN"), "{header}");
+    let row = |name: &str| {
+        out.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} row"))
+            .to_string()
+    };
+    assert!(row("Live").contains("live"), "{}", row("Live"));
+    assert!(row("Gone").contains("away"), "{}", row("Gone"));
+    assert!(row("Twin").contains("shared"), "{}", row("Twin"));
+    assert!(!row("Live").contains("shared") && !row("Live").contains("away"));
+}

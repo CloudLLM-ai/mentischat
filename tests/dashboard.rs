@@ -2042,3 +2042,38 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     let r = act(&app, "not-a-session", "/prompt", json!({})).await;
     assert_eq!(r.status, 401, "{}", r.body);
 }
+
+/// The overview tells the page who is listening: every agent carries
+/// `presence`, an open stream makes its agent `listening`, a name two
+/// sessions took over carries `takeovers`, and the page has the column.
+#[tokio::test]
+async fn the_overview_says_who_is_listening() {
+    let (_d, bus, app) = app_with(Some("4242"));
+    traffic(&bus).await;
+    common::register(&bus, &["Idle"]).await;
+    let cookie = login(&app).await;
+    let _stream = bus.open_stream(&common::name("Vega")).unwrap();
+    let first = bus.open_stream(&common::name("Orion")).unwrap();
+    let second = bus.open_stream(&common::name("Orion")).unwrap();
+    let o = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .json();
+    let presence = |who: &str| {
+        o["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == who)
+            .unwrap_or_else(|| panic!("{who} missing"))["presence"]
+            .clone()
+    };
+    assert_eq!(presence("Vega")["listening"], true);
+    assert_eq!(presence("Vega")["streams"], 1);
+    assert_eq!(presence("Orion")["takeovers"], 1);
+    assert_eq!(presence("Idle")["listening"], false);
+    drop((first, second));
+
+    let page = send(&app, get("/dashboard", Some(&cookie))).await;
+    assert!(page.body.contains("<th>Listening</th>"), "the column");
+    assert!(page.body.contains("listenBadge("), "the badge");
+}

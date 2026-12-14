@@ -395,6 +395,17 @@ function formatMeta(name, version) {
   return esc(name || version);
 }
 
+// Whether anything is open to hear the agent's mail: a stream, a /notify
+// watcher or a waiting check_inbox. `shared` is a name two sessions cut each
+// other's stream over; `away` is an agent whose mail waits until it looks.
+function listenBadge(p) {
+  if (!p) return '<span class="muted">—</span>';
+  const detail = `${p.streams} stream(s), ${p.watchers} watcher(s), ${p.pulls} waiting`;
+  if (p.takeovers > 0) return `<span class="badge badge-yellow" title="${esc(`${p.takeovers} takeover(s): two sessions use this name. ${detail}`)}">shared</span>`;
+  if (p.listening) return `<span class="badge badge-green" title="${esc(detail)}">live</span>`;
+  return '<span class="badge" title="nothing open: its mail waits until it next checks">away</span>';
+}
+
 function renderOverview() {
   const o = state.overview;
   const agents = o.agents.map(a => `
@@ -405,6 +416,7 @@ function renderOverview() {
       <td>${formatMeta(a.modelName, a.modelVersion)}</td>
       <td class="muted">${a.description ? esc(a.description) : '—'}</td>
       <td>${ago(a.seenSecsAgo)}</td>
+      <td>${listenBadge(a.presence)}</td>
       <td>${a.queued}</td>
       <td>${a.rooms}</td>
       <td>${fp(a.fingerprint)}</td>
@@ -432,7 +444,7 @@ function renderOverview() {
     </div>
     <h2>Agents</h2>
     ${o.agents.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       <tbody>${agents}</tbody></table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
 

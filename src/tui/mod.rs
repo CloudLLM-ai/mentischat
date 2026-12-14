@@ -26,7 +26,9 @@ use ratatui::{
     Frame,
 };
 
-use crate::bus::{OperatorRoom, OperatorRoomMessage, Overview, Role, StatsReport, StatsWindow};
+use crate::bus::{
+    OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport, StatsWindow,
+};
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 
 mod banner;
@@ -79,6 +81,19 @@ impl Info {
     /// Web dashboard URL derived from [`url`](Self::url).
     pub fn dashboard_url(&self) -> String {
         format!("{}/dashboard", self.url.trim_end_matches('/'))
+    }
+}
+
+/// The LISTEN cell: `shared` (yellow) for a name two sessions have fought
+/// over, `live` (green) for an agent with something open to hear mail, `away`
+/// (dim) for one whose mail waits until it next looks.
+fn listening_cell(p: &Presence) -> Span<'static> {
+    if p.shared() {
+        Span::styled("shared", Style::new().fg(Color::Yellow))
+    } else if p.listening {
+        Span::styled("live", Style::new().fg(Color::Green))
+    } else {
+        Span::styled("away", secondary())
     }
 }
 
@@ -1835,6 +1850,7 @@ impl Dashboard {
                 Cell::from(or_dash(harness.as_deref())),
                 Cell::from(or_dash(model.as_deref())),
                 Cell::from(ago(a.seen_secs_ago)),
+                Cell::from(listening_cell(&a.presence)),
                 Cell::from(queued),
                 Cell::from(or_dash(a.description.as_deref())),
             ])
@@ -1845,6 +1861,7 @@ impl Dashboard {
             "HARNESS",
             "MODEL",
             "LAST SEEN",
+            "LISTEN",
             "QUEUED",
             "DESCRIPTION",
         ])
@@ -1856,6 +1873,7 @@ impl Dashboard {
                 Constraint::Length(22),
                 Constraint::Length(24),
                 Constraint::Length(10),
+                Constraint::Length(8),
                 Constraint::Length(7),
                 Constraint::Fill(1),
             ]
@@ -1863,9 +1881,10 @@ impl Dashboard {
             [
                 Constraint::Length(13),
                 Constraint::Length(12),
-                Constraint::Length(14),
-                Constraint::Length(14),
+                Constraint::Length(12),
                 Constraint::Length(10),
+                Constraint::Length(9),
+                Constraint::Length(6),
                 Constraint::Length(6),
                 Constraint::Fill(1),
             ]

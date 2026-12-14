@@ -277,7 +277,8 @@ for it per message. Recording and reading it changes nothing in the mailbox.
 Started from a terminal, the daemon paints a live view: the **MENTIS CHAT**
 banner (a one-line title on short terminals), four tiles — the **dashboard**
 URL (click it to copy), **messages sent** since the daemon started, **agents**
-registered, and **uptime** — a **Logs** pane (MCP tool calls and a line for
+registered, and **uptime**, plus **HTTP gateway** while a gateway is
+configured — a **Logs** pane (MCP tool calls and a line for
 each message sent and read), and a **Registered agents** table with each
 agent's provider, last seen, unread mail and description. The table reads the
 first 1024 agents; the tile counts the whole roster.
@@ -1275,16 +1276,21 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   that doubles from 1 second to 30 with jitter and starts over once the gateway
   has served for five minutes. Local agents are served throughout. The gateway
   reaches the daemon over loopback like any client and keeps its keys in
-  `<client dir>/.harness/gateway/`. The daemon closes the gateway's
-  port before it exits, waiting at most ten seconds. The keys of its names are loaded in the daemon's process. A call in
-  flight when the daemon stops is cut. Mail a `check_inbox` has pulled and
+  `<client dir>/.harness/gateway/`. The daemon closes the gateway's port before
+  it exits, waiting at most ten seconds. The keys of its names are loaded in the
+  daemon's process. A call in flight when the daemon stops is cut. Mail a `check_inbox` has pulled and
   acknowledged but not yet returned, and a page held for a caller that hung up,
   is not returned after the restart; mail not yet acknowledged goes back to the
   daemon's inbox. The three variables are in the dashboard's and the terminal
   view's environment panel as restart-required settings, and a restart from
   either checks them first, so settings the daemon would refuse at start are
   refused before it restarts. A restart from the dashboard serves the gateway
-  again on the same address.
+  again on the same address. The gateway's state is in `GET /health`, the
+  dashboard and the terminal view, and a **switch** closes its port or opens it
+  again until the daemon next starts (the next start follows the environment):
+  the dashboard's overview and settings pages have the button, and `g` does the
+  same in the terminal view. Both work only from this machine, and say why when
+  no gateway is configured.
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,

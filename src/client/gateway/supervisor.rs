@@ -131,6 +131,7 @@ impl Supervisor {
         }
         self.task.abort();
         let _ = self.task.await;
+        announce(&self.link, GatewayState::Stopped);
     }
 }
 
@@ -287,9 +288,14 @@ fn detail_of(e: &ClientError) -> String {
 }
 
 /// A random number in `0..1`, for the backoff's jitter.
-fn unit_random() -> f64 {
+pub fn unit_random() -> f64 {
+    unit_from(uuid::Uuid::new_v4().as_u128())
+}
+
+/// The fraction in `0..1` that the low 53 bits of `bits` make.
+pub fn unit_from(bits: u128) -> f64 {
     const BITS: u32 = 53;
-    let low = uuid::Uuid::new_v4().as_u128() as u64 & ((1 << BITS) - 1);
+    let low = bits as u64 & ((1 << BITS) - 1);
     low as f64 / (1u64 << BITS) as f64
 }
 

@@ -11,13 +11,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mentischat::client::gateway::supervisor::{
-    supervise, Backoff, Launched, Supervisor, HEALTHY_AFTER, INITIAL_BACKOFF, LAUNCH_TIMEOUT,
-    MAX_BACKOFF, STOP_TIMEOUT,
+    supervise, unit_from, unit_random, Backoff, Launched, Supervisor, HEALTHY_AFTER,
+    INITIAL_BACKOFF, LAUNCH_TIMEOUT, MAX_BACKOFF, STOP_TIMEOUT,
 };
 use mentischat::client::gateway::{GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT};
 use mentischat::client::ClientError;
 use mentischat::gateway_link::{GatewayLink, GatewayState, RetryReason, SwitchError};
 use tokio::sync::oneshot;
+
+mod common;
 
 const WAIT: Duration = Duration::from_secs(900);
 
@@ -357,6 +359,104 @@ async fn shutdown_returns_once_the_gateway_has_stopped() {
     supervisor.shutdown().await;
     assert_eq!(link.state(), GatewayState::Stopped);
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+/// The jitter is the fraction the low 53 random bits make, and a fresh draw
+/// is in range and varies.
+#[test]
+fn the_jitter_is_a_fraction_of_the_random_bits() {
+    assert_eq!(unit_from(0), 0.0);
+    assert_eq!(unit_from(1 << 52), 0.5);
+    assert_eq!(unit_from(1), 1.0 / (1u64 << 53) as f64);
+    assert_eq!(unit_from(1 << 53), 0.0, "only the low 53 bits count");
+    assert_eq!(unit_from(1 << 100), 0.0);
+    let top = unit_from(u128::MAX);
+    assert!(top < 1.0 && top > 0.999_999_999, "{top}");
+    let draws: Vec<f64> = (0..32).map(|_| unit_random()).collect();
+    assert!(draws.iter().all(|d| (0.0..1.0).contains(d)), "{draws:?}");
+    assert!(draws.windows(2).any(|w| w[0] != w[1]), "{draws:?}");
+}
+
+/// A gateway task that is cancelled, not panicked, is retried as ended.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_gateway_task_is_retried_as_ended() {
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let handle = Arc::new(std::sync::Mutex::new(None));
+    let slot = handle.clone();
+    let (supervisor, _) = supervise_with(&link, move |n| {
+        let gateway = launched(Task::Obeys, dropped.clone());
+        if n == 0 {
+            *slot.lock().unwrap() = Some(gateway.task.abort_handle());
+        }
+        Ok(gateway)
+    });
+    until(&link, serving).await;
+    handle.lock().unwrap().take().expect("a handle").abort();
+    let state = until(&link, retrying(RetryReason::Ended)).await;
+    assert!(detail(&state).contains("cancelled"), "{}", detail(&state));
+    until(&link, serving).await;
+    supervisor.shutdown().await;
+}
+
+/// The log says when the gateway serves and when it stops, and does not say
+/// that it was ended when it stopped in time.
+#[tokio::test(start_paused = true)]
+async fn the_log_says_when_the_gateway_serves_and_stops() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (supervisor, _) =
+        supervise_with(&link, move |_| Ok(launched(Task::Obeys, dropped.clone())));
+    until(&link, serving).await;
+    supervisor.shutdown().await;
+    let lines = logs.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("the gateway is serving") && l.contains("127.0.0.1:9482")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("the gateway is stopped")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("did not stop in time")),
+        "{lines:?}"
+    );
+}
+
+/// A shutdown that the gateway outlasts ends it, says so, and leaves the
+/// state stopped and its task gone. Here the gateway comes up at the ninth
+/// second, after the shutdown began, and ignores its stop.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_the_gateway_outlasts_ends_it_and_says_so() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task_dropped = dropped.clone();
+    let supervisor = supervise(link.clone(), move || {
+        let task_dropped = task_dropped.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            Ok(launched(Task::Stubborn, task_dropped))
+        }
+    });
+    // Let the start begin: it is in its ninth second's wait.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(link.state(), GatewayState::Starting);
+    supervisor.shutdown().await;
+    assert_eq!(link.state(), GatewayState::Stopped);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(dropped.load(Ordering::SeqCst), "the gateway task was ended");
+    let lines = logs.lines();
+    assert!(
+        lines.iter().any(|l| l.contains("did not stop in time")),
+        "{lines:?}"
+    );
 }
 
 fn config(listen: SocketAddr) -> GatewayConfig {

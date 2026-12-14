@@ -11,8 +11,15 @@ use common::access::{
     KEY_B_DER, KEY_B_N, KID, TEAM,
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use mentischat::client::gateway::access::{Access, AccessConfig, Denied};
+use mentischat::client::gateway::access::{Access, AccessConfig, Caller, Denied};
 use serde_json::json;
+
+/// The caller the test tokens name.
+fn someone() -> Caller {
+    Caller {
+        email: Some("someone@example.com".to_string()),
+    }
+}
 
 async fn setup() -> (TestAccess, Access) {
     let server = TestAccess::start().await;
@@ -23,9 +30,9 @@ async fn setup() -> (TestAccess, Access) {
 #[tokio::test]
 async fn a_token_access_would_send_passes() {
     let (server, access) = setup().await;
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     // A second check is served from the cache.
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     assert_eq!(server.hits(), 1);
     // A single-string aud passes too, as does a clone of the verifier.
     let token = sign(
@@ -33,7 +40,7 @@ async fn a_token_access_would_send_passes() {
         Some(KID),
         &claims_with("aud", json!(server.config().audience)),
     );
-    assert_eq!(access.clone().verify(&token).await, Ok(()));
+    assert_eq!(access.clone().verify(&token).await, Ok(someone()));
 }
 
 #[tokio::test]
@@ -77,6 +84,24 @@ async fn tokens_that_are_not_rs256_jwts_with_a_key_id_are_malformed() {
 }
 
 #[tokio::test]
+async fn the_caller_is_the_tokens_email_when_it_has_one() {
+    let (_server, access) = setup().await;
+    let token = sign(KEY_A_DER, Some(KID), &claims_without("email"));
+    assert_eq!(access.verify(&token).await, Ok(Caller { email: None }));
+    let token = sign(
+        KEY_A_DER,
+        Some(KID),
+        &claims_with("email", json!("a@b.example")),
+    );
+    assert_eq!(
+        access.verify(&token).await,
+        Ok(Caller {
+            email: Some("a@b.example".to_string())
+        })
+    );
+}
+
+#[tokio::test]
 async fn a_key_id_the_team_does_not_list_is_unknown() {
     let (server, access) = setup().await;
     assert_eq!(
@@ -110,7 +135,7 @@ async fn expiry_and_not_before_hold_with_30_seconds_of_leeway() {
     let (server, access) = setup().await;
     assert_eq!(access.verify(&server.expired()).await, Err(Denied::Expired));
     let token = sign(KEY_A_DER, Some(KID), &claims_with("exp", json!(now() - 10)));
-    assert_eq!(access.verify(&token).await, Ok(()));
+    assert_eq!(access.verify(&token).await, Ok(someone()));
     let token = sign(
         KEY_A_DER,
         Some(KID),
@@ -118,7 +143,7 @@ async fn expiry_and_not_before_hold_with_30_seconds_of_leeway() {
     );
     assert_eq!(access.verify(&token).await, Err(Denied::NotYetValid));
     let token = sign(KEY_A_DER, Some(KID), &claims_with("nbf", json!(now() + 10)));
-    assert_eq!(access.verify(&token).await, Ok(()));
+    assert_eq!(access.verify(&token).await, Ok(someone()));
 }
 
 #[tokio::test]
@@ -137,22 +162,22 @@ async fn another_team_or_another_app_is_refused() {
 #[tokio::test]
 async fn a_key_rotated_in_after_the_first_fetch_is_picked_up() {
     let (server, access) = setup().await;
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     assert_eq!(server.hits(), 1);
     server.set_keys(key_set(&[jwk(KID, KEY_A_N), jwk("b", KEY_B_N)]));
     let b = sign(KEY_B_DER, Some("b"), &claims());
-    assert_eq!(access.verify(&b).await, Ok(()));
+    assert_eq!(access.verify(&b).await, Ok(someone()));
     assert_eq!(server.hits(), 2);
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
 }
 
 #[tokio::test]
 async fn a_refetch_replaces_the_set_so_a_withdrawn_key_stops_verifying() {
     let (server, access) = setup().await;
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     server.set_keys(key_set(&[jwk("b", KEY_B_N)]));
     let b = sign(KEY_B_DER, Some("b"), &claims());
-    assert_eq!(access.verify(&b).await, Ok(()));
+    assert_eq!(access.verify(&b).await, Ok(someone()));
     assert_eq!(
         access.verify(&server.token()).await,
         Err(Denied::UnknownKey)
@@ -162,7 +187,7 @@ async fn a_refetch_replaces_the_set_so_a_withdrawn_key_stops_verifying() {
 #[tokio::test]
 async fn made_up_key_ids_cause_at_most_one_refetch_a_minute() {
     let (server, access) = setup().await;
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     for i in 0..50 {
         let junk = sign(KEY_A_DER, Some(&format!("junk-{i}")), &claims());
         assert_eq!(access.verify(&junk).await, Err(Denied::UnknownKey));
@@ -188,7 +213,7 @@ async fn concurrent_misses_share_one_fetch() {
         })
         .collect();
     for check in checks {
-        assert_eq!(check.await.expect("join"), Ok(()));
+        assert_eq!(check.await.expect("join"), Ok(someone()));
     }
     assert_eq!(server.hits(), 1);
 }
@@ -196,14 +221,14 @@ async fn concurrent_misses_share_one_fetch() {
 #[tokio::test]
 async fn cached_keys_keep_serving_while_the_certificates_are_down() {
     let (server, access) = setup().await;
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     server.set_down(true);
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     assert_eq!(
         access.verify(&server.unknown_kid()).await,
         Err(Denied::CertsUnavailable)
     );
-    assert_eq!(access.verify(&server.token()).await, Ok(()));
+    assert_eq!(access.verify(&server.token()).await, Ok(someone()));
     assert_eq!(server.hits(), 2);
 }
 

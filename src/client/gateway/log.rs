@@ -3,7 +3,8 @@
 //! A line records the HTTP method, the JSON-RPC method, the tool, the agent
 //! the call acts as, the app's `clientInfo`, whether the
 //! `Cf-Access-Jwt-Assertion` and `Authorization` headers were present (never
-//! their values), why Access refused a request (a fixed word), the `User-Agent`, the status
+//! their values), the email of the Access token that let a request in, why
+//! Access refused a request (a fixed word), the `User-Agent`, the status
 //! and how the call ended (`is_error`, the tool's error code, the JSON-RPC
 //! error code). Message bodies, tokens and header values of the auth headers
 //! are never logged.
@@ -23,6 +24,8 @@ pub(super) struct Line {
     pub(super) client_name: Option<String>,
     pub(super) client_version: Option<String>,
     pub(super) protocol: Option<String>,
+    /// The email claim of the Access token that let the request in.
+    pub(super) email: Option<String>,
     /// A fixed word for why Access refused the request.
     pub(super) denied: Option<&'static str>,
     /// For `tools/call`: whether the result was `isError`.
@@ -89,7 +92,7 @@ pub(super) fn emit(method: &Method, headers: &HeaderMap, line: &Line, status: St
     eprintln!(
         "{time} http={method} rpc={rpc} tool={tool} agent={agent} client_name={client_name} client_version={client_version} protocol={protocol} \
          is_error={is_error} tool_error={tool_error} rpc_error={rpc_error} \
-         cf_access_jwt={jwt} authorization={auth} denied={denied} user_agent={ua} status={status}",
+         cf_access_jwt={jwt} authorization={auth} email={email} denied={denied} user_agent={ua} status={status}",
         time = crate::bus::now_rfc3339(),
         rpc = text(&line.rpc_method),
         tool = text(&line.tool),
@@ -106,6 +109,7 @@ pub(super) fn emit(method: &Method, headers: &HeaderMap, line: &Line, status: St
             .map_or_else(|| "-".to_string(), |c| c.to_string()),
         jwt = headers.contains_key("cf-access-jwt-assertion"),
         auth = headers.contains_key(axum::http::header::AUTHORIZATION),
+        email = text(&line.email),
         denied = line.denied.unwrap_or("-"),
         ua = field(header(headers, "user-agent").as_deref()),
         status = status.as_u16(),

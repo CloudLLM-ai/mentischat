@@ -33,7 +33,6 @@ use std::time::{Duration, Instant};
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 
 use crate::client::ClientError;
@@ -123,6 +122,14 @@ impl fmt::Display for Denied {
 }
 
 impl std::error::Error for Denied {}
+
+/// Who a verified token is for.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Caller {
+    /// The token's `email` claim: set for a person's token, absent for a
+    /// service token.
+    pub email: Option<String>,
+}
 
 /// A verifier of Access tokens for one app. Cheap to clone: clones share the
 /// key cache.
@@ -259,7 +266,7 @@ impl Access {
     /// # Errors
     ///
     /// The [`Denied`] reason the token is refused for.
-    pub async fn verify(&self, token: &str) -> Result<(), Denied> {
+    pub async fn verify(&self, token: &str) -> Result<Caller, Denied> {
         let token = token.trim();
         if token.is_empty() {
             return Err(Denied::Missing);
@@ -273,8 +280,8 @@ impl Access {
         }
         let kid = header.kid.ok_or(Denied::Malformed)?;
         let key = self.key(&kid).await?;
-        jsonwebtoken::decode::<IgnoredAny>(token, &key, &self.inner.validation)
-            .map(|_| ())
+        jsonwebtoken::decode::<Caller>(token, &key, &self.inner.validation)
+            .map(|decoded| decoded.claims)
             .map_err(|e| denied(e.kind()))
     }
 

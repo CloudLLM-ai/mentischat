@@ -296,7 +296,6 @@ async fn answer(
             .access
             .verify(&token)
             .await
-            .map(|_| ())
             .map_err(|denied| denied.label()),
     };
     let bucket = if verdict.is_ok() {
@@ -312,9 +311,12 @@ async fn answer(
         line.denied = verdict.err();
         return response;
     }
-    if let Err(word) = verdict {
-        line.denied = Some(word);
-        return status(StatusCode::UNAUTHORIZED);
+    match verdict {
+        Ok(caller) => line.email = caller.email,
+        Err(word) => {
+            line.denied = Some(word);
+            return status(StatusCode::UNAUTHORIZED);
+        }
     }
     match *method {
         Method::POST => {}

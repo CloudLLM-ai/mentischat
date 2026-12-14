@@ -587,6 +587,7 @@ fn test_client_run_refuses_a_non_loopback_daemon() {
 
 /// `mentischat client key rotate` replaces the agent's key on the daemon and
 /// in its key file, through the real binaries.
+#[cfg(feature = "e2e")]
 #[test]
 fn test_client_key_rotate_replaces_the_key_everywhere() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -633,6 +634,7 @@ fn test_client_key_rotate_replaces_the_key_everywhere() {
 /// `mentischat client room` and `client whois` run against a live daemon: the
 /// founder sees itself as admin, a refused admin op exits non-zero with the
 /// daemon's code, and a malformed command line exits 2.
+#[cfg(feature = "e2e")]
 #[test]
 fn test_client_room_and_whois_commands() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1086,10 +1088,19 @@ fn daemon_reports_startup_errors_and_discards_corrupt_snapshot_when_ephemeral() 
     let mut cmd = command(&eph_dir);
     cmd.env("MENTISCHAT_PERSIST", "0");
     let daemon = Running::start(cmd);
-    let addr = daemon.addr.to_string();
+    let status = daemon.terminate();
+    assert!(status.success(), "{status:?}");
+}
 
-    // 3. Client CLI subcommands: key import, --harness missing key, failed key rotate, and stream EOF.
+/// Client CLI subcommands against a running daemon: key import, `--harness`
+/// with a missing key, a failed key rotate, and stream EOF.
+#[cfg(feature = "e2e")]
+#[test]
+fn client_subcommands_run_against_a_daemon() {
     use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Running::start(command(dir.path()));
+    let addr = daemon.addr.to_string();
     let keys = tempfile::tempdir().unwrap();
     let seed_path = dir.path().join("seed.bin");
     std::fs::write(&seed_path, format!("{}\n", "2a".repeat(32))).unwrap();

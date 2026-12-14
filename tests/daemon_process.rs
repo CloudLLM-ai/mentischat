@@ -1003,9 +1003,27 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
         !lines.is_empty(),
         "plain mode also captures logs for dashboard"
     );
+    // Newest first: the "serving MCP" line closes startup, so it sits above the
+    // line that opened the store, and the stamps (HH:MM:SS since start) never
+    // increase down the list.
+    let lines: Vec<&str> = lines.iter().map(|l| l.as_str().unwrap()).collect();
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no log line contains '{needle}': {lines:?}"))
+    };
     assert!(
-        lines[0].as_str().unwrap().contains("serving MCP"),
-        "newest startup line is on top: {lines:?}"
+        position("serving MCP") < position("sqlite store opened"),
+        "newest line first: {lines:?}"
+    );
+    let stamps: Vec<&str> = lines
+        .iter()
+        .map(|l| l.split_once("  ").map_or(*l, |(stamp, _)| stamp))
+        .collect();
+    assert!(
+        stamps.windows(2).all(|pair| pair[0] >= pair[1]),
+        "stamps must not increase down the list: {lines:?}"
     );
 
     // Stage a restart-required variable (MENTISCHAT_OPERATOR) and restart in place.

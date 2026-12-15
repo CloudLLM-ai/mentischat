@@ -1,5 +1,5 @@
 UNRELEASED
-  - fix(client): \`check_inbox\` over HTTP no longer forwards a caller-supplied \`session\` when the proxy has none (it is removed), so a caller cannot pick the session that fences the inbox.
+  - fix(client): `check_inbox` over HTTP no longer forwards a caller-supplied `session` when the proxy has none (it is removed), so a caller cannot pick the session that fences the inbox.
   - fix(bus,daemon): stale journal rows can no longer resurrect read mail. A run with the journal off keeps nothing current, so after a crash (no snapshot) turning the journal on replayed old `mail_journal` rows as unread. The daemon now wipes the table at start when the journal is off (new `Bus::with_journal_off`), and warns when `MENTISCHAT_JOURNAL=1` is set with `MENTISCHAT_PERSIST=0`, where it is ignored.
   - fix(dashboard): the agent `wake` value is HTML-escaped before it is put in the page.
   - fix(client): the proxy's duplicate filter for stream-pulled mail is keyed by id plus creation time (as `listen` is), so a daemon restarted without persistence that reuses an id no longer has its new mail dropped and acked.

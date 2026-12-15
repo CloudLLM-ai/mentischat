@@ -15,7 +15,10 @@ use std::{
 };
 
 use ratatui::crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind,
+    },
     execute,
 };
 
@@ -62,14 +65,14 @@ struct MouseCapture;
 
 impl MouseCapture {
     fn enter() -> Self {
-        let _ = execute!(io::stdout(), EnableMouseCapture);
+        let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
         Self
     }
 }
 
 impl Drop for MouseCapture {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     }
 }
 
@@ -171,7 +174,7 @@ pub fn run_with_config(
 ///
 /// Any terminal I/O failure.
 pub fn run_live<O, R, S, A>(
-    mut feeds: LiveFeeds<O, R, S, A>,
+    feeds: LiveFeeds<O, R, S, A>,
     logs: &LogBuffer,
     info: Info,
     running: &AtomicBool,
@@ -183,9 +186,34 @@ where
     S: FnMut(StatsWindow) -> Option<StatsReport>,
     A: FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
 {
-    let mut dash = Dashboard::with_config(info, config)
-        .with_clipboard(copy_to_system_clipboard)
-        .with_room_handler(feeds.on_room_action);
+    run_live_with_tools(feeds, logs, info, running, config, |dash| dash)
+}
+
+/// Run the interactive view with additional daemon-backed operator tools.
+/// The installer receives the view before the first frame.
+///
+/// # Errors
+///
+/// Returns terminal I/O failures.
+pub fn run_live_with_tools<O, R, S, A>(
+    mut feeds: LiveFeeds<O, R, S, A>,
+    logs: &LogBuffer,
+    info: Info,
+    running: &AtomicBool,
+    config: Arc<RuntimeConfig>,
+    install: impl FnOnce(Dashboard) -> Dashboard,
+) -> io::Result<bool>
+where
+    O: FnMut() -> Option<Overview>,
+    R: FnMut(Option<&str>) -> Option<LiveRoomsSnapshot>,
+    S: FnMut(StatsWindow) -> Option<StatsReport>,
+    A: FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
+{
+    let mut dash = install(
+        Dashboard::with_config(info, config)
+            .with_clipboard(copy_to_system_clipboard)
+            .with_room_handler(feeds.on_room_action),
+    );
     // ratatui's hook restores the terminal on a panic on *any* thread; the
     // view keeps drawing after a request handler panics, so scope it to this
     // thread and give every other thread the hook that was there before.
@@ -238,6 +266,7 @@ where
                             needs_refresh = true;
                         }
                     }
+                    Event::Paste(text) => dash.on_paste(&text),
                     Event::Mouse(m) => dash.on_mouse(m.kind, m.column, m.row),
                     _ => {}
                 }

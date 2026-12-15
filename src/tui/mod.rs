@@ -3,7 +3,7 @@
 //!
 //! The daemon shows this only when started from a terminal; under launchd, a
 //! pipe, or with `MENTISCHAT_PLAIN=1` it logs plain lines instead. It reads
-//! the mailbox through [`crate::bus::Bus::overview`] and never writes to it.
+//! the mailbox and signs actions using the dashboard’s operator identity.
 //! Log lines carry names, ids and byte counts, including a line for each
 //! message sent and read with the start of each unsigned body; with
 //! `MENTISCHAT_OBSERVE=0` the bodies are left out.
@@ -31,14 +31,20 @@ use crate::bus::{
 };
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 
+mod activity;
 mod banner;
+mod compose;
+mod mail;
+mod tools;
+pub use activity::{execute_activity_action, ActivityAction, ActivityOutcome, ActivityPane};
+pub use mail::{execute_mail_action, MailAction, MailOutcome, MailPane};
 mod log_buffer;
 mod painter;
 pub mod rooms;
 mod terminal;
 
 pub use log_buffer::LogBuffer;
-pub use painter::{run, run_live, run_with_config, LiveFeeds};
+pub use painter::{run, run_live, run_live_with_tools, run_with_config, LiveFeeds};
 pub use rooms::{execute_room_action, RoomAction, RoomActionOutcome};
 pub use terminal::{run_guarded, scoped_panic_hook, PanicHook};
 
@@ -300,6 +306,7 @@ struct EnvEditor {
 
 #[derive(Debug, Clone)]
 struct LogPopup {
+    label: &'static str,
     text: String,
     scroll: u16,
 }
@@ -322,9 +329,18 @@ struct LogPopup {
 /// term.draw(|f| dash.render(f)).unwrap();
 /// ```
 pub struct Dashboard {
+    editor: Option<compose::Editor>,
+    overlay: Option<tools::Overlay>,
+    mail: MailPane,
+    activity: ActivityPane,
+    room_btn_message: Rect,
+    log_source: Vec<String>,
+    log_filter: String,
+    log_paused: bool,
+    log_level: Option<&'static str>,
     info: Info,
     started: Instant,
-    logs: Vec<String>,
+    visible_logs: Vec<usize>,
     overview: Overview,
     focus: Focus,
     /// Lines scrolled down from the newest log line at the top; 0 follows top.
@@ -378,6 +394,7 @@ pub struct Dashboard {
     room_status: Option<(bool, String)>,
     last_invite_token: Option<(String, String)>,
     /// Optional handler executing room actions (`Operator` in the daemon).
+    agent_key: Option<tools::AgentKeyLookup>,
     room_handler: Option<RoomActionHandler>,
     /// Last rendered clickable rectangle of the `DASHBOARD` tile.
     dashboard_url_rect: Rect,
@@ -418,7 +435,16 @@ impl Dashboard {
         Self {
             info,
             started: Instant::now(),
-            logs: Vec::new(),
+            editor: None,
+            overlay: None,
+            mail: MailPane::default(),
+            activity: ActivityPane::default(),
+            room_btn_message: Rect::default(),
+            log_source: Vec::new(),
+            log_filter: String::new(),
+            log_paused: false,
+            log_level: None,
+            visible_logs: Vec::new(),
             overview: Overview::default(),
             focus: Focus::Logs,
             log_scroll: 0,
@@ -462,6 +488,7 @@ impl Dashboard {
             room_prompt: None,
             room_status: None,
             last_invite_token: None,
+            agent_key: None,
             room_handler: None,
             dashboard_url_rect: Rect::default(),
             env_table_area: Rect::default(),
@@ -589,7 +616,11 @@ impl Dashboard {
     /// Replaces the displayed logs, roster and sent-message count, keeping the
     /// selected row in range.
     pub fn update(&mut self, logs: Vec<String>, overview: Overview) {
-        self.logs = logs;
+        if !self.log_paused {
+            self.log_source = logs;
+            self.apply_log_filter();
+        }
+        self.refresh_overlay();
         self.overview = overview;
         let sel = self.table.selected().unwrap_or(0);
         self.table
@@ -647,6 +678,10 @@ impl Dashboard {
             self.popup_close_rect = Rect::default();
         }
         self.draw_copy_toast(f, f.area());
+        self.draw_overlay(f);
+        if let Some(editor) = &self.editor {
+            editor.draw(f, &self.operator_name());
+        }
     }
 
     fn is_copy_selected(&self, target: &CopyTarget) -> bool {
@@ -787,7 +822,18 @@ impl Dashboard {
     }
 
     fn main_panel_block(&mut self, area: Rect) -> Block<'static> {
-        let logs_label = if self.main_tab == MainTab::Logs && self.log_scroll > 0 {
+        let logs_label = if self.main_tab == MainTab::Logs
+            && (self.log_paused || self.log_level.is_some() || !self.log_filter.is_empty())
+        {
+            format!(
+                " Logs {}{} {} ({}/{}) ",
+                if self.log_paused { "paused " } else { "" },
+                self.log_level.unwrap_or("all"),
+                plain(&self.log_filter).chars().take(16).collect::<String>(),
+                self.visible_logs.len(),
+                self.log_source.len()
+            )
+        } else if self.main_tab == MainTab::Logs && self.log_scroll > 0 {
             format!(" Logs (scrolled {}) ", self.log_scroll)
         } else {
             " Logs ".to_string()
@@ -862,6 +908,14 @@ impl Dashboard {
         ]);
         let tab_hint = Line::from(vec![
             Span::styled(
+                if area.width >= 85 {
+                    "? help · M mail · A activity "
+                } else {
+                    "? help "
+                },
+                secondary(),
+            ),
+            Span::styled(
                 " ←→ ",
                 if focused {
                     Style::new().fg(Color::White)
@@ -876,6 +930,7 @@ impl Dashboard {
     }
 
     fn draw_main_panel(&mut self, f: &mut Frame, area: Rect) {
+        self.room_btn_message = Rect::default();
         match self.main_tab {
             MainTab::Logs => {
                 self.room_list_area = Rect::default();
@@ -1146,16 +1201,17 @@ impl Dashboard {
         let inner = block.inner(area);
         self.logs_inner = inner;
         let height = inner.height as usize;
-        let total = self.logs.len();
+        let total = self.visible_logs.len();
         let max_scroll = total.saturating_sub(height);
         self.log_scroll = self.log_scroll.min(max_scroll);
         let lines: Vec<Line> = self
-            .logs
+            .visible_logs
             .iter()
             .rev()
             .skip(self.log_scroll)
             .take(height)
-            .map(|l| Line::from(Span::styled(l.clone(), log_style(l))))
+            .filter_map(|&i| self.log_source.get(i))
+            .map(|l| Line::from(Span::styled(l.as_str(), log_style(l))))
             .collect();
         f.render_widget(Paragraph::new(lines).block(block), area);
         if total > height {
@@ -1447,6 +1503,24 @@ impl Dashboard {
                 Style::new().fg(Color::Red),
             ));
         }
+        let members_area = if room.signed
+            && !room.encrypted
+            && self.is_operator_member(&room)
+            && (!room.paused || is_op_admin)
+            && members_area.width >= 11
+        {
+            let [button, remaining] =
+                Layout::horizontal([Constraint::Length(11), Constraint::Fill(1)])
+                    .areas(members_area);
+            self.room_btn_message = button;
+            f.render_widget(
+                Paragraph::new(Span::styled(" [Message]", bold(Color::Green))),
+                button,
+            );
+            remaining
+        } else {
+            members_area
+        };
         f.render_widget(Paragraph::new(Line::from(access_spans)), members_area);
 
         // Live streaming message pane (chronological, auto-following newest at bottom).
@@ -1513,7 +1587,7 @@ impl Dashboard {
                 ]),
                 RoomPrompt::Token { room, input } => Line::from(vec![
                     Span::styled(
-                        format!(" Mint token for #{room} (optional agent): "),
+                        format!(" Mint token for #{room} (agent [seconds], * for bearer): "),
                         bold(Color::Green),
                     ),
                     Span::styled(plain(input), Style::new().fg(Color::White)),
@@ -1541,7 +1615,10 @@ impl Dashboard {
                     ),
                     Span::styled(plain(input), Style::new().fg(Color::White)),
                     Span::styled("█  ", bold(Color::Yellow)),
-                    Span::styled("(Tab pub/prv · Enter create · Esc cancel)", secondary()),
+                    Span::styled(
+                        "(name [description] · Tab pub/prv · Enter create · Esc cancel)",
+                        secondary(),
+                    ),
                 ]),
                 RoomPrompt::DeleteRoom { room } => Line::from(vec![
                     Span::styled(format!(" Delete #{room} for everyone? "), bold(Color::Red)),
@@ -1595,10 +1672,13 @@ impl Dashboard {
             return;
         }
         let hint = match room {
-            Some(r) if r.signed && !r.encrypted && !self.is_operator_admin(r) => {
+            None => " n new room".into(),
+            Some(r) if !r.signed => " Unsigned room · n new room".into(),
+            Some(r) if r.encrypted => " Posting requires an MLS client · ? help".into(),
+            Some(r) if !self.is_operator_admin(r) => {
                 self.view_only_hint(r)
             }
-            _ => " i invite · t token · a prompt · p/d role · x revoke · D del · n new · L leave · Click msg/peer".to_string(),
+            _ => " m message · P pause/resume · i invite · t token · x revoke · D del · n new · L leave".to_string(),
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
@@ -2077,7 +2157,13 @@ impl Dashboard {
             bold(Color::Cyan)
         };
         let block = panel(true)
-            .title_top(Line::from(Span::styled(" Log entry ", bold(Color::Yellow))).left_aligned())
+            .title_top(
+                Line::from(Span::styled(
+                    format!(" {} ", popup.label),
+                    bold(Color::Yellow),
+                ))
+                .left_aligned(),
+            )
             .title_top(
                 Line::from(vec![
                     Span::styled(copy_label, copy_btn_style),
@@ -2168,6 +2254,8 @@ impl Dashboard {
                     hint("Enter", "open"),
                 ],
                 (Focus::Logs, MainTab::Rooms) => vec![
+                    hint("?", "help"),
+                    hint("m", "message"),
                     hint("↑↓", "scroll"),
                     hint("←→", "tab"),
                     hint("Tab", "pane"),
@@ -2181,7 +2269,11 @@ impl Dashboard {
                 (Focus::Logs, MainTab::Stats) => {
                     vec![hint("↑↓", "scroll"), hint("←→", "tab"), hint("w", "window")]
                 }
-                (Focus::Agents, _) => vec![hint("↑↓", "select row")],
+                (Focus::Agents, _) => vec![
+                    hint("↑↓", "select row"),
+                    hint("Enter", "details"),
+                    hint("M", "mail"),
+                ],
                 (Focus::Env, _) => vec![
                     hint("↑↓", "select"),
                     hint("Enter", "edit"),
@@ -2710,7 +2802,7 @@ impl Dashboard {
     /// join when the operator is not a member yet.
     fn view_only_tag(&self, room: &OperatorRoom) -> String {
         if self.is_operator_member(room) {
-            return " (view-only · not admin)".into();
+            return " (participant)".into();
         }
         match self.join_eligibility(room) {
             Ok(true) => " (invited · press J to join)".into(),
@@ -2724,7 +2816,11 @@ impl Dashboard {
         let op = self.operator_name();
         let tail = "n new room · a prompt · Click msg to view/copy";
         if self.is_operator_member(room) {
-            return format!(" view-only (not admin of this room) · L leave · {tail}");
+            return if room.paused {
+                " Paused · only admins can post · L leave".into()
+            } else {
+                format!(" m message · L leave · {tail}")
+            };
         }
         match self.join_eligibility(room) {
             Ok(true) => format!(" {op} is invited · press J to join · {tail}"),
@@ -2892,8 +2988,27 @@ impl Dashboard {
                             }
                         }
                         RoomPrompt::Token { room, input } => {
-                            let agent = Some(input.trim().to_string()).filter(|s| !s.is_empty());
-                            Some(RoomAction::CreateInviteToken { room, agent })
+                            let mut words = input.split_whitespace();
+                            let agent = words.next().filter(|s| *s != "*").map(str::to_owned);
+                            if let Some(raw) = words.next() {
+                                if let Ok(seconds) = raw.parse::<u64>() {
+                                    if words.next().is_none() {
+                                        self.dispatch_room_action(
+                                            RoomAction::CreateExpiringToken {
+                                                room,
+                                                agent,
+                                                expires_in_secs: seconds,
+                                            },
+                                        );
+                                        return false;
+                                    }
+                                }
+                                self.room_status =
+                                    Some((false, "Use agent or * followed by seconds".into()));
+                                None
+                            } else {
+                                Some(RoomAction::CreateInviteToken { room, agent })
+                            }
                         }
                         RoomPrompt::Revoke {
                             room, mode, input, ..
@@ -2925,7 +3040,15 @@ impl Dashboard {
                                 self.room_status = Some((false, "enter a room name".into()));
                                 None
                             } else {
-                                Some(RoomAction::CreateRoom { room: name, public })
+                                if let Some((room, desc)) = name.split_once(char::is_whitespace) {
+                                    Some(RoomAction::CreateDescribedRoom {
+                                        room: room.into(),
+                                        description: desc.trim().into(),
+                                        public,
+                                    })
+                                } else {
+                                    Some(RoomAction::CreateRoom { room: name, public })
+                                }
                             }
                         }
                         RoomPrompt::DeleteRoom { room } => {
@@ -3082,8 +3205,15 @@ impl Dashboard {
     }
 
     fn open_log_popup(&mut self, rev_index: usize) {
-        if let Some(line) = self.logs.iter().rev().nth(rev_index) {
+        if let Some(line) = self
+            .visible_logs
+            .iter()
+            .rev()
+            .nth(rev_index)
+            .and_then(|&i| self.log_source.get(i))
+        {
             self.log_popup = Some(LogPopup {
+                label: "Log entry",
                 text: line.clone(),
                 scroll: 0,
             });
@@ -3099,8 +3229,10 @@ impl Dashboard {
                 self.log_popup = None;
             }
             KeyCode::Char('c') | KeyCode::Char('y') => {
-                if let Some(text) = self.log_popup.as_ref().map(|p| p.text.clone()) {
-                    self.copy_value(CopyTarget::LogPopup, "Log entry", text);
+                if let Some((label, text)) =
+                    self.log_popup.as_ref().map(|p| (p.label, p.text.clone()))
+                {
+                    self.copy_value(CopyTarget::LogPopup, label, text);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -3139,14 +3271,23 @@ impl Dashboard {
     /// clicking a visible log row opens its full popup; clicking `[×]` or
     /// outside the popup closes it; scroll wheel scrolls the popup or pane.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        if self.editor.is_some()
+            || self.overlay.is_some()
+            || self.room_prompt.is_some()
+            || self.env_edit.is_some()
+        {
+            return;
+        }
         if self.log_popup.is_some() {
             match kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if rect_contains(self.popup_copy_rect, column, row)
                         || rect_contains(self.popup_inner_rect, column, row)
                     {
-                        if let Some(text) = self.log_popup.as_ref().map(|p| p.text.clone()) {
-                            self.copy_value(CopyTarget::LogPopup, "Log entry", text);
+                        if let Some((label, text)) =
+                            self.log_popup.as_ref().map(|p| (p.label, p.text.clone()))
+                        {
+                            self.copy_value(CopyTarget::LogPopup, label, text);
                         }
                     } else if rect_contains(self.popup_close_rect, column, row)
                         || !self
@@ -3205,6 +3346,11 @@ impl Dashboard {
                     let offset = (row - self.logs_inner.y) as usize;
                     self.focus = Focus::Logs;
                     self.open_log_popup(self.log_scroll.saturating_add(offset));
+                } else if self.main_tab == MainTab::Rooms
+                    && rect_contains(self.room_btn_message, column, row)
+                {
+                    self.focus = Focus::Logs;
+                    self.open_message();
                 } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_btn_invite, column, row)
                 {
@@ -3301,6 +3447,7 @@ impl Dashboard {
                     let offset = (row - self.room_msgs_area.y) as usize;
                     if let Some(m) = self.room_messages.get(start.saturating_add(offset)) {
                         self.log_popup = Some(LogPopup {
+                            label: "Log entry",
                             text: format_room_message_full(m),
                             scroll: 0,
                         });
@@ -3344,6 +3491,17 @@ impl Dashboard {
     /// Applies one key press. Returns `true` when the user asked to quit
     /// (`q`, `Esc` when no overlay is open, `Ctrl-C`, or confirmed restart `R`).
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if self.editor.is_some() || self.overlay.is_some() {
+            if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+                return true;
+            }
+            if self.editor.is_some() {
+                self.edit_input(code, mods);
+            } else {
+                self.overlay_key(code, mods);
+            }
+            return false;
+        }
         if self.log_popup.is_some() {
             return self.on_popup_key(code, mods);
         }
@@ -3354,6 +3512,43 @@ impl Dashboard {
             return self.on_room_prompt_key(code, mods);
         }
         match code {
+            KeyCode::Char('?') => self.overlay = Some(tools::Overlay::Help),
+            KeyCode::Char('M') => {
+                let to = if self.focus == Focus::Agents {
+                    self.table
+                        .selected()
+                        .and_then(|i| self.overview.agents.get(i))
+                        .map(|a| a.name.clone())
+                } else {
+                    None
+                };
+                self.open_mail(to);
+            }
+            KeyCode::Char('A') => self.open_activity(),
+            KeyCode::Char('m') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_message()
+            }
+            KeyCode::Char('P') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_pause()
+            }
+            KeyCode::Char('X') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
+                self.open_revoke_token()
+            }
+            KeyCode::Char('/') if self.focus == Focus::Logs && self.main_tab == MainTab::Logs => {
+                self.search_logs()
+            }
+            KeyCode::Char(' ') if self.focus == Focus::Logs && self.main_tab == MainTab::Logs => {
+                self.log_paused = !self.log_paused
+            }
+            KeyCode::Char('f') if self.focus == Focus::Logs && self.main_tab == MainTab::Logs => {
+                self.log_level = match self.log_level {
+                    None => Some("INFO"),
+                    Some("INFO") => Some("WARN"),
+                    Some("WARN") => Some("ERROR"),
+                    _ => None,
+                };
+                self.refilter_logs();
+            }
             KeyCode::Char('q') => return true,
             KeyCode::Esc => {
                 if self.show_env {
@@ -3524,7 +3719,7 @@ impl Dashboard {
             KeyCode::End => {
                 if self.focus == Focus::Logs {
                     match self.main_tab {
-                        MainTab::Logs => self.log_scroll = self.logs.len(),
+                        MainTab::Logs => self.log_scroll = self.visible_logs.len(),
                         MainTab::Rooms => self.room_msg_scroll = 0,
                         MainTab::Stats => self.stats_scroll = 0,
                     }
@@ -3536,11 +3731,13 @@ impl Dashboard {
             KeyCode::Enter if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 if let Some(m) = self.room_messages.last() {
                     self.log_popup = Some(LogPopup {
+                        label: "Log entry",
                         text: format_room_message_full(m),
                         scroll: 0,
                     });
                 }
             }
+            KeyCode::Enter if self.focus == Focus::Agents => self.open_agent_details(),
             KeyCode::Enter if self.focus == Focus::Env => self.open_env_editor(),
             KeyCode::Char(' ') if self.focus == Focus::Env => self.cycle_selected_env(),
             KeyCode::Char('d') | KeyCode::Backspace if self.focus == Focus::Env => {

@@ -3333,3 +3333,181 @@ fn local_timer_writes_an_offset_timestamp() {
     assert!(matches!(&out[23..24], "+" | "-"), "{out}");
     assert_eq!(&out[26..27], ":", "{out}");
 }
+
+#[test]
+fn participant_can_compose_without_triggering_dashboard_shortcuts() {
+    let mut room = join_room("lounge", true);
+    room.members.push(OperatorMember {
+        agent: "Operator".into(),
+        role: Some(Role::Participant),
+        fingerprint: None,
+        unread: 0,
+    });
+    let (mut dash, actions) = join_dash(vec![room], Ok("sent".into()));
+    assert!(rendered(&mut dash, 120, 32).contains("[Message]"));
+    dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+    for c in "quiet 🚀".chars() {
+        assert!(!dash.on_key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert!(rendered(&mut dash, 100, 25).contains("quiet 🚀"));
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::SendMessage {
+            room: "lounge".into(),
+            text: "quiet 🚀".into()
+        }]
+    );
+}
+
+#[test]
+fn mouse_composer_posts_verified_multiline_message_on_real_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+    let sender = bus.clone();
+    let mut dash = dashboard().with_room_handler(move |action| {
+        handle.block_on(execute_room_action(&sender, &op, action))
+    });
+    dash.set_main_tab(MainTab::Rooms);
+    dash.on_key(KeyCode::Char('n'), KeyModifiers::NONE);
+    dash.on_paste("lounge Talking to agents");
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    let rooms = rt.block_on(bus.operator_view()).unwrap().rooms;
+    assert_eq!(rooms[0].description.as_deref(), Some("Talking to agents"));
+    dash.update_rooms(rooms, None);
+    let (x, y) = find(&painted(&mut dash, 140, 36), "[Message]");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    dash.on_paste("qD\r\nhello 🌎!");
+    dash.on_key(KeyCode::Left, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Backspace, KeyModifiers::NONE);
+    dash.on_paste("世界");
+    let room = RoomName::parse("lounge").unwrap();
+    assert!(rt
+        .block_on(bus.operator_room_messages(&room, 10))
+        .unwrap()
+        .is_empty());
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    let messages = rt.block_on(bus.operator_room_messages(&room, 10)).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].from, "Operator");
+    assert!(messages[0].verified && messages[0].signed);
+    assert_eq!(messages[0].text.as_deref(), Some("qD\nhello 世界!"));
+}
+
+#[test]
+fn failed_send_keeps_draft_and_refresh_cannot_redirect_it() {
+    let (mut dash, actions) = join_dash(
+        vec![sample_rooms()[1].clone()],
+        Err("delivery failed".into()),
+    );
+    dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(actions.lock().unwrap().is_empty());
+    dash.on_paste("private draft");
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    let screen = rendered(&mut dash, 140, 32);
+    assert!(
+        screen.contains("delivery failed") && screen.contains("private draft"),
+        "{screen}"
+    );
+    let mut other = sample_rooms()[1].clone();
+    other.room = "other".into();
+    dash.update_rooms(vec![other], None);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(actions.lock().unwrap().len(), 1);
+    dash.on_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!rendered(&mut dash, 140, 32).contains("private draft"));
+}
+
+#[test]
+fn blocked_rooms_never_dispatch_plaintext() {
+    let mut paused = sample_rooms()[1].clone();
+    paused.members[0].role = Some(Role::Participant);
+    paused.paused = true;
+    let mut encrypted = sample_rooms()[1].clone();
+    encrypted.encrypted = true;
+    let mut unsigned = sample_rooms()[1].clone();
+    unsigned.signed = false;
+    for room in [paused, encrypted, unsigned, sample_rooms()[0].clone()] {
+        let (mut dash, actions) = join_dash(vec![room], Ok("ok".into()));
+        assert!(!rendered(&mut dash, 140, 32).contains("[Message]"));
+        dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        dash.on_paste("secret");
+        dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(actions.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn admin_prompts_dispatch_pause_expiring_token_and_revocation() {
+    let (mut dash, actions) = join_dash(vec![sample_rooms()[1].clone()], Ok("ok".into()));
+    for (key, input) in [('P', "maintenance"), ('t', "* 120"), ('X', "token-id")] {
+        dash.on_key(KeyCode::Char(key), KeyModifiers::NONE);
+        dash.on_paste(input);
+        dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    }
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![
+            RoomAction::PauseRoom {
+                room: "secret".into(),
+                reason: "maintenance".into()
+            },
+            RoomAction::CreateExpiringToken {
+                room: "secret".into(),
+                agent: None,
+                expires_in_secs: 120
+            },
+            RoomAction::RevokeToken {
+                room: "secret".into(),
+                token: "token-id".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn log_filters_keep_the_paused_snapshot_and_help_consumes_shortcuts() {
+    let mut dash = dashboard();
+    dash.update(
+        vec![
+            "now WARN apples".into(),
+            "now INFO Apples".into(),
+            "now INFO pears".into(),
+        ],
+        Overview::default(),
+    );
+    for c in ['?', 'q', ' ', 'f', '/'] {
+        assert!(!dash.on_key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    dash.on_paste("APPLE");
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    dash.update(vec![], Overview::default());
+    let screen = rendered(&mut dash, 140, 32);
+    assert!(
+        screen.contains("INFO Apples")
+            && !screen.contains("pears")
+            && !screen.contains("WARN apples"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn agent_details_show_registered_and_room_keys_separately() {
+    let mut dash = dashboard().with_agent_key_lookup(|_| Some("roster-key".into()));
+    dash.update(vec![], overview(0, vec![agent("Orion", 1, 0)]));
+    dash.update_rooms(sample_rooms(), None);
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    let screen = rendered(&mut dash, 140, 40);
+    for label in ["Agent details", "roster-key", "#lobby", "bbbb"] {
+        assert!(screen.contains(label), "{screen}");
+    }
+}

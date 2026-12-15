@@ -395,11 +395,18 @@ async fn run_daemon() -> ExitCode {
             let rooms_bus = bus.clone();
             let rooms_handle = handle.clone();
             let stats_bus = bus.clone();
+            let key_bus = bus.clone();
+            let key_handle = handle.clone();
+            let mail_bus = bus.clone();
+            let mail_handle = handle.clone();
+            let mail_operator = op_handle.clone();
+            let activity_bus = bus.clone();
+            let activity_handle = handle.clone();
             let action_bus = bus;
             let action_handle = handle;
             tui::run_guarded(
                 || {
-                    tui::run_live(
+                    tui::run_live_with_tools(
                         tui::LiveFeeds {
                             overview: || overview_handle.block_on(overview_bus.overview()).ok(),
                             live_rooms: move |selected: Option<&str>| {
@@ -437,6 +444,26 @@ async fn run_daemon() -> ExitCode {
                         info,
                         &running,
                         cfg,
+                        |dash| {
+                            dash.with_agent_key_lookup(move |name| {
+                                let agent = mentischat::names::AgentName::parse(name).ok()?;
+                                key_handle
+                                    .block_on(key_bus.agent_key(&agent))
+                                    .ok()?
+                                    .map(|k| k.fingerprint)
+                            })
+                            .with_mail_handler(move |action| {
+                                let op = mail_operator
+                                    .as_ref()
+                                    .ok_or_else(|| "operator agent is unavailable".to_string())?;
+                                mail_handle
+                                    .block_on(tui::execute_mail_action(&mail_bus, op, action))
+                            })
+                            .with_activity_handler(move |action| {
+                                activity_handle
+                                    .block_on(tui::execute_activity_action(&activity_bus, action))
+                            })
+                        },
                     )
                 },
                 &quit,

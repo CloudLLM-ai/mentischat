@@ -8,7 +8,8 @@ talks to the real daemon. The other journeys use REST, WebSocket or stdio.
 A successful pull marks mail read before the application confirms receipt.
 An interrupted response can therefore leave a message visible only in
 history. A dropped stream can repeat a message that the client saw but
-did not acknowledge. The restart tests cover queued mail and clean shutdown.
+did not acknowledge. The restart journeys cover queued mail and clean shutdown. Separate journal
+tests cover crash recovery when durable mail is enabled.
 See [delivery and retention](../README.md#delivery-and-retention) and
 [the delivery review](https://github.com/CloudLLM-ai/mentischat/issues/34).
 
@@ -25,6 +26,9 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::restart_over_proxy`
 - `tests/journeys.rs::restart_over_gateway`
 - `tests/snapshot.rs::a_restart_restores_roster_mail_read_state_history_and_holds`
+- `tests/listen_process.rs::a_persisted_daemon_restart_is_ridden_out`
+- `tests/mail_journal.rs::acknowledged_mail_stays_read_after_a_crash`
+- `tests/mail_journal.rs::an_unflushed_acknowledgement_redelivers_the_same_id`
 - `tests/soak.rs::soak_smoke`
 
 ## 2. A connected `/notify` watcher reports mail that stays unread in the queue, a stream lease or a room.
@@ -38,6 +42,7 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::room_wake_over_stream`
 - `tests/journeys.rs::room_wake_over_proxy`
 - `tests/notify.rs::test_a_watcher_announces_mail_a_stream_holds`
+- `tests/listen_process.rs::two_agents_with_and_without_wake_each_get_their_mail`
 
 ## 3. A successful `check_inbox` pull marks returned messages read and makes them visible in `history`.
 
@@ -62,6 +67,10 @@ A guard is written `tests/FILE.rs::NAME`.
 ## 5. A dropped stream returns its unacknowledged mail to the inbox.
 
 - `tests/journeys.rs::dropped_stream_returns_its_mail`
+- `tests/client_pull_recovery.rs::a_disconnect_before_the_ack_delivers_the_mail_once`
+- `tests/client_pull_recovery.rs::a_disconnect_after_the_ack_delivers_the_mail_once`
+- `tests/client_pull_recovery.rs::interrupted_stdio_output_leaves_the_mail_unacknowledged`
+- `tests/session_lease_http.rs::a_displaced_session_is_refused_on_ws_and_http_and_the_holder_keeps_the_mail`
 - `tests/stream.rs::unacknowledged_mail_returns_in_order_when_the_stream_ends`
 - `tests/stream.rs::room_mail_is_leased_and_wound_back_on_drop`
 - `tests/ws.rs::unacknowledged_mail_comes_back_by_pull_and_by_a_new_stream`

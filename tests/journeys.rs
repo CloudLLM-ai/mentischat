@@ -386,6 +386,7 @@ impl GatewayHost {
             access: access.config(),
             max_names: 16,
             rate_limit: 10_000,
+            max_in_flight: gateway::MAX_IN_FLIGHT,
             log_email: false,
         };
         let bound = gateway::bind(

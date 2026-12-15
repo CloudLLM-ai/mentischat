@@ -24,6 +24,9 @@ mod common;
 
 const WAIT: Duration = Duration::from_secs(900);
 
+/// The longest a test in real time waits for a state.
+const REAL_WAIT: Duration = Duration::from_secs(30);
+
 fn addr() -> SocketAddr {
     "127.0.0.1:9482".parse().unwrap()
 }
@@ -36,12 +39,26 @@ fn detail(state: &GatewayState) -> &str {
     }
 }
 
-/// Wait until the link's state satisfies `pred`, and return it.
+/// Wait until the link's state satisfies `pred`, and return it. In a test with
+/// paused time the limit is virtual and costs nothing.
 async fn until(link: &GatewayLink, pred: impl Fn(&GatewayState) -> bool) -> GatewayState {
+    until_within(link, pred, WAIT).await
+}
+
+/// [`until`] for a test that runs in real time, where the limit is real.
+async fn until_real(link: &GatewayLink, pred: impl Fn(&GatewayState) -> bool) -> GatewayState {
+    until_within(link, pred, REAL_WAIT).await
+}
+
+async fn until_within(
+    link: &GatewayLink,
+    pred: impl Fn(&GatewayState) -> bool,
+    limit: Duration,
+) -> GatewayState {
     let mut state = link.subscribe();
-    let found = tokio::time::timeout(WAIT, state.wait_for(|s| pred(s)))
+    let found = tokio::time::timeout(limit, state.wait_for(|s| pred(s)))
         .await
-        .expect("the state was never reached")
+        .unwrap_or_else(|_| panic!("the state was not reached in {limit:?}"))
         .expect("the link closed");
     found.clone()
 }
@@ -499,7 +516,7 @@ async fn the_real_gateway_follows_its_port_and_its_switch() {
         config(listen),
     );
 
-    let state = until(&link, retrying(RetryReason::BindFailed)).await;
+    let state = until_real(&link, retrying(RetryReason::BindFailed)).await;
     assert!(
         detail(&state).contains(&listen.to_string()),
         "the detail names the address: {}",
@@ -512,17 +529,17 @@ async fn the_real_gateway_follows_its_port_and_its_switch() {
     );
     drop(blocker);
     assert_eq!(
-        until(&link, serving).await,
+        until_real(&link, serving).await,
         GatewayState::Serving { addr: listen }
     );
     assert!(listening(listen));
 
     link.set_wanted(false).unwrap();
-    until(&link, stopped).await;
+    until_real(&link, stopped).await;
     assert!(!listening(listen), "off closes the port");
 
     link.set_wanted(true).unwrap();
-    until(&link, serving).await;
+    until_real(&link, serving).await;
     assert!(listening(listen), "on opens it again");
 
     supervisor.shutdown().await;
@@ -728,7 +745,7 @@ async fn real_gateway() -> (Arc<GatewayLink>, Supervisor, SocketAddr, tempfile::
         "127.0.0.1:9".parse().unwrap(),
         config(listen),
     );
-    until(&link, serving).await;
+    until_real(&link, serving).await;
     assert!(listening(listen));
     (link, supervisor, listen, dir)
 }

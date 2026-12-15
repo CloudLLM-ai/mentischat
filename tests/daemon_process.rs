@@ -352,6 +352,94 @@ fn test_bad_configuration_exits_two() {
     );
 }
 
+/// `mentischat check-config` runs the checks a restart runs on the environment
+/// it is given: exit 0 and the gateway's address (or `off`) when they pass,
+/// exit 2 with the reason when any variable is refused, never the Access
+/// settings, and no port bound.
+#[test]
+fn test_check_config_validates_what_a_restart_validates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let check = |vars: &[(&str, &str)]| {
+        let mut cmd = command(dir.path());
+        cmd.arg("check-config")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().expect("runs");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, out, err) = check(&[]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (Some(0), "gateway: off\n", "")
+    );
+
+    // Without the client the daemon cannot serve a gateway, and says so.
+    #[cfg(not(feature = "e2e"))]
+    {
+        let (code, _, err) = check(&[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482")]);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("needs the client"), "{err}");
+    }
+
+    #[cfg(feature = "e2e")]
+    {
+        const AUD: &str = "SECRET-AUD-TAG-0123";
+        let on = [
+            ("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482"),
+            ("MENTISCHAT_ACCESS_TEAM", "aseryx"),
+            ("MENTISCHAT_ACCESS_AUD", AUD),
+        ];
+        let (code, out, err) = check(&on);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, "gateway: 127.0.0.1:9482\n");
+        assert!(!out.contains(AUD) && !err.contains(AUD) && !out.contains("aseryx"));
+
+        // A gateway setting the daemon would refuse at start.
+        for (broken, want) in [
+            ("MENTISCHAT_GATEWAY_ADDR=0.0.0.0:9482", "loopback"),
+            ("MENTISCHAT_GATEWAY_ADDR=9482", "HOST:PORT"),
+            ("MENTISCHAT_ACCESS_AUD=", "Access team and AUD"),
+            ("MENTISCHAT_ACCESS_TEAM=Not A Team", "team"),
+        ] {
+            let (name, value) = broken.split_once('=').unwrap();
+            let vars: Vec<(&str, &str)> = on
+                .iter()
+                .map(|&(n, v)| if n == name { (n, value) } else { (n, v) })
+                .collect();
+            let (code, out, err) = check(&vars);
+            assert_eq!(code, Some(2), "{broken}: {out} {err}");
+            assert!(out.is_empty(), "{broken}: {out}");
+            assert!(err.contains(want), "{broken}: {err}");
+            assert!(!err.contains(AUD), "{broken}: {err}");
+        }
+    }
+
+    // Every restart-required variable is checked, not only the gateway's.
+    for (name, value, want) in [
+        ("MENTISCHAT_LISTEN_PORT", "http", "MENTISCHAT_LISTEN_PORT"),
+        ("MENTISCHAT_READ_TTL", "soon", "MENTISCHAT_READ_TTL"),
+        ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:9483", "TLS"),
+    ] {
+        let (code, _, err) = check(&[(name, value)]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(err.contains(want), "{name}: {err}");
+    }
+
+    // It takes no argument, and starts nothing: the data directory stays empty.
+    let mut cmd = command(dir.path());
+    let out = cmd.args(["check-config", "now"]).output().expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 /// The daemon needs a data directory: with neither `MENTISCHAT_DIR` nor `HOME`
 /// it refuses to start instead of guessing one.
 #[test]
@@ -405,12 +493,10 @@ fn run_client(keys: &Path, args: &[&str], stdin: &str) -> (Option<i32>, String, 
         .expect("piped stdin")
         .write_all(stdin.as_bytes())
         .expect("write stdin");
-    let out = child.wait_with_output().expect("client output");
-    (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let what = format!("`client {}`", args.join(" "));
+    let (status, stdout, stderr) =
+        common::process::output_within(child, &what, std::time::Duration::from_secs(60));
+    (status.code(), stdout, stderr)
 }
 
 /// `client key init` creates an identity and prints its public key; `key show`
@@ -587,6 +673,7 @@ fn test_client_run_refuses_a_non_loopback_daemon() {
 
 /// `mentischat client key rotate` replaces the agent's key on the daemon and
 /// in its key file, through the real binaries.
+#[cfg(feature = "e2e")]
 #[test]
 fn test_client_key_rotate_replaces_the_key_everywhere() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -633,6 +720,7 @@ fn test_client_key_rotate_replaces_the_key_everywhere() {
 /// `mentischat client room` and `client whois` run against a live daemon: the
 /// founder sees itself as admin, a refused admin op exits non-zero with the
 /// daemon's code, and a malformed command line exits 2.
+#[cfg(feature = "e2e")]
 #[test]
 fn test_client_room_and_whois_commands() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -771,19 +859,22 @@ fn try_plain(addr: SocketAddr) -> std::io::Result<(u16, String)> {
     common::process::try_http(addr, "GET", "/health", None)
 }
 
+/// Run the daemon with `envs` until it exits by itself, and check its exit
+/// code and that its stderr says `needle`.
+fn refused(envs: &[(&str, &str)], code: i32, needle: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let (got, stderr) = run_to_exit(cmd);
+    assert_eq!(got, Some(code), "{envs:?}: {stderr}");
+    assert!(stderr.contains(needle), "{envs:?}: {stderr}");
+}
+
 /// The remote settings that cannot work stop the daemon before it serves.
 #[test]
 fn test_bad_remote_configuration_exits_before_serving() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let refused = |envs: &[(&str, &str)], code: i32, needle: &str| {
-        let mut cmd = command(dir.path());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let (got, stderr) = run_to_exit(cmd);
-        assert_eq!(got, Some(code), "{envs:?}: {stderr}");
-        assert!(stderr.contains(needle), "{envs:?}: {stderr}");
-    };
     // A remote dashboard with no remote listener to put it on.
     refused(
         &[("MENTISCHAT_REMOTE_DASHBOARD", "1")],
@@ -935,7 +1026,18 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
 
+    #[cfg(feature = "e2e")]
+    let gateway_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    };
+
     let dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(feature = "e2e")]
+    let mut cmd = gateway_command(dir.path(), &format!("127.0.0.1:{gateway_port}"));
+    #[cfg(not(feature = "e2e"))]
     let mut cmd = command(dir.path());
     cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string())
         .env("MENTISCHAT_DASHBOARD_PIN", "testpin123456")
@@ -987,9 +1089,27 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
         !lines.is_empty(),
         "plain mode also captures logs for dashboard"
     );
+    // Newest first: the "serving MCP" line closes startup, so it sits above the
+    // line that opened the store, and the stamps (HH:MM:SS since start) never
+    // increase down the list.
+    let lines: Vec<&str> = lines.iter().map(|l| l.as_str().unwrap()).collect();
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no log line contains '{needle}': {lines:?}"))
+    };
     assert!(
-        lines[0].as_str().unwrap().contains("serving MCP"),
-        "newest startup line is on top: {lines:?}"
+        position("serving MCP") < position("sqlite store opened"),
+        "newest line first: {lines:?}"
+    );
+    let stamps: Vec<&str> = lines
+        .iter()
+        .map(|l| l.split_once("  ").map_or(*l, |(stamp, _)| stamp))
+        .collect();
+    assert!(
+        stamps.windows(2).all(|pair| pair[0] >= pair[1]),
+        "stamps must not increase down the list: {lines:?}"
     );
 
     // Stage a restart-required variable (MENTISCHAT_OPERATOR) and restart in place.
@@ -1033,6 +1153,22 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(verified, "restarted daemon did not serve updated operator");
+
+    // The restarted daemon serves the gateway on the same address.
+    #[cfg(feature = "e2e")]
+    {
+        let gateway = SocketAddr::from(([127, 0, 0, 1], gateway_port));
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = None;
+        while status.is_none() && std::time::Instant::now() < deadline {
+            status = common::process::try_http(gateway, "POST", "/mcp", Some(ping))
+                .ok()
+                .map(|(code, _)| code);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(status, Some(401), "the restarted daemon serves the gateway");
+    }
 
     let status = daemon.terminate();
     assert!(status.success(), "clean shutdown after restart: {status:?}");
@@ -1083,10 +1219,19 @@ fn daemon_reports_startup_errors_and_discards_corrupt_snapshot_when_ephemeral() 
     let mut cmd = command(&eph_dir);
     cmd.env("MENTISCHAT_PERSIST", "0");
     let daemon = Running::start(cmd);
-    let addr = daemon.addr.to_string();
+    let status = daemon.terminate();
+    assert!(status.success(), "{status:?}");
+}
 
-    // 3. Client CLI subcommands: key import, --harness missing key, failed key rotate, and stream EOF.
+/// Client CLI subcommands against a running daemon: key import, `--harness`
+/// with a missing key, a failed key rotate, and stream EOF.
+#[cfg(feature = "e2e")]
+#[test]
+fn client_subcommands_run_against_a_daemon() {
     use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Running::start(command(dir.path()));
+    let addr = daemon.addr.to_string();
     let keys = tempfile::tempdir().unwrap();
     let seed_path = dir.path().join("seed.bin");
     std::fs::write(&seed_path, format!("{}\n", "2a".repeat(32))).unwrap();
@@ -1230,4 +1375,329 @@ fn test_client_key_rotate_abandons_a_refused_rotation_and_finishes_an_interrupte
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("finished an interrupted rotation"), "{out}");
     assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// The gateway's address, from the line the daemon logs when it listens.
+#[cfg(feature = "e2e")]
+fn gateway_addr(daemon: &Running) -> SocketAddr {
+    let line = daemon.wait_for_log("gateway listening");
+    line.split("addr=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|addr| addr.parse().ok())
+        .unwrap_or_else(|| panic!("no address in {line}"))
+}
+
+/// The gateway settings as a daemon's environment: `addr` and a made-up
+/// Access app, with the client folder inside `dir`.
+#[cfg(feature = "e2e")]
+fn gateway_command(dir: &Path, addr: &str) -> Command {
+    let mut cmd = command(dir);
+    cmd.env("MENTISCHAT_GATEWAY_ADDR", addr)
+        .env("MENTISCHAT_ACCESS_TEAM", "aseryx")
+        .env("MENTISCHAT_ACCESS_AUD", "abc123")
+        .env("MENTISCHAT_CLIENT_DIR", dir.join("client"));
+    cmd
+}
+
+/// On the stop signal the daemon stops its gateway first, while the mailbox
+/// still answers the calls the gateway is draining, and closes the mailbox
+/// after.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_stops_before_the_mailbox_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
+    let _ = gateway_addr(&daemon);
+    let (status, lines) = daemon.terminate_with_log();
+    assert_eq!(status.code(), Some(0));
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no log line contains '{needle}': {lines:?}"))
+    };
+    assert!(
+        at("shutting down") < at("the gateway is stopped"),
+        "the gateway stops once the stop signal has come: {lines:?}"
+    );
+    assert!(
+        at("the gateway is stopped") < at("the mailbox is closed"),
+        "the gateway stopped before the mailbox closed: {lines:?}"
+    );
+}
+
+/// `MENTISCHAT_GATEWAY_ADDR` makes the daemon serve the HTTP gateway on a
+/// second listener, which wants an Access token and refuses browsers, while
+/// loopback is exactly as it was.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_is_served_beside_loopback() {
+    use common::process::http_with;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
+    let gateway = gateway_addr(&daemon);
+    assert_ne!(gateway, daemon.addr);
+    let serving = daemon.wait_for_log("the gateway is serving");
+    assert!(serving.contains(&gateway.to_string()), "{serving}");
+
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    assert_eq!(http(gateway, "POST", "/mcp", Some(ping)).0, 401);
+    // Each request is logged, with its status and why it was refused.
+    let request = daemon.wait_for_log("gateway request");
+    assert!(request.contains("status=401"), "{request}");
+    assert!(request.contains("http=POST"), "{request}");
+    let browser = [("Origin", "https://evil.example")];
+    assert_eq!(
+        http_with(gateway, "POST", "/mcp", &browser, Some(ping)).0,
+        403
+    );
+    assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
+    // A stop closes the gateway's port before the daemon exits, and says so.
+    let (status, log) = daemon.terminate_with_log();
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        log.iter().any(|l| l.contains("the gateway is stopped")),
+        "{log:?}"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&gateway, std::time::Duration::from_secs(1)).is_err()
+    );
+}
+
+/// The dashboard's gateway switch closes the gateway's port and opens it
+/// again, `/health` follows, and a local agent keeps sending throughout.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_switch_closes_and_reopens_its_port_while_agents_send() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+    let gateway = probe.local_addr().unwrap();
+    drop(probe);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = gateway_command(dir.path(), &gateway.to_string());
+    cmd.env("MENTISCHAT_DASHBOARD_PIN", "testpin123456");
+    let daemon = Running::start(cmd);
+    let addr = daemon.addr;
+    assert_eq!(gateway_addr(&daemon), gateway);
+
+    let listening =
+        |on: bool| TcpStream::connect_timeout(&gateway, Duration::from_millis(300)).is_ok() == on;
+    let settle = |on: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !listening(on) {
+            assert!(Instant::now() < deadline, "the port never went to {on}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let state = || -> String {
+        let (status, body) = http(addr, "GET", "/health", None);
+        assert_eq!(status, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        v["gateway"]["state"].as_str().unwrap_or("").to_string()
+    };
+    let settle_state = |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state() != want {
+            assert!(Instant::now() < deadline, "the state never became {want}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let raw = |req: String| -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(common::process::STARTUP)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").expect("http split");
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head.to_string(), body.to_string())
+    };
+    let form = "pin=testpin123456";
+    let (status, head, _) = raw(format!(
+        "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    ));
+    assert_eq!(status, 303, "{head}");
+    let cookie = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("set-cookie")
+                .then(|| v.trim().split(';').next().unwrap_or("").to_string())
+        })
+        .expect("session cookie");
+    let switch = |wanted: bool| {
+        let body = format!(r#"{{"wanted":{wanted}}}"#);
+        raw(format!(
+            "POST /dashboard/api/gateway HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nX-MentisChat-Dashboard: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    };
+
+    let (a, b) = (keys(1), keys(2));
+    enroll(addr, "ana", &a);
+    enroll(addr, "ben", &b);
+    let mut counter = 0;
+    let mut send = || {
+        counter += 1;
+        let (status, reply) = send_signed(addr, &a, ("ana", "ben"), counter, "still here");
+        assert_eq!(status, 200, "{reply}");
+    };
+
+    settle(true);
+    settle_state("serving");
+    send();
+
+    let (status, _, body) = switch(false);
+    assert_eq!(status, 200, "{body}");
+    settle(false);
+    settle_state("stopped");
+    send();
+
+    let (status, _, body) = switch(true);
+    assert_eq!(status, 200, "{body}");
+    settle(true);
+    settle_state("serving");
+    send();
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// `client run --harness gateway --http ADDR` serves the gateway on its own
+/// until it is told to stop, and then exits cleanly.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_standalone_gateway_listens_until_it_is_stopped() {
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut gateway = Kill(
+        Command::new(common::process::BIN)
+            .args(["client", "run", "--harness", "gateway", "--http"])
+            .arg(addr.to_string())
+            .args(["--access-team", "aseryx", "--access-aud", "abc123"])
+            .env("MENTISCHAT_CLIENT_DIR", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the gateway"),
+    );
+    // The port is bound before the server is built, so wait for it to answer.
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        common::process::try_http(addr, "POST", "/mcp", Some(ping)),
+        Ok((401, _))
+    ) {
+        assert!(Instant::now() < deadline, "the gateway never answered");
+        assert!(
+            gateway.0.try_wait().expect("poll").is_none(),
+            "the gateway exited before it answered"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = Command::new("kill")
+        .args(["-TERM", &gateway.0.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(stopped.success());
+    assert_eq!(common::process::wait_exit(&mut gateway.0).code(), Some(0));
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
+}
+
+/// Without `MENTISCHAT_GATEWAY_ADDR` there is no gateway line, even with the
+/// Access settings present.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_no_gateway_without_its_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = gateway_command(dir.path(), "");
+    cmd.env("MENTISCHAT_GATEWAY_ADDR", "");
+    let mut daemon = Running::start(cmd);
+    let log = daemon.drain_log();
+    assert!(!log.iter().any(|l| l.contains("gateway")), "{log:?}");
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// Gateway settings that cannot work stop the daemon before it serves.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_bad_gateway_configuration_exits_before_serving() {
+    let team = ("MENTISCHAT_ACCESS_TEAM", "aseryx");
+    let aud = ("MENTISCHAT_ACCESS_AUD", "abc123");
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "0.0.0.0:9482"), team, aud],
+        2,
+        "loopback",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "9482"), team, aud],
+        2,
+        "HOST:PORT",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0"), aud],
+        2,
+        "MENTISCHAT_ACCESS_TEAM",
+    );
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0"), team],
+        2,
+        "MENTISCHAT_ACCESS_AUD",
+    );
+}
+
+/// A gateway port that is taken is logged, and the daemon serves local agents
+/// without a gateway.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_a_busy_gateway_port_leaves_the_daemon_serving() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(gateway_command(dir.path(), &addr));
+    daemon.wait_for_log("the gateway is not serving");
+    assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// A build without the client cannot serve a gateway, and says so.
+#[cfg(not(feature = "e2e"))]
+#[test]
+fn test_a_build_without_the_client_refuses_a_gateway() {
+    refused(
+        &[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:0")],
+        2,
+        "needs the client",
+    );
+}
+
+/// A child that outlives its deadline is killed, and the test fails naming it.
+#[test]
+#[should_panic(expected = "`sleeper` did not exit in")]
+fn test_a_child_that_outlives_its_deadline_fails_the_test_by_name() {
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sleep");
+    common::process::output_within(child, "`sleeper`", std::time::Duration::from_millis(300));
 }

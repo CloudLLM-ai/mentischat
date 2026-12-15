@@ -151,6 +151,10 @@ async fn only_agent_routes_are_served_and_browsers_are_refused() {
     }
     let (status, v) = send(&s, call("GET", "/health")).await;
     assert_eq!((status, &v["ok"]), (200, &json!(true)));
+    assert!(
+        v.get("gateway").is_none(),
+        "the remote listener does not say what runs on loopback: {v}"
+    );
     let (status, _) = send(&s, call("GET", "/skill")).await;
     assert_eq!(status, 200);
     let (status, v) = send(

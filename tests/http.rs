@@ -220,6 +220,10 @@ async fn health_counts_rows_and_roster() {
     assert_eq!(h["agents"], 2);
     assert_eq!(h["pending"], 1, "unread mail counts");
     assert_eq!(h["read"], 0);
+    assert!(
+        h.get("gateway").is_none(),
+        "no runtime configuration, no gateway"
+    );
     send(&mut app, req("GET", "/inboxes/b")).await;
     let (_, h) = send(&mut app, req("GET", "/health")).await;
     assert_eq!(h["pending"], 0, "read mail is not pending");

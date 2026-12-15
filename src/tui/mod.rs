@@ -12,7 +12,7 @@
 //! light backgrounds.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::{
     crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind},
@@ -30,6 +30,7 @@ use crate::bus::{
     OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport, StatsWindow,
 };
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
+use crate::gateway_link::GatewayState;
 
 mod activity;
 mod banner;
@@ -781,26 +782,35 @@ impl Dashboard {
     }
 
     fn draw_tiles(&mut self, f: &mut Frame, area: Rect) {
-        let tiles = [
+        let mut tiles = vec![
             ("DASHBOARD", self.info.dashboard_url()),
             ("MESSAGES SENT", self.overview.messages_sent.to_string()),
             ("AGENTS", self.overview.agents_total.to_string()),
             ("UPTIME", elapsed_clock(self.started.elapsed())),
         ];
-        let areas: [Rect; 4] = Layout::horizontal([
-            Constraint::Fill(6),
-            Constraint::Fill(4),
-            Constraint::Fill(3),
-            Constraint::Fill(3),
-        ])
-        .areas(area);
+        let mut widths = vec![6, 4, 3, 3];
+        let gateway = self.config.gateway().state();
+        if !matches!(gateway, GatewayState::Off) {
+            let mut summary = gateway.summary(SystemTime::now());
+            // What is asked for differs from what it is doing while a switch
+            // takes effect.
+            match (self.config.gateway().wanted(), &gateway) {
+                (true, GatewayState::Stopped) => summary.push_str(", switching on"),
+                (false, GatewayState::Stopped) => {}
+                (false, _) => summary.push_str(", switching off"),
+                (true, _) => {}
+            }
+            tiles.push(("HTTP GATEWAY", summary));
+            widths.push(9);
+        }
+        let areas = Layout::horizontal(widths.into_iter().map(Constraint::Fill)).split(area);
         self.dashboard_url_rect = areas[0];
         let dashboard_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
             Style::new().add_modifier(Modifier::BOLD)
         };
-        for ((label, value), area) in tiles.into_iter().zip(areas) {
+        for ((label, value), area) in tiles.into_iter().zip(areas.iter().copied()) {
             let value = if label == "DASHBOARD" {
                 Line::from(vec![
                     Span::styled("● ", bold(Color::Green)),
@@ -2286,6 +2296,15 @@ impl Dashboard {
         if self.env_edit.is_none() && self.log_popup.is_none() && self.room_prompt.is_none() {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
+            // The key follows what is asked for, not what the gateway is
+            // doing: while it drains after Off, it offers On.
+            if !matches!(self.config.gateway().state(), GatewayState::Off) {
+                if self.config.gateway().wanted() {
+                    common.push(hint("g", "gateway off"));
+                } else {
+                    common.push(hint("g", "gateway on"));
+                }
+            }
             if needs_restart {
                 common.push([
                     Span::styled("R", bold(Color::Yellow)),
@@ -3590,6 +3609,14 @@ impl Dashboard {
                     self.focus = Focus::Env;
                 } else if self.focus == Focus::Env {
                     self.focus = Focus::Logs;
+                }
+            }
+            KeyCode::Char('g') => {
+                let link = self.config.gateway();
+                if let Err(e) = link.set_wanted(!link.wanted()) {
+                    self.show_env = true;
+                    self.focus = Focus::Env;
+                    self.env_status = Some((false, e.to_string()));
                 }
             }
             KeyCode::Char('R') if self.config.needs_restart() => {

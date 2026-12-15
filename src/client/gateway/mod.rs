@@ -31,6 +31,8 @@ mod instructions;
 mod log;
 mod names;
 pub mod request;
+pub mod scope;
+pub mod supervisor;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -50,8 +52,9 @@ pub use access::{Access, AccessConfig, Denied};
 pub use harness::voice_harness;
 pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
-use self::log::Line;
+use self::log::{Callers, Line};
 use self::names::NameTable;
+use self::scope::Scope;
 use super::handler::{answer_without_session, rpc_error, rpc_result, tools_list, Unbound};
 use super::{ClientError, Daemon, UpdatePolicy};
 use crate::remote::Limiter;
@@ -78,6 +81,170 @@ pub struct GatewayConfig {
     /// The most requests a minute, from all callers together; requests with
     /// no valid Access token have a bucket of the same size to themselves.
     pub rate_limit: u32,
+    /// Whether the request log names the Access token's email beside the
+    /// caller id. Off unless [`crate::GATEWAY_LOG_EMAIL_VAR`] asks for it.
+    pub log_email: bool,
+}
+
+/// Why the gateway's settings were refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayConfigError {
+    /// The listen address is not a loopback address.
+    NotLoopback,
+    /// [`crate::GATEWAY_ADDR_VAR`] is not `HOST:PORT`.
+    AddrNotHostPort,
+    /// The Access team or the AUD tag is not set.
+    AccessMissing,
+    /// The Access team is not a Cloudflare team name.
+    BadTeam,
+    /// The Access AUD tag is empty.
+    EmptyAudience,
+}
+
+impl std::fmt::Display for GatewayConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLoopback => f.write_str(
+                "the gateway address must be a loopback address: the gateway is reached through a tunnel, never directly",
+            ),
+            Self::AddrNotHostPort => write!(f, "{} must be HOST:PORT", crate::GATEWAY_ADDR_VAR),
+            Self::AccessMissing => write!(
+                f,
+                "the gateway needs the Access team and AUD tag ({} and {}, or --access-team and --access-aud): it has no unguarded mode",
+                crate::ACCESS_TEAM_VAR,
+                crate::ACCESS_AUD_VAR
+            ),
+            Self::BadTeam => f.write_str(
+                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'",
+            ),
+            Self::EmptyAudience => f.write_str("the Access audience (AUD tag) is empty"),
+        }
+    }
+}
+
+impl std::error::Error for GatewayConfigError {}
+
+/// Refuse a listen address that is not loopback: the gateway is reached
+/// through a tunnel, never directly.
+fn require_loopback(listen: SocketAddr) -> Result<(), GatewayConfigError> {
+    if listen.ip().is_loopback() {
+        Ok(())
+    } else {
+        Err(GatewayConfigError::NotLoopback)
+    }
+}
+
+impl GatewayConfig {
+    /// The settings for a gateway on `listen`, guarded by the Access app
+    /// `team` and `audience` name. Every start path builds its settings here.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError`] for an address that is not loopback, a missing
+    /// Access team or audience (the gateway has no unguarded mode), or an
+    /// Access team or audience that is not valid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::client::gateway::{GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT};
+    ///
+    /// let listen = "127.0.0.1:9482".parse().unwrap();
+    /// let team = Some("aseryx".to_string());
+    /// let audience = Some("aud-tag".to_string());
+    /// let config = GatewayConfig::new(
+    ///     listen,
+    ///     team.clone(),
+    ///     audience.clone(),
+    ///     DEFAULT_MAX_NAMES,
+    ///     DEFAULT_RATE_LIMIT,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(config.listen, listen);
+    /// let open = "0.0.0.0:9482".parse().unwrap();
+    /// assert!(GatewayConfig::new(open, team, audience, 16, 300).is_err());
+    /// assert!(GatewayConfig::new(listen, None, None, 16, 300).is_err());
+    /// ```
+    pub fn new(
+        listen: SocketAddr,
+        team: Option<String>,
+        audience: Option<String>,
+        max_names: usize,
+        rate_limit: u32,
+    ) -> Result<Self, GatewayConfigError> {
+        require_loopback(listen)?;
+        let (Some(team), Some(audience)) = (team, audience) else {
+            return Err(GatewayConfigError::AccessMissing);
+        };
+        let access = AccessConfig {
+            team,
+            audience,
+            certs_url: None,
+        };
+        access.validate()?;
+        Ok(Self {
+            listen,
+            access,
+            max_names,
+            rate_limit,
+            log_email: false,
+        })
+    }
+
+    /// These settings with the email logged beside the caller id, or not.
+    #[must_use]
+    pub fn with_email_logged(mut self, on: bool) -> Self {
+        self.log_email = on;
+        self
+    }
+
+    /// The daemon's gateway settings from `var`: [`crate::GATEWAY_ADDR_VAR`]
+    /// (`HOST:PORT`, unset or empty means no gateway),
+    /// [`crate::ACCESS_TEAM_VAR`] and [`crate::ACCESS_AUD_VAR`], with the
+    /// default name and rate limits.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError::AddrNotHostPort`] for an address that is not
+    /// `HOST:PORT`, and whatever [`GatewayConfig::new`] refuses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::client::gateway::GatewayConfig;
+    ///
+    /// assert!(GatewayConfig::from_env(|_| None).unwrap().is_none());
+    /// let env = |k: &str| match k {
+    ///     "MENTISCHAT_GATEWAY_ADDR" => Some("127.0.0.1:9482".to_string()),
+    ///     "MENTISCHAT_ACCESS_TEAM" => Some("aseryx".to_string()),
+    ///     "MENTISCHAT_ACCESS_AUD" => Some("aud-tag".to_string()),
+    ///     _ => None,
+    /// };
+    /// assert!(GatewayConfig::from_env(env).unwrap().is_some());
+    /// ```
+    pub fn from_env(
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, GatewayConfigError> {
+        let get = |name: &str| var(name).filter(|v| !v.is_empty());
+        let Some(raw) = get(crate::GATEWAY_ADDR_VAR) else {
+            return Ok(None);
+        };
+        let listen = raw
+            .parse()
+            .map_err(|_| GatewayConfigError::AddrNotHostPort)?;
+        Self::new(
+            listen,
+            get(crate::ACCESS_TEAM_VAR),
+            get(crate::ACCESS_AUD_VAR),
+            DEFAULT_MAX_NAMES,
+            DEFAULT_RATE_LIMIT,
+        )
+        .map(|config| {
+            Some(
+                config.with_email_logged(get(crate::GATEWAY_LOG_EMAIL_VAR).as_deref() == Some("1")),
+            )
+        })
+    }
 }
 
 /// The longest the gateway waits for a request's body once its headers have
@@ -114,6 +281,10 @@ struct Gateway {
     /// The same limit, counted apart, for requests with no valid token.
     failures: Limiter,
     started: Instant,
+    /// How the request log names callers.
+    callers: Callers,
+    /// Every request and detached call of this generation.
+    scope: Scope,
 }
 
 /// A gateway bound to its port and not yet serving.
@@ -135,17 +306,14 @@ pub async fn bind(
     policy: UpdatePolicy,
     config: GatewayConfig,
 ) -> Result<BoundGateway, ClientError> {
-    if !config.listen.ip().is_loopback() {
-        return Err(ClientError::Usage(
-            "--http must be a loopback address: the gateway is reached through a tunnel, never directly"
-                .to_string(),
-        ));
-    }
+    require_loopback(config.listen).map_err(|e| ClientError::Usage(e.to_string()))?;
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| ClientError::Transport(format!("bind {}: {e}", config.listen)))?;
+    let home = Unbound::new(client_dir, HARNESS, daemon);
+    let callers = Callers::load(home.dir(), config.log_email)?;
     let gateway = Gateway {
-        home: Unbound::new(client_dir, HARNESS, daemon),
+        home,
         policy,
         names: NameTable::new(),
         max_names: config.max_names,
@@ -154,11 +322,15 @@ pub async fn bind(
         limiter: Limiter::new(config.rate_limit),
         failures: Limiter::new(config.rate_limit),
         started: Instant::now(),
+        callers,
+        scope: Scope::new(),
     };
-    Ok(BoundGateway {
+    let bound = BoundGateway {
         gateway: Arc::new(gateway),
         listener,
-    })
+    };
+    tracing::info!(addr = %bound.addr()?, "gateway listening at /mcp");
+    Ok(bound)
 }
 
 impl BoundGateway {
@@ -171,6 +343,12 @@ impl BoundGateway {
         self.listener
             .local_addr()
             .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// The work of this generation: the supervisor closes it, drains it and
+    /// cancels what remains when the gateway is told to stop.
+    pub fn scope(&self) -> Scope {
+        self.gateway.scope.clone()
     }
 
     /// Serve until the process is told to stop (Ctrl-C or SIGTERM).
@@ -212,12 +390,7 @@ pub async fn serve_http(
     policy: UpdatePolicy,
     config: GatewayConfig,
 ) -> Result<(), ClientError> {
-    let bound = bind(client_dir, daemon, policy, config).await?;
-    eprintln!(
-        "mentischat gateway listening on http://{}/mcp",
-        bound.addr()?
-    );
-    bound.run().await
+    bind(client_dir, daemon, policy, config).await?.run().await
 }
 
 async fn shutdown_signal() {
@@ -268,9 +441,33 @@ async fn mcp(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // Held until the response is built; a request that arrives once the
+    // generation is stopping is refused before it touches any state.
+    let Some(_admitted) = gateway.scope.admit() else {
+        return stopping();
+    };
     let mut line = Line::default();
-    let response = answer(&gateway, &method, &headers, body, &mut line).await;
-    log::emit(&method, &headers, &line, response.status());
+    let response = tokio::select! {
+        biased;
+        () = gateway.scope.cancelled() => stopping(),
+        response = answer(&gateway, &method, &headers, body, &mut line) => response,
+    };
+    log::emit(
+        &method,
+        &headers,
+        &line,
+        &gateway.callers,
+        response.status(),
+    );
+    response
+}
+
+/// The answer to a request that meets a gateway that is stopping.
+fn stopping() -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 
@@ -296,7 +493,6 @@ async fn answer(
             .access
             .verify(&token)
             .await
-            .map(|_| ())
             .map_err(|denied| denied.label()),
     };
     let bucket = if verdict.is_ok() {
@@ -312,9 +508,12 @@ async fn answer(
         line.denied = verdict.err();
         return response;
     }
-    if let Err(word) = verdict {
-        line.denied = Some(word);
-        return status(StatusCode::UNAUTHORIZED);
+    match verdict {
+        Ok(caller) => line.email = caller.email,
+        Err(word) => {
+            line.denied = Some(word);
+            return status(StatusCode::UNAUTHORIZED);
+        }
     }
     match *method {
         Method::POST => {}
@@ -407,7 +606,8 @@ async fn call_detached(
     let (reply, answer) = tokio::sync::oneshot::channel();
     let (gateway, tool, args) = (gateway.clone(), tool.to_string(), args.clone());
     let user_agent = user_agent.map(str::to_string);
-    tokio::spawn(async move {
+    let scope = gateway.scope.clone();
+    scope.spawn(async move {
         // Held until the call itself ends, even when its request is gone.
         let _permit = permit;
         let result = gateway.call(&tool, &args, user_agent.as_deref()).await;

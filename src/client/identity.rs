@@ -403,13 +403,13 @@ impl SessionLock {
 }
 
 /// A random 32-byte seed from the OS, through the same provider OpenMLS uses.
-fn fresh_seed() -> Result<[u8; 32], ClientError> {
+pub(super) fn fresh_seed() -> Result<[u8; 32], ClientError> {
     openmls_rust_crypto::RustCrypto::default()
         .random_array::<32>()
         .map_err(|e| ClientError::Storage(format!("no randomness: {e:?}")))
 }
 
-fn make_private_dir(dir: &Path) -> Result<(), ClientError> {
+pub(super) fn make_private_dir(dir: &Path) -> Result<(), ClientError> {
     let io = |e: std::io::Error| ClientError::Storage(format!("{}: {e}", dir.display()));
     fs::DirBuilder::new()
         .recursive(true)
@@ -420,7 +420,7 @@ fn make_private_dir(dir: &Path) -> Result<(), ClientError> {
 }
 
 /// A key file readable by group or others is a leaked key: refuse it.
-fn refuse_loose_permissions(path: &Path) -> Result<(), ClientError> {
+pub(super) fn refuse_loose_permissions(path: &Path) -> Result<(), ClientError> {
     let mode = fs::metadata(path)
         .map_err(|e| ClientError::Storage(format!("{}: {e}", path.display())))?
         .permissions()

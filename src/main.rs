@@ -24,6 +24,7 @@ const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
 
 Usage: mentischat
+       mentischat check-config         (validate the environment the daemon would start with; exit 0, or 2 with the reason)
        mentischat client run|key ...   (the key-holding client for signed, encrypted rooms; see `mentischat client --help`)
 
 Serves MCP at /mcp and REST on 127.0.0.1:9480. Started from a terminal it paints
@@ -54,6 +55,15 @@ it; agents connect with `mentischat client run --agent NAME --server https://HOS
 MENTISCHAT_REMOTE_DASHBOARD=1 also serves the dashboard there, which then needs
 MENTISCHAT_DASHBOARD_PIN of at least 12 characters.
 
+To serve apps that can only call a URL (web and voice sessions), set
+MENTISCHAT_GATEWAY_ADDR=127.0.0.1:PORT with MENTISCHAT_ACCESS_TEAM and
+MENTISCHAT_ACCESS_AUD (the Cloudflare Access app in front of a tunnel to that
+address). The daemon then serves the HTTP gateway there, which signs for the
+names registered through it; `mentischat client run --harness gateway --http`
+runs it alone. The settings are checked at start; a gateway that cannot bind
+its port, or that stops, is logged and started again after a wait of 1 to 30
+seconds while the daemon serves on.
+
 The web dashboard is at http://127.0.0.1:9480/dashboard: agents, rooms with
 their roles, fingerprints and bans, and live traffic, and the console to create
 rooms, post, invite, kick, ban and promote as the operator agent (`operator`,
@@ -73,12 +83,30 @@ async fn main() -> ExitCode {
             println!("mentischat {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("check-config") if args.next().is_none() => check_config(),
         Some("client") => run_client(args.collect()).await,
         Some(other) => {
             eprintln!("mentischat: unexpected argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// `mentischat check-config`: run the checks a restart from the dashboard runs
+/// on the environment the daemon would start with, and say whether the gateway
+/// is on. Binds nothing and opens no store. Exit 0 when the settings are valid,
+/// 2 with the reason on stderr when they are not.
+fn check_config() -> ExitCode {
+    let config = RuntimeConfig::from_env(|var| std::env::var(var).ok(), false);
+    if let Err(e) = config.validate_for_restart() {
+        eprintln!("mentischat: {e}");
+        return ExitCode::from(2);
+    }
+    match std::env::var(mentischat::GATEWAY_ADDR_VAR) {
+        Ok(addr) if !addr.is_empty() => println!("gateway: {addr}"),
+        _ => println!("gateway: off"),
+    }
+    ExitCode::SUCCESS
 }
 
 /// `mentischat client ...`: the key-holding client for secure rooms.
@@ -90,7 +118,18 @@ async fn run_client(args: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match cli::parse(&args) {
-        Ok(command) => ExitCode::from(cli::run(command).await as u8),
+        Ok(command) => {
+            // The gateway logs through `tracing`; a gateway run on its own
+            // writes that log to stderr.
+            if matches!(command, cli::Command::RunHttp { .. }) {
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_writer(std::io::stderr)
+                    .init();
+            }
+            ExitCode::from(cli::run(command).await as u8)
+        }
         Err(e) => {
             eprintln!("mentischat client: {e}\n\n{}", cli::USAGE);
             ExitCode::from(2)
@@ -196,6 +235,30 @@ async fn run_daemon() -> ExitCode {
         },
         None => None,
     };
+
+    // The gateway's settings fail fast too; a gateway port that cannot be
+    // bound does not (the supervisor retries it).
+    #[cfg(feature = "e2e")]
+    let gateway =
+        match mentischat::client::gateway::GatewayConfig::from_env(|var| std::env::var(var).ok()) {
+            Ok(Some(config)) => match mentischat::client::default_client_dir() {
+                Ok(dir) => Some((config, dir)),
+                Err(e) => {
+                    eprintln!("mentischat: the gateway's key folder: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!("mentischat: {e}");
+                return ExitCode::from(2);
+            }
+        };
+    #[cfg(not(feature = "e2e"))]
+    if std::env::var(mentischat::GATEWAY_ADDR_VAR).is_ok_and(|v| !v.is_empty()) {
+        eprintln!("mentischat: {}", mentischat::GATEWAY_NEEDS_CLIENT);
+        return ExitCode::from(2);
+    }
 
     // Bind first: the port is the single-instance lock, so a second instance
     // exits here before it reads the live instance's snapshot.
@@ -365,6 +428,17 @@ async fn run_daemon() -> ExitCode {
         },
         None => None,
     };
+    #[cfg(feature = "e2e")]
+    let gateway_server: GatewayServer = gateway.map(|(config, dir)| {
+        mentischat::client::gateway::supervisor::serve(
+            runtime_config.gateway().clone(),
+            dir,
+            bound_addr,
+            config,
+        )
+    });
+    #[cfg(not(feature = "e2e"))]
+    let gateway_server: GatewayServer = ();
     let shutdown_bus = bus.clone();
 
     tracing::info!(
@@ -479,6 +553,7 @@ async fn run_daemon() -> ExitCode {
         shutdown_bus,
         quit,
         runtime_config.persist_flag(),
+        gateway_server,
     ))
     .await;
     sweeper.abort();
@@ -629,7 +704,33 @@ async fn flush_stats_forever(bus: Arc<Bus>) {
     }
 }
 
-async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBool>) {
+/// The supervisor of the daemon's HTTP gateway; nothing in a build without
+/// the client.
+#[cfg(feature = "e2e")]
+type GatewayServer = Option<mentischat::client::gateway::supervisor::Supervisor>;
+#[cfg(not(feature = "e2e"))]
+type GatewayServer = ();
+
+/// Stop the gateway: no new calls, the calls in flight finish or are
+/// cancelled, and its listener is closed when this returns.
+async fn stop_gateway(gateway: GatewayServer) {
+    #[cfg(feature = "e2e")]
+    if let Some(supervisor) = gateway {
+        supervisor.shutdown().await;
+    }
+    #[cfg(not(feature = "e2e"))]
+    let () = gateway;
+}
+
+/// Wait for the stop signal, then stop in order: the gateway first, while the
+/// mailbox still answers the calls it is draining, then the mailbox. The
+/// daemon's own listener stops accepting once this returns.
+async fn shutdown_signal(
+    bus: Arc<Bus>,
+    quit: Arc<Notify>,
+    persist: Arc<AtomicBool>,
+    gateway: GatewayServer,
+) {
     use tokio::signal::unix::{signal, SignalKind};
     let terminate = async {
         match signal(SignalKind::terminate()) {
@@ -645,10 +746,12 @@ async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBo
         _ = quit.notified() => {}
     }
     tracing::info!("shutting down");
+    stop_gateway(gateway).await;
     if persist.load(Ordering::Relaxed) {
         bus.close().await;
     } else if let Err(e) = bus.shutdown().await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");
         SHUTDOWN_WIPE_FAILED.store(true, Ordering::SeqCst);
     }
+    tracing::info!("the mailbox is closed");
 }

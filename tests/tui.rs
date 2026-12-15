@@ -3511,3 +3511,140 @@ fn agent_details_show_registered_and_room_keys_separately() {
         assert!(screen.contains(label), "{screen}");
     }
 }
+
+/// The terminal view shows an HTTP GATEWAY tile with the supervisor's state
+/// once a gateway is configured, and none when it is not.
+#[tokio::test]
+async fn the_gateway_tile_follows_the_supervisor_state() {
+    use mentischat::gateway_link::{GatewayState, RetryReason};
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+        },
+        cfg.clone(),
+    );
+
+    let out = rendered(&mut dash, 160, 30);
+    assert!(!out.contains("HTTP GATEWAY"), "{out}");
+
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    for (state, want) in [
+        (GatewayState::Starting, "starting"),
+        (GatewayState::Serving { addr }, "serving 127.0.0.1:9482"),
+        (GatewayState::Stopped, "stopped"),
+        (
+            GatewayState::retrying(
+                RetryReason::BindFailed,
+                "bind 127.0.0.1:9482: Address already in use",
+                SystemTime::now() + Duration::from_secs(20),
+            ),
+            "bind 127.0.0.1:9482: Address already in",
+        ),
+    ] {
+        cfg.gateway().publish(state);
+        let out = rendered(&mut dash, 160, 30);
+        assert!(out.contains("HTTP GATEWAY"), "{out}");
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
+
+/// While a switch takes effect the gateway may still be doing what it was:
+/// the hint and the key follow what is asked for, and the tile says which way
+/// the gateway is going.
+#[tokio::test]
+async fn the_g_key_follows_what_is_asked_for_while_a_switch_takes_effect() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    cfg.gateway().publish(GatewayState::Serving { addr });
+    cfg.gateway().set_wanted(true).unwrap();
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    assert!(!out.contains("switching"), "{out}");
+
+    // Off while a call drains: still serving, no longer wanted. The hint
+    // offers On, and the tile says it is switching off.
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(!cfg.gateway().wanted());
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway on"), "{out}");
+    assert!(
+        out.contains("serving 127.0.0.1:9482, switching off"),
+        "{out}"
+    );
+
+    // The next key reverses it, though the gateway still shows serving.
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(cfg.gateway().wanted());
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    assert!(!out.contains("switching"), "{out}");
+
+    // Stopped and asked to start: on is on its way.
+    cfg.gateway().publish(GatewayState::Stopped);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("stopped, switching on"), "{out}");
+}
+
+/// `g` switches the gateway off and on, and says why it cannot when no
+/// gateway is configured; the hint names what the key does now.
+#[tokio::test]
+async fn the_g_key_switches_the_gateway() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+
+    // Not configured: no hint, and the key says why.
+    let out = rendered(&mut dash, 160, 40);
+    assert!(
+        !out.contains("gateway off") && !out.contains("gateway on"),
+        "{out}"
+    );
+    dash.on_key(KeyCode::Char('g'), none);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("MENTISCHAT_GATEWAY_ADDR"), "{out}");
+
+    // Configured and serving: the key asks for off, the hint then offers on.
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    cfg.gateway().publish(GatewayState::Serving { addr });
+    cfg.gateway().set_wanted(true).unwrap();
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(!cfg.gateway().wanted());
+    cfg.gateway().publish(GatewayState::Stopped);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway on"), "{out}");
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(cfg.gateway().wanted());
+}

@@ -17,9 +17,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
-use super::gateway::{
-    self, AccessConfig, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS,
-};
+use super::gateway::{self, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -61,7 +59,8 @@ run   serve MCP over stdio for one agent, signing and encrypting for secure
 run --harness gateway --http ADDR
       serve MCP over HTTP (POST /mcp) on a loopback address for apps that
       cannot run a client, such as a web or voice chat reached through a
-      tunnel. The gateway holds the keys and signs for every name registered
+      tunnel (the daemon serves the same gateway when MENTISCHAT_GATEWAY_ADDR is
+      set). The gateway holds the keys and signs for every name registered
       through it (at most --max-names, default 16), refuses end-to-end
       encrypted rooms, caps waits at 10 seconds, and accepts only requests
       carrying a valid Cloudflare Access token for --access-team and
@@ -303,8 +302,8 @@ pub fn parse_with(
     let mut seed_file = None;
     let mut expected = None;
     let mut http: Option<SocketAddr> = None;
-    let mut access_team = var("MENTISCHAT_ACCESS_TEAM").filter(|v| !v.is_empty());
-    let mut access_aud = var("MENTISCHAT_ACCESS_AUD").filter(|v| !v.is_empty());
+    let mut access_team = var(crate::ACCESS_TEAM_VAR).filter(|v| !v.is_empty());
+    let mut access_aud = var(crate::ACCESS_AUD_VAR).filter(|v| !v.is_empty());
     let mut max_names = DEFAULT_MAX_NAMES;
     let mut rate_limit = DEFAULT_RATE_LIMIT;
     let mut it = flags.into_iter();
@@ -342,14 +341,7 @@ pub fn parse_with(
                 update.interval = std::time::Duration::from_secs(minutes.saturating_mul(60));
             }
             "--http" => {
-                let parsed: SocketAddr =
-                    value.parse().map_err(|_| err("--http is not HOST:PORT"))?;
-                if !parsed.ip().is_loopback() {
-                    return Err(err(
-                        "--http must be a loopback address: the gateway is reached through a tunnel",
-                    ));
-                }
-                http = Some(parsed);
+                http = Some(value.parse().map_err(|_| err("--http is not HOST:PORT"))?);
             }
             "--access-team" => access_team = Some(value.clone()),
             "--access-aud" => access_aud = Some(value.clone()),
@@ -400,24 +392,14 @@ pub fn parse_with(
                     "--http serves the gateway: pass --harness gateway only",
                 ));
             }
-            let (Some(team), Some(audience)) = (access_team, access_aud) else {
-                return Err(err(
-                    "--http needs --access-team and --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD): the gateway has no unguarded mode",
-                ));
-            };
+            let listen = http.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+            let gateway =
+                GatewayConfig::new(listen, access_team, access_aud, max_names, rate_limit)
+                    .map_err(|e| err(&e.to_string()))?;
             Ok(Command::RunHttp {
                 endpoint,
                 update,
-                gateway: GatewayConfig {
-                    listen: http.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
-                    access: AccessConfig {
-                        team,
-                        audience,
-                        certs_url: None,
-                    },
-                    max_names,
-                    rate_limit,
-                },
+                gateway,
             })
         }
         (["run"], agent) => Ok(Command::Run {

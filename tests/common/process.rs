@@ -26,6 +26,9 @@ pub fn command(data_dir: &Path) -> Command {
         "MENTISCHAT_NAME_HOLD",
         "MENTISCHAT_OBSERVE",
         "MENTISCHAT_UNSIGNED",
+        "MENTISCHAT_GATEWAY_ADDR",
+        "MENTISCHAT_ACCESS_TEAM",
+        "MENTISCHAT_ACCESS_AUD",
     ] {
         cmd.env_remove(var);
     }
@@ -88,6 +91,30 @@ impl Running {
 
     /// Send SIGTERM and wait for the process to exit.
     pub fn terminate(mut self) -> ExitStatus {
+        self.stop()
+    }
+
+    /// [`terminate`](Self::terminate), and every line it logged that was not
+    /// read yet, up to its exit.
+    pub fn terminate_with_log(mut self) -> (ExitStatus, Vec<String>) {
+        let status = self.stop();
+        let mut log = self.drain_log();
+        // The reader thread ends when the daemon's stdout closes; a process
+        // that inherited the pipe keeps it open, and the test says so.
+        let deadline = Instant::now() + STARTUP;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => log.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return (status, log),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("the daemon's stdout stayed open for 30s after it exited")
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) -> ExitStatus {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
@@ -103,10 +130,11 @@ impl Running {
         lines
     }
 
-    /// Block until a logged line (at startup or later) contains `needle`.
-    pub fn wait_for_log(&self, needle: &str) {
-        if self.startup_log.iter().any(|l| l.contains(needle)) {
-            return;
+    /// Block until a logged line (at startup or later) contains `needle`, and
+    /// return that line.
+    pub fn wait_for_log(&self, needle: &str) -> String {
+        if let Some(line) = self.startup_log.iter().find(|l| l.contains(needle)) {
+            return line.clone();
         }
         let deadline = Instant::now() + STARTUP;
         loop {
@@ -116,7 +144,7 @@ impl Running {
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("the daemon never logged '{needle}'"));
             if line.contains(needle) {
-                return;
+                return line;
             }
         }
     }
@@ -136,6 +164,41 @@ pub fn served_addr(line: &str) -> Option<SocketAddr> {
     }
     let rest = line.split("addr=").nth(1)?;
     rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Wait for `child` to exit and return its exit status, stdout and stderr, for
+/// at most `within`. A child still running then is killed and reaped, and the
+/// test fails naming `what`.
+pub fn output_within(
+    mut child: Child,
+    what: &str,
+    within: Duration,
+) -> (ExitStatus, String, String) {
+    fn collect(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                text = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            text
+        })
+    }
+    let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not exit in {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (status, stdout.join().unwrap(), stderr.join().unwrap())
 }
 
 /// Wait for `child` to exit on its own, failing the test after [`STARTUP`].
@@ -166,16 +229,52 @@ pub fn try_http(
     path: &str,
     body: Option<&str>,
 ) -> std::io::Result<(u16, String)> {
+    try_http_with(addr, method, path, &[], body)
+}
+
+/// [`http`] with extra request headers.
+///
+/// # Panics
+///
+/// On any I/O failure.
+pub fn http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    try_http_with(addr, method, path, headers, body).expect("the daemon answers")
+}
+
+fn try_http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(STARTUP))?;
     let body = body.unwrap_or("");
-    write!(
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let sent = write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    )?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    );
+    // A server that refuses a request before reading its body may reset the
+    // connection after it has answered; the answer is still the result.
+    let mut bytes = Vec::new();
+    let read = stream.read_to_end(&mut bytes);
+    if bytes.is_empty() {
+        sent?;
+        read?;
+    }
+    let raw = String::from_utf8_lossy(&bytes).into_owned();
     let malformed = || std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed reply");
     let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(malformed)?;
     let status = head

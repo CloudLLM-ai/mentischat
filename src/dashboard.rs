@@ -40,7 +40,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -491,6 +491,10 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
             "/restart",
             post(api_restart).route_layer(middleware::from_fn(loopback_only)),
         )
+        .route(
+            "/gateway",
+            post(api_gateway).route_layer(middleware::from_fn(loopback_only)),
+        )
         .route("/previews", post(api_previews))
         .route("/sweep", post(api_sweep))
         .route("/pin", post(api_pin))
@@ -784,6 +788,7 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
                 "url": ctx.advertised_url(&headers),
                 "needsRestart": ctx.config.needs_restart(),
                 "canRestart": ctx.config.can_restart(),
+                "gateway": ctx.config.gateway().to_json(SystemTime::now()),
                 "retention": {
                     "readTtlSecs": retention.read_ttl.as_secs(),
                     "agentTtlSecs": retention.agent_ttl.as_secs(),
@@ -818,9 +823,10 @@ fn redact_preview(line: &mut String) {
     }
 }
 
-/// Refuse a request that did not come from this machine: the environment
-/// and restart controls can switch off persistence or TLS, so a session
-/// reached through the remote listener must not hold them.
+/// Refuse a request that did not come from this machine: the environment,
+/// restart and gateway controls can switch off persistence or TLS, or close
+/// the gateway's port, so a session reached through the remote listener must
+/// not hold them.
 async fn loopback_only(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
@@ -832,7 +838,7 @@ async fn loopback_only(
         refuse(
             StatusCode::FORBIDDEN,
             "local_only",
-            "the environment and restart controls are only available on this machine",
+            "the environment, restart and gateway controls are only available on this machine",
         )
     }
 }
@@ -939,6 +945,33 @@ async fn api_activity(State(ctx): State<Ctx>, Query(q): Query<ActivityQuery>) ->
     }
     Json(json!({ "events": events, "latest": latest, "previews": ctx.previews_on() }))
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct GatewayBody {
+    wanted: bool,
+}
+
+/// `POST /dashboard/api/gateway {"wanted": bool}`: close the HTTP gateway's
+/// port or open it again, until the daemon next starts. `409` when no gateway
+/// is configured.
+async fn api_gateway(State(ctx): State<Ctx>, Json(body): Json<GatewayBody>) -> Response {
+    let link = ctx.config.gateway();
+    match link.set_wanted(body.wanted) {
+        Ok(()) => Json(json!({
+            "wanted": body.wanted,
+            "gateway": link.to_json(SystemTime::now()),
+        }))
+        .into_response(),
+        Err(e) => refuse(
+            StatusCode::CONFLICT,
+            match e {
+                crate::gateway_link::SwitchError::NotConfigured => "gateway_not_configured",
+                crate::gateway_link::SwitchError::ShuttingDown => "gateway_shutting_down",
+            },
+            &e.to_string(),
+        ),
+    }
 }
 
 #[derive(Deserialize)]

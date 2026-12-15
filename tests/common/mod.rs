@@ -52,18 +52,69 @@ pub fn traffic_bus(traffic: TrafficLog) -> (tempfile::TempDir, Arc<Bus>) {
     (dir, Arc::new(bus))
 }
 
+thread_local! {
+    /// Where this thread's log output goes while a [`capture_logs`] guard lives.
+    static CAPTURE: std::cell::RefCell<Option<LogBuffer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes each log line to this thread's capture buffer, or drops it.
+#[derive(Clone, Copy)]
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(buffer) => std::io::Write::write(buffer, bytes),
+            None => Ok(bytes.len()),
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadCapture {
+    type Writer = ThreadCapture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        *self
+    }
+}
+
+/// Ends a [`capture_logs`] capture when it drops.
+pub struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 /// Capture this thread's log output, formatted as the terminal view formats
 /// it, until the guard drops.
-pub fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+///
+/// One subscriber is installed for the whole test binary and routes each
+/// thread's lines to its own buffer. A subscriber installed per test, with
+/// tests running in parallel, makes tracing cache a callsite as unwanted
+/// whenever another test thread reaches it first, and the capture then misses
+/// events.
+pub fn capture_logs() -> (LogBuffer, CaptureGuard) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(false)
+            .without_time()
+            .compact()
+            .with_writer(ThreadCapture)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other subscriber is installed in a test binary");
+    });
     let logs = LogBuffer::new();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_target(false)
-        .without_time()
-        .compact()
-        .with_writer(logs.clone())
-        .finish();
-    (logs, tracing::subscriber::set_default(subscriber))
+    CAPTURE.with(|slot| *slot.borrow_mut() = Some(logs.clone()));
+    (logs, CaptureGuard)
 }
 
 /// The traffic lines captured so far, without their time and level.

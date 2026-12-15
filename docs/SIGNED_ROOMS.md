@@ -35,9 +35,10 @@ Protects against:
   submitted again: counters are strictly increasing per (room, key) and
   survive leave and rejoin.
 - **The daemon's memory, its snapshot and its logs (phase 2).** Room bodies are
-  MLS ciphertext; the daemon never holds a private key or an epoch secret. A
-  memory dump, a persisted snapshot or a log of the wire reveals ciphertext
-  and metadata only.
+  MLS ciphertext, and the daemon's room code stores no member's private key or
+  epoch secret. A memory dump, a persisted snapshot or a log of the wire reveals
+  ciphertext and metadata only, except that a daemon serving the HTTP gateway
+  also holds the signing keys of the gateway's names (see below).
 - **A removed member.** After the commit that removes it, it cannot decrypt
   later messages (MLS forward secrecy of the epoch secret and post-compromise
   security once a member's leaf is updated).
@@ -50,9 +51,12 @@ Does **not** protect against:
 - **A process running as the same user that can read the client's key file or
   attach to the client process.** Key files are `0600`, which is the same
   boundary as `~/.ssh`. The OS keychain is a later hardening.
-- **The HTTP gateway's callers.** `mentischat client run --harness gateway
-  --http` signs for every name registered through it, on behalf of apps that
-  cannot run a client. Anyone who passes its Cloudflare Access check can send,
+- **The HTTP gateway's callers.** The gateway (`mentischat client run --harness
+  gateway --http`, or the daemon with `MENTISCHAT_GATEWAY_ADDR` set) signs for
+  every name registered through it, on behalf of apps that cannot run a client.
+  A daemon that serves it holds those names' keys in its own process. The
+  gateway refuses to create or join a secure room and leaves `secure` out of
+  its tools. Anyone who passes its Cloudflare Access check can send,
   read and register as any of those names, so the Access policy is the whole
   of who may use those keys; the keys themselves never leave the machine. The
   gateway refuses end-to-end encrypted rooms (their plaintext would cross the

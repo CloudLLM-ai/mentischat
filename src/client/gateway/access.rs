@@ -2,8 +2,9 @@
 //!
 //! Access forwards every request it lets through with a signed
 //! `Cf-Access-Jwt-Assertion` header. The gateway checks that token itself, so
-//! a misrouted tunnel or another process on the machine cannot use its keys.
-//! A token passes only with:
+//! a misrouted tunnel or a process of another user on the machine cannot use
+//! its keys. A process of the same user does not need the gateway: it can read
+//! the key files the gateway signs with. A token passes only with:
 //!
 //! - an RS256 signature by a key the team publishes at
 //!   `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`;
@@ -32,9 +33,9 @@ use std::time::{Duration, Instant};
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use parking_lot::Mutex;
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 
+use super::GatewayConfigError;
 use crate::client::ClientError;
 
 /// How long one certificates fetch may take.
@@ -60,6 +61,31 @@ pub struct AccessConfig {
     /// `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`; tests pass
     /// a local server.
     pub certs_url: Option<reqwest::Url>,
+}
+
+impl AccessConfig {
+    /// Check the settings without building a verifier.
+    ///
+    /// # Errors
+    ///
+    /// [`GatewayConfigError::BadTeam`] when `team` is not a team name (1 to
+    /// 63 lower-case letters, digits and `-`), and
+    /// [`GatewayConfigError::EmptyAudience`] when `audience` is empty.
+    pub fn validate(&self) -> Result<(), GatewayConfigError> {
+        let valid_team = !self.team.is_empty()
+            && self.team.len() <= 63
+            && self
+                .team
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid_team {
+            return Err(GatewayConfigError::BadTeam);
+        }
+        if self.audience.trim().is_empty() {
+            return Err(GatewayConfigError::EmptyAudience);
+        }
+        Ok(())
+    }
 }
 
 /// Why a token was refused.
@@ -122,6 +148,14 @@ impl fmt::Display for Denied {
 }
 
 impl std::error::Error for Denied {}
+
+/// Who a verified token is for.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Caller {
+    /// The token's `email` claim: set for a person's token, absent for a
+    /// service token.
+    pub email: Option<String>,
+}
 
 /// A verifier of Access tokens for one app. Cheap to clone: clones share the
 /// key cache.
@@ -198,27 +232,14 @@ impl Access {
     /// assert!(Access::new(config("evil.example/")).is_err());
     /// ```
     pub fn new(config: AccessConfig) -> Result<Self, ClientError> {
+        config
+            .validate()
+            .map_err(|e| ClientError::Usage(e.to_string()))?;
         let AccessConfig {
             team,
             audience,
             certs_url,
         } = config;
-        let valid_team = !team.is_empty()
-            && team.len() <= 63
-            && team
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid_team {
-            return Err(ClientError::Usage(
-                "the Access team is a Cloudflare team name: lower-case letters, digits and '-'"
-                    .to_string(),
-            ));
-        }
-        if audience.trim().is_empty() {
-            return Err(ClientError::Usage(
-                "the Access audience (AUD tag) is empty".to_string(),
-            ));
-        }
         let issuer = format!("https://{team}.cloudflareaccess.com");
         let certs_url = match certs_url {
             Some(url) => url,
@@ -258,7 +279,7 @@ impl Access {
     /// # Errors
     ///
     /// The [`Denied`] reason the token is refused for.
-    pub async fn verify(&self, token: &str) -> Result<(), Denied> {
+    pub async fn verify(&self, token: &str) -> Result<Caller, Denied> {
         let token = token.trim();
         if token.is_empty() {
             return Err(Denied::Missing);
@@ -272,8 +293,8 @@ impl Access {
         }
         let kid = header.kid.ok_or(Denied::Malformed)?;
         let key = self.key(&kid).await?;
-        jsonwebtoken::decode::<IgnoredAny>(token, &key, &self.inner.validation)
-            .map(|_| ())
+        jsonwebtoken::decode::<Caller>(token, &key, &self.inner.validation)
+            .map(|decoded| decoded.claims)
             .map_err(|e| denied(e.kind()))
     }
 

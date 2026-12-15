@@ -304,8 +304,9 @@ impl fmt::Display for BadSignature {
 impl std::error::Error for BadSignature {}
 
 /// An Ed25519 signing identity, for the client component, the dashboard's
-/// operator agent and tests. The daemon never holds an agent's key; the
-/// operator's is its own.
+/// operator agent and tests. Apart from the operator's own key, the daemon
+/// holds an agent's key only when it serves the HTTP gateway, which holds the
+/// keys of the names registered through it.
 pub struct Keypair(SigningKey);
 
 impl Keypair {

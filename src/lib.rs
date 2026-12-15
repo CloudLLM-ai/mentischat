@@ -34,6 +34,7 @@ pub mod client;
 pub mod config;
 pub mod dashboard;
 pub mod errors;
+pub mod gateway_link;
 pub mod instructions;
 pub mod invite;
 pub mod names;
@@ -75,6 +76,28 @@ pub const BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 
 /// embedding only: it never changes the host, which stays `127.0.0.1`, and `0`
 /// asks the OS for a free port (the daemon logs the address it got).
 pub const LISTEN_PORT_VAR: &str = "MENTISCHAT_LISTEN_PORT";
+
+/// The environment variable that makes the daemon serve the HTTP gateway:
+/// the loopback `HOST:PORT` to listen on. Unset, there is no gateway.
+pub const GATEWAY_ADDR_VAR: &str = "MENTISCHAT_GATEWAY_ADDR";
+
+/// Why a daemon built without the `e2e` feature cannot serve the HTTP gateway,
+/// which [`GATEWAY_ADDR_VAR`] asks for.
+#[cfg(not(feature = "e2e"))]
+pub const GATEWAY_NEEDS_CLIENT: &str = "MENTISCHAT_GATEWAY_ADDR needs the client, which this build lacks (compiled without the `e2e` feature)";
+
+/// The environment variable holding the Cloudflare Access team name that
+/// guards the HTTP gateway.
+pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";
+
+/// The environment variable holding the AUD tag of the Access app that guards
+/// the HTTP gateway.
+pub const ACCESS_AUD_VAR: &str = "MENTISCHAT_ACCESS_AUD";
+
+/// The environment variable that makes the HTTP gateway's request log name each
+/// caller by the email of its Access token. Set to `1` to log the address;
+/// otherwise a request line carries only a short keyed hash of it.
+pub const GATEWAY_LOG_EMAIL_VAR: &str = "MENTISCHAT_GATEWAY_LOG_EMAIL";
 
 /// Why [`listen_addr`] refused the value of [`LISTEN_PORT_VAR`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,8 +222,17 @@ pub fn build_router_with(
             .allow(loopback)
             .unwrap_or_else(|e| panic!("mentischat: IP filter rejected {loopback}: {e}"));
     }
-    app(bus.clone(), BIND_ADDR, ip_filter)
-        .merge(dashboard::router(bus, dashboard))
+    let gateway = dashboard
+        .config
+        .as_ref()
+        .map(|config| config.gateway().clone());
+    let router = app(bus.clone(), BIND_ADDR, ip_filter).merge(dashboard::router(bus, dashboard));
+    // `/health` reports the gateway only where the runtime configuration is.
+    let router = match gateway {
+        Some(link) => router.layer(axum::Extension(link)),
+        None => router,
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(loopback_headers))
         .layer(middleware::from_fn(loopback_only))

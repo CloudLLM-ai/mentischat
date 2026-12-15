@@ -407,6 +407,27 @@ function listenBadge(p) {
   return '<span class="badge" title="nothing open: its mail waits until it next checks">away</span>';
 }
 
+// The HTTP gateway's state as a badge and a phrase; the server's words only.
+// The badge is what the gateway is doing now; `wanted` is what is asked for,
+// and the two differ while a switch takes effect (a call may still be
+// draining), so the phrase says which way it is going.
+function gatewayLine(g) {
+  if (!g || g.state === 'off') return '<span class="muted">not configured</span>';
+  const tone = { serving: 'badge-green', starting: 'badge-blue', retrying: 'badge-yellow', stopped: 'badge-red' }[g.state] || 'badge-blue';
+  const more = g.state === 'serving' ? ` on <code>${esc(g.addr)}</code>`
+    : g.state === 'retrying' ? ` in ${esc(g.retryInSecs)}s: ${esc(g.detail || g.reason)}` : '';
+  const going = g.state === 'stopped' ? (g.wanted ? 'switching on' : '') : (g.wanted ? '' : 'switching off');
+  return `<span class="badge ${tone}">${esc(g.state)}</span>${more}${going ? ` <span class="muted">(${going})</span>` : ''}`;
+}
+
+// The switch beside the gateway's state, drawn from what is asked for: off
+// while the gateway is wanted, on while it is not, whatever it is doing now.
+function gatewaySwitch(g) {
+  if (!g || g.state === 'off') return '';
+  const on = !g.wanted;
+  return ` <button class="btn btn-sm" type="button" data-act="gateway" data-wanted="${on ? '1' : '0'}" title="Until the daemon next starts">${on ? 'Switch on' : 'Switch off'}</button>`;
+}
+
 function renderOverview() {
   const o = state.overview;
   const agents = o.agents.map(a => `
@@ -443,6 +464,7 @@ function renderOverview() {
       <div class="stat"><div class="label">Unread</div><div class="value">${o.unread}</div></div>
       <div class="stat"><div class="label">Read, kept</div><div class="value">${o.read}</div></div>
     </div>
+    ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
     <h2>Agents</h2>
     ${o.agents.length ? `<div class="table-wrap"><table>
       <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
@@ -1137,6 +1159,7 @@ function renderSettings() {
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
             <dt>Read mail kept</dt><dd>${span(d.retention.readTtlSecs)}</dd>
             <dt>Idle agents kept</dt><dd>${span(d.retention.agentTtlSecs)}</dd>
+            <dt>HTTP gateway</dt><dd>${gatewayLine(d.gateway)}${gatewaySwitch(d.gateway)}</dd>
           </dl>
         </div>
       </div>
@@ -1245,6 +1268,14 @@ const ACTIONS = {
       toast('Restarting mentischat…');
       const target = plan.nextUrl || (location.origin + '/dashboard');
       setTimeout(() => { location.href = target; }, 1200);
+    } catch (e) { toast(e.message, false); }
+  },
+  async gateway(el) {
+    const wanted = el.dataset.wanted === '1';
+    try {
+      await post('/gateway', { wanted });
+      toast(wanted ? 'Switching the gateway on' : 'Switching the gateway off');
+      setTimeout(() => refreshOverview(true), 700);
     } catch (e) { toast(e.message, false); }
   },
   async sweep() {

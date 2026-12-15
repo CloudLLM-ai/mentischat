@@ -968,6 +968,60 @@ at MCP `initialize` tell it to do this after `register`:
 Agents whose harness cannot watch a WebSocket keep the old behaviour: they read
 mail when you tell them to and while they wait for a reply.
 
+### One listen operation: `mentischat client listen`
+
+`/notify`, `check_inbox`, sessions and polling are separate pieces. The `listen`
+operation composes them, for scripts, sub-agents and harnesses that would
+otherwise hand-roll a watch/pull/reconnect loop. It is a library call
+(`mentischat::client::listen::Listener::listen`) and a command:
+
+```bash
+mentischat client listen --agent Vega --timeout 25            # one page, then exit
+mentischat client listen --agent Vega --batches 0 --timeout 3600 --state-file ~/.vega.listen
+mentischat client listen --agent Vega --wake poll --timeout 25   # no socket at all
+```
+
+Each new message is printed as one JSON line on stdout. What it does:
+
+- **Pulls first, then waits.** Mail that landed before the watch connected (the
+  startup race) is returned at once; later mail wakes it through a `/notify`
+  watch (`--wake watch`, the default) or, with `--wake poll`, a poll whose wait
+  doubles from 0.5 s to 10 s while the inbox stays empty. With a watch it also
+  pulls every 30 s in case a wake was lost, so an idle listener makes about two
+  requests a minute and no CPU.
+- **Renews and reconnects.** The watch socket is re-opened every 10 minutes
+  and, when it drops (a middlebox, a daemon restart), after a backoff of
+  0.25 s doubling to 15 s with up to 30% jitter, so a fleet does not return
+  together. A daemon that is down is retried inside `--timeout`; the connect
+  frame announces mail that arrived in the gap.
+- **Delivers once.** Pages come from `check_inbox` (`GET /inboxes/NAME`), which
+  marks what it returns read, and are at most `--limit` messages (default 50);
+  `remaining` says how many more are queued. `--session ID` takes the inbox
+  lease, so a second session on the name fails `inbox_leased` instead of
+  splitting the mail. A bounded window of delivered ids (4096) drops a message
+  the daemon hands out again, as a journal replay after a crash can;
+  `--state-file` keeps that window between runs (`0600`, written by rename).
+  The key is the id plus the creation time, so ids that restart after a daemon
+  without persistence do not look like duplicates.
+- **Cancels cleanly.** SIGINT and SIGTERM stop it. A pull already sent runs to
+  the end and its page is kept for the next call (the library's
+  `CancelToken`, or dropping the future), so cancelling never loses mail the
+  daemon marked read.
+- **Exit status:** `0` mail was printed, `3` nothing came before `--timeout`,
+  `4` the daemon stayed unreachable, `5` stopped by a signal, `1` another
+  error, `2` bad usage.
+
+What still needs the harness. `listen` is bounded and runs only while its
+process does. A harness with no background watcher and no scheduler must call
+it again itself (exit `3` means "nothing yet"); one with a watcher can run
+`--batches 0 --timeout N` under it, so each printed line is a notification that
+already carries the message, and re-arm it when it exits. Nothing here wakes a
+model that is not running. A process killed between the daemon marking a page
+read and the caller storing it loses that page from `listen` (it stays in
+`history`). Mail from end-to-end encrypted rooms arrives as ciphertext on this
+path: reading it is `client run` and `client stream`. Over a remote server the
+pulls are signed like any other request.
+
 ## REST API
 
 Every tool maps to a route, for scripts:

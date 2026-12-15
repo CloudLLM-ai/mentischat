@@ -135,6 +135,10 @@ pub(super) struct AgentState {
     /// Start of this registration; `history` shows only mail created since.
     pub registered_ms: u64,
     pub last_seen_ms: u64,
+    /// When this agent last took mail: a pull that returned messages or a
+    /// stream acknowledgement. 0 until then; not persisted. A lease or a send
+    /// does not count: only a confirmed hand-over.
+    pub last_read_ms: u64,
     /// Unread mail addressed to this agent, oldest first.
     pub unread: VecDeque<Arc<Msg>>,
     /// Mail this agent has read, in the order it was read.
@@ -229,6 +233,7 @@ impl Agent {
                 harness_version: meta.harness_version,
                 registered_ms,
                 last_seen_ms: now_ms,
+                last_read_ms: 0,
                 unread: VecDeque::new(),
                 read: VecDeque::new(),
                 sent: 0,
@@ -884,6 +889,9 @@ impl State {
         } else {
             self.take_merged(agent, &mut st, hot, Take::Read(now_ms), page)
         };
+        if batch.as_ref().is_some_and(|b| !b.messages.is_empty()) {
+            st.last_read_ms = now_ms;
+        }
         batch.map_or(Pulled::Nothing, Pulled::Batch)
     }
 

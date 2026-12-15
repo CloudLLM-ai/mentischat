@@ -7,7 +7,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 
-use super::model::Presence;
+use super::model::{Presence, WakeEvidence};
 
 /// The rooms an agent may have unread or skipped mail in, so a pull looks at
 /// those instead of every room the agent is in.
@@ -122,7 +122,17 @@ impl Signal {
         let streams = self.streams();
         let watchers = self.watching();
         let pulls = self.parked().saturating_sub(streams);
+        let wake = if watchers > 0 {
+            WakeEvidence::Watcher
+        } else if pulls > 0 {
+            WakeEvidence::Pull
+        } else if streams > 0 {
+            WakeEvidence::Stream
+        } else {
+            WakeEvidence::None
+        };
         Presence {
+            wake,
             listening: streams + watchers + pulls > 0,
             streams,
             watchers,

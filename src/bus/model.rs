@@ -326,6 +326,39 @@ pub struct Presence {
     /// daemon started: two sessions using one name, each cutting the other's
     /// stream and competing for the same inbox. It only goes up.
     pub takeovers: u64,
+    /// The strongest wake evidence observed right now (see [`WakeEvidence`]).
+    /// Evidence about connections, never proof that the agent processed or
+    /// will act on its mail.
+    pub wake: WakeEvidence,
+}
+
+/// What the open connections of one agent show about how its mail would reach
+/// it, strongest first. It is observed evidence only: a socket being open does
+/// not prove the harness behind it wakes, reads or acts on anything. Whether
+/// mail was actually read is a separate signal (`lastRead`, operator views).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::WakeEvidence;
+///
+/// assert_eq!(WakeEvidence::default(), WakeEvidence::None);
+/// assert_eq!(serde_json::to_string(&WakeEvidence::Watcher).unwrap(), "\"watcher\"");
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeEvidence {
+    /// Nothing is open: mail waits until the agent next calls `check_inbox`.
+    #[default]
+    None,
+    /// Only a `/ws` stream: a connected proxy receives the mail, but nothing
+    /// observed says an idle agent behind it is woken.
+    Stream,
+    /// A `check_inbox` is parked: the agent is blocked waiting right now.
+    Pull,
+    /// A `/notify` watcher is open: the wake path an idle harness uses (its
+    /// Monitor tool). Observed that it exists, not that it fires.
+    Watcher,
 }
 
 impl Presence {
@@ -376,6 +409,10 @@ pub struct AgentOverview {
     pub seen_secs_ago: i64,
     /// Unread messages addressed to this agent.
     pub queued: i64,
+    /// Whole seconds since the agent last took mail (a pull that returned
+    /// messages, or a stream acknowledgement); `None` if it has not since the
+    /// daemon started. Operator-only: `list_agents` does not carry it.
+    pub last_read_secs_ago: Option<i64>,
     /// Whether the agent is listening for mail right now (see [`Presence`]).
     pub presence: Presence,
 }

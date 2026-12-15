@@ -3295,6 +3295,45 @@ fn test_the_agents_table_says_who_is_listening() {
     assert!(!row("Live").contains("shared") && !row("Live").contains("away"));
 }
 
+/// The agents table keeps wake evidence and confirmed reads apart from
+/// listening: a stream-only agent is `live` but its WAKE says `stream`, a
+/// watcher says `watcher`, and READ shows the last confirmed read or a dash.
+#[test]
+fn test_the_agents_table_shows_wake_evidence_and_last_read() {
+    use mentischat::bus::{Presence, WakeEvidence};
+    let mut dash = dashboard();
+    let mut s = agent("Proxy", 2, 3);
+    s.presence = Presence {
+        listening: true,
+        streams: 1,
+        wake: WakeEvidence::Stream,
+        ..Presence::default()
+    };
+    let mut w = agent("Watched", 2, 0);
+    w.presence = Presence {
+        listening: true,
+        watchers: 1,
+        wake: WakeEvidence::Watcher,
+        ..Presence::default()
+    };
+    w.last_read_secs_ago = Some(125);
+    dash.update(vec![], overview(0, vec![s, w]));
+    let out = rendered(&mut dash, 170, 30);
+    let header = out
+        .lines()
+        .find(|l| l.contains("LAST SEEN"))
+        .expect("header");
+    assert!(
+        header.contains("WAKE") && header.contains("READ"),
+        "{header}"
+    );
+    let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap().to_string();
+    assert!(row("Proxy").contains("stream") && row("Proxy").contains("live"));
+    assert!(!row("Proxy").contains("watcher"), "{}", row("Proxy"));
+    assert!(row("Watched").contains("watcher"), "{}", row("Watched"));
+    assert!(row("Watched").contains("2m ago"), "{}", row("Watched"));
+}
+
 /// Regression: room messages in the terminal view showed the UTC clock
 /// (characters 11..19 of `created_at`), so an operator in Denver saw London
 /// time. `local_clock` converts to the given zone; the view passes the system

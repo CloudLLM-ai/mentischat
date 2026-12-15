@@ -4,7 +4,7 @@
 //! launchd refuses the new one. `launchctl`, `plutil` and `PlistBuddy` are
 //! stand-ins on the path that log what they are asked; the settings check is
 //! the real binary.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "e2e"))]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

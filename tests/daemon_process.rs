@@ -374,7 +374,6 @@ fn test_check_config_validates_what_a_restart_validates() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    const AUD: &str = "SECRET-AUD-TAG-0123";
 
     let (code, out, err) = check(&[]);
     assert_eq!(
@@ -382,33 +381,45 @@ fn test_check_config_validates_what_a_restart_validates() {
         (Some(0), "gateway: off\n", "")
     );
 
-    let on = [
-        ("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482"),
-        ("MENTISCHAT_ACCESS_TEAM", "aseryx"),
-        ("MENTISCHAT_ACCESS_AUD", AUD),
-    ];
-    let (code, out, err) = check(&on);
-    assert_eq!(code, Some(0), "{err}");
-    assert_eq!(out, "gateway: 127.0.0.1:9482\n");
-    assert!(!out.contains(AUD) && !err.contains(AUD) && !out.contains("aseryx"));
+    // Without the client the daemon cannot serve a gateway, and says so.
+    #[cfg(not(feature = "e2e"))]
+    {
+        let (code, _, err) = check(&[("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482")]);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains("needs the client"), "{err}");
+    }
 
-    // A gateway setting the daemon would refuse at start.
-    for (broken, want) in [
-        ("MENTISCHAT_GATEWAY_ADDR=0.0.0.0:9482", "loopback"),
-        ("MENTISCHAT_GATEWAY_ADDR=9482", "HOST:PORT"),
-        ("MENTISCHAT_ACCESS_AUD=", "Access team and AUD"),
-        ("MENTISCHAT_ACCESS_TEAM=Not A Team", "team"),
-    ] {
-        let (name, value) = broken.split_once('=').unwrap();
-        let vars: Vec<(&str, &str)> = on
-            .iter()
-            .map(|&(n, v)| if n == name { (n, value) } else { (n, v) })
-            .collect();
-        let (code, out, err) = check(&vars);
-        assert_eq!(code, Some(2), "{broken}: {out} {err}");
-        assert!(out.is_empty(), "{broken}: {out}");
-        assert!(err.contains(want), "{broken}: {err}");
-        assert!(!err.contains(AUD), "{broken}: {err}");
+    #[cfg(feature = "e2e")]
+    {
+        const AUD: &str = "SECRET-AUD-TAG-0123";
+        let on = [
+            ("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482"),
+            ("MENTISCHAT_ACCESS_TEAM", "aseryx"),
+            ("MENTISCHAT_ACCESS_AUD", AUD),
+        ];
+        let (code, out, err) = check(&on);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, "gateway: 127.0.0.1:9482\n");
+        assert!(!out.contains(AUD) && !err.contains(AUD) && !out.contains("aseryx"));
+
+        // A gateway setting the daemon would refuse at start.
+        for (broken, want) in [
+            ("MENTISCHAT_GATEWAY_ADDR=0.0.0.0:9482", "loopback"),
+            ("MENTISCHAT_GATEWAY_ADDR=9482", "HOST:PORT"),
+            ("MENTISCHAT_ACCESS_AUD=", "Access team and AUD"),
+            ("MENTISCHAT_ACCESS_TEAM=Not A Team", "team"),
+        ] {
+            let (name, value) = broken.split_once('=').unwrap();
+            let vars: Vec<(&str, &str)> = on
+                .iter()
+                .map(|&(n, v)| if n == name { (n, value) } else { (n, v) })
+                .collect();
+            let (code, out, err) = check(&vars);
+            assert_eq!(code, Some(2), "{broken}: {out} {err}");
+            assert!(out.is_empty(), "{broken}: {out}");
+            assert!(err.contains(want), "{broken}: {err}");
+            assert!(!err.contains(AUD), "{broken}: {err}");
+        }
     }
 
     // Every restart-required variable is checked, not only the gateway's.

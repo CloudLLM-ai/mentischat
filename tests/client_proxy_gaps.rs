@@ -522,9 +522,10 @@ async fn a_re_add_with_no_admin_left_to_ask_is_logged_and_does_not_break_the_inb
 
 /// Two sessions on one name used to cut each other's `/ws` stream forever:
 /// each read found its stream replaced, reconnected and so replaced the
-/// other's. A proxy whose stream was taken over now reads over HTTP, leaves
-/// the newer stream alone for a while, and tells its agent why (`name_shared`
-/// in `warnings`), so one session keeps working and the other is told.
+/// other's. A proxy whose stream was taken over now leaves the newer stream
+/// alone for a while, tells its agent why (`name_shared` in `warnings`), and
+/// its HTTP fallback is refused (`inbox_leased`) instead of draining the
+/// mail meant for the session that took over.
 #[tokio::test]
 async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back() {
     use mentischat::client::stream::ClientStream;
@@ -539,8 +540,25 @@ async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back()
         .await;
     assert!(quiet.get("warnings").is_none(), "{quiet}");
 
-    // The other session on the same name opens its stream.
-    let other = ClientStream::connect(&w.daemon, "alice").await.unwrap();
+    // A takeover inside the cooldown is refused: the proxy is not cut off.
+    let refused = ClientStream::connect_as(&w.daemon, "alice", Some("session-other")).await;
+    assert!(
+        matches!(&refused, Err(mentischat::client::ClientError::Daemon { code, .. }) if code == "inbox_leased"),
+        "refused within the cooldown"
+    );
+    let still = first
+        .ok("check_inbox", json!({ "agent": "alice", "wait_ms": 0 }))
+        .await;
+    assert!(still.get("warnings").is_none(), "{still}");
+
+    // Once the cooldown has passed the other session takes the stream.
+    tokio::time::sleep(std::time::Duration::from_millis(
+        mentischat::bus::TAKEOVER_COOLDOWN_MS + 300,
+    ))
+    .await;
+    let other = ClientStream::connect_as(&w.daemon, "alice", Some("session-other"))
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(other.is_alive());
 
@@ -550,9 +568,13 @@ async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back()
     )
     .await;
     for _ in 0..2 {
-        let page = first
-            .ok("check_inbox", json!({ "agent": "alice", "wait_ms": 0 }))
+        let (is_error, page) = first
+            .tool("check_inbox", json!({ "agent": "alice", "wait_ms": 0 }))
             .await;
+        // Refused, not served: the displaced session reads nothing and is told.
+        assert!(is_error, "{page}");
+        assert_eq!(page["error"], "inbox_leased", "{page}");
+        assert!(page["messages"].is_null(), "{page}");
         let warnings = page["warnings"].to_string();
         assert!(warnings.contains("name_shared"), "{page}");
         assert!(warnings.contains("another session"), "{page}");

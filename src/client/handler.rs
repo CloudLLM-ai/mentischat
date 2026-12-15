@@ -85,12 +85,13 @@ const YIELD_TO_OTHER_SESSION: Duration = Duration::from_secs(60);
 /// refused session cannot retry in a tight loop.
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 
-/// What a proxy tells its agent when another session is using its name: two
-/// sessions on one name cut each other's stream and share one inbox, so
-/// whichever reads first takes the mail meant for the other.
+/// What a proxy tells its agent when another session is using its name: the
+/// other session holds the name's inbox lease, so this one reads nothing (the
+/// daemon refuses it with `inbox_leased`) rather than taking the mail meant
+/// for the other.
 fn name_shared_message(agent: &str) -> String {
     format!(
-        "name_shared: another session is using the name {agent}: it took this session's stream, so mail for {agent} goes to whichever session reads first. Register under your own name (one session, one name); this session reads over HTTP and leaves the other's stream alone for a minute"
+        "name_shared: another session is using the name {agent} and holds its inbox, so mail for {agent} goes to that session and this one reads nothing (inbox_leased). Register under your own name (one session, one name); this session leaves the other's stream alone and tries again later"
     )
 }
 

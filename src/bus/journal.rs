@@ -395,6 +395,12 @@ impl Bus {
             let (restored, _dropped) = snapshot::replay_mail(&self.state, store.load_journal()?);
             journal.replayed.store(restored as u64, Relaxed);
         }
+        for (folded, counter) in store.load_direct_counters()? {
+            if let Some(agent) = self.state.roster.get(&folded) {
+                let mut st = agent.inner.lock();
+                st.direct_counter = st.direct_counter.max(counter);
+            }
+        }
         let next_id = self.state.next_id.0.load(Relaxed);
         store.replace_journal(&snapshot::direct_mail(&self.state), next_id)?;
         self.restored_from_snapshot = false;

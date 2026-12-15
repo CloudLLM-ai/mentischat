@@ -761,3 +761,37 @@ async fn the_pending_queue_is_bounded_in_bytes_too() {
     assert_eq!(bus.journal_stats().unwrap().resyncs, 1);
     assert_eq!(bus.journal_rows().unwrap(), 10);
 }
+
+/// A sender's signed-send counter survives a crash even after the mail row
+/// was read and compacted away: the delivered envelope cannot be replayed.
+#[tokio::test]
+async fn the_signed_direct_counter_never_goes_backwards_across_a_crash() {
+    use mentischat::signed::{direct_payload, register_key_payload, Keypair};
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open(dir.path(), &now);
+    let k = Keypair::from_seed([7; 32]);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    let sig = k.sign(&register_key_payload("Ann", &k.public()));
+    bus.register_key(&name("Ann"), k.public(), &sig)
+        .await
+        .unwrap();
+    let sig = k.sign(&direct_payload("Ann", "Bob", 5, "hi"));
+    bus.send_signed(&name("Ann"), &name("Bob"), "hi".into(), 5, &sig)
+        .await
+        .unwrap();
+    assert_eq!(bodies(&bus, "Bob").await.len(), 1);
+    now.fetch_add(2 * 3_600 * 1_000, Ordering::Relaxed);
+    bus.sweep().await.unwrap();
+    bus.flush_journal().unwrap();
+    assert_eq!(bus.journal_rows().unwrap(), 0, "the row was compacted");
+    crash(bus);
+
+    let bus = open(dir.path(), &now);
+    let err = bus
+        .send_signed(&name("Ann"), &name("Bob"), "hi".into(), 5, &sig)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "stale_counter");
+}

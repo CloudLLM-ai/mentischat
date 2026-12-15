@@ -1333,12 +1333,18 @@ impl Store {
             for op in ops {
                 match op {
                     Op::Upsert(m) if m.is_dead() => {
+                        note_counter_tx(&tx, &m.from, &m.body)?;
                         delete.execute(params![m.id as i64])?;
                     }
                     Op::Upsert(m) => {
+                        note_counter_tx(&tx, &m.from, &m.body)?;
                         upsert.execute(mail_params(&MailRec::of(m)))?;
                     }
                     Op::ForgetTo(folded) => {
+                        tx.execute(
+                            "DELETE FROM meta WHERE key = ?1",
+                            params![counter_key(folded)],
+                        )?;
                         forget.execute(params![folded])?;
                     }
                     Op::Compact(cutoff) => {
@@ -1366,6 +1372,7 @@ impl Store {
         {
             let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
             for rec in recs {
+                note_counter_tx(&tx, &rec.from, &rec.body)?;
                 upsert.execute(mail_params(rec))?;
             }
         }
@@ -1375,6 +1382,26 @@ impl Store {
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The highest signed direct-message counter journaled per sender
+    /// (folded name), which outlives the mail rows themselves.
+    pub(super) fn load_direct_counters(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM meta WHERE key LIKE 'direct_counter:%'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            if let (Some(name), Ok(n)) = (key.strip_prefix("direct_counter:"), value.parse::<u64>())
+            {
+                out.push((name.to_string(), n));
+            }
+        }
+        Ok(out)
     }
 
     /// Delete every journal row (the journal is off for this run).
@@ -1833,6 +1860,36 @@ const UPSERT_MAIL_SQL: &str =
     "INSERT INTO mail_journal(id, from_name, to_name, to_folded, body, created_ms, read_ms)
      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
      ON CONFLICT(id) DO UPDATE SET read_ms = MAX(read_ms, excluded.read_ms)";
+
+/// The `meta` key holding a sender's highest journaled signed counter.
+fn counter_key(folded: &str) -> String {
+    format!("direct_counter:{folded}")
+}
+
+/// Raise the sender's persisted signed-send counter to the one in `body`, if
+/// it is a signed envelope. Kept in `meta`, not on the mail row, so it
+/// survives the row being read, pruned or compacted: the counter must never
+/// go backwards across a crash or a replayed envelope is accepted again.
+fn note_counter_tx(
+    tx: &rusqlite::Transaction<'_>,
+    from: &str,
+    body: &str,
+) -> Result<(), StoreError> {
+    let Ok(env) = crate::signed::Envelope::parse(body) else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = CASE
+            WHEN CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)
+            THEN excluded.value ELSE value END",
+        params![
+            counter_key(&from.to_ascii_lowercase()),
+            env.counter.to_string()
+        ],
+    )?;
+    Ok(())
+}
 
 fn mail_params(rec: &super::journal::MailRec) -> (i64, &str, &str, String, &str, i64, i64) {
     (

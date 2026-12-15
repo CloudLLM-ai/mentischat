@@ -71,7 +71,10 @@ struct Running {
 impl Running {
     async fn stop(self) {
         let _ = self.stop.send(());
-        self.task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.task)
+            .await
+            .expect("the gateway did not stop in 5s")
+            .unwrap();
     }
 }
 
@@ -102,6 +105,7 @@ async fn ping(gateway: &Running, token: &str) -> u16 {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
     reqwest::Client::builder()
         .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .unwrap()
         .post(format!("http://{}/mcp", gateway.addr))
@@ -109,7 +113,7 @@ async fn ping(gateway: &Running, token: &str) -> u16 {
         .body(body)
         .send()
         .await
-        .unwrap()
+        .unwrap_or_else(|e| panic!("no answer to the ping from {} in 30s: {e}", gateway.addr))
         .status()
         .as_u16()
 }

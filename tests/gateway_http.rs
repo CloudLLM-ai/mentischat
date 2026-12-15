@@ -55,6 +55,10 @@ async fn world() -> World {
     }
 }
 
+/// The longest a test waits for the gateway or the proxy to answer one call.
+/// A call that takes longer fails the test and says which call it was.
+const CALL_DEADLINE: Duration = Duration::from_secs(60);
+
 /// A running gateway: where to reach it, and how to stop it.
 struct Running {
     addr: SocketAddr,
@@ -137,6 +141,7 @@ async fn gateway_with(tweak: impl FnOnce(&mut GatewayConfig)) -> Gw {
         // No pooled connections: a stopped gateway must not wait on one.
         http: reqwest::Client::builder()
             .pool_max_idle_per_host(0)
+            .timeout(CALL_DEADLINE)
             .build()
             .unwrap(),
         next_id: 1,
@@ -175,7 +180,11 @@ impl Gw {
         if let Some(origin) = origin {
             request = request.header("origin", origin);
         }
-        let response = request.send().await.unwrap();
+        let url = self.url();
+        let response = request
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("no answer from the gateway at {url} in 60s: {e}"));
         let status = response.status().as_u16();
         let header = |name: &str| {
             response
@@ -184,7 +193,10 @@ impl Gw {
                 .map(|v| v.to_str().unwrap().to_string())
         };
         let (allow, session) = (header("allow"), header("mcp-session-id"));
-        let text = response.text().await.unwrap();
+        let text = response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("the gateway at {url} did not finish its body in 60s: {e}"));
         Reply {
             status,
             allow,
@@ -291,7 +303,10 @@ impl Local {
             .await
             .unwrap();
         let mut reply = String::new();
-        self.reader.read_line(&mut reply).await.unwrap();
+        tokio::time::timeout(CALL_DEADLINE, self.reader.read_line(&mut reply))
+            .await
+            .unwrap_or_else(|_| panic!("the proxy gave no reply to {name} in 60s"))
+            .unwrap();
         let reply: Value = serde_json::from_str(&reply).unwrap();
         let result = &reply["result"];
         let text = result["content"][0]["text"].as_str().expect("text content");

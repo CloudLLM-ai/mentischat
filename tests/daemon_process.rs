@@ -493,12 +493,10 @@ fn run_client(keys: &Path, args: &[&str], stdin: &str) -> (Option<i32>, String, 
         .expect("piped stdin")
         .write_all(stdin.as_bytes())
         .expect("write stdin");
-    let out = child.wait_with_output().expect("client output");
-    (
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let what = format!("`client {}`", args.join(" "));
+    let (status, stdout, stderr) =
+        common::process::output_within(child, &what, std::time::Duration::from_secs(60));
+    (status.code(), stdout, stderr)
 }
 
 /// `client key init` creates an identity and prints its public key; `key show`
@@ -1689,4 +1687,17 @@ fn test_a_build_without_the_client_refuses_a_gateway() {
         2,
         "needs the client",
     );
+}
+
+/// A child that outlives its deadline is killed, and the test fails naming it.
+#[test]
+#[should_panic(expected = "`sleeper` did not exit in")]
+fn test_a_child_that_outlives_its_deadline_fails_the_test_by_name() {
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sleep");
+    common::process::output_within(child, "`sleeper`", std::time::Duration::from_millis(300));
 }

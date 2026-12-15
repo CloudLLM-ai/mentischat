@@ -99,8 +99,19 @@ impl Running {
     pub fn terminate_with_log(mut self) -> (ExitStatus, Vec<String>) {
         let status = self.stop();
         let mut log = self.drain_log();
-        log.extend(self.lines.iter());
-        (status, log)
+        // The reader thread ends when the daemon's stdout closes; a process
+        // that inherited the pipe keeps it open, and the test says so.
+        let deadline = Instant::now() + STARTUP;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => log.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return (status, log),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("the daemon's stdout stayed open for 30s after it exited")
+                }
+            }
+        }
     }
 
     fn stop(&mut self) -> ExitStatus {
@@ -153,6 +164,41 @@ pub fn served_addr(line: &str) -> Option<SocketAddr> {
     }
     let rest = line.split("addr=").nth(1)?;
     rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Wait for `child` to exit and return its exit status, stdout and stderr, for
+/// at most `within`. A child still running then is killed and reaped, and the
+/// test fails naming `what`.
+pub fn output_within(
+    mut child: Child,
+    what: &str,
+    within: Duration,
+) -> (ExitStatus, String, String) {
+    fn collect(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                text = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            text
+        })
+    }
+    let (stdout, stderr) = (collect(child.stdout.take()), collect(child.stderr.take()));
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not exit in {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (status, stdout.join().unwrap(), stderr.join().unwrap())
 }
 
 /// Wait for `child` to exit on its own, failing the test after [`STARTUP`].

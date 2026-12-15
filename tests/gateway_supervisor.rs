@@ -593,9 +593,7 @@ async fn a_stopping_generation_admits_no_new_work_while_it_drains() {
     until(&link, serving).await;
     link.set_wanted(false).unwrap();
     // The call in flight still holds the stop back, and nothing new gets in.
-    while !scope.is_closed() {
-        tokio::task::yield_now().await;
-    }
+    close_began(&scope).await;
     assert!(scope.admit().is_none());
     assert_eq!(link.state(), GatewayState::Serving { addr: addr() });
     drop(running);
@@ -789,6 +787,18 @@ async fn a_shutdown_cancelled_midway_still_ends_the_supervisor_and_its_gateway()
     drop(stuck);
 }
 
+/// Let the supervisor run until it has closed `scope` to new work. A supervisor
+/// that never does fails the test after 1000 turns instead of spinning.
+async fn close_began(scope: &Scope) {
+    for _ in 0..1000 {
+        if scope.is_closed() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the supervisor did not close the scope to new work");
+}
+
 /// How many times the log says the gateway is not serving and will retry.
 fn warnings(logs: &mentischat::tui::LogBuffer) -> usize {
     logs.lines()
@@ -855,9 +865,7 @@ async fn off_then_on_while_a_call_drains_ends_wanted_and_serving() {
     });
     until(&link, serving).await;
     link.set_wanted(false).unwrap();
-    while !scope.is_closed() {
-        tokio::task::yield_now().await;
-    }
+    close_began(&scope).await;
     // The drain has begun: the gateway still serves, and the operator turns it
     // on again.
     link.set_wanted(true).unwrap();
@@ -870,4 +878,10 @@ async fn off_then_on_while_a_call_drains_ends_wanted_and_serving() {
     assert!(link.wanted());
     assert!(matches!(link.state(), GatewayState::Serving { .. }));
     supervisor.shutdown().await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "did not close the scope to new work")]
+async fn a_supervisor_that_never_closes_the_scope_fails_the_test_instead_of_spinning() {
+    close_began(&Scope::new()).await;
 }

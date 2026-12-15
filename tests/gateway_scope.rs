@@ -74,6 +74,15 @@ fn serving_at(state: &GatewayState) -> SocketAddr {
     }
 }
 
+/// The result of a spawned call, once it ends: the test fails after 30 seconds
+/// and names the call that never ended.
+async fn ended<T>(call: tokio::task::JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(Duration::from_secs(30), call)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not end in 30s"))
+        .unwrap()
+}
+
 /// One tool call through the gateway at `addr`: the HTTP status, whether the
 /// tool reported an error, and its JSON answer.
 async fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> (u16, bool, Value) {
@@ -81,6 +90,7 @@ async fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> (u16, b
         "params": { "name": tool, "arguments": args } });
     let response = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap()
         .post(format!("http://{addr}/mcp"))
@@ -88,7 +98,7 @@ async fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> (u16, b
         .body(request.to_string())
         .send()
         .await
-        .expect("the gateway answers");
+        .unwrap_or_else(|e| panic!("no answer to {tool} from {addr} in 30s: {e}"));
     let status = response.status().as_u16();
     let reply: Value = response.json().await.unwrap_or(Value::Null);
     let result = &reply["result"];
@@ -178,7 +188,7 @@ async fn a_call_waiting_when_the_gateway_is_switched_off_ends_before_stopped() {
     );
 
     // The old call was answered, not cut off, and did not take the mail.
-    let (status, err, old) = waiting.await.unwrap();
+    let (status, err, old) = ended(waiting, "the old call").await;
     assert_eq!((status, err), (200, false), "{old}");
     assert_eq!(old["messages"], json!([]), "{old}");
     supervisor.shutdown().await;
@@ -229,7 +239,7 @@ async fn a_shutdown_lets_a_waiting_call_end_while_the_mailbox_is_open() {
         began.elapsed()
     );
     assert_eq!(link.state(), GatewayState::Stopped);
-    let (status, err, page) = waiting.await.unwrap();
+    let (status, err, page) = ended(waiting, "the waiting call").await;
     assert_eq!((status, err), (200, false), "{page}");
     assert_eq!(page["messages"], json!([]), "{page}");
     world.bus.close().await;

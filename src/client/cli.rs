@@ -417,6 +417,7 @@ pub fn parse_with(
                     },
                     max_names,
                     rate_limit,
+                    max_in_flight: gateway::MAX_IN_FLIGHT,
                 },
             })
         }

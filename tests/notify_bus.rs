@@ -28,6 +28,7 @@ async fn test_receipt_notified_follows_the_socket_lifetime() {
     let (_d, bus) = fresh_bus("n2");
     register(&bus, &["a", "b"]).await;
     let socket = bus.open_notify(&name("b")).unwrap();
+    assert!(socket.name().eq_ignore_ascii_case("b"));
     let open = bus.send(&name("a"), &name("b"), "1".into()).await.unwrap();
     assert_eq!(open.notified, Some(true));
     drop(socket);

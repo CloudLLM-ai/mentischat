@@ -26,7 +26,7 @@
 //!    too.
 //!
 //! Two entry points share the scenario. `soak_smoke` runs a few seconds in the
-//! normal test run so the harness cannot rot, and checks 1 and 3 only (a few
+//! normal test run so the harness cannot rot, and checks 1, 3 and 4 (a few
 //! seconds say nothing about growth). `soak_long` is `#[ignore]`d: run it with
 //! `make soak SOAK_SECONDS=600`, or let the weekly `soak.yml` run it for an
 //! hour. Memory and file-descriptor samples are printed so a failing run shows
@@ -152,11 +152,20 @@ impl Wakes {
 
     /// Wait until every agent has a connected watcher.
     fn wait_armed(&self, within: Duration) {
+        self.wait_count(AGENTS.len(), within);
+    }
+
+    // Observe the loss of the old connections before starting a new daemon.
+    fn wait_count(&self, count: usize, within: Duration) {
         let deadline = Instant::now() + within;
         let mut state = self.state.lock().expect("wakes");
-        while state.armed.len() < AGENTS.len() {
+        while state.armed.len() != count {
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "the watchers never all connected");
+            assert!(
+                !left.is_zero(),
+                "expected {count} connected watchers, saw {:?}",
+                state.armed
+            );
             state = self.changed.wait_timeout(state, left).expect("wakes").0;
         }
     }
@@ -189,7 +198,9 @@ impl Wakes {
 async fn watch(port: u16, agent: &'static str, wakes: Arc<Wakes>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         let url = format!("ws://127.0.0.1:{port}/notify?agent={agent}");
-        let Ok((mut socket, _)) = connect_async(url).await else {
+        let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(Duration::from_secs(5), connect_async(url)).await
+        else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
@@ -465,6 +476,7 @@ fn assert_woken(round: u64, label: &str, addr: &Mutex<SocketAddr>, ledger: &Ledg
     for (index, agent) in AGENTS.iter().enumerate() {
         let sender = AGENTS[(index + 1) % AGENTS.len()];
         // A body of its own per pause, so the delivery ledger can tell them apart.
+        let previous = ledger.newest_for(agent);
         send_direct_to(
             addr,
             ledger,
@@ -472,11 +484,16 @@ fn assert_woken(round: u64, label: &str, addr: &Mutex<SocketAddr>, ledger: &Ledg
             agent,
             round * 1_000_000 + index as u64,
         );
+        assert!(
+            ledger.newest_for(agent) > previous,
+            "{label}: no new probe accepted for {agent}"
+        );
     }
     let (status, text) = call(addr, "GET", "/agents", None);
     assert_eq!(status, 200, "{text}");
     let roster: Value = serde_json::from_str(&text).expect("roster JSON");
     let mut unwoken = Vec::new();
+    let deadline = Instant::now() + WAKE_WITHIN;
     for agent in AGENTS {
         let queued = roster["agents"]
             .as_array()
@@ -484,11 +501,13 @@ fn assert_woken(round: u64, label: &str, addr: &Mutex<SocketAddr>, ledger: &Ledg
             .iter()
             .find(|a| a["name"] == agent)
             .map_or(0, |a| a["queued"].as_u64().unwrap_or(0));
-        if queued == 0 {
-            continue;
-        }
+        assert!(queued > 0, "{label}: missing unread probe for {agent}");
         let newest = ledger.newest_for(agent);
-        if let Err(heard) = wakes.wait_heard(agent, newest, WAKE_WITHIN) {
+        if let Err(heard) = wakes.wait_heard(
+            agent,
+            newest,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
             unwoken.push(format!(
                 "{agent} has {queued} unread, the newest is {newest}, its watcher was told about {heard}"
             ));
@@ -572,6 +591,7 @@ fn run_soak(total: Duration, check_growth: bool) {
         dir.path().join(mentischat::bus::STORE_FILE).exists(),
         "persist kept the sqlite store"
     );
+    wakes.wait_count(0, Duration::from_secs(30));
     daemon = start_daemon(dir.path(), port);
     let (status, health) = call(&addr, "GET", "/health", None);
     assert_eq!(status, 200, "{health}");

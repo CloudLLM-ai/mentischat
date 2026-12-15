@@ -33,6 +33,9 @@ async fn all_pages(bus: &Bus, agent: &str) -> Vec<HistoryPage> {
     let mut before = None;
     loop {
         let page = bus.history(&name(agent), None, before).await.unwrap();
+        if let (Some(previous), Some(next)) = (before, page.next) {
+            assert!(next < previous, "history cursor failed to move backwards");
+        }
         before = page.next;
         pages.push(page);
         if before.is_none() {
@@ -274,6 +277,9 @@ async fn with_and_before_page_back_through_one_conversation() {
             .unwrap();
         assert!(page.messages.iter().all(|m| m.to == "B"), "only a ↔ b");
         walked.splice(0..0, page.messages.iter().map(|m| m.body.clone()));
+        if let (Some(previous), Some(next)) = (before, page.next) {
+            assert!(next < previous, "history cursor failed to move backwards");
+        }
         before = page.next;
         if before.is_none() {
             break;

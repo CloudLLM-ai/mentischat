@@ -2622,22 +2622,13 @@ impl Dashboard {
     }
 
     fn dispatch_room_action(&mut self, action: RoomAction) {
-        let target_room = match &action {
-            RoomAction::InviteAgent { room, .. }
-            | RoomAction::CreateInviteToken { room, .. }
-            | RoomAction::KickPeer { room, .. }
-            | RoomAction::BanPeer { room, .. }
-            | RoomAction::UnbanPeer { room, .. }
-            | RoomAction::PromotePeer { room, .. }
-            | RoomAction::DemotePeer { room, .. }
-            | RoomAction::CreateRoom { room, .. }
-            | RoomAction::JoinRoom { room }
-            | RoomAction::LeaveRoom { room }
-            | RoomAction::DeleteRoom { room } => room.clone(),
-        };
+        let target_room = action.room().to_owned();
         let is_join = matches!(&action, RoomAction::JoinRoom { .. });
         let is_leave = matches!(&action, RoomAction::LeaveRoom { .. });
-        let is_create = matches!(&action, RoomAction::CreateRoom { .. });
+        let is_create = matches!(
+            &action,
+            RoomAction::CreateRoom { .. } | RoomAction::CreateDescribedRoom { .. }
+        );
         let is_delete = matches!(&action, RoomAction::DeleteRoom { .. });
         let result = match self.room_handler.as_mut() {
             Some(handler) => handler(action),

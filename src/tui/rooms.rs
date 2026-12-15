@@ -6,14 +6,59 @@
 //! promoted it.
 
 use crate::bus::Bus;
-use crate::dashboard::operator::Operator;
+use crate::dashboard::{act_with_notice, invite_ttl, operator::Operator};
 use crate::errors::MailboxError;
+use crate::invite::{SignedInvite, TOKEN_PREFIX};
 use crate::names::{AgentName, RoomName};
-use crate::signed::{PublicKey, SignedOp};
+use crate::signed::{hex_decode, PublicKey, SignedOp};
 
 /// A room-management command initiated from the TUI Chatrooms tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomAction {
+    /// Send signed chat as the operator. Any member may post unless paused.
+    SendMessage {
+        /// Destination room.
+        room: String,
+        /// Plaintext body. The daemon cannot send to an encrypted group.
+        text: String,
+    },
+    /// Pause posting by participants and block new joins (admins only).
+    PauseRoom {
+        /// Target room.
+        room: String,
+        /// Optional explanation to members. Leave empty to omit it.
+        reason: String,
+    },
+    /// Allow participants to post and agents to join again (admins only).
+    ResumeRoom {
+        /// Target room.
+        room: String,
+    },
+    /// Create a room with an operator-provided description.
+    CreateDescribedRoom {
+        /// New room name.
+        room: String,
+        /// True for a public room, false for an invite-only room.
+        public: bool,
+        /// What the room is for.
+        description: String,
+    },
+    /// Issue a single-use token with a limited lifetime.
+    CreateExpiringToken {
+        /// Target room.
+        room: String,
+        /// Registered agent whose public key may redeem the token, or any agent.
+        agent: Option<String>,
+        /// Lifetime in seconds, from one second through 366 days.
+        expires_in_secs: u64,
+    },
+    /// Invalidate a single outstanding invite without removing any member.
+    RevokeToken {
+        /// Target room.
+        room: String,
+        /// Signed `mci1.` invite or its 32-digit hexadecimal invite id.
+        token: String,
+    },
     /// Invite a registered, keyed agent by name (`SignedOp::Invite`).
     InviteAgent {
         /// Target room name.
@@ -89,6 +134,31 @@ pub enum RoomAction {
     },
 }
 
+impl RoomAction {
+    /// The destination fixed when the operator chose the action.
+    pub(super) fn room(&self) -> &str {
+        match self {
+            Self::SendMessage { room, .. }
+            | Self::PauseRoom { room, .. }
+            | Self::ResumeRoom { room }
+            | Self::CreateDescribedRoom { room, .. }
+            | Self::CreateExpiringToken { room, .. }
+            | Self::RevokeToken { room, .. }
+            | Self::InviteAgent { room, .. }
+            | Self::CreateInviteToken { room, .. }
+            | Self::KickPeer { room, .. }
+            | Self::BanPeer { room, .. }
+            | Self::UnbanPeer { room, .. }
+            | Self::PromotePeer { room, .. }
+            | Self::DemotePeer { room, .. }
+            | Self::CreateRoom { room, .. }
+            | Self::JoinRoom { room }
+            | Self::LeaveRoom { room }
+            | Self::DeleteRoom { room } => room,
+        }
+    }
+}
+
 /// Result of a successful [`RoomAction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomActionOutcome {
@@ -135,13 +205,91 @@ fn format_room_error(operator: &Operator, room: &str, err: MailboxError) -> Stri
     }
 }
 
+async fn create(
+    bus: &Bus,
+    operator: &Operator,
+    room: String,
+    public: bool,
+    description: String,
+) -> Result<RoomActionOutcome, String> {
+    let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+    let op = SignedOp::Create {
+        description,
+        public,
+    };
+    operator
+        .act(bus, &room, op)
+        .await
+        .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+    let kind = if public { "public" } else { "private" };
+    Ok(RoomActionOutcome::Message(format!(
+        "created {kind} room #{room} (you are admin)"
+    )))
+}
+
+async fn issue_token(
+    bus: &Bus,
+    operator: &Operator,
+    room: String,
+    agent: Option<String>,
+    seconds: Option<u64>,
+) -> Result<RoomActionOutcome, String> {
+    let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
+    check_not_encrypted(bus, &room)?;
+    let ttl = invite_ttl(seconds)
+        .map_err(|_| "invite lifetime must be between 1 second and 366 days".to_string())?;
+    let audience = match agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let target = AgentName::parse(name).map_err(|e| e.to_string())?;
+            let key = bound_key(bus, &target)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("{target} has no registered public key"))?;
+            Some((target.to_string(), key))
+        }
+        None => None,
+    };
+    let signed = operator
+        .issue_invite(bus, &room, audience.as_ref().map(|(_, k)| *k), ttl)
+        .await
+        .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+    let token = signed.to_token();
+    let who = match audience {
+        Some((name, _)) => format!("for {name}"),
+        None => "bearer (one-time)".to_string(),
+    };
+    Ok(RoomActionOutcome::InviteToken {
+        message: format!("minted #{room} invite token ({who})"),
+        token,
+    })
+}
+
+async fn change_pause(
+    bus: &Bus,
+    operator: &Operator,
+    room: &str,
+    reason: Option<&str>,
+) -> Result<RoomActionOutcome, String> {
+    let room = RoomName::parse(room).map_err(|e| e.to_string())?;
+    check_room_exists(bus, &room)?;
+    let (op, verb) = if reason.is_some() {
+        (SignedOp::Pause, "paused")
+    } else {
+        (SignedOp::Resume, "resumed")
+    };
+    act_with_notice(bus, operator, &room, op, reason)
+        .await
+        .map_err(|e| format_room_error(operator, room.as_str(), e))?;
+    Ok(RoomActionOutcome::Message(format!("{verb} #{room}")))
+}
+
 /// Sign and apply `action` on `bus` as `operator`.
 ///
 /// # Errors
 ///
 /// Returns an operator-facing error string when the room or agent name is
-/// invalid, the room is end-to-end encrypted, the target lacks a bound key, or
-/// the operator is not an admin of the room.
+/// invalid, the action is unavailable in an encrypted room, or the daemon
+/// rejects the operation (including membership and admin checks).
 pub async fn execute_room_action(
     bus: &Bus,
     operator: &Operator,
@@ -149,20 +297,29 @@ pub async fn execute_room_action(
 ) -> Result<RoomActionOutcome, String> {
     match action {
         RoomAction::CreateRoom { room, public } => {
+            create(bus, operator, room, public, String::new()).await
+        }
+        RoomAction::CreateDescribedRoom {
+            room,
+            public,
+            description,
+        } => create(bus, operator, room, public, description).await,
+        RoomAction::SendMessage { room, text } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
-            let op = SignedOp::Create {
-                description: String::new(),
-                public,
-            };
+            check_not_encrypted(bus, &room)?;
             operator
-                .act(bus, &room, op)
+                .act(bus, &room, SignedOp::Send { body: text })
                 .await
-                .map_err(|e| format_room_error(operator, room.as_str(), e))?;
-            let kind = if public { "public" } else { "private" };
+                .map_err(|e| e.to_string())?;
             Ok(RoomActionOutcome::Message(format!(
-                "created {kind} room #{room} (you are admin)"
+                "sent to #{room} as {}",
+                operator.name()
             )))
         }
+        RoomAction::PauseRoom { room, reason } => {
+            change_pause(bus, operator, &room, Some(&reason)).await
+        }
+        RoomAction::ResumeRoom { room } => change_pause(bus, operator, &room, None).await,
         RoomAction::InviteAgent { room, agent } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
             check_not_encrypted(bus, &room)?;
@@ -187,32 +344,36 @@ pub async fn execute_room_action(
             )))
         }
         RoomAction::CreateInviteToken { room, agent } => {
+            issue_token(bus, operator, room, agent, None).await
+        }
+        RoomAction::CreateExpiringToken {
+            room,
+            agent,
+            expires_in_secs,
+        } => issue_token(bus, operator, room, agent, Some(expires_in_secs)).await,
+        RoomAction::RevokeToken { room, token } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
             check_not_encrypted(bus, &room)?;
-            let audience = match agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(name) => {
-                    let target = AgentName::parse(name).map_err(|e| e.to_string())?;
-                    let key = bound_key(bus, &target)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("{target} has no registered public key"))?;
-                    Some((target.to_string(), key))
+            let token = token.trim();
+            let id = if token.starts_with(TOKEN_PREFIX) {
+                let signed = token.parse::<SignedInvite>().map_err(|e| e.to_string())?;
+                signed.verify().map_err(|e| e.to_string())?;
+                if !signed.invite.room.eq_ignore_ascii_case(room.as_str()) {
+                    return Err(format!("invite is for a different room than #{room}"));
                 }
-                None => None,
+                signed.invite.id
+            } else {
+                hex_decode(token).map_err(|_| {
+                    "expected an invite token or a 32-digit hex invite id".to_string()
+                })?
             };
-            let signed = operator
-                .issue_invite(bus, &room, audience.as_ref().map(|(_, k)| *k), None)
+            operator
+                .act(bus, &room, SignedOp::RevokeInvite { id })
                 .await
                 .map_err(|e| format_room_error(operator, room.as_str(), e))?;
-            let token = signed.to_token();
-            let who = match audience {
-                Some((name, _)) => format!("for {name}"),
-                None => "bearer (one-time)".to_string(),
-            };
-            Ok(RoomActionOutcome::InviteToken {
-                message: format!("minted #{room} invite token ({who})"),
-                token,
-            })
+            Ok(RoomActionOutcome::Message(format!(
+                "revoked invite to #{room}"
+            )))
         }
         RoomAction::KickPeer { room, agent } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;

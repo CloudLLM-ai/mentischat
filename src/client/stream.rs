@@ -75,7 +75,7 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 const REPLACED_CLOSE_CODE: u16 = 4000;
 
 /// Either a plain TCP socket (`ws://`) or a TLS-wrapped socket (`wss://`).
-enum Transport {
+pub(crate) enum Transport {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
@@ -324,37 +324,7 @@ impl ClientStream {
         session: Option<&str>,
     ) -> Result<Self, ClientError> {
         let url_str = daemon.socket_url_with("/ws", agent, session, Some(WANTED_CAPS))?;
-        let parsed = reqwest::Url::parse(&url_str)
-            .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| ClientError::Transport("ws url has no host".into()))?
-            .to_string();
-        let is_tls = parsed.scheme() == "wss";
-        let port = parsed.port().unwrap_or(if is_tls { 443 } else { 80 });
-        let dial_host = host.trim_start_matches('[').trim_end_matches(']');
-        let tcp = TcpStream::connect((dial_host, port))
-            .await
-            .map_err(|e| ClientError::Transport(format!("ws connect {host}:{port}: {e}")))?;
-        let _ = tcp.set_nodelay(true);
-
-        let transport = if is_tls {
-            let connector = build_tls_connector(daemon.ca_file())?;
-            let server_name = rustls::pki_types::ServerName::try_from(dial_host.to_string())
-                .map_err(|e| ClientError::Transport(format!("invalid tls server name: {e}")))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| ClientError::Transport(format!("wss tls handshake: {e}")))?;
-            Transport::Tls(Box::new(tls))
-        } else {
-            Transport::Plain(tcp)
-        };
-
-        let (ws, _) = tokio_tungstenite::client_async_with_config(url_str, transport, None)
-            .await
-            .map_err(ws_handshake_error)?;
-
+        let ws = dial(daemon, url_str).await?;
         Ok(Self::from_socket(ws, agent))
     }
 
@@ -840,6 +810,46 @@ impl ClientStream {
             _ => closed_error(),
         }
     }
+}
+
+/// Open a `TCP_NODELAY` WebSocket to the signed `url_str` (from
+/// [`Daemon::socket_url_with`]), over TLS for `wss`. Shared by the `/ws`
+/// stream and the `/notify` watch ([`super::listen`]).
+pub(crate) async fn dial(
+    daemon: &Daemon,
+    url_str: String,
+) -> Result<WebSocketStream<Transport>, ClientError> {
+    let parsed = reqwest::Url::parse(&url_str)
+        .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ClientError::Transport("ws url has no host".into()))?
+        .to_string();
+    let is_tls = parsed.scheme() == "wss";
+    let port = parsed.port().unwrap_or(if is_tls { 443 } else { 80 });
+    let dial_host = host.trim_start_matches('[').trim_end_matches(']');
+    let tcp = TcpStream::connect((dial_host, port))
+        .await
+        .map_err(|e| ClientError::Transport(format!("ws connect {host}:{port}: {e}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let transport = if is_tls {
+        let connector = build_tls_connector(daemon.ca_file())?;
+        let server_name = rustls::pki_types::ServerName::try_from(dial_host.to_string())
+            .map_err(|e| ClientError::Transport(format!("invalid tls server name: {e}")))?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| ClientError::Transport(format!("wss tls handshake: {e}")))?;
+        Transport::Tls(Box::new(tls))
+    } else {
+        Transport::Plain(tcp)
+    };
+
+    let (ws, _) = tokio_tungstenite::client_async_with_config(url_str, transport, None)
+        .await
+        .map_err(ws_handshake_error)?;
+    Ok(ws)
 }
 
 /// What [`ClientStream::roundtrip`] found when it waited for a reply.

@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -30,8 +30,22 @@ use crate::signed::Envelope;
 /// Maximum time to wait for a single send receipt over an open `/ws` socket.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long [`ClientStream::ack_confirmed`] waits for the daemon's `acked`
-/// reply before it treats the daemon as one that does not send them.
+/// reply. For a daemon that announced receipts a timeout is an unknown
+/// outcome ([`ClientError::AckUnconfirmed`]); for one that said nothing it
+/// is read as "this daemon predates `acked`" for a while.
 const ACK_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many acks go out plain, without waiting, after a daemon that said
+/// nothing about capabilities did not answer a waited-on one. Then the next
+/// ack waits again, so a daemon that was only slow earns its receipts back.
+pub const LEGACY_ACK_BURST: u32 = 16;
+/// The capabilities this client asks the daemon to announce (`/ws?caps=`).
+const WANTED_CAPS: &str = crate::ws::CAP_ACK_RECEIPTS;
+
+/// What a stream has learned about ack receipts: nothing yet (an older
+/// daemon never says), or what the daemon's `hello` announced.
+const CAPS_UNKNOWN: u8 = 0;
+const CAPS_ACK_RECEIPTS: u8 = 1;
+const CAPS_NO_ACK_RECEIPTS: u8 = 2;
 /// Micro-grace when draining an empty stream with `wait_ms == 0`, so a push
 /// already in flight across loopback (including under loaded CI) arrives
 /// before we report an empty inbox.
@@ -148,7 +162,12 @@ pub struct ClientStream {
     pending: VecDeque<Value>,
     skipped: u64,
     agent: String,
-    ack_receipts: bool,
+    /// What the daemon's `hello` (or an `acked` reply) said about receipts;
+    /// written by the reader task.
+    ack_caps: Arc<AtomicU8>,
+    /// Plain acks still to send before the next waited-on one, after a
+    /// daemon of unknown capabilities did not answer.
+    legacy_acks_left: u32,
 }
 
 impl ClientStream {
@@ -177,7 +196,7 @@ impl ClientStream {
         agent: &str,
         session: Option<&str>,
     ) -> Result<Self, ClientError> {
-        let url_str = daemon.socket_url_as("/ws", agent, session)?;
+        let url_str = daemon.socket_url_with("/ws", agent, session, Some(WANTED_CAPS))?;
         let parsed = reqwest::Url::parse(&url_str)
             .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
         let host = parsed
@@ -220,7 +239,9 @@ impl ClientStream {
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let replaced = Arc::new(AtomicBool::new(false));
+        let ack_caps = Arc::new(AtomicU8::new(CAPS_UNKNOWN));
 
+        let ack_caps_bg = ack_caps.clone();
         let inflight_bg = inflight.clone();
         let alive_bg = alive.clone();
         let replaced_bg = replaced.clone();
@@ -241,7 +262,7 @@ impl ClientStream {
                         match frame {
                             Some(Ok(WsMessage::Text(text))) => {
                                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
-                                    route_frame(val, &inflight_bg, &in_tx).await;
+                                    route_frame(val, &inflight_bg, &in_tx, &ack_caps_bg).await;
                                 }
                             }
                             Some(Ok(WsMessage::Ping(payload))) => {
@@ -279,7 +300,8 @@ impl ClientStream {
             pending: VecDeque::new(),
             skipped: 0,
             agent: agent.to_string(),
-            ack_receipts: true,
+            ack_caps,
+            legacy_acks_left: 0,
         }
     }
 
@@ -450,25 +472,61 @@ impl ClientStream {
     /// Acknowledge all pushed messages with id `<= up_to` and wait until the
     /// daemon has applied it, so the mail is read when this returns.
     ///
-    /// The ack carries a `ref` and the daemon answers with `acked`. A daemon
-    /// that does not answer within two seconds is taken not to send them: the
-    /// first such timeout is logged once, and every later ack on this stream
-    /// is sent plain without waiting. A new stream starts waiting again.
+    /// The ack carries a `ref` and the daemon answers with `acked`. What the
+    /// stream does depends on what the daemon said when it opened (`hello`,
+    /// see [`crate::ws`]):
+    ///
+    /// - it announced `ack_receipts`: every ack waits. A reply that does not
+    ///   come in two seconds is an unknown outcome
+    ///   ([`ClientError::AckUnconfirmed`]), not a downgrade: the ack may still
+    ///   be applied, and the next ack waits again.
+    /// - it announced a capability list without `ack_receipts`: acks go out
+    ///   plain and this returns at once.
+    /// - it said nothing (a daemon that predates `hello`): the ack waits once.
+    ///   A reply proves receipts and the stream keeps waiting; no reply in two
+    ///   seconds sends the next [`LEGACY_ACK_BURST`] acks plain, then waits
+    ///   again, so a slow daemon is not written off for the life of the
+    ///   stream.
+    ///
+    /// A new stream negotiates afresh.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Transport`] when the socket has closed, or
-    /// [`ClientError::Daemon`] when the daemon refuses the ack.
+    /// [`ClientError::Transport`] when the socket has closed,
+    /// [`ClientError::Daemon`] when the daemon refuses the ack, or
+    /// [`ClientError::AckUnconfirmed`] when a daemon that sends receipts did
+    /// not answer in time.
     pub async fn ack_confirmed(&mut self, up_to: u64) -> Result<(), ClientError> {
-        if !self.ack_receipts {
+        let announced = self.ack_caps.load(Ordering::Acquire);
+        if announced == CAPS_NO_ACK_RECEIPTS {
+            return self.ack(up_to);
+        }
+        if announced == CAPS_UNKNOWN && self.legacy_acks_left > 0 {
+            self.legacy_acks_left -= 1;
             return self.ack(up_to);
         }
         let frame = json!({ "type": "ack", "upTo": up_to });
         match self.roundtrip(frame, ACK_RECEIPT_TIMEOUT).await? {
-            Waited::Reply(reply) => reply_body(reply).map(|_| ()),
+            Waited::Reply(reply) => {
+                let outcome = reply_body(reply).map(|_| ());
+                if outcome.is_ok() {
+                    // An `acked` is proof, announced or not.
+                    let _ = self.ack_caps.compare_exchange(
+                        CAPS_UNKNOWN,
+                        CAPS_ACK_RECEIPTS,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                outcome
+            }
+            Waited::TimedOut if announced == CAPS_ACK_RECEIPTS => {
+                tracing::warn!(agent = %self.agent, up_to, "ack receipt timed out; outcome unknown");
+                Err(ClientError::AckUnconfirmed { up_to })
+            }
             Waited::TimedOut => {
-                self.ack_receipts = false;
-                tracing::warn!(agent = %self.agent, "ack receipt timeout; acks are sent without waiting");
+                self.legacy_acks_left = LEGACY_ACK_BURST;
+                tracing::warn!(agent = %self.agent, "no ack receipt from a daemon that announced none; next acks are sent without waiting");
                 Ok(())
             }
         }
@@ -649,8 +707,19 @@ async fn route_frame(
     val: Value,
     inflight: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     incoming: &mpsc::UnboundedSender<StreamEvent>,
+    ack_caps: &AtomicU8,
 ) {
     match val.get("type").and_then(Value::as_str) {
+        // A malformed `hello` is ignored: the daemon's abilities stay unknown.
+        Some("hello") => match crate::ws::ack_receipts_in(&val) {
+            Some(crate::ws::AckReceipts::Supported) => {
+                ack_caps.store(CAPS_ACK_RECEIPTS, Ordering::Release)
+            }
+            Some(crate::ws::AckReceipts::Unsupported) => {
+                ack_caps.store(CAPS_NO_ACK_RECEIPTS, Ordering::Release)
+            }
+            None => {}
+        },
         Some("messages") => {
             if let Some(arr) = val.get("messages").and_then(Value::as_array) {
                 if !arr.is_empty() {

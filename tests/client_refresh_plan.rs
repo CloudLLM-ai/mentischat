@@ -123,6 +123,18 @@ fn hinted_rooms_run_ahead_of_the_background_sweep() {
     assert_eq!(due.len(), 1 + plan.max_background);
 }
 
+/// Mail the daemon dropped from a full room (a `skipped` count) may have
+/// carried secure-room stubs no hint announced: every known room is refreshed.
+#[test]
+fn skipped_mail_hints_every_known_room() {
+    let (mut plan, known, t0) = (RefreshPlan::default(), rooms(20), Instant::now());
+    settle(&mut plan, &known, t0);
+    let soon = t0 + Duration::from_secs(5);
+    assert!(plan.due(&known, soon).is_empty());
+    plan.hint_all(&known);
+    assert_eq!(plan.due(&known, soon).len(), known.len());
+}
+
 /// A room the client no longer has is forgotten.
 #[test]
 fn a_departed_room_is_forgotten() {

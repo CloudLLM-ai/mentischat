@@ -1239,6 +1239,10 @@ async fn pull_from_stream(
     for room in stubs.keys() {
         bound.refresh.hint(room);
     }
+    if batch.skipped > 0 {
+        // Dropped mail may have been for any secure room.
+        bound.refresh.hint_all(&secure);
+    }
     for room in bound.refresh.due(&secure, Instant::now()) {
         let (warning, synced) = refresh_room(&mut bound.client, policy, &room).await;
         bound.refresh.done(&room, synced, Instant::now());

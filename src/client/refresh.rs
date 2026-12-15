@@ -85,6 +85,15 @@ impl RefreshPlan {
         state.retry_at = None;
     }
 
+    /// Every room in `known` may have mail no hint announced (the daemon
+    /// dropped some from a full room, so its stubs never arrived): refresh
+    /// them all on the next [`due`](Self::due).
+    pub fn hint_all(&mut self, known: &[String]) {
+        for room in known {
+            self.hint(room);
+        }
+    }
+
     /// The stream (re)connected: events may have been missed, so every room
     /// becomes overdue for a reconcile.
     pub fn reconnected(&mut self) {

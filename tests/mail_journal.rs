@@ -662,3 +662,37 @@ async fn a_failed_journal_rewrite_at_start_keeps_the_clean_snapshot() {
     let bus = open_journaled_store(dir.path(), &now).unwrap();
     assert_eq!(bodies(&bus, "Bob").await, ["keep me"]);
 }
+
+/// A run with the journal off wipes the rows an earlier run left: nothing
+/// keeps them current, so after a crash a later run with the journal on would
+/// replay read mail as unread.
+#[tokio::test]
+async fn a_run_with_the_journal_off_wipes_stale_journal_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open(dir.path(), &now);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.send(&name("Ann"), &name("Bob"), "old".into())
+        .await
+        .unwrap();
+    bus.flush_journal().unwrap();
+    assert_eq!(bus.journal_rows().unwrap(), 1);
+    crash(bus);
+
+    let off = {
+        let now = now.clone();
+        Bus::with_retention(dir.path(), retention())
+            .unwrap()
+            .with_clock(move || now.load(Ordering::Relaxed))
+            .with_store(&dir.path().join(STORE_FILE))
+            .unwrap()
+            .with_journal_off()
+            .unwrap()
+    };
+    assert_eq!(off.journal_rows().unwrap(), 0);
+    crash(off);
+
+    let bus = open(dir.path(), &now);
+    assert!(bodies(&bus, "Bob").await.is_empty());
+}

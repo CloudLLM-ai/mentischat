@@ -199,7 +199,14 @@ async fn run_daemon() -> ExitCode {
     let persist = std::env::var("MENTISCHAT_PERSIST").as_deref() != Ok("0");
     // Opt-in durable direct mail (MENTISCHAT_JOURNAL=1); needs the store.
     let journal = match journal_config(|var| std::env::var(var).ok()) {
-        Ok(config) => config.filter(|_| persist),
+        Ok(config) => {
+            if config.is_some() && !persist {
+                eprintln!(
+                    "mentischat: warning: MENTISCHAT_JOURNAL=1 is ignored with MENTISCHAT_PERSIST=0 (the journal needs the store)"
+                );
+            }
+            config.filter(|_| persist)
+        }
         Err(e) => {
             eprintln!("mentischat: {e}");
             return ExitCode::from(2);
@@ -351,7 +358,10 @@ async fn run_daemon() -> ExitCode {
             // One call: the clean-stop snapshot is kept until the journal
             // rewrite commits, so a failure here loses no mail.
             Some(config) => bus.with_journaled_store(&store_path, config),
-            None => bus.with_store(&store_path),
+            // Journal off: rows an earlier run left are stale, so wipe them.
+            None => bus
+                .with_store(&store_path)
+                .and_then(mentischat::bus::Bus::with_journal_off),
         }
     } else {
         mentischat::bus::remove_store_files(&store_path)

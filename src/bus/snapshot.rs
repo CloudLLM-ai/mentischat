@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::clock::Clock;
+use super::journal::MailRec;
 use super::log::{json_len, Msg, Target};
 use super::rooms::{Member, Room, RoomState};
 use super::signed_persist::{replay, Replayed, SignedRec};
@@ -444,12 +445,17 @@ fn verified_key(name: &str, rec: &KeyRec) -> Option<(PublicKey, Signature)> {
 
 /// File the direct messages, then queue each recipient's read ones in the
 /// order they were read.
-fn restore_direct(state: &State, restore: &mut Restore, messages: Vec<MsgRec>) {
+///
+/// Returns the ids of the messages it dropped.
+fn restore_direct(state: &State, restore: &mut Restore, messages: Vec<MsgRec>) -> Vec<u64> {
     let mut names: HashMap<String, Arc<str>> = HashMap::new();
     let mut read = Vec::new();
+    let mut dropped = Vec::new();
     for rec in messages {
+        let id = rec.id;
         if !restore_message(state, &mut names, &mut read, rec) {
             restore.skipped += 1;
+            dropped.push(id);
         }
     }
     read.sort_by_key(|(_, m): &(String, Arc<Msg>)| m.read_at_ms());
@@ -463,6 +469,70 @@ fn restore_direct(state: &State, restore: &mut Restore, messages: Vec<MsgRec>) {
             }
         }
     }
+    dropped
+}
+
+/// Every direct message in `state`, live ones only, oldest id first, as the
+/// journal stores them.
+pub(super) fn direct_mail(state: &State) -> Vec<MailRec> {
+    let mut mail: Vec<MailRec> = state
+        .convos
+        .values_where(|_| true)
+        .iter()
+        .flat_map(|convo| {
+            let log = convo.log.lock();
+            log.live().map(|m| MailRec::of(m)).collect::<Vec<_>>()
+        })
+        .collect();
+    mail.sort_unstable_by_key(|m| m.id);
+    mail
+}
+
+/// File journaled mail into `state` as a restart after a crash: each message
+/// goes where `State::send` put it, read or unread as it was acknowledged,
+/// under every limit a live daemon enforces. Mail for an agent that is not
+/// on the roster, or sent before its current registration began (a
+/// deregistered holder's mail whose delete was still queued at the crash),
+/// is dropped; so is an id a room already holds. The id counter moves past
+/// every journaled id. Returns the ids dropped, for the caller to forget.
+pub(super) fn replay_mail(state: &State, recs: Vec<MailRec>) -> (usize, Vec<u64>) {
+    let mut taken: HashSet<u64> = state
+        .rooms
+        .values_where(|_| true)
+        .iter()
+        .flat_map(|room| {
+            let st = room.inner.lock();
+            st.log.iter().map(|m| m.id).collect::<Vec<_>>()
+        })
+        .collect();
+    let total = recs.len();
+    let mut dropped = Vec::new();
+    let mut messages = Vec::with_capacity(total);
+    let mut top = 0;
+    for rec in recs {
+        top = top.max(rec.id.saturating_add(1)).min(ID_LIMIT);
+        let current = state
+            .roster
+            .get(&rec.to.to_ascii_lowercase())
+            .is_some_and(|a| rec.created_ms >= a.inner.lock().registered_ms);
+        if !current || !taken.insert(rec.id) {
+            dropped.push(rec.id);
+            continue;
+        }
+        messages.push(MsgRec {
+            id: rec.id,
+            from: rec.from,
+            to: rec.to,
+            body: rec.body,
+            created_ms: rec.created_ms,
+            read_ms: rec.read_ms,
+        });
+    }
+    let mut restore = Restore::default();
+    sort_dedupe(&mut messages);
+    dropped.extend(restore_direct(state, &mut restore, messages));
+    state.next_id.0.fetch_max(top, Relaxed);
+    (total - dropped.len(), dropped)
 }
 
 /// Order messages by id and keep one of each id.
@@ -944,6 +1014,8 @@ impl Bus {
             store: None,
             telemetry: super::db::Telemetry::default(),
             persist_health: super::health::PersistTracker::default(),
+            journal: None,
+            restored_from_snapshot: false,
             legacy_snapshot: false,
         })
     }

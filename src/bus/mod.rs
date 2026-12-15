@@ -45,6 +45,7 @@ mod convos;
 mod db;
 mod delivery;
 mod health;
+mod journal;
 mod keyring;
 mod lease;
 mod log;
@@ -68,6 +69,7 @@ pub use db::{
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
 pub use health::{PersistenceHealth, PersistenceStatus, StoreFault};
+pub use journal::{JournalConfig, JournalStats, JournalSync, ParseJournalSyncError};
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{
@@ -176,6 +178,12 @@ pub struct Bus {
     telemetry: db::Telemetry,
     /// Required SQLite writes that failed and await reconciliation.
     persist_health: health::PersistTracker,
+    /// The opt-in durable mail journal, see [`journal`]; `None` unless
+    /// [`with_journal`](Self::with_journal) enabled it.
+    journal: Option<journal::Journal>,
+    /// Whether the state came from a clean-shutdown snapshot (SQLite or
+    /// legacy file), which is then the authority for mail over the journal.
+    restored_from_snapshot: bool,
     /// Whether the state came from `snapshot.json`, which is deleted only
     /// once a store holds it (or a later close rewrites it).
     legacy_snapshot: bool,
@@ -221,6 +229,8 @@ impl Bus {
             store: None,
             telemetry: db::Telemetry::default(),
             persist_health: health::PersistTracker::default(),
+            journal: None,
+            restored_from_snapshot: false,
         })
     }
 
@@ -257,6 +267,8 @@ impl Bus {
         let now = self.now_ms();
         let _ = store.record_daemon_start(now)?;
         let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
+        // Read before `restore_state`, which consumes the snapshot row.
+        self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;
         if has_legacy_state {
             store.sync_live_entities(&self.state, now)?;
         } else if let Some(restored) = store.restore_state()? {
@@ -342,6 +354,8 @@ impl Bus {
                 self.persist_agent_by_key(key);
             } else if let Some(key) = entity.strip_prefix(health::ROOM_PREFIX) {
                 self.persist_room_by_key(key);
+            } else if entity == journal::JOURNAL_ENTITY {
+                let _ = self.flush_journal();
             }
         }
         self.persist_health.snapshot()
@@ -868,6 +882,7 @@ impl Bus {
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
             Some((agent, discarded, room_keys)) => {
                 let agent_name = agent.name.to_string();
+                self.journal_forget_to(&key);
                 self.persist_agent_by_key(&key);
                 for room in &room_keys {
                     self.persist_room_by_key(room);
@@ -998,6 +1013,7 @@ impl Bus {
             body_json_len,
             self.now_ms(),
         )?;
+        self.journal_sent(&msg);
         self.traffic.sent(&msg, traffic::Body::Plain);
         self.telemetry
             .record_direct_send(&msg.from, msg.body.len(), msg.created_ms);
@@ -1068,6 +1084,7 @@ impl Bus {
                 return Err(e);
             }
         };
+        self.journal_sent(&msg);
         self.traffic.sent(&msg, traffic::Body::Signed);
         self.telemetry
             .record_direct_send(&msg.from, body.len(), msg.created_ms);
@@ -1188,6 +1205,7 @@ impl Bus {
             Pulled::Nothing => Ok(None),
             Pulled::Batch(batch) => Ok(Some({
                 let now = self.now_ms();
+                self.journal_read(&batch.messages);
                 self.traffic.read(&agent.name, &batch.messages, now);
                 for m in &batch.messages {
                     self.telemetry.record_delivery(
@@ -1509,6 +1527,7 @@ impl Bus {
         let retention = self.retention();
         let cutoff = |ttl: Duration| now_ms.saturating_sub(ttl.as_millis() as u64);
         let expired_read = state.expire_read(cutoff(retention.read_ttl));
+        self.journal_compact(cutoff(retention.read_ttl));
         let idle_since = cutoff(retention.agent_ttl);
         let residents = state.residents.read().clone();
         let mut stale: Vec<String> = state
@@ -1534,6 +1553,7 @@ impl Bus {
             if let Some((agent, discarded, room_keys)) = state.remove_agent(&key, None, until_ms) {
                 out.discarded += discarded;
                 out.dropped_agents.push(agent.name.to_string());
+                self.journal_forget_to(&key);
                 self.persist_agent_by_key(&key);
                 for room in &room_keys {
                     self.persist_room_by_key(room);
@@ -1564,6 +1584,9 @@ impl Bus {
     /// fail `unregistered`. Returns `(messages, agents)` removed.
     pub async fn clear(&self) -> Result<(i64, i64), MailErr> {
         let cleared = self.open()?.clear();
+        if let Some(journal) = &self.journal {
+            journal.discard_pending();
+        }
         if let Some(store) = &self.store {
             if let Err(e) = store.clear_runtime_state() {
                 tracing::warn!(error = %e, "could not clear sqlite runtime state");
@@ -1606,6 +1629,9 @@ impl Bus {
         // flight is in it as unread mail.
         self.state.release_all_streams();
         let snapshot = snapshot::capture(&self.state);
+        // Queued ops are already in the snapshot; committing them keeps the
+        // journal and the snapshot agreeing if the snapshot write fails.
+        let _ = self.flush_journal();
         if let Some(store) = &self.store {
             if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
                 tracing::warn!(error = %e, "could not flush telemetry on close");

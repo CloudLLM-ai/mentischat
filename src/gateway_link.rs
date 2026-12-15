@@ -179,6 +179,15 @@ impl GatewayLink {
         })
     }
 
+    /// The state as [`GatewayState::to_json`] writes it, with `wanted` beside
+    /// it: what is asked for, apart from what the gateway is doing. The two
+    /// differ while a switch is taking effect.
+    pub fn to_json(&self, now: SystemTime) -> Value {
+        let mut value = self.state().to_json(now);
+        value["wanted"] = json!(self.wanted());
+        value
+    }
+
     /// The state now.
     pub fn state(&self) -> GatewayState {
         self.state.borrow().clone()

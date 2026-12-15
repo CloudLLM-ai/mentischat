@@ -838,3 +838,36 @@ async fn a_failure_after_a_healthy_run_is_logged_again() {
     assert_eq!(warnings(&logs), 2, "{:?}", logs.lines());
     supervisor.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn off_then_on_while_a_call_drains_ends_wanted_and_serving() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    // A call that is still running when the switch goes off.
+    let call = scope.admit().expect("an open scope admits work");
+    let first = scope.clone();
+    let (supervisor, attempts) = supervise_with(&link, move |n| {
+        Ok(launched_in(
+            Task::Obeys,
+            Arc::new(AtomicBool::new(false)),
+            if n == 0 { first.clone() } else { Scope::new() },
+        ))
+    });
+    until(&link, serving).await;
+    link.set_wanted(false).unwrap();
+    while !scope.is_closed() {
+        tokio::task::yield_now().await;
+    }
+    // The drain has begun: the gateway still serves, and the operator turns it
+    // on again.
+    link.set_wanted(true).unwrap();
+    assert!(matches!(link.state(), GatewayState::Serving { .. }));
+    assert_eq!(link.to_json(SystemTime::now())["wanted"], true);
+    drop(call);
+    // The old run ends and a new one starts: wanted and serving, never stopped.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "a second run began");
+    assert!(link.wanted());
+    assert!(matches!(link.state(), GatewayState::Serving { .. }));
+    supervisor.shutdown().await;
+}

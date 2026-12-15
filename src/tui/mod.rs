@@ -791,7 +791,16 @@ impl Dashboard {
         let mut widths = vec![6, 4, 3, 3];
         let gateway = self.config.gateway().state();
         if !matches!(gateway, GatewayState::Off) {
-            tiles.push(("HTTP GATEWAY", gateway.summary(SystemTime::now())));
+            let mut summary = gateway.summary(SystemTime::now());
+            // What is asked for differs from what it is doing while a switch
+            // takes effect.
+            match (self.config.gateway().wanted(), &gateway) {
+                (true, GatewayState::Stopped) => summary.push_str(", switching on"),
+                (false, GatewayState::Stopped) => {}
+                (false, _) => summary.push_str(", switching off"),
+                (true, _) => {}
+            }
+            tiles.push(("HTTP GATEWAY", summary));
             widths.push(9);
         }
         let areas = Layout::horizontal(widths.into_iter().map(Constraint::Fill)).split(area);
@@ -2287,10 +2296,14 @@ impl Dashboard {
         if self.env_edit.is_none() && self.log_popup.is_none() && self.room_prompt.is_none() {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
-            match self.config.gateway().state() {
-                GatewayState::Off => {}
-                GatewayState::Stopped => common.push(hint("g", "gateway on")),
-                _ => common.push(hint("g", "gateway off")),
+            // The key follows what is asked for, not what the gateway is
+            // doing: while it drains after Off, it offers On.
+            if !matches!(self.config.gateway().state(), GatewayState::Off) {
+                if self.config.gateway().wanted() {
+                    common.push(hint("g", "gateway off"));
+                } else {
+                    common.push(hint("g", "gateway on"));
+                }
             }
             if needs_restart {
                 common.push([

@@ -3555,6 +3555,56 @@ async fn the_gateway_tile_follows_the_supervisor_state() {
     }
 }
 
+/// While a switch takes effect the gateway may still be doing what it was:
+/// the hint and the key follow what is asked for, and the tile says which way
+/// the gateway is going.
+#[tokio::test]
+async fn the_g_key_follows_what_is_asked_for_while_a_switch_takes_effect() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, true));
+    cfg.attach_bus(bus);
+    let mut dash = Dashboard::with_config(
+        Info {
+            version: "9.9.9".into(),
+            url: "http://127.0.0.1:9480".into(),
+        },
+        cfg.clone(),
+    );
+    let none = KeyModifiers::NONE;
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    cfg.gateway().publish(GatewayState::Serving { addr });
+    cfg.gateway().set_wanted(true).unwrap();
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    assert!(!out.contains("switching"), "{out}");
+
+    // Off while a call drains: still serving, no longer wanted. The hint
+    // offers On, and the tile says it is switching off.
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(!cfg.gateway().wanted());
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway on"), "{out}");
+    assert!(
+        out.contains("serving 127.0.0.1:9482, switching off"),
+        "{out}"
+    );
+
+    // The next key reverses it, though the gateway still shows serving.
+    dash.on_key(KeyCode::Char('g'), none);
+    assert!(cfg.gateway().wanted());
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("g gateway off"), "{out}");
+    assert!(!out.contains("switching"), "{out}");
+
+    // Stopped and asked to start: on is on its way.
+    cfg.gateway().publish(GatewayState::Stopped);
+    let out = rendered(&mut dash, 160, 40);
+    assert!(out.contains("stopped, switching on"), "{out}");
+}
+
 /// `g` switches the gateway off and on, and says why it cannot when no
 /// gateway is configured; the hint names what the key does now.
 #[tokio::test]

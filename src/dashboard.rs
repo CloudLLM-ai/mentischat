@@ -788,7 +788,7 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
                 "url": ctx.advertised_url(&headers),
                 "needsRestart": ctx.config.needs_restart(),
                 "canRestart": ctx.config.can_restart(),
-                "gateway": ctx.config.gateway().state().to_json(SystemTime::now()),
+                "gateway": ctx.config.gateway().to_json(SystemTime::now()),
                 "retention": {
                     "readTtlSecs": retention.read_ttl.as_secs(),
                     "agentTtlSecs": retention.agent_ttl.as_secs(),
@@ -960,7 +960,7 @@ async fn api_gateway(State(ctx): State<Ctx>, Json(body): Json<GatewayBody>) -> R
     match link.set_wanted(body.wanted) {
         Ok(()) => Json(json!({
             "wanted": body.wanted,
-            "gateway": link.state().to_json(SystemTime::now()),
+            "gateway": link.to_json(SystemTime::now()),
         }))
         .into_response(),
         Err(e) => refuse(

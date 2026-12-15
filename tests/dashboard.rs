@@ -2118,8 +2118,17 @@ async fn health_and_overview_report_each_gateway_state() {
         }
     };
 
-    let (health, overview) = gateway(&app, cookie.clone()).await;
+    // The overview adds `wanted` beside the state; the state itself matches.
+    let observed = |overview: &mut serde_json::Value| {
+        overview
+            .as_object_mut()
+            .expect("an object")
+            .remove("wanted")
+            .expect("the overview says what is wanted")
+    };
+    let (health, mut overview) = gateway(&app, cookie.clone()).await;
     assert_eq!(health, json!({ "state": "off" }));
+    assert_eq!(observed(&mut overview), false);
     assert_eq!(overview, health);
 
     let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
@@ -2132,7 +2141,8 @@ async fn health_and_overview_report_each_gateway_state() {
         (GatewayState::Stopped, json!({ "state": "stopped" })),
     ] {
         cfg.gateway().publish(state);
-        let (health, overview) = gateway(&app, cookie.clone()).await;
+        let (health, mut overview) = gateway(&app, cookie.clone()).await;
+        observed(&mut overview);
         assert_eq!(health, want);
         assert_eq!(overview, want);
     }
@@ -2153,6 +2163,98 @@ async fn health_and_overview_report_each_gateway_state() {
         let secs = seen["retryInSecs"].as_u64().unwrap();
         assert!((18..=20).contains(&secs), "{seen}");
     }
+}
+
+/// The overview says what the gateway is asked to do beside what it is doing,
+/// so the button and the badge can differ while a switch takes effect: after
+/// Off the gateway may still be serving a call, and the next click must be On.
+#[tokio::test]
+async fn the_overview_says_what_is_wanted_beside_what_the_gateway_is_doing() {
+    use mentischat::gateway_link::GatewayState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("bus"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_bus(bus.clone());
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&app).await;
+    let overview = || async {
+        send(&app, get("/dashboard/api/overview", Some(&cookie)))
+            .await
+            .json()["dashboard"]["gateway"]
+            .clone()
+    };
+    let switch = |wanted: bool| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let r = send(
+                &app,
+                post_json(
+                    "/dashboard/api/gateway",
+                    Some(&cookie),
+                    serde_json::json!({ "wanted": wanted }),
+                    Some(ORIGIN),
+                    true,
+                ),
+            )
+            .await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.json()
+        }
+    };
+
+    // Serving and wanted.
+    let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
+    cfg.gateway().publish(GatewayState::Serving { addr });
+    switch(true).await;
+    let seen = overview().await;
+    assert_eq!(
+        (seen["state"].as_str(), seen["wanted"].as_bool()),
+        (Some("serving"), Some(true))
+    );
+
+    // Off: the gateway is still serving a call, but what is wanted is off. The
+    // switch's own answer says the same.
+    let answer = switch(false).await;
+    assert_eq!(answer["gateway"]["state"], "serving");
+    assert_eq!(answer["gateway"]["wanted"], false);
+    let seen = overview().await;
+    assert_eq!(
+        (seen["state"].as_str(), seen["wanted"].as_bool()),
+        (Some("serving"), Some(false))
+    );
+
+    // On again at once: wanted follows, the state is whatever it is.
+    switch(true).await;
+    let seen = overview().await;
+    assert_eq!(
+        (seen["state"].as_str(), seen["wanted"].as_bool()),
+        (Some("serving"), Some(true))
+    );
+
+    // The page draws the button from `wanted`, and the badge from the state.
+    let page = send(&app, get("/dashboard", Some(&cookie))).await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains("const on = !g.wanted;"),
+        "the switch is drawn from what is wanted"
+    );
+    assert!(
+        !page.body.contains("const on = g.state === 'stopped';"),
+        "the switch is not drawn from the observed state"
+    );
 }
 
 /// The gateway switch changes what the supervisor is asked for, is refused

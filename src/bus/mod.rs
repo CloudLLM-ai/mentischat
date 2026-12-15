@@ -25,7 +25,9 @@
 //! `MENTISCHAT_PERSIST=0`: rooms and agents are saved as they change and
 //! [`Bus::close`] saves the whole mailbox, which the next start restores. A
 //! legacy `snapshot.json` is read once, kept until the store holds its state,
-//! and then deleted.
+//! and then deleted. [`Bus::with_journal`] adds an opt-in SQLite journal of
+//! direct mail and read marks so mail survives a crash; see the `journal`
+//! module's commit, dedup, ACK and retention rules.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;

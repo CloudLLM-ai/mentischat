@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::commands::{self, Parsed, RoomCommand};
-use super::stream::{ClientStream, StreamKeyCache};
+use super::stream::{contiguous_ack, msg_id, ClientStream, SeenIds, StreamKeyCache};
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
 use crate::names::{AgentName, RoomName};
 use crate::signed::Envelope;
@@ -62,6 +62,9 @@ pub(super) struct Bound {
     stream: Option<ClientStream>,
     /// Cached room/agent public keys for zero-HTTP signature verification.
     keys: StreamKeyCache,
+    /// Ids pulled off the stream and handed over but not acknowledged yet (the
+    /// ack failed), so the copy the daemon sends again is dropped.
+    seen: SeenIds,
     /// A `check_inbox` page whose caller hung up before it arrived; the next
     /// `check_inbox` as this agent returns its messages first.
     parked: Option<Value>,
@@ -175,6 +178,7 @@ impl Session {
             claim: None,
             stream: None,
             keys: StreamKeyCache::default(),
+            seen: SeenIds::default(),
             parked: None,
             yielded_until: None,
         }))
@@ -354,6 +358,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         claim,
         stream: None,
         keys: StreamKeyCache::default(),
+        seen: SeenIds::default(),
         parked: None,
         yielded_until: None,
     };
@@ -1031,20 +1036,28 @@ async fn join(client: &mut Client, room: &str) -> Result<Value, ClientError> {
 /// Returns a warning for the harness when the daemon showed an older room than
 /// this client has already seen (see [`ClientError::RolledBack`]); the room is
 /// then not used until the user accepts it.
-async fn refresh_room(client: &mut Client, policy: &UpdatePolicy, room: &str) -> Option<String> {
+///
+/// The flag says whether the room was synced: when it is not, the wake-up for
+/// that room's mail is not yet backed by what it announces, so a stream pull
+/// does not acknowledge it.
+async fn refresh_room(
+    client: &mut Client,
+    policy: &UpdatePolicy,
+    room: &str,
+) -> (Option<String>, bool) {
     match client.sync(room).await {
         Ok(_) => {}
         Err(ClientError::Behind { .. }) => {
             recover(client, room).await;
-            return None;
+            return (None, false);
         }
         Err(e @ ClientError::RolledBack { .. }) => {
             tracing::warn!(room = %room, error = %e, "secure room rolled back");
-            return Some(e.to_string());
+            return (Some(e.to_string()), false);
         }
         Err(e) => {
             tracing::warn!(room = %room, error = %e, "secure room sync failed");
-            return None;
+            return (None, false);
         }
     }
     if let Err(e) = client.prune(room).await {
@@ -1053,7 +1066,7 @@ async fn refresh_room(client: &mut Client, policy: &UpdatePolicy, room: &str) ->
     if let Err(e) = client.maybe_self_update(room, policy).await {
         tracing::warn!(room = %room, error = %e, "self-update failed");
     }
-    None
+    (None, true)
 }
 
 /// A client that fell behind: join from a Welcome if an admin has left one,
@@ -1156,32 +1169,73 @@ async fn pull_from_stream(
             Err(other) => return Err(other),
         }
     };
-    if let Some(up_to) = batch.max_id {
-        if let Some(stream) = bound.stream.as_mut() {
-            let _ = stream.ack_confirmed(up_to).await;
+    // Verify and stage everything first; the ack comes last (see below).
+    let all_ids: Vec<u64> = batch.messages.iter().filter_map(msg_id).collect();
+    let secure = bound.client.secure_rooms();
+    let mut plain = Vec::with_capacity(batch.messages.len());
+    let mut stubs: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for m in batch.messages {
+        // A copy of mail handed over before whose ack did not land.
+        if msg_id(&m).is_some_and(|id| bound.seen.contains(id)) {
+            continue;
+        }
+        match m["room"].as_str().map(str::to_ascii_lowercase) {
+            Some(room) if secure.contains(&room) => {
+                stubs.entry(room).or_default().extend(msg_id(&m))
+            }
+            _ => plain.push(m),
         }
     }
-    let secure = bound.client.secure_rooms();
-    let plain: Vec<Value> = batch
-        .messages
-        .into_iter()
-        .filter(|m| {
-            m["room"]
-                .as_str()
-                .is_none_or(|r| !secure.contains(&r.to_ascii_lowercase()))
-        })
-        .collect();
-    let plain = bound.keys.unwrap_signed(&bound.client, plain).await;
-    let mut messages = answer_readd_requests(&mut bound.client, plain).await;
+    let staged = bound.keys.stage(&bound.client, plain).await;
+    let (mut held, malformed) = (staged.held, staged.malformed);
+    let mut messages = answer_readd_requests(&mut bound.client, staged.ready).await;
     let mut warnings = Vec::new();
     for room in &secure {
-        warnings.extend(refresh_room(&mut bound.client, policy, room).await);
+        let (warning, synced) = refresh_room(&mut bound.client, policy, room).await;
+        warnings.extend(warning);
+        if !synced {
+            held.extend(stubs.remove(room).unwrap_or_default());
+        }
         match bound.client.take_unread(room) {
             Ok(fresh) => messages.extend(fresh.iter().map(message_json)),
             Err(e) => tracing::warn!(room = %room, error = %e, "reading secure room failed"),
         }
     }
     messages.sort_by_key(|m| m["id"].as_str().and_then(|s| s.parse::<u64>().ok()));
+    // Acknowledge last, and only up to the first message not handled: an ack
+    // is cumulative, so one past a held message would drop it. Everything
+    // handed over is remembered until its ack lands, so a failed ack costs a
+    // repeat that is dropped, not a duplicate.
+    for id in messages.iter().filter_map(msg_id) {
+        bound.seen.insert(id);
+    }
+    let ack_failure = match (contiguous_ack(&all_ids, &held), bound.stream.as_mut()) {
+        (Some(up_to), Some(stream)) => match stream.ack_confirmed(up_to).await {
+            Ok(()) => {
+                bound.seen.acknowledged(up_to);
+                None
+            }
+            Err(e) => Some(e),
+        },
+        _ => None,
+    };
+    if let Some(e) = &ack_failure {
+        tracing::warn!(agent = %bound.client.agent(), error = %e, "ack failed; mail delivered, repeat will be dropped");
+        warnings.push(format!(
+            "ack_failed: {e}; these messages are delivered here and the daemon will send them again, which this client drops"
+        ));
+    }
+    if !held.is_empty() {
+        warnings.push(format!(
+            "held: {} message(s) could not be verified because their sender's key could not be read; they are retried on the next check_inbox",
+            held.len()
+        ));
+    }
+    if ack_failure.is_some() || !held.is_empty() {
+        // Ending the stream returns what it had leased: the held mail comes
+        // again on the next one.
+        bound.stream = None;
+    }
     let mut page = json!({
         "agent": bound.client.agent(),
         "messages": messages,
@@ -1189,6 +1243,9 @@ async fn pull_from_stream(
     });
     if batch.skipped > 0 {
         page["skipped"] = json!(batch.skipped);
+    }
+    if malformed > 0 {
+        page["malformed"] = json!(malformed);
     }
     if !warnings.is_empty() {
         page["warnings"] = json!(warnings);
@@ -1316,7 +1373,7 @@ async fn check_inbox_http(
     let mut messages = answer_readd_requests(client, plain).await;
     let mut warnings = Vec::new();
     for room in &secure {
-        warnings.extend(refresh_room(client, policy, room).await);
+        warnings.extend(refresh_room(client, policy, room).await.0);
         match client.take_unread(room) {
             Ok(fresh) => messages.extend(fresh.iter().map(message_json)),
             Err(e) => tracing::warn!(room = %room, error = %e, "reading secure room failed"),

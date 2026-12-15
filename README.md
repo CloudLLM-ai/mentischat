@@ -811,6 +811,33 @@ unacknowledged messages return to the front of the inbox, or wind the room
 cursor back, in order, for `check_inbox` or the next stream. So a stream
 delivers at least once until you ack; ack what you have processed.
 
+- **What the client does with a pushed batch** (`mentischat client run` and
+  `client stream`). It verifies and stages first and acknowledges last, and an
+  ack is cumulative, so it acknowledges only up to the highest id below the
+  lowest message it could not handle yet:
+  - *A key lookup that fails* (the daemon cannot be asked for the sender's
+    key) is not a bad signature. The message is **held**: not handed over, not
+    acknowledged, and the stream is closed so the daemon returns it. The page
+    carries a `held` warning and the message arrives, verified, on the next
+    `check_inbox`. (`client stream` writes a `held` warning and ends.) A
+    signature that is wrong stays `verified: false`.
+  - *A rejected or lost ack* (an `error` frame, a socket that dies before or
+    after the daemon applied it) puts an `ack_failed` warning on the page. The
+    messages were delivered; the client remembers their ids and drops the
+    copy the daemon sends again, so a retry is never a duplicate. Dying
+    before the ack reaches the daemon, the daemon returns the lease; dying
+    after, nothing returns.
+  - *A pushed item that is not an object with an id* is dropped and counted in
+    `malformed` on the page; the valid items around it are delivered.
+  - *Interrupted output* (`client stream` cannot write stdout) leaves the
+    batch unacknowledged: the next stream receives it again.
+  - **HTTP differs.** `check_inbox` over HTTP (the fallback when `/ws` is
+    unavailable, or another session holds the stream) marks the mail read in
+    the daemon's transaction that returns it, before the client verifies
+    anything. It is at most once: a client that fails after the reply has the
+    mail only in `history`, and a key lookup that fails there marks the
+    message `verified: false` rather than holding it. Use the stream where
+    delivery matters.
 - **Flow control.** At most 1000 messages / 4 MiB are in flight unacknowledged
   (the first message of a push always fits); pushing pauses until acks free
   the window, so a slow client costs a bounded amount of memory.

@@ -17,9 +17,16 @@
 //!    stands alone). A leak per request would grow with the request count.
 //! 3. **Clean life.** The daemon logs no panic and no error line, answers
 //!    `/health`, and exits 0 on the final SIGTERM with its snapshot kept.
+//! 4. **Woken.** Each agent has a `/notify` watcher armed for the whole run.
+//!    At each pause (the restart, and the end) every agent is sent one more
+//!    message, so each has unread mail, and its watcher must be told about
+//!    that message: a frame whose `newest` is at least the newest message
+//!    sent to it, within the time a watcher may wait (its cooldown, plus the
+//!    settle window). A watcher that is re-armed after the restart is told
+//!    too.
 //!
 //! Two entry points share the scenario. `soak_smoke` runs a few seconds in the
-//! normal test run so the harness cannot rot, and checks 1 and 3 only (a few
+//! normal test run so the harness cannot rot, and checks 1, 3 and 4 (a few
 //! seconds say nothing about growth). `soak_long` is `#[ignore]`d: run it with
 //! `make soak SOAK_SECONDS=600`, or let the weekly `soak.yml` run it for an
 //! hour. Memory and file-descriptor samples are printed so a failing run shows
@@ -27,16 +34,20 @@
 
 mod common;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::process::{command, try_http, Running};
+use futures_util::StreamExt;
+use mentischat::notify::{COOLDOWN, SETTLE};
 use serde_json::{json, Value};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 
 const AGENTS: [&str; 6] = ["Soak0", "Soak1", "Soak2", "Soak3", "Soak4", "Soak5"];
 const ROOM: &str = "soakroom";
@@ -51,6 +62,11 @@ const WARMUP_FRACTION: f64 = 0.25;
 /// early level of a half before the run calls it a leak.
 const RSS_FACTOR: f64 = 1.5;
 const RSS_SLACK_KB: u64 = 48 * 1024;
+/// How long a watcher may take to be told about mail that waited for it: one
+/// cooldown between frames, the settle window, and slack for a loaded runner.
+const WAKE_WITHIN: Duration = Duration::from_secs(5)
+    .saturating_add(COOLDOWN)
+    .saturating_add(SETTLE);
 /// Open file descriptors may exceed the early maximum by this many. Each
 /// request opens and closes its own connection, so a leak is linear in
 /// requests and dwarfs this.
@@ -68,8 +84,165 @@ struct Ledger {
     /// Room messages each agent was told it missed (`skipped`): a member
     /// that falls more than a room's capacity behind loses the oldest.
     skipped: Mutex<HashMap<String, u64>>,
+    /// The newest message id accepted for each agent, direct or room mail.
+    newest: Mutex<HashMap<String, u64>>,
     requests: AtomicU64,
     rejected: AtomicU64,
+}
+
+impl Ledger {
+    /// Note that message `id` was accepted for `agent`.
+    fn accepted_for(&self, agent: &str, id: u64) {
+        let mut newest = self.newest.lock().expect("ledger");
+        let slot = newest.entry(agent.to_string()).or_default();
+        *slot = (*slot).max(id);
+    }
+
+    fn newest_for(&self, agent: &str) -> u64 {
+        self.newest
+            .lock()
+            .expect("ledger")
+            .get(agent)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The id in a send receipt.
+fn receipt_id(text: &str) -> u64 {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["id"].as_str().and_then(|id| id.parse().ok()))
+        .unwrap_or_else(|| panic!("no message id in the receipt: {text}"))
+}
+
+/// What the `/notify` watchers have heard: for each agent, the newest message
+/// id any wake-up frame told it about, and which watchers are connected.
+#[derive(Default)]
+struct Wakes {
+    state: Mutex<WakeState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    heard: HashMap<String, u64>,
+    frames: u64,
+    armed: HashSet<String>,
+}
+
+impl Wakes {
+    fn arm(&self, agent: &str, armed: bool) {
+        let mut state = self.state.lock().expect("wakes");
+        if armed {
+            state.armed.insert(agent.to_string());
+        } else {
+            state.armed.remove(agent);
+        }
+        self.changed.notify_all();
+    }
+
+    fn hear(&self, agent: &str, newest: u64) {
+        let mut state = self.state.lock().expect("wakes");
+        state.frames += 1;
+        let slot = state.heard.entry(agent.to_string()).or_default();
+        *slot = (*slot).max(newest);
+        self.changed.notify_all();
+    }
+
+    /// Wait until every agent has a connected watcher.
+    fn wait_armed(&self, within: Duration) {
+        self.wait_count(AGENTS.len(), within);
+    }
+
+    // Observe the loss of the old connections before starting a new daemon.
+    fn wait_count(&self, count: usize, within: Duration) {
+        let deadline = Instant::now() + within;
+        let mut state = self.state.lock().expect("wakes");
+        while state.armed.len() != count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "expected {count} connected watchers, saw {:?}",
+                state.armed
+            );
+            state = self.changed.wait_timeout(state, left).expect("wakes").0;
+        }
+    }
+
+    /// Wait until `agent`'s watcher has been told about a message at least as
+    /// new as `at_least`. `Err` carries the newest it was told about.
+    fn wait_heard(&self, agent: &str, at_least: u64, within: Duration) -> Result<(), u64> {
+        let deadline = Instant::now() + within;
+        let mut state = self.state.lock().expect("wakes");
+        loop {
+            let heard = state.heard.get(agent).copied().unwrap_or(0);
+            if heard >= at_least {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(heard);
+            }
+            state = self.changed.wait_timeout(state, left).expect("wakes").0;
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.state.lock().expect("wakes").frames
+    }
+}
+
+/// One agent's watcher: connect to `/notify`, record the newest id of every
+/// frame, and connect again when the daemon goes away and comes back.
+async fn watch(port: u16, agent: &'static str, wakes: Arc<Wakes>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        let url = format!("ws://127.0.0.1:{port}/notify?agent={agent}");
+        let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(Duration::from_secs(5), connect_async(url)).await
+        else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        wakes.arm(agent, true);
+        while !stop.load(Ordering::SeqCst) {
+            match tokio::time::timeout(Duration::from_millis(100), socket.next()).await {
+                // Quiet: look at `stop` again.
+                Err(_) => {}
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let frame: Value = serde_json::from_str(text.as_str()).expect("a JSON frame");
+                    assert_eq!(frame["type"], "mail", "{agent}: {frame}");
+                    let newest = frame["newest"].as_str().and_then(|n| n.parse().ok());
+                    wakes.hear(agent, newest.expect("a frame names its newest message"));
+                }
+                // Pings and pongs are answered by the socket itself.
+                Ok(Some(Ok(_))) => {}
+                // Closed, or failed: connect again.
+                Ok(_) => break,
+            }
+        }
+        wakes.arm(agent, false);
+    }
+}
+
+/// Arm a watcher for every agent, on one thread of their own.
+fn start_watchers(port: u16, wakes: &Arc<Wakes>, stop: &Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    let (wakes, stop) = (wakes.clone(), stop.clone());
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let watchers: Vec<_> = AGENTS
+                .iter()
+                .map(|agent| tokio::spawn(watch(port, agent, wakes.clone(), stop.clone())))
+                .collect();
+            for watcher in watchers {
+                watcher.await.expect("a watcher panicked");
+            }
+        });
+    })
 }
 
 /// A request to the daemon at the address in `addr`, retried briefly while the
@@ -154,12 +327,17 @@ fn worker(
 
 fn send_direct(addr: &Mutex<SocketAddr>, ledger: &Ledger, me: &str, index: usize, seq: u64) {
     let peer = AGENTS[(index + 1 + (seq as usize % (AGENTS.len() - 1))) % AGENTS.len()];
+    send_direct_to(addr, ledger, me, peer, seq);
+}
+
+fn send_direct_to(addr: &Mutex<SocketAddr>, ledger: &Ledger, me: &str, peer: &str, seq: u64) {
     let body = format!("direct|{me}|{peer}|{seq}|{}", "x".repeat(150));
     let request = json!({ "from": me, "to": peer, "body": body }).to_string();
     let (status, text) = call(addr, "POST", "/messages", Some(&request));
     ledger.requests.fetch_add(1, Ordering::Relaxed);
     match status {
         200 => {
+            ledger.accepted_for(peer, receipt_id(&text));
             ledger
                 .direct
                 .lock()
@@ -181,6 +359,10 @@ fn send_room(addr: &Mutex<SocketAddr>, ledger: &Ledger, me: &str, seq: u64) {
     ledger.requests.fetch_add(1, Ordering::Relaxed);
     match status {
         200 => {
+            let id = receipt_id(&text);
+            for member in AGENTS.iter().filter(|m| **m != me) {
+                ledger.accepted_for(member, id);
+            }
             ledger
                 .room
                 .lock()
@@ -286,6 +468,58 @@ fn wait_until_idle(idle: &AtomicU64) {
     }
 }
 
+/// At a pause, with every worker parked: send each agent one more message, so
+/// each has unread mail, and check that each agent's watcher is told about it.
+/// Mail from before the pause may also be unread; the frame that covers the
+/// newest message covers it too.
+fn assert_woken(round: u64, label: &str, addr: &Mutex<SocketAddr>, ledger: &Ledger, wakes: &Wakes) {
+    for (index, agent) in AGENTS.iter().enumerate() {
+        let sender = AGENTS[(index + 1) % AGENTS.len()];
+        // A body of its own per pause, so the delivery ledger can tell them apart.
+        let previous = ledger.newest_for(agent);
+        send_direct_to(
+            addr,
+            ledger,
+            sender,
+            agent,
+            round * 1_000_000 + index as u64,
+        );
+        assert!(
+            ledger.newest_for(agent) > previous,
+            "{label}: no new probe accepted for {agent}"
+        );
+    }
+    let (status, text) = call(addr, "GET", "/agents", None);
+    assert_eq!(status, 200, "{text}");
+    let roster: Value = serde_json::from_str(&text).expect("roster JSON");
+    let mut unwoken = Vec::new();
+    let deadline = Instant::now() + WAKE_WITHIN;
+    for agent in AGENTS {
+        let queued = roster["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["name"] == agent)
+            .map_or(0, |a| a["queued"].as_u64().unwrap_or(0));
+        assert!(queued > 0, "{label}: missing unread probe for {agent}");
+        let newest = ledger.newest_for(agent);
+        if let Err(heard) = wakes.wait_heard(
+            agent,
+            newest,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
+            unwoken.push(format!(
+                "{agent} has {queued} unread, the newest is {newest}, its watcher was told about {heard}"
+            ));
+        }
+    }
+    println!("soak: {label}: {} wake frames so far", wakes.frames());
+    assert!(
+        unwoken.is_empty(),
+        "{label}: agents with unread mail were not woken: {unwoken:#?}"
+    );
+}
+
 /// The scenario. `check_growth` is false for the short run.
 fn run_soak(total: Duration, check_growth: bool) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -321,6 +555,10 @@ fn run_soak(total: Duration, check_growth: bool) {
     }
 
     let ledger = Arc::new(Ledger::default());
+    let wakes = Arc::new(Wakes::default());
+    let stop_watching = Arc::new(AtomicBool::new(false));
+    let watchers = start_watchers(port, &wakes, &stop_watching);
+    wakes.wait_armed(Duration::from_secs(30));
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
     let idle = Arc::new(AtomicU64::new(0));
@@ -345,6 +583,7 @@ fn run_soak(total: Duration, check_growth: bool) {
     // snapshot is written), start again on the same port and directory.
     paused.store(true, Ordering::SeqCst);
     wait_until_idle(&idle);
+    assert_woken(1, "before the restart", &addr, &ledger, &wakes);
     let mut log = daemon.drain_log();
     let status = daemon.terminate();
     assert_eq!(status.code(), Some(0), "the first run stops cleanly");
@@ -352,6 +591,7 @@ fn run_soak(total: Duration, check_growth: bool) {
         dir.path().join(mentischat::bus::STORE_FILE).exists(),
         "persist kept the sqlite store"
     );
+    wakes.wait_count(0, Duration::from_secs(30));
     daemon = start_daemon(dir.path(), port);
     let (status, health) = call(&addr, "GET", "/health", None);
     assert_eq!(status, 200, "{health}");
@@ -361,6 +601,8 @@ fn run_soak(total: Duration, check_growth: bool) {
         AGENTS.len(),
         "the roster survived the restart: {health}"
     );
+    // The watchers were closed by the stop; they arm again before work resumes.
+    wakes.wait_armed(Duration::from_secs(30));
     paused.store(false, Ordering::SeqCst);
 
     let second_started = Instant::now();
@@ -370,6 +612,7 @@ fn run_soak(total: Duration, check_growth: bool) {
     for w in workers {
         w.join().expect("a worker panicked");
     }
+    assert_woken(2, "at the end", &addr, &ledger, &wakes);
     // Drain: pull until every inbox is empty so nothing is left in flight.
     for agent in AGENTS {
         while pull(&addr, &ledger, agent) > 0 {}
@@ -380,6 +623,8 @@ fn run_soak(total: Duration, check_growth: bool) {
     log.extend(daemon.drain_log());
     let status = daemon.terminate();
     assert_eq!(status.code(), Some(0), "the second run stops cleanly");
+    stop_watching.store(true, Ordering::SeqCst);
+    watchers.join().expect("the watchers stopped");
     for line in &log {
         assert!(
             !line.contains("panicked") && !line.contains("ERROR"),

@@ -28,6 +28,7 @@ async fn test_receipt_notified_follows_the_socket_lifetime() {
     let (_d, bus) = fresh_bus("n2");
     register(&bus, &["a", "b"]).await;
     let socket = bus.open_notify(&name("b")).unwrap();
+    assert!(socket.name().eq_ignore_ascii_case("b"));
     let open = bus.send(&name("a"), &name("b"), "1".into()).await.unwrap();
     assert_eq!(open.notified, Some(true));
     drop(socket);
@@ -199,6 +200,89 @@ async fn test_digest_lists_are_bounded_but_unread_is_exact() {
     let digest = bus.notify_digest(&socket).unwrap();
     assert_eq!(digest.unread, senders);
     assert_eq!(digest.from.len(), MAX_DIGEST_NAMES);
+}
+
+/// `count` rooms, each with one message from `c` waiting for `me`; the names
+/// in the order the rooms were made.
+async fn rooms_with_mail(bus: &mentischat::bus::Bus, count: usize) -> Vec<String> {
+    register(bus, &["me", "c"]).await;
+    let mut names = Vec::new();
+    for i in 0..count {
+        let room_name = format!("r{i}");
+        bus.create_room(&name("c"), &room(&room_name), false, None)
+            .await
+            .unwrap();
+        bus.join_room(&name("me"), &room(&room_name)).await.unwrap();
+        bus.send_room(&name("c"), &room(&room_name), "x".into())
+            .await
+            .unwrap();
+        names.push(room_name);
+    }
+    names
+}
+
+/// The room names in a digest stop at `MAX_DIGEST_NAMES`: with exactly that
+/// many rooms waiting all are named, with one more the first ones are named
+/// and the extra is not, and `unread` counts every message either way.
+#[tokio::test]
+async fn test_digest_room_names_stop_at_the_cap() {
+    for (tag, count) in [("n11a", MAX_DIGEST_NAMES), ("n11b", MAX_DIGEST_NAMES + 1)] {
+        let (_d, bus) = fresh_bus(tag);
+        let names = rooms_with_mail(&bus, count).await;
+        let socket = bus.open_notify(&name("me")).unwrap();
+        let digest = bus.notify_digest(&socket).unwrap();
+        assert_eq!(digest.unread, count, "{count} rooms");
+        assert_eq!(digest.rooms, names[..MAX_DIGEST_NAMES], "{count} rooms");
+    }
+}
+
+/// The same cap holds for room mail a stream has taken but not acknowledged.
+#[tokio::test]
+async fn test_digest_room_names_stop_at_the_cap_for_leased_mail() {
+    for (tag, count) in [("n12a", MAX_DIGEST_NAMES), ("n12b", MAX_DIGEST_NAMES + 1)] {
+        let (_d, bus) = fresh_bus(tag);
+        let names = rooms_with_mail(&bus, count).await;
+        let stream = bus.open_stream(&name("me")).unwrap();
+        let pushed = bus.stream_push(&stream).unwrap().expect("mail to push");
+        assert_eq!(
+            pushed.messages.len(),
+            count,
+            "the stream took every message"
+        );
+        let socket = bus.open_notify(&name("me")).unwrap();
+        let digest = bus.notify_digest(&socket).unwrap();
+        assert_eq!(digest.unread, count, "{count} rooms");
+        assert_eq!(digest.rooms, names[..MAX_DIGEST_NAMES], "{count} rooms");
+    }
+}
+
+/// A room is named once however many of its messages wait, whether a stream
+/// took them or not.
+#[tokio::test]
+async fn test_digest_names_a_room_once() {
+    let (_d, bus) = fresh_bus("n13");
+    register(&bus, &["me", "c"]).await;
+    bus.create_room(&name("c"), &room("ops"), false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("me"), &room("ops")).await.unwrap();
+    let stream = bus.open_stream(&name("me")).unwrap();
+    let socket = bus.open_notify(&name("me")).unwrap();
+    for text in ["one", "two"] {
+        bus.send_room(&name("c"), &room("ops"), text.into())
+            .await
+            .unwrap();
+    }
+    bus.stream_push(&stream).unwrap().expect("mail to push");
+    let taken = bus.notify_digest(&socket).unwrap();
+    assert_eq!(taken.unread, 2);
+    assert_eq!(taken.rooms, ["ops"], "two messages a stream holds");
+    bus.send_room(&name("c"), &room("ops"), "three".into())
+        .await
+        .unwrap();
+    let mixed = bus.notify_digest(&socket).unwrap();
+    assert_eq!(mixed.unread, 3);
+    assert_eq!(mixed.rooms, ["ops"], "held by the stream and still queued");
 }
 
 /// Sockets coexist up to the cap; one more is refused; a closed socket

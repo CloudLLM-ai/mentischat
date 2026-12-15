@@ -55,7 +55,7 @@ async fn bodies(bus: &Bus, who: &str) -> Vec<String> {
 }
 
 /// Every unread body, page after page (`bodies` is one page of at most 8).
-async fn all_bodies(bus: &Bus, who: &str) -> Vec<String> {
+async fn all_bodies(bus: &Bus, who: &str, expected: usize) -> Vec<String> {
     let mut all = Vec::new();
     loop {
         let page = bodies(bus, who).await;
@@ -63,6 +63,10 @@ async fn all_bodies(bus: &Bus, who: &str) -> Vec<String> {
             return all;
         }
         all.extend(page);
+        assert!(
+            all.len() <= expected,
+            "recovered more mail than was accepted"
+        );
     }
 }
 
@@ -849,6 +853,28 @@ async fn a_failed_commit_fails_the_send_under_full_sync_only() {
         .unwrap();
 }
 
+/// Exercise a multi-page recovery even when close wins every race below.
+#[tokio::test]
+async fn a_clean_close_preserves_more_than_one_inbox_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open(dir.path(), &now);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    let mut accepted = Vec::new();
+    for i in 0..=mentischat::bus::MAX_BATCH {
+        let body = format!("before-close-{i}");
+        bus.send(&name("Ann"), &name("Bob"), body.clone())
+            .await
+            .unwrap();
+        accepted.push(body);
+    }
+    bus.close().await;
+    drop(bus);
+    let bus = open(dir.path(), &now);
+    assert_eq!(all_bodies(&bus, "Bob", accepted.len()).await, accepted);
+}
+
 /// Every send that returned `Ok` while the bus was closing is in what close
 /// wrote: a send that passed its `closed` check cannot enqueue its mail after
 /// close's final flush and snapshot. Senders race `close` over many rounds;
@@ -887,7 +913,7 @@ async fn every_accepted_send_survives_a_concurrent_close() {
         }
         drop(bus);
         let bus = open(dir.path(), &now);
-        let mut held = all_bodies(&bus, "Bob").await;
+        let mut held = all_bodies(&bus, "Bob", accepted.len()).await;
         held.sort();
         accepted.sort();
         assert_eq!(held, accepted, "round {round}");
@@ -936,7 +962,7 @@ async fn every_accepted_room_send_survives_a_concurrent_close() {
         }
         drop(bus);
         let bus = open(dir.path(), &now);
-        let mut held = all_bodies(&bus, "Bob").await;
+        let mut held = all_bodies(&bus, "Bob", accepted.len()).await;
         held.sort();
         accepted.sort();
         assert_eq!(held, accepted, "round {round}");

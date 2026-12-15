@@ -12,6 +12,11 @@
 //!   (X25519 / AES-128-GCM / Ed25519), in groups of 2 and 64 members and for
 //!   256-byte and 4 KiB messages. Group setup is outside the timed region.
 //!   This is the client's cost; the daemon never does it.
+//!
+//! Each bench checks, outside the clock, that the work it timed was done:
+//! signatures verify, bob got every message, a decrypt returns the text.
+
+mod common;
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -41,6 +46,12 @@ fn crypto(c: &mut Criterion) {
     let payload = SignedOp::Send { body: body(256) }.payload("room", "alice", 1);
     let sig = keys.sign(&payload);
     let text = Envelope::encode(1, &keys.public(), &sig, &body(256));
+    // What is timed does its work: a fresh signature verifies, and the
+    // envelope parses to the 256-byte body and verifies.
+    assert!(keys.public().verify(&payload, &keys.sign(&payload)).is_ok());
+    let parsed = Envelope::parse(&text).expect("envelope");
+    assert_eq!(parsed.body.len(), 256);
+    assert!(parsed.verify("room", "alice").is_ok());
     let mut group = c.benchmark_group("signed/crypto");
     group.bench_function("sign_256B", |b| b.iter(|| keys.sign(black_box(&payload))));
     group.bench_function("verify_256B", |b| {
@@ -139,7 +150,9 @@ fn send(c: &mut Criterion) {
                     black_box(bus.signed_op(req).await.unwrap());
                 }
             });
-            start.elapsed()
+            let elapsed = start.elapsed();
+            rt.block_on(common::check_backlog(&bus, &name("bob"), iters));
+            elapsed
         })
     });
     let (alice, plain) = (name("alice"), RoomName::parse("plain").unwrap());
@@ -151,7 +164,9 @@ fn send(c: &mut Criterion) {
                     black_box(bus.send_room(&alice, &plain, text.clone()).await.unwrap());
                 }
             });
-            start.elapsed()
+            let elapsed = start.elapsed();
+            rt.block_on(common::check_backlog(&bus, &name("bob"), iters));
+            elapsed
         })
     });
     group.finish();
@@ -249,7 +264,23 @@ fn mls(c: &mut Criterion) {
             let text = body(len);
             let id = format!("{size}members_{len}B");
             group.throughput(Throughput::Elements(1));
-            let (alice, mut a, _bob, _b) = mls_pair(size);
+            let (alice, mut a, bob, mut b) = mls_pair(size);
+            // What encrypt produces, the other member decrypts to the text.
+            let wire = a
+                .create_message(&alice.provider, &alice.signer, text.as_bytes())
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            let message = MlsMessageIn::tls_deserialize_exact(wire).unwrap();
+            let processed = b
+                .process_message(&bob.provider, message.try_into_protocol_message().unwrap())
+                .unwrap();
+            match processed.into_content() {
+                ProcessedMessageContent::ApplicationMessage(m) => {
+                    assert_eq!(m.into_bytes(), text.as_bytes());
+                }
+                _ => panic!("not an application message"),
+            }
             group.bench_with_input(BenchmarkId::new("encrypt", &id), &text, |bch, text| {
                 bch.iter(|| {
                     black_box(
@@ -270,12 +301,22 @@ fn mls(c: &mut Criterion) {
                         })
                         .collect();
                     let start = Instant::now();
+                    let mut last = None;
                     for bytes in wire {
                         let message = MlsMessageIn::tls_deserialize_exact(bytes).unwrap();
                         let protocol = message.try_into_protocol_message().unwrap();
-                        black_box(b.process_message(&bob.provider, protocol).unwrap());
+                        last = Some(b.process_message(&bob.provider, protocol).unwrap());
                     }
-                    start.elapsed()
+                    let elapsed = start.elapsed();
+                    // The last message decrypted to the text that was sent.
+                    match last.map(ProcessedMessage::into_content) {
+                        Some(ProcessedMessageContent::ApplicationMessage(m)) => {
+                            assert_eq!(m.into_bytes(), text.as_bytes());
+                        }
+                        None => assert_eq!(iters, 0),
+                        Some(_) => panic!("not an application message"),
+                    }
+                    elapsed
                 })
             });
         }

@@ -17,6 +17,9 @@
 //!   mailbox at the row cap and at the byte budget, i.e. shutdown and startup
 //!   latency with `MENTISCHAT_PERSIST=1`.
 //! * `names`: `AgentName::parse` and `RoomName::parse`.
+//!
+//! Each bench checks, outside the clock, that the work it timed was done: the
+//! pages returned, the messages acked, what a snapshot restored.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -24,8 +27,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use mentischat::bus::{
-    Bus, Retention, MAX_BATCH, MAX_PENDING_PER_AGENT, MAX_RETAINED_BYTES, MAX_TOTAL_MESSAGES,
-    MESSAGE_OVERHEAD_BYTES,
+    Bus, Retention, SweepOutcome, MAX_BATCH, MAX_PENDING_PER_AGENT, MAX_RETAINED_BYTES,
+    MAX_TOTAL_MESSAGES, MESSAGE_OVERHEAD_BYTES,
 };
 use mentischat::names::{AgentName, RoomName};
 use tokio::runtime::{Builder, Runtime};
@@ -94,14 +97,22 @@ fn bench_history(c: &mut Criterion) {
             let bus = rt.block_on(history_bus(dir.path(), n, mine));
             let peer = name("peer0");
             for (kind, with) in [("all", None), ("with", Some(&peer))] {
+                // Derive the expected page from the fixture independently of history.
+                let peers = if mine && with.is_none() { n } else { 1 };
+                let expected = (4 * peers).min(MAX_BATCH as usize);
                 group.bench_function(format!("{label}/{kind}/{n}"), |b| {
                     b.iter_custom(|iters| {
                         rt.block_on(async {
+                            let mut returned = 0usize;
                             let started = Instant::now();
                             for _ in 0..iters {
-                                black_box(bus.history(&me, with, None).await.expect("history"));
+                                let page = bus.history(&me, with, None).await.expect("history");
+                                returned += page.messages.len();
+                                black_box(page);
                             }
-                            started.elapsed()
+                            let elapsed = started.elapsed();
+                            assert_eq!(returned, iters as usize * expected, "every page was full");
+                            elapsed
                         })
                     });
                 });
@@ -178,11 +189,21 @@ fn bench_sweep(c: &mut Criterion) {
         group.bench_function(format!("idle/{agents}"), |b| {
             b.iter_custom(|iters| {
                 rt.block_on(async {
+                    let mut quiet = true;
                     let started = Instant::now();
                     for _ in 0..iters {
-                        black_box(bus.sweep().await.expect("sweep"));
+                        let out = bus.sweep().await.expect("sweep");
+                        quiet &= out == SweepOutcome::default();
+                        black_box(out);
                     }
-                    started.elapsed()
+                    let elapsed = started.elapsed();
+                    assert!(quiet, "a sweep with nothing to expire removed something");
+                    let stats = bus.stats().await.expect("stats");
+                    assert_eq!(
+                        stats.unread, agents as i64,
+                        "the unread mail was not touched"
+                    );
+                    elapsed
                 })
             });
         });
@@ -215,19 +236,26 @@ fn bench_stream(c: &mut Criterion) {
                                 .expect("send");
                         }
                         let started = Instant::now();
-                        let (mut got, mut last) = (0usize, 0u64);
+                        let mut got = 0usize;
+                        let mut last = 0u64;
                         while got < k {
                             let push = bus.stream_push(&session).expect("push").expect("mail");
                             got += push.messages.len();
                             last = push
                                 .messages
                                 .last()
-                                .map_or(last, |m| m.id.parse().unwrap_or(last));
+                                .expect("stream push must make progress")
+                                .id
+                                .parse()
+                                .expect("numeric message id");
                             black_box(&push);
                         }
-                        black_box(bus.stream_ack(&session, last).expect("ack"));
+                        let acked = bus.stream_ack(&session, last).expect("ack");
                         total += started.elapsed();
+                        assert_eq!(got, k, "the stream pushed every message");
+                        assert_eq!(acked, k, "the ack read every message");
                     }
+                    assert_eq!(bus.stats().await.expect("stats").unread, 0);
                     total
                 })
             });
@@ -281,6 +309,11 @@ fn bench_pull(c: &mut Criterion) {
                             let started = Instant::now();
                             let page = bus.check_inbox(&agent, 0).await.expect("pull");
                             total += started.elapsed();
+                            assert_eq!(
+                                page.messages.len(),
+                                pending.min(MAX_BATCH as usize),
+                                "the pull returned a full page"
+                            );
                             // Back to `pending` unread, outside the clock.
                             for _ in 0..page.messages.len() {
                                 bus.send(&sender, &agent, text.clone()).await.expect("send");
@@ -323,34 +356,45 @@ fn bench_snapshot(c: &mut Criterion) {
     group.sample_size(10);
     // 256-byte bodies hit the row cap; 31 KiB bodies the byte budget.
     for (label, bytes) in [("row_cap_256B", 256usize), ("byte_budget_31KiB", 31 * 1024)] {
+        // The unread mail a full mailbox holds, as the bench builds it.
+        let rows = {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bus = rt.block_on(full_mailbox(dir.path(), bytes));
+            rt.block_on(bus.stats()).expect("stats").unread
+        };
+        assert!(rows > 0, "the full mailbox holds mail");
         group.bench_function(format!("close/{label}"), |b| {
-            b.iter_batched(
-                || {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
                     let dir = tempfile::tempdir().expect("tempdir");
                     let bus = rt.block_on(full_mailbox(dir.path(), bytes));
-                    (dir, bus)
-                },
-                |(dir, bus)| {
+                    let started = Instant::now();
                     rt.block_on(bus.close());
-                    (dir, bus)
-                },
-                BatchSize::PerIteration,
-            );
+                    total += started.elapsed();
+                    // What was saved comes back whole.
+                    let restored = Bus::new(dir.path()).expect("restore");
+                    let unread = rt.block_on(restored.stats()).expect("stats").unread;
+                    assert_eq!(unread, rows, "the saved mailbox restored whole");
+                }
+                total
+            });
         });
         group.bench_function(format!("restore/{label}"), |b| {
-            b.iter_batched(
-                || {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
                     let dir = tempfile::tempdir().expect("tempdir");
                     let bus = rt.block_on(full_mailbox(dir.path(), bytes));
                     rt.block_on(bus.close());
-                    dir
-                },
-                |dir| {
+                    let started = Instant::now();
                     let restored = Bus::new(dir.path()).expect("restore");
-                    (dir, restored)
-                },
-                BatchSize::PerIteration,
-            );
+                    total += started.elapsed();
+                    let unread = rt.block_on(restored.stats()).expect("stats").unread;
+                    assert_eq!(unread, rows, "the restored mailbox holds every message");
+                }
+                total
+            });
         });
     }
     group.finish();
@@ -360,6 +404,11 @@ fn bench_names(c: &mut Criterion) {
     let mut group = c.benchmark_group("names");
     group.throughput(Throughput::Elements(1));
     let long = "a".repeat(32);
+    // The inputs are what the labels say they are.
+    assert!(AgentName::parse("Vega").is_ok());
+    assert!(AgentName::parse(&long).is_ok());
+    assert!(AgentName::parse("no spaces").is_err());
+    assert!(RoomName::parse("planning").is_ok());
     for (label, input) in [
         ("short", "Vega"),
         ("long", long.as_str()),

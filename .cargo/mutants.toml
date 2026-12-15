@@ -1,0 +1,6 @@
+# Defaults for `cargo mutants`: test builds without debug information, which
+# keeps the build directory each parallel job copies at 1.5 GB instead of 2.4 GB.
+# The recipe for running one module against only the tests that cover it is
+# in docs/ENGINEERING.md, "Mutation testing".
+
+profile = "mutants"

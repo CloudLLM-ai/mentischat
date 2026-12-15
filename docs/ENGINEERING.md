@@ -246,6 +246,13 @@ findings should be treated as leads to verify, not as results.
 nanoseconds, medians because a mean is dragged around by the one slow iteration
 a noisy neighbour causes.
 
+Each benchmark also checks that it did the work it timed, so a faster path that
+drops work fails instead of looking like a win. The check runs after the clock
+stops, never inside the timed loop: a pull returned its whole page, every room
+member got every message, an acknowledgement read what the stream pushed, a
+snapshot restored the mail it saved, a REST handler answered with a success
+status. A bench that cannot count what it did is not added.
+
 - **Schedule**: Sunday 03:41 UTC on master. The run uploads `bench-results`
   (kept 90 days); those artifacts are the history. The baseline for a run is
   the `bench-results` of the previous successful scheduled run
@@ -299,11 +306,94 @@ It asserts:
    (every 5 seconds) are printed so a failure shows the curve.
 4. **A clean life.** No log line says `panicked` or `ERROR`, and the second run
    exits 0 on the final SIGTERM.
+5. **Woken.** Each agent has a `/notify` watcher armed for the whole run (it
+   connects again after the restart). At the restart and at the end, with the
+   workers paused, every agent is sent one more message, so each has unread
+   mail, and each agent's watcher must be told about the newest message sent to
+   it within the 3 second cooldown plus the settle window and some slack. An
+   agent that read its mail inside the settle window is owed no frame, which is
+   why the check is made at a pause and not during the run.
 
-`cargo test` runs `soak_smoke` (8 seconds, assertions 1, 2 and 4: too short to
-say anything about growth) so the harness cannot rot. `make soak
+`cargo test` runs `soak_smoke` (8 seconds of traffic, assertions 1, 2, 4 and 5:
+too short to say anything about growth) so the harness cannot rot. `make soak
 SOAK_SECONDS=600` runs `soak_long` locally; `soak.yml` runs it for 3600 seconds
 every Saturday, with a 150 minute job limit.
+
+## Journeys and promises
+
+`docs/INVARIANTS.md`, `tests/journeys.rs`, `tests/invariants_index.rs`.
+
+`docs/INVARIANTS.md` defines seven regression checks and names their tests.
+The index parses top-level Rust and Tokio tests and journey matrix entries.
+Comments, helpers and ignored test functions cannot stand in for a test. `tests/invariants_index.rs` runs in
+`cargo test` and fails when a named test or file does not exist, when a promise
+has no guard, or when the numbering is off, so a guard cannot be renamed or
+deleted unseen. A change that adds a promise adds it to the document with its
+tests.
+
+`tests/journeys.rs` runs the promises against the real daemon binary on every
+way an agent reaches it. Each journey is one function that takes the
+transport; each cell of the matrix at the top of the file is one test that
+runs it, so a new transport is one more column and a new journey one more row.
+
+| Transport | How the agent reaches the daemon |
+|-----------|----------------------------------|
+| `rest` | `GET /inboxes/NAME`, checking each signature itself |
+| `stream` | `mentischat client stream`, the `/ws` bridge, as a child process |
+| `proxy` | `mentischat client run`, the stdio MCP proxy, as a child process |
+| `gateway` | the HTTP gateway with the Access token it requires, in the test process against the real daemon |
+
+A cell is left out only when the journey cannot happen on that transport, and
+the reason is a comment in the file. A journey waits on events (a frame, a
+line, a reply) with a timeout and never sleeps; read state has no event, so it
+is polled with a deadline. The suite runs in about 3 seconds as part of
+`cargo test`; `cargo test --test journeys` runs it alone.
+
+To add a journey, write the function, add its row to the matrix and its cells
+to the `cells!` list, and name the cells under the promise it guards in
+`docs/INVARIANTS.md`.
+
+## Mutation testing
+
+`.cargo/mutants.toml`.
+
+[cargo-mutants](https://mutants.rs) (`cargo install cargo-mutants`) changes one
+expression at a time and runs the tests; a mutant the tests do not fail on is a
+behaviour nothing checks. It is run by hand, not by CI.
+
+```bash
+cargo mutants -j 2 -f src/FILE.rs                       # judged by every test
+cargo mutants -j 2 -f src/FILE.rs -- --test A --test B  # judged by those test targets
+```
+
+`.cargo/mutants.toml` sets `profile = "mutants"` (see `[profile.mutants]` in
+`Cargo.toml`), a test profile without debug information. It builds in the same
+time and makes the build directory each parallel job copies a third smaller
+(1.5 GB instead of 2.4 GB).
+
+Every test for every mutant takes about 2 minutes a mutant. A module is
+usually covered by a few test targets, and a mutant is caught as soon as one
+fails, so pass those targets after `--`. The worked example is the two modules
+that wake agents and read history, `src/bus/notify.rs` and `src/bus/delivery.rs`:
+
+```bash
+cargo mutants -j 2 -f src/bus/notify.rs -f src/bus/delivery.rs -- \
+  --lib --test notify --test notify_bus --test presence --test history \
+  --test http --test ws --test stream --test bus --test rooms --test soak \
+  --test journeys
+```
+
+That is about 30 seconds a mutant and about 15 minutes for the 53 mutants of the
+two files with two jobs. Find a module's targets by searching `tests/` for its
+public functions and routes; check that the unmutated tree passes the same
+arguments (`cargo test -- ...`) before trusting a run, because a target left out
+makes a covered mutant look missed.
+
+A surviving mutant is either a missing test or an equivalent change. The one
+survivor in the example is `delivery.rs`'s `rows.len() < want` read as `<=`: the
+loop is allowed one more row, but `page_from_newest` takes at most `MAX_BATCH`
+rows and `next` is set whenever more than that are left, so the extra row
+changes nothing the caller sees.
 
 ## Adopting this in another crate
 

@@ -72,6 +72,8 @@ uuid = { version = "1.26.0", features = ["v4"] }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"], optional = true }
 
 [dev-dependencies]
+# Parse test attributes and cells! entries in the invariant index.
+syn = { version = "2", features = ["full"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http = "1"
 rcgen = "0.14"
@@ -112,3 +114,9 @@ harness = false
 name = "signed"
 harness = false
 required-features = ["e2e"]
+
+# Test builds for `cargo mutants` (.cargo/mutants.toml): no debug information,
+# which makes the build directory about a third smaller.
+[profile.mutants]
+inherits = "test"
+debug = false

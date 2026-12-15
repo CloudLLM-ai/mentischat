@@ -9,6 +9,12 @@
 //! `GET /inboxes/{agent}` returning a full page of 8, the messages having
 //! been sent straight to the bus outside the timed region (on a mailbox of its own, so
 //! the room backlog of the send benches does not count).
+//!
+//! Every response must succeed, and after the clock stops each bench checks
+//! that the work was done: the room got every post (or reports it pushed the
+//! oldest out), and a pull left nothing unread.
+
+mod common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,19 +77,28 @@ fn bench_rest(c: &mut Criterion) {
         rt.block_on(async {
             let started = Instant::now();
             for (app, req) in reqs {
-                std::hint::black_box(app.oneshot(req).await.expect("response"));
+                let response = app.oneshot(req).await.expect("response");
+                assert!(response.status().is_success(), "{}", response.status());
+                std::hint::black_box(response);
             }
             started.elapsed()
         })
     };
-
     group.throughput(Throughput::Elements(1));
     group.bench_function("send", |b| {
-        b.iter_custom(|iters| drive(prebuilt("/messages", &single, iters)));
+        b.iter_custom(|iters| {
+            let took = drive(prebuilt("/messages", &single, iters));
+            rt.block_on(common::check_backlog(&bus, &r, iters));
+            took
+        });
     });
     group.throughput(Throughput::Elements(64));
     group.bench_function("batch_64", |b| {
-        b.iter_custom(|iters| drive(prebuilt("/messages/batch", &batch, iters)));
+        b.iter_custom(|iters| {
+            let took = drive(prebuilt("/messages/batch", &batch, iters));
+            rt.block_on(common::check_backlog(&bus, &r, iters * 64));
+            took
+        });
     });
     // A mailbox of its own, so the room backlog the send benches leave behind
     // does not turn this into a pull from a deep backlog.
@@ -99,6 +114,9 @@ fn bench_rest(c: &mut Criterion) {
         b.iter_batched(
             || {
                 rt.block_on(async {
+                    // The last pull took the whole page, so the page about to
+                    // be sent is all there is.
+                    assert_eq!(pull_bus.stats().await.expect("stats").unread, 0);
                     for _ in 0..8 {
                         pull_bus.send(&s, &r, BODY.to_string()).await.expect("send");
                     }
@@ -111,12 +129,19 @@ fn bench_rest(c: &mut Criterion) {
             },
             |(app, req)| {
                 rt.block_on(async {
-                    std::hint::black_box(app.oneshot(req).await.expect("response"))
+                    let response = app.oneshot(req).await.expect("response");
+                    assert!(response.status().is_success(), "{}", response.status());
+                    std::hint::black_box(response)
                 })
             },
             BatchSize::PerIteration,
         );
     });
+    assert_eq!(
+        rt.block_on(pull_bus.stats()).expect("stats").unread,
+        0,
+        "the last pull took its page"
+    );
     group.finish();
 }
 

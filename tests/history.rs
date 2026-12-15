@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{bus_with_clock, fresh_bus, name, reclaim, stats};
-use mentischat::bus::{Bus, HistoryPage, Retention};
+use mentischat::bus::{Bus, HistoryPage, Retention, MAX_BATCH};
 use mentischat::errors::MailboxError;
 
 async fn register(bus: &Bus, names: &[&str]) {
@@ -33,6 +33,9 @@ async fn all_pages(bus: &Bus, agent: &str) -> Vec<HistoryPage> {
     let mut before = None;
     loop {
         let page = bus.history(&name(agent), None, before).await.unwrap();
+        if let (Some(previous), Some(next)) = (before, page.next) {
+            assert!(next < previous, "history cursor failed to move backwards");
+        }
         before = page.next;
         pages.push(page);
         if before.is_none() {
@@ -125,6 +128,38 @@ async fn pages_walk_back_without_gaps_or_repeats() {
         .collect();
     let expected: Vec<String> = (0..20).map(|i| format!("m{i:02}")).collect();
     assert_eq!(walked, expected);
+}
+
+/// At the edges of a page, across two conversations merged by id: a history
+/// of exactly one page has no `next` cursor, one message more has one, and
+/// following the cursors returns every message once, oldest first.
+#[tokio::test]
+async fn a_page_sized_history_has_no_next_cursor_and_one_more_message_has_one() {
+    let page = MAX_BATCH as usize;
+    for total in [page - 1, page, page + 1, 2 * page, 2 * page + 1] {
+        let (_d, bus) = fresh_bus(&format!("edge{total}"));
+        register(&bus, &["a", "b", "c"]).await;
+        for i in 0..total {
+            let peer = if i % 2 == 0 { "b" } else { "c" };
+            send(&bus, "a", peer, &format!("m{i:02}")).await;
+        }
+        let pages = all_pages(&bus, "a").await;
+        let first = &pages[0];
+        assert_eq!(first.messages.len(), total.min(page), "{total} messages");
+        assert_eq!(first.next.is_none(), total <= page, "{total}: the cursor");
+        for (n, p) in pages.iter().enumerate() {
+            let last = n == pages.len() - 1;
+            assert_eq!(p.next.is_none(), last, "{total}: page {n}");
+            assert!(!p.messages.is_empty(), "{total}: no page leads nowhere");
+        }
+        let walked: Vec<String> = pages
+            .iter()
+            .rev()
+            .flat_map(|p| p.messages.iter().map(|m| m.body.clone()))
+            .collect();
+        let expected: Vec<String> = (0..total).map(|i| format!("m{i:02}")).collect();
+        assert_eq!(walked, expected, "{total}: once each, oldest first");
+    }
 }
 
 #[tokio::test]
@@ -242,6 +277,9 @@ async fn with_and_before_page_back_through_one_conversation() {
             .unwrap();
         assert!(page.messages.iter().all(|m| m.to == "B"), "only a ↔ b");
         walked.splice(0..0, page.messages.iter().map(|m| m.body.clone()));
+        if let (Some(previous), Some(next)) = (before, page.next) {
+            assert!(next < previous, "history cursor failed to move backwards");
+        }
         before = page.next;
         if before.is_none() {
             break;

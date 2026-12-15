@@ -60,6 +60,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ws_hello"
+path = "fuzz_targets/ws_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ws_frame"
 path = "fuzz_targets/ws_frame.rs"
 test = false

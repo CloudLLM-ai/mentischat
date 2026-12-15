@@ -149,6 +149,46 @@ async fn an_ack_marks_it_read_and_it_is_not_delivered_again() {
     assert!(page.messages.is_empty(), "never redelivered");
 }
 
+/// A stream that asks for capabilities (`?caps=`) gets one `hello` before
+/// anything else, even with mail already waiting; it lists only what was
+/// asked for and the daemon has. A client that does not ask (an older one)
+/// sees no `hello`: its first frame is the mail.
+#[tokio::test]
+async fn a_hello_answers_caps_and_only_caps() {
+    let s = server().await;
+    s.bus
+        .send(&name("a"), &name("b"), "waiting".into())
+        .await
+        .unwrap();
+
+    let url = format!("ws://{}/ws?agent=b&caps=ack_receipts,future_thing", s.addr);
+    let mut asked = connect_async(url).await.expect("upgrade").0;
+    let hello = next(&mut asked).await.unwrap();
+    assert_eq!(
+        hello,
+        json!({"type": "hello", "capabilities": ["ack_receipts"]})
+    );
+    assert_eq!(next(&mut asked).await.unwrap()["type"], "messages");
+    drop(asked);
+
+    // Nothing the daemon has: a well-formed, empty list, not silence.
+    let url = format!("ws://{}/ws?agent=c&caps=future_thing", s.addr);
+    let mut unknown = connect_async(url).await.expect("upgrade").0;
+    assert_eq!(
+        next(&mut unknown).await.unwrap(),
+        json!({"type": "hello", "capabilities": []})
+    );
+    drop(unknown);
+
+    // An older client names no capabilities and sees no new frame type.
+    s.bus
+        .send(&name("a"), &name("b"), "again".into())
+        .await
+        .unwrap();
+    let mut plain = connect(&s, "b").await;
+    assert_eq!(next(&mut plain).await.unwrap()["type"], "messages");
+}
+
 /// An `ack` with a `ref` is answered with `acked` only after it has been
 /// applied: `history` already shows the mail as read when the reply arrives.
 /// An `ack` without a `ref` is not answered at all.

@@ -18,6 +18,12 @@
 //!   leased, not read, until acknowledged (see [`crate::bus`] streams).
 //! - `{"type":"skipped","count":N}`: room messages pushed out of a full room
 //!   before they could be delivered.
+//! - `{"type":"hello","capabilities":[...]}`: sent once, before anything else,
+//!   only to a client that asked with `?caps=a,b` (comma-separated). It lists
+//!   the asked-for capabilities this daemon has; today that is `ack_receipts`
+//!   (an `ack` with a `ref` is answered with `acked`). A client that sends no
+//!   `caps` never sees it, and a daemon that predates it ignores `caps` and
+//!   sends none, which a client reads as "capabilities unknown".
 //! - `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that
 //!   carried a `ref`, sent after the acknowledgement has been applied, so the
 //!   messages up to `ID` are read (`history` shows them) when it arrives. An
@@ -86,6 +92,86 @@ pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(60);
 /// How long one frame may take to send before the connection is given up on.
 pub(crate) const SEND_LIMIT: Duration = Duration::from_secs(30);
 
+/// The capability name for `acked` replies to an `ack` that carries a `ref`.
+pub const CAP_ACK_RECEIPTS: &str = "ack_receipts";
+
+/// The capabilities this daemon can announce in a `hello` frame.
+const SUPPORTED_CAPS: &[&str] = &[CAP_ACK_RECEIPTS];
+
+/// The most `caps` entries read from a request; the rest are ignored.
+const MAX_CAPS_ASKED: usize = 16;
+
+/// The `hello` frame answering `?caps=`: `None` when the client asked for
+/// nothing (it then gets no `hello`, as an older client never expects one),
+/// else the asked-for capabilities this daemon has (possibly none).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::ws::hello_for;
+///
+/// assert!(hello_for("").is_none());
+/// let hello = hello_for("ack_receipts,future_thing").unwrap();
+/// assert_eq!(hello["capabilities"], serde_json::json!(["ack_receipts"]));
+/// ```
+pub fn hello_for(caps: &str) -> Option<Value> {
+    let asked: Vec<&str> = caps
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .take(MAX_CAPS_ASKED)
+        .collect();
+    if asked.is_empty() {
+        return None;
+    }
+    let have: Vec<&str> = SUPPORTED_CAPS
+        .iter()
+        .copied()
+        .filter(|c| asked.contains(c))
+        .collect();
+    Some(json!({"type": "hello", "capabilities": have}))
+}
+
+/// What a `hello` frame says about acknowledgement receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckReceipts {
+    /// The daemon answers an `ack` with a `ref` by `acked`.
+    Supported,
+    /// A well-formed `hello` that does not list `ack_receipts`.
+    Unsupported,
+}
+
+/// Read a `hello` frame as a client: `None` when it is not a `hello` or its
+/// `capabilities` is not an array (malformed: the daemon's abilities stay
+/// unknown), else whether `ack_receipts` is listed. Entries that are not
+/// strings are skipped.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::ws::{ack_receipts_in, AckReceipts};
+/// use serde_json::json;
+///
+/// let hello = json!({"type": "hello", "capabilities": ["ack_receipts"]});
+/// assert_eq!(ack_receipts_in(&hello), Some(AckReceipts::Supported));
+/// assert_eq!(ack_receipts_in(&json!({"type": "hello", "capabilities": "x"})), None);
+/// ```
+pub fn ack_receipts_in(frame: &Value) -> Option<AckReceipts> {
+    if frame.get("type").and_then(Value::as_str) != Some("hello") {
+        return None;
+    }
+    let caps = frame.get("capabilities")?.as_array()?;
+    let listed = caps
+        .iter()
+        .take(MAX_CAPS_ASKED * 4)
+        .any(|c| c.as_str() == Some(CAP_ACK_RECEIPTS));
+    Some(if listed {
+        AckReceipts::Supported
+    } else {
+        AckReceipts::Unsupported
+    })
+}
+
 /// Upgrade to a stream for `?agent=`.
 pub async fn upgrade(
     State(bus): State<Arc<Bus>>,
@@ -113,8 +199,9 @@ pub async fn upgrade(
     if let Err(e) = bus.check_stream_open(&agent, session.as_ref()) {
         return e.into_response();
     }
+    let hello = q.get("caps").and_then(|caps| hello_for(caps));
     ws.max_message_size(MAX_BATCH_BODY_BYTES)
-        .on_upgrade(move |socket| run(bus, agent, session, socket))
+        .on_upgrade(move |socket| run(bus, agent, session, hello, socket))
         .into_response()
 }
 
@@ -126,7 +213,13 @@ pub(crate) enum Ending {
     Close(u16, &'static str),
 }
 
-async fn run(bus: Arc<Bus>, agent: AgentName, who: Option<SessionId>, mut socket: WebSocket) {
+async fn run(
+    bus: Arc<Bus>,
+    agent: AgentName,
+    who: Option<SessionId>,
+    hello: Option<Value>,
+    mut socket: WebSocket,
+) {
     let session = match bus.open_stream_as(&agent, who.as_ref()) {
         Ok(session) => session,
         Err(e) => {
@@ -138,6 +231,13 @@ async fn run(bus: Arc<Bus>, agent: AgentName, who: Option<SessionId>, mut socket
             return close(socket, Ending::Close(1011, reason)).await;
         }
     };
+    // First on the wire, before any push: a client that asked for
+    // capabilities has them before it can read mail and acknowledge it.
+    if let Some(hello) = hello {
+        if send_json(&mut socket, hello).await.is_err() {
+            return;
+        }
+    }
     let ending = serve(&bus, &session, &mut socket).await;
     // Leases return when the session drops, before the close handshake.
     drop(session);

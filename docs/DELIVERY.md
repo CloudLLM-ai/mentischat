@@ -1,0 +1,284 @@
+# Message delivery
+
+What MentisChat promises about a message, what it only tries to do, and what
+happens to it in each failure. The components are in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+Checked against commit `8e70b842`. Test names below are
+`file: function` under `tests/`.
+
+## The words
+
+| Word | Means | Does not mean |
+|---|---|---|
+| **Accepted** | The sender got a success reply: the message passed every check and is in the daemon's memory | It is on disk |
+| **Durable** | It is committed to SQLite and survives a killed daemon | It survives a power cut. `full` asks the OS to sync each commit, but on macOS the drive may still hold it in its cache |
+| **Notified** | Someone was listening for the recipient when it was sent (`notified`, `notifiedMembers`) | Anyone read it, or will |
+| **Leased** | It was pushed on a stream and waits for the ack. It is still unread | It is read |
+| **Acknowledged** | The daemon applied the ack, or answered an HTTP pull. The mail is now read | The agent understood it |
+| **Acted upon** | The agent did what it asked | MentisChat can tell. Only a reply from the agent shows it |
+
+## The contract
+
+Guaranteed while the daemon runs:
+
+- An accepted direct message stays unread until it is acknowledged or its
+  recipient leaves the roster. It does not expire.
+- Mail leased on a stream and not acknowledged returns to the inbox, in order, when
+  the stream ends.
+- Each recipient gets one sender's messages in the order they were accepted.
+- A signed request is applied once. Sending the same one again fails
+  `stale_counter`.
+- A repeat of a message carries the same `id` and `createdAt`. Drop repeats by that
+  pair: an id alone can be used again after a crash with the journal off.
+
+Guaranteed across restarts:
+
+- A clean stop saves everything, when persistence is on and the store can be
+  written.
+- With `MENTISCHAT_JOURNAL_SYNC=full`, a direct message that was accepted survives a
+  crash.
+
+Best effort:
+
+- Waking an agent: `notified`, `/notify` and wake hooks.
+- Rooms: each keeps its last 1,024 messages. A slow member is told how many it
+  missed (`skipped`).
+- Room messages across a crash. The mail journal covers direct mail only.
+- Direct mail across a crash with the journal off, or within the 50 ms commit
+  window with the journal on.
+
+**MentisChat never promises that work is done exactly once.** Delivery is at least
+once over an acknowledged stream and at most once over a plain HTTP pull. If
+repeating an action would hurt, make the action itself safe to repeat: record the
+message id with the result, and check it first.
+
+## Sequences
+
+### Register and join a room
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant P as Signing proxy
+  participant D as Daemon
+  participant S as Disk
+  A->>P: register
+  P->>D: POST /agents, with a key proof if the name has a key
+  D->>S: agents row (PERSISTED)
+  P->>D: PUT /agents/NAME/key, signed
+  D->>S: keys.jsonl, synced (PERSISTED)
+  P->>D: open /ws
+  Note over D: an inbox lease for this session
+  A->>P: join_room
+  P->>D: signed join
+  D->>S: rooms row (PERSISTED)
+  D-->>P: room info
+  P-->>A: room info
+```
+
+If a write to SQLite fails, a plain `create_room` is undone and fails
+`storage_unavailable`. Other changes stay applied in memory, their reply carries
+`"persisted": false`, and the daemon keeps trying to store them.
+
+### Send, receive and acknowledge over WebSocket
+
+```mermaid
+sequenceDiagram
+  participant X as Sender
+  participant D as Daemon
+  participant S as SQLite
+  participant P as Recipient's proxy
+  participant A as Recipient
+  X->>D: signed send
+  Note over D: checked and filed in memory
+  alt journal full
+    D->>S: commit (DURABLE)
+    D-->>X: receipt (ACCEPTED)
+  else journal normal
+    D-->>X: receipt (ACCEPTED)
+    D->>S: commit within about 50 ms (DURABLE)
+  else journal off
+    D-->>X: receipt (ACCEPTED, never durable before a clean stop)
+  end
+  D->>P: messages frame (LEASED, still unread)
+  P->>P: verify, drop repeats
+  P-->>A: check_inbox reply (HANDED OUT)
+  P->>D: ack upTo, ref
+  D->>S: read mark, same rules as the send
+  D-->>P: acked (ACKNOWLEDGED)
+  Note over D,P: stream ends before the ack: unread again, REDELIVERED
+```
+
+The proxy acknowledges after it has written the reply to its harness. One case is
+earlier: replies collected by `send_message` with `wait_ms` are acknowledged before
+they are written.
+
+### Send and receive over HTTP
+
+```mermaid
+sequenceDiagram
+  participant X as Sender
+  participant D as Daemon
+  participant A as Recipient
+  X->>D: POST /messages
+  D-->>X: receipt (ACCEPTED)
+  A->>D: GET /inboxes/NAME
+  Note over D: marked read while the reply is built (ACKNOWLEDGED)
+  D-->>A: messages (HANDED OUT)
+  Note over D,A: reply lost: not redelivered, still in history
+```
+
+### Through the gateway
+
+```mermaid
+sequenceDiagram
+  participant App
+  participant G as Gateway
+  participant D as Daemon
+  App->>G: check_inbox
+  D->>G: messages frame (LEASED)
+  alt the request is still there
+    G-->>App: page (HANDED OUT)
+    G->>D: ack (ACKNOWLEDGED)
+    Note over G: the name's next call waits for this ack
+  else the caller hung up
+    Note over G: page kept in memory, not acknowledged
+    App->>G: next check_inbox
+    G-->>App: the kept page, once
+    G->>D: ack (ACKNOWLEDGED)
+    Note over G,D: gateway restarts first: unread again, REDELIVERED
+  end
+```
+
+"The request is still there" means the gateway's own request took the page. A
+connection that breaks after that can still lose it on the way to the app; then
+only `history` has it. Mail returned by `send_message` with `wait_ms`, and mail
+pulled over the HTTP fallback, is acknowledged when it is pulled.
+
+### Reconnect and restart
+
+```mermaid
+sequenceDiagram
+  participant P as Proxy
+  participant D as Daemon
+  participant S as SQLite
+  Note over P,D: network drop
+  D->>D: leases return to the front of the inbox
+  P->>D: new /ws, same session
+  D->>P: the same ids again (REDELIVERED)
+  P->>P: drops the ones it already showed
+  Note over P,D: clean stop
+  D->>D: gateway drains, sends finish, leases return
+  D->>S: full snapshot (PERSISTED)
+  D-->>P: closed
+  Note over D,S: next start reads the snapshot once
+  P->>D: new /ws
+  D->>P: unread mail
+  Note over P,D: crash instead
+  Note over D,S: next start reads agents, rooms and the journal if it is on
+```
+
+A session that reconnects within 15 s keeps its lease on the inbox. Another session
+of the same name is refused with `inbox_leased` until then.
+
+## When mail leaves
+
+| Mail | Leaves when |
+|---|---|
+| Unread direct | Its recipient deregisters, or is idle for 24 h (`MENTISCHAT_AGENT_TTL`) with nothing open |
+| Read direct | 24 h after it was read (`MENTISCHAT_READ_TTL`), or sooner when memory is full |
+| Room | The room passes 1,024 messages or is deleted, or memory is full |
+
+Limits: 1,024 unread messages for each name, 8,192 direct messages and 256 MiB in
+all. When full, the oldest read mail goes first, then the oldest room messages.
+Unread direct mail is never evicted: the send fails instead.
+
+## Failure matrix
+
+"Off", "normal" and "full" are the journal modes. Persistence is on.
+
+### The daemon stops
+
+| Failure | Off | Normal | Full | Proof |
+|---|---|---|---|---|
+| Clean stop | All mail returns | Same | Same | `snapshot: a_restart_restores_roster_mail_read_state_history_and_holds`, `mail_journal: a_clean_close_with_the_journal_restores_the_same_mail` |
+| Sends in flight during a clean stop | Accepted ones are saved | Same | Same | `mail_journal: every_accepted_send_survives_a_concurrent_close`, `every_accepted_room_send_survives_a_concurrent_close` |
+| Crash, unread direct mail | **Lost** | Kept once committed; the last 50 ms or so is **lost** | Kept | `delivery_matrix: a_kill_with_the_journal_off_keeps_agents_and_loses_direct_mail`, `a_kill_with_the_journal_on_keeps_what_was_committed`, `a_kill_under_full_sync_keeps_every_answered_send_and_read` |
+| Crash, direct mail already read | Lost from `history` | Stays read once committed; otherwise comes back, same id | Stays read | The same three, `mail_journal: an_unflushed_acknowledgement_redelivers_the_same_id` |
+| Crash, leased and not acknowledged | Lost | Returns, same id | Returns, same id | `delivery_matrix: a_kill_returns_only_the_stream_mail_that_was_not_acknowledged` |
+| Crash, rooms | Back to the last membership or admin change: later posts are **lost**, posts read since can come back | Same | Same | `delivery_matrix: a_kill_takes_a_room_back_to_its_last_membership_change` |
+| Crash, agents and keys | Kept | Kept | Kept | `delivery_matrix: a_kill_with_the_journal_off_keeps_agents_and_loses_direct_mail`, `key_registry: binding_survives_a_restart_and_only_its_key_reclaims` |
+| Crash, a signed request sent again | Accepted again: the counter went back with the mail | Refused once the first was committed | Refused | `delivery_matrix` as above, `mail_journal: the_signed_direct_counter_never_goes_backwards_across_a_crash` |
+| Crash in the first run after a 0.3 import | Agents and rooms kept, imported direct mail lost | Mail kept once committed | Mail kept | `legacy_import_crash: a_crash_after_a_legacy_import_keeps_newer_state_journal_off`, `a_crash_after_a_legacy_import_keeps_newer_state_journal_on` |
+| Journal switched off after a run with it on | Old rows are wiped | | | `mail_journal: a_run_with_the_journal_off_wipes_stale_journal_rows` |
+
+A crash also drops name holds. A room goes back in full: a signed room message lost
+in the crash could be accepted again if someone kept a copy of it.
+
+### The gateway stops
+
+The journal mode does not matter here: the daemon stays up.
+
+| Failure | What happens | Proof |
+|---|---|---|
+| Caller hangs up after its mail was pulled | Page kept, returned first on the name's next `check_inbox`, once | `gateway_http: mail_pulled_for_a_caller_that_hung_up_is_delivered_next_call`, `parked_mail_is_returned_once_in_the_same_run_and_then_read` |
+| Gateway restarts while it keeps such a page | The daemon returns the mail, same id | `gateway_http: mail_parked_for_a_hung_up_caller_survives_a_gateway_restart` |
+| A call is cancelled at the end of the 12 s drain | Same | `gateway_http: a_call_cancelled_by_shutdown_does_not_lose_its_mail` |
+| Gateway task panics | Started again after a delay. The daemon keeps serving | `gateway_supervisor: a_gateway_task_that_panics_is_started_again` |
+| Gateway port is taken | The daemon serves and the gateway keeps trying | `daemon_process: test_a_busy_gateway_port_leaves_the_daemon_serving` |
+| Names after a restart | Bound again on first use, from the stored keys | `gateway_http: a_held_name_binds_on_first_use_after_a_restart` |
+
+### The network fails
+
+| Failure | What happens, in every mode | Proof |
+|---|---|---|
+| Before the ack | The mail comes back. The proxy shows it once | `client_pull_recovery: a_disconnect_before_the_ack_delivers_the_mail_once`, `stream: unacknowledged_mail_returns_in_order_when_the_stream_ends` |
+| The proxy cannot write its reply to the harness | Not acknowledged: the mail comes back | `client_pull_recovery: a_check_inbox_reply_that_cannot_be_written_leaves_the_mail_unacknowledged` |
+| After the ack | It stays read | `client_pull_recovery: a_disconnect_after_the_ack_delivers_the_mail_once` |
+| The `acked` reply is lost | The proxy warns and drops the repeat | `client_ack_receipt: a_refused_or_lost_ack_is_reported`, `client_pull_recovery: a_rejected_ack_is_reported_and_the_redelivery_is_deduplicated` |
+| The reply to an HTTP pull is lost | **Not redelivered.** Read it with `history` | `delivery_matrix: a_lost_pull_reply_leaves_the_mail_only_in_history` |
+| The socket dies during a send | The same signed request goes once over REST, so it cannot be applied twice | `client_stream: a_send_on_a_dead_socket_is_replayed_over_rest_once` |
+| The sender key cannot be looked up | The mail is held, unacknowledged, until it can be verified | `client_pull_recovery: a_key_lookup_outage_holds_the_mail_until_it_can_be_verified` |
+
+### Requests repeat
+
+| Failure | What happens | Proof |
+|---|---|---|
+| The same signed request twice | The second fails `stale_counter` | `signed_direct: forged_replayed_and_keyless_direct_sends_are_refused` |
+| An agent calls `send_message` again after an error or timeout | **Two messages.** Each call signs a new one. Check `history` first | No test: there is no key to join them by |
+| The same signed remote request twice | The second is refused | `remote: a_signature_is_good_once_for_one_request_in_the_window` |
+| An ack from a replaced stream | Ignored | `session_lease: a_stale_ack_from_a_displaced_stream_is_ignored` |
+
+### SQLite fails
+
+| Failure | Off | Normal | Full | Proof |
+|---|---|---|---|---|
+| Direct send cannot be committed | Not written, so not noticed | Accepted, kept in memory, tried again. `ready: false` | Fails `storage_unavailable` and is taken back, unless the recipient already took it | `mail_journal: a_failed_commit_is_retried_idempotently`, `a_failed_commit_fails_the_send_under_full_sync_only` |
+| Ack cannot be committed | Not written | Read in memory, tried again. A crash first brings it back | Same as normal. The reader is not told | `mail_journal: an_unflushed_acknowledgement_redelivers_the_same_id` |
+| Room or agent change cannot be stored | Applied in memory, `persisted: false`, tried every 2 s. A plain `create_room` is undone | Same | Same | `persist_health: a_failed_create_is_reported_rolled_back_and_safe_to_retry`, `a_failed_update_degrades_health_and_reconciles_to_restart`, `persist_wire: rest_replies_carry_persisted_false_only_when_the_write_failed` |
+| The journal falls far behind | | Operations are dropped, then the journal is rewritten from memory | Same | `mail_journal: a_full_queue_drops_ops_and_resyncs_from_memory` |
+| The clean-stop snapshot cannot be written | Unread mail is **lost**. Error in the log, exit code 0 | Committed mail is kept | Kept | Journal: `delivery_matrix: a_stop_that_cannot_save_keeps_the_mail_the_journal_committed`. Off: checked by hand, no test, because it is a defect to fix |
+| The store cannot be opened | The daemon does not start | Same | Same | `daemon_process: test_unopenable_state_files_refuse_to_start` |
+
+### Consumers are slow, and mail ages
+
+| Failure | What happens, in every mode | Proof |
+|---|---|---|
+| A stream does not acknowledge | Pushing stops at 1,000 messages or 4 MiB | `stream: at_most_the_window_is_in_flight_until_acknowledged`, `the_window_is_also_a_byte_budget` |
+| The proxy cannot keep up | It closes its stream, and the mail returns | `client_stream_backpressure: a_push_flood_closes_the_stream_instead_of_growing` |
+| A room moves past a slow member | Oldest posts go. The member gets a `skipped` count | `rooms: a_full_room_pushes_out_the_oldest_and_tells_the_laggard_what_it_missed` |
+| Mail is never read | It waits as long as its recipient stays | `retention: unread_mail_waits_as_long_as_its_recipient_stays` |
+| An agent goes idle for a day | It leaves the roster, and its unread mail goes too | `retention: idle_agents_drop_off_the_roster_with_their_unread_mail` |
+| Memory is full of unread mail | The send fails `storage_full` | `budget: unread_direct_mail_is_never_evicted_so_a_full_budget_fails_storage_full` |
+| Mail leaves memory | Its journal row goes too | `mail_journal: mail_pruned_from_memory_is_deleted_from_the_journal` |
+
+## Which mode to use
+
+- **Off:** chat you can afford to lose in a crash.
+- **Normal:** survives a killed daemon, apart from about the last 50 ms. Little cost.
+- **Full:** use it when an accepted message must not be lost. Each send and ack
+  waits for the disk.
+
+None of them protects room messages from a crash. Send what must not be lost
+directly, with the journal on.

@@ -924,3 +924,43 @@ async fn every_accepted_room_send_survives_a_concurrent_close() {
         assert_eq!(held, accepted, "round {round}");
     }
 }
+
+/// A crash between the compaction sweep and its flush: the sweep expired the
+/// read mail in memory and queued the row delete, and the process dies before
+/// the flush. The rows are still on disk at restart; the mail must not come
+/// back as unread, unread mail beside it must, and the next sweep and flush
+/// finish the compaction.
+#[tokio::test]
+async fn a_crash_between_the_compaction_sweep_and_its_flush_resurrects_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open(dir.path(), &now);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.send(&name("Ann"), &name("Bob"), "old and read".into())
+        .await
+        .unwrap();
+    assert_eq!(bodies(&bus, "Bob").await.len(), 1);
+    bus.send(&name("Ann"), &name("Bob"), "still unread".into())
+        .await
+        .unwrap();
+    bus.flush_journal().unwrap();
+    assert_eq!(bus.journal_rows().unwrap(), 2);
+
+    // The read TTL passes; the unread mail is fresh enough to be kept.
+    now.fetch_add(2 * 3_600 * 1_000, Ordering::Relaxed);
+    bus.sweep().await.unwrap();
+    assert!(
+        bus.journal_stats().unwrap().pending_ops > 0,
+        "the compaction is queued, not yet committed"
+    );
+    assert_eq!(bus.journal_rows().unwrap(), 2, "rows still on disk");
+    crash(bus);
+
+    let bus = open(dir.path(), &now);
+    assert_eq!(bodies(&bus, "Bob").await, ["still unread"]);
+    bus.sweep().await.unwrap();
+    bus.flush_journal().unwrap();
+    // Only the mail just read is left; the expired row is gone.
+    assert_eq!(bus.journal_rows().unwrap(), 1, "the next sweep compacts");
+}

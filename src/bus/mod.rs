@@ -351,6 +351,19 @@ impl Bus {
         }
     }
 
+    /// One round of the daemon's periodic store upkeep: flush telemetry, then
+    /// [`reconcile_persistence`](Self::reconcile_persistence) when a write
+    /// has failed, so health recovers on its own once the store does. Blocks
+    /// on SQLite: call it from a blocking context. Returns the health
+    /// afterwards.
+    pub fn maintain_store(&self) -> PersistenceHealth {
+        self.flush_stats();
+        if self.persist_health.snapshot().status == PersistenceStatus::Healthy {
+            return self.persist_health.snapshot();
+        }
+        self.reconcile_persistence()
+    }
+
     /// Prune expired statistics buckets and old audit events from SQLite.
     pub fn prune_stats(&self) {
         if let Some(store) = &self.store {

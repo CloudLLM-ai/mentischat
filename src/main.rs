@@ -729,7 +729,10 @@ async fn flush_stats_forever(bus: Arc<Bus>) {
         if bus.is_closed() {
             return;
         }
-        bus.flush_stats();
+        // SQLite blocks: keep it off the async workers. The same tick
+        // reconciles failed writes so /health recovers by itself.
+        let upkeep = bus.clone();
+        let _ = tokio::task::spawn_blocking(move || upkeep.maintain_store()).await;
     }
 }
 
@@ -744,7 +747,11 @@ async fn flush_journal_forever(bus: Arc<Bus>, every: Duration) {
             return;
         }
         // A failure is logged and counted by the bus and retried next tick.
-        let _ = bus.flush_journal();
+        // The commit is blocking SQLite I/O, so it runs off the async
+        // workers. (Under `full` sync a send or ack still commits inline on
+        // the calling task: that is the durability that sync level buys.)
+        let flusher = bus.clone();
+        let _ = tokio::task::spawn_blocking(move || flusher.flush_journal()).await;
     }
 }
 

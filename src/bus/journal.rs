@@ -322,9 +322,10 @@ impl Journal {
     /// Lower the byte count by what `batch` held. Call with the queue lock.
     fn release(&self, batch: &[Op]) {
         let freed: usize = batch.iter().map(Op::cost).sum();
-        let _ = self
-            .pending_bytes
-            .fetch_update(Relaxed, Relaxed, |b| Some(b.saturating_sub(freed)));
+        // Only called with the queue lock held, so load then store is exact.
+        let held = self.pending_bytes.load(Relaxed);
+        self.pending_bytes
+            .store(held.saturating_sub(freed), Relaxed);
     }
 
     pub(super) fn owes_resync(&self) -> bool {

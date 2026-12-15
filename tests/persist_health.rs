@@ -217,3 +217,24 @@ async fn health_endpoint_reports_degraded_readiness() {
     bus.reconcile_persistence();
     assert_eq!(get(app).await["ready"], true);
 }
+
+/// The daemon's periodic store maintenance (`Bus::maintain_store`) reconciles
+/// a failed write nothing touches again, so `/health` does not stay degraded
+/// forever.
+#[tokio::test]
+async fn periodic_maintenance_heals_a_write_nothing_touches_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = open(dir.path());
+    bus.register(&name("Orion")).await.unwrap();
+    bus.register(&name("Agy")).await.unwrap();
+    bus.create_room(&name("Orion"), &room("lab"), false, None)
+        .await
+        .unwrap();
+    bus.inject_store_fault(Some(StoreFault::Write));
+    bus.join_room(&name("Agy"), &room("lab")).await.unwrap();
+    assert_eq!(bus.persistence_health().status, PersistenceStatus::Degraded);
+    // Still failing: maintenance leaves it degraded.
+    assert_eq!(bus.maintain_store().status, PersistenceStatus::Degraded);
+    bus.inject_store_fault(None);
+    assert_eq!(bus.maintain_store().status, PersistenceStatus::Healthy);
+}

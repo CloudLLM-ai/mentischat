@@ -527,7 +527,8 @@ async fn a_parked_named_pull_keeps_its_lease_past_the_grace() {
         let bus = bus.clone();
         let first = first.clone();
         tokio::spawn(async move {
-            bus.check_inbox_as(&name("b"), 30_000, None, Some(&first)).await
+            bus.check_inbox_as(&name("b"), 30_000, None, Some(&first))
+                .await
         })
     };
     tokio::task::yield_now().await;

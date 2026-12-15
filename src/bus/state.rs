@@ -516,6 +516,13 @@ pub(super) struct State {
     /// Folded names the idle sweep never drops: the daemon's own operator
     /// agent ([`Bus::keep_resident`](super::Bus::keep_resident)).
     pub residents: RwLock<HashSet<String>>,
+    /// Whether [`prune_oldest_read`](Self::prune_oldest_read) records what it
+    /// deletes in `pruned` (set when the mail journal is on).
+    pub track_pruned: AtomicBool,
+    /// Messages the byte or count cap pruned from memory and the journal has
+    /// not yet been told about; the bus drains it into delete ops. A leaf
+    /// lock: nothing else is locked while it is held.
+    pub pruned: Mutex<Vec<Arc<Msg>>>,
 }
 
 impl State {
@@ -543,6 +550,8 @@ impl State {
             keyring: None,
             require_signatures: false,
             residents: RwLock::default(),
+            track_pruned: AtomicBool::new(false),
+            pruned: Mutex::default(),
         }
     }
 
@@ -827,9 +836,17 @@ impl State {
             if let Some(msg) = killed {
                 self.total.0.fetch_sub(1, Relaxed);
                 self.release_bytes(msg.cost());
+                if self.track_pruned.load(Relaxed) {
+                    self.pruned.lock().push(msg);
+                }
                 return true;
             }
         }
+    }
+
+    /// Take the messages pruned from memory since the last call.
+    pub(super) fn take_pruned(&self) -> Vec<Arc<Msg>> {
+        std::mem::take(&mut *self.pruned.lock())
     }
 
     /// Give a message its id and file it in the conversation `out.key`, creating

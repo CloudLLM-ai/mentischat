@@ -341,6 +341,7 @@ impl Bus {
         };
         store.set_sync(config.sync)?;
         let journal = Journal::new(config);
+        self.state.track_pruned.store(true, Relaxed);
         if !self.restored_from_snapshot {
             let (restored, _dropped) = snapshot::replay_mail(&self.state, store.load_journal()?);
             journal.replayed.store(restored as u64, Relaxed);
@@ -446,6 +447,13 @@ impl Bus {
     /// released.
     fn journal_push(&self, ops: Vec<Op>) {
         let Some(journal) = &self.journal else { return };
+        // Mail memory dropped to stay under its caps is dead: its upsert
+        // commits as a row delete, so the journal never outlives memory.
+        let pruned = self.state.take_pruned();
+        let ops: Vec<Op> = ops
+            .into_iter()
+            .chain(pruned.into_iter().map(Op::Upsert))
+            .collect();
         if ops.is_empty() {
             return;
         }

@@ -696,3 +696,37 @@ async fn a_run_with_the_journal_off_wipes_stale_journal_rows() {
     let bus = open(dir.path(), &now);
     assert!(bodies(&bus, "Bob").await.is_empty());
 }
+
+/// Read mail the byte budget prunes from memory leaves the journal too: two
+/// agents trading large bodies in a loop must not fill the disk with rows the
+/// bus no longer holds.
+#[tokio::test]
+async fn mail_pruned_from_memory_is_deleted_from_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let budget = 3 * (1_000 + mentischat::bus::MESSAGE_OVERHEAD_BYTES);
+    let bus = {
+        let now = now.clone();
+        Bus::with_retention(dir.path(), retention())
+            .unwrap()
+            .with_clock(move || now.load(Ordering::Relaxed))
+            .with_byte_budget(budget)
+            .with_journaled_store(&dir.path().join(STORE_FILE), JournalConfig::default())
+            .unwrap()
+    };
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    for _ in 0..40 {
+        bus.send(&name("Ann"), &name("Bob"), "x".repeat(1_000))
+            .await
+            .unwrap();
+        assert_eq!(bodies(&bus, "Bob").await.len(), 1);
+        // Committed before the next send, as the daemon's timer does.
+        bus.flush_journal().unwrap();
+    }
+    assert!(
+        bus.journal_rows().unwrap() <= 3,
+        "rows: {}",
+        bus.journal_rows().unwrap()
+    );
+}

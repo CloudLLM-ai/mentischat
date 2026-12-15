@@ -177,8 +177,11 @@ async fn a_silent_daemon_is_given_a_bounded_legacy_fallback_then_probed_again() 
         "the first ack is waited on"
     );
 
+    // Plain acks coalesce into the newest `upTo` (#42), and one that repeats
+    // an id already sent is not sent again, so each plain ack names a new id,
+    // as a real stream's acks do.
     for n in 0..stream::LEGACY_ACK_BURST {
-        let mut plain = Box::pin(stream.ack_confirmed(1));
+        let mut plain = Box::pin(stream.ack_confirmed(2 + u64::from(n)));
         let done = poll_once(&mut plain).await;
         assert!(
             matches!(done, Some(Ok(()))),
@@ -191,7 +194,7 @@ async fn a_silent_daemon_is_given_a_bounded_legacy_fallback_then_probed_again() 
         );
     }
 
-    stream.ack_confirmed(1).await.unwrap();
+    stream.ack_confirmed(100).await.unwrap();
     assert!(
         next_ack_waited(&mut seen).await,
         "after the burst the client waits for a receipt again"
@@ -267,8 +270,9 @@ async fn a_daemon_that_announces_no_receipts_gets_plain_acks() {
         stand_in_script(vec![(hello(json!(["future_thing"])), Answer::Never)]).await;
     let mut stream = connected_paused(addr).await;
 
-    for _ in 0..3 {
-        let mut ack = Box::pin(stream.ack_confirmed(1));
+    // Each ack names a new id: a repeated one is not sent again (#42).
+    for up_to in 1..=3 {
+        let mut ack = Box::pin(stream.ack_confirmed(up_to));
         assert!(matches!(poll_once(&mut ack).await, Some(Ok(()))));
         drop(ack);
         assert!(!next_ack_waited(&mut seen).await);

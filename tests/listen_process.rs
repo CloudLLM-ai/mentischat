@@ -1,8 +1,8 @@
 //! `mentischat client listen` as users run it: the built binary against a
 //! built daemon on an ephemeral port, with temporary data and key
 //! directories. Covers the exit statuses, the dedup state file, both wake
-//! modes as two synthetic agents, and a persisted daemon restart while a
-//! listener is waiting.
+//! modes as two synthetic agents, a persisted daemon restart while a
+//! listener is waiting, and the CPU an idle listener costs (#45).
 #![cfg(feature = "e2e")]
 
 mod common;
@@ -224,4 +224,112 @@ async fn a_persisted_daemon_restart_is_ridden_out() {
         assert_eq!(lines(&out)[0]["body"], "survives the restart", "{wake}");
         drop(second);
     }
+}
+
+/// CPU time (user + system) the process `pid` has used so far, or `None` once
+/// it is gone. Linux reads `/proc/PID/stat` (clock ticks of 10 ms); macOS asks
+/// `ps -o time=` (`M:SS.cc`, 10 ms).
+fn cpu_time(pid: u32) -> Option<Duration> {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // Fields after the `(comm)` that may itself hold spaces and parens.
+        let rest = stat.rsplit_once(')')?.1;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
+        return Some(Duration::from_millis(ticks * 10));
+    }
+    let out = Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    parse_ps_time(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// `[[DD-]HH:]MM:SS[.cc]` as `ps` prints CPU time.
+fn parse_ps_time(text: &str) -> Option<Duration> {
+    let (days, clock) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<f64>().ok()?, rest),
+        None => (0.0, text),
+    };
+    let secs = clock.split(':').try_fold(0.0f64, |acc, part| {
+        Some(acc * 60.0 + part.parse::<f64>().ok()?)
+    })?;
+    Some(Duration::from_secs_f64(days * 86_400.0 + secs))
+}
+
+/// CPU a registered, idle `listen` for `wake` uses over `window`, measured
+/// after a 2 s warm-up (the first pull and the watch connect). Wall time and
+/// CPU time come back together.
+async fn idle_cpu(wake: &str, window: Duration) -> (Duration, Duration) {
+    let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (d, port) = daemon(dir.path());
+    register(d.addr, "Orion");
+    init_key(keys.path(), "Orion");
+    let budget = (window.as_secs() + 60).to_string();
+    let mut cmd = listen_cmd(
+        keys.path(),
+        "Orion",
+        port,
+        &["--timeout", &budget, "--wake", wake],
+    );
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn listen");
+    let pid = child.id();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (t0, c0) = (
+        std::time::Instant::now(),
+        cpu_time(pid).expect("listen is running"),
+    );
+    tokio::time::sleep(window).await;
+    let (wall, c1) = (
+        t0.elapsed(),
+        cpu_time(pid).expect("listen is still idle-waiting"),
+    );
+    assert!(child.try_wait().unwrap().is_none(), "listen exited early");
+    child.kill().ok();
+    child.wait().ok();
+    (wall, c1.saturating_sub(c0))
+}
+
+/// A cheap guard that runs in CI: an idle listener, watching or polling, uses
+/// a small fraction of one core. The ceiling (1 s of CPU in 8 s, 12%) is far
+/// above what it costs on a quiet machine, so only a busy loop trips it, and
+/// CPU time (unlike wall time) does not grow when the machine is loaded.
+#[tokio::test]
+async fn an_idle_listener_does_not_burn_cpu() {
+    for wake in ["watch", "poll"] {
+        let (wall, cpu) = idle_cpu(wake, Duration::from_secs(8)).await;
+        eprintln!("idle listen --wake {wake}: {cpu:?} CPU in {wall:?} wall");
+        assert!(
+            cpu < Duration::from_secs(1),
+            "{wake}: {cpu:?} CPU in {wall:?}"
+        );
+    }
+}
+
+/// The measurement behind the changelog figure: 60 s of idle for each wake
+/// mode. Run it on a quiet machine:
+/// `cargo test --release --features e2e --test listen_process idle_cpu_over_a_minute -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "60 s per mode; run by hand for the recorded figures"]
+async fn idle_cpu_over_a_minute() {
+    for wake in ["watch", "poll"] {
+        let (wall, cpu) = idle_cpu(wake, Duration::from_secs(60)).await;
+        eprintln!(
+            "IDLE_CPU wake={wake} cpu={cpu:?} wall={wall:?} share={:.4}%",
+            cpu.as_secs_f64() / wall.as_secs_f64() * 100.0
+        );
+        assert!(cpu < Duration::from_secs(5), "{wake}: {cpu:?}");
+    }
+}
+
+/// The `ps` time format parses with and without hours and days.
+#[test]
+fn ps_cpu_times_parse() {
+    assert_eq!(parse_ps_time("0:00.03"), Some(Duration::from_millis(30)));
+    assert_eq!(parse_ps_time("1:02:03"), Some(Duration::from_secs(3723)));
+    assert_eq!(
+        parse_ps_time("1-00:00:01"),
+        Some(Duration::from_secs(86_401))
+    );
+    assert_eq!(parse_ps_time("junk"), None);
 }

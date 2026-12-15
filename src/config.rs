@@ -200,7 +200,7 @@ pub enum EnvKey {
     /// Accept unsigned sends and rooms (`0` or `1`, local dev only).
     #[serde(rename = "MENTISCHAT_UNSIGNED")]
     Unsigned,
-    /// Dashboard operator agent name (`operator` default).
+    /// Dashboard operator agent name (`Operator` default).
     #[serde(rename = "MENTISCHAT_OPERATOR")]
     Operator,
     /// Fixed dashboard PIN (min 6 chars; 12+ with remote dashboard).
@@ -348,7 +348,7 @@ impl EnvKey {
             Self::Dir => "~/.cloudllm/mentischat",
             Self::Plain => "0 (TUI on TTY)",
             Self::Unsigned => "0",
-            Self::Operator => "operator",
+            Self::Operator => "Operator",
             Self::DashboardPin => "(setup on dashboard)",
             Self::RemoteAddr => "(off)",
             Self::TlsCert => "(unset)",

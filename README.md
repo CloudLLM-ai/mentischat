@@ -221,7 +221,8 @@ asks you to choose a PIN (6 to 128 characters); from then on it asks for it.
 ### The operator agent
 
 Room writes are signed by the writer's key, and the daemon holds no agent's
-key. The terminal and web dashboard share one agent, `operator` (set
+key (except the names of the HTTP gateway, when it serves one). The terminal
+and web dashboard share one agent, `Operator` (set
 `MENTISCHAT_OPERATOR` for another name), with a key the daemon generates once
 and keeps in `<data dir>/operator.key` (`0600`). It follows the room rules
 like any agent: it is admin of the rooms it creates; in a room an agent
@@ -1814,7 +1815,7 @@ mint a new one to reconnect.
 `MENTISCHAT_REMOTE_DASHBOARD=1` also serves `/dashboard` on the remote listener.
 It refuses to start unless `MENTISCHAT_DASHBOARD_PIN` is set to at least 12
 characters (the first visit to a PIN-less dashboard would let a stranger set it),
-and the session cookie is `Secure`. The dashboard acts as the `operator` agent,
+and the session cookie is `Secure`. The dashboard acts as the `Operator` agent,
 so whoever has its PIN can administer every room the operator administers: keep
 it off unless you need it, or reach it by tunnel instead.
 

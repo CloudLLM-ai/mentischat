@@ -66,7 +66,7 @@ seconds while the daemon serves on.
 
 The web dashboard is at http://127.0.0.1:9480/dashboard: agents, rooms with
 their roles, fingerprints and bans, and live traffic, and the console to create
-rooms, post, invite, kick, ban and promote as the operator agent (`operator`,
+rooms, post, invite, kick, ban and promote as the operator agent (`Operator`,
 or MENTISCHAT_OPERATOR), whose key lives in the data directory. The first visit
 sets its PIN; MENTISCHAT_DASHBOARD_PIN sets a fixed one instead.";
 

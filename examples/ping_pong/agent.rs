@@ -421,18 +421,20 @@ impl Player {
     /// leaving the roster before that can overtake the frame, the daemon then
     /// refuses it, and the peer waits for a number that never comes.
     async fn confirm_last_send(&mut self, to: u32) -> Result<(), PlayError> {
-        let (Inbox::Ws(ws), Some(sent)) = (&mut self.inbox, self.last_sent) else {
+        if self.last_sent != Some(to) {
+            return Ok(()); // the peer sent it
+        }
+        let Inbox::Ws(ws) = &mut self.inbox else {
             return Ok(()); // an HTTP send was confirmed by its response
         };
-        while sent == to {
+        loop {
             let frame = next_frame(ws).await?;
             match frame["type"].as_str() {
-                Some("receipt") if frame["ref"] == to => break,
+                Some("receipt") if frame["ref"] == to => return Ok(()),
                 Some("error") => return Err(PlayError::Daemon(frame.to_string())),
                 _ => {}
             }
         }
-        Ok(())
     }
 
     /// Leave the roster (best effort; a keyless name needs no proof).

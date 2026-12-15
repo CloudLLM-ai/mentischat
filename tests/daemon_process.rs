@@ -1314,6 +1314,33 @@ fn gateway_command(dir: &Path, addr: &str) -> Command {
     cmd
 }
 
+/// On the stop signal the daemon stops its gateway first, while the mailbox
+/// still answers the calls the gateway is draining, and closes the mailbox
+/// after.
+#[cfg(feature = "e2e")]
+#[test]
+fn test_the_gateway_stops_before_the_mailbox_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(gateway_command(dir.path(), "127.0.0.1:0"));
+    let _ = gateway_addr(&daemon);
+    let (status, lines) = daemon.terminate_with_log();
+    assert_eq!(status.code(), Some(0));
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no log line contains '{needle}': {lines:?}"))
+    };
+    assert!(
+        at("shutting down") < at("the gateway is stopped"),
+        "the gateway stops once the stop signal has come: {lines:?}"
+    );
+    assert!(
+        at("the gateway is stopped") < at("the mailbox is closed"),
+        "the gateway stopped before the mailbox closed: {lines:?}"
+    );
+}
+
 /// `MENTISCHAT_GATEWAY_ADDR` makes the daemon serve the HTTP gateway on a
 /// second listener, which wants an Access token and refuses browsers, while
 /// loopback is exactly as it was.

@@ -1276,9 +1276,15 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   that doubles from 1 second to 30 with jitter and starts over once the gateway
   has served for five minutes. Local agents are served throughout. The gateway
   reaches the daemon over loopback like any client and keeps its keys in
-  `<client dir>/.harness/gateway/`. The daemon closes the gateway's port before
-  it exits, waiting at most ten seconds. The keys of its names are loaded in the
-  daemon's process. A call in flight when the daemon stops is cut. Mail a `check_inbox` has pulled and
+  `<client dir>/.harness/gateway/`. The keys of its names are loaded in the
+  daemon's process. When the daemon is told to stop it stops the gateway first,
+  while the mailbox still answers: the gateway admits no new call (`503` with
+  `Retry-After`), a call in flight has twelve seconds (the ten second wait cap
+  and a margin) to finish, and a call still running after that is cancelled.
+  The gateway is reported stopped only when every call of that run has ended
+  and its port is closed; then the mailbox closes. The daemon waits at most
+  twenty-two seconds. A switch off follows the same steps, and the next run
+  starts with names and state of its own. Mail a `check_inbox` has pulled and
   acknowledged but not yet returned, and a page held for a caller that hung up,
   is not returned after the restart; mail not yet acknowledged goes back to the
   daemon's inbox. The three variables are in the dashboard's and the terminal

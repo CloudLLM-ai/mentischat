@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mentischat::client::gateway::scope::Scope;
 use mentischat::client::gateway::supervisor::{
-    supervise, unit_from, unit_random, Backoff, Launched, Supervisor, HEALTHY_AFTER,
-    INITIAL_BACKOFF, LAUNCH_TIMEOUT, MAX_BACKOFF, STOP_TIMEOUT,
+    supervise, unit_from, unit_random, Backoff, Launched, Supervisor, DRAIN_TIMEOUT, HEALTHY_AFTER,
+    INITIAL_BACKOFF, LAUNCH_TIMEOUT, MAX_BACKOFF, SHUTDOWN_TIMEOUT, STOP_TIMEOUT,
 };
 use mentischat::client::gateway::{GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT};
 use mentischat::client::ClientError;
@@ -69,14 +70,22 @@ enum Task {
     Panics,
 }
 
+/// Sets its flag when dropped.
+struct Mark(Arc<AtomicBool>);
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A running stand-in gateway; `dropped` is set when its task is dropped.
 fn launched(task: Task, dropped: Arc<AtomicBool>) -> Launched {
-    struct Mark(Arc<AtomicBool>);
-    impl Drop for Mark {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
+    launched_in(task, dropped, Scope::new())
+}
+
+/// A stand-in gateway whose requests live in `scope`.
+fn launched_in(task: Task, dropped: Arc<AtomicBool>, scope: Scope) -> Launched {
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let _mark = Mark(dropped);
@@ -100,6 +109,7 @@ fn launched(task: Task, dropped: Arc<AtomicBool>) -> Launched {
         addr: addr(),
         stop,
         task,
+        scope,
     }
 }
 
@@ -428,25 +438,24 @@ async fn the_log_says_when_the_gateway_serves_and_stops() {
 }
 
 /// A shutdown that the gateway outlasts ends it, says so, and leaves the
-/// state stopped and its task gone. Here the gateway comes up at the ninth
-/// second, after the shutdown began, and ignores its stop.
+/// state stopped and its task gone. Here a piece of work in the gateway's
+/// scope never ends and no cancel reaches it.
 #[tokio::test(start_paused = true)]
 async fn a_shutdown_the_gateway_outlasts_ends_it_and_says_so() {
     let (logs, _guard) = common::capture_logs();
     let link = GatewayLink::new();
     let dropped = Arc::new(AtomicBool::new(false));
-    let task_dropped = dropped.clone();
-    let supervisor = supervise(link.clone(), move || {
-        let task_dropped = task_dropped.clone();
-        async move {
-            tokio::time::sleep(Duration::from_secs(9)).await;
-            Ok(launched(Task::Stubborn, task_dropped))
-        }
+    let scope = Scope::new();
+    // Work that no cancel reaches: the scope never empties.
+    let stuck = scope.admit().expect("an open scope admits work");
+    let (supervisor, _) = supervise_with(&link, {
+        let (dropped, scope) = (dropped.clone(), scope.clone());
+        move |_| Ok(launched_in(Task::Stubborn, dropped.clone(), scope.clone()))
     });
-    // Let the start begin: it is in its ninth second's wait.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(link.state(), GatewayState::Starting);
+    until(&link, serving).await;
+    let began = tokio::time::Instant::now();
     supervisor.shutdown().await;
+    assert!(began.elapsed() >= SHUTDOWN_TIMEOUT, "{:?}", began.elapsed());
     assert_eq!(link.state(), GatewayState::Stopped);
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -457,6 +466,7 @@ async fn a_shutdown_the_gateway_outlasts_ends_it_and_says_so() {
         lines.iter().any(|l| l.contains("did not stop in time")),
         "{lines:?}"
     );
+    drop(stuck);
 }
 
 fn config(listen: SocketAddr) -> GatewayConfig {
@@ -517,4 +527,107 @@ async fn the_real_gateway_follows_its_port_and_its_switch() {
 
     supervisor.shutdown().await;
     assert!(!listening(listen), "shutdown closes the port");
+}
+
+/// A stand-in generation whose scope holds `work`, started once.
+fn supervise_scope(link: &Arc<GatewayLink>, scope: &Scope) -> Supervisor {
+    let scope = scope.clone();
+    supervise_with(link, move |_| {
+        Ok(launched_in(
+            Task::Obeys,
+            Arc::new(AtomicBool::new(false)),
+            scope.clone(),
+        ))
+    })
+    .0
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_outlasts_the_drain_is_cancelled_before_stopped_is_published() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mark = gone.clone();
+    scope.spawn(async move {
+        let _mark = Mark(mark);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    });
+    let supervisor = supervise_scope(&link, &scope);
+    until(&link, serving).await;
+    let off = tokio::time::Instant::now();
+    link.set_wanted(false).unwrap();
+    until(&link, stopped).await;
+    // Stopped came after the drain, and the call was gone by then.
+    assert!(off.elapsed() >= DRAIN_TIMEOUT, "{:?}", off.elapsed());
+    assert!(gone.load(Ordering::SeqCst), "the call outlived Stopped");
+    assert!(scope.is_empty());
+    supervisor.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_finishes_within_the_drain_is_not_cancelled() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = finished.clone();
+    scope.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        done.store(true, Ordering::SeqCst);
+    });
+    let supervisor = supervise_scope(&link, &scope);
+    until(&link, serving).await;
+    let off = tokio::time::Instant::now();
+    link.set_wanted(false).unwrap();
+    until(&link, stopped).await;
+    assert!(finished.load(Ordering::SeqCst), "the call was cut short");
+    assert!(off.elapsed() < DRAIN_TIMEOUT, "{:?}", off.elapsed());
+    supervisor.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopping_generation_admits_no_new_work_while_it_drains() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    let running = scope.admit().expect("an open scope admits work");
+    let supervisor = supervise_scope(&link, &scope);
+    until(&link, serving).await;
+    link.set_wanted(false).unwrap();
+    // The call in flight still holds the stop back, and nothing new gets in.
+    while !scope.is_closed() {
+        tokio::task::yield_now().await;
+    }
+    assert!(scope.admit().is_none());
+    assert_eq!(link.state(), GatewayState::Serving { addr: addr() });
+    drop(running);
+    until(&link, stopped).await;
+    supervisor.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_ends_on_its_own_takes_its_calls_with_it() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    let gone = Arc::new(AtomicBool::new(false));
+    let mark = gone.clone();
+    scope.spawn(async move {
+        let _mark = Mark(mark);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    });
+    let first = scope.clone();
+    let (supervisor, _) = supervise_with(&link, move |n| {
+        let scope = if n == 0 { first.clone() } else { Scope::new() };
+        Ok(launched_in(
+            if n == 0 {
+                Task::EndsAfter(Duration::from_secs(1))
+            } else {
+                Task::Obeys
+            },
+            Arc::new(AtomicBool::new(false)),
+            scope,
+        ))
+    });
+    until(&link, retrying(RetryReason::Ended)).await;
+    assert!(gone.load(Ordering::SeqCst), "a call outlived its gateway");
+    assert!(scope.is_closed());
+    supervisor.shutdown().await;
 }

@@ -5,8 +5,14 @@
 //! out a backoff and starts it again, and when the operator switches it off
 //! (or the daemon is stopping) it closes the listener and waits for the
 //! switch to turn it on. What it is doing is published on the daemon's
-//! [`GatewayLink`]. The gateway itself is unchanged: this module wraps
-//! [`super::bind`] and [`super::BoundGateway::run_until`].
+//! [`GatewayLink`]. This module wraps [`super::bind`] and
+//! [`super::BoundGateway::run_until`].
+//!
+//! A generation (one run of the gateway) owns a [`Scope`] that counts every
+//! request and detached tool call. Stopping it closes admission, lets the work
+//! finish within [`DRAIN_TIMEOUT`], then cancels what is left and waits until
+//! none of it remains; [`GatewayState::Stopped`] is published after that, and
+//! the next generation starts after it.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -18,7 +24,8 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{sleep, timeout, Instant};
 
-use super::{bind, GatewayConfig};
+use super::scope::Scope;
+use super::{bind, GatewayConfig, MAX_WAIT_MS};
 use crate::client::{ClientError, Daemon, UpdatePolicy};
 use crate::gateway_link::{GatewayLink, GatewayState, RetryReason};
 
@@ -35,12 +42,19 @@ pub const HEALTHY_AFTER: Duration = Duration::from_secs(300);
 /// The longest a start may take before it counts as a failure.
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a gateway told to stop has to finish before it is aborted. Either
-/// way its listener is closed when the wait ends.
+/// How long the work of a gateway told to stop has to finish: the longest a
+/// call may wait for mail ([`MAX_WAIT_MS`]) and a margin for the daemon's
+/// answer. Work that outlasts it is cancelled.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_millis(MAX_WAIT_MS + 2_000);
+
+/// How long a stopped gateway's listener has to close once its work has ended
+/// before its task is aborted. Either way the listener is closed when the
+/// wait ends.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest [`Supervisor::shutdown`] waits for the gateway to stop.
-pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest [`Supervisor::shutdown`] waits for the gateway to stop: the
+/// drain, the listener's close and a margin.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(22);
 
 /// The waits between attempts: the step doubles from [`INITIAL_BACKOFF`] to
 /// [`MAX_BACKOFF`], and each wait is a random point between half the step and
@@ -93,15 +107,23 @@ pub struct Launched {
     pub stop: oneshot::Sender<()>,
     /// Its serving task, which ends when it stops or fails.
     pub task: JoinHandle<Result<(), ClientError>>,
+    /// The requests and detached calls of this run.
+    pub scope: Scope,
 }
 
-/// Aborts the task it holds when dropped, so a gateway never outlives the
+/// A run of the gateway the supervisor holds. Dropped, it aborts the serving
+/// task and cancels what remains in its scope, so a gateway never outlives the
 /// supervisor that started it.
-struct AbortOnDrop(JoinHandle<Result<(), ClientError>>);
+struct Generation {
+    task: JoinHandle<Result<(), ClientError>>,
+    scope: Scope,
+}
 
-impl Drop for AbortOnDrop {
+impl Drop for Generation {
     fn drop(&mut self) {
-        self.0.abort();
+        self.scope.close();
+        self.scope.cancel();
+        self.task.abort();
     }
 }
 
@@ -114,8 +136,8 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// Stop the gateway for good: switch it off, wait (at most
-    /// [`SHUTDOWN_TIMEOUT`]) until its listener is closed, then end the
-    /// supervisor.
+    /// [`SHUTDOWN_TIMEOUT`]) until its calls have ended and its listener is
+    /// closed, then end the supervisor.
     pub async fn shutdown(self) {
         let _ = self.link.set_wanted(false);
         let mut state = self.link.subscribe();
@@ -148,11 +170,17 @@ pub fn serve(
         async move {
             let bound = bind(&dir, Daemon::new(daemon), UpdatePolicy::default(), config).await?;
             let addr = bound.addr()?;
+            let scope = bound.scope();
             let (stop, stopped) = oneshot::channel();
             let task = tokio::spawn(bound.run_until(async move {
                 let _ = stopped.await;
             }));
-            Ok(Launched { addr, stop, task })
+            Ok(Launched {
+                addr,
+                stop,
+                task,
+                scope,
+            })
         }
     })
 }
@@ -238,16 +266,20 @@ enum Served {
     Ended(RetryReason, String),
 }
 
-/// Serve until the gateway ends or is no longer wanted. A gateway told to
-/// stop has [`STOP_TIMEOUT`] to finish and is aborted after that, so its
-/// listener is closed when this returns.
+/// Serve until the gateway ends or is no longer wanted. Either way, when this
+/// returns the generation is gone: its admission is closed, its work has
+/// ended (cancelled after [`DRAIN_TIMEOUT`] if it had not) and its listener is
+/// closed.
 async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> Served {
-    let Launched { stop, task, .. } = launched;
-    let mut task = AbortOnDrop(task);
+    let Launched {
+        stop, task, scope, ..
+    } = launched;
+    let mut generation = Generation { task, scope };
     loop {
         tokio::select! {
-            done = &mut task.0 => {
+            done = &mut generation.task => {
                 let (reason, detail) = ended(done);
+                end_work(&generation.scope, "the gateway ended").await;
                 return Served::Ended(reason, detail);
             }
             changed = wanted.changed() => {
@@ -258,13 +290,30 @@ async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> 
             }
         }
     }
+    generation.scope.close();
     let _ = stop.send(());
-    if timeout(STOP_TIMEOUT, &mut task.0).await.is_err() {
+    if !generation.scope.drain(DRAIN_TIMEOUT).await {
+        end_work(&generation.scope, "the gateway is stopping").await;
+    }
+    if timeout(STOP_TIMEOUT, &mut generation.task).await.is_err() {
         tracing::warn!("the gateway did not stop in time; aborting it");
-        task.0.abort();
-        let _ = (&mut task.0).await;
+        generation.task.abort();
+        let _ = (&mut generation.task).await;
     }
     Served::Switched
+}
+
+/// Close the scope, cancel the work still in it and wait until none is left.
+async fn end_work(scope: &Scope, why: &str) {
+    scope.close();
+    if !scope.is_empty() {
+        tracing::warn!(
+            left = scope.len(),
+            "{why}; cancelling the calls still running"
+        );
+    }
+    scope.cancel();
+    scope.wait().await;
 }
 
 /// Why a serving task finished.

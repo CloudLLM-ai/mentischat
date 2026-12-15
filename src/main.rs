@@ -410,7 +410,7 @@ async fn run_daemon() -> ExitCode {
         None => None,
     };
     #[cfg(feature = "e2e")]
-    let gateway_server = gateway.map(|(config, dir)| {
+    let gateway_server: GatewayServer = gateway.map(|(config, dir)| {
         mentischat::client::gateway::supervisor::serve(
             runtime_config.gateway().clone(),
             dir,
@@ -418,6 +418,8 @@ async fn run_daemon() -> ExitCode {
             config,
         )
     });
+    #[cfg(not(feature = "e2e"))]
+    let gateway_server: GatewayServer = ();
     let shutdown_bus = bus.clone();
 
     tracing::info!(
@@ -532,6 +534,7 @@ async fn run_daemon() -> ExitCode {
         shutdown_bus,
         quit,
         runtime_config.persist_flag(),
+        gateway_server,
     ))
     .await;
     sweeper.abort();
@@ -539,10 +542,6 @@ async fn run_daemon() -> ExitCode {
     if let Some(task) = remote_server {
         task.abort();
         let _ = task.await;
-    }
-    #[cfg(feature = "e2e")]
-    if let Some(supervisor) = gateway_server {
-        supervisor.shutdown().await;
     }
     running.store(false, Ordering::Relaxed);
     if let Some(view) = view {
@@ -686,7 +685,33 @@ async fn flush_stats_forever(bus: Arc<Bus>) {
     }
 }
 
-async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBool>) {
+/// The supervisor of the daemon's HTTP gateway; nothing in a build without
+/// the client.
+#[cfg(feature = "e2e")]
+type GatewayServer = Option<mentischat::client::gateway::supervisor::Supervisor>;
+#[cfg(not(feature = "e2e"))]
+type GatewayServer = ();
+
+/// Stop the gateway: no new calls, the calls in flight finish or are
+/// cancelled, and its listener is closed when this returns.
+async fn stop_gateway(gateway: GatewayServer) {
+    #[cfg(feature = "e2e")]
+    if let Some(supervisor) = gateway {
+        supervisor.shutdown().await;
+    }
+    #[cfg(not(feature = "e2e"))]
+    let () = gateway;
+}
+
+/// Wait for the stop signal, then stop in order: the gateway first, while the
+/// mailbox still answers the calls it is draining, then the mailbox. The
+/// daemon's own listener stops accepting once this returns.
+async fn shutdown_signal(
+    bus: Arc<Bus>,
+    quit: Arc<Notify>,
+    persist: Arc<AtomicBool>,
+    gateway: GatewayServer,
+) {
     use tokio::signal::unix::{signal, SignalKind};
     let terminate = async {
         match signal(SignalKind::terminate()) {
@@ -702,10 +727,12 @@ async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBo
         _ = quit.notified() => {}
     }
     tracing::info!("shutting down");
+    stop_gateway(gateway).await;
     if persist.load(Ordering::Relaxed) {
         bus.close().await;
     } else if let Err(e) = bus.shutdown().await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");
         SHUTDOWN_WIPE_FAILED.store(true, Ordering::SeqCst);
     }
+    tracing::info!("the mailbox is closed");
 }

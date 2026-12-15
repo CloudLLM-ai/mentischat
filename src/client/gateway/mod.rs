@@ -31,6 +31,7 @@ mod instructions;
 mod log;
 mod names;
 pub mod request;
+pub mod scope;
 pub mod supervisor;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -53,6 +54,7 @@ pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
 use self::log::Line;
 use self::names::NameTable;
+use self::scope::Scope;
 use super::handler::{answer_without_session, rpc_error, rpc_result, tools_list, Unbound};
 use super::{ClientError, Daemon, UpdatePolicy};
 use crate::remote::Limiter;
@@ -264,6 +266,8 @@ struct Gateway {
     /// The same limit, counted apart, for requests with no valid token.
     failures: Limiter,
     started: Instant,
+    /// Every request and detached call of this generation.
+    scope: Scope,
 }
 
 /// A gateway bound to its port and not yet serving.
@@ -299,6 +303,7 @@ pub async fn bind(
         limiter: Limiter::new(config.rate_limit),
         failures: Limiter::new(config.rate_limit),
         started: Instant::now(),
+        scope: Scope::new(),
     };
     let bound = BoundGateway {
         gateway: Arc::new(gateway),
@@ -318,6 +323,12 @@ impl BoundGateway {
         self.listener
             .local_addr()
             .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    /// The work of this generation: the supervisor closes it, drains it and
+    /// cancels what remains when the gateway is told to stop.
+    pub fn scope(&self) -> Scope {
+        self.gateway.scope.clone()
     }
 
     /// Serve until the process is told to stop (Ctrl-C or SIGTERM).
@@ -410,9 +421,27 @@ async fn mcp(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // Held until the response is built; a request that arrives once the
+    // generation is stopping is refused before it touches any state.
+    let Some(_admitted) = gateway.scope.admit() else {
+        return stopping();
+    };
     let mut line = Line::default();
-    let response = answer(&gateway, &method, &headers, body, &mut line).await;
+    let response = tokio::select! {
+        biased;
+        () = gateway.scope.cancelled() => stopping(),
+        response = answer(&gateway, &method, &headers, body, &mut line) => response,
+    };
     log::emit(&method, &headers, &line, response.status());
+    response
+}
+
+/// The answer to a request that meets a gateway that is stopping.
+fn stopping() -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 
@@ -551,7 +580,8 @@ async fn call_detached(
     let (reply, answer) = tokio::sync::oneshot::channel();
     let (gateway, tool, args) = (gateway.clone(), tool.to_string(), args.clone());
     let user_agent = user_agent.map(str::to_string);
-    tokio::spawn(async move {
+    let scope = gateway.scope.clone();
+    scope.spawn(async move {
         // Held until the call itself ends, even when its request is gone.
         let _permit = permit;
         let result = gateway.call(&tool, &args, user_agent.as_deref()).await;

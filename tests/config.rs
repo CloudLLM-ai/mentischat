@@ -377,3 +377,13 @@ fn every_variable_has_its_own_description() {
     assert!(EnvKey::AccessTeam.description().contains("Access"));
     assert!(EnvKey::AccessAud.description().contains("Access"));
 }
+
+/// The environment panel and the terminal view take the operator's name from
+/// this default, so it is the daemon's own.
+#[test]
+fn the_operator_default_is_the_daemons() {
+    assert_eq!(
+        EnvKey::Operator.default_display(),
+        mentischat::dashboard::operator::DEFAULT_OPERATOR
+    );
+}

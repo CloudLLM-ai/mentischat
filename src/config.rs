@@ -348,7 +348,7 @@ impl EnvKey {
             Self::Dir => "~/.cloudllm/mentischat",
             Self::Plain => "0 (TUI on TTY)",
             Self::Unsigned => "0",
-            Self::Operator => "Operator",
+            Self::Operator => crate::dashboard::operator::DEFAULT_OPERATOR,
             Self::DashboardPin => "(setup on dashboard)",
             Self::RemoteAddr => "(off)",
             Self::TlsCert => "(unset)",

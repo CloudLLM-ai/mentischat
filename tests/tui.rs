@@ -1708,7 +1708,7 @@ fn non_admin_private_room_shows_view_only_and_clear_error() {
     dash.on_key(KeyCode::Char('t'), KeyModifiers::NONE);
     let after = rendered(&mut dash, 120, 32);
     assert!(
-        after.contains("operator is not an admin of #frostwire") && after.contains("Orion"),
+        after.contains("Operator is not an admin of #frostwire") && after.contains("Orion"),
         "{after}"
     );
     assert!(!after.contains("room_not_found"), "{after}");
@@ -3156,7 +3156,7 @@ fn test_l_leaves_a_joined_room_and_refuses_otherwise() {
     let (mut dash, actions) = join_dash(vec![join_room("lounge", true)], Ok("left #lounge".into()));
     dash.on_key(KeyCode::Char('L'), KeyModifiers::NONE);
     assert!(actions.lock().unwrap().is_empty());
-    assert!(rendered(&mut dash, 140, 32).contains("operator is not a member of #lounge"));
+    assert!(rendered(&mut dash, 140, 32).contains("Operator is not a member of #lounge"));
 
     let (mut dash, actions) = join_dash(sample_rooms(), Ok("left #secret".into()));
     dash.on_key(KeyCode::Down, KeyModifiers::NONE);

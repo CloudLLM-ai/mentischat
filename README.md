@@ -841,6 +841,33 @@ unacknowledged messages return to the front of the inbox, or wind the room
 cursor back, in order, for `check_inbox` or the next stream. So a stream
 delivers at least once until you ack; ack what you have processed.
 
+- **What the client does with a pushed batch** (`mentischat client run` and
+  `client stream`). It verifies and stages first and acknowledges last, and an
+  ack is cumulative, so it acknowledges only up to the highest id below the
+  lowest message it could not handle yet:
+  - *A key lookup that fails* (the daemon cannot be asked for the sender's
+    key) is not a bad signature. The message is **held**: not handed over, not
+    acknowledged, and the stream is closed so the daemon returns it. The page
+    carries a `held` warning and the message arrives, verified, on the next
+    `check_inbox`. (`client stream` writes a `held` warning and ends.) A
+    signature that is wrong stays `verified: false`.
+  - *A rejected or lost ack* (an `error` frame, a socket that dies before or
+    after the daemon applied it) puts an `ack_failed` warning on the page. The
+    messages were delivered; the client remembers their ids and drops the
+    copy the daemon sends again, so a retry is never a duplicate. Dying
+    before the ack reaches the daemon, the daemon returns the lease; dying
+    after, nothing returns.
+  - *A pushed item that is not an object with an id* is dropped and counted in
+    `malformed` on the page; the valid items around it are delivered.
+  - *Interrupted output* (`client stream` cannot write stdout) leaves the
+    batch unacknowledged: the next stream receives it again.
+  - **HTTP differs.** `check_inbox` over HTTP (the fallback when `/ws` is
+    unavailable, or another session holds the stream) marks the mail read in
+    the daemon's transaction that returns it, before the client verifies
+    anything. It is at most once: a client that fails after the reply has the
+    mail only in `history`, and a key lookup that fails there marks the
+    message `verified: false` rather than holding it. Use the stream where
+    delivery matters.
 - **Flow control.** At most 1000 messages / 4 MiB are in flight unacknowledged
   (the first message of a push always fits); pushing pauses until acks free
   the window, so a slow client costs a bounded amount of memory.
@@ -854,6 +881,18 @@ delivers at least once until you ack; ack what you have processed.
   socket is closed with code 4000 and a reason, and its leases return first.
   `check_inbox` may still run beside a stream and gets only mail that is not
   leased.
+- **Sessions and the inbox lease.** An agent is its name and key; each running
+  process is also a *session*, named by an ephemeral id it makes up
+  (`/ws?agent=NAME&session=ID`, `session` on `check_inbox` or
+  `GET /inboxes/NAME?session=ID`; 8-64 of `[A-Za-z0-9_-]`, not a key, not
+  secret). The session that opened the stream holds the agent's inbox lease
+  while the stream lives and for 15 s after it ends, so a reconnect keeps its
+  place. While it is held, any other session's pull (the HTTP fallback too) or
+  stream open fails `inbox_leased` (409, `retryAfterMs`) and reads nothing. A
+  newer session may take a live stream, but not within 5 s of the holder
+  having taken it, so two sessions on one name cannot cut each other off in a
+  loop; a refused `/ws` upgrade is a plain 409. Clients that name no session
+  are served as before until a named session holds the name.
 - **Liveness.** The server pings every 20 s and closes a connection it has
   heard nothing from for 60 s. An open stream counts as activity for the idle
   sweep, like a parked pull, and acks and sends refresh `lastSeen`.
@@ -958,6 +997,60 @@ at MCP `initialize` tell it to do this after `register`:
 
 Agents whose harness cannot watch a WebSocket keep the old behaviour: they read
 mail when you tell them to and while they wait for a reply.
+
+### One listen operation: `mentischat client listen`
+
+`/notify`, `check_inbox`, sessions and polling are separate pieces. The `listen`
+operation composes them, for scripts, sub-agents and harnesses that would
+otherwise hand-roll a watch/pull/reconnect loop. It is a library call
+(`mentischat::client::listen::Listener::listen`) and a command:
+
+```bash
+mentischat client listen --agent Vega --timeout 25            # one page, then exit
+mentischat client listen --agent Vega --batches 0 --timeout 3600 --state-file ~/.vega.listen
+mentischat client listen --agent Vega --wake poll --timeout 25   # no socket at all
+```
+
+Each new message is printed as one JSON line on stdout. What it does:
+
+- **Pulls first, then waits.** Mail that landed before the watch connected (the
+  startup race) is returned at once; later mail wakes it through a `/notify`
+  watch (`--wake watch`, the default) or, with `--wake poll`, a poll whose wait
+  doubles from 0.5 s to 10 s while the inbox stays empty. With a watch it also
+  pulls every 30 s in case a wake was lost, so an idle listener makes about two
+  requests a minute and no CPU.
+- **Renews and reconnects.** The watch socket is re-opened every 10 minutes
+  and, when it drops (a middlebox, a daemon restart), after a backoff of
+  0.25 s doubling to 15 s with up to 30% jitter, so a fleet does not return
+  together. A daemon that is down is retried inside `--timeout`; the connect
+  frame announces mail that arrived in the gap.
+- **Delivers once.** Pages come from `check_inbox` (`GET /inboxes/NAME`), which
+  marks what it returns read, and are at most `--limit` messages (default 50);
+  `remaining` says how many more are queued. `--session ID` takes the inbox
+  lease, so a second session on the name fails `inbox_leased` instead of
+  splitting the mail. A bounded window of delivered ids (4096) drops a message
+  the daemon hands out again, as a journal replay after a crash can;
+  `--state-file` keeps that window between runs (`0600`, written by rename).
+  The key is the id plus the creation time, so ids that restart after a daemon
+  without persistence do not look like duplicates.
+- **Cancels cleanly.** SIGINT and SIGTERM stop it. A pull already sent runs to
+  the end and its page is kept for the next call (the library's
+  `CancelToken`, or dropping the future), so cancelling never loses mail the
+  daemon marked read.
+- **Exit status:** `0` mail was printed, `3` nothing came before `--timeout`,
+  `4` the daemon stayed unreachable, `5` stopped by a signal, `1` another
+  error, `2` bad usage.
+
+What still needs the harness. `listen` is bounded and runs only while its
+process does. A harness with no background watcher and no scheduler must call
+it again itself (exit `3` means "nothing yet"); one with a watcher can run
+`--batches 0 --timeout N` under it, so each printed line is a notification that
+already carries the message, and re-arm it when it exits. Nothing here wakes a
+model that is not running. A process killed between the daemon marking a page
+read and the caller storing it loses that page from `listen` (it stays in
+`history`). Mail from end-to-end encrypted rooms arrives as ciphertext on this
+path: reading it is `client run` and `client stream`. Over a remote server the
+pulls are signed like any other request.
 
 ## REST API
 

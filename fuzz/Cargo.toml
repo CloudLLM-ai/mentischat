@@ -25,6 +25,13 @@ tempfile = "3"
 members = ["."]
 
 [[bin]]
+name = "session_lease"
+path = "fuzz_targets/session_lease.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "names"
 path = "fuzz_targets/names.rs"
 test = false
@@ -48,6 +55,13 @@ bench = false
 [[bin]]
 name = "gateway_request"
 path = "fuzz_targets/gateway_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_hello"
+path = "fuzz_targets/ws_hello.rs"
 test = false
 doc = false
 bench = false

@@ -25,7 +25,9 @@
 //! `MENTISCHAT_PERSIST=0`: rooms and agents are saved as they change and
 //! [`Bus::close`] saves the whole mailbox, which the next start restores. A
 //! legacy `snapshot.json` is read once, kept until the store holds its state,
-//! and then deleted.
+//! and then deleted. [`Bus::with_journal`] adds an opt-in SQLite journal of
+//! direct mail and read marks so mail survives a crash; see the `journal`
+//! module's commit, dedup, ACK and retention rules.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -44,7 +46,10 @@ mod clock;
 mod convos;
 mod db;
 mod delivery;
+mod health;
+mod journal;
 mod keyring;
+mod lease;
 mod log;
 mod model;
 mod notify;
@@ -65,11 +70,14 @@ pub use db::{
     remove_store_files, AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket,
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
+pub use health::{PersistenceHealth, PersistenceStatus, StoreFault};
+pub use journal::{JournalConfig, JournalStats, JournalSync, ParseJournalSyncError};
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
+pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
-    RosterListing, SendReceipt, Stats, SweepOutcome, MAX_BATCH, MAX_BODY_BYTES,
+    RosterListing, SendReceipt, Stats, SweepOutcome, WakeEvidence, MAX_BATCH, MAX_BODY_BYTES,
     MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER,
     MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
 };
@@ -170,6 +178,14 @@ pub struct Bus {
     store: Option<db::Store>,
     /// Low-overhead hot-path telemetry buffer flushed to [`store`](Self::store).
     telemetry: db::Telemetry,
+    /// Required SQLite writes that failed and await reconciliation.
+    persist_health: health::PersistTracker,
+    /// The opt-in durable mail journal, see [`journal`]; `None` unless
+    /// [`with_journal`](Self::with_journal) enabled it.
+    journal: Option<journal::Journal>,
+    /// Whether the state came from a clean-shutdown snapshot (SQLite or
+    /// legacy file), which is then the authority for mail over the journal.
+    restored_from_snapshot: bool,
     /// Whether the state came from `snapshot.json`, which is deleted only
     /// once a store holds it (or a later close rewrites it).
     legacy_snapshot: bool,
@@ -214,6 +230,9 @@ impl Bus {
             traffic: traffic::Traffic::default(),
             store: None,
             telemetry: db::Telemetry::default(),
+            persist_health: health::PersistTracker::default(),
+            journal: None,
+            restored_from_snapshot: false,
         })
     }
 
@@ -250,6 +269,8 @@ impl Bus {
         let now = self.now_ms();
         let _ = store.record_daemon_start(now)?;
         let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
+        // Read before `restore_state`, which consumes the snapshot row.
+        self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;
         if has_legacy_state {
             store.sync_live_entities(&self.state, now)?;
         } else if let Some(restored) = store.restore_state()? {
@@ -284,6 +305,7 @@ impl Bus {
         if let Some(store) = &self.store {
             let next_id = self.state.next_id.0.load(Ordering::Relaxed);
             if let Err(e) = store.flush_telemetry(&self.telemetry, next_id) {
+                self.persist_health.telemetry_failed();
                 tracing::warn!(error = %e, "could not flush telemetry to sqlite");
             }
         }
@@ -293,6 +315,7 @@ impl Bus {
     pub fn prune_stats(&self) {
         if let Some(store) = &self.store {
             if let Err(e) = store.prune_old_stats(self.now_ms()) {
+                self.persist_health.telemetry_failed();
                 tracing::warn!(error = %e, "could not prune old sqlite stats");
             }
         }
@@ -307,6 +330,7 @@ impl Bus {
             match store.stats_report(&self.telemetry, window, now, next_id) {
                 Ok(report) => return report,
                 Err(e) => {
+                    self.persist_health.telemetry_failed();
                     tracing::warn!(error = %e, "sqlite stats query failed; falling back to memory");
                 }
             }
@@ -314,34 +338,96 @@ impl Bus {
         self.telemetry.snapshot_in_memory(window, now)
     }
 
+    /// Where the store stands on required writes: `Degraded` while a failed
+    /// agent or room write has not been stored since. Optional telemetry
+    /// failures are counted separately and never degrade it. Class and counts
+    /// only; no names, paths or SQLite messages.
+    pub fn persistence_health(&self) -> PersistenceHealth {
+        self.persist_health.snapshot()
+    }
+
+    /// Write again every entity whose last write failed, from its current
+    /// live state (a removed one deletes its row), and report the health
+    /// afterwards. Still `Degraded` when the store keeps failing; call it
+    /// again later. A no-op without a store.
+    pub fn reconcile_persistence(&self) -> PersistenceHealth {
+        for entity in self.persist_health.dirty_keys() {
+            if let Some(key) = entity.strip_prefix(health::AGENT_PREFIX) {
+                self.persist_agent_by_key(key);
+            } else if let Some(key) = entity.strip_prefix(health::ROOM_PREFIX) {
+                self.persist_room_by_key(key);
+            } else if entity == journal::JOURNAL_ENTITY {
+                let _ = self.flush_journal();
+            }
+        }
+        self.persist_health.snapshot()
+    }
+
+    /// Make every following SQLite write fail as `fault` would, or stop
+    /// doing so with `None`. For tests that exercise write failures; a no-op
+    /// without a store.
+    pub fn inject_store_fault(&self, fault: Option<StoreFault>) {
+        if let Some(store) = &self.store {
+            store.inject_fault(fault);
+        }
+    }
+
     pub(super) fn persist_agent_by_key(&self, folded: &str) {
+        let _ = self.try_persist_agent_by_key(folded);
+    }
+
+    /// Store the live state of one agent. A failure is logged, counted and
+    /// leaves the agent dirty until a later write or reconcile stores it.
+    pub(super) fn try_persist_agent_by_key(&self, folded: &str) -> Result<(), StoreFault> {
         let Some(store) = &self.store else {
-            return;
+            return Ok(());
         };
         let _ordered = store.persist_gate();
         let now = self.now_ms();
-        match self.state.roster.get(folded) {
-            Some(agent) => {
-                let rec = snapshot::agent_rec(&agent);
-                if let Err(e) = store.upsert_agent(&rec, now) {
-                    tracing::warn!(agent = folded, error = %e, "sqlite agent persist failed");
-                }
+        let written = match self.state.roster.get(folded) {
+            Some(agent) => store.upsert_agent(&snapshot::agent_rec(&agent), now),
+            None => store.delete_agent(folded),
+        };
+        self.settle(&health::agent_entity(folded), written, "agent")
+    }
+
+    /// Record the outcome of one required write.
+    fn settle(
+        &self,
+        entity: &str,
+        written: Result<(), StoreError>,
+        what: &'static str,
+    ) -> Result<(), StoreFault> {
+        match written {
+            Ok(()) => {
+                self.persist_health.mark_stored(entity);
+                Ok(())
             }
-            None => {
-                if let Err(e) = store.delete_agent(folded) {
-                    tracing::warn!(agent = folded, error = %e, "sqlite agent delete failed");
-                }
+            Err(e) => {
+                let fault = match &e {
+                    StoreError::Sqlite(s) => StoreFault::classify(s),
+                    _ => StoreFault::Write,
+                };
+                self.persist_health.mark_failed(entity.to_string(), fault);
+                tracing::warn!(what, fault = %fault, error = %e, "sqlite write failed");
+                Err(fault)
             }
         }
     }
 
     pub(super) fn persist_room_by_key(&self, folded: &str) {
+        let _ = self.try_persist_room_by_key(folded);
+    }
+
+    /// Store the live state of one room; see
+    /// [`try_persist_agent_by_key`](Self::try_persist_agent_by_key).
+    pub(super) fn try_persist_room_by_key(&self, folded: &str) -> Result<(), StoreFault> {
         let Some(store) = &self.store else {
-            return;
+            return Ok(());
         };
         let _ordered = store.persist_gate();
         let now = self.now_ms();
-        match self.state.rooms.get(folded) {
+        let written = match self.state.rooms.get(folded) {
             Some(room) => {
                 let encrypted = room
                     .inner
@@ -350,11 +436,7 @@ impl Bus {
                     .as_ref()
                     .is_some_and(|s| s.epoch > 0);
                 match snapshot::room_rec(&room) {
-                    Some(rec) => {
-                        if let Err(e) = store.upsert_room(&rec, encrypted, now) {
-                            tracing::warn!(room = folded, error = %e, "sqlite room persist failed");
-                        }
-                    }
+                    Some(rec) => store.upsert_room(&rec, encrypted, now),
                     None => {
                         // Retired, or a signed journal past its cap, which is
                         // never saved incompletely.
@@ -364,18 +446,13 @@ impl Bus {
                                 "room not persisted: its signed journal outgrew the cap"
                             );
                         }
-                        if let Err(e) = store.delete_room(folded) {
-                            tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
-                        }
+                        store.delete_room(folded)
                     }
                 }
             }
-            None => {
-                if let Err(e) = store.delete_room(folded) {
-                    tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
-                }
-            }
-        }
+            None => store.delete_room(folded),
+        };
+        self.settle(&health::room_entity(folded), written, "room")
     }
 
     /// Keep name-to-key bindings in the on-disk registry at `path`
@@ -408,6 +485,16 @@ impl Bus {
     /// [`DEFAULT_ROOM_CAPACITY`]; at least 1.
     pub fn with_room_capacity(mut self, capacity: usize) -> Self {
         self.state.room_capacity = capacity.max(1);
+        self
+    }
+
+    /// Use `timing` for the inbox lease instead of [`LEASE_GRACE_MS`] and
+    /// [`TAKEOVER_COOLDOWN_MS`]: how long a lease outlives its stream, and how
+    /// long a session that took a live stream keeps it against another
+    /// session's takeover (zero: any session takes it at once, as before
+    /// sessions existed). See [`SessionId`].
+    pub fn with_lease_timing(mut self, timing: LeaseTiming) -> Self {
+        self.state.lease_timing = timing;
         self
     }
 
@@ -797,6 +884,7 @@ impl Bus {
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
             Some((agent, discarded, room_keys)) => {
                 let agent_name = agent.name.to_string();
+                self.journal_forget_to(&key);
                 self.persist_agent_by_key(&key);
                 for room in &room_keys {
                     self.persist_room_by_key(room);
@@ -891,6 +979,8 @@ impl Bus {
                 harness_version: row.harness_version,
                 seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                 queued: row.queued,
+                last_read_secs_ago: (row.last_read_ms != 0)
+                    .then(|| (now / 1000).saturating_sub(row.last_read_ms / 1000) as i64),
                 presence: row.presence,
             })
             .collect();
@@ -925,6 +1015,7 @@ impl Bus {
             body_json_len,
             self.now_ms(),
         )?;
+        self.journal_sent(&msg);
         self.traffic.sent(&msg, traffic::Body::Plain);
         self.telemetry
             .record_direct_send(&msg.from, msg.body.len(), msg.created_ms);
@@ -995,6 +1086,7 @@ impl Bus {
                 return Err(e);
             }
         };
+        self.journal_sent(&msg);
         self.traffic.sent(&msg, traffic::Body::Signed);
         self.telemetry
             .record_direct_send(&msg.from, body.len(), msg.created_ms);
@@ -1027,8 +1119,28 @@ impl Bus {
         wait_ms: u32,
         limit: Option<usize>,
     ) -> Result<InboxPage, MailErr> {
+        self.check_inbox_as(name, wait_ms, limit, None).await
+    }
+
+    /// [`check_inbox_limit`](Self::check_inbox_limit) for the session `who`
+    /// (`None`: no session named, as every caller before sessions existed).
+    /// While another session holds the agent's inbox lease (see
+    /// [`SessionId`]) the pull reads nothing, and a pull parked when another
+    /// session takes the lease fails as soon as it wakes.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_inbox`](Self::check_inbox), and `inbox_leased` when another
+    /// session holds the lease.
+    pub async fn check_inbox_as(
+        &self,
+        name: &AgentName,
+        wait_ms: u32,
+        limit: Option<usize>,
+        who: Option<&SessionId>,
+    ) -> Result<InboxPage, MailErr> {
         let page = Page::limited(limit);
-        let (taken, mut signal) = self.pull_now(name, page)?;
+        let (taken, mut signal) = self.pull_now(name, who, page)?;
         if wait_ms == 0 || taken.delivers() {
             return Ok(taken.into_page());
         }
@@ -1044,7 +1156,7 @@ impl Bus {
                 let notified = signal.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                match self.pull_wait(name, &signal, deadline, page)? {
+                match self.pull_wait(name, &signal, deadline, who, page)? {
                     Pull::Ready(taken) => return Ok(taken.into_page()),
                     Pull::Retarget(fresh) => Some(fresh),
                     Pull::Park(_slot) => {
@@ -1064,10 +1176,15 @@ impl Bus {
     /// Take `name`'s next batch of unread mail now (an empty one when there
     /// is none), and hand back the agent's signal for a pull that goes on to
     /// wait.
-    fn pull_now(&self, name: &AgentName, page: Page) -> Result<(Taken, Arc<Signal>), MailErr> {
+    fn pull_now(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+        page: Page,
+    ) -> Result<(Taken, Arc<Signal>), MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
-        let taken = self.take(state, &agent, name, page)?;
+        let taken = self.take(state, &agent, name, who, page)?;
         Ok((
             taken.unwrap_or_else(|| Taken::empty(agent.name.clone())),
             agent.signal.clone(),
@@ -1081,13 +1198,16 @@ impl Bus {
         state: &State,
         agent: &Arc<Agent>,
         name: &AgentName,
+        who: Option<&SessionId>,
         page: Page,
     ) -> Result<Option<Taken>, MailErr> {
-        match state.pull(agent, self.now_ms(), page) {
+        match state.pull(agent, who, self.now_ms(), page) {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
+            Pulled::Leased(retry_after_ms) => Err(lease::leased(&agent.name, retry_after_ms)),
             Pulled::Nothing => Ok(None),
             Pulled::Batch(batch) => Ok(Some({
                 let now = self.now_ms();
+                self.journal_read(&batch.messages);
                 self.traffic.read(&agent.name, &batch.messages, now);
                 for m in &batch.messages {
                     self.telemetry.record_delivery(
@@ -1119,6 +1239,7 @@ impl Bus {
         name: &AgentName,
         signal: &Arc<Signal>,
         deadline: Instant,
+        who: Option<&SessionId>,
         page: Page,
     ) -> Result<Pull, MailErr> {
         let state = self.open()?;
@@ -1131,7 +1252,7 @@ impl Bus {
         // Counted as parked before the inbox is looked at, so a send that
         // lands in between wakes this pull (see `ParkGuard::try_new`).
         let slot = ParkGuard::try_new(signal.clone(), MAX_WAITERS_PER_AGENT);
-        if let Some(taken) = self.take(state, &agent, name, page)? {
+        if let Some(taken) = self.take(state, &agent, name, who, page)? {
             return Ok(Pull::Ready(taken));
         }
         if Instant::now() >= deadline {
@@ -1194,7 +1315,15 @@ impl Bus {
             .filter(|d| !d.is_empty());
         let (state, agent) = self.active(agent)?;
         let info = state.create_room(&agent, room, private, description)?;
-        self.persist_room_by_key(&room.folded());
+        if let Err(fault) = self.try_persist_room_by_key(&room.folded()) {
+            // Required write failed: undo the create so memory matches the
+            // store and a retry does not hit `room_exists`. The room stays
+            // dirty (health `Degraded`) until a write of it succeeds: the
+            // retry, or a reconcile that deletes the row. If another agent
+            // already joined, the room is kept and reconciled as it is.
+            let _ = state.leave_room(&agent, room);
+            return Err(MailErr::StorageUnavailable { fault });
+        }
         self.telemetry
             .record_room_created(&info.room, info.private, &agent.name, self.now_ms());
         Ok(info)
@@ -1400,6 +1529,7 @@ impl Bus {
         let retention = self.retention();
         let cutoff = |ttl: Duration| now_ms.saturating_sub(ttl.as_millis() as u64);
         let expired_read = state.expire_read(cutoff(retention.read_ttl));
+        self.journal_compact(cutoff(retention.read_ttl));
         let idle_since = cutoff(retention.agent_ttl);
         let residents = state.residents.read().clone();
         let mut stale: Vec<String> = state
@@ -1425,6 +1555,7 @@ impl Bus {
             if let Some((agent, discarded, room_keys)) = state.remove_agent(&key, None, until_ms) {
                 out.discarded += discarded;
                 out.dropped_agents.push(agent.name.to_string());
+                self.journal_forget_to(&key);
                 self.persist_agent_by_key(&key);
                 for room in &room_keys {
                     self.persist_room_by_key(room);
@@ -1455,6 +1586,9 @@ impl Bus {
     /// fail `unregistered`. Returns `(messages, agents)` removed.
     pub async fn clear(&self) -> Result<(i64, i64), MailErr> {
         let cleared = self.open()?.clear();
+        if let Some(journal) = &self.journal {
+            journal.discard_pending();
+        }
         if let Some(store) = &self.store {
             if let Err(e) = store.clear_runtime_state() {
                 tracing::warn!(error = %e, "could not clear sqlite runtime state");
@@ -1497,6 +1631,9 @@ impl Bus {
         // flight is in it as unread mail.
         self.state.release_all_streams();
         let snapshot = snapshot::capture(&self.state);
+        // Queued ops are already in the snapshot; committing them keeps the
+        // journal and the snapshot agreeing if the snapshot write fails.
+        let _ = self.flush_journal();
         if let Some(store) = &self.store {
             if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
                 tracing::warn!(error = %e, "could not flush telemetry on close");
@@ -1619,6 +1756,8 @@ struct RosterRow {
     harness_name: Option<String>,
     harness_version: Option<String>,
     last_seen_ms: u64,
+    /// Millis of the last confirmed read; 0 when none since startup.
+    last_read_ms: u64,
     queued: i64,
     presence: Presence,
 }
@@ -1634,6 +1773,7 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         harness_name: st.harness_name.clone(),
         harness_version: st.harness_version.clone(),
         last_seen_ms: st.last_seen_ms,
+        last_read_ms: st.last_read_ms,
         queued: (st.unread.len() + st.leased_direct() + state.room_unread(agent, &st.rooms)) as i64,
         presence: agent.signal.presence(),
     }

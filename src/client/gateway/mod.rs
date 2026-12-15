@@ -81,6 +81,10 @@ pub struct GatewayConfig {
     /// The most requests a minute, from all callers together; requests with
     /// no valid Access token have a bucket of the same size to themselves.
     pub rate_limit: u32,
+    /// The most tool calls run at once, waiting ones included; a call past it
+    /// is refused `503`. [`MAX_IN_FLIGHT`] by default. A test can lower it to
+    /// reach the cap without opening dozens of sockets.
+    pub max_in_flight: usize,
     /// Whether the request log names the Access token's email beside the
     /// caller id. Off unless [`crate::GATEWAY_LOG_EMAIL_VAR`] asks for it.
     pub log_email: bool,
@@ -187,6 +191,7 @@ impl GatewayConfig {
             access,
             max_names,
             rate_limit,
+            max_in_flight: MAX_IN_FLIGHT,
             log_email: false,
         })
     }
@@ -271,7 +276,7 @@ struct Gateway {
     policy: UpdatePolicy,
     names: NameTable,
     max_names: usize,
-    /// One permit per tool call in flight, see [`MAX_IN_FLIGHT`].
+    /// One permit per tool call in flight, see [`GatewayConfig::max_in_flight`].
     in_flight: Arc<tokio::sync::Semaphore>,
     access: Access,
     /// Every request is counted against one address: behind a tunnel,
@@ -317,7 +322,7 @@ pub async fn bind(
         policy,
         names: NameTable::new(),
         max_names: config.max_names,
-        in_flight: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(config.max_in_flight)),
         access: Access::new(config.access)?,
         limiter: Limiter::new(config.rate_limit),
         failures: Limiter::new(config.rate_limit),

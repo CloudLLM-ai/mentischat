@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use super::commands::{self, RoomCommand};
 use super::gateway::{self, GatewayConfig, DEFAULT_MAX_NAMES, DEFAULT_RATE_LIMIT, HARNESS};
+use super::listen::{ListenConfig, ListenOutcome, ListenState, Listener, WakeMode};
 use super::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, proxy, stream, Client,
     ClientError, Daemon, Endpoint, Identity, UpdatePolicy,
@@ -44,6 +45,10 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                     [--server https://HOST[:PORT]]
        mentischat client stream [--harness NAME] --agent NAME
                                 [--addr HOST:PORT | --server URL]
+       mentischat client listen [--harness NAME] --agent NAME
+                                [--addr HOST:PORT | --server URL]
+                                [--timeout SECS] [--batches N] [--wake watch|poll]
+                                [--limit N] [--session ID] [--state-file PATH]
        mentischat client whois NAME [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
        mentischat client room COMMAND ROOM [NAME] [--harness NAME] --agent NAME
@@ -91,6 +96,18 @@ stream
       full-duplex newline-delimited JSON chat bridge over /ws: pushes verified
       (and decrypted) messages to stdout immediately and signs JSON sends from
       stdin ({room|to, body, ref?}) over the same persistent socket
+listen
+      wait for mail and print each new message as one JSON line on stdout,
+      then exit: after --batches pages (default 1; 0 keeps going) or when
+      --timeout seconds (default 25) pass. --wake watch (default) is woken by
+      a /notify watch that is renewed and reconnected with jitter; --wake poll
+      polls with a growing backoff, for a harness that cannot keep a socket.
+      A daemon that restarts is retried inside the timeout. --state-file
+      remembers delivered messages across runs, so a message the daemon hands
+      out again is dropped. Exit status: 0 mail was printed, 3 nothing came
+      (idle), 4 the daemon stayed unreachable, 5 stopped by a signal, 1 any
+      other error. Whatever calls it again after an exit 3 is the harness: a
+      process that has exited cannot wake a model
 whois show who holds NAME: key, fingerprint, provider, description. Compare
       the fingerprint with its owner out of band to know you have the right key
 room  run a room command as the agent: members ROOM, invite|kick|ban|unban|
@@ -208,6 +225,18 @@ pub enum Command {
         /// When to refresh the client's key in each secure room.
         update: UpdatePolicy,
     },
+    /// Wait for mail and print it (see [`listen`](super::listen)).
+    Listen {
+        /// The agent acting.
+        agent: String,
+        /// The harness whose folder holds the key, or none for the client
+        /// directory's own.
+        harness: Option<String>,
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// How to listen.
+        options: ListenOptions,
+    },
     /// Adopt an existing seed file as the identity, then print its public key.
     KeyImport {
         /// The agent name.
@@ -220,6 +249,30 @@ pub enum Command {
         /// Refuse unless the seed's public key is this one.
         expected: Option<PublicKey>,
     },
+}
+
+/// What `client listen` was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenOptions {
+    /// Total time to wait, in seconds.
+    pub timeout_secs: u64,
+    /// Stop after this many pages of mail; 0 keeps going until the timeout.
+    pub batches: usize,
+    /// The listener's settings (wake mode, session, page size).
+    pub config: ListenConfig,
+    /// Where delivered message keys are remembered between runs.
+    pub state_file: Option<PathBuf>,
+}
+
+impl Default for ListenOptions {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 25,
+            batches: 1,
+            config: ListenConfig::default(),
+            state_file: None,
+        }
+    }
 }
 
 /// Who a `run` proxy acts as.
@@ -306,6 +359,7 @@ pub fn parse_with(
     let mut access_aud = var(crate::ACCESS_AUD_VAR).filter(|v| !v.is_empty());
     let mut max_names = DEFAULT_MAX_NAMES;
     let mut rate_limit = DEFAULT_RATE_LIMIT;
+    let mut listen = ListenOptions::default();
     let mut it = flags.into_iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -359,6 +413,37 @@ pub fn parse_with(
                     .filter(|n| *n > 0)
                     .ok_or_else(|| err("--rate-limit is not a positive whole number"))?;
             }
+            "--timeout" => {
+                listen.timeout_secs = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| err("--timeout is not a positive number of seconds"))?;
+            }
+            "--batches" => {
+                listen.batches = value
+                    .parse()
+                    .map_err(|_| err("--batches is not a whole number"))?;
+            }
+            "--wake" => {
+                listen.config.wake = value
+                    .parse::<WakeMode>()
+                    .map_err(|_| err("--wake is watch or poll"))?;
+            }
+            "--limit" => {
+                listen.config.limit = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=super::listen::MAX_LIMIT).contains(n))
+                    .ok_or_else(|| err("--limit is not a number from 1 to 256"))?;
+            }
+            "--session" => {
+                crate::bus::SessionId::parse(value).map_err(|_| {
+                    err("--session is not 8-64 letters, digits, underscores or dashes")
+                })?;
+                listen.config.session = Some(value.clone());
+            }
+            "--state-file" => listen.state_file = Some(PathBuf::from(value)),
             "--seed-file" => seed_file = Some(PathBuf::from(value)),
             "--public-key" => {
                 expected = Some(
@@ -436,6 +521,12 @@ pub fn parse_with(
             harness,
             endpoint,
             update,
+        }),
+        (["listen"], Some(agent)) => Ok(Command::Listen {
+            agent,
+            harness,
+            endpoint,
+            options: listen,
         }),
         (["whois", target], Some(agent)) => {
             AgentName::parse(target).map_err(|_| err("NAME is not a valid agent name"))?;
@@ -520,11 +611,141 @@ fn yyyymm() -> String {
 
 /// Run a parsed command; the process exit code.
 pub async fn run(command: Command) -> i32 {
+    if let Command::Listen {
+        agent,
+        harness,
+        endpoint,
+        options,
+    } = command
+    {
+        return match listen_command(&agent, harness, &endpoint, options).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("mentischat client: {e}");
+                1
+            }
+        };
+    }
     match execute(command).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("mentischat client: {e}");
             1
+        }
+    }
+}
+
+/// Exit status of `client listen` when mail was printed.
+pub const EXIT_MAIL: i32 = 0;
+/// Exit status of `client listen` when the time passed with nothing new.
+pub const EXIT_IDLE: i32 = 3;
+/// Exit status of `client listen` when the daemon stayed unreachable.
+pub const EXIT_UNREACHABLE: i32 = 4;
+/// Exit status of `client listen` when a signal stopped it.
+pub const EXIT_CANCELLED: i32 = 5;
+
+/// Read the dedup state a previous run saved; a missing file is an empty state
+/// and a damaged one is an error (silently starting over would let duplicates
+/// through).
+fn load_listen_state(path: &Path) -> Result<ListenState, ClientError> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+            ClientError::Storage(format!(
+                "{} is not a listen state file: {e}",
+                path.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ListenState::default()),
+        Err(e) => Err(ClientError::Storage(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Write `state` to `path` through a `0600` temporary file and a rename, so a
+/// crash leaves the old state or the new one, never half.
+fn save_listen_state(path: &Path, state: &ListenState) -> Result<(), ClientError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let io = |e: std::io::Error| ClientError::Storage(format!("{}: {e}", path.display()));
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let body = serde_json::to_vec(state).map_err(|e| ClientError::Storage(e.to_string()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io)?;
+    file.write_all(&body).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)
+}
+
+/// Cancel `token` on SIGINT or SIGTERM.
+fn cancel_on_signal(token: super::listen::CancelToken) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tokio::spawn(async move {
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        token.cancel();
+    });
+}
+
+/// `client listen`: the exit status (see [`EXIT_MAIL`] and the others).
+async fn listen_command(
+    agent: &str,
+    harness: Option<String>,
+    endpoint: &Endpoint,
+    options: ListenOptions,
+) -> Result<i32, ClientError> {
+    use std::io::Write;
+    let root = default_client_dir()?;
+    let identity = Keys::new(&root, agent, harness).existing()?;
+    let daemon = connect(endpoint, &identity)?;
+    let mut listener = Listener::new(daemon, agent, options.config.clone())?;
+    if let Some(path) = &options.state_file {
+        listener = listener.resume(&load_listen_state(path)?);
+    }
+    let cancel = super::listen::CancelToken::new();
+    cancel_on_signal(cancel.clone());
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(options.timeout_secs);
+    let (mut pages, mut printed) = (0usize, false);
+    loop {
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        match listener.listen(left, &cancel).await? {
+            ListenOutcome::Mail(batch) => {
+                let mut out = std::io::stdout().lock();
+                for message in &batch.messages {
+                    writeln!(out, "{message}")
+                        .map_err(|e| ClientError::Storage(format!("stdout: {e}")))?;
+                }
+                out.flush()
+                    .map_err(|e| ClientError::Storage(format!("stdout: {e}")))?;
+                drop(out);
+                if let Some(path) = &options.state_file {
+                    save_listen_state(path, &listener.state())?;
+                }
+                printed = true;
+                pages += 1;
+                if options.batches != 0 && pages >= options.batches {
+                    return Ok(EXIT_MAIL);
+                }
+            }
+            ListenOutcome::Idle => return Ok(if printed { EXIT_MAIL } else { EXIT_IDLE }),
+            ListenOutcome::Cancelled => return Ok(EXIT_CANCELLED),
+            ListenOutcome::Unreachable { error } => {
+                eprintln!("mentischat client: {error}");
+                return Ok(EXIT_UNREACHABLE);
+            }
         }
     }
 }
@@ -578,6 +799,8 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             println!("{}", daemon.socket_url("/notify", &agent)?);
             Ok(())
         }
+        // Needs its own exit statuses, so `run` handles it before this.
+        Command::Listen { .. } => Err(ClientError::Usage("listen is run through cli::run".into())),
         Command::Stream {
             agent,
             harness,

@@ -203,6 +203,15 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             S::TOO_MANY_REQUESTS,
             vec!["retryAfterMs"],
         ),
+        (
+            E::InboxLeased {
+                agent: s("Vega"),
+                retry_after_ms: 250,
+            },
+            "inbox_leased",
+            S::CONFLICT,
+            vec!["agent", "retryAfterMs"],
+        ),
         (E::NotFound, "not_found", S::NOT_FOUND, vec![]),
         (
             E::MethodNotAllowed,

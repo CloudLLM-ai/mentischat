@@ -28,6 +28,7 @@ use ratatui::{
 
 use crate::bus::{
     OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport, StatsWindow,
+    WakeEvidence,
 };
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 use crate::gateway_link::GatewayState;
@@ -102,6 +103,24 @@ fn listening_cell(p: &Presence) -> Span<'static> {
     } else {
         Span::styled("away", secondary())
     }
+}
+
+/// The WAKE cell: the strongest wake evidence observed (a `/notify` watcher,
+/// a parked pull or only a stream), dim when there is none. Evidence about
+/// open connections, never proof the agent processed anything.
+fn wake_cell(p: &Presence) -> Span<'static> {
+    match p.wake {
+        WakeEvidence::Watcher => Span::styled("watcher", Style::new().fg(Color::Green)),
+        WakeEvidence::Pull => Span::styled("pull", Style::new().fg(Color::Green)),
+        WakeEvidence::Stream => Span::styled("stream", Style::new().fg(Color::Cyan)),
+        WakeEvidence::None => Span::styled("—", secondary()),
+    }
+}
+
+/// The READ cell: how long ago the agent last took mail (a confirmed read),
+/// or a dash if it has not since the daemon started.
+fn read_cell(last_read_secs_ago: Option<i64>) -> Span<'static> {
+    last_read_secs_ago.map_or_else(|| Span::styled("—", secondary()), |s| Span::raw(ago(s)))
 }
 
 fn ago(secs: i64) -> String {
@@ -1923,6 +1942,7 @@ impl Dashboard {
         }
         // One row of the inner area is the header.
         let visible = block.inner(area).height.saturating_sub(1) as usize;
+        let wide = area.width >= 135;
         let rows = self.overview.agents.iter().map(|a| {
             let queued = if a.queued > 0 {
                 Span::styled(a.queued.to_string(), Style::new().fg(Color::Yellow))
@@ -1934,51 +1954,66 @@ impl Dashboard {
             };
             let harness = format_name_version(&a.harness_name, &a.harness_version);
             let model = format_name_version(&a.model_name, &a.model_version);
-            Row::new([
+            // WAKE and READ only where there is room: a narrow terminal keeps
+            // the columns it always had.
+            let mut cells = vec![
                 Cell::from(plain(&a.name)),
                 Cell::from(or_dash(a.provider.as_deref())),
                 Cell::from(or_dash(harness.as_deref())),
                 Cell::from(or_dash(model.as_deref())),
                 Cell::from(ago(a.seen_secs_ago)),
                 Cell::from(listening_cell(&a.presence)),
-                Cell::from(queued),
-                Cell::from(or_dash(a.description.as_deref())),
-            ])
+            ];
+            if wide {
+                cells.push(Cell::from(wake_cell(&a.presence)));
+            }
+            cells.push(Cell::from(queued));
+            if wide {
+                cells.push(Cell::from(read_cell(a.last_read_secs_ago)));
+            }
+            cells.push(Cell::from(or_dash(a.description.as_deref())));
+            Row::new(cells)
         });
-        let header = Row::new([
+        let mut names = vec![
             "NAME",
             "PROVIDER",
             "HARNESS",
             "MODEL",
             "LAST SEEN",
             "LISTEN",
-            "QUEUED",
-            "DESCRIPTION",
-        ])
-        .style(bold(Color::Yellow));
-        let widths = if area.width >= 135 {
-            [
+        ];
+        let mut widths = if wide {
+            vec![
                 Constraint::Length(18),
                 Constraint::Length(15),
                 Constraint::Length(22),
                 Constraint::Length(24),
                 Constraint::Length(10),
                 Constraint::Length(8),
-                Constraint::Length(7),
-                Constraint::Fill(1),
             ]
         } else {
-            [
+            vec![
                 Constraint::Length(13),
                 Constraint::Length(12),
                 Constraint::Length(12),
                 Constraint::Length(10),
                 Constraint::Length(9),
                 Constraint::Length(6),
-                Constraint::Length(6),
-                Constraint::Fill(1),
             ]
         };
+        if wide {
+            names.push("WAKE");
+            widths.push(Constraint::Length(8));
+        }
+        names.push("QUEUED");
+        widths.push(Constraint::Length(if wide { 7 } else { 6 }));
+        if wide {
+            names.push("READ");
+            widths.push(Constraint::Length(9));
+        }
+        names.push("DESCRIPTION");
+        widths.push(Constraint::Fill(1));
+        let header = Row::new(names).style(bold(Color::Yellow));
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)

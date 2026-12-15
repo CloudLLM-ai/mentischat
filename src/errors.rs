@@ -245,12 +245,31 @@ pub enum MailboxError {
         /// Milliseconds until a request can succeed.
         retry_after_ms: u64,
     },
+    /// Another session holds the agent's inbox lease (see
+    /// [`crate::bus::SessionId`]): its stream is open, or ended too recently
+    /// for the lease to lapse. This session may not read the agent's mail or
+    /// take its stream yet.
+    InboxLeased {
+        /// The agent whose inbox is leased.
+        agent: String,
+        /// Milliseconds until trying again can succeed (a hint: the holder
+        /// can renew).
+        retry_after_ms: u64,
+    },
     /// REST path that is not a known route.
     NotFound,
     /// Known REST path, HTTP method it does not serve.
     MethodNotAllowed,
     /// Waiter aborted because the process is closing.
     ShuttingDown,
+    /// A required write to the durable store failed (busy, disk full or
+    /// another I/O error). The change did not happen and was rolled back, so
+    /// the request is safe to retry once the store recovers. Carries the
+    /// failure class only: never a name, path or SQLite message.
+    StorageUnavailable {
+        /// Class of the failed write.
+        fault: crate::bus::StoreFault,
+    },
 }
 
 impl MailboxError {
@@ -292,9 +311,11 @@ impl MailboxError {
             Self::StaleEpoch { .. } => "stale_epoch",
             Self::NoKeyPackage { .. } => "no_key_package",
             Self::RateLimited { .. } => "rate_limited",
+            Self::InboxLeased { .. } => "inbox_leased",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::ShuttingDown => "shutting_down",
+            Self::StorageUnavailable { .. } => "storage_unavailable",
         }
     }
 
@@ -337,9 +358,10 @@ impl MailboxError {
             | Self::KeyInUse { .. }
             | Self::StaleCounter { .. }
             | Self::StaleEpoch { .. }
+            | Self::InboxLeased { .. }
             | Self::NameTaken { .. } => StatusCode::CONFLICT,
             Self::StorageFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
-            Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ShuttingDown | Self::StorageUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         }
     }
@@ -401,6 +423,10 @@ impl MailboxError {
             Self::RateLimited { retry_after_ms } => {
                 json!({ "error": self.code(), "retryAfterMs": retry_after_ms })
             }
+            Self::InboxLeased {
+                agent,
+                retry_after_ms,
+            } => json!({ "error": self.code(), "agent": agent, "retryAfterMs": retry_after_ms }),
             Self::NoKeyPackage { agent } => json!({ "error": self.code(), "agent": agent }),
             Self::StaleEpoch { room, epoch } => {
                 json!({ "error": self.code(), "room": room, "epoch": epoch })
@@ -431,6 +457,9 @@ impl MailboxError {
             }
             Self::NotFound | Self::MethodNotAllowed => json!({ "error": self.code() }),
             Self::ShuttingDown => json!({ "error": self.code() }),
+            Self::StorageUnavailable { fault } => {
+                json!({ "error": self.code(), "reason": fault.as_str() })
+            }
         }
     }
 

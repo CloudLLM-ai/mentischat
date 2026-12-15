@@ -7,13 +7,15 @@
 //! session between requests.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::commands::{self, Parsed, RoomCommand};
-use super::stream::{ClientStream, StreamKeyCache};
+use super::refresh::RefreshPlan;
+use super::stream::{contiguous_ack, msg_id, ClientStream, SeenIds, StreamKeyCache};
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
+use crate::bus::SessionId;
 use crate::names::{AgentName, RoomName};
 use crate::signed::Envelope;
 
@@ -62,6 +64,11 @@ pub(super) struct Bound {
     stream: Option<ClientStream>,
     /// Cached room/agent public keys for zero-HTTP signature verification.
     keys: StreamKeyCache,
+    /// Ids pulled off the stream and handed over but not acknowledged yet (the
+    /// ack failed), so the copy the daemon sends again is dropped.
+    seen: SeenIds,
+    /// Which secure rooms the next pull refreshes (see [`RefreshPlan`]).
+    refresh: RefreshPlan,
     /// A `check_inbox` page whose caller hung up before it arrived; the next
     /// `check_inbox` as this agent returns its messages first.
     parked: Option<Value>,
@@ -69,18 +76,28 @@ pub(super) struct Bound {
     /// proxy does not open a new one, so it does not cut the other session's
     /// stream in turn (see [`name_shared`]).
     yielded_until: Option<std::time::Instant>,
+    /// This process's ephemeral session id: the daemon fences the agent's
+    /// inbox by it, so a session that lost the stream cannot drain the
+    /// mail of the one that has it. `None` only if the system's random
+    /// source failed, which leaves this session unfenced as before.
+    session: Option<SessionId>,
 }
 
 /// How long a proxy whose stream another session took leaves that stream
 /// alone before it tries again.
 const YIELD_TO_OTHER_SESSION: Duration = Duration::from_secs(60);
 
-/// What a proxy tells its agent when another session is using its name: two
-/// sessions on one name cut each other's stream and share one inbox, so
-/// whichever reads first takes the mail meant for the other.
+/// The shortest a proxy backs off after the daemon refuses its stream, so a
+/// refused session cannot retry in a tight loop.
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+
+/// What a proxy tells its agent when another session is using its name: the
+/// other session holds the name's inbox lease, so this one reads nothing (the
+/// daemon refuses it with `inbox_leased`) rather than taking the mail meant
+/// for the other.
 fn name_shared_message(agent: &str) -> String {
     format!(
-        "name_shared: another session is using the name {agent}: it took this session's stream, so mail for {agent} goes to whichever session reads first. Register under your own name (one session, one name); this session reads over HTTP and leaves the other's stream alone for a minute"
+        "name_shared: another session is using the name {agent} and holds its inbox, so mail for {agent} goes to that session and this one reads nothing (inbox_leased). Register under your own name (one session, one name); this session leaves the other's stream alone and tries again later"
     )
 }
 
@@ -107,9 +124,34 @@ impl Bound {
     async fn ensure_stream_connected(&mut self) -> Result<(), ClientError> {
         let alive = self.stream.as_ref().is_some_and(ClientStream::is_alive);
         if !alive {
-            self.stream = Some(ClientStream::connect(&self.daemon, self.client.agent()).await?);
+            let session = self.session.as_ref().map(SessionId::as_str);
+            let connected =
+                ClientStream::connect_as(&self.daemon, self.client.agent(), session).await;
+            match connected {
+                Ok(stream) => self.stream = Some(stream),
+                Err(ClientError::Daemon { code, body, .. }) if code == "inbox_leased" => {
+                    // Another session holds the name: back off for as long
+                    // as the daemon says (within bounds) instead of retrying
+                    // on every call.
+                    let hint = Duration::from_millis(body["retryAfterMs"].as_u64().unwrap_or(0));
+                    let wait = hint.clamp(MIN_BACKOFF, YIELD_TO_OTHER_SESSION);
+                    self.yielded_until = Some(std::time::Instant::now() + wait);
+                    return Err(name_shared(self.client.agent()));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
+    }
+
+    /// The `check_inbox` arguments for this session: `args` plus its session
+    /// id, so a pull over HTTP is fenced like the stream.
+    fn with_session(&self, args: &Value) -> Value {
+        let mut args = args.clone();
+        if let (Some(session), Some(map)) = (&self.session, args.as_object_mut()) {
+            map.insert("session".into(), json!(session.as_str()));
+        }
+        args
     }
 
     /// Best-effort eager `/ws` connect right after registering so the daemon
@@ -118,9 +160,7 @@ impl Bound {
         if self.stream.as_ref().is_some_and(ClientStream::is_alive) {
             return;
         }
-        if let Ok(s) = ClientStream::connect(&self.daemon, self.client.agent()).await {
-            self.stream = Some(s);
-        }
+        let _ = self.ensure_stream_connected().await;
     }
 }
 
@@ -175,8 +215,11 @@ impl Session {
             claim: None,
             stream: None,
             keys: StreamKeyCache::default(),
+            seen: SeenIds::default(),
+            refresh: RefreshPlan::default(),
             parked: None,
             yielded_until: None,
+            session: SessionId::generate().ok(),
         }))
     }
 
@@ -354,8 +397,11 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         claim,
         stream: None,
         keys: StreamKeyCache::default(),
+        seen: SeenIds::default(),
+        refresh: RefreshPlan::default(),
         parked: None,
         yielded_until: None,
+        session: SessionId::generate().ok(),
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
@@ -1031,20 +1077,28 @@ async fn join(client: &mut Client, room: &str) -> Result<Value, ClientError> {
 /// Returns a warning for the harness when the daemon showed an older room than
 /// this client has already seen (see [`ClientError::RolledBack`]); the room is
 /// then not used until the user accepts it.
-async fn refresh_room(client: &mut Client, policy: &UpdatePolicy, room: &str) -> Option<String> {
+///
+/// The flag says whether the room was synced: when it is not, the wake-up for
+/// that room's mail is not yet backed by what it announces, so a stream pull
+/// does not acknowledge it.
+async fn refresh_room(
+    client: &mut Client,
+    policy: &UpdatePolicy,
+    room: &str,
+) -> (Option<String>, bool) {
     match client.sync(room).await {
         Ok(_) => {}
         Err(ClientError::Behind { .. }) => {
             recover(client, room).await;
-            return None;
+            return (None, false);
         }
         Err(e @ ClientError::RolledBack { .. }) => {
             tracing::warn!(room = %room, error = %e, "secure room rolled back");
-            return Some(e.to_string());
+            return (Some(e.to_string()), false);
         }
         Err(e) => {
             tracing::warn!(room = %room, error = %e, "secure room sync failed");
-            return None;
+            return (None, false);
         }
     }
     if let Err(e) = client.prune(room).await {
@@ -1053,7 +1107,7 @@ async fn refresh_room(client: &mut Client, policy: &UpdatePolicy, room: &str) ->
     if let Err(e) = client.maybe_self_update(room, policy).await {
         tracing::warn!(room = %room, error = %e, "self-update failed");
     }
-    None
+    (None, true)
 }
 
 /// A client that fell behind: join from a Welcome if an admin has left one,
@@ -1128,7 +1182,11 @@ async fn pull_from_stream(
         bound.yielded_until = Some(std::time::Instant::now() + YIELD_TO_OTHER_SESSION);
         return Err(name_shared(bound.client.agent()));
     }
+    let opened = bound.stream.is_none();
     bound.ensure_stream_connected().await?;
+    if opened {
+        bound.refresh.reconnected();
+    }
     let batch = {
         let stream = bound
             .stream
@@ -1147,6 +1205,7 @@ async fn pull_from_stream(
                 // Reconnect once if the daemon restarted.
                 bound.stream = None;
                 bound.ensure_stream_connected().await?;
+                bound.refresh.reconnected();
                 let stream = bound
                     .stream
                     .as_mut()
@@ -1156,32 +1215,83 @@ async fn pull_from_stream(
             Err(other) => return Err(other),
         }
     };
-    if let Some(up_to) = batch.max_id {
-        if let Some(stream) = bound.stream.as_mut() {
-            let _ = stream.ack_confirmed(up_to).await;
+    // Verify and stage everything first; the ack comes last (see below).
+    let all_ids: Vec<u64> = batch.messages.iter().filter_map(msg_id).collect();
+    let secure = bound.client.secure_rooms();
+    let mut plain = Vec::with_capacity(batch.messages.len());
+    let mut stubs: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for m in batch.messages {
+        // A copy of mail handed over before whose ack did not land.
+        if msg_id(&m).is_some_and(|id| bound.seen.contains(id)) {
+            continue;
+        }
+        match m["room"].as_str().map(str::to_ascii_lowercase) {
+            Some(room) if secure.contains(&room) => {
+                stubs.entry(room).or_default().extend(msg_id(&m))
+            }
+            _ => plain.push(m),
         }
     }
-    let secure = bound.client.secure_rooms();
-    let plain: Vec<Value> = batch
-        .messages
-        .into_iter()
-        .filter(|m| {
-            m["room"]
-                .as_str()
-                .is_none_or(|r| !secure.contains(&r.to_ascii_lowercase()))
-        })
-        .collect();
-    let plain = bound.keys.unwrap_signed(&bound.client, plain).await;
-    let mut messages = answer_readd_requests(&mut bound.client, plain).await;
+    let staged = bound.keys.stage(&bound.client, plain).await;
+    let (mut held, malformed) = (staged.held, staged.malformed);
+    let mut messages = answer_readd_requests(&mut bound.client, staged.ready).await;
     let mut warnings = Vec::new();
+    for room in stubs.keys() {
+        bound.refresh.hint(room);
+    }
+    if batch.skipped > 0 {
+        // Dropped mail may have been for any secure room.
+        bound.refresh.hint_all(&secure);
+    }
+    for room in bound.refresh.due(&secure, Instant::now()) {
+        let (warning, synced) = refresh_room(&mut bound.client, policy, &room).await;
+        bound.refresh.done(&room, synced, Instant::now());
+        warnings.extend(warning);
+        if !synced {
+            held.extend(stubs.remove(&room).unwrap_or_default());
+        }
+    }
     for room in &secure {
-        warnings.extend(refresh_room(&mut bound.client, policy, room).await);
         match bound.client.take_unread(room) {
             Ok(fresh) => messages.extend(fresh.iter().map(message_json)),
             Err(e) => tracing::warn!(room = %room, error = %e, "reading secure room failed"),
         }
     }
     messages.sort_by_key(|m| m["id"].as_str().and_then(|s| s.parse::<u64>().ok()));
+    // Acknowledge last, and only up to the first message not handled: an ack
+    // is cumulative, so one past a held message would drop it. Everything
+    // handed over is remembered until its ack lands, so a failed ack costs a
+    // repeat that is dropped, not a duplicate.
+    for id in messages.iter().filter_map(msg_id) {
+        bound.seen.insert(id);
+    }
+    let ack_failure = match (contiguous_ack(&all_ids, &held), bound.stream.as_mut()) {
+        (Some(up_to), Some(stream)) => match stream.ack_confirmed(up_to).await {
+            Ok(()) => {
+                bound.seen.acknowledged(up_to);
+                None
+            }
+            Err(e) => Some(e),
+        },
+        _ => None,
+    };
+    if let Some(e) = &ack_failure {
+        tracing::warn!(agent = %bound.client.agent(), error = %e, "ack failed; mail delivered, repeat will be dropped");
+        warnings.push(format!(
+            "ack_failed: {e}; these messages are delivered here and the daemon will send them again, which this client drops"
+        ));
+    }
+    if !held.is_empty() {
+        warnings.push(format!(
+            "held: {} message(s) could not be verified because their sender's key could not be read; they are retried on the next check_inbox",
+            held.len()
+        ));
+    }
+    if ack_failure.is_some() || !held.is_empty() {
+        // Ending the stream returns what it had leased: the held mail comes
+        // again on the next one.
+        bound.stream = None;
+    }
     let mut page = json!({
         "agent": bound.client.agent(),
         "messages": messages,
@@ -1189,6 +1299,9 @@ async fn pull_from_stream(
     });
     if batch.skipped > 0 {
         page["skipped"] = json!(batch.skipped);
+    }
+    if malformed > 0 {
+        page["malformed"] = json!(malformed);
     }
     if !warnings.is_empty() {
         page["warnings"] = json!(warnings);
@@ -1201,12 +1314,29 @@ async fn pull_from_stream(
 /// back to forwarding if called for a different agent name or invalid args.
 async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> Value {
     if !is_own_name(&bound.client, args) {
-        return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+        return check_inbox_http(
+            &mut bound.client,
+            &mut bound.refresh,
+            bound.daemon.clone(),
+            policy,
+            args,
+        )
+        .await;
     }
+    // From here every HTTP read names this session, so the daemon refuses it
+    // while another session holds the name's inbox.
+    let args = &bound.with_session(args);
     let wait_ms = match parse_wait_ms(args) {
         Ok(ms) => ms,
         Err(_) => {
-            return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+            return check_inbox_http(
+                &mut bound.client,
+                &mut bound.refresh,
+                bound.daemon.clone(),
+                policy,
+                args,
+            )
+            .await;
         }
     };
     let limit = match args.get("limit") {
@@ -1214,8 +1344,14 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
         Some(v) => match crate::tools::uint(v).and_then(|n| usize::try_from(n).ok()) {
             Some(n) if (1..=256).contains(&n) => n,
             _ => {
-                return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args)
-                    .await;
+                return check_inbox_http(
+                    &mut bound.client,
+                    &mut bound.refresh,
+                    bound.daemon.clone(),
+                    policy,
+                    args,
+                )
+                .await;
             }
         },
     };
@@ -1245,13 +1381,26 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
         {
             // The mail still comes, over HTTP (which takes no stream from
             // anyone), with the reason this session has no stream of its own.
-            let page =
-                check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
+            let page = check_inbox_http(
+                &mut bound.client,
+                &mut bound.refresh,
+                bound.daemon.clone(),
+                policy,
+                args,
+            )
+            .await;
             with_warning(page, &name_shared_message(bound.client.agent()))
         }
         Err(ClientError::Daemon { .. } | ClientError::Transport(_)) => {
             bound.stream = None;
-            check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await
+            check_inbox_http(
+                &mut bound.client,
+                &mut bound.refresh,
+                bound.daemon.clone(),
+                policy,
+                args,
+            )
+            .await
         }
         Err(e) => failure(&e),
     }
@@ -1289,6 +1438,7 @@ fn join_pages(earlier: Value, later: Value) -> Value {
 /// before registration).
 async fn check_inbox_http(
     client: &mut Client,
+    plan: &mut RefreshPlan,
     daemon: Daemon,
     policy: &UpdatePolicy,
     args: &Value,
@@ -1315,8 +1465,23 @@ async fn check_inbox_http(
     let plain = unwrap_signed(client, plain).await;
     let mut messages = answer_readd_requests(client, plain).await;
     let mut warnings = Vec::new();
+    let hinted: Vec<String> = page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["room"].as_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|r| secure.contains(r))
+        .collect();
+    for room in &hinted {
+        plan.hint(room);
+    }
+    for room in plan.due(&secure, Instant::now()) {
+        let (warning, synced) = refresh_room(client, policy, &room).await;
+        plan.done(&room, synced, Instant::now());
+        warnings.extend(warning);
+    }
     for room in &secure {
-        warnings.extend(refresh_room(client, policy, room).await);
         match client.take_unread(room) {
             Ok(fresh) => messages.extend(fresh.iter().map(message_json)),
             Err(e) => tracing::warn!(room = %room, error = %e, "reading secure room failed"),

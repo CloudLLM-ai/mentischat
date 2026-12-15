@@ -183,8 +183,10 @@ async fn send_batch(State(bus): State<Ctx>, body: Result<Json<Value>, JsonReject
     Ok(Json(Value::Array(results)))
 }
 
-/// `GET /inboxes/{agent}?wait_ms=&limit=` — same as check_inbox: returned messages
-/// are marked read.
+/// `GET /inboxes/{agent}?wait_ms=&limit=&session=` — same as check_inbox:
+/// returned messages are marked read. `session` names this running session
+/// (see [`crate::bus::SessionId`]); another session holding the inbox lease
+/// makes the call fail `inbox_leased`.
 async fn pull(
     State(bus): State<Ctx>,
     path: Result<Path<String>, PathRejection>,
@@ -192,7 +194,7 @@ async fn pull(
 ) -> Result<Response, MailboxError> {
     let agent = path_agent(path)?;
     let Query(q) = query.map_err(|_| MailboxError::InvalidWait)?;
-    let mut params = query_params(&q, &["wait_ms", "limit"]);
+    let mut params = query_params(&q, &["wait_ms", "limit", "session"]);
     params["agent"] = json!(agent);
     Ok(no_store_response(
         crate::tools::check_inbox(&bus, &params).await?,
@@ -402,18 +404,24 @@ async fn signed_room(
     ))
 }
 
-/// `GET /health` — `{ ok, agents, pending, read }`, counts only, and on the
-/// loopback listener of a daemon, `gateway`: the HTTP gateway's state (see
+/// `GET /health` — `{ ok, agents, pending, read, ready, persistence }`;
+/// counts and a failure class only. `ok` keeps meaning the daemon answers;
+/// `ready` is false while a required SQLite write is waiting to be
+/// reconciled. On the loopback listener of a daemon it adds `gateway`: the
+/// HTTP gateway's state (see
 /// [`GatewayState::to_json`](crate::gateway_link::GatewayState::to_json)). The
 /// remote listener and a router built without a runtime configuration carry
 /// no `gateway` field.
 async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLink>>>) -> Reply {
     let stats = bus.stats().await?;
+    let persistence = bus.persistence_health();
     let mut body = json!({
         "ok": true,
         "agents": stats.agents,
         "pending": stats.unread,
         "read": stats.read,
+        "ready": persistence.status == crate::bus::PersistenceStatus::Healthy,
+        "persistence": persistence,
     });
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());

@@ -42,6 +42,10 @@ pub struct OperatorAgent {
     pub fingerprint: Option<String>,
     /// How many rooms it is in.
     pub rooms: usize,
+    /// UTC RFC 3339 time it last took mail (a pull that returned messages or
+    /// a stream acknowledgement); `None` before that since the daemon
+    /// started. Operator-only: the roster and `whois` never carry it.
+    pub last_read: Option<String>,
     /// What is attending to its mail right now.
     pub presence: super::Presence,
 }
@@ -158,6 +162,7 @@ impl Bus {
                     queued: row.queued,
                     fingerprint: st.key.map(|k| k.fingerprint()),
                     rooms: st.rooms.len(),
+                    last_read: (row.last_read_ms != 0).then(|| rfc3339_ms(row.last_read_ms)),
                     presence: row.presence,
                 }
             })

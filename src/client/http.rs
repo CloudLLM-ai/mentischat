@@ -204,7 +204,49 @@ impl Daemon {
     ///
     /// [`ClientError::Usage`] when this daemon is remote but not signing.
     pub fn socket_url(&self, path: &str, agent: &str) -> Result<String, ClientError> {
-        let target = format!("{path}?agent={}", query_escape(agent));
+        self.socket_url_as(path, agent, None)
+    }
+
+    /// [`socket_url`](Self::socket_url) naming the session (see
+    /// [`SessionId`](crate::bus::SessionId)) that opens the socket; it is part
+    /// of the signed query on a remote daemon.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Usage`] when this daemon is remote but not signing.
+    pub fn socket_url_as(
+        &self,
+        path: &str,
+        agent: &str,
+        session: Option<&str>,
+    ) -> Result<String, ClientError> {
+        self.socket_url_with(path, agent, session, None)
+    }
+
+    /// [`socket_url_as`](Self::socket_url_as) that also asks the daemon for a
+    /// `hello` frame naming which of `caps` (comma-separated capability
+    /// names, see [`crate::ws`]) it has. `caps` is part of the signed query on
+    /// a remote daemon; a daemon that predates it ignores it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Usage`] when this daemon is remote but not signing.
+    pub fn socket_url_with(
+        &self,
+        path: &str,
+        agent: &str,
+        session: Option<&str>,
+        caps: Option<&str>,
+    ) -> Result<String, ClientError> {
+        let mut target = format!("{path}?agent={}", query_escape(agent));
+        if let Some(session) = session {
+            target.push_str("&session=");
+            target.push_str(&query_escape(session));
+        }
+        if let Some(caps) = caps {
+            target.push_str("&caps=");
+            target.push_str(&query_escape(caps));
+        }
         match (&self.kind, &self.signer) {
             (Kind::Local(addr), _) => Ok(format!("ws://{addr}{target}")),
             (Kind::Remote(r), Some(signer)) => {

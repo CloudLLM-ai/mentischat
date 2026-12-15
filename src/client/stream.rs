@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
@@ -30,8 +30,22 @@ use crate::signed::Envelope;
 /// Maximum time to wait for a single send receipt over an open `/ws` socket.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long [`ClientStream::ack_confirmed`] waits for the daemon's `acked`
-/// reply before it treats the daemon as one that does not send them.
+/// reply. For a daemon that announced receipts a timeout is an unknown
+/// outcome ([`ClientError::AckUnconfirmed`]); for one that said nothing it
+/// is read as "this daemon predates `acked`" for a while.
 const ACK_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many acks go out plain, without waiting, after a daemon that said
+/// nothing about capabilities did not answer a waited-on one. Then the next
+/// ack waits again, so a daemon that was only slow earns its receipts back.
+pub const LEGACY_ACK_BURST: u32 = 16;
+/// The capabilities this client asks the daemon to announce (`/ws?caps=`).
+const WANTED_CAPS: &str = crate::ws::CAP_ACK_RECEIPTS;
+
+/// What a stream has learned about ack receipts: nothing yet (an older
+/// daemon never says), or what the daemon's `hello` announced.
+const CAPS_UNKNOWN: u8 = 0;
+const CAPS_ACK_RECEIPTS: u8 = 1;
+const CAPS_NO_ACK_RECEIPTS: u8 = 2;
 /// Micro-grace when draining an empty stream with `wait_ms == 0`, so a push
 /// already in flight across loopback (including under loaded CI) arrives
 /// before we report an empty inbox.
@@ -61,7 +75,7 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 const REPLACED_CLOSE_CODE: u16 = 4000;
 
 /// Either a plain TCP socket (`ws://`) or a TLS-wrapped socket (`wss://`).
-enum Transport {
+pub(crate) enum Transport {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
@@ -131,24 +145,156 @@ pub struct PulledBatch {
     pub max_id: Option<u64>,
 }
 
-/// A live, full-duplex `/ws?agent=NAME` connection with background pumping.
-///
-/// The background task continuously reads pushed mail and routes send receipts
-/// by `ref` while keeping WebSocket pings answered, so callers never lose
-/// frames or stall on polling.
-pub struct ClientStream {
-    outbound: mpsc::UnboundedSender<String>,
-    incoming: mpsc::UnboundedReceiver<StreamEvent>,
-    inflight: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
-    alive: Arc<AtomicBool>,
+/// Most pushed messages a stream holds locally, in its event queue and its
+/// pop queue together. The daemon leases at most
+/// [`MAX_STREAM_IN_FLIGHT`](crate::bus::MAX_STREAM_IN_FLIGHT) unacknowledged
+/// messages per stream, so a well-behaved daemon stays under half of this; a
+/// stream that goes over it is closed with `client_overloaded`.
+pub const MAX_QUEUED_MESSAGES: usize = 2 * crate::bus::MAX_STREAM_IN_FLIGHT;
+
+/// Most pushed frame bytes a stream holds locally: twice the daemon's lease
+/// window ([`MAX_STREAM_BYTES`](crate::bus::MAX_STREAM_BYTES)).
+pub const MAX_QUEUED_BYTES: usize = 2 * crate::bus::MAX_STREAM_BYTES;
+
+/// Most pushed events (one `messages` or `skipped` frame each) waiting in the
+/// event queue.
+pub const MAX_QUEUED_EVENTS: usize = 1024;
+
+/// Most request frames waiting to be written to the socket.
+pub const MAX_OUTBOUND_FRAMES: usize = 256;
+
+/// Most bytes of request frames waiting to be written, and the largest single
+/// request frame: a request over it is refused at once.
+pub const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most requests waiting for a reply at once; one more is refused as
+/// overloaded.
+pub const MAX_OUTSTANDING_REQUESTS: usize = 64;
+
+/// Control frames (pongs, confirmed acks, close) that may wait for the
+/// writer. They have a lane of their own, so data never queues in front of
+/// them.
+const CONTROL_LANE: usize = 64;
+
+/// One pushed event with what it holds against the queue bounds.
+struct Queued {
+    event: StreamEvent,
+    msgs: usize,
+    bytes: usize,
+}
+
+/// A pushed message waiting to be popped, with the bytes it is charged.
+struct Held {
+    msg: Value,
+    bytes: usize,
+}
+
+/// State shared by a [`ClientStream`] and its two socket tasks.
+struct Link {
+    alive: AtomicBool,
     /// Set when the daemon closed the socket because a newer stream for the
     /// same agent replaced it (close code 4000).
-    replaced: Arc<AtomicBool>,
+    replaced: AtomicBool,
+    /// What the daemon's `hello` (or an `acked` reply) said about receipts
+    /// (`CAPS_*`); written by the reader task.
+    ack_caps: AtomicU8,
+    inflight: parking_lot::Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    queued_msgs: AtomicUsize,
+    queued_bytes: AtomicUsize,
+    /// Highest plain ack waiting for the writer: acks are cumulative, so the
+    /// newest replaces every older one.
+    ack_up_to: AtomicU64,
+    ack_wake: Notify,
+    out_bytes: Arc<Semaphore>,
+    stop: watch::Sender<bool>,
+    close_reason: parking_lot::Mutex<Option<String>>,
+}
+
+impl Link {
+    /// End the stream: no new requests, both tasks stop, every waiter fails.
+    /// Idempotent; the first reason wins.
+    fn close(&self, reason: Option<String>) {
+        {
+            let mut slot = self.close_reason.lock();
+            if slot.is_none() {
+                *slot = reason;
+            }
+        }
+        self.alive.store(false, Ordering::Release);
+        self.stop.send_replace(true);
+        // Dropping the senders wakes each waiter with a closed error.
+        self.inflight.lock().clear();
+    }
+}
+
+/// Removes a request's reply slot when its call ends, however it ends, so a
+/// cancelled call leaves no waiter behind.
+struct Waiter<'a> {
+    link: &'a Link,
+    id: u64,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.link.inflight.lock().remove(&self.id);
+    }
+}
+
+/// Which lane a request frame travels.
+#[derive(Clone, Copy)]
+enum Lane {
+    Data,
+    Control,
+}
+
+fn overloaded(what: &str) -> ClientError {
+    ClientError::Transport(format!("overloaded: {what}"))
+}
+
+/// A live, full-duplex `/ws?agent=NAME` connection with background pumping.
+///
+/// A reader task and a writer task pump the socket independently, so a daemon
+/// that stops reading cannot stall pushed mail or pings, and one that stops
+/// sending cannot stall writes. Every queue between the tasks and the caller
+/// is bounded by count and bytes:
+///
+/// - Pushed mail: [`MAX_QUEUED_MESSAGES`] / [`MAX_QUEUED_BYTES`]. The daemon
+///   already leases at most 1000 messages / 4 MiB, so going over means a
+///   misbehaving daemon or a caller that never pulls: the stream closes with
+///   `client_overloaded`. Nothing is dropped silently: unacknowledged mail
+///   goes back to the daemon's inbox and the caller sees the close.
+/// - Request frames: [`MAX_OUTBOUND_FRAMES`] / [`MAX_OUTBOUND_BYTES`] and
+///   [`MAX_OUTSTANDING_REQUESTS`]. A request past them fails at once with a
+///   `Transport` error starting `overloaded:`, with nothing queued.
+/// - Control: plain acks coalesce into the newest `upTo`; pongs, confirmed
+///   acks and close use a lane of their own, so they make progress while the
+///   data lane is full.
+///
+/// A request future dropped mid-wait leaves no waiter behind, and when the
+/// socket closes every waiter fails with a transport error.
+pub struct ClientStream {
+    data: mpsc::Sender<(String, OwnedSemaphorePermit)>,
+    control: mpsc::Sender<WsMessage>,
+    incoming: mpsc::Receiver<Queued>,
+    link: Arc<Link>,
     next_ref: u64,
-    pending: VecDeque<Value>,
+    pending: VecDeque<Held>,
     skipped: u64,
     agent: String,
-    ack_receipts: bool,
+    /// Plain acks still to send before the next waited-on one, after a
+    /// daemon of unknown capabilities did not answer.
+    legacy_acks_left: u32,
+    closed_reported: bool,
+}
+
+impl Drop for ClientStream {
+    fn drop(&mut self) {
+        // A full control lane means the writer is stalled: stopping the tasks
+        // drops the socket, which closes it.
+        if self.control.try_send(WsMessage::Close(None)).is_err() {
+            self.link.close(None);
+        }
+    }
 }
 
 impl ClientStream {
@@ -161,126 +307,96 @@ impl ClientStream {
     /// [`ClientError::Daemon`] when the daemon rejects the upgrade with a
     /// contract error (e.g. `unregistered`).
     pub async fn connect(daemon: &Daemon, agent: &str) -> Result<Self, ClientError> {
-        let url_str = daemon.socket_url("/ws", agent)?;
-        let parsed = reqwest::Url::parse(&url_str)
-            .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| ClientError::Transport("ws url has no host".into()))?
-            .to_string();
-        let is_tls = parsed.scheme() == "wss";
-        let port = parsed.port().unwrap_or(if is_tls { 443 } else { 80 });
-        let dial_host = host.trim_start_matches('[').trim_end_matches(']');
-        let tcp = TcpStream::connect((dial_host, port))
-            .await
-            .map_err(|e| ClientError::Transport(format!("ws connect {host}:{port}: {e}")))?;
-        let _ = tcp.set_nodelay(true);
+        Self::connect_as(daemon, agent, None).await
+    }
 
-        let transport = if is_tls {
-            let connector = build_tls_connector(daemon.ca_file())?;
-            let server_name = rustls::pki_types::ServerName::try_from(dial_host.to_string())
-                .map_err(|e| ClientError::Transport(format!("invalid tls server name: {e}")))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| ClientError::Transport(format!("wss tls handshake: {e}")))?;
-            Transport::Tls(Box::new(tls))
-        } else {
-            Transport::Plain(tcp)
-        };
-
-        let (ws, _) = tokio_tungstenite::client_async_with_config(url_str, transport, None)
-            .await
-            .map_err(ws_handshake_error)?;
-
+    /// [`connect`](Self::connect) as the session `session` (see
+    /// [`SessionId`](crate::bus::SessionId)): the daemon makes it the holder
+    /// of the agent's inbox lease, and refuses with `inbox_leased` while
+    /// another session holds it.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_as(
+        daemon: &Daemon,
+        agent: &str,
+        session: Option<&str>,
+    ) -> Result<Self, ClientError> {
+        let url_str = daemon.socket_url_with("/ws", agent, session, Some(WANTED_CAPS))?;
+        let ws = dial(daemon, url_str).await?;
         Ok(Self::from_socket(ws, agent))
     }
 
     fn from_socket(ws: WebSocketStream<Transport>, agent: &str) -> Self {
-        let (mut sink, mut reader) = ws.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<StreamEvent>();
-        let inflight: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let alive = Arc::new(AtomicBool::new(true));
-        let replaced = Arc::new(AtomicBool::new(false));
-
-        let inflight_bg = inflight.clone();
-        let alive_bg = alive.clone();
-        let replaced_bg = replaced.clone();
-        tokio::spawn(async move {
-            let mut close_reason: Option<String> = None;
-            loop {
-                tokio::select! {
-                    msg = out_rx.recv() => {
-                        let Some(text) = msg else {
-                            let _ = sink.close().await;
-                            break;
-                        };
-                        if sink.send(WsMessage::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    frame = reader.next() => {
-                        match frame {
-                            Some(Ok(WsMessage::Text(text))) => {
-                                if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
-                                    route_frame(val, &inflight_bg, &in_tx).await;
-                                }
-                            }
-                            Some(Ok(WsMessage::Ping(payload))) => {
-                                if sink.send(WsMessage::Pong(payload)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(Ok(WsMessage::Close(frame))) => {
-                                replaced_bg.store(
-                                    frame.as_ref().is_some_and(|f| u16::from(f.code) == REPLACED_CLOSE_CODE),
-                                    Ordering::Release,
-                                );
-                                close_reason = frame.map(|f| f.reason.to_string());
-                                break;
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) | None => break,
-                        }
-                    }
-                }
-            }
-            alive_bg.store(false, Ordering::Release);
-            let mut map = inflight_bg.lock().await;
-            map.clear();
-            let _ = in_tx.send(StreamEvent::Closed(close_reason));
+        let (sink, reader) = ws.split();
+        let (data_tx, data_rx) = mpsc::channel(MAX_OUTBOUND_FRAMES);
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_LANE);
+        let (in_tx, in_rx) = mpsc::channel(MAX_QUEUED_EVENTS);
+        let (stop, stop_rx) = watch::channel(false);
+        let link = Arc::new(Link {
+            alive: AtomicBool::new(true),
+            replaced: AtomicBool::new(false),
+            ack_caps: AtomicU8::new(CAPS_UNKNOWN),
+            inflight: parking_lot::Mutex::new(HashMap::new()),
+            queued_msgs: AtomicUsize::new(0),
+            queued_bytes: AtomicUsize::new(0),
+            ack_up_to: AtomicU64::new(0),
+            ack_wake: Notify::new(),
+            out_bytes: Arc::new(Semaphore::new(MAX_OUTBOUND_BYTES)),
+            stop,
+            close_reason: parking_lot::Mutex::new(None),
         });
 
+        tokio::spawn(write_loop(
+            sink,
+            data_rx,
+            control_rx,
+            link.clone(),
+            stop_rx.clone(),
+        ));
+        tokio::spawn(read_loop(
+            reader,
+            in_tx,
+            control_tx.clone(),
+            link.clone(),
+            stop_rx,
+        ));
+
         Self {
-            outbound: out_tx,
+            data: data_tx,
+            control: control_tx,
             incoming: in_rx,
-            inflight,
-            alive,
-            replaced,
+            link,
             next_ref: 0,
             pending: VecDeque::new(),
             skipped: 0,
             agent: agent.to_string(),
-            ack_receipts: true,
+            legacy_acks_left: 0,
+            closed_reported: false,
         }
     }
 
     /// True when the daemon closed this stream because a newer stream for the
     /// same agent took its place: another session is using the name.
     pub fn was_replaced(&self) -> bool {
-        self.replaced.load(Ordering::Acquire)
+        self.link.replaced.load(Ordering::Acquire)
     }
 
     /// True while the underlying WebSocket task is still connected.
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.link.alive.load(Ordering::Acquire)
     }
 
     /// Number of messages currently buffered locally and not yet popped.
     pub fn buffered_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Number of requests waiting for a reply right now. A request that was
+    /// answered, timed out or cancelled is no longer counted.
+    pub fn outstanding_requests(&self) -> usize {
+        self.link.inflight.lock().len()
     }
 
     /// Send a signed room message over the open `/ws` socket, retrying once on
@@ -380,7 +496,7 @@ impl ClientStream {
     /// [`ClientError::Daemon`] when the daemon answers with an `error` frame,
     /// or [`ClientError::Transport`] if the socket closed or timed out.
     pub async fn request(&mut self, frame: Value) -> Result<Value, ClientError> {
-        match self.roundtrip(frame, RPC_TIMEOUT).await? {
+        match self.roundtrip(frame, RPC_TIMEOUT, Lane::Data).await? {
             Waited::Reply(reply) => reply_body(reply),
             Waited::TimedOut => Err(ClientError::Transport("websocket request timed out".into())),
         }
@@ -392,75 +508,197 @@ impl ClientStream {
         &mut self,
         mut frame: Value,
         timeout: Duration,
+        lane: Lane,
     ) -> Result<Waited, ClientError> {
         self.next_ref = self.next_ref.saturating_add(1);
         let id = self.next_ref;
         if let Some(obj) = frame.as_object_mut() {
             obj.insert("ref".into(), json!(id));
         }
+        let text = frame.to_string();
+        if text.len() > MAX_OUTBOUND_BYTES {
+            return Err(overloaded(&format!(
+                "request frame of {} bytes exceeds the {MAX_OUTBOUND_BYTES} byte budget",
+                text.len()
+            )));
+        }
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self.inflight.lock().await;
+            let mut map = self.link.inflight.lock();
             if !self.is_alive() {
-                return Err(ClientError::Transport("websocket stream closed".into()));
+                return Err(closed_error());
+            }
+            if map.len() >= MAX_OUTSTANDING_REQUESTS {
+                return Err(overloaded("too many outstanding requests"));
             }
             map.insert(id, tx);
         }
-        if self.outbound.send(frame.to_string()).is_err() {
-            self.inflight.lock().await.remove(&id);
-            return Err(ClientError::Transport("websocket stream closed".into()));
-        }
-        match tokio::time::timeout(timeout, rx).await {
+        let waiter = Waiter {
+            link: &self.link,
+            id,
+        };
+        self.enqueue(text, lane)?;
+        let outcome = tokio::time::timeout(timeout, rx).await;
+        drop(waiter);
+        match outcome {
             Ok(Ok(reply)) => Ok(Waited::Reply(reply)),
-            Ok(Err(_)) => Err(ClientError::Transport("websocket stream closed".into())),
-            Err(_) => {
-                self.inflight.lock().await.remove(&id);
-                Ok(Waited::TimedOut)
+            Ok(Err(_)) => Err(closed_error()),
+            Err(_) => Ok(Waited::TimedOut),
+        }
+    }
+
+    /// Queue `text` on `lane` without waiting: a full lane is an overload.
+    fn enqueue(&self, text: String, lane: Lane) -> Result<(), ClientError> {
+        match lane {
+            Lane::Control => {
+                self.control
+                    .try_send(WsMessage::Text(text.into()))
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => overloaded("control lane is full"),
+                        mpsc::error::TrySendError::Closed(_) => closed_error(),
+                    })
+            }
+            Lane::Data => {
+                // `text.len()` is at most MAX_OUTBOUND_BYTES, which fits u32.
+                let permit = self
+                    .link
+                    .out_bytes
+                    .clone()
+                    .try_acquire_many_owned(text.len() as u32)
+                    .map_err(|e| match e {
+                        tokio::sync::TryAcquireError::NoPermits => {
+                            overloaded("outbound byte budget is full")
+                        }
+                        tokio::sync::TryAcquireError::Closed => closed_error(),
+                    })?;
+                self.data.try_send((text, permit)).map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => overloaded("outbound queue is full"),
+                    mpsc::error::TrySendError::Closed(_) => closed_error(),
+                })
             }
         }
     }
 
     /// Acknowledge all pushed messages with id `<= up_to`.
     ///
+    /// Plain acks never queue: the newest `up_to` replaces any ack the writer
+    /// has not sent yet, so a daemon that stops reading cannot make them pile
+    /// up, and an ack does not wait behind queued requests.
+    ///
     /// # Errors
     ///
     /// [`ClientError::Transport`] when the socket has closed.
     pub fn ack(&self, up_to: u64) -> Result<(), ClientError> {
-        self.outbound
-            .send(json!({ "type": "ack", "upTo": up_to }).to_string())
-            .map_err(|_| ClientError::Transport("websocket stream closed".into()))
+        if !self.is_alive() {
+            return Err(closed_error());
+        }
+        self.link.ack_up_to.fetch_max(up_to, Ordering::AcqRel);
+        self.link.ack_wake.notify_one();
+        Ok(())
     }
 
     /// Acknowledge all pushed messages with id `<= up_to` and wait until the
     /// daemon has applied it, so the mail is read when this returns.
     ///
-    /// The ack carries a `ref` and the daemon answers with `acked`. A daemon
-    /// that does not answer within two seconds is taken not to send them: the
-    /// first such timeout is logged once, and every later ack on this stream
-    /// is sent plain without waiting. A new stream starts waiting again.
+    /// The ack carries a `ref` and the daemon answers with `acked`. What the
+    /// stream does depends on what the daemon said when it opened (`hello`,
+    /// see [`crate::ws`]):
+    ///
+    /// - it announced `ack_receipts`: every ack waits. A reply that does not
+    ///   come in two seconds is an unknown outcome
+    ///   ([`ClientError::AckUnconfirmed`]), not a downgrade: the ack may still
+    ///   be applied, and the next ack waits again.
+    /// - it announced a capability list without `ack_receipts`: acks go out
+    ///   plain and this returns at once.
+    /// - it said nothing (a daemon that predates `hello`): the ack waits once.
+    ///   A reply proves receipts and the stream keeps waiting; no reply in two
+    ///   seconds sends the next [`LEGACY_ACK_BURST`] acks plain, then waits
+    ///   again, so a slow daemon is not written off for the life of the
+    ///   stream.
+    ///
+    /// A new stream negotiates afresh.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Transport`] when the socket has closed, or
-    /// [`ClientError::Daemon`] when the daemon refuses the ack.
+    /// [`ClientError::Transport`] when the socket has closed,
+    /// [`ClientError::Daemon`] when the daemon refuses the ack, or
+    /// [`ClientError::AckUnconfirmed`] when a daemon that sends receipts did
+    /// not answer in time.
     pub async fn ack_confirmed(&mut self, up_to: u64) -> Result<(), ClientError> {
-        if !self.ack_receipts {
+        let announced = self.link.ack_caps.load(Ordering::Acquire);
+        if announced == CAPS_NO_ACK_RECEIPTS {
+            return self.ack(up_to);
+        }
+        if announced == CAPS_UNKNOWN && self.legacy_acks_left > 0 {
+            self.legacy_acks_left -= 1;
             return self.ack(up_to);
         }
         let frame = json!({ "type": "ack", "upTo": up_to });
-        match self.roundtrip(frame, ACK_RECEIPT_TIMEOUT).await? {
-            Waited::Reply(reply) => reply_body(reply).map(|_| ()),
+        match self
+            .roundtrip(frame, ACK_RECEIPT_TIMEOUT, Lane::Control)
+            .await?
+        {
+            Waited::Reply(reply) => {
+                let outcome = reply_body(reply).map(|_| ());
+                if outcome.is_ok() {
+                    // An `acked` is proof, announced or not.
+                    let _ = self.link.ack_caps.compare_exchange(
+                        CAPS_UNKNOWN,
+                        CAPS_ACK_RECEIPTS,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                outcome
+            }
+            Waited::TimedOut if announced == CAPS_ACK_RECEIPTS => {
+                tracing::warn!(agent = %self.agent, up_to, "ack receipt timed out; outcome unknown");
+                Err(ClientError::AckUnconfirmed { up_to })
+            }
             Waited::TimedOut => {
-                self.ack_receipts = false;
-                tracing::warn!(agent = %self.agent, "ack receipt timeout; acks are sent without waiting");
+                self.legacy_acks_left = LEGACY_ACK_BURST;
+                tracing::warn!(agent = %self.agent, "no ack receipt from a daemon that announced none; next acks are sent without waiting");
                 Ok(())
             }
         }
     }
 
     /// Wait for the next raw [`StreamEvent`] pushed by the daemon.
+    ///
+    /// The close is reported once, after every event queued before it.
     pub async fn next_event(&mut self) -> Option<StreamEvent> {
-        self.incoming.recv().await
+        match self.incoming.recv().await {
+            Some(queued) => {
+                self.release(queued.msgs, queued.bytes);
+                Some(queued.event)
+            }
+            None if !self.closed_reported => {
+                self.closed_reported = true;
+                Some(StreamEvent::Closed(self.link.close_reason.lock().clone()))
+            }
+            None => None,
+        }
+    }
+
+    /// Give back what `msgs` messages and `bytes` bytes held of the queue
+    /// bounds.
+    fn release(&self, msgs: usize, bytes: usize) {
+        self.link.queued_msgs.fetch_sub(msgs, Ordering::AcqRel);
+        self.link.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    /// Move one queued event into the pop queue (it stays charged against the
+    /// bounds until its messages are popped).
+    fn absorb(&mut self, queued: Queued) {
+        match queued.event {
+            StreamEvent::Messages(msgs) => {
+                let share = queued.bytes.div_ceil(msgs.len().max(1));
+                self.pending
+                    .extend(msgs.into_iter().map(|msg| Held { msg, bytes: share }));
+            }
+            StreamEvent::Skipped(n) => self.skipped = self.skipped.saturating_add(n),
+            StreamEvent::Closed(_) => {}
+        }
     }
 
     /// Drain buffered messages and, if empty, wait up to `wait` for the next
@@ -486,15 +724,11 @@ impl ClientStream {
                     break;
                 }
                 match tokio::time::timeout(remaining, self.incoming.recv()).await {
-                    Ok(Some(StreamEvent::Messages(msgs))) => {
-                        self.pending.extend(msgs);
+                    Ok(Some(queued)) => {
+                        self.absorb(queued);
                         closed = self.drain_ready();
                     }
-                    Ok(Some(StreamEvent::Skipped(n))) => {
-                        self.skipped = self.skipped.saturating_add(n);
-                        closed = self.drain_ready();
-                    }
-                    Ok(Some(StreamEvent::Closed(_))) | Ok(None) => {
+                    Ok(None) => {
                         closed = true;
                         break;
                     }
@@ -513,14 +747,11 @@ impl ClientStream {
                     break;
                 }
                 match tokio::time::timeout(remaining, self.incoming.recv()).await {
-                    Ok(Some(StreamEvent::Messages(msgs))) => {
-                        self.pending.extend(msgs);
+                    Ok(Some(queued)) => {
+                        self.absorb(queued);
                         closed = self.drain_ready();
                     }
-                    Ok(Some(StreamEvent::Skipped(n))) => {
-                        self.skipped = self.skipped.saturating_add(n);
-                    }
-                    Ok(Some(StreamEvent::Closed(_))) | Ok(None) => {
+                    Ok(None) => {
                         closed = true;
                         break;
                     }
@@ -533,19 +764,24 @@ impl ClientStream {
             // daemon's inbox automatically; fail here so the caller reconnects
             // and receives them once rather than duplicating them.
             self.pending.clear();
-            return Err(ClientError::Transport("websocket stream closed".into()));
+            self.link.queued_msgs.store(0, Ordering::Release);
+            self.link.queued_bytes.store(0, Ordering::Release);
+            return Err(self.closed_error());
         }
         let take = self.pending.len().min(cap);
         let mut messages = Vec::with_capacity(take);
         let mut max_id: Option<u64> = None;
+        let mut freed = 0usize;
         for _ in 0..take {
-            if let Some(m) = self.pending.pop_front() {
-                if let Some(id) = msg_id(&m) {
+            if let Some(held) = self.pending.pop_front() {
+                if let Some(id) = msg_id(&held.msg) {
                     max_id = Some(max_id.map_or(id, |cur| cur.max(id)));
                 }
-                messages.push(m);
+                freed = freed.saturating_add(held.bytes);
+                messages.push(held.msg);
             }
         }
+        self.release(messages.len(), freed);
         let skipped = std::mem::take(&mut self.skipped);
         Ok(PulledBatch {
             messages,
@@ -556,16 +792,64 @@ impl ClientStream {
     }
 
     fn drain_ready(&mut self) -> bool {
-        let mut closed = false;
-        while let Ok(ev) = self.incoming.try_recv() {
-            match ev {
-                StreamEvent::Messages(msgs) => self.pending.extend(msgs),
-                StreamEvent::Skipped(n) => self.skipped = self.skipped.saturating_add(n),
-                StreamEvent::Closed(_) => closed = true,
+        loop {
+            match self.incoming.try_recv() {
+                Ok(queued) => self.absorb(queued),
+                Err(mpsc::error::TryRecvError::Empty) => return false,
+                Err(mpsc::error::TryRecvError::Disconnected) => return true,
             }
         }
-        closed
     }
+
+    /// The error for a stream that closed: an overload says so.
+    fn closed_error(&self) -> ClientError {
+        match self.link.close_reason.lock().as_deref() {
+            Some(reason) if reason == OVERLOADED_REASON => {
+                overloaded("pushed mail exceeded the local queue bound; reconnect")
+            }
+            _ => closed_error(),
+        }
+    }
+}
+
+/// Open a `TCP_NODELAY` WebSocket to the signed `url_str` (from
+/// [`Daemon::socket_url_with`]), over TLS for `wss`. Shared by the `/ws`
+/// stream and the `/notify` watch ([`super::listen`]).
+pub(crate) async fn dial(
+    daemon: &Daemon,
+    url_str: String,
+) -> Result<WebSocketStream<Transport>, ClientError> {
+    let parsed = reqwest::Url::parse(&url_str)
+        .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ClientError::Transport("ws url has no host".into()))?
+        .to_string();
+    let is_tls = parsed.scheme() == "wss";
+    let port = parsed.port().unwrap_or(if is_tls { 443 } else { 80 });
+    let dial_host = host.trim_start_matches('[').trim_end_matches(']');
+    let tcp = TcpStream::connect((dial_host, port))
+        .await
+        .map_err(|e| ClientError::Transport(format!("ws connect {host}:{port}: {e}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let transport = if is_tls {
+        let connector = build_tls_connector(daemon.ca_file())?;
+        let server_name = rustls::pki_types::ServerName::try_from(dial_host.to_string())
+            .map_err(|e| ClientError::Transport(format!("invalid tls server name: {e}")))?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| ClientError::Transport(format!("wss tls handshake: {e}")))?;
+        Transport::Tls(Box::new(tls))
+    } else {
+        Transport::Plain(tcp)
+    };
+
+    let (ws, _) = tokio_tungstenite::client_async_with_config(url_str, transport, None)
+        .await
+        .map_err(ws_handshake_error)?;
+    Ok(ws)
 }
 
 /// What [`ClientStream::roundtrip`] found when it waited for a reply.
@@ -602,40 +886,212 @@ fn reply_body(reply: Value) -> Result<Value, ClientError> {
     Ok(out)
 }
 
-fn msg_id(msg: &Value) -> Option<u64> {
+/// The id to acknowledge for a pushed batch holding `ids`, when the messages
+/// in `held` could not be handed over yet: the highest id below every held id,
+/// or `None` when nothing can be acknowledged.
+///
+/// A stream ack is cumulative (`upTo` reads every leased id up to it), so
+/// acknowledging past a held message would drop it. Messages above a held one
+/// stay leased and come back, with the held one, when the stream is replaced.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::stream::contiguous_ack;
+///
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[]), Some(5));
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[4]), Some(3));
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[3]), None);
+/// ```
+pub fn contiguous_ack(ids: &[u64], held: &[u64]) -> Option<u64> {
+    let ceiling = held.iter().copied().min().unwrap_or(u64::MAX);
+    ids.iter().copied().filter(|id| *id < ceiling).max()
+}
+
+pub(crate) fn msg_id(msg: &Value) -> Option<u64> {
     msg.get("id")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
 
-async fn route_frame(
-    val: Value,
-    inflight: &Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
-    incoming: &mpsc::UnboundedSender<StreamEvent>,
-) {
+/// The close reason of a stream that went over a local queue bound.
+const OVERLOADED_REASON: &str = "client_overloaded";
+
+fn closed_error() -> ClientError {
+    ClientError::Transport("websocket stream closed".into())
+}
+
+/// Route one frame read off the socket. `size` is the frame's length in bytes.
+/// Returns false when the stream must close because a pushed event does not
+/// fit the queue bounds: dropping it would lose mail without a trace, so the
+/// stream ends and the daemon takes back what was never acknowledged.
+fn route_frame(val: Value, size: usize, link: &Link, incoming: &mpsc::Sender<Queued>) -> bool {
     match val.get("type").and_then(Value::as_str) {
+        // A malformed `hello` is ignored: the daemon's abilities stay unknown.
+        Some("hello") => {
+            match crate::ws::ack_receipts_in(&val) {
+                Some(crate::ws::AckReceipts::Supported) => {
+                    link.ack_caps.store(CAPS_ACK_RECEIPTS, Ordering::Release)
+                }
+                Some(crate::ws::AckReceipts::Unsupported) => {
+                    link.ack_caps.store(CAPS_NO_ACK_RECEIPTS, Ordering::Release)
+                }
+                None => {}
+            }
+            true
+        }
         Some("messages") => {
-            if let Some(arr) = val.get("messages").and_then(Value::as_array) {
-                if !arr.is_empty() {
-                    let _ = incoming.send(StreamEvent::Messages(arr.clone()));
-                }
+            let Some(arr) = val.get("messages").and_then(Value::as_array) else {
+                return true;
+            };
+            if arr.is_empty() {
+                return true;
             }
+            admit(
+                link,
+                incoming,
+                StreamEvent::Messages(arr.clone()),
+                arr.len(),
+                size,
+            )
         }
-        Some("skipped") => {
-            if let Some(n) = val.get("count").and_then(Value::as_u64) {
-                if n > 0 {
-                    let _ = incoming.send(StreamEvent::Skipped(n));
-                }
-            }
-        }
+        Some("skipped") => match val.get("count").and_then(Value::as_u64) {
+            Some(n) if n > 0 => admit(link, incoming, StreamEvent::Skipped(n), 0, 0),
+            _ => true,
+        },
         Some("receipt") | Some("error") | Some("batch") | Some("signed_ops") | Some("acked") => {
             if let Some(id) = val.get("ref").and_then(Value::as_u64) {
-                if let Some(tx) = inflight.lock().await.remove(&id) {
+                let waiter = link.inflight.lock().remove(&id);
+                if let Some(tx) = waiter {
                     let _ = tx.send(val);
                 }
             }
+            true
         }
-        _ => {}
+        _ => true,
     }
+}
+
+/// Charge `event` against the queue bounds and queue it; false when it does
+/// not fit.
+fn admit(
+    link: &Link,
+    incoming: &mpsc::Sender<Queued>,
+    event: StreamEvent,
+    msgs: usize,
+    bytes: usize,
+) -> bool {
+    let held_msgs = link.queued_msgs.fetch_add(msgs, Ordering::AcqRel) + msgs;
+    let held_bytes = link.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+    let fits = held_msgs <= MAX_QUEUED_MESSAGES && held_bytes <= MAX_QUEUED_BYTES;
+    if fits && incoming.try_send(Queued { event, msgs, bytes }).is_ok() {
+        return true;
+    }
+    link.queued_msgs.fetch_sub(msgs, Ordering::AcqRel);
+    link.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    false
+}
+
+type Reader = futures_util::stream::SplitStream<WebSocketStream<Transport>>;
+type Sink = futures_util::stream::SplitSink<WebSocketStream<Transport>, WsMessage>;
+
+/// Read the socket until it closes, routing frames. Never waits on the
+/// consumer or on the writer: a full queue ends the stream instead.
+async fn read_loop(
+    mut reader: Reader,
+    incoming: mpsc::Sender<Queued>,
+    control: mpsc::Sender<WsMessage>,
+    link: Arc<Link>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut close_reason: Option<String> = None;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            frame = reader.next() => frame,
+        };
+        match frame {
+            Some(Ok(WsMessage::Text(text))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
+                    if !route_frame(val, text.as_str().len(), &link, &incoming) {
+                        tracing::warn!("pushed mail exceeded the stream's queue bound; closing");
+                        close_reason = Some(OVERLOADED_REASON.to_string());
+                        break;
+                    }
+                }
+            }
+            // A pong lost to a full control lane is harmless: the writer is
+            // stalled, and the next ping asks again.
+            Some(Ok(WsMessage::Ping(payload))) => {
+                let _ = control.try_send(WsMessage::Pong(payload));
+            }
+            Some(Ok(WsMessage::Close(frame))) => {
+                link.replaced.store(
+                    frame
+                        .as_ref()
+                        .is_some_and(|f| u16::from(f.code) == REPLACED_CLOSE_CODE),
+                    Ordering::Release,
+                );
+                close_reason = frame.map(|f| f.reason.to_string());
+                break;
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => break,
+        }
+    }
+    link.close(close_reason);
+    // `incoming` drops here: the consumer drains what is queued, then sees the
+    // close.
+}
+
+/// Write control frames first, then the newest ack, then queued requests. A
+/// stalled socket blocks only this task.
+async fn write_loop(
+    mut sink: Sink,
+    mut data: mpsc::Receiver<(String, OwnedSemaphorePermit)>,
+    mut control: mpsc::Receiver<WsMessage>,
+    link: Arc<Link>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut acked = 0u64;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            msg = control.recv() => match msg {
+                Some(msg) => Some(msg),
+                None => break,
+            },
+            _ = link.ack_wake.notified() => {
+                let up_to = link.ack_up_to.load(Ordering::Acquire);
+                if up_to > acked {
+                    acked = up_to;
+                    Some(WsMessage::Text(json!({ "type": "ack", "upTo": up_to }).to_string().into()))
+                } else {
+                    None
+                }
+            }
+            frame = data.recv() => match frame {
+                // The permit frees its bytes once the frame is written.
+                Some((text, permit)) => {
+                    let sent = sink.send(WsMessage::Text(text.into())).await;
+                    drop(permit);
+                    if sent.is_err() {
+                        break;
+                    }
+                    None
+                }
+                None => break,
+            },
+        };
+        let Some(msg) = next else { continue };
+        let closing = matches!(msg, WsMessage::Close(_));
+        if sink.send(msg).await.is_err() || closing {
+            break;
+        }
+    }
+    let _ = sink.close().await;
+    link.close(None);
 }
 
 fn ws_handshake_error(err: tokio_tungstenite::tungstenite::Error) -> ClientError {
@@ -718,27 +1174,62 @@ pub(crate) struct StreamKeyCache {
     rooms: HashMap<String, (Instant, HashMap<String, String>)>,
 }
 
+/// What asking the daemon for a sender's key came back with. Only the first
+/// two are answers about the sender: [`Unavailable`](Self::Unavailable) says
+/// nothing about the signature, so it must not become `verified: false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyLookup {
+    /// The key the daemon binds (or the room pins) for the sender, hex.
+    Found(String),
+    /// The daemon answered and has no such key: the sender is unknown to it.
+    Unbound,
+    /// The daemon could not be asked (transport failure, 5xx): try again.
+    Unavailable,
+}
+
+impl KeyLookup {
+    fn matches(&self, key_hex: &str) -> bool {
+        matches!(self, Self::Found(k) if k == key_hex)
+    }
+}
+
+/// One pushed batch after verification: what can be handed over, what has to
+/// wait, and how many items were not messages at all.
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    /// Unwrapped messages, each with `verified` set, in push order.
+    pub ready: Vec<Value>,
+    /// Ids of messages whose verification could not be decided yet.
+    pub held: Vec<u64>,
+    /// Items that were not an object with an id: dropped, not acknowledged
+    /// individually (they carry no id) and not allowed to hide their
+    /// neighbours.
+    pub malformed: usize,
+}
+
 impl StreamKeyCache {
-    async fn bound(&mut self, client: &Client, agent: &str, refresh: bool) -> Option<String> {
+    async fn bound(&mut self, client: &Client, agent: &str, refresh: bool) -> KeyLookup {
         let folded = agent.to_ascii_lowercase();
         let now = Instant::now();
         if !refresh {
             if let Some((fetched, found)) = self.bound.get(&folded) {
                 if now.saturating_duration_since(*fetched) < KEY_CACHE_TTL {
-                    return found.clone();
+                    return found.clone().map_or(KeyLookup::Unbound, KeyLookup::Found);
                 }
             }
         }
-        let found = client
-            .whois(agent)
-            .await
-            .ok()
-            .and_then(|v| v["publicKey"].as_str().map(str::to_string));
+        let found = match client.whois(agent).await {
+            Ok(v) => v["publicKey"].as_str().map(str::to_string),
+            // The daemon answered: this sender has no key. Anything else
+            // (it could not be reached) is not an answer and is not cached.
+            Err(ClientError::Daemon { status, .. }) if status < 500 => None,
+            Err(_) => return KeyLookup::Unavailable,
+        };
         if self.bound.len() >= MAX_CACHED_KEYS && !self.bound.contains_key(&folded) {
             self.bound.clear();
         }
         self.bound.insert(folded, (now, found.clone()));
-        found
+        found.map_or(KeyLookup::Unbound, KeyLookup::Found)
     }
 
     async fn pinned(
@@ -747,7 +1238,7 @@ impl StreamKeyCache {
         room: &str,
         agent: &str,
         refresh: bool,
-    ) -> Option<String> {
+    ) -> KeyLookup {
         let folded_room = room.to_ascii_lowercase();
         let folded_agent = agent.to_ascii_lowercase();
         let now = Instant::now();
@@ -756,7 +1247,15 @@ impl StreamKeyCache {
                 now.saturating_duration_since(*fetched) < KEY_CACHE_TTL
             });
         if !fresh {
-            if let Ok(info) = client.room(room).await {
+            let info = match client.room(room).await {
+                Ok(info) => Some(info),
+                // The room cannot be read (the sender left it, say): the
+                // bound key answers instead. A daemon that cannot be reached
+                // answers nothing.
+                Err(ClientError::Daemon { status, .. }) if status < 500 => None,
+                Err(_) => return KeyLookup::Unavailable,
+            };
+            if let Some(info) = info {
                 let mut pins = HashMap::new();
                 if let Some(members) = info["members"].as_array() {
                     for m in members {
@@ -776,25 +1275,31 @@ impl StreamKeyCache {
             .get(&folded_room)
             .and_then(|(_, pins)| pins.get(&folded_agent))
         {
-            return Some(key.clone());
+            return KeyLookup::Found(key.clone());
         }
         self.bound(client, agent, refresh).await
     }
 
-    /// Unwrap and verify a batch of signed messages, refreshing cached keys on
-    /// mismatch (e.g. after a key rotation or newly joined member).
-    pub(crate) async fn unwrap_signed(
-        &mut self,
-        client: &Client,
-        messages: Vec<Value>,
-    ) -> Vec<Value> {
-        let mut out = Vec::with_capacity(messages.len());
+    /// Unwrap and verify a pushed batch, refreshing cached keys on mismatch
+    /// (e.g. after a key rotation or newly joined member).
+    ///
+    /// A message whose signature or key is wrong comes back `verified: false`,
+    /// as a fact about it. One whose key could not be looked up is *held*, not
+    /// marked: the lookup failing says nothing about the sender. An item that
+    /// is not an object with an id is counted as malformed and skipped; it
+    /// never stops the items around it.
+    pub(crate) async fn stage(&mut self, client: &Client, messages: Vec<Value>) -> Staged {
+        let mut staged = Staged::default();
         for mut message in messages {
+            let Some(id) = message.is_object().then(|| msg_id(&message)).flatten() else {
+                staged.malformed += 1;
+                continue;
+            };
             let body = message["body"].as_str().unwrap_or_default().to_string();
             let from = message["from"].as_str().unwrap_or_default().to_string();
             let Ok(env) = Envelope::parse(&body) else {
                 message["verified"] = json!(false);
-                out.push(message);
+                staged.ready.push(message);
                 continue;
             };
             let env_hex = env.key.to_hex();
@@ -802,7 +1307,7 @@ impl StreamKeyCache {
                 Some(room) => {
                     let ok = env.verify(room, &from).is_ok();
                     let mut exp = self.pinned(client, room, &from, false).await;
-                    if ok && exp.as_deref() != Some(env_hex.as_str()) {
+                    if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.pinned(client, room, &from, true).await;
                     }
                     (ok, exp)
@@ -811,18 +1316,54 @@ impl StreamKeyCache {
                     let to = message["to"].as_str().unwrap_or_default();
                     let ok = env.verify_direct(&from, to).is_ok();
                     let mut exp = self.bound(client, &from, false).await;
-                    if ok && exp.as_deref() != Some(env_hex.as_str()) {
+                    if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.bound(client, &from, true).await;
                     }
                     (ok, exp)
                 }
             };
-            let verified = signed && expected.as_deref() == Some(env_hex.as_str());
+            // A bad signature is bad whatever the daemon says about the key.
+            if signed && expected == KeyLookup::Unavailable {
+                staged.held.push(id);
+                continue;
+            }
             message["body"] = json!(env.body);
-            message["verified"] = json!(verified);
-            out.push(message);
+            message["verified"] = json!(signed && expected.matches(&env_hex));
+            staged.ready.push(message);
         }
-        out
+        staged
+    }
+}
+
+/// Ids handed over but not yet acknowledged, so a copy the daemon sends again
+/// (an ack it never heard, a stream replaced meanwhile) is not handed over a
+/// second time. Bounded by [`MAX_SEEN_IDS`], above the daemon's in-flight
+/// window.
+#[derive(Debug, Default)]
+pub(crate) struct SeenIds {
+    ids: std::collections::BTreeSet<u64>,
+}
+
+/// Most unacknowledged ids remembered; past it the lowest are forgotten.
+const MAX_SEEN_IDS: usize = 4096;
+
+impl SeenIds {
+    /// True if `id` was handed over already and not acknowledged since.
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Remember `id` as handed over.
+    pub(crate) fn insert(&mut self, id: u64) {
+        self.ids.insert(id);
+        if self.ids.len() > MAX_SEEN_IDS {
+            self.ids.pop_first();
+        }
+    }
+
+    /// Forget every id up to `up_to`: the daemon will not send those again.
+    pub(crate) fn acknowledged(&mut self, up_to: u64) {
+        self.ids = self.ids.split_off(&up_to.saturating_add(1));
     }
 }
 
@@ -847,12 +1388,14 @@ pub async fn run_stdio(
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<(), ClientError> {
-    let mut stream = match ClientStream::connect(&daemon, client.agent()).await {
+    let session = crate::bus::SessionId::generate().ok();
+    let session = session.as_ref().map(crate::bus::SessionId::as_str);
+    let mut stream = match ClientStream::connect_as(&daemon, client.agent(), session).await {
         Ok(s) => s,
         Err(ClientError::Daemon { code, .. }) if code == "unregistered" => {
             client.register(true).await?;
             let _ = client.enroll().await;
-            ClientStream::connect(&daemon, client.agent()).await?
+            ClientStream::connect_as(&daemon, client.agent(), session).await?
         }
         Err(e) => return Err(e),
     };
@@ -873,25 +1416,36 @@ pub async fn run_stdio(
             ev = stream.next_event() => {
                 match ev {
                     Some(StreamEvent::Messages(raw)) => {
-                        let max_id = raw.iter().filter_map(msg_id).max();
+                        let ids: Vec<u64> = raw.iter().filter_map(msg_id).collect();
                         let secure = client.secure_rooms();
                         let mut plain = Vec::with_capacity(raw.len());
-                        let mut touched_secure = Vec::new();
+                        // Secure rooms touched, with the ids of their wake-up stubs.
+                        let mut touched_secure: Vec<(String, Vec<u64>)> = Vec::new();
                         for msg in raw {
                             if let Some(r) = msg["room"].as_str() {
                                 let folded = r.to_ascii_lowercase();
                                 if secure.contains(&folded) {
-                                    if !touched_secure.contains(&folded) {
-                                        touched_secure.push(folded);
+                                    let id = msg_id(&msg);
+                                    match touched_secure.iter_mut().find(|(r, _)| *r == folded) {
+                                        Some((_, stubs)) => stubs.extend(id),
+                                        None => touched_secure.push((folded, id.into_iter().collect())),
                                     }
                                     continue;
                                 }
                             }
                             plain.push(msg);
                         }
-                        let mut decoded = keys.unwrap_signed(&client, plain).await;
-                        let mut secure_failed = false;
-                        for room in touched_secure {
+                        let staged = keys.stage(&client, plain).await;
+                        let mut held = staged.held;
+                        let mut decoded = staged.ready;
+                        if staged.malformed > 0 {
+                            write_ndjson(
+                                &mut output,
+                                &json!({ "type": "warning", "message": format!("{} malformed item(s) skipped", staged.malformed) }),
+                            )
+                            .await?;
+                        }
+                        for (room, stubs) in touched_secure {
                             match client.sync(&room).await {
                                 Ok(_) => {
                                     let _ = client.maybe_self_update(&room, &policy).await;
@@ -910,7 +1464,7 @@ pub async fn run_stdio(
                                     }
                                 }
                                 Err(e) => {
-                                    secure_failed = true;
+                                    held.extend(stubs);
                                     write_ndjson(
                                         &mut output,
                                         &json!({
@@ -930,10 +1484,29 @@ pub async fn run_stdio(
                             }
                             write_ndjson(&mut output, &msg).await?;
                         }
-                        if !secure_failed {
-                            if let Some(up_to) = max_id {
-                                let _ = stream.ack(up_to);
-                            }
+                        // Acknowledged only now that the output is written, and only up
+                        // to the first message that could not be handled: a cumulative
+                        // ack past it would drop it.
+                        let ack_error = match contiguous_ack(&ids, &held) {
+                            Some(up_to) => stream.ack_confirmed(up_to).await.err(),
+                            None => None,
+                        };
+                        if let Some(e) = ack_error {
+                            write_ndjson(
+                                &mut output,
+                                &json!({ "type": "warning", "error": "ack_failed", "message": e.to_string() }),
+                            )
+                            .await?;
+                        }
+                        if !held.is_empty() {
+                            // The held mail returns with the next stream; say so and
+                            // end this one rather than leave it leased and silent.
+                            let message = format!(
+                                "{} message(s) held: sender keys could not be checked; reconnect to receive them",
+                                held.len()
+                            );
+                            write_ndjson(&mut output, &json!({ "type": "warning", "error": "held", "message": message })).await?;
+                            return Err(ClientError::Transport(message));
                         }
                     }
                     Some(StreamEvent::Skipped(count)) => {

@@ -30,7 +30,7 @@ use super::state::State;
 /// Default filename inside the daemon's data directory.
 pub const STORE_FILE: &str = "mentischat.db";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BUCKET_MS: u64 = 60_000;
 const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_EVENTS: i64 = 5_000;
@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS rooms (
     created_ms   INTEGER NOT NULL,
     updated_ms   INTEGER NOT NULL
 );
+
+-- Opt-in durable direct mail (#44), keyed by the bus's stable message id.
+-- `read_ms` is the acknowledgement: 0 until the recipient read it.
+CREATE TABLE IF NOT EXISTS mail_journal (
+    id          INTEGER PRIMARY KEY,
+    from_name   TEXT NOT NULL,
+    to_name     TEXT NOT NULL,
+    to_folded   TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    read_ms     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS mail_journal_to ON mail_journal(to_folded);
+CREATE INDEX IF NOT EXISTS mail_journal_read ON mail_journal(read_ms) WHERE read_ms != 0;
 
 CREATE TABLE IF NOT EXISTS state_snapshot (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
@@ -882,6 +896,8 @@ pub struct Store {
     /// concurrent changes to one room cannot land out of order and leave the
     /// older state in the store.
     gate: Mutex<()>,
+    /// Test hook: while set, every write fails as this class of fault would.
+    fault: Mutex<Option<super::health::StoreFault>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -893,6 +909,18 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// Make every following write fail as `fault` would (`None` clears it).
+    pub(super) fn inject_fault(&self, fault: Option<super::health::StoreFault>) {
+        *self.fault.lock() = fault;
+    }
+
+    fn injected(&self) -> Result<(), StoreError> {
+        match *self.fault.lock() {
+            Some(f) => Err(StoreError::Sqlite(f.to_sqlite())),
+            None => Ok(()),
+        }
+    }
+
     /// Take the gate that orders read-then-write persistence of live state.
     pub(super) fn persist_gate(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.gate.lock()
@@ -929,6 +957,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
+            fault: Mutex::new(None),
             path: Some(path.to_path_buf()),
         })
     }
@@ -944,6 +973,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
+            fault: Mutex::new(None),
             path: None,
         })
     }
@@ -976,6 +1006,7 @@ impl Store {
 
     /// Upsert one agent row immediately (crash-safe).
     pub(super) fn upsert_agent(&self, rec: &AgentRec, now_ms: u64) -> Result<(), StoreError> {
+        self.injected()?;
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let folded = rec.name.to_ascii_lowercase();
         let conn = self.conn.lock();
@@ -993,6 +1024,7 @@ impl Store {
 
     /// Delete one agent row immediately.
     pub(super) fn delete_agent(&self, name_folded: &str) -> Result<(), StoreError> {
+        self.injected()?;
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM agents WHERE name_folded = ?1",
@@ -1009,6 +1041,7 @@ impl Store {
         encrypted: bool,
         now_ms: u64,
     ) -> Result<(), StoreError> {
+        self.injected()?;
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let folded = rec.name.to_ascii_lowercase();
         let conn = self.conn.lock();
@@ -1039,6 +1072,7 @@ impl Store {
 
     /// Remove a deleted/retired room from durable storage.
     pub(super) fn delete_room(&self, name_folded: &str) -> Result<(), StoreError> {
+        self.injected()?;
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM rooms WHERE name_folded = ?1",
@@ -1242,12 +1276,124 @@ impl Store {
         tx.execute("DELETE FROM state_snapshot", [])?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
+        tx.execute("DELETE FROM mail_journal", [])?;
         tx.commit()?;
         if let Some(path) = &self.path {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             restrict_sidecar_perms(path);
         }
         Ok(())
+    }
+
+    /// True when a clean shutdown left a full snapshot, which is then the
+    /// authority for the mail it holds.
+    pub(super) fn has_clean_snapshot(&self) -> Result<bool, StoreError> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row("SELECT 1 FROM state_snapshot WHERE id = 1", [], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Set the journal's commit durability (`PRAGMA synchronous`).
+    pub(super) fn set_sync(&self, sync: super::journal::JournalSync) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.pragma_update(None, "synchronous", sync.pragma())?;
+        Ok(())
+    }
+
+    /// Commit one batch of journal ops in a single transaction (the commit
+    /// boundary) and advance the persisted id watermark to `next_id`. Message
+    /// ops are read from the live message now: a dead one deletes its row, a
+    /// live one inserts it or moves its read mark forward, so retrying a
+    /// batch changes nothing.
+    pub(super) fn commit_journal(
+        &self,
+        ops: &[super::journal::Op],
+        next_id: u64,
+    ) -> Result<(), StoreError> {
+        use super::journal::{MailRec, Op};
+        self.injected()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
+            let mut delete = tx.prepare("DELETE FROM mail_journal WHERE id = ?1")?;
+            let mut forget = tx.prepare("DELETE FROM mail_journal WHERE to_folded = ?1")?;
+            let mut compact =
+                tx.prepare("DELETE FROM mail_journal WHERE read_ms != 0 AND read_ms < ?1")?;
+            for op in ops {
+                match op {
+                    Op::Upsert(m) if m.is_dead() => {
+                        delete.execute(params![m.id as i64])?;
+                    }
+                    Op::Upsert(m) => {
+                        upsert.execute(mail_params(&MailRec::of(m)))?;
+                    }
+                    Op::ForgetTo(folded) => {
+                        forget.execute(params![folded])?;
+                    }
+                    Op::Compact(cutoff) => {
+                        compact.execute(params![*cutoff as i64])?;
+                    }
+                }
+            }
+        }
+        upsert_next_id_tx(&tx, next_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace the whole journal with `recs` in one transaction: the clean
+    /// snapshot (or live memory after dropped ops) is the authority.
+    pub(super) fn replace_journal(
+        &self,
+        recs: &[super::journal::MailRec],
+        next_id: u64,
+    ) -> Result<(), StoreError> {
+        self.injected()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM mail_journal", [])?;
+        {
+            let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
+            for rec in recs {
+                upsert.execute(mail_params(rec))?;
+            }
+        }
+        upsert_next_id_tx(&tx, next_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every journaled message, oldest id first.
+    pub(super) fn load_journal(&self) -> Result<Vec<super::journal::MailRec>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, from_name, to_name, body, created_ms, read_ms
+             FROM mail_journal ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(super::journal::MailRec {
+                id: row.get::<_, i64>(0)? as u64,
+                from: row.get(1)?,
+                to: row.get(2)?,
+                body: row.get(3)?,
+                created_ms: row.get::<_, i64>(4)? as u64,
+                read_ms: row.get::<_, i64>(5)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Rows in the journal.
+    pub(super) fn journal_len(&self) -> Result<u64, StoreError> {
+        let conn = self.conn.lock();
+        Ok(
+            conn.query_row("SELECT COUNT(*) FROM mail_journal", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64,
+        )
     }
 
     /// Flush all pending in-memory telemetry deltas into SQLite in one batched
@@ -1260,6 +1406,7 @@ impl Store {
         if !telemetry.has_pending() && next_id <= 1 {
             return Ok(());
         }
+        self.injected()?;
         let batch = telemetry.take();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1406,6 +1553,7 @@ impl Store {
     /// (and excess rows beyond [`MAX_STAT_ROWS`]), and keep the newest
     /// [`MAX_AUDIT_EVENTS`] audit rows.
     pub(super) fn prune_old_stats(&self, now_ms: u64) -> Result<(), StoreError> {
+        self.injected()?;
         let cutoff = now_ms.saturating_sub(STATS_RETENTION_MS) as i64;
         let conn = self.conn.lock();
         conn.execute(
@@ -1662,6 +1810,23 @@ fn init_connection(conn: &Connection, file_backed: bool) -> Result<(), StoreErro
     conn.execute_batch(SCHEMA_SQL)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
+}
+
+const UPSERT_MAIL_SQL: &str =
+    "INSERT INTO mail_journal(id, from_name, to_name, to_folded, body, created_ms, read_ms)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+     ON CONFLICT(id) DO UPDATE SET read_ms = MAX(read_ms, excluded.read_ms)";
+
+fn mail_params(rec: &super::journal::MailRec) -> (i64, &str, &str, String, &str, i64, i64) {
+    (
+        rec.id as i64,
+        &rec.from,
+        &rec.to,
+        rec.to.to_ascii_lowercase(),
+        &rec.body,
+        rec.created_ms as i64,
+        rec.read_ms as i64,
+    )
 }
 
 /// True when a serialized room's signed journal contains at least one MLS

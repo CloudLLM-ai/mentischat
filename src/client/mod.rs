@@ -25,7 +25,9 @@ pub mod gateway;
 mod handler;
 pub mod http;
 pub mod identity;
+pub mod listen;
 pub mod proxy;
+pub mod refresh;
 pub mod session;
 pub mod stream;
 
@@ -82,6 +84,13 @@ pub enum ClientError {
     /// A precondition of the operation does not hold (not a secure room, not
     /// an admin, a peer whose identity does not match).
     Usage(String),
+    /// A daemon that sends ack receipts did not confirm an ack in time. The
+    /// outcome is unknown, not a refusal: the daemon may still apply the ack
+    /// (the mail is then read) or never have seen it (the mail comes again).
+    AckUnconfirmed {
+        /// The highest message id the ack covered.
+        up_to: u64,
+    },
 }
 
 impl ClientError {
@@ -113,6 +122,10 @@ impl fmt::Display for ClientError {
             Self::Storage(m) => write!(f, "storage: {m}"),
             Self::InUse { agent } => write!(f, "another session is using {agent}"),
             Self::Usage(m) => f.write_str(m),
+            Self::AckUnconfirmed { up_to } => write!(
+                f,
+                "the daemon did not confirm the ack up to {up_to} in time; it may or may not have been applied"
+            ),
         }
     }
 }

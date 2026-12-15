@@ -2071,11 +2071,23 @@ async fn the_overview_says_who_is_listening() {
     assert_eq!(presence("Vega")["streams"], 1);
     assert_eq!(presence("Orion")["takeovers"], 1);
     assert_eq!(presence("Idle")["listening"], false);
+    assert_eq!(presence("Vega")["wake"], "stream", "stream-only evidence");
+    assert_eq!(presence("Idle")["wake"], "none");
+    let idle = o["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "Idle")
+        .unwrap();
+    assert!(idle["lastRead"].is_null(), "no confirmed read yet");
+    assert!(idle["queued"].is_number(), "pending count");
     drop((first, second));
 
     let page = send(&app, get("/dashboard", Some(&cookie))).await;
     assert!(page.body.contains("<th>Listening</th>"), "the column");
     assert!(page.body.contains("listenBadge("), "the badge");
+    assert!(page.body.contains("lastReadCell("), "the last read cell");
+    assert!(page.body.contains("if (!p || !p.wake)"), "older daemons");
 }
 
 /// `/health` and the dashboard overview say what the HTTP gateway is doing,

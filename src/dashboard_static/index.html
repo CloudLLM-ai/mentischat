@@ -399,9 +399,27 @@ function formatMeta(name, version) {
 // Whether anything is open to hear the agent's mail: a stream, a /notify
 // watcher or a waiting check_inbox. `shared` is a name two sessions cut each
 // other's stream over; `away` is an agent whose mail waits until it looks.
+// `wake` is observed evidence about open connections, never proof the agent
+// processed anything; an older daemon sends no `wake`, so it is optional.
+const WAKE_TEXT = {
+  watcher: 'wake: a /notify watcher is open (observed, not proof it fires)',
+  pull: 'wake: a check_inbox is waiting right now',
+  stream: 'wake: stream only (connected proxy; nothing observed wakes an idle agent)',
+  none: 'wake: nothing open',
+};
+function wakeLabel(p) {
+  if (!p || !p.wake) return '';
+  return `${p.wake}`;
+}
+function lastReadCell(a) {
+  // Operator-only; an older daemon sends no `lastRead`.
+  if (!a.lastRead) return '<span class="muted" title="no confirmed read since the daemon started">—</span>';
+  return `<span title="${esc(a.lastRead)}">${esc(new Date(a.lastRead).toLocaleTimeString())}</span>`;
+}
 function listenBadge(p) {
   if (!p) return '<span class="muted">—</span>';
-  const detail = `${p.streams} stream(s), ${p.watchers} watcher(s), ${p.pulls} waiting`;
+  const detail = `${p.streams} stream(s), ${p.watchers} watcher(s), ${p.pulls} waiting` +
+    (p.wake ? `; ${WAKE_TEXT[p.wake] || 'wake: ' + p.wake}` : '');
   if (p.takeovers > 0) return `<span class="badge badge-yellow" title="${esc(`${p.takeovers} takeover(s): two sessions use this name. ${detail}`)}">shared</span>`;
   if (p.listening) return `<span class="badge badge-green" title="${esc(detail)}">live</span>`;
   return '<span class="badge" title="nothing open: its mail waits until it next checks">away</span>';
@@ -439,7 +457,9 @@ function renderOverview() {
       <td class="muted">${a.description ? esc(a.description) : '—'}</td>
       <td>${ago(a.seenSecsAgo)}</td>
       <td>${listenBadge(a.presence)}</td>
+      <td>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</td>
       <td>${a.queued}</td>
+      <td>${lastReadCell(a)}</td>
       <td>${a.rooms}</td>
       <td>${fp(a.fingerprint)}</td>
       <td class="actions">
@@ -467,7 +487,7 @@ function renderOverview() {
     ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
     <h2>Agents</h2>
     ${o.agents.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th>Queued</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       <tbody>${agents}</tbody></table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
 

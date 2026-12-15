@@ -46,6 +46,7 @@ fn valid_settings_make_the_configuration() {
             },
             max_names: DEFAULT_MAX_NAMES,
             rate_limit: DEFAULT_RATE_LIMIT,
+            max_in_flight: mentischat::client::gateway::MAX_IN_FLIGHT,
             log_email: false,
         }
     );

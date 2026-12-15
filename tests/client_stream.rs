@@ -343,6 +343,11 @@ async fn run_stdio_handles_chunked_stdin_ops_commands_secure_rooms_and_errors() 
         Bus::new(&dir.path().join("daemon"))
             .unwrap()
             .with_room_capacity(2)
+            // The test replaces the bridge's stream at once: no cooldown.
+            .with_lease_timing(mentischat::bus::LeaseTiming {
+                takeover_cooldown_ms: 0,
+                ..Default::default()
+            })
             .with_signatures_required(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -555,6 +560,12 @@ async fn stream_covers_secure_rooms_ops_skipped_pull_and_stale_counter() {
         Bus::new(&dir.path().join("daemon"))
             .unwrap()
             .with_room_capacity(2)
+            // The bridges open the moment the test's own streams are dropped,
+            // before the daemon has seen them close: no cooldown.
+            .with_lease_timing(mentischat::bus::LeaseTiming {
+                takeover_cooldown_ms: 0,
+                ..Default::default()
+            })
             .with_signatures_required(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

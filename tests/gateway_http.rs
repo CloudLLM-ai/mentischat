@@ -83,6 +83,7 @@ fn config(access: &TestAccess) -> GatewayConfig {
         access: access.config(),
         max_names: 16,
         rate_limit: 10_000,
+        max_in_flight: gateway::MAX_IN_FLIGHT,
         log_email: false,
     }
 }
@@ -1305,10 +1306,14 @@ async fn a_waiting_check_inbox_does_not_block_a_send_as_the_same_name() {
 /// calls in flight, a request is refused 503 at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_past_the_in_flight_cap_are_refused_503() {
-    let mut gw = gateway().await;
+    // A small cap keeps the test to a dozen sockets: the production cap of 64
+    // needed 80 concurrent connections and ran out of file descriptors under
+    // a default `ulimit -n 256` (macOS) while other tests ran alongside.
+    const CAP: usize = 4;
+    let mut gw = gateway_with(|c| c.max_in_flight = CAP).await;
     gw.register("Vega").await;
     let mut waiters = Vec::new();
-    for id in 0..80u64 {
+    for id in 0..(CAP as u64 * 3) {
         let (token, url, http) = (gw.access.token(), gw.url(), gw.http.clone());
         waiters.push(tokio::spawn(async move {
             let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -1329,6 +1334,10 @@ async fn calls_past_the_in_flight_cap_are_refused_503() {
         }
     }
     assert!(refused >= 1, "some calls past the cap are refused");
+    assert!(
+        refused <= CAP * 2,
+        "at least {CAP} calls are admitted, refused {refused}"
+    );
     let (err, reply) = gw
         .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
         .await;

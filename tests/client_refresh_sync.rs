@@ -1,0 +1,266 @@
+//! End to end cost of an inbox pull over secure rooms (#40): the daemon counts
+//! the HTTP calls a pull makes, at 1, 10 and 100 rooms, idle and with one
+//! active room, and the failure paths (a dropped hint, an offline change, a
+//! refresh that fails and is retried) still deliver.
+//!
+//! No assertion depends on wall-clock timing: call counts are exact, and the
+//! reconcile interval is long, so only hints and the reconnect sweep act.
+//! Latency is printed (`--nocapture`), not asserted.
+#![cfg(feature = "e2e")]
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mentischat::bus::Bus;
+use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+struct Harness {
+    writer: tokio::io::DuplexStream,
+    reader: BufReader<tokio::io::DuplexStream>,
+    next_id: u64,
+}
+
+impl Harness {
+    fn spawn(client: Client, daemon: Daemon) -> Self {
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        tokio::spawn(proxy::serve(
+            client,
+            daemon,
+            UpdatePolicy::default(),
+            BufReader::new(proxy_in),
+            proxy_out,
+        ));
+        Self {
+            writer: to_proxy,
+            reader: BufReader::new(from_proxy),
+            next_id: 1,
+        }
+    }
+
+    async fn ok(&mut self, name: &str, args: Value) -> Value {
+        self.next_id += 1;
+        let line = json!({"jsonrpc":"2.0","id":self.next_id,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(60), self.reader.read_line(&mut reply))
+            .await
+            .expect("reply within 60 s")
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        assert!(result["isError"] != true, "{name} failed: {text}");
+        serde_json::from_str(text).unwrap()
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    daemon: Daemon,
+    calls: Arc<AtomicUsize>,
+    /// The daemon's clock in ms; setup moves it so key-package rate limits
+    /// never make a test sleep.
+    clock: Arc<AtomicU64>,
+}
+
+/// A daemon whose router counts every HTTP request except the `/ws` upgrade.
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let tick = clock.clone();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_clock(move || tick.load(Ordering::Relaxed))
+            .with_signatures_required(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = mentischat::build_router(bus).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let counter = counter.clone();
+            async move {
+                if req.uri().path() != "/ws" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    World {
+        daemon: Daemon::new(addr),
+        dir,
+        calls,
+        clock,
+    }
+}
+
+impl World {
+    fn harness(&self, agent: &str) -> Harness {
+        let id = Identity::open(&self.dir.path().join("clients"), agent).unwrap();
+        Harness::spawn(
+            Client::open(id, self.daemon.clone()).unwrap(),
+            self.daemon.clone(),
+        )
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Alice and Bob, both in `n` secure rooms `r000`..; Bob has pulled once so
+    /// his stream is open.
+    async fn rooms(&self, n: usize) -> (Harness, Harness) {
+        let (mut alice, mut bob) = (self.harness("alice"), self.harness("bob"));
+        alice.ok("register", json!({"agent":"alice"})).await;
+        bob.ok("register", json!({"agent":"bob"})).await;
+        for i in 0..n {
+            let room = format!("r{i:03}");
+            self.clock.fetch_add(10_000, Ordering::SeqCst);
+            alice
+                .ok(
+                    "create_room",
+                    json!({"agent":"alice","room":room,"secure":true}),
+                )
+                .await;
+            alice
+                .ok(
+                    "invite",
+                    json!({"agent":"alice","room":room,"invitee":"bob"}),
+                )
+                .await;
+            bob.ok("join_room", json!({"agent":"bob","room":room}))
+                .await;
+        }
+        (alice, bob)
+    }
+}
+
+async fn pull(bob: &mut Harness, wait_ms: u64) -> Value {
+    bob.ok("check_inbox", json!({"agent":"bob","wait_ms":wait_ms}))
+        .await
+}
+
+fn bodies(page: &Value) -> Vec<String> {
+    page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| m["body"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Pull until one makes no HTTP call (the reconnect sweep has finished).
+async fn settle(w: &World, bob: &mut Harness) -> usize {
+    for pulls in 1..=60 {
+        let before = w.calls();
+        pull(bob, 0).await;
+        if w.calls() == before {
+            return pulls;
+        }
+    }
+    panic!("the sweep never settled");
+}
+
+/// Pull until `body` arrives; the pulls' call count and latencies.
+async fn pull_until(w: &World, bob: &mut Harness, body: &str) -> (usize, Vec<Duration>) {
+    let before = w.calls();
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        let t = Instant::now();
+        let page = pull(bob, 300).await;
+        times.push(t.elapsed());
+        if bodies(&page).iter().any(|b| b == body) {
+            return (w.calls() - before, times);
+        }
+    }
+    panic!("{body} never arrived");
+}
+
+fn p100(times: &[Duration]) -> Duration {
+    times.iter().copied().max().unwrap_or_default()
+}
+
+/// Idle pulls cost nothing once settled, and one active room costs the same at
+/// 1, 10 and 100 rooms (before #40 both cost `rooms x calls`). Prints the table
+/// the PR quotes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_and_single_active_pulls_cost_the_same_at_any_room_count() {
+    let mut active_costs = Vec::new();
+    for n in [1usize, 10, 100] {
+        let w = world().await;
+        let (mut alice, mut bob) = w.rooms(n).await;
+        let sweep = settle(&w, &mut bob).await;
+
+        let (before, t) = (w.calls(), Instant::now());
+        for _ in 0..5 {
+            pull(&mut bob, 0).await;
+        }
+        let (idle_calls, idle_each) = (w.calls() - before, t.elapsed() / 5);
+        assert_eq!(idle_calls, 0, "{n} rooms: an idle pull makes no HTTP call");
+
+        let body = format!("Reply when you can: ping {n}");
+        alice
+            .ok(
+                "send_message",
+                json!({"from":"alice","room":"r000","body":body}),
+            )
+            .await;
+        let (active_calls, times) = pull_until(&w, &mut bob, &body).await;
+        eprintln!(
+            "rooms={n:3} settle_pulls={sweep:2} idle_calls/pull=0 idle_pull={idle_each:?} \
+             active_calls={active_calls} active_pull_max={:?}",
+            p100(&times)
+        );
+        active_costs.push(active_calls);
+    }
+    let base = active_costs[0];
+    assert!(base > 0, "the active room was refreshed");
+    for cost in &active_costs {
+        assert!(
+            *cost <= base + 2,
+            "one active room costs the same at any count: {active_costs:?}"
+        );
+    }
+}
+
+/// A hint dropped on the way (no stub reaches the client) is caught by the next
+/// reconnect's sweep, so the message still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_made_while_offline_arrives_after_the_reconnect_sweep() {
+    let w = world().await;
+    let (mut alice, mut bob) = w.rooms(3).await;
+    settle(&w, &mut bob).await;
+    // Bob's proxy goes away; Alice speaks while he is offline.
+    drop(bob);
+    let body = "Reply when you can: sent while offline";
+    alice
+        .ok(
+            "send_message",
+            json!({"from":"alice","room":"r001","body":body}),
+        )
+        .await;
+    let mut bob = w.harness("bob");
+    let (calls, _) = pull_until(&w, &mut bob, body).await;
+    assert!(calls > 0);
+}

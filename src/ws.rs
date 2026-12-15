@@ -28,7 +28,9 @@
 //!   carried a `ref`, sent after the acknowledgement has been applied, so the
 //!   messages up to `ID` are read (`history` shows them) when it arrives. An
 //!   `ack` without a `ref` gets no reply; one that fails gets an `error`
-//!   frame, with its `ref` if it had one.
+//!   frame, with its `ref` if it had one. An `ack` from a stream a newer one
+//!   has replaced applies nothing and gets `{"type":"error","error":
+//!   "stream_superseded"}`, never `acked`.
 //! - `{"type":"receipt","ref":..,...}` and `{"type":"error","ref":..,"error":..}`:
 //!   the reply to a `send`, with the `send_message` receipt or the contract
 //!   error. `{"type":"batch","ref":..,"results":[...]}`: the replies to a
@@ -426,6 +428,13 @@ async fn send_push(socket: &mut WebSocket, push: PushFrame) -> Result<(), ()> {
     Ok(())
 }
 
+/// `{"type":"error","error":"stream_superseded"}`: the reply to an `ack` from a
+/// stream a newer one replaced. Nothing was acknowledged, so the client must
+/// not treat the mail as read: it is redelivered to the new holder.
+fn superseded_frame(reference: Option<&Value>) -> Value {
+    typed("error", json!({ "error": "stream_superseded" }), reference)
+}
+
 /// `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that carried
 /// a `ref`, sent once the acknowledgement has been applied. `upTo` is the id
 /// acknowledged, as a string like every other message id on the wire.
@@ -559,8 +568,9 @@ pub fn parse_frame(text: &str) -> Result<ClientFrame, FrameError> {
 async fn reply_to(bus: &Bus, session: &StreamSession, text: &str) -> Option<Value> {
     match parse_frame(text) {
         Err(e) => Some(error_frame(&e.error, e.reference.as_ref())),
-        Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack(session, up_to) {
-            Ok(_) => reference.map(|r| acked_frame(up_to, &r)),
+        Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack_live(session, up_to) {
+            Ok(Some(_)) => reference.map(|r| acked_frame(up_to, &r)),
+            Ok(None) => Some(superseded_frame(reference.as_ref())),
             Err(e) => Some(error_frame(&e, reference.as_ref())),
         },
         Ok(ClientFrame::Send { reference, item }) => {

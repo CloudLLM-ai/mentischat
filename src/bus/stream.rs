@@ -403,6 +403,27 @@ impl Bus {
         }))
     }
 
+    /// Like [`stream_ack`](Self::stream_ack), but `Ok(None)` when `session`
+    /// was taken over by a newer stream (its epoch is stale), in which case
+    /// nothing was applied. The mail it holds is redelivered to the new
+    /// holder, so a caller must not report the ack as done.
+    ///
+    /// # Errors
+    ///
+    /// `shutting_down`.
+    pub fn stream_ack_live(
+        &self,
+        session: &StreamSession,
+        up_to: u64,
+    ) -> Result<Option<usize>, MailErr> {
+        if session.taken_over() {
+            return Ok(None);
+        }
+        let acked = self.stream_ack(session, up_to)?;
+        // A takeover that landed meanwhile may have discarded the ack.
+        Ok((!session.taken_over()).then_some(acked))
+    }
+
     /// Acknowledge, cumulatively, every message pushed to `session` with an
     /// id up to `up_to`: direct mail is marked read now, and the window frees
     /// for more. Each acknowledged message is logged as read. Returns how many

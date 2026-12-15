@@ -367,3 +367,21 @@ async fn opening_a_stream_needs_a_registered_agent() {
     pair(&bus).await;
     assert!(bus.check_registered(&name("a")).is_ok());
 }
+
+/// An ack from a stream a newer one replaced applies nothing, so it must be
+/// reported as not applied (`None`), never as a success; the live stream's ack
+/// still counts.
+#[tokio::test]
+async fn an_ack_from_a_superseded_stream_is_reported_as_not_applied() {
+    let (_d, bus) = fresh_bus("superseded_ack");
+    pair(&bus).await;
+    let first = open(&bus, "b");
+    bus.send(&name("a"), &name("b"), "one".into())
+        .await
+        .unwrap();
+    bus.stream_push(&first).unwrap().unwrap();
+    let second = open(&bus, "b");
+    assert_eq!(bus.stream_ack_live(&first, u64::MAX).unwrap(), None);
+    bus.stream_push(&second).unwrap().unwrap();
+    assert_eq!(bus.stream_ack_live(&second, u64::MAX).unwrap(), Some(1));
+}

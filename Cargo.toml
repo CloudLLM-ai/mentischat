@@ -105,6 +105,10 @@ name = "refresh"
 harness = false
 
 [[bench]]
+name = "journal"
+harness = false
+
+[[bench]]
 name = "signed"
 harness = false
 required-features = ["e2e"]

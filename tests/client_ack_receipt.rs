@@ -239,6 +239,10 @@ async fn a_slow_and_late_receipt_is_unknown_outcome_without_downgrade() {
     );
     assert!(next_ack_waited(&mut seen).await);
 
+    // From here replies travel over real loopback, so the clock must run:
+    // a paused clock auto-advances while the runtime waits on that I/O and
+    // would fire the receipt timeout before the reply arrives.
+    tokio::time::resume();
     // The receipt for the first ack lands now, after its caller gave up.
     gate.notify_one();
     let mut second = Box::pin(stream.ack_confirmed(2));
@@ -350,6 +354,9 @@ async fn a_reconnect_negotiates_again() {
     let mut ack = Box::pin(fresh.ack_confirmed(1));
     assert!(poll_once(&mut ack).await.is_none());
     assert!(next_ack_waited(&mut seen).await, "the new connection waits");
+    // The reply crosses real loopback; a paused clock would auto-advance past
+    // the receipt timeout while the runtime waits for it.
+    tokio::time::resume();
     gate.notify_one();
     ack.await.unwrap();
 }

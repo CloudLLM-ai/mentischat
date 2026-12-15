@@ -2343,3 +2343,146 @@ async fn the_gateway_switch_is_local_only_and_needs_a_gateway() {
         "the refused request changed nothing"
     );
 }
+
+/// The MCP `list_agents` tool and the dashboard overview describe one agent's
+/// presence identically (streams, watchers, pulls, wake evidence, takeovers),
+/// and MCP never carries the operator-only `lastRead` or the private pending
+/// count.
+#[tokio::test]
+async fn mcp_and_the_dashboard_agree_on_presence_and_mcp_hides_last_read() {
+    let (_d, bus, app) = app_with(Some("4242"));
+    traffic(&bus).await;
+    common::register(&bus, &["Idle", "Parked"]).await;
+    let cookie = login(&app).await;
+    let _vega = bus.open_stream(&common::name("Vega")).unwrap();
+    let _first = bus.open_stream(&common::name("Orion")).unwrap();
+    let _second = bus.open_stream(&common::name("Orion")).unwrap();
+    let waiting = {
+        let bus = bus.clone();
+        tokio::spawn(async move { bus.check_inbox(&common::name("Parked"), 30_000).await })
+    };
+    while bus
+        .overview()
+        .await
+        .unwrap()
+        .agents
+        .iter()
+        .find(|a| a.name == "Parked")
+        .is_some_and(|a| !a.presence.listening)
+    {
+        tokio::task::yield_now().await;
+    }
+
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_agents", "arguments": {}}});
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let reply = send(&app, req).await.json();
+    let mcp: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let overview = send(&app, get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .json();
+    let find = |list: &Value, who: &str| -> Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == who)
+            .unwrap_or_else(|| panic!("{who} missing"))
+            .clone()
+    };
+    for who in ["Vega", "Orion", "Idle", "Parked"] {
+        let (m, d) = (find(&mcp["agents"], who), find(&overview["agents"], who));
+        assert!(m["presence"].is_object(), "{who}: {m}");
+        assert_eq!(m["presence"], d["presence"], "{who} agree");
+        assert!(
+            m.get("lastRead").is_none(),
+            "{who}: MCP hides lastRead: {m}"
+        );
+        assert!(d.get("lastRead").is_some(), "{who}: the dashboard has it");
+    }
+    assert_eq!(find(&mcp["agents"], "Parked")["presence"]["wake"], "pull");
+    assert_eq!(find(&mcp["agents"], "Orion")["presence"]["takeovers"], 1);
+    waiting.abort();
+}
+
+/// An overview from an older daemon (no `wake`, no `lastRead`, even no
+/// `presence`) renders without `undefined`, `Invalid Date` or an exception.
+/// The page's own functions run under Node, when it is installed; the test
+/// skips (and says so) when it is not.
+#[test]
+fn the_page_renders_an_overview_from_an_older_daemon() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let html = include_str!("../src/dashboard_static/index.html");
+    let from = html.find("const WAKE_TEXT").expect("WAKE_TEXT");
+    let to = html.find("// The HTTP gateway's state").expect("gateway");
+    let functions = &html[from..to];
+    let script = format!(
+        "const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\"/g,'&quot;');\n\
+         {functions}\n\
+         const old = {{ listening: true, streams: 1, watchers: 0, pulls: 0, takeovers: 0 }};\n\
+         const out = {{\n\
+           noPresence: listenBadge(undefined),\n\
+           noWake: listenBadge(old),\n\
+           wakeOld: wakeLabel(old),\n\
+           wakeNone: wakeLabel(undefined),\n\
+           lastReadOld: lastReadCell({{ name: 'x' }}),\n\
+           lastReadNull: lastReadCell({{ lastRead: null }}),\n\
+           wakeNew: wakeLabel({{ wake: 'stream' }}),\n\
+           badgeNew: listenBadge(Object.assign({{ wake: 'watcher' }}, old)),\n\
+         }};\n\
+         console.log(JSON.stringify(out));"
+    );
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            eprintln!("SKIPPED: node is not installed, the page functions were not executed");
+            return;
+        }
+    };
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let all = v.to_string();
+    assert!(
+        !all.contains("undefined") && !all.contains("Invalid Date"),
+        "{all}"
+    );
+    assert!(v["noPresence"].as_str().unwrap().contains('—'));
+    assert!(v["noWake"].as_str().unwrap().contains("live"));
+    assert!(
+        !v["noWake"].as_str().unwrap().contains("wake:"),
+        "no wake text without wake"
+    );
+    assert_eq!(v["wakeOld"], "");
+    assert_eq!(v["wakeNone"], "");
+    assert!(v["lastReadOld"].as_str().unwrap().contains('—'));
+    assert!(v["lastReadNull"].as_str().unwrap().contains('—'));
+    assert_eq!(v["wakeNew"], "stream");
+    assert!(v["badgeNew"]
+        .as_str()
+        .unwrap()
+        .contains("a /notify watcher is open"));
+}

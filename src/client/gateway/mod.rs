@@ -598,9 +598,13 @@ async fn dispatch(
 /// A caller that hangs up (a timeout, a closed tab) makes the server drop the
 /// request's future. A `check_inbox` dropped between pulling mail off the
 /// stream and acknowledging it would lose that mail, so the call runs in its
-/// own task and the request only waits for its answer. When nobody is left
-/// to take the answer, [`Gateway::park_undelivered`] keeps it for the name's
-/// next `check_inbox`.
+/// own task and the request only waits for its answer. The mail a
+/// `check_inbox` pulled is acknowledged at the daemon only once the request
+/// has taken the answer ([`Gateway::confirm`]). When nobody is left to take it,
+/// [`Gateway::park_undelivered`] keeps the page for the name's next
+/// `check_inbox` and the mail stays unacknowledged, so a gateway restart
+/// returns it to the inbox (at least once). The HTTP fallback, used when the
+/// name has no stream, still marks mail read when the daemon answers.
 async fn call_detached(
     gateway: &Arc<Gateway>,
     tool: &str,
@@ -615,9 +619,23 @@ async fn call_detached(
     scope.spawn(async move {
         // Held until the call itself ends, even when its request is gone.
         let _permit = permit;
-        let result = gateway.call(&tool, &args, user_agent.as_deref()).await;
-        if let Err(result) = reply.send(result) {
-            gateway.park_undelivered(&tool, &args, &result).await;
+        let (result, ticket) = gateway
+            .call_ticketed(&tool, &args, user_agent.as_deref())
+            .await;
+        match reply.send(result) {
+            // The request took the page: only now is its mail acknowledged.
+            Ok(()) => {
+                if let Some(ticket) = ticket {
+                    gateway.confirm(ticket).await;
+                }
+            }
+            // Nobody took it: park it, and leave its mail unacknowledged at
+            // the daemon so a restart returns it to the inbox. The ticket
+            // (and with it the gate) is dropped without an ack.
+            Err(result) => {
+                gateway.park_undelivered(&tool, &args, &result).await;
+                drop(ticket);
+            }
         }
     });
     answer.await.unwrap_or_else(|_| {

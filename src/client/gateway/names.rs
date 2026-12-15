@@ -51,6 +51,12 @@ pub(super) struct Entry {
     pub(super) name: String,
     /// The proxy state, behind the guard described in the module docs.
     pub(super) slot: SlotMutex<Slot>,
+    /// Serializes calls to the name across a deferred acknowledgement: a
+    /// `check_inbox` that pulled mail keeps it until the live request has
+    /// taken the answer and the ack is confirmed, so the next call (a
+    /// `history`, say) sees the mail as read. Taken before the slot, released
+    /// after it, and never held while a `check_inbox` waits for mail.
+    pub(super) gate: Arc<SlotMutex<()>>,
 }
 
 /// The bound names, by lower-case name.
@@ -80,6 +86,7 @@ impl NameTable {
                 Arc::new(Entry {
                     name: name.to_string(),
                     slot: SlotMutex::new(Slot::Vacant),
+                    gate: Arc::new(SlotMutex::new(())),
                 })
             })
             .clone()

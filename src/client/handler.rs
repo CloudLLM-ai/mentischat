@@ -81,6 +81,17 @@ pub(super) struct Bound {
     /// mail of the one that has it. `None` only if the system's random
     /// source failed, which leaves this session unfenced as before.
     session: Option<SessionId>,
+    /// Gateway mode: a pull does not acknowledge what it handed over. It
+    /// leaves the id in `pending_ack`, and the gateway acknowledges it
+    /// ([`Bound::confirm_deferred_ack`]) only once the live request has taken
+    /// the page. Mail parked for a caller that hung up stays unacknowledged,
+    /// so a gateway restart returns it to the inbox.
+    defer_acks: bool,
+    /// The cumulative id the last pull left to acknowledge in deferred mode.
+    pending_ack: Option<u64>,
+    /// Set when a deferred ack failed after its page was handed over: the next
+    /// page carries it as a warning, the one place left to report it.
+    ack_warning: Option<String>,
 }
 
 /// How long a proxy whose stream another session took leaves that stream
@@ -118,6 +129,47 @@ impl Bound {
             Some(earlier) => join_pages(earlier, page),
             None => page,
         });
+    }
+
+    /// Switch to deferred acknowledgements (the gateway's mode, see the
+    /// `defer_acks` field).
+    pub(crate) fn defer_acks(&mut self) {
+        self.defer_acks = true;
+    }
+
+    /// The acknowledgement the last pull left pending, if any; taking it
+    /// makes the caller responsible for [`Bound::confirm_deferred_ack`].
+    pub(crate) fn take_pending_ack(&mut self) -> Option<u64> {
+        self.pending_ack.take()
+    }
+
+    /// Acknowledge `up_to` on the open stream now that the page it covers has
+    /// been handed to a live caller. A failed ack ends the stream, so the
+    /// daemon returns the mail; the repeat is dropped by the seen set, so it
+    /// costs a repeat, never a loss or a duplicate.
+    pub(crate) async fn confirm_deferred_ack(&mut self, up_to: u64) {
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        match stream.ack_confirmed(up_to).await {
+            Ok(()) => self.seen.acknowledged(up_to),
+            Err(e) => {
+                tracing::warn!(agent = %self.client.agent(), error = %e, "deferred ack failed; the repeat will be dropped");
+                self.ack_warning = Some(format!(
+                    "ack_failed: {e}; the previous page's messages were delivered and the daemon will send them again, which this client drops"
+                ));
+                self.stream = None;
+            }
+        }
+    }
+
+    /// The ids of the messages in the page parked for the next `check_inbox`.
+    fn parked_ids(&self) -> Vec<u64> {
+        self.parked
+            .as_ref()
+            .and_then(|p| p["messages"].as_array())
+            .map(|ms| ms.iter().filter_map(msg_id).collect())
+            .unwrap_or_default()
     }
 
     /// Ensure a live `/ws` stream is open for this bound agent.
@@ -216,6 +268,9 @@ impl Session {
             parked: None,
             yielded_until: None,
             session: SessionId::generate().ok(),
+            defer_acks: false,
+            pending_ack: None,
+            ack_warning: None,
         }))
     }
 
@@ -398,6 +453,9 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         parked: None,
         yielded_until: None,
         session: SessionId::generate().ok(),
+        defer_acks: false,
+        pending_ack: None,
+        ack_warning: None,
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
@@ -715,7 +773,14 @@ async fn send_message_tool(
         Err(e) => return failure(&e),
     };
     if wait_ms > 0 {
-        if let Ok(page) = pull_from_stream(bound, policy, 8, Duration::from_millis(wait_ms)).await {
+        if let Ok(page) =
+            pull_from_stream(bound, policy, 8, Duration::from_millis(wait_ms), &[]).await
+        {
+            // Only `check_inbox` pages are parked for a caller that hung up,
+            // so this reply's mail is acknowledged now, in either mode.
+            if let Some(up_to) = bound.take_pending_ack() {
+                bound.confirm_deferred_ack(up_to).await;
+            }
             if let Some(obj) = receipt.as_object_mut() {
                 obj.insert("messages".into(), page["messages"].clone());
                 obj.insert("remaining".into(), page["remaining"].clone());
@@ -1161,7 +1226,9 @@ async fn pull_from_stream(
     policy: &UpdatePolicy,
     limit: usize,
     wait: Duration,
+    held_back: &[u64],
 ) -> Result<Value, ClientError> {
+    bound.pending_ack = None;
     if bound
         .yielded_until
         .is_some_and(|until| std::time::Instant::now() < until)
@@ -1213,6 +1280,17 @@ async fn pull_from_stream(
     };
     // Verify and stage everything first; the ack comes last (see below).
     let all_ids: Vec<u64> = batch.messages.iter().filter_map(msg_id).collect();
+    // Gateway mode: ids parked for the next page count toward the cumulative
+    // ack, which is issued only after that page was handed over.
+    let ack_ids: Vec<u64> = if bound.defer_acks {
+        all_ids
+            .iter()
+            .copied()
+            .chain(held_back.iter().copied())
+            .collect()
+    } else {
+        all_ids.clone()
+    };
     let secure = bound.client.secure_rooms();
     let mut plain = Vec::with_capacity(batch.messages.len());
     let mut stubs: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
@@ -1261,7 +1339,11 @@ async fn pull_from_stream(
     for m in &messages {
         bound.seen.insert(m);
     }
-    let ack_failure = match (contiguous_ack(&all_ids, &held), bound.stream.as_mut()) {
+    let up_to = contiguous_ack(&ack_ids, &held);
+    if bound.defer_acks {
+        bound.pending_ack = up_to;
+    }
+    let ack_failure = match (up_to.filter(|_| !bound.defer_acks), bound.stream.as_mut()) {
         (Some(up_to), Some(stream)) => match stream.ack_confirmed(up_to).await {
             Ok(()) => {
                 bound.seen.acknowledged(up_to);
@@ -1271,6 +1353,7 @@ async fn pull_from_stream(
         },
         _ => None,
     };
+    warnings.extend(bound.ack_warning.take());
     if let Some(e) = &ack_failure {
         tracing::warn!(agent = %bound.client.agent(), error = %e, "ack failed; mail delivered, repeat will be dropped");
         warnings.push(format!(
@@ -1353,13 +1436,14 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
     };
     // Mail parked for a caller that hung up goes first, and with it in hand
     // there is no reason to wait for more.
+    let parked_ids = bound.parked_ids();
     let parked = bound.parked.take();
     let wait = if parked.is_some() {
         Duration::ZERO
     } else {
         Duration::from_millis(wait_ms)
     };
-    match pull_from_stream(bound, policy, limit, wait).await {
+    match pull_from_stream(bound, policy, limit, wait, &parked_ids).await {
         Ok(page) => tool_result(
             &match parked {
                 Some(earlier) => join_pages(earlier, page),

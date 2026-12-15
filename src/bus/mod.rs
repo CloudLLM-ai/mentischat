@@ -339,6 +339,16 @@ impl Bus {
             snapshot::remove_snapshot(&self.data_dir)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
             self.legacy_snapshot = false;
+            if consume_snapshot {
+                // The import is the live tables now (agents, rooms) and the
+                // file is gone. Leaving the snapshot row would let a crash
+                // before the next clean stop restore this old state over
+                // everything created since. A crash before this line keeps
+                // the row, which is the whole import and still right: nothing
+                // has been served yet. With the journal on the row stays
+                // until `replace_journal` commits, which deletes it.
+                store.clear_snapshot()?;
+            }
         }
         self.store = Some(store);
         self.telemetry

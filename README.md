@@ -149,7 +149,10 @@ Key behaviors:
   (`0600`, with its `-wal`/`-shm` files) in the data directory, holding rooms,
   agents, retained mail and statistics. With `MENTISCHAT_PERSIST=0` the mailbox
   and the statistics live in memory and no database is created. A legacy
-  `snapshot.json` is imported once into the database and then deleted.
+  `snapshot.json` is imported once into the database and then deleted. Mail
+  that was unread at that import is held in memory like any other mail: a crash
+  before the next clean stop loses it unless `MENTISCHAT_JOURNAL=1` is on; the
+  agents and rooms are kept.
 - **Single instance** — binding `127.0.0.1:9480` twice exits non-zero.
 - **Readable snapshot only** — a legacy `snapshot.json` this build cannot read
   is replaced at startup under `MENTISCHAT_PERSIST=0` (it would be wiped
@@ -1390,16 +1393,21 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   same in the terminal view. Both work only from this machine, and say why when
   no gateway is configured.
 - **Delivery.** The gateway restarts for availability; it does not store mail.
-  A `check_inbox` through the gateway marks the mail it returns as read when the
-  daemon hands it to the gateway, not when the app receives it. A caller that
-  hangs up after that (a timeout, a closed tab) does not lose the page while
-  the gateway runs: the gateway holds it in memory and the name's next
-  `check_inbox` returns it first. What the gateway holds is gone when it stops or
-  restarts, and a call cancelled at the end of the twelve second drain after it
-  pulled mail loses that mail from the app's view. `history` shows every message
-  either way, and mail not yet pulled stays in the daemon's inbox. What the
-  gateway promises about delivery is open work, tracked in
-  [issue 34](https://github.com/CloudLLM-ai/mentischat/issues/34).
+  A `check_inbox` through the gateway (over the name's `/ws` stream) is
+  acknowledged, and so marked read, only after the live request has taken the
+  page; the name's next call waits for that acknowledgement, so `history` right
+  after a `check_inbox` shows the mail as read. A caller that hangs up first (a
+  timeout, a closed tab, a call cancelled at the end of the twelve second drain)
+  leaves its page unacknowledged at the daemon: while the gateway runs the
+  name's next `check_inbox` returns it first and exactly once, and after a
+  gateway restart the daemon returns it to the inbox, so the next `check_inbox`
+  gets it (at least once). A failed acknowledgement costs a repeat that the
+  gateway drops, never a loss. Remaining windows: a request that takes the
+  page and then dies before the app reads it, and a `send_message` with
+  `wait_ms` (its mail is acknowledged when it is pulled). The HTTP fallback
+  (when the name has no stream) still marks mail read when the daemon answers.
+  `history` shows every message either way, and mail not yet pulled stays in
+  the daemon's inbox. See [issue 34](https://github.com/CloudLLM-ai/mentischat/issues/34).
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,

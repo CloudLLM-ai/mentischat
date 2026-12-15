@@ -38,22 +38,53 @@ fn has_mail(result: &Value) -> bool {
     })
 }
 
+/// A `check_inbox` page's deferred acknowledgement: the cumulative id to
+/// acknowledge once the live request has taken the page, and the name's gate,
+/// held until then so the next call as the name waits for the ack.
+pub(super) struct Ticket {
+    entry: std::sync::Arc<Entry>,
+    up_to: u64,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
 impl Gateway {
-    /// Run one tool call and return its MCP result.
-    pub(super) async fn call(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+    /// Run one tool call. A `check_inbox` that pulled mail also returns the
+    /// [`Ticket`] of its deferred acknowledgement: the caller confirms it
+    /// with [`Gateway::confirm`] once the result has been taken, or drops it
+    /// (leaving the mail unacknowledged at the daemon) when it was not.
+    pub(super) async fn call_ticketed(
+        &self,
+        tool: &str,
+        args: &Value,
+        user_agent: Option<&str>,
+    ) -> (Value, Option<Ticket>) {
         let args = prepared(args);
         if let Some(refusal) = secure_refusal(tool, &args) {
-            return refusal;
+            return (refusal, None);
         }
-        let result = match tool {
-            "register" => self.register(args.clone(), user_agent).await,
+        let (result, ticket) = match tool {
+            "register" => (self.register(args.clone(), user_agent).await, None),
             // The one tool that takes no acting agent: the daemon's public
             // roster, forwarded as an unbound proxy forwards it. (`list_rooms`
             // shows an agent the private rooms it may see, so it acts as one.)
-            "list_agents" => forward(self.home.daemon(), tool, &args).await,
+            "list_agents" => (forward(self.home.daemon(), tool, &args).await, None),
             _ => self.act(tool, &args, user_agent).await,
         };
-        self.with_hint(result, acting_name(&args))
+        (self.with_hint(result, acting_name(&args)), ticket)
+    }
+
+    /// Acknowledge the mail a [`Ticket`] covers, then release the name's gate.
+    /// The slot is locked only for the ack itself.
+    pub(super) async fn confirm(&self, ticket: Ticket) {
+        let Ticket {
+            entry,
+            up_to,
+            _gate,
+        } = ticket;
+        let mut slot = entry.slot.lock().await;
+        if let Slot::Bound(bound) = &mut *slot {
+            bound.confirm_deferred_ack(up_to).await;
+        }
     }
 
     /// Keep the page a `check_inbox` produced for a caller that hung up, so
@@ -116,7 +147,12 @@ impl Gateway {
     /// up to [`MAX_WAIT_MS`]): it checks without waiting, lets go of the lock,
     /// and checks again every [`POLL_EVERY`] until mail comes or the wait is
     /// over.
-    async fn act(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+    async fn act(
+        &self,
+        tool: &str,
+        args: &Value,
+        user_agent: Option<&str>,
+    ) -> (Value, Option<Ticket>) {
         let wait = args
             .get("wait_ms")
             .and_then(crate::tools::uint)
@@ -128,26 +164,34 @@ impl Gateway {
         let mut now_args = args.clone();
         now_args["wait_ms"] = json!(0);
         loop {
-            let result = self.act_once(tool, &now_args, user_agent).await;
+            let (result, ticket) = self.act_once(tool, &now_args, user_agent).await;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || result["isError"] == true || has_mail(&result) {
-                return result;
+                return (result, ticket);
             }
             tokio::time::sleep(left.min(POLL_EVERY)).await;
         }
     }
 
     /// One call as a name, holding the name's lock for the call alone.
-    async fn act_once(&self, tool: &str, args: &Value, user_agent: Option<&str>) -> Value {
+    async fn act_once(
+        &self,
+        tool: &str,
+        args: &Value,
+        user_agent: Option<&str>,
+    ) -> (Value, Option<Ticket>) {
         let Some(name) = acting_name(args).map(str::to_string) else {
             let hint = missing_name_hint(&self.held());
-            return tool_result(
-                &json!({
-                    "error": "agent_required",
-                    "message": "name the agent this call acts as in its agent argument (from for send_message)",
-                    "hint": hint,
-                }),
-                true,
+            return (
+                tool_result(
+                    &json!({
+                        "error": "agent_required",
+                        "message": "name the agent this call acts as in its agent argument (from for send_message)",
+                        "hint": hint,
+                    }),
+                    true,
+                ),
+                None,
             );
         };
         loop {
@@ -155,15 +199,20 @@ impl Gateway {
                 Some(entry) => entry,
                 None if has_identity(self.home.dir(), &name) => self.names.get_or_insert(&name),
                 None => {
-                    return tool_result(
-                        &json!({
-                            "error": "register_first",
-                            "message": format!("{name} is not bound on this gateway: call register with the name first"),
-                        }),
-                        true,
+                    return (
+                        tool_result(
+                            &json!({
+                                "error": "register_first",
+                                "message": format!("{name} is not bound on this gateway: call register with the name first"),
+                            }),
+                            true,
+                        ),
+                        None,
                     )
                 }
             };
+            // The gate first, then the slot (see `Entry::gate`).
+            let gate = entry.gate.clone().lock_owned().await;
             let mut slot = entry.slot.lock().await;
             if matches!(*slot, Slot::Retired) {
                 continue;
@@ -179,7 +228,10 @@ impl Gateway {
                 if bound["isError"] == true {
                     // The daemon refused the reclaim: the name is registered
                     // with a different key (another client took it).
-                    return add_hint(bound, &refused_name_hint(&name, &self.held()));
+                    return (
+                        add_hint(bound, &refused_name_hint(&name, &self.held())),
+                        None,
+                    );
                 }
             }
             let Slot::Bound(bound) = &mut *slot else {
@@ -188,12 +240,20 @@ impl Gateway {
             if tool == "join_room" {
                 if let Some(room) = args.get("room").and_then(Value::as_str) {
                     if bound.secure_invite_waiting(room).await {
-                        return secure_refused();
+                        return (secure_refused(), None);
                     }
                 }
             }
             let (next, result) = call_bound(bound, &self.policy, tool, args).await;
-            return self.settle(&entry, &mut slot, next, result);
+            let pending = bound.take_pending_ack().filter(|_| tool == "check_inbox");
+            let result = self.settle(&entry, &mut slot, next, result);
+            // The gate stays held with the ticket until the ack is confirmed.
+            let ticket = pending.map(|up_to| Ticket {
+                entry: entry.clone(),
+                up_to,
+                _gate: gate,
+            });
+            return (result, ticket);
         }
     }
 
@@ -207,7 +267,8 @@ impl Gateway {
     ) -> Value {
         let (next, result) = bind(&self.home, args).await;
         match next {
-            Some(Session::Bound(bound)) => {
+            Some(Session::Bound(mut bound)) => {
+                bound.defer_acks();
                 **slot = Slot::Bound(bound);
             }
             _ => self.retire(entry, slot),

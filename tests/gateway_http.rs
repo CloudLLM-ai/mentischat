@@ -1386,3 +1386,175 @@ async fn a_stalled_request_body_is_answered_408() {
     assert!(read.is_ok(), "the gateway gave up on the stalled body");
     assert!(answer.contains("408"), "{answer}");
 }
+
+/// Hang up on a waiting `check_inbox` (as a caller's timeout does) and let the
+/// orphaned call pull `body` meanwhile.
+async fn hang_up_while_mail_arrives(gw: &Gw, local: &mut Local, name: &str, body: &str) {
+    let request = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "check_inbox",
+                    "arguments": { "agent": name, "wait_ms": 5000 } } });
+    let hung_up = gw
+        .http
+        .post(gw.url())
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(request.to_string())
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(hung_up.is_err(), "the caller gives up first");
+    let (err, receipt) = local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": name, "body": body }),
+        )
+        .await;
+    assert!(!err, "{receipt}");
+    // Time for the orphaned call to pull the mail and find nobody to take it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// Mail pulled for a caller that hung up is not acknowledged at the daemon:
+/// it stays unread, so it survives a gateway restart. A new gateway on the
+/// same key folder gets it on the name's next `check_inbox`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mail_parked_for_a_hung_up_caller_survives_a_gateway_restart() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    hang_up_while_mail_arrives(&gw, &mut local, "Vega", "survive me").await;
+    let (_, history) = local
+        .tool("history", json!({ "agent": "local", "with": "Vega" }))
+        .await;
+    assert!(
+        history["messages"][0]["readAt"].is_null(),
+        "parked mail is still unread at the daemon: {history}"
+    );
+    gw.running.take().unwrap().stop().await;
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    // The old stream's lease outlives it by a grace, so the new gateway may
+    // be told to wait: ask until the mail arrives.
+    let mut page = Value::Null;
+    for _ in 0..40 {
+        let (_, p) = gw
+            .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+            .await;
+        if p["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+            page = p;
+            break;
+        }
+    }
+    assert_eq!(page["messages"][0]["body"], "survive me", "{page}");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1, "{page}");
+}
+
+/// Within one run the parked page comes back first and exactly once, and only
+/// then is it acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_mail_is_returned_once_in_the_same_run_and_then_read() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    hang_up_while_mail_arrives(&gw, &mut local, "Vega", "once").await;
+    let (_, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+        .await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["messages"][0]["body"], "once");
+    let (_, history) = local
+        .tool("history", json!({ "agent": "local", "with": "Vega" }))
+        .await;
+    assert!(
+        !history["messages"][0]["readAt"].is_null(),
+        "acknowledged once handed over: {history}"
+    );
+    let (_, again) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 300 }))
+        .await;
+    assert!(again["messages"].as_array().unwrap().is_empty(), "{again}");
+}
+
+/// A normal call's mail is read by the time the name's next call runs: the
+/// name's slot waits for the deferred ack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_right_after_check_inbox_shows_the_mail_as_read() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "read me" }),
+        )
+        .await;
+    let (_, page) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 2000 }))
+        .await;
+    assert_eq!(page["messages"][0]["body"], "read me", "{page}");
+    let (err, history) = gw
+        .tool("history", json!({ "agent": "Vega", "with": "local" }))
+        .await;
+    assert!(!err, "{history}");
+    let (_, theirs) = local
+        .tool("history", json!({ "agent": "local", "with": "Vega" }))
+        .await;
+    assert!(!theirs["messages"][0]["readAt"].is_null(), "{theirs}");
+}
+
+/// A call cancelled at the end of the shutdown drain, after it pulled mail
+/// but before its answer was taken, leaves the mail unacknowledged: the new
+/// gateway delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_cancelled_by_shutdown_does_not_lose_its_mail() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let (token, url, http) = (gw.access.token(), gw.url(), gw.http.clone());
+    let waiting = tokio::spawn(async move {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "check_inbox",
+                        "arguments": { "agent": "Vega", "wait_ms": 20000 } } });
+        http.post(url)
+            .header("cf-access-jwt-assertion", token)
+            .body(request.to_string())
+            .send()
+            .await
+            .ok()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "cancel me not" }),
+        )
+        .await;
+    // Stop at once: the call may be mid-pull, mid-answer or answered.
+    gw.running.take().unwrap().stop().await;
+    let answered = waiting.await.unwrap();
+    let got_it = match answered {
+        Some(reply) => reply
+            .text()
+            .await
+            .map(|t| t.contains("cancel me not"))
+            .unwrap_or(false),
+        None => false,
+    };
+    if got_it {
+        return; // delivered to the live caller: nothing to lose
+    }
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    let mut page = Value::Null;
+    for _ in 0..40 {
+        let (_, p) = gw
+            .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+            .await;
+        if p["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+            page = p;
+            break;
+        }
+    }
+    assert_eq!(page["messages"][0]["body"], "cancel me not", "{page}");
+}

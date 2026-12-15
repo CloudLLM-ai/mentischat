@@ -1404,6 +1404,15 @@ impl Store {
         Ok(out)
     }
 
+    /// Delete the clean-shutdown snapshot row (it was just imported into the
+    /// live tables and must not be restored over newer state by a crash).
+    pub(super) fn clear_snapshot(&self) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
+        Ok(())
+    }
+
     /// Delete every journal row (the journal is off for this run).
     pub(super) fn clear_journal(&self) -> Result<(), StoreError> {
         self.conn.lock().execute("DELETE FROM mail_journal", [])?;

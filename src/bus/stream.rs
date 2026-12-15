@@ -182,6 +182,9 @@ impl State {
             .map(|l| l.msg.clone())
             .collect();
         self.mark_read(agent, &mut st, &direct, now);
+        if !acked.is_empty() {
+            st.last_read_ms = now;
+        }
         acked.into_iter().map(|l| l.msg).collect()
     }
 

@@ -122,3 +122,119 @@ async fn test_whois_and_the_operator_view_report_presence() {
     let json = serde_json::to_value(&view.agents[0]).unwrap();
     assert!(json["presence"]["listening"].is_boolean());
 }
+
+/// The operator's `lastRead` for `who`: `null` until a read is confirmed.
+async fn last_read(bus: &Bus, who: &str) -> serde_json::Value {
+    let view = bus.operator_view().await.unwrap();
+    let agent = view
+        .agents
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case(who))
+        .unwrap_or_else(|| panic!("{who} missing"));
+    serde_json::to_value(agent).unwrap()["lastRead"].clone()
+}
+
+/// A stream alone is a connected proxy: mail reaches its socket, but nothing
+/// observed says an idle agent behind it would be woken. A watcher is the
+/// evidence of a wake path; a parked pull is an agent waiting right now.
+/// Strongest evidence wins; `listening` keeps its legacy meaning throughout.
+#[tokio::test]
+async fn test_wake_evidence_tells_a_stream_from_a_watcher_and_a_pull() {
+    use mentischat::bus::WakeEvidence;
+    let (_d, bus) = fresh_bus("p6");
+    register(&bus, &["a", "b"]).await;
+    assert_eq!(presence_of(&bus, "a").await.wake, WakeEvidence::None);
+
+    let stream = bus.open_stream(&name("a")).unwrap();
+    let p = presence_of(&bus, "a").await;
+    assert!(p.listening, "legacy: a stream is still listening");
+    assert_eq!(p.wake, WakeEvidence::Stream, "stream-only is not a wake");
+
+    let watcher = bus.open_notify(&name("a")).unwrap();
+    assert_eq!(presence_of(&bus, "a").await.wake, WakeEvidence::Watcher);
+
+    // Watcher expiry: the socket closes, the stream remains.
+    drop(watcher);
+    let p = presence_of(&bus, "a").await;
+    assert_eq!((p.wake, p.listening), (WakeEvidence::Stream, true));
+
+    // Offline.
+    drop(stream);
+    assert_eq!(presence_of(&bus, "a").await, Presence::default());
+
+    let b = bus.clone();
+    let pull = tokio::spawn(async move { b.check_inbox(&name("b"), 30_000).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(presence_of(&bus, "b").await.wake, WakeEvidence::Pull);
+    bus.send(&name("a"), &name("b"), "x".into()).await.unwrap();
+    pull.await.unwrap().unwrap();
+}
+
+/// Wire: `wake` is a snake_case string inside `presence`; older keys stay.
+#[tokio::test]
+async fn test_presence_json_carries_wake_as_a_string_and_keeps_older_keys() {
+    let (_d, bus) = fresh_bus("p7");
+    register(&bus, &["a"]).await;
+    let _w = bus.open_notify(&name("a")).unwrap();
+    let v = serde_json::to_value(bus.list_agents().await.unwrap()).unwrap();
+    let p = &v["agents"][0]["presence"];
+    assert_eq!(p["wake"], "watcher");
+    for k in ["listening", "streams", "watchers", "pulls", "takeovers"] {
+        assert!(!p[k].is_null(), "{k} stays");
+    }
+}
+
+/// A pull that hands out mail is a confirmed read; a send, a queued message
+/// and an empty pull are not. The operator view says when and how much is
+/// pending; the roster and `whois` (open to any agent) never carry it.
+#[tokio::test]
+async fn test_last_read_is_stamped_by_a_pull_and_only_the_operator_sees_it() {
+    let (_d, bus) = fresh_bus("p8");
+    register(&bus, &["a", "b"]).await;
+    assert!(last_read(&bus, "b").await.is_null(), "never read");
+    bus.send(&name("a"), &name("b"), "m".into()).await.unwrap();
+    assert!(last_read(&bus, "b").await.is_null(), "queued is not read");
+    let view = bus.operator_view().await.unwrap();
+    assert_eq!(
+        view.agents.iter().find(|x| x.name == "B").unwrap().queued,
+        1
+    );
+
+    assert_eq!(
+        bus.check_inbox(&name("b"), 0).await.unwrap().messages.len(),
+        1
+    );
+    let stamp = last_read(&bus, "b").await;
+    assert!(stamp.is_string(), "read now: {stamp}");
+    assert!(bus
+        .check_inbox(&name("b"), 0)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+    assert_eq!(
+        last_read(&bus, "b").await,
+        stamp,
+        "an empty pull is no read"
+    );
+
+    let roster = serde_json::to_string(&bus.list_agents().await.unwrap()).unwrap();
+    assert!(!roster.contains("lastRead"), "private to the operator");
+    let whois = serde_json::to_string(&bus.whois(&name("b")).await.unwrap()).unwrap();
+    assert!(!whois.contains("lastRead"));
+}
+
+/// A stream's lease is delivery, not a read: only the acknowledgement stamps
+/// last read.
+#[tokio::test]
+async fn test_a_stream_lease_is_not_a_read_until_it_is_acknowledged() {
+    let (_d, bus) = fresh_bus("p9");
+    register(&bus, &["a", "b"]).await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    bus.send(&name("a"), &name("b"), "m".into()).await.unwrap();
+    let push = bus.stream_push(&stream).unwrap().expect("pushed");
+    assert!(last_read(&bus, "b").await.is_null(), "leased, unconfirmed");
+    let id: u64 = push.messages[0].id.parse().unwrap();
+    assert_eq!(bus.stream_ack(&stream, id).unwrap(), 1);
+    assert!(last_read(&bus, "b").await.is_string(), "acknowledged");
+}

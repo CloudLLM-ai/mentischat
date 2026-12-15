@@ -69,7 +69,7 @@ pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
-    RosterListing, SendReceipt, Stats, SweepOutcome, MAX_BATCH, MAX_BODY_BYTES,
+    RosterListing, SendReceipt, Stats, SweepOutcome, WakeEvidence, MAX_BATCH, MAX_BODY_BYTES,
     MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER,
     MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
 };
@@ -891,6 +891,8 @@ impl Bus {
                 harness_version: row.harness_version,
                 seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                 queued: row.queued,
+                last_read_secs_ago: (row.last_read_ms != 0)
+                    .then(|| (now / 1000).saturating_sub(row.last_read_ms / 1000) as i64),
                 presence: row.presence,
             })
             .collect();
@@ -1619,6 +1621,8 @@ struct RosterRow {
     harness_name: Option<String>,
     harness_version: Option<String>,
     last_seen_ms: u64,
+    /// Millis of the last confirmed read; 0 when none since startup.
+    last_read_ms: u64,
     queued: i64,
     presence: Presence,
 }
@@ -1634,6 +1638,7 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         harness_name: st.harness_name.clone(),
         harness_version: st.harness_version.clone(),
         last_seen_ms: st.last_seen_ms,
+        last_read_ms: st.last_read_ms,
         queued: (st.unread.len() + st.leased_direct() + state.room_unread(agent, &st.rooms)) as i64,
         presence: agent.signal.presence(),
     }

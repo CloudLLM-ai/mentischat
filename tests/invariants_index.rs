@@ -3,8 +3,7 @@
 //! promise has no guard, or when the promises are not numbered from 1, so a
 //! guard cannot be renamed or deleted without the document saying so.
 //!
-//! A guard is written `tests/FILE.rs::NAME` in backticks. It exists when that
-//! file defines `fn NAME(`, or lists `NAME =>` as a cell of a `cells!` table
+//! A guard names a top-level Rust or Tokio test, or a cell in a `cells!` table
 //! (the journeys in `tests/journeys.rs` are generated that way).
 
 use std::path::{Path, PathBuf};
@@ -69,30 +68,47 @@ fn guards_in(line: &str) -> Vec<Guard> {
         .collect()
 }
 
-fn is_identifier_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-/// Whether `source` defines the test `name`: `fn NAME(`, or `NAME =>` as a
-/// table cell, with `NAME` a whole word.
-fn defines(source: &str, name: &str) -> bool {
-    let mut from = 0;
-    while let Some(at) = source[from..].find(name) {
-        let start = from + at;
-        let end = start + name.len();
-        from = end;
-        let before = source[..start].chars().next_back();
-        let after = source[end..].chars().next();
-        if before.is_some_and(is_identifier_char) || after.is_some_and(is_identifier_char) {
-            continue;
-        }
-        let is_fn = source[..start].ends_with("fn ") && source[end..].starts_with('(');
-        let is_cell = source[end..].trim_start().starts_with("=>");
-        if is_fn || is_cell {
-            return true;
+/// Parse the same grammar as the journey matrix. Parsing Rust items prevents
+/// comments, strings or an ordinary helper from silently replacing a test.
+fn cells(input: syn::parse::ParseStream<'_>) -> syn::Result<Vec<syn::Ident>> {
+    input.parse::<syn::Ident>()?;
+    let rows;
+    syn::braced!(rows in input);
+    let mut names = Vec::new();
+    while !rows.is_empty() {
+        names.push(rows.parse()?);
+        rows.parse::<syn::Token![=>]>()?;
+        rows.parse::<syn::Ident>()?;
+        if !rows.is_empty() {
+            rows.parse::<syn::Token![,]>()?;
         }
     }
-    false
+    Ok(names)
+}
+
+fn defines(source: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let file = syn::parse_file(source).expect("valid Rust test source");
+    file.items.iter().any(|item| match item {
+        syn::Item::Fn(f) if f.sig.ident == name => {
+            f.attrs.iter().any(|attr| {
+                let path = attr.path();
+                path.is_ident("test")
+                    || (path.segments.len() == 2
+                        && path.segments[0].ident == "tokio"
+                        && path.segments[1].ident == "test")
+            }) && !f.attrs.iter().any(|attr| attr.path().is_ident("ignore"))
+        }
+        syn::Item::Macro(m) if m.mac.path.is_ident("cells") => m
+            .mac
+            .parse_body_with(cells)
+            .expect("journey matrix")
+            .iter()
+            .any(|ident| ident == name),
+        _ => false,
+    })
 }
 
 /// What is wrong with `doc`, one line each, judged against the test files
@@ -186,9 +202,24 @@ fn a_missing_guard_is_reported() {
 /// A name inside a longer name is not the test.
 #[test]
 fn a_name_must_be_a_whole_word() {
-    assert!(defines("fn the_test() {}", "the_test"));
-    assert!(!defines("fn the_test_two() {}", "the_test"));
-    assert!(!defines("fn other_the_test() {}", "the_test"));
+    assert!(defines("#[test] fn the_test() {}", "the_test"));
+    assert!(!defines("#[test] fn the_test_two() {}", "the_test"));
+    assert!(!defines("#[test] fn other_the_test() {}", "the_test"));
     assert!(!defines("// the_test is mentioned here", "the_test"));
-    assert!(defines("    the_test => Stream,", "the_test"));
+    assert!(defines("cells!(wake { the_test => Stream, });", "the_test"));
+}
+
+#[test]
+fn comments_helpers_and_ignored_tests_cannot_guard_a_promise() {
+    let source = r#"
+        // #[test] fn removed() {}
+        fn helper() {}
+        #[test] #[ignore] fn skipped() {}
+        fn example() { let _ = "fn mentioned()"; }
+        cells!(wake { actual => Rest, });
+    "#;
+    for name in ["removed", "helper", "skipped", "mentioned", ""] {
+        assert!(!defines(source, name), "{name:?} is not a runnable test");
+    }
+    assert!(defines(source, "actual"));
 }

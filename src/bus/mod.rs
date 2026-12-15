@@ -44,6 +44,7 @@ mod clock;
 mod convos;
 mod db;
 mod delivery;
+mod health;
 mod keyring;
 mod lease;
 mod log;
@@ -66,6 +67,7 @@ pub use db::{
     remove_store_files, AgentStatRow, AuditEvent, LatencySummary, RoomStatRow, StatsBucket,
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
+pub use health::{PersistenceHealth, PersistenceStatus, StoreFault};
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{
@@ -172,6 +174,8 @@ pub struct Bus {
     store: Option<db::Store>,
     /// Low-overhead hot-path telemetry buffer flushed to [`store`](Self::store).
     telemetry: db::Telemetry,
+    /// Required SQLite writes that failed and await reconciliation.
+    persist_health: health::PersistTracker,
     /// Whether the state came from `snapshot.json`, which is deleted only
     /// once a store holds it (or a later close rewrites it).
     legacy_snapshot: bool,
@@ -216,6 +220,7 @@ impl Bus {
             traffic: traffic::Traffic::default(),
             store: None,
             telemetry: db::Telemetry::default(),
+            persist_health: health::PersistTracker::default(),
         })
     }
 
@@ -286,6 +291,7 @@ impl Bus {
         if let Some(store) = &self.store {
             let next_id = self.state.next_id.0.load(Ordering::Relaxed);
             if let Err(e) = store.flush_telemetry(&self.telemetry, next_id) {
+                self.persist_health.telemetry_failed();
                 tracing::warn!(error = %e, "could not flush telemetry to sqlite");
             }
         }
@@ -295,6 +301,7 @@ impl Bus {
     pub fn prune_stats(&self) {
         if let Some(store) = &self.store {
             if let Err(e) = store.prune_old_stats(self.now_ms()) {
+                self.persist_health.telemetry_failed();
                 tracing::warn!(error = %e, "could not prune old sqlite stats");
             }
         }
@@ -309,6 +316,7 @@ impl Bus {
             match store.stats_report(&self.telemetry, window, now, next_id) {
                 Ok(report) => return report,
                 Err(e) => {
+                    self.persist_health.telemetry_failed();
                     tracing::warn!(error = %e, "sqlite stats query failed; falling back to memory");
                 }
             }
@@ -316,34 +324,94 @@ impl Bus {
         self.telemetry.snapshot_in_memory(window, now)
     }
 
+    /// Where the store stands on required writes: `Degraded` while a failed
+    /// agent or room write has not been stored since. Optional telemetry
+    /// failures are counted separately and never degrade it. Class and counts
+    /// only; no names, paths or SQLite messages.
+    pub fn persistence_health(&self) -> PersistenceHealth {
+        self.persist_health.snapshot()
+    }
+
+    /// Write again every entity whose last write failed, from its current
+    /// live state (a removed one deletes its row), and report the health
+    /// afterwards. Still `Degraded` when the store keeps failing; call it
+    /// again later. A no-op without a store.
+    pub fn reconcile_persistence(&self) -> PersistenceHealth {
+        for entity in self.persist_health.dirty_keys() {
+            if let Some(key) = entity.strip_prefix(health::AGENT_PREFIX) {
+                self.persist_agent_by_key(key);
+            } else if let Some(key) = entity.strip_prefix(health::ROOM_PREFIX) {
+                self.persist_room_by_key(key);
+            }
+        }
+        self.persist_health.snapshot()
+    }
+
+    /// Make every following SQLite write fail as `fault` would, or stop
+    /// doing so with `None`. For tests that exercise write failures; a no-op
+    /// without a store.
+    pub fn inject_store_fault(&self, fault: Option<StoreFault>) {
+        if let Some(store) = &self.store {
+            store.inject_fault(fault);
+        }
+    }
+
     pub(super) fn persist_agent_by_key(&self, folded: &str) {
+        let _ = self.try_persist_agent_by_key(folded);
+    }
+
+    /// Store the live state of one agent. A failure is logged, counted and
+    /// leaves the agent dirty until a later write or reconcile stores it.
+    pub(super) fn try_persist_agent_by_key(&self, folded: &str) -> Result<(), StoreFault> {
         let Some(store) = &self.store else {
-            return;
+            return Ok(());
         };
         let _ordered = store.persist_gate();
         let now = self.now_ms();
-        match self.state.roster.get(folded) {
-            Some(agent) => {
-                let rec = snapshot::agent_rec(&agent);
-                if let Err(e) = store.upsert_agent(&rec, now) {
-                    tracing::warn!(agent = folded, error = %e, "sqlite agent persist failed");
-                }
+        let written = match self.state.roster.get(folded) {
+            Some(agent) => store.upsert_agent(&snapshot::agent_rec(&agent), now),
+            None => store.delete_agent(folded),
+        };
+        self.settle(&health::agent_entity(folded), written, "agent")
+    }
+
+    /// Record the outcome of one required write.
+    fn settle(
+        &self,
+        entity: &str,
+        written: Result<(), StoreError>,
+        what: &'static str,
+    ) -> Result<(), StoreFault> {
+        match written {
+            Ok(()) => {
+                self.persist_health.mark_stored(entity);
+                Ok(())
             }
-            None => {
-                if let Err(e) = store.delete_agent(folded) {
-                    tracing::warn!(agent = folded, error = %e, "sqlite agent delete failed");
-                }
+            Err(e) => {
+                let fault = match &e {
+                    StoreError::Sqlite(s) => StoreFault::classify(s),
+                    _ => StoreFault::Write,
+                };
+                self.persist_health.mark_failed(entity.to_string(), fault);
+                tracing::warn!(what, fault = %fault, error = %e, "sqlite write failed");
+                Err(fault)
             }
         }
     }
 
     pub(super) fn persist_room_by_key(&self, folded: &str) {
+        let _ = self.try_persist_room_by_key(folded);
+    }
+
+    /// Store the live state of one room; see
+    /// [`try_persist_agent_by_key`](Self::try_persist_agent_by_key).
+    pub(super) fn try_persist_room_by_key(&self, folded: &str) -> Result<(), StoreFault> {
         let Some(store) = &self.store else {
-            return;
+            return Ok(());
         };
         let _ordered = store.persist_gate();
         let now = self.now_ms();
-        match self.state.rooms.get(folded) {
+        let written = match self.state.rooms.get(folded) {
             Some(room) => {
                 let encrypted = room
                     .inner
@@ -352,11 +420,7 @@ impl Bus {
                     .as_ref()
                     .is_some_and(|s| s.epoch > 0);
                 match snapshot::room_rec(&room) {
-                    Some(rec) => {
-                        if let Err(e) = store.upsert_room(&rec, encrypted, now) {
-                            tracing::warn!(room = folded, error = %e, "sqlite room persist failed");
-                        }
-                    }
+                    Some(rec) => store.upsert_room(&rec, encrypted, now),
                     None => {
                         // Retired, or a signed journal past its cap, which is
                         // never saved incompletely.
@@ -366,18 +430,13 @@ impl Bus {
                                 "room not persisted: its signed journal outgrew the cap"
                             );
                         }
-                        if let Err(e) = store.delete_room(folded) {
-                            tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
-                        }
+                        store.delete_room(folded)
                     }
                 }
             }
-            None => {
-                if let Err(e) = store.delete_room(folded) {
-                    tracing::warn!(room = folded, error = %e, "sqlite room delete failed");
-                }
-            }
-        }
+            None => store.delete_room(folded),
+        };
+        self.settle(&health::room_entity(folded), written, "room")
     }
 
     /// Keep name-to-key bindings in the on-disk registry at `path`
@@ -1236,7 +1295,15 @@ impl Bus {
             .filter(|d| !d.is_empty());
         let (state, agent) = self.active(agent)?;
         let info = state.create_room(&agent, room, private, description)?;
-        self.persist_room_by_key(&room.folded());
+        if let Err(fault) = self.try_persist_room_by_key(&room.folded()) {
+            // Required write failed: undo the create so memory matches the
+            // store and a retry does not hit `room_exists`. The room stays
+            // dirty (health `Degraded`) until a write of it succeeds: the
+            // retry, or a reconcile that deletes the row. If another agent
+            // already joined, the room is kept and reconciled as it is.
+            let _ = state.leave_room(&agent, room);
+            return Err(MailErr::StorageUnavailable { fault });
+        }
         self.telemetry
             .record_room_created(&info.room, info.private, &agent.name, self.now_ms());
         Ok(info)

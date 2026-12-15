@@ -403,14 +403,20 @@ async fn signed_room(
     ))
 }
 
-/// `GET /health` — `{ ok, agents, pending, read }`; counts only.
+/// `GET /health` — `{ ok, agents, pending, read, ready, persistence }`;
+/// counts and a failure class only. `ok` keeps meaning the daemon answers;
+/// `ready` is false while a required SQLite write is waiting to be
+/// reconciled.
 async fn health(State(bus): State<Ctx>) -> Reply {
     let stats = bus.stats().await?;
+    let persistence = bus.persistence_health();
     Ok(Json(json!({
         "ok": true,
         "agents": stats.agents,
         "pending": stats.unread,
         "read": stats.read,
+        "ready": persistence.status == crate::bus::PersistenceStatus::Healthy,
+        "persistence": persistence,
     })))
 }
 

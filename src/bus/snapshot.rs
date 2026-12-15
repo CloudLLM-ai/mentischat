@@ -943,6 +943,7 @@ impl Bus {
             traffic: super::traffic::Traffic::default(),
             store: None,
             telemetry: super::db::Telemetry::default(),
+            persist_health: super::health::PersistTracker::default(),
             legacy_snapshot: false,
         })
     }

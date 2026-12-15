@@ -882,6 +882,8 @@ pub struct Store {
     /// concurrent changes to one room cannot land out of order and leave the
     /// older state in the store.
     gate: Mutex<()>,
+    /// Test hook: while set, every write fails as this class of fault would.
+    fault: Mutex<Option<super::health::StoreFault>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -893,6 +895,18 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// Make every following write fail as `fault` would (`None` clears it).
+    pub(super) fn inject_fault(&self, fault: Option<super::health::StoreFault>) {
+        *self.fault.lock() = fault;
+    }
+
+    fn injected(&self) -> Result<(), StoreError> {
+        match *self.fault.lock() {
+            Some(f) => Err(StoreError::Sqlite(f.to_sqlite())),
+            None => Ok(()),
+        }
+    }
+
     /// Take the gate that orders read-then-write persistence of live state.
     pub(super) fn persist_gate(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.gate.lock()
@@ -929,6 +943,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
+            fault: Mutex::new(None),
             path: Some(path.to_path_buf()),
         })
     }
@@ -944,6 +959,7 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
+            fault: Mutex::new(None),
             path: None,
         })
     }
@@ -976,6 +992,7 @@ impl Store {
 
     /// Upsert one agent row immediately (crash-safe).
     pub(super) fn upsert_agent(&self, rec: &AgentRec, now_ms: u64) -> Result<(), StoreError> {
+        self.injected()?;
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let folded = rec.name.to_ascii_lowercase();
         let conn = self.conn.lock();
@@ -993,6 +1010,7 @@ impl Store {
 
     /// Delete one agent row immediately.
     pub(super) fn delete_agent(&self, name_folded: &str) -> Result<(), StoreError> {
+        self.injected()?;
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM agents WHERE name_folded = ?1",
@@ -1009,6 +1027,7 @@ impl Store {
         encrypted: bool,
         now_ms: u64,
     ) -> Result<(), StoreError> {
+        self.injected()?;
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let folded = rec.name.to_ascii_lowercase();
         let conn = self.conn.lock();
@@ -1039,6 +1058,7 @@ impl Store {
 
     /// Remove a deleted/retired room from durable storage.
     pub(super) fn delete_room(&self, name_folded: &str) -> Result<(), StoreError> {
+        self.injected()?;
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM rooms WHERE name_folded = ?1",
@@ -1260,6 +1280,7 @@ impl Store {
         if !telemetry.has_pending() && next_id <= 1 {
             return Ok(());
         }
+        self.injected()?;
         let batch = telemetry.take();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1406,6 +1427,7 @@ impl Store {
     /// (and excess rows beyond [`MAX_STAT_ROWS`]), and keep the newest
     /// [`MAX_AUDIT_EVENTS`] audit rows.
     pub(super) fn prune_old_stats(&self, now_ms: u64) -> Result<(), StoreError> {
+        self.injected()?;
         let cutoff = now_ms.saturating_sub(STATS_RETENTION_MS) as i64;
         let conn = self.conn.lock();
         conn.execute(

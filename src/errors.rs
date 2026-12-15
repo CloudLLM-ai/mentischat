@@ -262,6 +262,14 @@ pub enum MailboxError {
     MethodNotAllowed,
     /// Waiter aborted because the process is closing.
     ShuttingDown,
+    /// A required write to the durable store failed (busy, disk full or
+    /// another I/O error). The change did not happen and was rolled back, so
+    /// the request is safe to retry once the store recovers. Carries the
+    /// failure class only: never a name, path or SQLite message.
+    StorageUnavailable {
+        /// Class of the failed write.
+        fault: crate::bus::StoreFault,
+    },
 }
 
 impl MailboxError {
@@ -307,6 +315,7 @@ impl MailboxError {
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::ShuttingDown => "shutting_down",
+            Self::StorageUnavailable { .. } => "storage_unavailable",
         }
     }
 
@@ -352,7 +361,7 @@ impl MailboxError {
             | Self::InboxLeased { .. }
             | Self::NameTaken { .. } => StatusCode::CONFLICT,
             Self::StorageFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
-            Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ShuttingDown | Self::StorageUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         }
     }
@@ -448,6 +457,9 @@ impl MailboxError {
             }
             Self::NotFound | Self::MethodNotAllowed => json!({ "error": self.code() }),
             Self::ShuttingDown => json!({ "error": self.code() }),
+            Self::StorageUnavailable { fault } => {
+                json!({ "error": self.code(), "reason": fault.as_str() })
+            }
         }
     }
 

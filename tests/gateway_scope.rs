@@ -53,6 +53,7 @@ fn config(access: &TestAccess) -> GatewayConfig {
         access: access.config(),
         max_names: 16,
         rate_limit: 10_000,
+        log_email: false,
     }
 }
 

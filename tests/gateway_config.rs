@@ -46,6 +46,7 @@ fn valid_settings_make_the_configuration() {
             },
             max_names: DEFAULT_MAX_NAMES,
             rate_limit: DEFAULT_RATE_LIMIT,
+            log_email: false,
         }
     );
     // Loopback is any loopback address, IPv6 included.
@@ -164,4 +165,27 @@ fn each_error_names_what_to_change() {
     assert!(missing.contains("MENTISCHAT_ACCESS_TEAM") && missing.contains("--access-aud"));
     assert!(text(GatewayConfigError::BadTeam).contains("team name"));
     assert!(text(GatewayConfigError::EmptyAudience).contains("AUD tag"));
+}
+
+/// The request log names callers by a keyed id unless the operator asks for
+/// the address with `MENTISCHAT_GATEWAY_LOG_EMAIL=1`; any other value leaves
+/// it off.
+#[test]
+fn the_email_is_logged_only_when_the_variable_says_one() {
+    let logged = |extra: &[(&str, &str)]| {
+        let mut pairs = vec![ADDR, TEAM, AUD];
+        pairs.extend_from_slice(extra);
+        GatewayConfig::from_env(env(&pairs))
+            .unwrap()
+            .expect("a gateway")
+            .log_email
+    };
+    assert!(!logged(&[]));
+    assert!(logged(&[("MENTISCHAT_GATEWAY_LOG_EMAIL", "1")]));
+    for other in ["0", "", "true", "yes", "2"] {
+        assert!(
+            !logged(&[("MENTISCHAT_GATEWAY_LOG_EMAIL", other)]),
+            "{other:?}"
+        );
+    }
 }

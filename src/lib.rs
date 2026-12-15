@@ -94,6 +94,11 @@ pub const ACCESS_TEAM_VAR: &str = "MENTISCHAT_ACCESS_TEAM";
 /// the HTTP gateway.
 pub const ACCESS_AUD_VAR: &str = "MENTISCHAT_ACCESS_AUD";
 
+/// The environment variable that makes the HTTP gateway's request log name each
+/// caller by the email of its Access token. Set to `1` to log the address;
+/// otherwise a request line carries only a short keyed hash of it.
+pub const GATEWAY_LOG_EMAIL_VAR: &str = "MENTISCHAT_GATEWAY_LOG_EMAIL";
+
 /// Why [`listen_addr`] refused the value of [`LISTEN_PORT_VAR`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenPortError(pub String);

@@ -1323,9 +1323,14 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
 - **The log.** One line per request in the process's log (the daemon's log, or
   stderr for `client run`): HTTP method, JSON-RPC method, tool, agent,
   `clientInfo`, whether the Access and Authorization headers were present (never
-  their values), the email of the Access token that let the request in, why
+  their values), a `caller` id for the Access token that let the request in, why
   Access refused, `User-Agent`, status and how the call ended. Never message
-  bodies or tokens.
+  bodies or tokens. The `caller` is the first 12 hex digits of a SHA-256 over a
+  random key and the token's email: the same person has the same id on every
+  line, the address is not in the log, and a token with no email (a service
+  token) has `-`. The key is `caller-id.key` in `<client dir>/.harness/gateway/`
+  (mode 0600), so the id is per install. `MENTISCHAT_GATEWAY_LOG_EMAIL=1`, read
+  by the daemon at start, adds the address itself as `email` beside the id.
 
 Anyone who passes the Access check can act as any name the gateway holds, so the
 Access policy is the whole of who may use those keys. To switch it off: unset

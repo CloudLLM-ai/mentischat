@@ -52,7 +52,7 @@ pub use access::{Access, AccessConfig, Denied};
 pub use harness::voice_harness;
 pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
-use self::log::Line;
+use self::log::{Callers, Line};
 use self::names::NameTable;
 use self::scope::Scope;
 use super::handler::{answer_without_session, rpc_error, rpc_result, tools_list, Unbound};
@@ -81,6 +81,9 @@ pub struct GatewayConfig {
     /// The most requests a minute, from all callers together; requests with
     /// no valid Access token have a bucket of the same size to themselves.
     pub rate_limit: u32,
+    /// Whether the request log names the Access token's email beside the
+    /// caller id. Off unless [`crate::GATEWAY_LOG_EMAIL_VAR`] asks for it.
+    pub log_email: bool,
 }
 
 /// Why the gateway's settings were refused.
@@ -184,7 +187,15 @@ impl GatewayConfig {
             access,
             max_names,
             rate_limit,
+            log_email: false,
         })
+    }
+
+    /// These settings with the email logged beside the caller id, or not.
+    #[must_use]
+    pub fn with_email_logged(mut self, on: bool) -> Self {
+        self.log_email = on;
+        self
     }
 
     /// The daemon's gateway settings from `var`: [`crate::GATEWAY_ADDR_VAR`]
@@ -228,7 +239,11 @@ impl GatewayConfig {
             DEFAULT_MAX_NAMES,
             DEFAULT_RATE_LIMIT,
         )
-        .map(Some)
+        .map(|config| {
+            Some(
+                config.with_email_logged(get(crate::GATEWAY_LOG_EMAIL_VAR).as_deref() == Some("1")),
+            )
+        })
     }
 }
 
@@ -266,6 +281,8 @@ struct Gateway {
     /// The same limit, counted apart, for requests with no valid token.
     failures: Limiter,
     started: Instant,
+    /// How the request log names callers.
+    callers: Callers,
     /// Every request and detached call of this generation.
     scope: Scope,
 }
@@ -293,8 +310,10 @@ pub async fn bind(
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|e| ClientError::Transport(format!("bind {}: {e}", config.listen)))?;
+    let home = Unbound::new(client_dir, HARNESS, daemon);
+    let callers = Callers::load(home.dir(), config.log_email)?;
     let gateway = Gateway {
-        home: Unbound::new(client_dir, HARNESS, daemon),
+        home,
         policy,
         names: NameTable::new(),
         max_names: config.max_names,
@@ -303,6 +322,7 @@ pub async fn bind(
         limiter: Limiter::new(config.rate_limit),
         failures: Limiter::new(config.rate_limit),
         started: Instant::now(),
+        callers,
         scope: Scope::new(),
     };
     let bound = BoundGateway {
@@ -432,7 +452,13 @@ async fn mcp(
         () = gateway.scope.cancelled() => stopping(),
         response = answer(&gateway, &method, &headers, body, &mut line) => response,
     };
-    log::emit(&method, &headers, &line, response.status());
+    log::emit(
+        &method,
+        &headers,
+        &line,
+        &gateway.callers,
+        response.status(),
+    );
     response
 }
 

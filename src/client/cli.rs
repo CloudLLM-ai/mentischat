@@ -670,16 +670,33 @@ fn save_listen_state(path: &Path, state: &ListenState) -> Result<(), ClientError
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let body = serde_json::to_vec(state).map_err(|e| ClientError::Storage(e.to_string()))?;
+    // A stale temporary file (an earlier crash, or one planted as a symlink in
+    // a shared directory) is removed, then recreated with `O_EXCL`, which
+    // never follows a link, so the write can never land on another file.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(io)?;
     file.write_all(&body).map_err(io)?;
     file.sync_all().map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    std::fs::rename(&tmp, path).map_err(io)?;
+    sync_parent_dir(path).map_err(io)
+}
+
+/// Flush the directory entry of `path` so the rename survives a crash.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Cancel `token` on SIGINT or SIGTERM.
@@ -1027,5 +1044,25 @@ async fn rotate(keys: &Keys<'_>, endpoint: &Endpoint) -> Result<(), ClientError>
             identity.abandon_rotation();
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_state_tests {
+    use super::*;
+
+    /// A symlink planted at `<state>.tmp` must not redirect the write: the
+    /// link target stays untouched and the state file gets the new state.
+    #[test]
+    fn test_save_listen_state_does_not_follow_a_planted_tmp_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let path = dir.path().join("state.json");
+        std::os::unix::fs::symlink(&victim, dir.path().join("state.json.tmp")).unwrap();
+        save_listen_state(&path, &ListenState::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(load_listen_state(&path).is_ok());
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
     }
 }

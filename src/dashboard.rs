@@ -1113,6 +1113,15 @@ struct InviteBody {
 /// Longest an invite may live: a year.
 const MAX_INVITE_SECS: u64 = 366 * 24 * 3600;
 
+/// A missing lifetime means no expiry. Both operator interfaces use the same bounds.
+pub(crate) fn invite_ttl(seconds: Option<u64>) -> Result<Option<Duration>, MailboxError> {
+    match seconds {
+        None => Ok(None),
+        Some(seconds @ 1..=MAX_INVITE_SECS) => Ok(Some(Duration::from_secs(seconds))),
+        Some(_) => Err(MailboxError::InvalidBody),
+    }
+}
+
 /// `POST /dashboard/api/rooms/{room}/invites {"for"?, "public_key"?,
 /// "expires_in_secs"?}`: sign an invite to the room as the operator and hand
 /// back the token to copy, with the server to present it to. Nothing is
@@ -1170,10 +1179,10 @@ async fn api_create_invite(
         },
         (None, None) => None,
     };
-    if body.expires_in_secs == Some(0) || body.expires_in_secs > Some(MAX_INVITE_SECS) {
-        return error(&MailboxError::InvalidBody);
-    }
-    let ttl = body.expires_in_secs.map(Duration::from_secs);
+    let ttl = match invite_ttl(body.expires_in_secs) {
+        Ok(ttl) => ttl,
+        Err(e) => return error(&e),
+    };
     match op.issue_invite(&ctx.bus, &room, audience, ttl).await {
         Ok(token) => {
             let host = headers
@@ -1303,38 +1312,47 @@ async fn api_room_action(
         Ok(signed) => signed,
         Err(e) => return error(&e),
     };
-    let notice = match (&signed, action.as_str()) {
-        (SignedOp::Pause, _) => Some(pause_notice(op.name().as_str(), &body)),
-        (SignedOp::Resume, _) => Some(format!(
+    let reason = body.get("reason").and_then(Value::as_str);
+    match act_with_notice(&ctx.bus, op, &room, signed, reason).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(e) => error(&e),
+    }
+}
+
+/// Apply an operator action and announce successful pause/resume changes in
+/// cleartext rooms. A failed announcement must not undo a successful change.
+pub(crate) async fn act_with_notice(
+    bus: &Bus,
+    op: &Operator,
+    room: &RoomName,
+    signed: SignedOp,
+    reason: Option<&str>,
+) -> Result<crate::bus::SignedOutcome, MailboxError> {
+    let notice = match signed {
+        SignedOp::Pause => Some(pause_text(op.name().as_str(), reason)),
+        SignedOp::Resume => Some(format!(
             "Room resumed by {}: everyone can post and join again.",
             op.name()
         )),
         _ => None,
     };
-    match op.act(&ctx.bus, &room, signed).await {
-        Ok(outcome) => {
-            // The pause or resume is announced to every member as a message
-            // the admin signs, so it is as verifiable as anything they read.
-            // An encrypted room's group is run by its members' clients, so
-            // it gets no plaintext notice.
-            if let (Some(text), false) = (notice, encrypted) {
-                let _ = op.act(&ctx.bus, &room, SignedOp::Send { body: text }).await;
-            }
-            Json(outcome).into_response()
+    let outcome = op.act(bus, room, signed).await?;
+    if let Some(body) = notice {
+        if matches!(bus.room_encrypted(room), Ok(Some(false))) {
+            let _ = op.act(bus, room, SignedOp::Send { body }).await;
         }
-        Err(e) => error(&e),
     }
+    Ok(outcome)
 }
 
 /// The message every member gets when an admin pauses a room, with the
 /// admin's `reason` when it gave one.
 pub fn pause_notice(admin: &str, body: &Value) -> String {
-    let reason = body
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|r| !r.is_empty());
-    match reason {
+    pause_text(admin, body.get("reason").and_then(Value::as_str))
+}
+
+fn pause_text(admin: &str, reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
         Some(reason) => format!(
             "Room paused by {admin}: {reason}. Only admins can post, and nobody can join, until an admin resumes it."
         ),

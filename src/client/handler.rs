@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use super::commands::{self, Parsed, RoomCommand};
 use super::stream::{contiguous_ack, msg_id, ClientStream, SeenIds, StreamKeyCache};
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
+use crate::bus::SessionId;
 use crate::names::{AgentName, RoomName};
 use crate::signed::Envelope;
 
@@ -72,18 +73,28 @@ pub(super) struct Bound {
     /// proxy does not open a new one, so it does not cut the other session's
     /// stream in turn (see [`name_shared`]).
     yielded_until: Option<std::time::Instant>,
+    /// This process's ephemeral session id: the daemon fences the agent's
+    /// inbox by it, so a session that lost the stream cannot drain the
+    /// mail of the one that has it. `None` only if the system's random
+    /// source failed, which leaves this session unfenced as before.
+    session: Option<SessionId>,
 }
 
 /// How long a proxy whose stream another session took leaves that stream
 /// alone before it tries again.
 const YIELD_TO_OTHER_SESSION: Duration = Duration::from_secs(60);
 
-/// What a proxy tells its agent when another session is using its name: two
-/// sessions on one name cut each other's stream and share one inbox, so
-/// whichever reads first takes the mail meant for the other.
+/// The shortest a proxy backs off after the daemon refuses its stream, so a
+/// refused session cannot retry in a tight loop.
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+
+/// What a proxy tells its agent when another session is using its name: the
+/// other session holds the name's inbox lease, so this one reads nothing (the
+/// daemon refuses it with `inbox_leased`) rather than taking the mail meant
+/// for the other.
 fn name_shared_message(agent: &str) -> String {
     format!(
-        "name_shared: another session is using the name {agent}: it took this session's stream, so mail for {agent} goes to whichever session reads first. Register under your own name (one session, one name); this session reads over HTTP and leaves the other's stream alone for a minute"
+        "name_shared: another session is using the name {agent} and holds its inbox, so mail for {agent} goes to that session and this one reads nothing (inbox_leased). Register under your own name (one session, one name); this session leaves the other's stream alone and tries again later"
     )
 }
 
@@ -110,9 +121,34 @@ impl Bound {
     async fn ensure_stream_connected(&mut self) -> Result<(), ClientError> {
         let alive = self.stream.as_ref().is_some_and(ClientStream::is_alive);
         if !alive {
-            self.stream = Some(ClientStream::connect(&self.daemon, self.client.agent()).await?);
+            let session = self.session.as_ref().map(SessionId::as_str);
+            let connected =
+                ClientStream::connect_as(&self.daemon, self.client.agent(), session).await;
+            match connected {
+                Ok(stream) => self.stream = Some(stream),
+                Err(ClientError::Daemon { code, body, .. }) if code == "inbox_leased" => {
+                    // Another session holds the name: back off for as long
+                    // as the daemon says (within bounds) instead of retrying
+                    // on every call.
+                    let hint = Duration::from_millis(body["retryAfterMs"].as_u64().unwrap_or(0));
+                    let wait = hint.clamp(MIN_BACKOFF, YIELD_TO_OTHER_SESSION);
+                    self.yielded_until = Some(std::time::Instant::now() + wait);
+                    return Err(name_shared(self.client.agent()));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
+    }
+
+    /// The `check_inbox` arguments for this session: `args` plus its session
+    /// id, so a pull over HTTP is fenced like the stream.
+    fn with_session(&self, args: &Value) -> Value {
+        let mut args = args.clone();
+        if let (Some(session), Some(map)) = (&self.session, args.as_object_mut()) {
+            map.insert("session".into(), json!(session.as_str()));
+        }
+        args
     }
 
     /// Best-effort eager `/ws` connect right after registering so the daemon
@@ -121,9 +157,7 @@ impl Bound {
         if self.stream.as_ref().is_some_and(ClientStream::is_alive) {
             return;
         }
-        if let Ok(s) = ClientStream::connect(&self.daemon, self.client.agent()).await {
-            self.stream = Some(s);
-        }
+        let _ = self.ensure_stream_connected().await;
     }
 }
 
@@ -181,6 +215,7 @@ impl Session {
             seen: SeenIds::default(),
             parked: None,
             yielded_until: None,
+            session: SessionId::generate().ok(),
         }))
     }
 
@@ -361,6 +396,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         seen: SeenIds::default(),
         parked: None,
         yielded_until: None,
+        session: SessionId::generate().ok(),
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
@@ -1260,6 +1296,9 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
     if !is_own_name(&bound.client, args) {
         return check_inbox_http(&mut bound.client, bound.daemon.clone(), policy, args).await;
     }
+    // From here every HTTP read names this session, so the daemon refuses it
+    // while another session holds the name's inbox.
+    let args = &bound.with_session(args);
     let wait_ms = match parse_wait_ms(args) {
         Ok(ms) => ms,
         Err(_) => {

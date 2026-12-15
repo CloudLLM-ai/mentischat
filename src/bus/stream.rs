@@ -25,16 +25,27 @@ use std::sync::Arc;
 
 use tokio::sync::futures::Notified;
 
+use super::clock::Clock;
+use super::lease;
 use super::park::ParkGuard;
 use super::state::{Agent, AgentState, Key, Page, State, Take};
-use super::{Bus, MailErr, Message, MAX_STREAM_BYTES, MAX_STREAM_IN_FLIGHT};
+use super::{Bus, MailErr, Message, SessionId, MAX_STREAM_BYTES, MAX_STREAM_IN_FLIGHT};
 use crate::names::AgentName;
 
 /// One open stream. Dropping it returns whatever it had not had acknowledged.
 pub struct StreamSession {
     agent: Arc<Agent>,
     epoch: u64,
+    clock: Clock,
     _parked: ParkGuard,
+}
+
+/// Why [`State::stream_open`] refused.
+enum OpenErr {
+    /// The agent has left the roster.
+    Gone,
+    /// Another session holds the inbox lease; retry in this many ms.
+    Leased(u64),
 }
 
 /// What a push carries.
@@ -86,6 +97,9 @@ impl Drop for StreamSession {
         let mut st = self.agent.inner.lock();
         if st.stream_epoch == self.epoch {
             release(&self.agent, &mut st);
+            // The lease outlives the stream by a grace, so the session that
+            // reconnects keeps its place and nobody else slips in between.
+            st.lease.close(self.clock.now_ms());
         }
     }
 }
@@ -118,20 +132,29 @@ fn release(agent: &Agent, st: &mut AgentState) {
 }
 
 impl State {
-    /// Start a stream for `agent`, taking the leases of any stream it had.
-    /// Returns the new stream's epoch.
-    fn stream_open(&self, agent: &Agent) -> Option<u64> {
+    /// Start a stream for `agent` as session `who`, taking the leases of any
+    /// stream it had. Returns the new stream's epoch. Nothing changes when
+    /// the inbox lease refuses `who` (see [`super::lease`]).
+    fn stream_open(
+        &self,
+        agent: &Agent,
+        who: Option<&SessionId>,
+        now: u64,
+    ) -> Result<u64, OpenErr> {
         let epoch = {
             let mut st = agent.inner.lock();
             if st.removed {
-                return None;
+                return Err(OpenErr::Gone);
             }
+            st.lease
+                .open(who, now, self.lease_timing)
+                .map_err(OpenErr::Leased)?;
             release(agent, &mut st);
             st.stream_epoch += 1;
             st.stream_epoch
         };
         agent.takeover.notify_waiters();
-        Some(epoch)
+        Ok(epoch)
     }
 
     /// Lease the next messages for the stream `epoch` of `agent` within what
@@ -196,6 +219,7 @@ impl State {
             let mut st = agent.inner.lock();
             release(agent, &mut st);
             st.stream_epoch += 1;
+            st.lease.clear();
         }
         agent.takeover.notify_waiters();
     }
@@ -209,6 +233,7 @@ impl State {
                 release(agent, &mut st);
                 st.stream_epoch += 1;
             }
+            st.lease.clear();
             drop(st);
             agent.takeover.notify_waiters();
         });
@@ -230,6 +255,32 @@ impl Bus {
             .map(|_| ())
     }
 
+    /// Fail as [`open_stream_as`](Self::open_stream_as) would for `name` and
+    /// `who`, without opening anything: the check a stream route makes before
+    /// it upgrades the connection, so a refused session gets a plain error
+    /// response. A stream open that follows can still be refused if the lease
+    /// changed hands in between.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered`; `shutting_down`; `inbox_leased`.
+    pub fn check_stream_open(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+    ) -> Result<(), MailErr> {
+        let state = self.open()?;
+        let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
+        let verdict = agent
+            .inner
+            .lock()
+            .lease
+            .can_open(who, self.now_ms(), state.lease_timing);
+        verdict
+            .map(|_| ())
+            .map_err(|retry_after_ms| lease::leased(&agent.name, retry_after_ms))
+    }
+
     /// Open a stream for `name`: its sends and pushes go through the returned
     /// session, and a stream it already had is taken over (its leases are
     /// returned first). Counts as a parked pull for as long as it lives.
@@ -238,17 +289,43 @@ impl Bus {
     ///
     /// `unregistered`; `shutting_down`.
     pub fn open_stream(&self, name: &AgentName) -> Result<StreamSession, MailErr> {
+        self.open_stream_as(name, None)
+    }
+
+    /// [`open_stream`](Self::open_stream) for the session `who` (`None`: no
+    /// session named, as every caller before sessions existed). The session
+    /// becomes the holder of the agent's inbox lease (see [`SessionId`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`open_stream`](Self::open_stream), and `inbox_leased` when another
+    /// session holds the lease and took its stream less than
+    /// [`TAKEOVER_COOLDOWN_MS`](super::TAKEOVER_COOLDOWN_MS) ago, or the
+    /// holder's stream is not live and its grace has not run out for a pull
+    /// (a stream open may still take a lapsed-stream lease at once).
+    pub fn open_stream_as(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+    ) -> Result<StreamSession, MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
-        agent.signal.note_takeover();
-        let parked = ParkGuard::held(agent.signal.clone());
+        let had_stream = agent.signal.streams() > 0;
         let epoch = state
-            .stream_open(&agent)
-            .ok_or_else(|| state.unregistered(name.as_str()))?;
+            .stream_open(&agent, who, self.now_ms())
+            .map_err(|e| match e {
+                OpenErr::Gone => state.unregistered(name.as_str()),
+                OpenErr::Leased(retry_after_ms) => lease::leased(&agent.name, retry_after_ms),
+            })?;
+        if had_stream {
+            agent.signal.note_takeover();
+        }
+        let parked = ParkGuard::held(agent.signal.clone());
         self.telemetry.record_ws_connect(&agent.name, self.now_ms());
         Ok(StreamSession {
             agent,
             epoch,
+            clock: self.clock.clone(),
             _parked: parked,
         })
     }

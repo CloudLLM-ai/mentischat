@@ -161,7 +161,23 @@ impl ClientStream {
     /// [`ClientError::Daemon`] when the daemon rejects the upgrade with a
     /// contract error (e.g. `unregistered`).
     pub async fn connect(daemon: &Daemon, agent: &str) -> Result<Self, ClientError> {
-        let url_str = daemon.socket_url("/ws", agent)?;
+        Self::connect_as(daemon, agent, None).await
+    }
+
+    /// [`connect`](Self::connect) as the session `session` (see
+    /// [`SessionId`](crate::bus::SessionId)): the daemon makes it the holder
+    /// of the agent's inbox lease, and refuses with `inbox_leased` while
+    /// another session holds it.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Self::connect).
+    pub async fn connect_as(
+        daemon: &Daemon,
+        agent: &str,
+        session: Option<&str>,
+    ) -> Result<Self, ClientError> {
+        let url_str = daemon.socket_url_as("/ws", agent, session)?;
         let parsed = reqwest::Url::parse(&url_str)
             .map_err(|e| ClientError::Transport(format!("invalid ws url: {e}")))?;
         let host = parsed
@@ -954,12 +970,14 @@ pub async fn run_stdio(
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<(), ClientError> {
-    let mut stream = match ClientStream::connect(&daemon, client.agent()).await {
+    let session = crate::bus::SessionId::generate().ok();
+    let session = session.as_ref().map(crate::bus::SessionId::as_str);
+    let mut stream = match ClientStream::connect_as(&daemon, client.agent(), session).await {
         Ok(s) => s,
         Err(ClientError::Daemon { code, .. }) if code == "unregistered" => {
             client.register(true).await?;
             let _ = client.enroll().await;
-            ClientStream::connect(&daemon, client.agent()).await?
+            ClientStream::connect_as(&daemon, client.agent(), session).await?
         }
         Err(e) => return Err(e),
     };

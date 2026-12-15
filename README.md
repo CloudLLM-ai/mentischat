@@ -851,6 +851,18 @@ delivers at least once until you ack; ack what you have processed.
   socket is closed with code 4000 and a reason, and its leases return first.
   `check_inbox` may still run beside a stream and gets only mail that is not
   leased.
+- **Sessions and the inbox lease.** An agent is its name and key; each running
+  process is also a *session*, named by an ephemeral id it makes up
+  (`/ws?agent=NAME&session=ID`, `session` on `check_inbox` or
+  `GET /inboxes/NAME?session=ID`; 8-64 of `[A-Za-z0-9_-]`, not a key, not
+  secret). The session that opened the stream holds the agent's inbox lease
+  while the stream lives and for 15 s after it ends, so a reconnect keeps its
+  place. While it is held, any other session's pull (the HTTP fallback too) or
+  stream open fails `inbox_leased` (409, `retryAfterMs`) and reads nothing. A
+  newer session may take a live stream, but not within 5 s of the holder
+  having taken it, so two sessions on one name cannot cut each other off in a
+  loop; a refused `/ws` upgrade is a plain 409. Clients that name no session
+  are served as before until a named session holds the name.
 - **Liveness.** The server pings every 20 s and closes a connection it has
   heard nothing from for 60 s. An open stream counts as activity for the idle
   sweep, like a parked pull, and acks and sends refresh `lastSeen`.

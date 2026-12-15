@@ -18,7 +18,7 @@ use mcp::protocol::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::bus::{Bus, HistoryPage, InboxPage, Registration};
+use crate::bus::{Bus, HistoryPage, InboxPage, Registration, SessionId};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, Provider, RoomName};
 
@@ -131,6 +131,11 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             .with_parameter(
                 ToolParameter::new("limit", ToolParameterType::Integer).with_description(
                     "Messages per page, 1-256, to drain a backlog in fewer calls; omit for the usual page of 8",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("session", ToolParameterType::String).with_description(
+                    "Optional ephemeral id (8-64 of letters, digits, _ and -) of this running session, the same one its /ws stream uses; while another session holds the name's inbox lease the call fails inbox_leased instead of taking its mail",
                 ),
             ),
         ),
@@ -349,7 +354,9 @@ pub async fn check_inbox(bus: &Bus, params: &Value) -> Result<InboxPage, Mailbox
     let agent = required_name(params, "agent")?;
     let wait_ms = parse_wait_ms(params.get("wait_ms"))?;
     let limit = parse_limit(params.get("limit"))?;
-    bus.check_inbox_limit(&agent, wait_ms, limit).await
+    let session = optional(params.get("session"), SessionId::parse)?;
+    bus.check_inbox_as(&agent, wait_ms, limit, session.as_ref())
+        .await
 }
 
 /// Pull a required name field: missing or empty is `invalid_name`, a

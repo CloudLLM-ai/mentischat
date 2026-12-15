@@ -61,6 +61,7 @@ use std::sync::Arc;
 use parking_lot::{Mutex, RwLock};
 
 use super::convos::ConvoMap;
+use super::lease::Lease;
 use super::log::{Convo, Msg, Target};
 use super::park::{Hot, Signal};
 use super::rooms::Room;
@@ -156,6 +157,8 @@ pub(super) struct AgentState {
     pub leased_bytes: usize,
     /// Which stream owns the leases; a new stream takes over by raising it.
     pub stream_epoch: u64,
+    /// Which session may read this agent's mail (see [`super::lease`]).
+    pub lease: Lease,
     /// Folded names of rooms this agent was invited to (a hint, bounded, so
     /// `list_rooms` can show them without searching every room; the room's
     /// own invitation list decides).
@@ -241,6 +244,7 @@ impl Agent {
                 leased: Vec::new(),
                 leased_bytes: 0,
                 stream_epoch: 0,
+                lease: Lease::default(),
                 invited_to: Default::default(),
                 removed: false,
                 key: None,
@@ -391,6 +395,8 @@ pub(super) enum Take {
 pub(super) enum Pulled {
     /// The agent has left the roster.
     Gone,
+    /// Another session holds the agent's inbox lease; retry in this many ms.
+    Leased(u64),
     /// The agent is there and nothing is unread.
     Nothing,
     /// A batch of unread mail.
@@ -479,6 +485,8 @@ pub(super) struct State {
     pub rooms: Sharded<Arc<Room>>,
     /// How many messages a room keeps.
     pub room_capacity: usize,
+    /// The times of the inbox lease (see [`super::lease`]).
+    pub lease_timing: super::lease::LeaseTiming,
     /// The recipient of a room message, which has none.
     pub no_agent: Arc<str>,
     /// Live messages, read and unread.
@@ -522,6 +530,7 @@ impl State {
             convos: ConvoMap::new(),
             rooms: Sharded::new(),
             room_capacity: super::DEFAULT_ROOM_CAPACITY,
+            lease_timing: super::lease::LeaseTiming::default(),
             no_agent: "".into(),
             total: Padded(AtomicUsize::new(0)),
             unread: Padded(AtomicUsize::new(0)),
@@ -872,10 +881,21 @@ impl State {
     /// the first always included. Taking and marking happen
     /// under the agent's lock in this one call, so a pull hands each message
     /// out exactly once.
-    pub(super) fn pull(&self, agent: &Arc<Agent>, now_ms: u64, page: Page) -> Pulled {
+    pub(super) fn pull(
+        &self,
+        agent: &Arc<Agent>,
+        who: Option<&super::SessionId>,
+        now_ms: u64,
+        page: Page,
+    ) -> Pulled {
         let mut st = agent.inner.lock();
         if st.removed {
             return Pulled::Gone;
+        }
+        // Decided in the same section that takes the mail, so a takeover
+        // cannot land between the check and the take.
+        if let Err(retry_after_ms) = st.lease.pull(who, now_ms, self.lease_timing) {
+            return Pulled::Leased(retry_after_ms);
         }
         st.last_seen_ms = now_ms;
         let hot = agent.signal.take_hot();

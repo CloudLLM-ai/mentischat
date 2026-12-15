@@ -45,6 +45,7 @@ mod convos;
 mod db;
 mod delivery;
 mod keyring;
+mod lease;
 mod log;
 mod model;
 mod notify;
@@ -66,6 +67,7 @@ pub use db::{
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
+pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
@@ -408,6 +410,16 @@ impl Bus {
     /// [`DEFAULT_ROOM_CAPACITY`]; at least 1.
     pub fn with_room_capacity(mut self, capacity: usize) -> Self {
         self.state.room_capacity = capacity.max(1);
+        self
+    }
+
+    /// Use `timing` for the inbox lease instead of [`LEASE_GRACE_MS`] and
+    /// [`TAKEOVER_COOLDOWN_MS`]: how long a lease outlives its stream, and how
+    /// long a session that took a live stream keeps it against another
+    /// session's takeover (zero: any session takes it at once, as before
+    /// sessions existed). See [`SessionId`].
+    pub fn with_lease_timing(mut self, timing: LeaseTiming) -> Self {
+        self.state.lease_timing = timing;
         self
     }
 
@@ -1029,8 +1041,28 @@ impl Bus {
         wait_ms: u32,
         limit: Option<usize>,
     ) -> Result<InboxPage, MailErr> {
+        self.check_inbox_as(name, wait_ms, limit, None).await
+    }
+
+    /// [`check_inbox_limit`](Self::check_inbox_limit) for the session `who`
+    /// (`None`: no session named, as every caller before sessions existed).
+    /// While another session holds the agent's inbox lease (see
+    /// [`SessionId`]) the pull reads nothing, and a pull parked when another
+    /// session takes the lease fails as soon as it wakes.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_inbox`](Self::check_inbox), and `inbox_leased` when another
+    /// session holds the lease.
+    pub async fn check_inbox_as(
+        &self,
+        name: &AgentName,
+        wait_ms: u32,
+        limit: Option<usize>,
+        who: Option<&SessionId>,
+    ) -> Result<InboxPage, MailErr> {
         let page = Page::limited(limit);
-        let (taken, mut signal) = self.pull_now(name, page)?;
+        let (taken, mut signal) = self.pull_now(name, who, page)?;
         if wait_ms == 0 || taken.delivers() {
             return Ok(taken.into_page());
         }
@@ -1046,7 +1078,7 @@ impl Bus {
                 let notified = signal.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                match self.pull_wait(name, &signal, deadline, page)? {
+                match self.pull_wait(name, &signal, deadline, who, page)? {
                     Pull::Ready(taken) => return Ok(taken.into_page()),
                     Pull::Retarget(fresh) => Some(fresh),
                     Pull::Park(_slot) => {
@@ -1066,10 +1098,15 @@ impl Bus {
     /// Take `name`'s next batch of unread mail now (an empty one when there
     /// is none), and hand back the agent's signal for a pull that goes on to
     /// wait.
-    fn pull_now(&self, name: &AgentName, page: Page) -> Result<(Taken, Arc<Signal>), MailErr> {
+    fn pull_now(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+        page: Page,
+    ) -> Result<(Taken, Arc<Signal>), MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
-        let taken = self.take(state, &agent, name, page)?;
+        let taken = self.take(state, &agent, name, who, page)?;
         Ok((
             taken.unwrap_or_else(|| Taken::empty(agent.name.clone())),
             agent.signal.clone(),
@@ -1083,10 +1120,12 @@ impl Bus {
         state: &State,
         agent: &Arc<Agent>,
         name: &AgentName,
+        who: Option<&SessionId>,
         page: Page,
     ) -> Result<Option<Taken>, MailErr> {
-        match state.pull(agent, self.now_ms(), page) {
+        match state.pull(agent, who, self.now_ms(), page) {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
+            Pulled::Leased(retry_after_ms) => Err(lease::leased(&agent.name, retry_after_ms)),
             Pulled::Nothing => Ok(None),
             Pulled::Batch(batch) => Ok(Some({
                 let now = self.now_ms();
@@ -1121,6 +1160,7 @@ impl Bus {
         name: &AgentName,
         signal: &Arc<Signal>,
         deadline: Instant,
+        who: Option<&SessionId>,
         page: Page,
     ) -> Result<Pull, MailErr> {
         let state = self.open()?;
@@ -1133,7 +1173,7 @@ impl Bus {
         // Counted as parked before the inbox is looked at, so a send that
         // lands in between wakes this pull (see `ParkGuard::try_new`).
         let slot = ParkGuard::try_new(signal.clone(), MAX_WAITERS_PER_AGENT);
-        if let Some(taken) = self.take(state, &agent, name, page)? {
+        if let Some(taken) = self.take(state, &agent, name, who, page)? {
             return Ok(Pull::Ready(taken));
         }
         if Instant::now() >= deadline {

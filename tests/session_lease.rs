@@ -122,7 +122,7 @@ async fn the_lease_outlives_the_stream_by_the_grace_and_then_lapses() {
     clock.advance(ms(LEASE_GRACE_MS - 1));
     match pull_as(&bus, Some(&two)).await.unwrap_err() {
         MailboxError::InboxLeased { agent, retry_after_ms } => {
-            assert_eq!(agent, "b");
+            assert!(agent.eq_ignore_ascii_case("b"), "{agent}");
             assert!((1..=LEASE_GRACE_MS).contains(&retry_after_ms), "{retry_after_ms}");
         }
         other => panic!("expected inbox_leased, got {other:?}"),

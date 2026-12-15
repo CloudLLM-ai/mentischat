@@ -146,11 +146,14 @@ impl GatewayState {
 pub enum SwitchError {
     /// No gateway is configured.
     NotConfigured,
+    /// Daemon shutdown has begun and the gateway cannot restart.
+    ShuttingDown,
 }
 
 impl std::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ShuttingDown => f.write_str("the gateway is shutting down"),
             Self::NotConfigured => write!(
                 f,
                 "the gateway is not configured: set {GATEWAY_ADDR_VAR}, {ACCESS_TEAM_VAR} and {ACCESS_AUD_VAR} and restart the daemon"
@@ -161,13 +164,22 @@ impl std::fmt::Display for SwitchError {
 
 impl std::error::Error for SwitchError {}
 
+/// A daemon stop must win over concurrent operator switches. Keep all three
+/// choices on the same watch channel so a switch cannot race a separate flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    On,
+    Off,
+    Shutdown,
+}
+
 /// The gateway's published state and its wanted on/off, shared by the
 /// supervisor, which publishes the first and follows the second, and by
 /// everything that shows or switches it.
 #[derive(Debug)]
 pub struct GatewayLink {
     state: watch::Sender<GatewayState>,
-    wanted: watch::Sender<bool>,
+    wanted: watch::Sender<Wanted>,
 }
 
 impl GatewayLink {
@@ -175,7 +187,7 @@ impl GatewayLink {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: watch::Sender::new(GatewayState::Off),
-            wanted: watch::Sender::new(false),
+            wanted: watch::Sender::new(Wanted::Off),
         })
     }
 
@@ -200,11 +212,12 @@ impl GatewayLink {
 
     /// Whether the gateway is wanted serving now.
     pub fn wanted(&self) -> bool {
-        *self.wanted.borrow()
+        *self.wanted.borrow() == Wanted::On
     }
 
     /// Follow the wanted value: the receiver is told only of a change.
-    pub fn watch_wanted(&self) -> watch::Receiver<bool> {
+    #[cfg(feature = "e2e")]
+    pub(crate) fn watch_wanted(&self) -> watch::Receiver<Wanted> {
         self.wanted.subscribe()
     }
 
@@ -214,23 +227,36 @@ impl GatewayLink {
     /// # Errors
     ///
     /// [`SwitchError::NotConfigured`] when the daemon has no gateway.
+    /// [`SwitchError::ShuttingDown`] once daemon shutdown begins.
     pub fn set_wanted(&self, on: bool) -> Result<(), SwitchError> {
         if matches!(*self.state.borrow(), GatewayState::Off) {
             return Err(SwitchError::NotConfigured);
         }
+        let next = if on { Wanted::On } else { Wanted::Off };
+        let mut result = Ok(());
         self.wanted.send_if_modified(|wanted| {
-            let changed = *wanted != on;
-            *wanted = on;
+            if *wanted == Wanted::Shutdown {
+                result = Err(SwitchError::ShuttingDown);
+                return false;
+            }
+            let changed = *wanted != next;
+            *wanted = next;
             changed
         });
-        Ok(())
+        result
+    }
+
+    /// Permanently close the operator switch for this supervisor.
+    #[cfg(feature = "e2e")]
+    pub(crate) fn begin_shutdown(&self) {
+        self.wanted.send_replace(Wanted::Shutdown);
     }
 
     /// Start wanting the gateway: called once by the supervisor, which then
     /// publishes [`GatewayState::Starting`].
     #[cfg(feature = "e2e")]
     pub(crate) fn configure(&self) {
-        self.wanted.send_replace(true);
+        self.wanted.send_replace(Wanted::On);
         self.state.send_replace(GatewayState::Starting);
     }
 

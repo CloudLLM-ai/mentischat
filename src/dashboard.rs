@@ -965,7 +965,10 @@ async fn api_gateway(State(ctx): State<Ctx>, Json(body): Json<GatewayBody>) -> R
         .into_response(),
         Err(e) => refuse(
             StatusCode::CONFLICT,
-            "gateway_not_configured",
+            match e {
+                crate::gateway_link::SwitchError::NotConfigured => "gateway_not_configured",
+                crate::gateway_link::SwitchError::ShuttingDown => "gateway_shutting_down",
+            },
             &e.to_string(),
         ),
     }

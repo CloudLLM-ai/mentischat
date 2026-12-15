@@ -27,7 +27,7 @@ use tokio::time::{sleep, timeout, Instant};
 use super::scope::Scope;
 use super::{bind, GatewayConfig, MAX_WAIT_MS};
 use crate::client::{ClientError, Daemon, UpdatePolicy};
-use crate::gateway_link::{GatewayLink, GatewayState, RetryReason};
+use crate::gateway_link::{GatewayLink, GatewayState, RetryReason, Wanted};
 
 /// The wait before the first retry, before jitter.
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -164,7 +164,7 @@ impl Supervisor {
     /// closed, then end the supervisor. The supervisor ends even if this
     /// future is dropped before it finishes.
     pub async fn shutdown(mut self) {
-        let _ = self.link.set_wanted(false);
+        self.link.begin_shutdown();
         let mut state = self.link.subscribe();
         let stopped = timeout(SHUTDOWN_TIMEOUT, async {
             state
@@ -233,7 +233,7 @@ where
     // [`HEALTHY_AFTER`], or been switched, since.
     let mut failing = false;
     loop {
-        if !*wanted.borrow_and_update() {
+        if *wanted.borrow_and_update() != Wanted::On {
             announce(&link, GatewayState::Stopped);
             if wanted.changed().await.is_err() {
                 return;
@@ -252,7 +252,7 @@ where
                     if changed.is_err() {
                         return;
                     }
-                    if !*wanted.borrow_and_update() {
+                    if *wanted.borrow_and_update() != Wanted::On {
                         break None;
                     }
                 }
@@ -265,7 +265,7 @@ where
             Ok(Ok(launched)) => {
                 // A start that finished as the switch went off is stopped
                 // before it is ever reported serving.
-                if !*wanted.borrow() {
+                if *wanted.borrow() != Wanted::On {
                     let (mut generation, stop) = Generation::of(launched);
                     stop_generation(&mut generation, stop).await;
                     continue;
@@ -327,7 +327,7 @@ enum Served {
 /// returns the generation is gone: its admission is closed, its work has
 /// ended (cancelled after [`DRAIN_TIMEOUT`] if it had not) and its listener is
 /// closed.
-async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> Served {
+async fn serve_until(wanted: &mut watch::Receiver<Wanted>, launched: Launched) -> Served {
     let (mut generation, stop) = Generation::of(launched);
     loop {
         tokio::select! {
@@ -337,7 +337,7 @@ async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> 
                 return Served::Ended(reason, detail);
             }
             changed = wanted.changed() => {
-                if changed.is_ok() && *wanted.borrow_and_update() {
+                if changed.is_ok() && *wanted.borrow_and_update() == Wanted::On {
                     continue;
                 }
                 break;

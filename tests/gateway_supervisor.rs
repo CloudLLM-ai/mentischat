@@ -902,3 +902,34 @@ async fn off_then_on_while_a_call_drains_ends_wanted_and_serving() {
 async fn a_supervisor_that_never_closes_the_scope_fails_the_test_instead_of_spinning() {
     close_began(&Scope::new()).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn terminal_shutdown_must_prevent_new_generation() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    let call = scope.admit().unwrap();
+    let first = scope.clone();
+    let (supervisor, attempts) = supervise_with(&link, move |n| {
+        Ok(launched_in(
+            Task::Obeys,
+            Arc::new(AtomicBool::new(false)),
+            if n == 0 { first.clone() } else { Scope::new() },
+        ))
+    });
+    until(&link, serving).await;
+    let shutdown = tokio::spawn(supervisor.shutdown());
+    close_began(&scope).await;
+    let switch = link.set_wanted(true);
+    drop(call);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let during = link.state();
+    shutdown.await.unwrap();
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "reopened during shutdown: {during:?}"
+    );
+    assert_eq!(switch, Err(SwitchError::ShuttingDown));
+    assert!(!link.wanted());
+    assert_eq!(link.state(), GatewayState::Stopped);
+}

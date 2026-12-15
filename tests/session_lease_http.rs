@@ -76,7 +76,10 @@ async fn pull(s: &Server, query: &str) -> (u16, Value) {
     let resp = app.oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     let bytes = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn next_bodies(ws: &mut Socket) -> Vec<String> {
@@ -106,19 +109,29 @@ async fn next_bodies(ws: &mut Socket) -> Vec<String> {
 #[tokio::test]
 async fn a_displaced_session_is_refused_on_ws_and_http_and_the_holder_keeps_the_mail() {
     let s = server().await;
-    let mut holder = connect(&s, "&session=session-holder").await.expect("holder");
+    let mut holder = connect(&s, "&session=session-holder")
+        .await
+        .expect("holder");
     s.bus
         .send(&name("a"), &name("b"), "private".into())
         .await
         .unwrap();
 
-    let (status, body) = connect(&s, "&session=session-other").await.err().expect("refused");
-    assert_eq!((status, body["error"].as_str()), (409, Some("inbox_leased")));
+    let (status, body) = connect(&s, "&session=session-other")
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("inbox_leased"))
+    );
     assert!(body["retryAfterMs"].as_u64().is_some());
     let (status, body) = pull(&s, "wait_ms=0&session=session-other").await;
-    assert_eq!((status, body["error"].as_str()), (409, Some("inbox_leased")));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("inbox_leased"))
+    );
     // An old client (no session) is fenced while a named session holds it.
-    assert_eq!(connect(&s, "").await.err().expect("refused").0, 409);
+    assert_eq!(connect(&s, "").await.expect_err("refused").0, 409);
     assert_eq!(pull(&s, "wait_ms=0").await.0, 409);
 
     assert_eq!(next_bodies(&mut holder).await, ["private"]);
@@ -133,10 +146,16 @@ async fn a_displaced_session_is_refused_on_ws_and_http_and_the_holder_keeps_the_
 #[tokio::test]
 async fn a_malformed_session_id_is_rejected() {
     let s = server().await;
-    let (status, body) = connect(&s, "&session=bad").await.err().expect("rejected");
-    assert_eq!((status, body["error"].as_str()), (400, Some("invalid_body")));
+    let (status, body) = connect(&s, "&session=bad").await.expect_err("rejected");
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_body"))
+    );
     let (status, body) = pull(&s, "wait_ms=0&session=has%20space").await;
-    assert_eq!((status, body["error"].as_str()), (400, Some("invalid_body")));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_body"))
+    );
 }
 
 /// With no named session anywhere, nothing changes for old clients: a second

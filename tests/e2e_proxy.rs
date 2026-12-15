@@ -2391,6 +2391,12 @@ async fn proxy_covers_ws_reconnect_http_fallback_history_unwrapping_and_validati
         Bus::new(&dir.path().join("daemon"))
             .unwrap()
             .with_room_capacity(2)
+            // The test takes Bob's stream from outside and lets go again: no
+            // cooldown, and the thief's lease ends with its stream.
+            .with_lease_timing(mentischat::bus::LeaseTiming {
+                takeover_cooldown_ms: 0,
+                grace_ms: 0,
+            })
             .with_signatures_required(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

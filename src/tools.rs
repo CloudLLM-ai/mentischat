@@ -345,7 +345,9 @@ impl ToolProtocol for MailboxProtocol {
 /// ([`crate::signed_api::deregister`]) takes one.
 pub async fn deregister(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
-    Ok(to_wire(bus.deregister(&agent).await?))
+    let mut wire = to_wire(bus.deregister(&agent).await?);
+    mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    Ok(wire)
 }
 
 /// Pull the next batch per the tool and `GET /inboxes/{agent}` contract:
@@ -416,7 +418,9 @@ fn unknown_tool(name: &str) -> Box<dyn std::error::Error + Send + Sync> {
 /// ([`crate::signed_api::register`]) can.
 pub async fn register_agent(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let (name, opts) = registration(params)?;
-    Ok(registered(bus.register_with(&name, opts).await?))
+    let mut wire = registered(bus.register_with(&name, opts).await?);
+    mark_unpersisted(bus, &mut wire, Some(&name), None);
+    Ok(wire)
 }
 
 /// A register outcome as its wire shape; a name seen for the first time also
@@ -570,6 +574,7 @@ pub async fn create_room(bus: &Bus, params: &Value) -> Result<Value, MailboxErro
     let info = bus.create_room(&agent, &room, private, description).await?;
     let mut wire = to_wire(&info);
     crate::skill::attach_room_briefing(&mut wire, agent.as_str(), &info.room);
+    mark_unpersisted(bus, &mut wire, Some(&agent), Some(&room));
     Ok(wire)
 }
 
@@ -580,6 +585,7 @@ pub async fn join_room(bus: &Bus, params: &Value) -> Result<Value, MailboxError>
     let info = bus.join_room(&agent, &room).await?;
     let mut wire = to_wire(&info);
     crate::skill::attach_room_briefing(&mut wire, agent.as_str(), &info.room);
+    mark_unpersisted(bus, &mut wire, Some(&agent), Some(&room));
     Ok(wire)
 }
 
@@ -590,7 +596,9 @@ pub async fn invite(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let room = required_room(params)?;
     let invitee = required_name(params, "invitee")?;
-    Ok(to_wire(bus.invite(&agent, &room, &invitee).await?))
+    let mut wire = to_wire(bus.invite(&agent, &room, &invitee).await?);
+    mark_unpersisted(bus, &mut wire, Some(&agent), Some(&room));
+    Ok(wire)
 }
 
 /// Leave a room per the tool and `DELETE /rooms/{room}/members/{agent}`
@@ -598,7 +606,9 @@ pub async fn invite(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
 pub async fn leave_room(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let room = required_room(params)?;
-    Ok(to_wire(bus.leave_room(&agent, &room).await?))
+    let mut wire = to_wire(bus.leave_room(&agent, &room).await?);
+    mark_unpersisted(bus, &mut wire, Some(&agent), Some(&room));
+    Ok(wire)
 }
 
 /// List rooms per the tool and `GET /rooms?agent=` contract: `agent` is
@@ -648,6 +658,24 @@ pub fn optional_room(v: Option<&Value>) -> Result<Option<RoomName>, MailboxError
 }
 
 /// A bus result as its JSON wire shape.
+/// Add `"persisted": false` to a success reply when the change it reports is
+/// applied in memory but its required SQLite write failed (see
+/// [`Bus::is_persisted`]): the caller learns it may not survive a restart.
+/// Absent when stored, so replies to older clients are unchanged. A reply that
+/// is not an object is left alone.
+pub(crate) fn mark_unpersisted(
+    bus: &Bus,
+    wire: &mut Value,
+    agent: Option<&AgentName>,
+    room: Option<&RoomName>,
+) {
+    if !bus.is_persisted(agent, room) {
+        if let Some(obj) = wire.as_object_mut() {
+            obj.insert("persisted".into(), Value::Bool(false));
+        }
+    }
+}
+
 pub(crate) fn to_wire(value: impl Serialize) -> Value {
     serde_json::to_value(value).expect("wire types are always serializable")
 }

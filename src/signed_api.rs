@@ -53,9 +53,9 @@ pub async fn register(bus: &Bus, params: &Value) -> Result<Value, MailboxError> 
         proof: key_proof(params)?,
         ..opts
     };
-    Ok(crate::tools::registered(
-        bus.register_with(&name, opts).await?,
-    ))
+    let mut wire = crate::tools::registered(bus.register_with(&name, opts).await?);
+    crate::tools::mark_unpersisted(bus, &mut wire, Some(&name), None);
+    Ok(wire)
 }
 
 /// `DELETE /agents/{agent}` with `counter` and `signature` (query
@@ -71,7 +71,9 @@ pub async fn register(bus: &Bus, params: &Value) -> Result<Value, MailboxError> 
 pub async fn deregister(bus: &Bus, agent: &str, params: &Value) -> Result<Value, MailboxError> {
     let agent = AgentName::parse(agent)?;
     let proof = key_proof(params)?;
-    Ok(to_wire(bus.deregister_with(&agent, proof).await?))
+    let mut wire = to_wire(bus.deregister_with(&agent, proof).await?);
+    crate::tools::mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    Ok(wire)
 }
 
 /// The key proof in `params`: `counter` and `signature` together, or
@@ -99,7 +101,9 @@ pub async fn register_key(bus: &Bus, agent: &str, params: &Value) -> Result<Valu
     let agent = AgentName::parse(agent)?;
     let key = public_key(params, "public_key")?;
     let binding = bus.register_key(&agent, key, &signature(params)?).await?;
-    Ok(to_wire(binding))
+    let mut wire = to_wire(binding);
+    crate::tools::mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    Ok(wire)
 }
 
 /// `GET /agents/{agent}/key`: the bound key, `{ "agent", "publicKey" }`, or
@@ -262,8 +266,11 @@ pub async fn signed_op(bus: &Bus, params: &Value) -> Result<Value, MailboxError>
     let req = signed_request(params)?;
     let agent = req.agent.as_str().to_string();
     let brief = is_room_entry(&req.op);
+    let (who, room) = (req.agent.clone(), req.room.clone());
     let outcome = bus.signed_op(req).await?;
-    Ok(signed_outcome_wire(&outcome, &agent, brief))
+    let mut wire = signed_outcome_wire(&outcome, &agent, brief);
+    crate::tools::mark_unpersisted(bus, &mut wire, Some(&who), Some(&room));
+    Ok(wire)
 }
 
 /// The [`SignedRequest`] in a `POST /signed/ops` object.
@@ -304,15 +311,20 @@ pub async fn signed_ops(bus: &Bus, items: &[Value]) -> Result<Value, MailboxErro
             Ok(request) => {
                 let agent = request.agent.as_str().to_string();
                 let brief = is_room_entry(&request.op);
+                order.push((i, agent, brief, request.agent.clone(), request.room.clone()));
                 good.push(request);
-                order.push((i, agent, brief));
             }
             Err(e) => out[i] = e.to_json(),
         }
     }
-    for ((i, agent, brief), result) in order.into_iter().zip(bus.signed_ops(good).await) {
+    for ((i, agent, brief, who, room), result) in order.into_iter().zip(bus.signed_ops(good).await)
+    {
         out[i] = match result {
-            Ok(outcome) => signed_outcome_wire(&outcome, &agent, brief),
+            Ok(outcome) => {
+                let mut wire = signed_outcome_wire(&outcome, &agent, brief);
+                crate::tools::mark_unpersisted(bus, &mut wire, Some(&who), Some(&room));
+                wire
+            }
             Err(e) => e.to_json(),
         };
     }

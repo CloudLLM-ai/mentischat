@@ -416,6 +416,18 @@ impl Bus {
         self.persist_health.snapshot()
     }
 
+    /// False while the latest state of `agent` or `room` is applied in
+    /// memory but not stored (a required write failed and no later write or
+    /// reconcile has stored it). True when both are stored, or no store is
+    /// attached. Callers of a mutation use it to tell their client the change
+    /// may not survive a restart; a class only, never a name or a path.
+    pub fn is_persisted(&self, agent: Option<&AgentName>, room: Option<&RoomName>) -> bool {
+        let dirty = self.persist_health.dirty_keys();
+        let hit = |entity: String| dirty.contains(&entity);
+        !(agent.is_some_and(|a| hit(health::agent_entity(&a.folded())))
+            || room.is_some_and(|r| hit(health::room_entity(&r.folded()))))
+    }
+
     /// Write again every entity whose last write failed, from its current
     /// live state (a removed one deletes its row), and report the health
     /// afterwards. Still `Degraded` when the store keeps failing; call it

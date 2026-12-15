@@ -153,6 +153,18 @@ Key behaviors:
   that was unread at that import is held in memory like any other mail: a crash
   before the next clean stop loses it unless `MENTISCHAT_JOURNAL=1` is on; the
   agents and rooms are kept.
+- **A failed write is visible to the caller** — when SQLite cannot store a
+  change (busy, disk full, any other write error), an unsigned `create_room`
+  and a send under `MENTISCHAT_JOURNAL_SYNC=full` fail `storage_unavailable`
+  (`reason`: `busy`, `disk_full` or `write`, never a name, path or SQLite
+  text) and are rolled back. Every other change (register, join, invite,
+  leave, deregister, key binding, and all signed room operations including a
+  signed create) stays applied in memory and its success reply, on REST, MCP
+  and `/ws` (`signed_op` and `signed_ops` frames), carries `"persisted":
+  false`: it may not survive a restart. The field is absent when the change is
+  stored, so older clients see no difference. `GET /health` reports `ready:
+  false` and `persistence` `degraded` until a later write or the daemon's
+  periodic reconcile stores it.
 - **Single instance** — binding `127.0.0.1:9480` twice exits non-zero.
 - **Readable snapshot only** — a legacy `snapshot.json` this build cannot read
   is replaced at startup under `MENTISCHAT_PERSIST=0` (it would be wiped

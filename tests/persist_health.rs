@@ -238,3 +238,136 @@ async fn periodic_maintenance_heals_a_write_nothing_touches_again() {
     bus.inject_store_fault(None);
     assert_eq!(bus.maintain_store().status, PersistenceStatus::Healthy);
 }
+
+// ---- caller-visible persistence (#43): `persisted: false` on success replies
+
+use mentischat::signed::{register_key_payload, Keypair, SignedOp};
+use mentischat::{signed_api, tools};
+use serde_json::{json, Value};
+
+fn not_stored(v: &Value) -> bool {
+    v.get("persisted") == Some(&json!(false))
+}
+
+/// Bind `keys` to `agent` so it can sign room operations.
+async fn bind(bus: &Bus, agent: &str, seed: u8) -> Keypair {
+    let keys = Keypair::from_seed([seed; 32]);
+    let sig = keys.sign(&register_key_payload(agent, &keys.public()));
+    bus.register_key(&name(agent), keys.public(), &sig)
+        .await
+        .unwrap();
+    keys
+}
+
+/// A signed-op request body, signed by `keys`.
+fn signed(
+    keys: &Keypair,
+    agent: &str,
+    room: &str,
+    op: &str,
+    counter: u64,
+    parsed: &SignedOp,
+) -> Value {
+    let mut body = json!({
+        "agent": agent, "room": room, "op": op, "counter": counter,
+        "signature": keys.sign(&parsed.payload(room, agent, counter)).to_hex(),
+    });
+    if let SignedOp::Create {
+        description,
+        public,
+    } = parsed
+    {
+        body["description"] = json!(description);
+        body["public"] = json!(public);
+    }
+    body
+}
+
+/// A required write that fails after a register, join or leave leaves the
+/// change applied and says so: the success reply carries `persisted: false`
+/// for every fault class, and the field is absent once the store recovers.
+#[tokio::test]
+async fn unsigned_updates_and_deletes_report_persisted_false() {
+    for fault in FAULTS {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = open(dir.path());
+        bus.register(&name("Orion")).await.unwrap();
+        bus.register(&name("Agy")).await.unwrap();
+        let made = tools::create_room(&bus, &json!({"agent": "Orion", "room": "lab"}))
+            .await
+            .unwrap();
+        assert!(made.get("persisted").is_none(), "{fault:?}: {made}");
+
+        bus.inject_store_fault(Some(fault));
+        let joined = tools::join_room(&bus, &json!({"agent": "Agy", "room": "lab"}))
+            .await
+            .unwrap();
+        assert!(not_stored(&joined), "{fault:?}: {joined}");
+        let reg = tools::register_agent(&bus, &json!({"agent": "Zed"}))
+            .await
+            .unwrap();
+        assert!(not_stored(&reg), "{fault:?}: {reg}");
+        let left = tools::leave_room(&bus, &json!({"agent": "Agy", "room": "lab"}))
+            .await
+            .unwrap();
+        assert!(not_stored(&left), "{fault:?}: {left}");
+        let gone = tools::deregister(&bus, &json!({"agent": "Zed"}))
+            .await
+            .unwrap();
+        assert!(not_stored(&gone), "{fault:?}: {gone}");
+        // The unsigned create is refused outright, as before.
+        let refused = tools::create_room(&bus, &json!({"agent": "Orion", "room": "lab2"})).await;
+        assert!(refused.is_err(), "{fault:?}");
+
+        bus.inject_store_fault(None);
+        bus.reconcile_persistence();
+        let again = tools::join_room(&bus, &json!({"agent": "Agy", "room": "lab"}))
+            .await
+            .unwrap();
+        assert!(again.get("persisted").is_none(), "{fault:?}: {again}");
+    }
+}
+
+/// The same for signed room operations: create, update (invite, join) and
+/// delete (leave) succeed, are applied, and report `persisted: false` while
+/// the write fails, one and many at a time.
+#[tokio::test]
+async fn signed_creates_updates_and_deletes_report_persisted_false() {
+    for fault in FAULTS {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = open(dir.path());
+        bus.register(&name("Orion")).await.unwrap();
+        bus.register(&name("Agy")).await.unwrap();
+        let (ko, ka) = (bind(&bus, "Orion", 1).await, bind(&bus, "Agy", 2).await);
+
+        bus.inject_store_fault(Some(fault));
+        let create = SignedOp::Create {
+            description: "d".into(),
+            public: true,
+        };
+        let made = signed_api::signed_op(&bus, &signed(&ko, "Orion", "lab", "create", 1, &create))
+            .await
+            .unwrap();
+        assert!(not_stored(&made), "{fault:?}: {made}");
+        let join =
+            signed_api::signed_op(&bus, &signed(&ka, "Agy", "lab", "join", 1, &SignedOp::Join))
+                .await
+                .unwrap();
+        assert!(not_stored(&join), "{fault:?}: {join}");
+        let leave = signed_api::signed_ops(
+            &bus,
+            &[signed(&ka, "Agy", "lab", "leave", 2, &SignedOp::Leave)],
+        )
+        .await
+        .unwrap();
+        assert!(not_stored(&leave[0]), "{fault:?}: {leave}");
+
+        bus.inject_store_fault(None);
+        bus.reconcile_persistence();
+        let rejoin =
+            signed_api::signed_op(&bus, &signed(&ka, "Agy", "lab", "join", 3, &SignedOp::Join))
+                .await
+                .unwrap();
+        assert!(rejoin.get("persisted").is_none(), "{fault:?}: {rejoin}");
+    }
+}

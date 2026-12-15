@@ -133,8 +133,9 @@ trust-on-first-use:
   with `reclaim: true` or deregisters its own name.
 - `GET /agents/{agent}/key` returns the bound key, which is how an inviter
   finds the key to pin for an invitee.
-- **The key registry.** Mail, rooms and the roster live in memory, but
-  identities do not: the daemon keeps every binding in
+- **The key registry.** Rooms, the roster and mail are kept in SQLite by
+  default (see `ARCHITECTURE.md`), and with `MENTISCHAT_PERSIST=0` they live in
+  memory only; identities outlive both: the daemon keeps every binding in
   `{MENTISCHAT_DIR}/keys.jsonl` (`0600`, public data only), appended and
   `fsync`ed before it applies, and the startup wipe leaves it alone. A bound
   name stays reserved for its key across idle expiry, the end of its hold,

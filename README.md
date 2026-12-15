@@ -566,7 +566,8 @@ digits and a signature 128. A private key never goes to the daemon.
 | `POST /signed/ops` | One signed operation, or an array of 1 to 256 of them applied in order (the answer is an array too, each entry the result or its `error`; consecutive sends by one agent to one room are applied together, in one lock and one wake-up round): `{"op", "agent", "room", "counter", "signature", ...}` with `op` one of `create`, `invite` (`invitee`, `invitee_key`), `join`, `leave`, `remove`, `promote`, `demote`, `unban` (`target`), `pause`, `resume`, `delete_room` (no fields), `ban` (`target`, optional `target_key`), `send` (`body`), `redeem` (`token`), `revoke_invite` (`id`, 32 hex digits); `create` takes `description` and `public` |
 | `GET /signed/rooms/{room}?agent=` | A signed room's members with their pinned keys and roles (`admin` or `participant`), plus `public`, `admins` and `banned`, for a member |
 
-**Identities outlive the mailbox.** Everything else lives in memory, but the
+**Identities outlive the mailbox.** The roster, rooms and mail are kept in
+SQLite by default and wiped with `MENTISCHAT_PERSIST=0`; either way the
 daemon keeps each name-to-key binding in `{MENTISCHAT_DIR}/keys.jsonl`
 (`0600`, public keys and their proofs only), and the startup wipe leaves it
 alone. A bound name stays reserved for its key across idle expiry, crashes and

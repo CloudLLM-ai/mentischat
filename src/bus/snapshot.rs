@@ -1,10 +1,14 @@
-//! The optional on-disk snapshot (`MENTISCHAT_PERSIST=1`): the whole mailbox
-//! as JSON, written once on a clean stop and read, then deleted, at the next
-//! start. Without persistence nothing is ever written.
+//! The snapshot format: the whole mailbox as JSON. The daemon stores it in the
+//! SQLite `state_snapshot` row on a clean stop (`MENTISCHAT_PERSIST=1`, the
+//! default) and reads it, then deletes the row, at the next start. A
+//! `{data_dir}/snapshot.json` written by an earlier build is a legacy file: it
+//! is imported once and removed, and the library API
+//! ([`Bus::with_retention`]) still reads and writes it when no store is
+//! attached. It is created `0600` inside a `0700` directory.
 //!
-//! `{data_dir}/snapshot.json` is created `0600` inside a `0700` directory.
-//! A crash leaves no snapshot: the mailbox lives only in memory between
-//! starts and stops.
+//! A crash leaves no snapshot: rooms and agents come back from their tables,
+//! and direct mail only with the journal (`MENTISCHAT_JOURNAL=1`). With
+//! `MENTISCHAT_PERSIST=0` nothing is ever written.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;

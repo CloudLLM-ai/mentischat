@@ -12,8 +12,10 @@
 //! out once and marks it read; `history` shows an agent what it sent and has
 //! read. Unread mail waits until it is read, read mail is kept a day after it
 //! was read, idle agents leave the roster after a day, and a name that leaves
-//! is held for its previous holder for ten minutes. Everything is wiped at
-//! startup and on a clean stop.
+//! is held for its previous holder for ten minutes. By default the roster, rooms
+//! and mail are kept in SQLite across restarts (a clean stop saves unread mail;
+//! `MENTISCHAT_JOURNAL=1` also keeps direct mail through a crash). With
+//! `MENTISCHAT_PERSIST=0` everything is wiped at startup and on a clean stop.
 //!
 //! The MCP wire protocol is supplied by the [`mcp`] crate (`cloudllm_mcp`);
 //! this crate owns chat semantics (rooms and mail): roster, held names, caps, read

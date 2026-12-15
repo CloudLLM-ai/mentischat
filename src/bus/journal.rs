@@ -317,7 +317,8 @@ impl Journal {
 pub(super) const JOURNAL_ENTITY: &str = "journal";
 
 impl Bus {
-    /// Turn on the durable mail journal (see the [module docs](self)) over
+    /// Turn on the durable mail journal (the journal design is described in
+    /// the `bus::journal` module notes) over
     /// the attached SQLite store, and recover what it holds.
     ///
     /// After a clean stop the snapshot is the authority and the journal is

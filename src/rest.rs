@@ -182,8 +182,10 @@ async fn send_batch(State(bus): State<Ctx>, body: Result<Json<Value>, JsonReject
     Ok(Json(Value::Array(results)))
 }
 
-/// `GET /inboxes/{agent}?wait_ms=&limit=` — same as check_inbox: returned messages
-/// are marked read.
+/// `GET /inboxes/{agent}?wait_ms=&limit=&session=` — same as check_inbox:
+/// returned messages are marked read. `session` names this running session
+/// (see [`crate::bus::SessionId`]); another session holding the inbox lease
+/// makes the call fail `inbox_leased`.
 async fn pull(
     State(bus): State<Ctx>,
     path: Result<Path<String>, PathRejection>,
@@ -191,7 +193,7 @@ async fn pull(
 ) -> Result<Response, MailboxError> {
     let agent = path_agent(path)?;
     let Query(q) = query.map_err(|_| MailboxError::InvalidWait)?;
-    let mut params = query_params(&q, &["wait_ms", "limit"]);
+    let mut params = query_params(&q, &["wait_ms", "limit", "session"]);
     params["agent"] = json!(agent);
     Ok(no_store_response(
         crate::tools::check_inbox(&bus, &params).await?,

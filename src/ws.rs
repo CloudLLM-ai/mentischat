@@ -51,7 +51,14 @@
 //! # Lifetime
 //!
 //! One stream per agent: a new connection for the same name takes over and the
-//! old one is closed with a reason. The server pings every 20 s and closes a
+//! old one is closed with a reason. `?session=ID` (8-64 of `[A-Za-z0-9_-]`,
+//! made up per process; not a key) names the connection's session: it holds
+//! the agent's inbox lease while the stream lives and for a grace after, and
+//! another session's `check_inbox` or stream open fails `inbox_leased`
+//! meanwhile. A takeover by another session within a few seconds of the
+//! holder's own is refused the same way (the error frame, then close 1011),
+//! so two sessions on one name cannot cut each other off in a loop. Without
+//! `session` the connection behaves as it always has. The server pings every 20 s and closes a
 //! connection it has heard nothing from for 60 s. However a stream ends, what
 //! it had not acknowledged returns to the inbox in order.
 
@@ -67,7 +74,7 @@ use futures_util::FutureExt;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
-use crate::bus::{Bus, PushFrame, StreamSession};
+use crate::bus::{Bus, PushFrame, SessionId, StreamSession};
 use crate::errors::MailboxError;
 use crate::names::AgentName;
 use crate::rest::MAX_BATCH_BODY_BYTES;
@@ -95,8 +102,19 @@ pub async fn upgrade(
     if let Err(e) = bus.check_registered(&agent) {
         return e.into_response();
     }
+    let session = match q.get("session").filter(|s| !s.is_empty()) {
+        Some(raw) => match SessionId::parse(raw) {
+            Ok(id) => Some(id),
+            Err(e) => return e.into_response(),
+        },
+        None => None,
+    };
+    // Refused before the upgrade, a session gets a plain 409 it can read.
+    if let Err(e) = bus.check_stream_open(&agent, session.as_ref()) {
+        return e.into_response();
+    }
     ws.max_message_size(MAX_BATCH_BODY_BYTES)
-        .on_upgrade(move |socket| run(bus, agent, socket))
+        .on_upgrade(move |socket| run(bus, agent, session, socket))
         .into_response()
 }
 
@@ -108,12 +126,16 @@ pub(crate) enum Ending {
     Close(u16, &'static str),
 }
 
-async fn run(bus: Arc<Bus>, agent: AgentName, mut socket: WebSocket) {
-    let session = match bus.open_stream(&agent) {
+async fn run(bus: Arc<Bus>, agent: AgentName, who: Option<SessionId>, mut socket: WebSocket) {
+    let session = match bus.open_stream_as(&agent, who.as_ref()) {
         Ok(session) => session,
         Err(e) => {
             let _ = send_json(&mut socket, error_frame(&e, None)).await;
-            return close(socket, Ending::Close(1011, "stream unavailable")).await;
+            let reason = match e {
+                MailboxError::InboxLeased { .. } => "inbox leased by another session",
+                _ => "stream unavailable",
+            };
+            return close(socket, Ending::Close(1011, reason)).await;
         }
     };
     let ending = serve(&bus, &session, &mut socket).await;

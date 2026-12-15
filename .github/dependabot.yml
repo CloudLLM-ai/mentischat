@@ -13,14 +13,12 @@ updates:
       minor-and-patch:
         update-types: [minor, patch]
     ignore:
-      # Pinned on purpose: cloudllm_mcp is `=0.4.0` (unstable API between minors).
-      - dependency-name: cloudllm_mcp
       # Held at the newest release that supports the MSRV (Rust 1.91):
       # parking_lot 0.13 needs 1.95.
       - dependency-name: parking_lot
         versions: [">=0.13.0"]
       # The test WebSocket client follows the tokio-tungstenite that axum uses
-      # (0.29 through the pinned cloudllm_mcp), so one copy is built. Move both
+      # (0.29 through cloudllm_mcp), so one copy is built. Move both
       # together when axum moves.
       - dependency-name: tokio-tungstenite
         versions: [">=0.30.0"]

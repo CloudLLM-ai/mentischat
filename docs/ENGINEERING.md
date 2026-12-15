@@ -93,8 +93,9 @@ visible.
 
 **Dependabot** (`.github/dependabot.yml`) opens weekly pull requests for Cargo
 (the crate and `fuzz/`) and for GitHub Actions, grouping minor and patch
-updates. `cloudllm_mcp` (pinned `=0.4.1`, unstable between minors) is excluded
-on purpose, `parking_lot` is held below 0.13 (it needs Rust 1.95, above the
+updates. `cloudllm_mcp` is never pinned or excluded: MentisChat always runs on
+the latest release, and one that does not fit is fixed in CloudLLM.
+`parking_lot` is held below 0.13 (it needs Rust 1.95, above the
 1.91 MSRV) and `tokio-tungstenite` follows the version axum uses. Every Dependabot
 pull request runs the full CI before anyone merges it.
 

@@ -119,6 +119,7 @@ impl World {
             dir,
             // No pooled connections: a stopped daemon must not wait on one.
             http: reqwest::Client::builder()
+                .timeout(WAIT)
                 .pool_max_idle_per_host(0)
                 .build()
                 .expect("http client"),
@@ -167,7 +168,6 @@ impl World {
         reply.json().await.expect("JSON")
     }
 
-    /// The messages the daemon holds unread, across every agent.
     /// How many `/ws` streams the daemon holds open for `agent`.
     async fn streams(&self, agent: &str) -> u64 {
         let roster = self.get("/agents").await;
@@ -180,6 +180,7 @@ impl World {
             .unwrap_or(0)
     }
 
+    /// The messages the daemon holds unread, across every agent.
     async fn pending(&self) -> u64 {
         self.get("/health").await["pending"]
             .as_u64()
@@ -204,13 +205,21 @@ impl World {
     /// woken when mail arrives.
     async fn watcher(&self, agent: &str) -> Wire {
         let url = format!("ws://{}/notify?agent={agent}", self.addr);
-        connect_async(url).await.expect("notify upgrade").0
+        tokio::time::timeout(WAIT, connect_async(url))
+            .await
+            .expect("socket upgrade timed out")
+            .expect("notify upgrade")
+            .0
     }
 
     /// An open `/ws` socket for `agent`, speaking the stream protocol.
     async fn wire(&self, agent: &str) -> Wire {
         let url = format!("ws://{}/ws?agent={agent}", self.addr);
-        connect_async(url).await.expect("ws upgrade").0
+        tokio::time::timeout(WAIT, connect_async(url))
+            .await
+            .expect("socket upgrade timed out")
+            .expect("ws upgrade")
+            .0
     }
 }
 
@@ -559,7 +568,10 @@ impl Agent {
                         )
                         .await;
                     assert!(!err, "{reply}");
-                    reply["messages"].as_array().cloned().unwrap_or_default()
+                    reply["messages"]
+                        .as_array()
+                        .expect("inbox messages")
+                        .clone()
                 }
                 Session::Gateway(host) => {
                     let (err, reply) = host
@@ -570,13 +582,37 @@ impl Agent {
                         )
                         .await;
                     assert!(!err, "{reply}");
-                    reply["messages"].as_array().cloned().unwrap_or_default()
+                    reply["messages"]
+                        .as_array()
+                        .expect("inbox messages")
+                        .clone()
                 }
             };
-            if let Some(found) = page.into_iter().find(|m| m["body"] == body) {
-                return found;
+            if !page.is_empty() {
+                assert_eq!(page.len(), 1, "unexpected or duplicate mail: {page:?}");
+                let message = page.into_iter().next().expect("nonempty page");
+                assert_eq!(message["body"], body, "{message}");
+                return message;
             }
         }
+    }
+
+    /// A second pull must be empty even if history deduplicates by id.
+    /// The stream CLI pushes instead of pulling. Its ack is checked by settled.
+    async fn assert_consumed(&mut self, world: &World) {
+        let args = json!({"agent": RECEIVER, "wait_ms": 0});
+        let (err, page) = match &mut self.session {
+            Session::Rest => (
+                false,
+                world.get(&format!("/inboxes/{RECEIVER}?wait_ms=0")).await,
+            ),
+            Session::Proxy(proxy) => proxy.tool("check_inbox", args).await,
+            Session::Gateway(host) => host.tool(world, "check_inbox", args).await,
+            Session::Stream(_) => return,
+            Session::Closed => panic!("receiver disconnected before checking for duplicates"),
+        };
+        assert!(!err, "{page}");
+        assert_eq!(page["messages"], json!([]), "redelivered mail: {page}");
     }
 
     /// A message a REST agent read, with its signature checked the way a
@@ -675,6 +711,7 @@ async fn direct_mail(transport: Transport) {
 
     // Read marks it, so history shows it, and nothing is left unread.
     alpha.settled(&world, &["hello alpha"]).await;
+    alpha.assert_consumed(&world).await;
     alpha.disconnect().await;
 }
 
@@ -698,6 +735,7 @@ async fn wake(transport: Transport) {
     alpha.connect(&world).await;
     let message = alpha.read_until(&world, "wake alpha").await;
     assert_eq!(message["verified"], true, "{message}");
+    alpha.assert_consumed(&world).await;
     alpha.disconnect().await;
 }
 
@@ -806,6 +844,7 @@ async fn room_wake(transport: Transport) {
             world.pending().await == 0
         })
         .await;
+    alpha.assert_consumed(&world).await;
     alpha.disconnect().await;
 }
 
@@ -825,6 +864,7 @@ async fn dropped_stream(_transport: Transport) {
     let pushed = frame(&mut first, "the pushed message").await;
     assert_eq!(pushed["type"], "messages", "{pushed}");
     let id = pushed["messages"][0]["id"].clone();
+    assert!(id.as_str().is_some_and(|id| !id.is_empty()), "{pushed}");
     // Dropped without an ack: the mail is not read.
     drop(first);
 
@@ -864,6 +904,7 @@ async fn restart(transport: Transport) {
     assert_eq!(message["from"], SENDER, "{message}");
     assert_eq!(message["verified"], true, "{message}");
     alpha.settled(&world, &["before the restart"]).await;
+    alpha.assert_consumed(&world).await;
     alpha.disconnect().await;
 }
 
@@ -887,7 +928,10 @@ async fn forged_send(transport: Transport) {
                        "counter": 1_000, "signature": forged_sig.to_hex()}),
                 json!({"from": SENDER, "to": RECEIVER, "body": "unsigned"}),
             ];
-            for request in refused {
+            for (request, expected) in refused
+                .into_iter()
+                .zip(["invalid_signature", "signature_required"])
+            {
                 let reply = world
                     .http
                     .post(format!("http://{}/messages", world.addr))
@@ -895,11 +939,10 @@ async fn forged_send(transport: Transport) {
                     .send()
                     .await
                     .expect("the daemon answers");
-                assert!(
-                    reply.status().is_client_error(),
-                    "{request} was accepted: {}",
-                    reply.status()
-                );
+                let status = reply.status();
+                let refusal: Value = reply.json().await.expect("error body");
+                assert_eq!(status, 401, "{refusal}");
+                assert_eq!(refusal["error"], expected, "{refusal}");
             }
         }
         _ => {
@@ -912,6 +955,16 @@ async fn forged_send(transport: Transport) {
                 .expect("send");
             let reply = frame(&mut socket, "the refusal").await;
             assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["error"], "invalid_signature", "{reply}");
+            socket
+                .send(Message::text(
+                    json!({"type":"send", "ref":"2","to":RECEIVER,"body":"unsigned"}).to_string(),
+                ))
+                .await
+                .expect("send");
+            let reply = frame(&mut socket, "the unsigned refusal").await;
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["error"], "signature_required", "{reply}");
         }
     }
 
@@ -938,7 +991,8 @@ macro_rules! cells {
         $(
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn $test() {
-                $journey(Transport::$transport).await;
+                tokio::time::timeout(WAIT * 3, $journey(Transport::$transport))
+                    .await.expect("journey exceeded its deadline");
             }
         )+
     };

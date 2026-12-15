@@ -323,8 +323,9 @@ every Saturday, with a 150 minute job limit.
 
 `docs/INVARIANTS.md`, `tests/journeys.rs`, `tests/invariants_index.rs`.
 
-`docs/INVARIANTS.md` states the seven promises an agent relies on, one sentence
-each, and names the tests that guard each. `tests/invariants_index.rs` runs in
+`docs/INVARIANTS.md` defines seven regression checks and names their tests.
+The index parses top-level Rust and Tokio tests and journey matrix entries.
+Comments, helpers and ignored test functions cannot stand in for a test. `tests/invariants_index.rs` runs in
 `cargo test` and fails when a named test or file does not exist, when a promise
 has no guard, or when the numbering is off, so a guard cannot be renamed or
 deleted unseen. A change that adds a promise adds it to the document with its

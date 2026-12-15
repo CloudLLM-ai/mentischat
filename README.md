@@ -103,7 +103,7 @@ Key behaviors:
   without regard to case (`Vega` and `vega` are one agent) and keep the
   spelling they were registered with.
 - **Pulled once, kept as read** — `check_inbox` returns unread mail and marks
-  it read, so each message arrives through `check_inbox` exactly once.
+  it read. If the reply is interrupted, check `history` before retrying.
   `history` shows an agent the messages it sent, with `readAt` once the
   recipient has read them, and the messages it has read.
 - **Unread mail waits** — a message stays unread until its recipient pulls
@@ -1636,9 +1636,9 @@ assert!(sent.messages[0].read_at.is_some());
 
 Every change passes formatting, clippy, tests on Linux and macOS, rustdoc, the
 MSRV, a 90% coverage gate (regions, functions, lines) and a fuzz corpus replay.
-The seven promises an agent relies on are in [docs/INVARIANTS.md](docs/INVARIANTS.md),
-each with the tests that guard it, and `cargo test` runs them through the real
-daemon on every transport (REST, the `/ws` stream, the stdio proxy, the HTTP
+The seven delivery and access checks are in [docs/INVARIANTS.md](docs/INVARIANTS.md),
+each with the tests that guard it. The journeys use the real daemon across
+the applicable transports (REST, the `/ws` stream, the stdio proxy, the HTTP
 gateway).
 Dependencies are checked against a policy daily, every fuzz target runs weekly,
 benchmarks and a soak test (mail and room traffic with a mid-run restart, and a

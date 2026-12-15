@@ -1068,7 +1068,7 @@ impl Bus {
             body_json_len,
             self.now_ms(),
         )?;
-        self.journal_sent(&msg);
+        self.durable_or_retract(state, &msg)?;
         self.traffic.sent(&msg, traffic::Body::Plain);
         self.telemetry
             .record_direct_send(&msg.from, msg.body.len(), msg.created_ms);
@@ -1139,11 +1139,29 @@ impl Bus {
                 return Err(e);
             }
         };
-        self.journal_sent(&msg);
+        if let Err(e) = self.durable_or_retract(state, &msg) {
+            let mut st = sender.inner.lock();
+            if st.direct_counter == counter {
+                st.direct_counter = counter.saturating_sub(1);
+            }
+            return Err(e);
+        }
         self.traffic.sent(&msg, traffic::Body::Signed);
         self.telemetry
             .record_direct_send(&msg.from, body.len(), msg.created_ms);
         Ok(SendReceipt::new(&msg, Reach::Direct(heard)))
+    }
+
+    /// Queue the journal op for a message just filed. Under
+    /// [`JournalSync::Full`] the send is promised to be on disk: a failed
+    /// commit takes the message back and fails the send `storage_unavailable`
+    /// (unless the recipient already took it, then it stays delivered).
+    /// Other sync levels never fail here.
+    fn durable_or_retract(&self, state: &State, msg: &Arc<Msg>) -> Result<(), MailErr> {
+        match self.journal_sent(msg) {
+            Err(fault) if state.retract(msg) => Err(MailErr::StorageUnavailable { fault }),
+            _ => Ok(()),
+        }
     }
 
     /// Pull (and optionally block for) the next batch of unread mail for

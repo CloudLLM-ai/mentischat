@@ -844,6 +844,29 @@ impl State {
         }
     }
 
+    /// Take back a message just filed whose durable write failed: remove it
+    /// from its recipient's unread queue and count it out, so the send that
+    /// reports failure leaves nothing delivered. False when the recipient
+    /// already took it (a concurrent pull or stream lease), in which case it
+    /// stays delivered.
+    pub(super) fn retract(&self, msg: &Arc<Msg>) -> bool {
+        let Some(agent) = self.roster.get(&msg.to.to_ascii_lowercase()) else {
+            return false;
+        };
+        let mut st = agent.inner.lock();
+        let Some(at) = st.unread.iter().rposition(|m| Arc::ptr_eq(m, msg)) else {
+            return false;
+        };
+        st.unread.remove(at);
+        if !msg.kill() {
+            return false;
+        }
+        self.unread.0.fetch_sub(1, Relaxed);
+        self.total.0.fetch_sub(1, Relaxed);
+        self.release_bytes(msg.cost());
+        true
+    }
+
     /// Take the messages pruned from memory since the last call.
     pub(super) fn take_pruned(&self) -> Vec<Arc<Msg>> {
         std::mem::take(&mut *self.pruned.lock())

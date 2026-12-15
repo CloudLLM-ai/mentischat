@@ -500,8 +500,17 @@ impl Bus {
     /// Queue `ops`, flushing inline when a batch is full (or on every call
     /// under [`JournalSync::Full`]). Called only after every store lock is
     /// released.
-    fn journal_push(&self, ops: Vec<Op>) {
-        let Some(journal) = &self.journal else { return };
+    ///
+    /// # Errors
+    ///
+    /// Only under [`JournalSync::Full`], where the caller is promised the ops
+    /// are on disk: the class of a failed commit. Under `Normal` and `Off` a
+    /// failed commit stays queued, degrades health and is retried, and this
+    /// returns `Ok`.
+    fn journal_push(&self, ops: Vec<Op>) -> Result<(), StoreFault> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
         // Mail memory dropped to stay under its caps is dead: its upsert
         // commits as a row delete, so the journal never outlives memory.
         let pruned = self.state.take_pruned();
@@ -510,17 +519,27 @@ impl Bus {
             .chain(pruned.into_iter().map(Op::Upsert))
             .collect();
         if ops.is_empty() {
-            return;
+            return Ok(());
         }
         if journal.push(ops) {
+            let full = journal.config.sync == JournalSync::Full;
             // A flush another thread is running covers this op or the next.
-            let _ = self.flush_journal_gated(journal.config.sync == JournalSync::Full);
+            let flushed = self.flush_journal_gated(full);
+            if full {
+                flushed?;
+            }
         }
+        Ok(())
     }
 
     /// A direct message was filed.
-    pub(super) fn journal_sent(&self, msg: &Arc<Msg>) {
-        self.journal_push(vec![Op::Upsert(msg.clone())]);
+    ///
+    /// # Errors
+    ///
+    /// Under `Full` sync, the failed commit's class; the caller then
+    /// [`retract`](State::retract)s the message.
+    pub(super) fn journal_sent(&self, msg: &Arc<Msg>) -> Result<(), StoreFault> {
+        self.journal_push(vec![Op::Upsert(msg.clone())])
     }
 
     /// `messages` were acknowledged (read); room mail is not journaled.
@@ -533,16 +552,19 @@ impl Bus {
             .filter(|m| m.room.is_none())
             .map(|m| Op::Upsert(m.clone()))
             .collect();
-        self.journal_push(direct);
+        // An acknowledgement cannot be undone (the mail is already handed
+        // out), so a failed `Full` commit is reported by health and retried,
+        // not by failing the pull: after a crash the mail returns unread.
+        let _ = self.journal_push(direct);
     }
 
     /// The agent under `folded` left the roster with its mail.
     pub(super) fn journal_forget_to(&self, folded: &str) {
-        self.journal_push(vec![Op::ForgetTo(folded.to_string())]);
+        let _ = self.journal_push(vec![Op::ForgetTo(folded.to_string())]);
     }
 
     /// Acknowledged mail read before `cutoff_ms` expired.
     pub(super) fn journal_compact(&self, cutoff_ms: u64) {
-        self.journal_push(vec![Op::Compact(cutoff_ms)]);
+        let _ = self.journal_push(vec![Op::Compact(cutoff_ms)]);
     }
 }

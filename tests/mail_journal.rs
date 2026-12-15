@@ -795,3 +795,40 @@ async fn the_signed_direct_counter_never_goes_backwards_across_a_crash() {
         .unwrap_err();
     assert_eq!(err.code(), "stale_counter");
 }
+
+/// Under `full` sync a send is promised to be on disk: when the commit fails
+/// the send fails `storage_unavailable` and the mail is not delivered; once
+/// the store recovers the same send works. `normal` keeps accepting.
+#[tokio::test]
+async fn a_failed_commit_fails_the_send_under_full_sync_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let full = JournalConfig {
+        sync: JournalSync::Full,
+        ..JournalConfig::default()
+    };
+    let bus = open_with(dir.path(), &now, full);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let err = bus
+        .send(&name("Ann"), &name("Bob"), "lost".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "storage_unavailable");
+    assert!(bodies(&bus, "Bob").await.is_empty(), "not delivered");
+    bus.inject_store_fault(None);
+    bus.send(&name("Ann"), &name("Bob"), "kept".into())
+        .await
+        .unwrap();
+    assert_eq!(bodies(&bus, "Bob").await, ["kept"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bus = open(dir.path(), &now);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.inject_store_fault(Some(StoreFault::Write));
+    bus.send(&name("Ann"), &name("Bob"), "queued".into())
+        .await
+        .unwrap();
+}

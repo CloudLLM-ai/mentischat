@@ -716,3 +716,75 @@ async fn a_shutdown_with_no_call_in_flight_does_not_wait_out_the_drain() {
         began.elapsed()
     );
 }
+
+/// A real gateway on a free port, supervised and serving.
+async fn real_gateway() -> (Arc<GatewayLink>, Supervisor, SocketAddr, tempfile::TempDir) {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let listen = probe.local_addr().unwrap();
+    drop(probe);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let link = GatewayLink::new();
+    let supervisor = mentischat::client::gateway::supervisor::serve(
+        link.clone(),
+        dir.path().to_path_buf(),
+        "127.0.0.1:9".parse().unwrap(),
+        config(listen),
+    );
+    until(&link, serving).await;
+    assert!(listening(listen));
+    (link, supervisor, listen, dir)
+}
+
+/// Wait until nothing listens on `addr` and the supervisor's task has let go
+/// of the link: the test's own handle is then the only one left.
+async fn until_gone(link: &Arc<GatewayLink>, addr: SocketAddr) {
+    for _ in 0..200 {
+        if Arc::strong_count(link) == 1 && tokio::net::TcpStream::connect(addr).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "the supervisor is still alive: {} handles, port {addr} listening: {}",
+        Arc::strong_count(link),
+        listening(addr)
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_supervisor_ends_it_and_closes_the_port() {
+    let (link, supervisor, addr, _dir) = real_gateway().await;
+    drop(supervisor);
+    until_gone(&link, addr).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_cancelled_midway_still_ends_the_supervisor_and_its_gateway() {
+    let link = GatewayLink::new();
+    let scope = Scope::new();
+    // A call that holds the stop back, so the shutdown is waiting when it is
+    // cancelled.
+    let stuck = scope.admit().expect("an open scope admits work");
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (supervisor, _) = supervise_with(&link, {
+        let (scope, dropped) = (scope.clone(), dropped.clone());
+        move |_| Ok(launched_in(Task::Obeys, dropped.clone(), scope.clone()))
+    });
+    until(&link, serving).await;
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), supervisor.shutdown()).await;
+    assert!(
+        cancelled.is_err(),
+        "the held call did not hold the shutdown"
+    );
+    // The shutdown future is gone, and with it the supervisor and its gateway.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(Arc::strong_count(&link), 1, "the supervisor task is alive");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the gateway was left running"
+    );
+    assert!(scope.is_closed());
+    drop(stuck);
+}

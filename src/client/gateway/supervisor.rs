@@ -137,18 +137,33 @@ impl Drop for Generation {
     }
 }
 
-/// The running supervisor.
+/// Aborts the supervisor's task when dropped, so a supervisor handle that is
+/// dropped, or whose [`Supervisor::shutdown`] is cancelled, never leaves the
+/// task running. The task's own [`Generation`] then ends the gateway.
+#[derive(Debug)]
+struct TaskGuard(JoinHandle<()>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The running supervisor. Dropping it ends the supervisor and the gateway at
+/// once; [`Supervisor::shutdown`] is the orderly way, which lets the gateway's
+/// calls finish first.
 #[derive(Debug)]
 pub struct Supervisor {
     link: Arc<GatewayLink>,
-    task: JoinHandle<()>,
+    task: TaskGuard,
 }
 
 impl Supervisor {
     /// Stop the gateway for good: switch it off, wait (at most
     /// [`SHUTDOWN_TIMEOUT`]) until its calls have ended and its listener is
-    /// closed, then end the supervisor.
-    pub async fn shutdown(self) {
+    /// closed, then end the supervisor. The supervisor ends even if this
+    /// future is dropped before it finishes.
+    pub async fn shutdown(mut self) {
         let _ = self.link.set_wanted(false);
         let mut state = self.link.subscribe();
         let stopped = timeout(SHUTDOWN_TIMEOUT, async {
@@ -161,8 +176,8 @@ impl Supervisor {
         if !matches!(stopped, Ok(true)) {
             tracing::warn!("the gateway did not stop in time; ending it");
         }
-        self.task.abort();
-        let _ = self.task.await;
+        self.task.0.abort();
+        let _ = (&mut self.task.0).await;
         announce(&self.link, GatewayState::Stopped);
     }
 }
@@ -203,7 +218,7 @@ where
     F: Future<Output = Result<Launched, ClientError>> + Send + 'static,
 {
     link.configure();
-    let task = tokio::spawn(run(link.clone(), launch));
+    let task = TaskGuard(tokio::spawn(run(link.clone(), launch)));
     Supervisor { link, task }
 }
 

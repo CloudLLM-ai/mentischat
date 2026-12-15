@@ -1162,7 +1162,16 @@ impl Bus {
                     Pull::Park(_slot) => {
                         // Woken or timed out, the next pass takes whatever
                         // arrived and decides whether the deadline passed.
-                        let _ = tokio::time::timeout_at(deadline, notified).await;
+                        // A named session also wakes every third of the
+                        // lease grace to renew its lease (the next pass
+                        // pulls), so a park longer than the grace does not
+                        // let another session take the lease and drain the
+                        // mail this pull is waiting for.
+                        let _ = tokio::time::timeout_at(
+                            self.park_until(deadline, who),
+                            notified,
+                        )
+                        .await;
                         None
                     }
                 }
@@ -1170,6 +1179,19 @@ impl Bus {
             if let Some(fresh) = retarget {
                 signal = fresh;
             }
+        }
+    }
+
+    /// When a parked pull by `who` should next wake: `deadline`, or sooner
+    /// (a third of the lease grace) for a named session so its lease is
+    /// renewed while it waits. Anonymous pulls and a zero grace never renew.
+    fn park_until(&self, deadline: Instant, who: Option<&SessionId>) -> Instant {
+        let grace = self.state.lease_timing.grace_ms;
+        match who {
+            Some(_) if grace > 0 => {
+                deadline.min(Instant::now() + Duration::from_millis((grace / 3).max(10)))
+            }
+            _ => deadline,
         }
     }
 

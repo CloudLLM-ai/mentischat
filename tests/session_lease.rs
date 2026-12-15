@@ -513,3 +513,33 @@ async fn zero_lease_timing_restores_immediate_takeover_and_no_grace() {
         "no grace: the lease ended with the stream"
     );
 }
+
+/// A named pull parked for longer than the lease grace keeps its lease: the
+/// park loop renews it, so another session's pull cannot take the lease and
+/// drain mail meant for the parked one (the default HTTP `check_inbox` path,
+/// where `MAX_WAIT_MS` exceeds `LEASE_GRACE_MS`). Virtual time drives both the
+/// park and the manual bus clock.
+#[tokio::test(start_paused = true)]
+async fn a_parked_named_pull_keeps_its_lease_past_the_grace() {
+    let (_dir, bus, clock) = setup("parked-lease").await;
+    let (first, second) = (sid("first00"), sid("second0"));
+    let parked = {
+        let bus = bus.clone();
+        let first = first.clone();
+        tokio::spawn(async move {
+            bus.check_inbox_as(&name("b"), 30_000, None, Some(&first)).await
+        })
+    };
+    tokio::task::yield_now().await;
+    // Four 5 s steps: 20 s of bus time, past the 15 s grace.
+    for _ in 0..4 {
+        clock.advance(ms(5_000));
+        tokio::time::sleep(ms(5_000)).await;
+    }
+    let err = pull_as(&bus, Some(&second)).await.expect_err("leased");
+    assert!(is_leased(&err), "{err:?}");
+    // The holder still gets its mail when it lands.
+    tell(&bus, "for first").await;
+    let page = parked.await.unwrap().expect("parked pull delivers");
+    assert_eq!(page.messages.len(), 1);
+}

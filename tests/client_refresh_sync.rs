@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::response::IntoResponse;
 use mentischat::bus::Bus;
 use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
 use serde_json::{json, Value};
@@ -71,6 +72,11 @@ struct World {
     /// The daemon's clock in ms; setup moves it so key-package rate limits
     /// never make a test sleep.
     clock: Arc<AtomicU64>,
+    /// How many more non-`/ws` requests the daemon answers `503` without
+    /// running them (armed by a test to fail a refresh call).
+    fail_next: Arc<AtomicUsize>,
+    /// How many requests `fail_next` has failed so far.
+    failed: Arc<AtomicUsize>,
 }
 
 /// A daemon whose router counts every HTTP request except the `/ws` upgrade.
@@ -86,12 +92,23 @@ async fn world() -> World {
     );
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
+    let fail_next = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let (arm, hit) = (fail_next.clone(), failed.clone());
     let app = mentischat::build_router(bus).layer(axum::middleware::from_fn(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let counter = counter.clone();
+            let (arm, hit) = (arm.clone(), hit.clone());
             async move {
                 if req.uri().path() != "/ws" {
                     counter.fetch_add(1, Ordering::SeqCst);
+                    let armed = arm
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
+                    if armed {
+                        hit.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
                 next.run(req).await
             }
@@ -112,6 +129,8 @@ async fn world() -> World {
         dir,
         calls,
         clock,
+        fail_next,
+        failed,
     }
 }
 
@@ -263,4 +282,102 @@ async fn a_change_made_while_offline_arrives_after_the_reconnect_sweep() {
     let mut bob = w.harness("bob");
     let (calls, _) = pull_until(&w, &mut bob, body).await;
     assert!(calls > 0);
+}
+
+/// One refresh HTTP call fails (the daemon answers 503) while a room's message
+/// is announced. The pull that hit it must not lose the message or
+/// acknowledge past it: the room is retried by a later pull and the message
+/// arrives, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_refresh_call_is_retried_and_the_message_still_arrives() {
+    let w = world().await;
+    let (mut alice, mut bob) = w.rooms(3).await;
+    settle(&w, &mut bob).await;
+    let body = "Reply when you can: first refresh call fails";
+    alice
+        .ok(
+            "send_message",
+            json!({"from":"alice","room":"r001","body":body}),
+        )
+        .await;
+    // The next request the daemon sees is Bob's first refresh call.
+    w.fail_next.store(1, Ordering::SeqCst);
+    let (mut seen, mut pulls) = (0usize, 0usize);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while seen == 0 {
+        assert!(Instant::now() < deadline, "{body} never arrived");
+        let page = pull(&mut bob, 300).await;
+        pulls += 1;
+        seen += bodies(&page).iter().filter(|b| *b == body).count();
+    }
+    assert_eq!(
+        w.failed.load(Ordering::SeqCst),
+        1,
+        "exactly the armed refresh call failed"
+    );
+    assert_eq!(w.fail_next.load(Ordering::SeqCst), 0);
+    // Delivered once: later pulls do not hand it out again.
+    for _ in 0..3 {
+        assert!(!bodies(&pull(&mut bob, 0).await).iter().any(|b| b == body));
+    }
+    eprintln!("failed refresh: arrived after {pulls} pull(s)");
+}
+
+/// Pull latency percentiles (idle and one active room) at 1, 10 and 100
+/// rooms. `LATENCY_SAMPLES` sets the samples per cell (default 30; the
+/// recorded run used 300):
+/// `LATENCY_SAMPLES=300 cargo test --release --features e2e --test client_refresh_sync pull_latency_percentiles -- --nocapture`
+/// Numbers are printed (`LATENCY ...` lines), not asserted: only that every
+/// message arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pull_latency_percentiles() {
+    let samples: usize = std::env::var("LATENCY_SAMPLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    for n in [1usize, 10, 100] {
+        let w = world().await;
+        let (mut alice, mut bob) = w.rooms(n).await;
+        settle(&w, &mut bob).await;
+        let mut idle = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let t = Instant::now();
+            pull(&mut bob, 0).await;
+            idle.push(t.elapsed());
+        }
+        let mut active = Vec::with_capacity(samples);
+        for i in 0..samples {
+            let body = format!("Reply when you can: sample {i}");
+            alice
+                .ok(
+                    "send_message",
+                    json!({"from":"alice","room":"r000","body":body}),
+                )
+                .await;
+            let t = Instant::now();
+            pull_until(&w, &mut bob, &body).await;
+            active.push(t.elapsed());
+        }
+        eprintln!(
+            "LATENCY rooms={n:3} samples={samples} idle_pull {}",
+            pcts(&mut idle)
+        );
+        eprintln!(
+            "LATENCY rooms={n:3} samples={samples} send_to_delivery {}",
+            pcts(&mut active)
+        );
+    }
+}
+
+/// `p50/p95/p99/max` of `times`, nearest-rank, as a string.
+fn pcts(times: &mut [Duration]) -> String {
+    times.sort();
+    let at = |q: f64| times[((q * times.len() as f64).ceil() as usize).clamp(1, times.len()) - 1];
+    format!(
+        "p50={:?} p95={:?} p99={:?} max={:?}",
+        at(0.50),
+        at(0.95),
+        at(0.99),
+        times[times.len() - 1]
+    )
 }

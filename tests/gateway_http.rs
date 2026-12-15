@@ -1558,3 +1558,54 @@ async fn a_call_cancelled_by_shutdown_does_not_lose_its_mail() {
     }
     assert_eq!(page["messages"][0]["body"], "cancel me not", "{page}");
 }
+
+/// A `send_message` with `wait_ms` whose caller hung up: the message was sent
+/// once, and the reply it pulled is not acknowledged. After a gateway restart
+/// the name's next `check_inbox` gets that reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_pulled_for_a_hung_up_send_survives_a_gateway_restart() {
+    let mut gw = gateway().await;
+    let mut local = Local::spawn(&gw.world, "local");
+    local.tool("register", json!({ "agent": "local" })).await;
+    gw.register("Vega").await;
+    let request = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "send_message", "arguments": {
+            "from": "Vega", "to": "local", "body": "ping", "wait_ms": 5000 } } });
+    let hung_up = gw
+        .http
+        .post(gw.url())
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(request.to_string())
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(hung_up.is_err(), "the caller gives up first");
+    local
+        .tool(
+            "send_message",
+            json!({ "from": "local", "to": "Vega", "body": "pong" }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gw.running.take().unwrap().stop().await;
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    let mut page = Value::Null;
+    for _ in 0..40 {
+        let (_, p) = gw
+            .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 1000 }))
+            .await;
+        if p["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+            page = p;
+            break;
+        }
+    }
+    assert_eq!(page["messages"][0]["body"], "pong", "{page}");
+    let (_, sent) = local
+        .tool("check_inbox", json!({ "agent": "local", "wait_ms": 500 }))
+        .await;
+    assert_eq!(
+        sent["messages"].as_array().unwrap().len(),
+        1,
+        "ping once: {sent}"
+    );
+}

@@ -1414,9 +1414,9 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   name's next `check_inbox` returns it first and exactly once, and after a
   gateway restart the daemon returns it to the inbox, so the next `check_inbox`
   gets it (at least once). A failed acknowledgement costs a repeat that the
-  gateway drops, never a loss. Remaining windows: a request that takes the
-  page and then dies before the app reads it, and a `send_message` with
-  `wait_ms` (its mail is acknowledged when it is pulled). The HTTP fallback
+  gateway drops, never a loss. A `send_message` with `wait_ms` follows the same rule for the replies it pulls.
+  Remaining window: a request that takes the page and then dies before the app
+  reads it. The HTTP fallback
   (when the name has no stream) still marks mail read when the daemon answers.
   `history` shows every message either way, and mail not yet pulled stays in
   the daemon's inbox. See [issue 34](https://github.com/CloudLLM-ai/mentischat/issues/34).
@@ -1632,6 +1632,13 @@ benchmarks and a soak test (mail and room traffic with a mid-run restart) run
 weekly, and a weekly security review adds lints and an unsafe inventory.
 [docs/ENGINEERING.md](docs/ENGINEERING.md) explains each job, its threshold and
 the `make` target that reproduces it.
+
+## Architecture and delivery
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): what runs where, who holds which
+  key, which store owns which data, configuration, health, upgrades and rollback.
+- [docs/DELIVERY.md](docs/DELIVERY.md): what is promised about a message, what is
+  best effort, and what each failure does, with the test that proves it.
 
 ## Tests
 

@@ -776,11 +776,6 @@ async fn send_message_tool(
         if let Ok(page) =
             pull_from_stream(bound, policy, 8, Duration::from_millis(wait_ms), &[]).await
         {
-            // Only `check_inbox` pages are parked for a caller that hung up,
-            // so this reply's mail is acknowledged now, in either mode.
-            if let Some(up_to) = bound.take_pending_ack() {
-                bound.confirm_deferred_ack(up_to).await;
-            }
             if let Some(obj) = receipt.as_object_mut() {
                 obj.insert("messages".into(), page["messages"].clone());
                 obj.insert("remaining".into(), page["remaining"].clone());
@@ -1454,6 +1449,11 @@ async fn check_inbox(bound: &mut Bound, policy: &UpdatePolicy, args: &Value) -> 
         Err(e) if parked.is_some() => {
             // The pull failed: still hand over what was held.
             tracing::warn!(error = %e, "pull failed; returning the mail held for this agent");
+            // The held mail is handed over now: acknowledge it (deferred mode)
+            // on the stream that still holds it, if that stream is alive.
+            if bound.defer_acks && bound.stream.as_ref().is_some_and(ClientStream::is_alive) {
+                bound.pending_ack = contiguous_ack(&parked_ids, &[]);
+            }
             let page = parked.unwrap_or(Value::Null);
             tool_result(&page, false)
         }

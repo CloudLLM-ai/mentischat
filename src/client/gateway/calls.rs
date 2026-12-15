@@ -87,18 +87,31 @@ impl Gateway {
         }
     }
 
-    /// Keep the page a `check_inbox` produced for a caller that hung up, so
-    /// the name's next `check_inbox` hands it over. Anything but a successful
-    /// `check_inbox` has nothing to keep.
+    /// Keep the mail a `check_inbox`, or a `send_message` with `wait_ms`,
+    /// pulled for a caller that hung up, so the name's next `check_inbox`
+    /// hands it over. (A `send_message` is not sent again: only the replies
+    /// it pulled are kept.) Anything else has nothing to keep.
     pub(super) async fn park_undelivered(&self, tool: &str, args: &Value, result: &Value) {
-        if tool != "check_inbox" || result["isError"] == true || !has_mail(result) {
+        if !matches!(tool, "check_inbox" | "send_message")
+            || result["isError"] == true
+            || !has_mail(result)
+        {
             return;
         }
-        let page = result["content"][0]["text"]
+        let body = result["content"][0]["text"]
             .as_str()
             .and_then(|t| serde_json::from_str::<Value>(t).ok());
-        let (Some(page), Some(name)) = (page, acting_name(args)) else {
+        let (Some(body), Some(name)) = (body, acting_name(args)) else {
             return;
+        };
+        let page = if tool == "send_message" {
+            json!({
+                "agent": name,
+                "messages": body["messages"],
+                "remaining": body["remaining"],
+            })
+        } else {
+            body
         };
         let Some(entry) = self.names.get(name) else {
             return;
@@ -245,7 +258,9 @@ impl Gateway {
                 }
             }
             let (next, result) = call_bound(bound, &self.policy, tool, args).await;
-            let pending = bound.take_pending_ack().filter(|_| tool == "check_inbox");
+            let pending = bound
+                .take_pending_ack()
+                .filter(|_| matches!(tool, "check_inbox" | "send_message"));
             let result = self.settle(&entry, &mut slot, next, result);
             // The gate stays held with the ticket until the ack is confirmed.
             let ticket = pending.map(|up_to| Ticket {

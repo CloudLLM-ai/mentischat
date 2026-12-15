@@ -518,6 +518,50 @@ async fn a_check_inbox_reply_that_cannot_be_written_leaves_the_mail_unacknowledg
     assert_eq!(bodies(&page), ["m1 before the write"], "{page}");
 }
 
+/// A `send_message` with `wait_ms` whose reply cannot be written does not
+/// acknowledge the replies it pulled: they come again on the next stream.
+#[tokio::test]
+async fn a_send_message_reply_that_cannot_be_written_leaves_the_pulled_mail_unacknowledged() {
+    let w = world().await;
+    let mut alice = w.client("alice", w.daemon.clone());
+    let mut bob = w.client("bob", w.daemon.clone());
+    for c in [&mut alice, &mut bob] {
+        c.register(true).await.unwrap();
+        c.enroll().await.unwrap();
+    }
+    alice
+        .send_direct("bob", "reply before the write")
+        .await
+        .unwrap();
+    let (dead_out, from_proxy) = tokio::io::duplex(64);
+    drop(from_proxy);
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"send_message","arguments":{
+            "from":"bob","to":"alice","body":"ping","wait_ms":2000}}});
+    let (mut hold, input) = tokio::io::duplex(1 << 16);
+    hold.write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let served = tokio::time::timeout(
+        Duration::from_secs(10),
+        proxy::serve(
+            w.client("bob", w.daemon.clone()),
+            w.daemon.clone(),
+            UpdatePolicy::default(),
+            BufReader::new(input),
+            dead_out,
+        ),
+    )
+    .await
+    .expect("the proxy ends when its output breaks");
+    assert!(served.is_err(), "the failed write ends the proxy");
+    drop(hold);
+    wait_streams_closed(&w, "bob").await;
+    let mut again = Harness::spawn(w.client("bob", w.daemon.clone()), w.daemon.clone());
+    let page = inbox(&mut again, 2000).await;
+    assert_eq!(bodies(&page), ["reply before the write"], "{page}");
+}
+
 /// Output that cannot be written is not acknowledged: the same mail arrives on
 /// the next stream.
 #[tokio::test]

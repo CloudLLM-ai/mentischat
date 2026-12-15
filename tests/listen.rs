@@ -793,3 +793,58 @@ async fn two_agents_one_watching_one_polling_survive_cuts() {
     assert_eq!(heard_by_watcher, pings);
     assert_eq!(heard_by_poller, pongs);
 }
+
+// ---- the command line ----------------------------------------------------------
+
+fn parse(
+    line: &str,
+) -> Result<mentischat::client::cli::Command, mentischat::client::cli::UsageError> {
+    let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    mentischat::client::cli::parse_with(&args, |_| None)
+}
+
+/// `client listen` takes its timeout, page count, wake mode, page size,
+/// session and state file, with a one-page 25-second watch as the default.
+#[test]
+fn listen_flags_build_the_options() {
+    use mentischat::client::cli::Command;
+    let Command::Listen { agent, options, .. } = parse("listen --agent Vega").unwrap() else {
+        panic!("not a listen command");
+    };
+    assert_eq!(agent, "Vega");
+    assert_eq!((options.timeout_secs, options.batches), (25, 1));
+    assert_eq!(options.config.wake, WakeMode::Watch);
+    assert_eq!(options.state_file, None);
+
+    let line = "listen --agent Vega --timeout 90 --batches 0 --wake poll --limit 8 \
+                --session abcdef0123456789 --state-file /tmp/s.json";
+    let Command::Listen { options, .. } = parse(line).unwrap() else {
+        panic!("not a listen command");
+    };
+    assert_eq!((options.timeout_secs, options.batches), (90, 0));
+    assert_eq!(options.config.wake, WakeMode::Poll);
+    assert_eq!(options.config.limit, 8);
+    assert_eq!(options.config.session.as_deref(), Some("abcdef0123456789"));
+    assert_eq!(
+        options.state_file.as_deref(),
+        Some(std::path::Path::new("/tmp/s.json"))
+    );
+}
+
+/// Each bad value is a usage error that names the flag.
+#[test]
+fn listen_rejects_bad_flag_values() {
+    for (flag, value) in [
+        ("--timeout", "0"),
+        ("--timeout", "soon"),
+        ("--batches", "-1"),
+        ("--wake", "push"),
+        ("--limit", "0"),
+        ("--limit", "257"),
+        ("--session", "short"),
+    ] {
+        let err = parse(&format!("listen --agent Vega {flag} {value}")).unwrap_err();
+        assert!(err.0.contains(flag), "{flag} {value}: {err}");
+    }
+    assert!(parse("listen").is_err(), "needs --agent");
+}

@@ -159,6 +159,10 @@ pub struct ListenConfig {
     pub dedup_capacity: usize,
 }
 
+// `jitter` is the only float and `validate` refuses NaN, so equality of a
+// validated config is reflexive; this keeps `cli::Command` `Eq`.
+impl Eq for ListenConfig {}
+
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {

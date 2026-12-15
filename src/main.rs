@@ -347,10 +347,12 @@ async fn run_daemon() -> ExitCode {
     // an in-memory database.
     let store_path = data_dir.join(mentischat::bus::STORE_FILE);
     let attached = if persist {
-        bus.with_store(&store_path).and_then(|bus| match journal {
-            Some(config) => bus.with_journal(config),
-            None => Ok(bus),
-        })
+        match journal {
+            // One call: the clean-stop snapshot is kept until the journal
+            // rewrite commits, so a failure here loses no mail.
+            Some(config) => bus.with_journaled_store(&store_path, config),
+            None => bus.with_store(&store_path),
+        }
     } else {
         mentischat::bus::remove_store_files(&store_path)
             .map_err(mentischat::bus::StoreError::Io)

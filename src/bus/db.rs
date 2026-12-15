@@ -1205,7 +1205,13 @@ impl Store {
     /// 2. Otherwise (e.g. after a sudden crash / `SIGKILL`), rebuild every
     ///    durable room and registered agent from the `agents` and `rooms`
     ///    tables through the exact same cryptographic replay pipeline.
-    pub(super) fn restore_state(&self) -> Result<Option<State>, StoreError> {
+    ///
+    /// `consume_snapshot` deletes the snapshot row once parsed; the journaled
+    /// daemon passes false and lets `replace_journal` delete it atomically.
+    pub(super) fn restore_state(
+        &self,
+        consume_snapshot: bool,
+    ) -> Result<Option<State>, StoreError> {
         let conn = self.conn.lock();
         let stored_next_id: u64 = conn
             .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |row| {
@@ -1225,7 +1231,9 @@ impl Store {
         if let Some(payload) = snap_row {
             let mut parsed = snapshot::parse(payload.as_bytes())?;
             parsed.next_id = parsed.next_id.max(stored_next_id);
-            conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
+            if consume_snapshot {
+                conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
+            }
             return Ok(Some(snapshot::rebuild(parsed)));
         }
 
@@ -1361,8 +1369,17 @@ impl Store {
                 upsert.execute(mail_params(rec))?;
             }
         }
+        // The rewrite is now the authority: a clean snapshot (kept until
+        // here, see `Bus::with_journaled_store`) goes in the same commit.
+        tx.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete every journal row (the journal is off for this run).
+    pub(super) fn clear_journal(&self) -> Result<(), StoreError> {
+        self.conn.lock().execute("DELETE FROM mail_journal", [])?;
         Ok(())
     }
 

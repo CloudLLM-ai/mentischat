@@ -609,3 +609,56 @@ async fn without_a_journal_flush_and_stats_do_nothing() {
     assert!(bus.journal_stats().is_none());
     assert!(bus.journal_flush_interval().is_none());
 }
+
+/// Opens `dir` the way the daemon does: store and journal in one call.
+fn open_journaled_store(
+    dir: &Path,
+    now: &Arc<AtomicU64>,
+) -> Result<Bus, mentischat::bus::StoreError> {
+    let now = now.clone();
+    Bus::with_retention(dir, retention())
+        .unwrap()
+        .with_clock(move || now.load(Ordering::Relaxed))
+        .with_journaled_store(&dir.join(STORE_FILE), JournalConfig::default())
+}
+
+/// After a clean stop of a run without the journal, the snapshot is kept until the journal rewrite commits
+/// (and deleted in that same transaction), so a failed rewrite at the next
+/// start loses nothing: the unread mail is still there on the start after.
+#[tokio::test]
+async fn a_failed_journal_rewrite_at_start_keeps_the_clean_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    // A run without the journal: the mail reaches disk only in the snapshot.
+    let bus = {
+        let now = now.clone();
+        Bus::with_retention(dir.path(), retention())
+            .unwrap()
+            .with_clock(move || now.load(Ordering::Relaxed))
+            .with_store(&dir.path().join(STORE_FILE))
+            .unwrap()
+    };
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.send(&name("Ann"), &name("Bob"), "keep me".into())
+        .await
+        .unwrap();
+    bus.close().await;
+    drop(bus);
+
+    let db = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_journal BEFORE INSERT ON mail_journal
+         BEGIN SELECT RAISE(FAIL, 'planted'); END;",
+    )
+    .unwrap();
+    assert!(
+        open_journaled_store(dir.path(), &now).is_err(),
+        "the rewrite must fail"
+    );
+    db.execute_batch("DROP TRIGGER fail_journal;").unwrap();
+    drop(db);
+
+    let bus = open_journaled_store(dir.path(), &now).unwrap();
+    assert_eq!(bodies(&bus, "Bob").await, ["keep me"]);
+}

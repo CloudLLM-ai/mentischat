@@ -250,7 +250,45 @@ impl Bus {
     /// [`StoreError`] when the database cannot be opened, initialized or read.
     pub fn with_store(mut self, path: &Path) -> Result<Self, StoreError> {
         let store = db::Store::open(path)?;
-        self.attach_store(store)?;
+        self.attach_store(store, true)?;
+        Ok(self)
+    }
+
+    /// [`with_store`](Self::with_store) followed by
+    /// [`with_journal`](Self::with_journal), without the window between them:
+    /// a clean-shutdown snapshot is kept in SQLite until the journal rewrite
+    /// that replaces it commits, and is deleted in that same transaction. If
+    /// the rewrite fails (or the process dies first) the snapshot, and the
+    /// unread mail in it, is still there for the next start. The daemon uses
+    /// this; `with_store` then `with_journal` consumes the snapshot row at
+    /// the first call.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] as for the two calls.
+    pub fn with_journaled_store(
+        mut self,
+        path: &Path,
+        config: JournalConfig,
+    ) -> Result<Self, StoreError> {
+        let store = db::Store::open(path)?;
+        self.attach_store(store, false)?;
+        self.with_journal(config)
+    }
+
+    /// Mark the journal off for a store-backed run: the `mail_journal` rows
+    /// an earlier run left are deleted, because with the journal off nothing
+    /// keeps them current (a crash leaves read mail looking unread), and a
+    /// later start with the journal on would replay them as live mail. A
+    /// no-op without a store.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when SQLite fails.
+    pub fn with_journal_off(self) -> Result<Self, StoreError> {
+        if let Some(store) = &self.store {
+            store.clear_journal()?;
+        }
         Ok(self)
     }
 
@@ -261,11 +299,13 @@ impl Bus {
     /// [`StoreError`] when SQLite initialization fails.
     pub fn with_memory_store(mut self) -> Result<Self, StoreError> {
         let store = db::Store::open_in_memory()?;
-        self.attach_store(store)?;
+        self.attach_store(store, true)?;
         Ok(self)
     }
 
-    fn attach_store(&mut self, store: db::Store) -> Result<(), StoreError> {
+    /// `consume_snapshot` false keeps the clean-shutdown snapshot row until
+    /// [`with_journal`](Self::with_journal) replaces it.
+    fn attach_store(&mut self, store: db::Store, consume_snapshot: bool) -> Result<(), StoreError> {
         let now = self.now_ms();
         let _ = store.record_daemon_start(now)?;
         let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
@@ -273,7 +313,7 @@ impl Bus {
         self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;
         if has_legacy_state {
             store.sync_live_entities(&self.state, now)?;
-        } else if let Some(restored) = store.restore_state()? {
+        } else if let Some(restored) = store.restore_state(consume_snapshot)? {
             // Preserve builder settings already applied to `self.state`.
             let keyring = self.state.keyring.take();
             let require_signatures = self.state.require_signatures;
@@ -1167,11 +1207,8 @@ impl Bus {
                         // pulls), so a park longer than the grace does not
                         // let another session take the lease and drain the
                         // mail this pull is waiting for.
-                        let _ = tokio::time::timeout_at(
-                            self.park_until(deadline, who),
-                            notified,
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout_at(self.park_until(deadline, who), notified).await;
                         None
                     }
                 }

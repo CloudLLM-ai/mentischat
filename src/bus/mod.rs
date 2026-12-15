@@ -67,7 +67,7 @@ pub use db::{
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
-pub use lease::{SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
+pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
@@ -410,6 +410,16 @@ impl Bus {
     /// [`DEFAULT_ROOM_CAPACITY`]; at least 1.
     pub fn with_room_capacity(mut self, capacity: usize) -> Self {
         self.state.room_capacity = capacity.max(1);
+        self
+    }
+
+    /// Use `timing` for the inbox lease instead of [`LEASE_GRACE_MS`] and
+    /// [`TAKEOVER_COOLDOWN_MS`]: how long a lease outlives its stream, and how
+    /// long a session that took a live stream keeps it against another
+    /// session's takeover (zero: any session takes it at once, as before
+    /// sessions existed). See [`SessionId`].
+    pub fn with_lease_timing(mut self, timing: LeaseTiming) -> Self {
+        self.state.lease_timing = timing;
         self
     }
 

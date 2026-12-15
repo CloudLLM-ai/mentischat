@@ -123,32 +123,65 @@ pub(super) struct Lease {
     holder: Option<Holder>,
 }
 
+/// The two times of the lease; [`LEASE_GRACE_MS`] and
+/// [`TAKEOVER_COOLDOWN_MS`] unless a [`Bus`](super::Bus) is built
+/// [`with_lease_timing`](super::Bus::with_lease_timing).
+///
+/// A zero `takeover_cooldown_ms` lets any session take a live stream at once
+/// (the behaviour before sessions existed, for a test or an operator who
+/// wants it); a zero `grace_ms` ends a lease with its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseTiming {
+    /// How long a lease outlives its stream.
+    pub grace_ms: u64,
+    /// How long a session that took a live stream keeps it against another
+    /// session's takeover.
+    pub takeover_cooldown_ms: u64,
+}
+
+impl Default for LeaseTiming {
+    fn default() -> Self {
+        Self {
+            grace_ms: LEASE_GRACE_MS,
+            takeover_cooldown_ms: TAKEOVER_COOLDOWN_MS,
+        }
+    }
+}
+
 impl Lease {
     /// The holder, if its lease is still valid at `now`.
-    fn valid(&self, now: u64) -> Option<&Holder> {
+    fn valid(&self, now: u64, t: LeaseTiming) -> Option<&Holder> {
         self.holder
             .as_ref()
-            .filter(|h| h.live || now < h.touched_ms.saturating_add(LEASE_GRACE_MS))
+            .filter(|h| h.live || now < h.touched_ms.saturating_add(t.grace_ms))
     }
 
     /// A pull by `who` at `now`. `Err(retry_after_ms)` when another session
     /// holds the lease; otherwise a named session becomes (or stays) the
     /// holder and the lease is renewed.
-    pub(super) fn pull(&mut self, who: Option<&SessionId>, now: u64) -> Result<(), u64> {
-        if let Some(h) = self.valid(now) {
+    pub(super) fn pull(
+        &mut self,
+        who: Option<&SessionId>,
+        now: u64,
+        t: LeaseTiming,
+    ) -> Result<(), u64> {
+        if let Some(h) = self.valid(now, t) {
             if h.session.as_ref() != who {
                 return Err(if h.live {
-                    TAKEOVER_COOLDOWN_MS
+                    t.takeover_cooldown_ms.max(1)
                 } else {
                     h.touched_ms
-                        .saturating_add(LEASE_GRACE_MS)
+                        .saturating_add(t.grace_ms)
                         .saturating_sub(now)
                         .max(1)
                 });
             }
         }
         if let Some(who) = who {
-            let same = self.holder.as_ref().filter(|h| h.session.as_ref() == Some(who));
+            let same = self
+                .holder
+                .as_ref()
+                .filter(|h| h.session.as_ref() == Some(who));
             let (since_ms, live) = same.map_or((now, false), |h| (h.since_ms, h.live));
             self.holder = Some(Holder {
                 session: Some(who.clone()),
@@ -162,8 +195,13 @@ impl Lease {
 
     /// A stream opened by `who` at `now`. `Err(retry_after_ms)` when another
     /// session took a live stream less than [`TAKEOVER_COOLDOWN_MS`] ago.
-    pub(super) fn open(&mut self, who: Option<&SessionId>, now: u64) -> Result<(), u64> {
-        let kept_since = self.can_open(who, now)?;
+    pub(super) fn open(
+        &mut self,
+        who: Option<&SessionId>,
+        now: u64,
+        t: LeaseTiming,
+    ) -> Result<(), u64> {
+        let kept_since = self.can_open(who, now, t)?;
         self.holder = Some(Holder {
             session: who.cloned(),
             since_ms: kept_since.unwrap_or(now),
@@ -175,11 +213,16 @@ impl Lease {
 
     /// Whether [`open`](Self::open) would succeed, changing nothing: `Ok`
     /// carries the hold time to keep when `who` already holds the lease.
-    pub(super) fn can_open(&self, who: Option<&SessionId>, now: u64) -> Result<Option<u64>, u64> {
-        match self.valid(now) {
+    pub(super) fn can_open(
+        &self,
+        who: Option<&SessionId>,
+        now: u64,
+        t: LeaseTiming,
+    ) -> Result<Option<u64>, u64> {
+        match self.valid(now, t) {
             Some(h) if h.session.as_ref() == who => Ok(Some(h.since_ms)),
-            Some(h) if h.live && now < h.since_ms.saturating_add(TAKEOVER_COOLDOWN_MS) => {
-                Err(h.since_ms.saturating_add(TAKEOVER_COOLDOWN_MS) - now)
+            Some(h) if h.live && now < h.since_ms.saturating_add(t.takeover_cooldown_ms) => {
+                Err(h.since_ms.saturating_add(t.takeover_cooldown_ms) - now)
             }
             _ => Ok(None),
         }

@@ -146,7 +146,9 @@ impl State {
             if st.removed {
                 return Err(OpenErr::Gone);
             }
-            st.lease.open(who, now).map_err(OpenErr::Leased)?;
+            st.lease
+                .open(who, now, self.lease_timing)
+                .map_err(OpenErr::Leased)?;
             release(agent, &mut st);
             st.stream_epoch += 1;
             st.stream_epoch
@@ -266,7 +268,11 @@ impl Bus {
     ) -> Result<(), MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
-        let verdict = agent.inner.lock().lease.can_open(who, self.now_ms());
+        let verdict = agent
+            .inner
+            .lock()
+            .lease
+            .can_open(who, self.now_ms(), state.lease_timing);
         verdict
             .map(|_| ())
             .map_err(|retry_after_ms| lease::leased(&agent.name, retry_after_ms))

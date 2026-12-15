@@ -480,6 +480,8 @@ pub(super) struct State {
     pub rooms: Sharded<Arc<Room>>,
     /// How many messages a room keeps.
     pub room_capacity: usize,
+    /// The times of the inbox lease (see [`super::lease`]).
+    pub lease_timing: super::lease::LeaseTiming,
     /// The recipient of a room message, which has none.
     pub no_agent: Arc<str>,
     /// Live messages, read and unread.
@@ -523,6 +525,7 @@ impl State {
             convos: ConvoMap::new(),
             rooms: Sharded::new(),
             room_capacity: super::DEFAULT_ROOM_CAPACITY,
+            lease_timing: super::lease::LeaseTiming::default(),
             no_agent: "".into(),
             total: Padded(AtomicUsize::new(0)),
             unread: Padded(AtomicUsize::new(0)),
@@ -886,7 +889,7 @@ impl State {
         }
         // Decided in the same section that takes the mail, so a takeover
         // cannot land between the check and the take.
-        if let Err(retry_after_ms) = st.lease.pull(who, now_ms) {
+        if let Err(retry_after_ms) = st.lease.pull(who, now_ms, self.lease_timing) {
             return Pulled::Leased(retry_after_ms);
         }
         st.last_seen_ms = now_ms;

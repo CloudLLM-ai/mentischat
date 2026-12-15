@@ -5,7 +5,7 @@ check when you deploy, upgrade or roll back. The delivery contract, its
 sequences and the failure matrix are in [DELIVERY.md](DELIVERY.md). Secure rooms
 and signatures are in [SIGNED_ROOMS.md](SIGNED_ROOMS.md).
 
-Checked against commit `8e70b842`. When you change a boundary, a
+Checked against commit `4bcc9c12`. When you change a boundary, a
 store or a key path, update this page and the commit.
 
 ## Components

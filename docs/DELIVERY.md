@@ -4,7 +4,7 @@ What MentisChat promises about a message, what it only tries to do, and what
 happens to it in each failure. The components are in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Checked against commit `8e70b842`. Test names below are
+Checked against commit `4bcc9c12`. Test names below are
 `file: function` under `tests/`.
 
 ## The words
@@ -110,9 +110,8 @@ sequenceDiagram
   Note over D,P: stream ends before the ack: unread again, REDELIVERED
 ```
 
-The proxy acknowledges after it has written the reply to its harness. One case is
-earlier: replies collected by `send_message` with `wait_ms` are acknowledged before
-they are written.
+The proxy acknowledges after it has written the reply to its harness. That covers
+`check_inbox` and the replies collected by `send_message` with `wait_ms`.
 
 ### Send and receive over HTTP
 
@@ -153,8 +152,9 @@ sequenceDiagram
 
 "The request is still there" means the gateway's own request took the page. A
 connection that breaks after that can still lose it on the way to the app; then
-only `history` has it. Mail returned by `send_message` with `wait_ms`, and mail
-pulled over the HTTP fallback, is acknowledged when it is pulled.
+only `history` has it. Replies collected by `send_message` with `wait_ms` follow the
+same rule; the message itself is not sent again. Mail pulled over the HTTP fallback
+is acknowledged when it is pulled.
 
 ### Reconnect and restart
 
@@ -224,6 +224,7 @@ The journal mode does not matter here: the daemon stays up.
 |---|---|---|
 | Caller hangs up after its mail was pulled | Page kept, returned first on the name's next `check_inbox`, once | `gateway_http: mail_pulled_for_a_caller_that_hung_up_is_delivered_next_call`, `parked_mail_is_returned_once_in_the_same_run_and_then_read` |
 | Gateway restarts while it keeps such a page | The daemon returns the mail, same id | `gateway_http: mail_parked_for_a_hung_up_caller_survives_a_gateway_restart` |
+| Caller of `send_message` with `wait_ms` hangs up, then the gateway restarts | Sent once. The replies it pulled come back, same id | `gateway_http: a_reply_pulled_for_a_hung_up_send_survives_a_gateway_restart` |
 | A call is cancelled at the end of the 12 s drain | Same | `gateway_http: a_call_cancelled_by_shutdown_does_not_lose_its_mail` |
 | Gateway task panics | Started again after a delay. The daemon keeps serving | `gateway_supervisor: a_gateway_task_that_panics_is_started_again` |
 | Gateway port is taken | The daemon serves and the gateway keeps trying | `daemon_process: test_a_busy_gateway_port_leaves_the_daemon_serving` |
@@ -234,7 +235,7 @@ The journal mode does not matter here: the daemon stays up.
 | Failure | What happens, in every mode | Proof |
 |---|---|---|
 | Before the ack | The mail comes back. The proxy shows it once | `client_pull_recovery: a_disconnect_before_the_ack_delivers_the_mail_once`, `stream: unacknowledged_mail_returns_in_order_when_the_stream_ends` |
-| The proxy cannot write its reply to the harness | Not acknowledged: the mail comes back | `client_pull_recovery: a_check_inbox_reply_that_cannot_be_written_leaves_the_mail_unacknowledged` |
+| The proxy cannot write its reply to the harness | Not acknowledged: the mail comes back | `client_pull_recovery: a_check_inbox_reply_that_cannot_be_written_leaves_the_mail_unacknowledged`, `a_send_message_reply_that_cannot_be_written_leaves_the_pulled_mail_unacknowledged` |
 | After the ack | It stays read | `client_pull_recovery: a_disconnect_after_the_ack_delivers_the_mail_once` |
 | The `acked` reply is lost | The proxy warns and drops the repeat | `client_ack_receipt: a_refused_or_lost_ack_is_reported`, `client_pull_recovery: a_rejected_ack_is_reported_and_the_redelivery_is_deduplicated` |
 | The reply to an HTTP pull is lost | **Not redelivered.** Read it with `history` | `delivery_matrix: a_lost_pull_reply_leaves_the_mail_only_in_history` |

@@ -409,7 +409,7 @@ const WAKE_TEXT = {
 };
 function wakeLabel(p) {
   if (!p || !p.wake) return '';
-  return `${p.wake}`;
+  return esc(p.wake);
 }
 function lastReadCell(a) {
   // Operator-only; an older daemon sends no `lastRead`.

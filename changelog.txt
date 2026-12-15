@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(dashboard): the agent `wake` value is HTML-escaped before it is put in the page.
   - fix(client): the proxy's duplicate filter for stream-pulled mail is keyed by id plus creation time (as `listen` is), so a daemon restarted without persistence that reuses an id no longer has its new mail dropped and acked.
   - fix(ws,bus): an `ack` from a stream a newer one replaced is no longer answered `acked`. It applies nothing, so it now gets an `error` frame `stream_superseded` (new `Bus::stream_ack_live`); the client reads it as not acknowledged and keeps its seen ids until the mail is acknowledged for real.
   - fix(client): the listen state file no longer follows a planted `.tmp` symlink. The temporary file is removed, recreated with create_new (O_EXCL) at mode 0600, renamed, and the parent directory is fsynced.

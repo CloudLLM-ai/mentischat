@@ -148,7 +148,7 @@ fn latency(c: &mut Criterion) {
                         .await
                         .expect("send");
                     sends.set(sends.get() + 1);
-                    if sends.get() % 256 == 0 {
+                    if sends.get().is_multiple_of(256) {
                         while !bus
                             .check_inbox(&agent("Bob"), 0)
                             .await

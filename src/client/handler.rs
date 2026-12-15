@@ -147,11 +147,7 @@ impl Bound {
     /// The `check_inbox` arguments for this session: `args` plus its session
     /// id, so a pull over HTTP is fenced like the stream.
     fn with_session(&self, args: &Value) -> Value {
-        let mut args = args.clone();
-        if let (Some(session), Some(map)) = (&self.session, args.as_object_mut()) {
-            map.insert("session".into(), json!(session.as_str()));
-        }
-        args
+        session_args(self.session.as_ref(), args)
     }
 
     /// Best-effort eager `/ws` connect right after registering so the daemon
@@ -1222,7 +1218,7 @@ async fn pull_from_stream(
     let mut stubs: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
     for m in batch.messages {
         // A copy of mail handed over before whose ack did not land.
-        if msg_id(&m).is_some_and(|id| bound.seen.contains(id)) {
+        if bound.seen.contains(&m) {
             continue;
         }
         match m["room"].as_str().map(str::to_ascii_lowercase) {
@@ -1262,8 +1258,8 @@ async fn pull_from_stream(
     // is cumulative, so one past a held message would drop it. Everything
     // handed over is remembered until its ack lands, so a failed ack costs a
     // repeat that is dropped, not a duplicate.
-    for id in messages.iter().filter_map(msg_id) {
-        bound.seen.insert(id);
+    for m in &messages {
+        bound.seen.insert(m);
     }
     let ack_failure = match (contiguous_ack(&all_ids, &held), bound.stream.as_mut()) {
         (Some(up_to), Some(stream)) => match stream.ack_confirmed(up_to).await {
@@ -1592,5 +1588,37 @@ impl KeyCache {
             Some(key) => Some(key),
             None => self.bound(client, agent).await,
         }
+    }
+}
+
+/// `args` with `session` set to `session`'s id, or with any `session` the
+/// caller supplied removed when this process has none: a caller must not pick
+/// the session that fences the inbox.
+fn session_args(session: Option<&SessionId>, args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(map) = args.as_object_mut() {
+        match session {
+            Some(session) => map.insert("session".into(), json!(session.as_str())),
+            None => map.remove("session"),
+        };
+    }
+    args
+}
+
+#[cfg(test)]
+mod session_args_tests {
+    use super::*;
+
+    /// A caller-supplied `session` is dropped when this process has no
+    /// session, and overwritten when it has one.
+    #[test]
+    fn test_session_args_never_passes_a_caller_supplied_session() {
+        let args = json!({"wait_ms": 5, "session": "attacker"});
+        assert_eq!(session_args(None, &args), json!({"wait_ms": 5}));
+        let mine = SessionId::generate().expect("random source");
+        assert_eq!(
+            session_args(Some(&mine), &args)["session"],
+            json!(mine.as_str())
+        );
     }
 }

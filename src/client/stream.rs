@@ -1341,29 +1341,44 @@ impl StreamKeyCache {
 /// window.
 #[derive(Debug, Default)]
 pub(crate) struct SeenIds {
-    ids: std::collections::BTreeSet<u64>,
+    keys: std::collections::BTreeSet<(u64, String)>,
 }
 
 /// Most unacknowledged ids remembered; past it the lowest are forgotten.
 const MAX_SEEN_IDS: usize = 4096;
 
+/// The identity of a message: its id together with its creation time. The id
+/// alone would collide when a daemon without persistence restarts and counts
+/// from the start again; the pair does not (the same key `listen` uses).
+fn seen_key(msg: &Value) -> Option<(u64, String)> {
+    let at = msg
+        .get("createdAt")
+        .or_else(|| msg.get("created_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some((msg_id(msg)?, at.to_owned()))
+}
+
 impl SeenIds {
-    /// True if `id` was handed over already and not acknowledged since.
-    pub(crate) fn contains(&self, id: u64) -> bool {
-        self.ids.contains(&id)
+    /// True if `msg` was handed over already and not acknowledged since.
+    pub(crate) fn contains(&self, msg: &Value) -> bool {
+        seen_key(msg).is_some_and(|k| self.keys.contains(&k))
     }
 
-    /// Remember `id` as handed over.
-    pub(crate) fn insert(&mut self, id: u64) {
-        self.ids.insert(id);
-        if self.ids.len() > MAX_SEEN_IDS {
-            self.ids.pop_first();
+    /// Remember `msg` as handed over.
+    pub(crate) fn insert(&mut self, msg: &Value) {
+        let Some(key) = seen_key(msg) else { return };
+        self.keys.insert(key);
+        if self.keys.len() > MAX_SEEN_IDS {
+            self.keys.pop_first();
         }
     }
 
     /// Forget every id up to `up_to`: the daemon will not send those again.
     pub(crate) fn acknowledged(&mut self, up_to: u64) {
-        self.ids = self.ids.split_off(&up_to.saturating_add(1));
+        self.keys = self
+            .keys
+            .split_off(&(up_to.saturating_add(1), String::new()));
     }
 }
 
@@ -1692,4 +1707,24 @@ async fn write_ndjson(
         .flush()
         .await
         .map_err(|e| ClientError::Transport(format!("stdout flush: {e}")))
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A reused id with a different creation time (a daemon restarted without
+    /// persistence) is new mail, not a repeat; the same pair is a repeat.
+    #[test]
+    fn test_seen_ids_distinguish_a_reused_id_by_creation_time() {
+        let old = json!({"id": "1", "createdAt": "2026-01-01T00:00:00Z"});
+        let reused = json!({"id": "1", "createdAt": "2026-01-02T00:00:00Z"});
+        let mut seen = SeenIds::default();
+        seen.insert(&old);
+        assert!(seen.contains(&old));
+        assert!(!seen.contains(&reused));
+        seen.acknowledged(1);
+        assert!(!seen.contains(&old));
+    }
 }

@@ -351,12 +351,13 @@ async fn a_reconnect_negotiates_again() {
     );
     drop(old);
 
+    // The ack's frame and reply cross real loopback. Once the ack has armed its
+    // receipt timeout, a paused clock would auto-advance past it while the
+    // runtime waits for that I/O, so the clock runs before the ack is polled.
+    tokio::time::resume();
     let mut ack = Box::pin(fresh.ack_confirmed(1));
     assert!(poll_once(&mut ack).await.is_none());
     assert!(next_ack_waited(&mut seen).await, "the new connection waits");
-    // The reply crosses real loopback; a paused clock would auto-advance past
-    // the receipt timeout while the runtime waits for it.
-    tokio::time::resume();
     gate.notify_one();
     ack.await.unwrap();
 }

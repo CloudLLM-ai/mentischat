@@ -204,7 +204,27 @@ impl Daemon {
     ///
     /// [`ClientError::Usage`] when this daemon is remote but not signing.
     pub fn socket_url(&self, path: &str, agent: &str) -> Result<String, ClientError> {
-        let target = format!("{path}?agent={}", query_escape(agent));
+        self.socket_url_as(path, agent, None)
+    }
+
+    /// [`socket_url`](Self::socket_url) naming the session (see
+    /// [`SessionId`](crate::bus::SessionId)) that opens the socket; it is part
+    /// of the signed query on a remote daemon.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Usage`] when this daemon is remote but not signing.
+    pub fn socket_url_as(
+        &self,
+        path: &str,
+        agent: &str,
+        session: Option<&str>,
+    ) -> Result<String, ClientError> {
+        let mut target = format!("{path}?agent={}", query_escape(agent));
+        if let Some(session) = session {
+            target.push_str("&session=");
+            target.push_str(&query_escape(session));
+        }
         match (&self.kind, &self.signer) {
             (Kind::Local(addr), _) => Ok(format!("ws://{addr}{target}")),
             (Kind::Remote(r), Some(signer)) => {

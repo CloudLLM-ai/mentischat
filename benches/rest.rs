@@ -14,6 +14,8 @@
 //! that the work was done: the room got every post (or reports it pushed the
 //! oldest out), and a pull left nothing unread.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -82,26 +84,11 @@ fn bench_rest(c: &mut Criterion) {
             started.elapsed()
         })
     };
-    // Once the clock has stopped: the room holds (or says it pushed out) every
-    // message that was posted, and drains it so the next call starts empty.
-    let accounted = || {
-        rt.block_on(async {
-            let mut accounted = 0u64;
-            loop {
-                let page = bus.check_inbox(&r, 0).await.expect("drain");
-                accounted += page.messages.len() as u64 + page.skipped;
-                if page.remaining == 0 {
-                    return accounted;
-                }
-            }
-        })
-    };
-
     group.throughput(Throughput::Elements(1));
     group.bench_function("send", |b| {
         b.iter_custom(|iters| {
             let took = drive(prebuilt("/messages", &single, iters));
-            assert_eq!(accounted(), iters, "every post reached the room");
+            rt.block_on(common::check_backlog(&bus, &r, iters));
             took
         });
     });
@@ -109,7 +96,7 @@ fn bench_rest(c: &mut Criterion) {
     group.bench_function("batch_64", |b| {
         b.iter_custom(|iters| {
             let took = drive(prebuilt("/messages/batch", &batch, iters));
-            assert_eq!(accounted(), iters * 64, "every post reached the room");
+            rt.block_on(common::check_backlog(&bus, &r, iters * 64));
             took
         });
     });

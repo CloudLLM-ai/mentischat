@@ -97,18 +97,9 @@ fn bench_history(c: &mut Criterion) {
             let bus = rt.block_on(history_bus(dir.path(), n, mine));
             let peer = name("peer0");
             for (kind, with) in [("all", None), ("with", Some(&peer))] {
-                // What one page holds, checked before the clock runs: a
-                // conversation is four messages, and a page of everything
-                // holds some.
-                let expected = rt
-                    .block_on(bus.history(&me, with, None))
-                    .expect("history")
-                    .messages
-                    .len();
-                if with.is_some() {
-                    assert_eq!(expected, 4, "a conversation is four messages");
-                }
-                assert!(expected > 0, "the page holds history");
+                // Derive the expected page from the fixture independently of history.
+                let peers = if mine && with.is_none() { n } else { 1 };
+                let expected = (4 * peers).min(MAX_BATCH as usize);
                 group.bench_function(format!("{label}/{kind}/{n}"), |b| {
                     b.iter_custom(|iters| {
                         rt.block_on(async {
@@ -245,14 +236,18 @@ fn bench_stream(c: &mut Criterion) {
                                 .expect("send");
                         }
                         let started = Instant::now();
-                        let (mut got, mut last) = (0usize, 0u64);
+                        let mut got = 0usize;
+                        let mut last = 0u64;
                         while got < k {
                             let push = bus.stream_push(&session).expect("push").expect("mail");
                             got += push.messages.len();
                             last = push
                                 .messages
                                 .last()
-                                .map_or(last, |m| m.id.parse().unwrap_or(last));
+                                .expect("stream push must make progress")
+                                .id
+                                .parse()
+                                .expect("numeric message id");
                             black_box(&push);
                         }
                         let acked = bus.stream_ack(&session, last).expect("ack");

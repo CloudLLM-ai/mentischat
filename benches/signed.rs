@@ -16,6 +16,8 @@
 //! Each bench checks, outside the clock, that the work it timed was done:
 //! signatures verify, bob got every message, a decrypt returns the text.
 
+mod common;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -116,22 +118,6 @@ fn room_pair(rt: &tokio::runtime::Runtime, dir: &std::path::Path) -> (Bus, Keypa
     })
 }
 
-/// Everything waiting for `bob`, read: the messages he got and the ones his
-/// full rooms say he missed.
-fn drain_bob(rt: &tokio::runtime::Runtime, bus: &Bus) -> u64 {
-    let bob = name("bob");
-    rt.block_on(async {
-        let mut accounted = 0u64;
-        loop {
-            let page = bus.check_inbox(&bob, 0).await.expect("drain");
-            accounted += page.messages.len() as u64 + page.skipped;
-            if page.remaining == 0 {
-                return accounted;
-            }
-        }
-    })
-}
-
 fn send(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -165,11 +151,7 @@ fn send(c: &mut Criterion) {
                 }
             });
             let elapsed = start.elapsed();
-            assert_eq!(
-                drain_bob(&rt, &bus),
-                iters,
-                "bob was sent every signed message"
-            );
+            rt.block_on(common::check_backlog(&bus, &name("bob"), iters));
             elapsed
         })
     });
@@ -183,11 +165,7 @@ fn send(c: &mut Criterion) {
                 }
             });
             let elapsed = start.elapsed();
-            assert_eq!(
-                drain_bob(&rt, &bus),
-                iters,
-                "bob was sent every plain message"
-            );
+            rt.block_on(common::check_backlog(&bus, &name("bob"), iters));
             elapsed
         })
     });

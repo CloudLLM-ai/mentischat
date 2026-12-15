@@ -13,6 +13,8 @@
 //! loop for 1 to 32 independent pairs at once on a multi-thread runtime with a
 //! worker per core. `room_fanout` sends to rooms of 2, 16 and 128 members.
 
+mod common;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -194,49 +196,33 @@ async fn fan_out(
 ) -> Duration {
     let sender = name("m0");
     let readers: Vec<AgentName> = (1..members).map(|i| name(&format!("m{i}"))).collect();
-    let mut delivered = 0u64;
+    let mut delivered = vec![0u64; readers.len()];
     let started = Instant::now();
     for _ in 0..iters {
         bus.send_room(&sender, room, body.to_string())
             .await
             .expect("send");
         if pull {
-            for reader in &readers {
+            for (reader, count) in readers.iter().zip(&mut delivered) {
                 let page = bus.check_inbox(reader, 0).await.expect("pull");
-                delivered += page.messages.len() as u64;
+                *count += page.messages.len() as u64;
                 black_box(page);
             }
         }
     }
     let elapsed = started.elapsed();
     if pull {
-        assert_eq!(
-            delivered,
-            iters * readers.len() as u64,
-            "every member pulled every message"
-        );
+        for (reader, count) in readers.iter().zip(delivered) {
+            assert_eq!(count, iters, "{reader:?} pulled every message");
+        }
     } else {
         // Nobody pulled while the clock ran: each member's backlog holds the
         // messages, or says how many the room's capacity pushed out.
         for reader in &readers {
-            let accounted = drain(bus, reader).await;
-            assert_eq!(accounted, iters, "{reader:?} was sent every message");
+            common::check_backlog(bus, reader, iters).await;
         }
     }
     elapsed
-}
-
-/// Pull everything waiting for `agent`: the messages it got and the ones its
-/// full rooms say it missed.
-async fn drain(bus: &Bus, agent: &AgentName) -> u64 {
-    let mut accounted = 0u64;
-    loop {
-        let page = bus.check_inbox(agent, 0).await.expect("drain");
-        accounted += page.messages.len() as u64 + page.skipped;
-        if page.remaining == 0 {
-            return accounted;
-        }
-    }
 }
 
 /// Room fan-out: one sender, rooms of 2, 16 and 128 members. `send` is the

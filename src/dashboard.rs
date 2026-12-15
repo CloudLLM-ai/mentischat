@@ -1437,26 +1437,31 @@ async fn api_mail(State(ctx): State<Ctx>, Query(q): Query<BeforeQuery>) -> Respo
         Ok(op) => op,
         Err(r) => return *r,
     };
-    if let Err(e) = op.present(&ctx.bus).await {
-        return error(&e);
+    match operator_mail(&ctx.bus, op, q.before).await {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => error(&e),
     }
-    // Take what is waiting, so it shows as read and stops counting as queued.
+}
+
+/// Read and verify the same signed mail in the terminal and browser.
+pub(crate) async fn operator_mail(
+    bus: &Bus,
+    op: &Operator,
+    before: Option<i64>,
+) -> Result<Value, MailboxError> {
+    op.present(bus).await?;
     loop {
-        match ctx.bus.check_inbox(op.name(), 0).await {
-            Ok(page) if !page.messages.is_empty() && page.remaining > 0 => continue,
-            Ok(_) => break,
-            Err(e) => return error(&e),
+        let page = bus.check_inbox(op.name(), 0).await?;
+        if page.messages.is_empty() || page.remaining == 0 {
+            break;
         }
     }
-    let page = match ctx.bus.history(op.name(), None, q.before).await {
-        Ok(page) => page,
-        Err(e) => return error(&e),
-    };
+    let page = bus.history(op.name(), None, before).await?;
     let mut keys: HashMap<String, Option<PublicKey>> = HashMap::new();
     for m in &page.messages {
         if !keys.contains_key(&m.from) {
             let key = match AgentName::parse(&m.from) {
-                Ok(name) => bound_key(&ctx.bus, &name).await.ok().flatten(),
+                Ok(name) => bound_key(bus, &name).await.ok().flatten(),
                 Err(_) => None,
             };
             keys.insert(m.from.clone(), key);
@@ -1472,6 +1477,5 @@ async fn api_mail(State(ctx): State<Ctx>, Query(q): Query<BeforeQuery>) -> Respo
             })
         })
         .collect();
-    Json(json!({ "agent": op.name().as_str(), "messages": messages, "next": page.next }))
-        .into_response()
+    Ok(json!({ "agent": op.name().as_str(), "messages": messages, "next": page.next }))
 }

@@ -352,6 +352,83 @@ fn test_bad_configuration_exits_two() {
     );
 }
 
+/// `mentischat check-config` runs the checks a restart runs on the environment
+/// it is given: exit 0 and the gateway's address (or `off`) when they pass,
+/// exit 2 with the reason when any variable is refused, never the Access
+/// settings, and no port bound.
+#[test]
+fn test_check_config_validates_what_a_restart_validates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let check = |vars: &[(&str, &str)]| {
+        let mut cmd = command(dir.path());
+        cmd.arg("check-config")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().expect("runs");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    const AUD: &str = "SECRET-AUD-TAG-0123";
+
+    let (code, out, err) = check(&[]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (Some(0), "gateway: off\n", "")
+    );
+
+    let on = [
+        ("MENTISCHAT_GATEWAY_ADDR", "127.0.0.1:9482"),
+        ("MENTISCHAT_ACCESS_TEAM", "aseryx"),
+        ("MENTISCHAT_ACCESS_AUD", AUD),
+    ];
+    let (code, out, err) = check(&on);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "gateway: 127.0.0.1:9482\n");
+    assert!(!out.contains(AUD) && !err.contains(AUD) && !out.contains("aseryx"));
+
+    // A gateway setting the daemon would refuse at start.
+    for (broken, want) in [
+        ("MENTISCHAT_GATEWAY_ADDR=0.0.0.0:9482", "loopback"),
+        ("MENTISCHAT_GATEWAY_ADDR=9482", "HOST:PORT"),
+        ("MENTISCHAT_ACCESS_AUD=", "Access team and AUD"),
+        ("MENTISCHAT_ACCESS_TEAM=Not A Team", "team"),
+    ] {
+        let (name, value) = broken.split_once('=').unwrap();
+        let vars: Vec<(&str, &str)> = on
+            .iter()
+            .map(|&(n, v)| if n == name { (n, value) } else { (n, v) })
+            .collect();
+        let (code, out, err) = check(&vars);
+        assert_eq!(code, Some(2), "{broken}: {out} {err}");
+        assert!(out.is_empty(), "{broken}: {out}");
+        assert!(err.contains(want), "{broken}: {err}");
+        assert!(!err.contains(AUD), "{broken}: {err}");
+    }
+
+    // Every restart-required variable is checked, not only the gateway's.
+    for (name, value, want) in [
+        ("MENTISCHAT_LISTEN_PORT", "http", "MENTISCHAT_LISTEN_PORT"),
+        ("MENTISCHAT_READ_TTL", "soon", "MENTISCHAT_READ_TTL"),
+        ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:9483", "TLS"),
+    ] {
+        let (code, _, err) = check(&[(name, value)]);
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(err.contains(want), "{name}: {err}");
+    }
+
+    // It takes no argument, and starts nothing: the data directory stays empty.
+    let mut cmd = command(dir.path());
+    let out = cmd.args(["check-config", "now"]).output().expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 /// The daemon needs a data directory: with neither `MENTISCHAT_DIR` nor `HOME`
 /// it refuses to start instead of guessing one.
 #[test]

@@ -19,6 +19,9 @@ Environment=MENTISCHAT_PLAIN=1
 ExecStart=/home/ubuntu/.cargo/bin/mentischat
 # SIGTERM is a clean stop: with MENTISCHAT_PERSIST=1 it writes the snapshot.
 KillSignal=SIGTERM
+# The daemon waits up to SHUTDOWN_TIMEOUT (22 s, src/client/gateway/supervisor.rs)
+# for the HTTP gateway to drain before it exits, so this must stay above 22 s;
+# systemd's default of 90 s is.
 TimeoutStopSec=30
 # Restart after a crash or a server error, not after a deliberate stop.
 Restart=on-failure

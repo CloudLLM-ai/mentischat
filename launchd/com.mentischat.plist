@@ -10,6 +10,11 @@
   (SIGTERM, exit 0) stays stopped. While another instance owns the port the
   daemon exits 1, and launchd retries every ThrottleInterval (30 s) until the
   port is free.
+
+  ExitTimeOut is how long launchd waits after SIGTERM before it kills the
+  daemon. The daemon waits up to SHUTDOWN_TIMEOUT (22 s, in
+  src/client/gateway/supervisor.rs) for the HTTP gateway to drain, so
+  ExitTimeOut must stay above it; launchd's default is 20 s.
 -->
 <plist version="1.0">
 <dict>
@@ -25,6 +30,8 @@
         <true/>
     </dict>
     <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ExitTimeOut</key>
     <integer>30</integer>
     <key>ProcessType</key>
     <string>Background</string>

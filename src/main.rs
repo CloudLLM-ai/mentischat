@@ -24,6 +24,7 @@ const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
 
 Usage: mentischat
+       mentischat check-config         (validate the environment the daemon would start with; exit 0, or 2 with the reason)
        mentischat client run|key ...   (the key-holding client for signed, encrypted rooms; see `mentischat client --help`)
 
 Serves MCP at /mcp and REST on 127.0.0.1:9480. Started from a terminal it paints
@@ -82,12 +83,30 @@ async fn main() -> ExitCode {
             println!("mentischat {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("check-config") if args.next().is_none() => check_config(),
         Some("client") => run_client(args.collect()).await,
         Some(other) => {
             eprintln!("mentischat: unexpected argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// `mentischat check-config`: run the checks a restart from the dashboard runs
+/// on the environment the daemon would start with, and say whether the gateway
+/// is on. Binds nothing and opens no store. Exit 0 when the settings are valid,
+/// 2 with the reason on stderr when they are not.
+fn check_config() -> ExitCode {
+    let config = RuntimeConfig::from_env(|var| std::env::var(var).ok(), false);
+    if let Err(e) = config.validate_for_restart() {
+        eprintln!("mentischat: {e}");
+        return ExitCode::from(2);
+    }
+    match std::env::var(mentischat::GATEWAY_ADDR_VAR) {
+        Ok(addr) if !addr.is_empty() => println!("gateway: {addr}"),
+        _ => println!("gateway: off"),
+    }
+    ExitCode::SUCCESS
 }
 
 /// `mentischat client ...`: the key-holding client for secure rooms.

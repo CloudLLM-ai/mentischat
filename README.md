@@ -1419,8 +1419,20 @@ MENTISCHAT_GATEWAY_ADDR=127.0.0.1:9482 MENTISCHAT_ACCESS_TEAM=TEAM \
 
 They are written into the generated plist in `~/Library/LaunchAgents` only, never
 into the repository, and the installer refuses an address without the two Access
-settings. A plain `launchd/install.sh` generates a plist without them, so the
-service runs without the gateway. The gateway's log lines go to the daemon's log.
+settings. A re-run without them keeps the gateway settings of the installed
+plist; `launchd/install.sh --no-gateway` removes them. The gateway's log lines go
+to the daemon's log.
+
+Before it unloads anything, the installer writes the new plist beside the
+installed one, lints it with `plutil -lint`, and runs `mentischat check-config`
+from the binary the service runs, with only the settings the service will have.
+`mentischat check-config` runs the checks a restart from the dashboard runs, binds
+nothing, and exits 0 (printing `gateway: off` or the gateway's address) or 2 with
+the reason on stderr; the installer stops, changing nothing, when it exits 2 or
+when the binary has no `check-config`. The plist it replaces is kept as
+`com.mentischat.plist.last-good` and is loaded again if launchd refuses the new
+one. The plist sets `ExitTimeOut` to 30 seconds, above the 22 seconds the daemon
+waits for the gateway to drain.
 
 ## systemd (Linux servers)
 
@@ -1446,6 +1458,8 @@ sudo systemctl stop mentischat     # a clean stop
 The unit assumes the binary in `/home/ubuntu/.cargo/bin` and user `ubuntu`;
 edit `User`, `ExecStart` and `ReadWritePaths` for another account. The daemon
 reads its TLS files once at start, so restart it after replacing a certificate.
+`TimeoutStopSec` in the unit must stay above the 22 seconds the daemon waits for
+the gateway to drain when it stops; the unit's 30 seconds does.
 
 ## Layout
 

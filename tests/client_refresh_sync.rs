@@ -3,8 +3,9 @@
 //! active room, and the failure paths (a dropped hint, an offline change, a
 //! refresh that fails and is retried) still deliver.
 //!
-//! No assertion depends on wall-clock timing: call counts are exact, and the
-//! reconcile interval is long, so only hints and the reconnect sweep act.
+//! Call counts are exact while a world is younger than the reconcile interval
+//! (60 s). On a machine so slow that it is older, rooms come due for their
+//! background reconcile, and the counts allow the documented maximum of those.
 //! Latency is printed (`--nocapture`), not asserted.
 #![cfg(feature = "e2e")]
 
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use axum::response::IntoResponse;
 use mentischat::bus::Bus;
+use mentischat::client::refresh::{MAX_BACKGROUND_PER_PULL, RECONCILE_EVERY};
 use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -222,23 +224,37 @@ fn p100(times: &[Duration]) -> Duration {
     times.iter().copied().max().unwrap_or_default()
 }
 
+/// HTTP calls one room's refresh may make (3 today, with room for 2 more).
+const CALLS_PER_REFRESH: usize = 5;
+
 /// Idle pulls cost nothing once settled, and one active room costs the same at
 /// 1, 10 and 100 rooms (before #40 both cost `rooms x calls`). Prints the table
 /// the PR quotes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_and_single_active_pulls_cost_the_same_at_any_room_count() {
-    let mut active_costs = Vec::new();
     for n in [1usize, 10, 100] {
+        let born = Instant::now();
         let w = world().await;
         let (mut alice, mut bob) = w.rooms(n).await;
         let sweep = settle(&w, &mut bob).await;
+        // Rooms that may reconcile in the background during `pulls` pulls.
+        let background = |pulls: usize| {
+            if born.elapsed() < RECONCILE_EVERY {
+                0
+            } else {
+                pulls * MAX_BACKGROUND_PER_PULL
+            }
+        };
 
         let (before, t) = (w.calls(), Instant::now());
         for _ in 0..5 {
             pull(&mut bob, 0).await;
         }
         let (idle_calls, idle_each) = (w.calls() - before, t.elapsed() / 5);
-        assert_eq!(idle_calls, 0, "{n} rooms: an idle pull makes no HTTP call");
+        assert!(
+            idle_calls <= background(5) * CALLS_PER_REFRESH,
+            "{n} rooms: an idle pull makes no HTTP call, got {idle_calls}"
+        );
 
         let body = format!("Reply when you can: ping {n}");
         alice
@@ -249,18 +265,14 @@ async fn idle_and_single_active_pulls_cost_the_same_at_any_room_count() {
             .await;
         let (active_calls, times) = pull_until(&w, &mut bob, &body).await;
         eprintln!(
-            "rooms={n:3} settle_pulls={sweep:2} idle_calls/pull=0 idle_pull={idle_each:?} \
+            "rooms={n:3} settle_pulls={sweep:2} idle_calls={idle_calls} idle_pull={idle_each:?} \
              active_calls={active_calls} active_pull_max={:?}",
             p100(&times)
         );
-        active_costs.push(active_calls);
-    }
-    let base = active_costs[0];
-    assert!(base > 0, "the active room was refreshed");
-    for cost in &active_costs {
+        assert!(active_calls > 0, "the active room was refreshed");
         assert!(
-            *cost <= base + 2,
-            "one active room costs the same at any count: {active_costs:?}"
+            active_calls <= (1 + background(times.len())) * CALLS_PER_REFRESH,
+            "{n} rooms: one active room costs one refresh, got {active_calls}"
         );
     }
 }

@@ -54,6 +54,22 @@ async fn bodies(bus: &Bus, who: &str) -> Vec<String> {
     page.messages.into_iter().map(|m| m.body).collect()
 }
 
+/// Every unread body, page after page (`bodies` is one page of at most 8).
+async fn all_bodies(bus: &Bus, who: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    loop {
+        let page = bodies(bus, who).await;
+        if page.is_empty() {
+            return all;
+        }
+        all.extend(page);
+    }
+}
+
+/// What each of the three senders racing a close sends at most: together they
+/// stay under the 1024 unread messages one recipient holds.
+const SENDS_EACH: usize = 300;
+
 /// Mail committed before a crash comes back unread, in order, with the ids it
 /// had; mail still queued at the crash is the window the sync policy allows.
 #[tokio::test]
@@ -839,7 +855,7 @@ async fn a_failed_commit_fails_the_send_under_full_sync_only() {
 /// after a restart the recipient holds exactly the accepted bodies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_accepted_send_survives_a_concurrent_close() {
-    for round in 0..40 {
+    for round in 0..40u64 {
         let dir = tempfile::tempdir().unwrap();
         let now = clock();
         let bus = Arc::new(open(dir.path(), &now));
@@ -850,7 +866,7 @@ async fn every_accepted_send_survives_a_concurrent_close() {
                 let bus = bus.clone();
                 tokio::spawn(async move {
                     let mut accepted = Vec::new();
-                    for i in 0.. {
+                    for i in 0..SENDS_EACH {
                         let body = format!("{t}-{i}");
                         match bus.send(&name("Ann"), &name("Bob"), body.clone()).await {
                             Ok(_) => accepted.push(body),
@@ -858,11 +874,12 @@ async fn every_accepted_send_survives_a_concurrent_close() {
                         }
                         tokio::task::yield_now().await;
                     }
-                    unreachable!()
+                    accepted
                 })
             })
             .collect();
-        tokio::task::yield_now().await;
+        // From "before the first send" to "senders in full flow".
+        tokio::time::sleep(Duration::from_micros(round * 50)).await;
         bus.close().await;
         let mut accepted = Vec::new();
         for s in senders {
@@ -870,7 +887,7 @@ async fn every_accepted_send_survives_a_concurrent_close() {
         }
         drop(bus);
         let bus = open(dir.path(), &now);
-        let mut held = bodies(&bus, "Bob").await;
+        let mut held = all_bodies(&bus, "Bob").await;
         held.sort();
         accepted.sort();
         assert_eq!(held, accepted, "round {round}");
@@ -883,7 +900,7 @@ async fn every_accepted_send_survives_a_concurrent_close() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_accepted_room_send_survives_a_concurrent_close() {
     let lab = common::room("lab");
-    for round in 0..40 {
+    for round in 0..40u64 {
         let dir = tempfile::tempdir().unwrap();
         let now = clock();
         let bus = Arc::new(open(dir.path(), &now));
@@ -898,7 +915,7 @@ async fn every_accepted_room_send_survives_a_concurrent_close() {
                 let (bus, lab) = (bus.clone(), lab.clone());
                 tokio::spawn(async move {
                     let mut accepted = Vec::new();
-                    for i in 0.. {
+                    for i in 0..SENDS_EACH {
                         let body = format!("{t}-{i}");
                         match bus.send_room(&name("Ann"), &lab, body.clone()).await {
                             Ok(_) => accepted.push(body),
@@ -906,11 +923,12 @@ async fn every_accepted_room_send_survives_a_concurrent_close() {
                         }
                         tokio::task::yield_now().await;
                     }
-                    unreachable!()
+                    accepted
                 })
             })
             .collect();
-        tokio::task::yield_now().await;
+        // From "before the first send" to "senders in full flow".
+        tokio::time::sleep(Duration::from_micros(round * 50)).await;
         bus.close().await;
         let mut accepted = Vec::new();
         for s in senders {
@@ -918,7 +936,7 @@ async fn every_accepted_room_send_survives_a_concurrent_close() {
         }
         drop(bus);
         let bus = open(dir.path(), &now);
-        let mut held = bodies(&bus, "Bob").await;
+        let mut held = all_bodies(&bus, "Bob").await;
         held.sort();
         accepted.sort();
         assert_eq!(held, accepted, "round {round}");

@@ -101,6 +101,10 @@ name = "engine"
 harness = false
 
 [[bench]]
+name = "refresh"
+harness = false
+
+[[bench]]
 name = "signed"
 harness = false
 required-features = ["e2e"]

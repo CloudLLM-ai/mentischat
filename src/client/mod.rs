@@ -26,6 +26,7 @@ mod handler;
 pub mod http;
 pub mod identity;
 pub mod proxy;
+pub mod refresh;
 pub mod session;
 pub mod stream;
 

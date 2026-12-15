@@ -363,8 +363,9 @@ async fn a_rejected_ack_is_reported_and_the_redelivery_is_deduplicated() {
     let page = inbox(&mut bob, 3000).await;
     assert_eq!(bodies(&page), vec!["No reply needed: m1"]);
     assert_eq!(page["messages"][0]["verified"], true, "{page}");
-    assert!(warnings(&page).contains("ack_failed"), "{page}");
-
+    // The ack follows the reply, so its failure is reported on the next page.
+    let next = inbox(&mut bob, 300).await;
+    assert!(warnings(&next).contains("ack_failed"), "{next}");
     assert!(
         drain(&mut bob).await.is_empty(),
         "redelivery handed out twice"
@@ -383,7 +384,8 @@ async fn a_disconnect_before_the_ack_delivers_the_mail_once() {
 
     let page = inbox(&mut bob, 3000).await;
     assert_eq!(bodies(&page), vec!["No reply needed: m1"]);
-    assert!(warnings(&page).contains("ack_failed"), "{page}");
+    let next = inbox(&mut bob, 300).await;
+    assert!(warnings(&next).contains("ack_failed"), "{next}");
     assert!(drain(&mut bob).await.is_empty());
 }
 
@@ -399,7 +401,8 @@ async fn a_disconnect_after_the_ack_delivers_the_mail_once() {
 
     let page = inbox(&mut bob, 3000).await;
     assert_eq!(bodies(&page), vec!["No reply needed: m1"]);
-    assert!(warnings(&page).contains("ack_failed"), "{page}");
+    let next = inbox(&mut bob, 300).await;
+    assert!(warnings(&next).contains("ack_failed"), "{next}");
     assert!(drain(&mut bob).await.is_empty());
 }
 
@@ -426,6 +429,95 @@ async fn a_malformed_item_does_not_take_its_valid_neighbours() {
     assert_eq!(malformed, 3);
 }
 
+/// A writer that accepts one line (the bridge's `ready`) and then fails every
+/// write, like a stdout whose reader went away.
+#[derive(Default)]
+struct BreaksAfterFirstLine {
+    lines: usize,
+}
+
+impl tokio::io::AsyncWrite for BreaksAfterFirstLine {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.lines >= 1 {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        self.lines += buf.iter().filter(|b| **b == b'\n').count();
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Wait until the daemon has closed every stream of `agent`.
+async fn wait_streams_closed(w: &World, agent: &str) {
+    let name = mentischat::names::AgentName::parse(agent).unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while w.bus.whois(&name).await.unwrap().presence.streams > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the daemon closes {agent}'s stream");
+}
+
+/// A `check_inbox` whose reply cannot be written is not acknowledged: the mail
+/// comes again on the next stream. The ack follows the write, never precedes it.
+#[tokio::test]
+async fn a_check_inbox_reply_that_cannot_be_written_leaves_the_mail_unacknowledged() {
+    let w = world().await;
+    let mut alice = w.client("alice", w.daemon.clone());
+    let mut bob = w.client("bob", w.daemon.clone());
+    for c in [&mut alice, &mut bob] {
+        c.register(true).await.unwrap();
+        c.enroll().await.unwrap();
+    }
+    alice
+        .send_direct("bob", "m1 before the write")
+        .await
+        .unwrap();
+    // Bob's proxy has no reader on its stdout: the reply write fails.
+    let (dead_out, from_proxy) = tokio::io::duplex(64);
+    drop(from_proxy);
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"check_inbox","arguments":{"agent":"bob","wait_ms":2000}}});
+    let (mut hold, input) = tokio::io::duplex(1 << 16);
+    hold.write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    let served = tokio::time::timeout(
+        Duration::from_secs(10),
+        proxy::serve(
+            w.client("bob", w.daemon.clone()),
+            w.daemon.clone(),
+            UpdatePolicy::default(),
+            BufReader::new(input),
+            dead_out,
+        ),
+    )
+    .await
+    .expect("the proxy ends when its output breaks");
+    assert!(served.is_err(), "the failed write ends the proxy");
+    drop(hold);
+    wait_streams_closed(&w, "bob").await;
+    let mut again = Harness::spawn(w.client("bob", w.daemon.clone()), w.daemon.clone());
+    let page = inbox(&mut again, 2000).await;
+    assert_eq!(bodies(&page), ["m1 before the write"], "{page}");
+}
+
 /// Output that cannot be written is not acknowledged: the same mail arrives on
 /// the next stream.
 #[tokio::test]
@@ -437,18 +529,26 @@ async fn interrupted_stdio_output_leaves_the_mail_unacknowledged() {
         c.register(true).await.unwrap();
         c.enroll().await.unwrap();
     }
-    // Bob's first bridge has no reader on its stdout: the write fails.
-    let (bridge_out, from_bridge) = tokio::io::duplex(64);
-    drop(from_bridge);
+    // The mail is queued before the first bridge starts, so the bridge pushes
+    // it as soon as it is ready. Its stdout takes the `ready` line and then
+    // breaks: the write of the message fails, and an ack sent before that
+    // write would lose the mail.
+    alice
+        .send_direct("bob", "No reply needed: m1")
+        .await
+        .unwrap();
+    // Input stays open: the bridge ends only because its output broke.
+    let (keep_open, first_input) = tokio::io::duplex(64);
     let first = tokio::spawn(stream::run_stdio(
         w.client("bob", w.daemon.clone()),
         w.daemon.clone(),
         UpdatePolicy::default(),
-        BufReader::new(tokio::io::empty()),
-        bridge_out,
+        BufReader::new(first_input),
+        BreaksAfterFirstLine::default(),
     ));
     let ended = tokio::time::timeout(Duration::from_secs(5), first).await;
-    assert!(ended.is_ok(), "bridge with a dead stdout ends");
+    drop(keep_open);
+    assert!(ended.is_ok(), "bridge with a broken stdout ends");
     // The bridge has hung up, but the daemon sees its stream close a moment
     // later; until then the stream holds Bob's inbox and a second session is
     // refused `inbox_leased` (#39). Start the second once it has closed.
@@ -464,10 +564,6 @@ async fn interrupted_stdio_output_leaves_the_mail_unacknowledged() {
         "the daemon closes the first bridge's stream"
     );
 
-    alice
-        .send_direct("bob", "No reply needed: m1")
-        .await
-        .unwrap();
     let (out, from_second) = tokio::io::duplex(1 << 16);
     let (hold, input) = tokio::io::duplex(64);
     tokio::spawn(stream::run_stdio(

@@ -113,8 +113,19 @@ async fn run(
             write(&mut output, &rpc_error(Value::Null, -32700, "parse error")).await?;
             continue;
         };
+        // Pulled mail is acknowledged only after its reply is written and
+        // flushed: a failed write leaves it unacknowledged, so the daemon
+        // returns it with the next stream.
+        if let Session::Bound(bound) = &mut session {
+            bound.defer_acks();
+        }
         if let Some(reply) = handle(&mut session, &policy, &request).await {
             write(&mut output, &reply).await?;
+        }
+        if let Session::Bound(bound) = &mut session {
+            if let Some(up_to) = bound.take_pending_ack() {
+                bound.confirm_deferred_ack(up_to).await;
+            }
         }
     }
     Ok(())

@@ -29,6 +29,7 @@
 //! direct mail and read marks so mail survives a crash; see the `journal`
 //! module's commit, dedup, ACK and retention rules.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -1749,6 +1750,21 @@ impl Bus {
     /// full snapshot atomically and flush telemetry; otherwise write
     /// `{data_dir}/snapshot.json`.
     pub async fn close(&self) {
+        let _ = self.close_checked(Duration::ZERO).await;
+    }
+
+    /// [`close`](Self::close) that retries a failed snapshot save for up to
+    /// `retry_for` (every [`SAVE_RETRY_EVERY`], each attempt waiting at most
+    /// that long for a locked database) and reports a save that never
+    /// worked. The daemon uses it so a stop that could not save its unread
+    /// mail does not look like a clean one.
+    ///
+    /// # Errors
+    ///
+    /// [`CloseError`] when the snapshot could not be written and unread mail
+    /// exists that no other durable copy holds (direct mail the journal
+    /// committed counts as held). The bus is closed either way.
+    pub async fn close_checked(&self, retry_for: Duration) -> Result<(), CloseError> {
         self.state.closed.store(true, Ordering::Relaxed);
         // Wait for the sends that passed their `closed` check; later ones
         // see it set. The guard is dropped at once: nothing new can start.
@@ -1760,19 +1776,64 @@ impl Bus {
         let snapshot = snapshot::capture(&self.state);
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
-        let _ = self.flush_journal();
-        if let Some(store) = &self.store {
-            if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
-                tracing::warn!(error = %e, "could not flush telemetry on close");
+        let journaled = self.journal.is_some() && self.flush_journal().is_ok();
+        let Some(store) = &self.store else {
+            if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
+                tracing::error!(error = %e, "could not write the mailbox snapshot");
             }
-            if let Err(e) = store.save_full_snapshot(&snapshot, self.now_ms()) {
-                tracing::error!(error = %e, "could not write the sqlite mailbox snapshot");
-            }
-        } else if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
-            tracing::error!(error = %e, "could not write the mailbox snapshot");
+            return Ok(());
+        };
+        if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
+            tracing::warn!(error = %e, "could not flush telemetry on close");
         }
+        let started = Instant::now();
+        store.set_busy_timeout(SAVE_RETRY_EVERY);
+        let saved = loop {
+            match store.save_full_snapshot(&snapshot, self.now_ms()) {
+                Ok(()) => break true,
+                Err(e) if started.elapsed() >= retry_for => {
+                    tracing::error!(error = %e, "could not write the sqlite mailbox snapshot");
+                    break false;
+                }
+                Err(_) => tokio::time::sleep(SAVE_RETRY_EVERY).await,
+            }
+        };
+        let unsaved_unread = if journaled {
+            0
+        } else {
+            snapshot.unread_direct()
+        };
+        if saved || unsaved_unread == 0 {
+            return Ok(());
+        }
+        tracing::error!(unsaved_unread, "unread messages were not saved at shutdown");
+        Err(CloseError { unsaved_unread })
     }
 }
+
+/// How long a shutdown waits between attempts to save the snapshot, and how
+/// long one attempt waits for a locked database.
+pub const SAVE_RETRY_EVERY: Duration = Duration::from_millis(200);
+
+/// A clean stop could not write its snapshot, and unread mail was lost with
+/// it. A count only: no name, body or path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseError {
+    /// Unread direct messages held only in memory when the stop failed.
+    pub unsaved_unread: usize,
+}
+
+impl fmt::Display for CloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "shutdown could not save the mailbox: {} unread message(s) lost",
+            self.unsaved_unread
+        )
+    }
+}
+
+impl std::error::Error for CloseError {}
 
 /// Check a message body and return its JSON-escaped length: at most
 /// [`MAX_BODY_BYTES`] and not blank. Shared by direct and room sends and by

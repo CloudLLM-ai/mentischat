@@ -1432,6 +1432,11 @@ impl Store {
         Ok(out)
     }
 
+    /// How long one statement waits for a locked database from now on.
+    pub(super) fn set_busy_timeout(&self, wait: std::time::Duration) {
+        let _ = self.conn.lock().busy_timeout(wait);
+    }
+
     /// Delete the clean-shutdown snapshot row (it was just imported into the
     /// live tables and must not be restored over newer state by a crash).
     pub(super) fn clear_snapshot(&self) -> Result<(), StoreError> {

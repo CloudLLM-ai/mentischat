@@ -105,6 +105,13 @@ pub(super) struct Snapshot {
     pub(super) rooms: Vec<RoomRec>,
 }
 
+impl Snapshot {
+    /// Unread direct messages in the snapshot.
+    pub(super) fn unread_direct(&self) -> usize {
+        self.messages.iter().filter(|m| m.read_ms == 0).count()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct RoomRec {
     pub(super) name: String,

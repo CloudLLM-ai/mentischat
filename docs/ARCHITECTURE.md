@@ -189,7 +189,7 @@ Safe to collect, because it names no agent, body or key:
 | `persistence.telemetry_failures` | Lost dashboard counters. No mail is at risk |
 | `pending` | Mail waiting to be read |
 | `gateway.state`, `gateway.reason` | Whether web apps can connect |
-| Log line `could not write the sqlite mailbox snapshot` | The last stop did not save. The exit code is still 0 |
+| Log line `could not write the sqlite mailbox snapshot` | The last stop did not save. If unread mail was lost the stop also logs `unread message(s) lost` (a count) and exits 1; with the journal's committed mail it exits 0 |
 
 Handle with care:
 

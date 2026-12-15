@@ -259,7 +259,7 @@ The journal mode does not matter here: the daemon stays up.
 | Ack cannot be committed | Not written | Read in memory, tried again. A crash first brings it back | Same as normal. The reader is not told | `mail_journal: an_unflushed_acknowledgement_redelivers_the_same_id` |
 | Room or agent change cannot be stored | Applied in memory, `persisted: false`, tried every 2 s. A plain `create_room` is undone | Same | Same | `persist_health: a_failed_create_is_reported_rolled_back_and_safe_to_retry`, `a_failed_update_degrades_health_and_reconciles_to_restart`, `persist_wire: rest_replies_carry_persisted_false_only_when_the_write_failed` |
 | The journal falls far behind | | Operations are dropped, then the journal is rewritten from memory | Same | `mail_journal: a_full_queue_drops_ops_and_resyncs_from_memory` |
-| The clean-stop snapshot cannot be written | Unread mail is **lost**. Error in the log, exit code 0 | Committed mail is kept | Kept | Journal: `delivery_matrix: a_stop_that_cannot_save_keeps_the_mail_the_journal_committed`. Off: checked by hand, no test, because it is a defect to fix |
+| The clean-stop snapshot cannot be written | The stop retries for 8 s. If the database stays locked, unread mail is **lost**: the log says how many (a count, `unread message(s) lost`) and the exit code is 1 | Committed mail is kept; exit 0 | Kept | `shutdown_save: a_stop_that_never_saves_exits_non_zero_and_counts_the_lost_mail`, `a_lock_released_midway_lets_the_stop_save_and_exit_zero`. Journal: `delivery_matrix: a_stop_that_cannot_save_keeps_the_mail_the_journal_committed` |
 | The store cannot be opened | The daemon does not start | Same | Same | `daemon_process: test_unopenable_state_files_refuse_to_start` |
 
 ### Consumers are slow, and mail ages

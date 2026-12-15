@@ -6,7 +6,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,12 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 /// Set when graceful shutdown could not wipe the mailbox on disk.
 static SHUTDOWN_WIPE_FAILED: AtomicBool = AtomicBool::new(false);
+/// Unread messages a clean stop could not save (0 when it saved).
+static SHUTDOWN_UNSAVED: AtomicUsize = AtomicUsize::new(0);
+
+/// How long a clean stop retries a snapshot save the database refuses (a held
+/// write lock), inside the time a supervisor gives the daemon to stop.
+const SHUTDOWN_SAVE_RETRY: Duration = Duration::from_secs(8);
 
 const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
@@ -607,6 +613,13 @@ async fn run_daemon() -> ExitCode {
         eprintln!("mentischat: shutdown could not discard mailbox on disk");
         return ExitCode::FAILURE;
     }
+    let unsaved = SHUTDOWN_UNSAVED.load(Ordering::SeqCst);
+    if unsaved > 0 {
+        eprintln!(
+            "mentischat: shutdown could not save the mailbox: {unsaved} unread message(s) lost"
+        );
+        return ExitCode::FAILURE;
+    }
     if runtime_config.restart_requested() {
         return exec_restart(&runtime_config);
     }
@@ -834,7 +847,9 @@ async fn shutdown_signal(
     tracing::info!("shutting down");
     stop_gateway(gateway).await;
     if persist.load(Ordering::Relaxed) {
-        bus.close().await;
+        if let Err(e) = bus.close_checked(SHUTDOWN_SAVE_RETRY).await {
+            SHUTDOWN_UNSAVED.store(e.unsaved_unread, Ordering::SeqCst);
+        }
     } else if let Err(e) = bus.shutdown().await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");
         SHUTDOWN_WIPE_FAILED.store(true, Ordering::SeqCst);

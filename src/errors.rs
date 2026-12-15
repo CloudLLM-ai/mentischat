@@ -245,6 +245,17 @@ pub enum MailboxError {
         /// Milliseconds until a request can succeed.
         retry_after_ms: u64,
     },
+    /// Another session holds the agent's inbox lease (see
+    /// [`crate::bus::SessionId`]): its stream is open, or ended too recently
+    /// for the lease to lapse. This session may not read the agent's mail or
+    /// take its stream yet.
+    InboxLeased {
+        /// The agent whose inbox is leased.
+        agent: String,
+        /// Milliseconds until trying again can succeed (a hint: the holder
+        /// can renew).
+        retry_after_ms: u64,
+    },
     /// REST path that is not a known route.
     NotFound,
     /// Known REST path, HTTP method it does not serve.
@@ -292,6 +303,7 @@ impl MailboxError {
             Self::StaleEpoch { .. } => "stale_epoch",
             Self::NoKeyPackage { .. } => "no_key_package",
             Self::RateLimited { .. } => "rate_limited",
+            Self::InboxLeased { .. } => "inbox_leased",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::ShuttingDown => "shutting_down",
@@ -337,6 +349,7 @@ impl MailboxError {
             | Self::KeyInUse { .. }
             | Self::StaleCounter { .. }
             | Self::StaleEpoch { .. }
+            | Self::InboxLeased { .. }
             | Self::NameTaken { .. } => StatusCode::CONFLICT,
             Self::StorageFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
             Self::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
@@ -401,6 +414,10 @@ impl MailboxError {
             Self::RateLimited { retry_after_ms } => {
                 json!({ "error": self.code(), "retryAfterMs": retry_after_ms })
             }
+            Self::InboxLeased {
+                agent,
+                retry_after_ms,
+            } => json!({ "error": self.code(), "agent": agent, "retryAfterMs": retry_after_ms }),
             Self::NoKeyPackage { agent } => json!({ "error": self.code(), "agent": agent }),
             Self::StaleEpoch { room, epoch } => {
                 json!({ "error": self.code(), "room": room, "epoch": epoch })

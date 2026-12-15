@@ -145,6 +145,14 @@ Key behaviors:
   (SIGTERM/SIGINT, or `q` in the terminal view, saves them first).
   `MENTISCHAT_PERSIST=0` wipes the roster, held names, rooms and all mail at
   stop, and startup deletes whatever an earlier persisted run or a crash left.
+- **Crash-safe direct mail is opt-in** — `MENTISCHAT_JOURNAL=1` (needs
+  persistence) also writes each direct message and read mark to SQLite as it
+  happens, so a `kill -9` keeps it. `MENTISCHAT_JOURNAL_SYNC` is `off`,
+  `normal` (default: a crash loses at most the last `MENTISCHAT_JOURNAL_FLUSH_MS`,
+  50 ms) or `full` (every send is on disk before it is answered, and a failed
+  write fails the send); `MENTISCHAT_JOURNAL_BATCH` (default 256) is the ops
+  per commit. A bad value stops the daemon at start with exit code 2, and
+  `mentischat check-config` and the dashboard's restart refuse it the same way.
 - **On disk only when persisting** — the default writes `mentischat.db`
   (`0600`, with its `-wal`/`-shm` files) in the data directory, holding rooms,
   agents, retained mail and statistics. With `MENTISCHAT_PERSIST=0` the mailbox

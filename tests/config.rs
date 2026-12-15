@@ -387,3 +387,85 @@ fn the_operator_default_is_the_daemons() {
         mentischat::dashboard::operator::DEFAULT_OPERATOR
     );
 }
+
+/// One value that every variable accepts and, where the daemon refuses
+/// anything, one it refuses: `check-config`, the dashboard's restart check
+/// (`validate_for_restart`) and startup share these answers. A variable the
+/// daemon takes any text for has no refusal.
+fn accepted_and_refused(key: &str) -> (&'static str, Option<&'static str>) {
+    match key {
+        "MENTISCHAT_OBSERVE" => ("1", None),
+        "MENTISCHAT_READ_TTL" | "MENTISCHAT_AGENT_TTL" | "MENTISCHAT_NAME_HOLD" => {
+            ("2h", Some("soon"))
+        }
+        "MENTISCHAT_PERSIST" | "MENTISCHAT_PLAIN" => ("1", None),
+        "MENTISCHAT_LISTEN_PORT" => ("9490", Some("nine")),
+        "MENTISCHAT_DIR" | "MENTISCHAT_TLS_CERT" | "MENTISCHAT_TLS_KEY" => ("/tmp/x", None),
+        "MENTISCHAT_UNSIGNED" => ("1", Some("maybe")),
+        "MENTISCHAT_OPERATOR" => ("Operator", Some("bad name")),
+        "MENTISCHAT_DASHBOARD_PIN" => ("abcdef123456", None),
+        "MENTISCHAT_REMOTE_ADDR"
+        | "MENTISCHAT_REMOTE_PLAINTEXT"
+        | "MENTISCHAT_REMOTE_DASHBOARD" => ("", None),
+        "MENTISCHAT_JOURNAL" => ("1", Some("yes")),
+        "MENTISCHAT_JOURNAL_BATCH" => ("64", Some("0")),
+        "MENTISCHAT_JOURNAL_FLUSH_MS" => ("20", Some("fast")),
+        "MENTISCHAT_JOURNAL_SYNC" => ("full", Some("always")),
+        "MENTISCHAT_GATEWAY_ADDR" | "MENTISCHAT_ACCESS_TEAM" | "MENTISCHAT_ACCESS_AUD" => {
+            ("", None)
+        }
+        other => panic!("{other} has no row: add it to this table"),
+    }
+}
+
+/// Every variable in the dashboard's list is in the table; the values it
+/// accepts pass the restart validation and the ones the daemon refuses fail it,
+/// naming the variable and never echoing a long value.
+#[test]
+fn the_restart_check_refuses_exactly_what_startup_refuses_for_every_variable() {
+    use mentischat::config::{EnvKey, RuntimeConfig};
+    for key in EnvKey::ALL {
+        let name = key.as_str();
+        let (good, bad) = accepted_and_refused(name);
+        let with = |value: &'static str| {
+            RuntimeConfig::from_env(
+                move |var| (var == name && !value.is_empty()).then(|| value.to_string()),
+                false,
+            )
+        };
+        assert!(with(good).validate_for_restart().is_ok(), "{name}={good}");
+        if let Some(bad) = bad {
+            let err = with(bad)
+                .validate_for_restart()
+                .expect_err(&format!("{name}={bad} must be refused"))
+                .to_string();
+            assert!(
+                err.contains(name) || key.value_kind() != mentischat::config::ValueKind::Text,
+                "{name}: {err}"
+            );
+        }
+    }
+    let long = "x".repeat(500);
+    let cfg = RuntimeConfig::from_env(
+        |var| (var == "MENTISCHAT_JOURNAL_SYNC").then(|| long.clone()),
+        false,
+    );
+    let err = cfg.validate_for_restart().unwrap_err().to_string();
+    assert!(err.len() < 200, "a long value is cut: {err}");
+}
+
+/// The journal variables are in the dashboard's list (restart mode).
+#[test]
+fn the_journal_variables_are_listed_for_the_dashboard() {
+    use mentischat::config::{ApplyMode, EnvKey};
+    for name in [
+        "MENTISCHAT_JOURNAL",
+        "MENTISCHAT_JOURNAL_BATCH",
+        "MENTISCHAT_JOURNAL_FLUSH_MS",
+        "MENTISCHAT_JOURNAL_SYNC",
+    ] {
+        let key: EnvKey = name.parse().expect(name);
+        assert_eq!(key.apply_mode(), ApplyMode::Restart);
+        assert!(!key.description().is_empty());
+    }
+}

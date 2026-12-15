@@ -147,9 +147,10 @@ the next start.
 
 For the client, a flag wins over its variable, and the variable over the default.
 
-`mentischat check-config` checks what a dashboard restart checks. It does not
-check every variable: it passes a bad `MENTISCHAT_JOURNAL_SYNC` and a bad
-`MENTISCHAT_UNSIGNED`, and the daemon then refuses to start with exit code 2.
+`mentischat check-config` checks what a dashboard restart and a start check, with
+one validator: a bad `MENTISCHAT_JOURNAL_SYNC`, `_BATCH`, `_FLUSH_MS`,
+`MENTISCHAT_JOURNAL` or `MENTISCHAT_UNSIGNED` fails all three with exit code 2
+and the variable's name (a long value is cut, and no secret is printed).
 
 ### Persistence settings
 

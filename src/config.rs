@@ -221,6 +221,18 @@ pub enum EnvKey {
     /// Also serve the web dashboard on the remote listener (`0` or `1`).
     #[serde(rename = "MENTISCHAT_REMOTE_DASHBOARD")]
     RemoteDashboard,
+    /// Durable direct-mail journal so mail survives a crash (`0` or `1`).
+    #[serde(rename = "MENTISCHAT_JOURNAL")]
+    Journal,
+    /// Journal ops per commit (a positive number, default 256).
+    #[serde(rename = "MENTISCHAT_JOURNAL_BATCH")]
+    JournalBatch,
+    /// Journal flush interval in milliseconds (default 50).
+    #[serde(rename = "MENTISCHAT_JOURNAL_FLUSH_MS")]
+    JournalFlushMs,
+    /// Journal commit durability: `off`, `normal` (default) or `full`.
+    #[serde(rename = "MENTISCHAT_JOURNAL_SYNC")]
+    JournalSync,
     /// HTTP gateway bind address (`HOST:PORT`, loopback only).
     #[serde(rename = "MENTISCHAT_GATEWAY_ADDR")]
     GatewayAddr,
@@ -264,6 +276,10 @@ impl EnvKey {
         Self::TlsKey,
         Self::RemotePlaintext,
         Self::RemoteDashboard,
+        Self::Journal,
+        Self::JournalBatch,
+        Self::JournalFlushMs,
+        Self::JournalSync,
         Self::GatewayAddr,
         Self::AccessTeam,
         Self::AccessAud,
@@ -288,6 +304,10 @@ impl EnvKey {
             Self::TlsKey => "MENTISCHAT_TLS_KEY",
             Self::RemotePlaintext => "MENTISCHAT_REMOTE_PLAINTEXT",
             Self::RemoteDashboard => "MENTISCHAT_REMOTE_DASHBOARD",
+            Self::Journal => "MENTISCHAT_JOURNAL",
+            Self::JournalBatch => "MENTISCHAT_JOURNAL_BATCH",
+            Self::JournalFlushMs => "MENTISCHAT_JOURNAL_FLUSH_MS",
+            Self::JournalSync => "MENTISCHAT_JOURNAL_SYNC",
             Self::GatewayAddr => crate::GATEWAY_ADDR_VAR,
             Self::AccessTeam => crate::ACCESS_TEAM_VAR,
             Self::AccessAud => crate::ACCESS_AUD_VAR,
@@ -311,6 +331,10 @@ impl EnvKey {
             | Self::TlsKey
             | Self::RemotePlaintext
             | Self::RemoteDashboard
+            | Self::Journal
+            | Self::JournalBatch
+            | Self::JournalFlushMs
+            | Self::JournalSync
             | Self::GatewayAddr
             | Self::AccessTeam
             | Self::AccessAud => ApplyMode::Restart,
@@ -326,13 +350,18 @@ impl EnvKey {
             | Self::Plain
             | Self::Unsigned
             | Self::RemotePlaintext
-            | Self::RemoteDashboard => ValueKind::Bool,
+            | Self::RemoteDashboard
+            | Self::Journal => ValueKind::Bool,
             Self::ListenPort => ValueKind::Port,
             Self::Dir | Self::TlsCert | Self::TlsKey => ValueKind::Path,
             Self::Operator => ValueKind::AgentName,
             Self::DashboardPin => ValueKind::Secret,
             Self::RemoteAddr | Self::GatewayAddr => ValueKind::SocketAddr,
-            Self::AccessTeam | Self::AccessAud => ValueKind::Text,
+            Self::AccessTeam
+            | Self::AccessAud
+            | Self::JournalBatch
+            | Self::JournalFlushMs
+            | Self::JournalSync => ValueKind::Text,
         }
     }
 
@@ -355,6 +384,10 @@ impl EnvKey {
             Self::TlsKey => "(unset)",
             Self::RemotePlaintext => "0",
             Self::RemoteDashboard => "0",
+            Self::Journal => "0",
+            Self::JournalBatch => "256",
+            Self::JournalFlushMs => "50",
+            Self::JournalSync => "normal",
             Self::GatewayAddr => "(off)",
             Self::AccessTeam | Self::AccessAud => "(unset)",
         }
@@ -383,6 +416,10 @@ impl EnvKey {
             Self::TlsKey => "PEM private key for the remote listener",
             Self::RemotePlaintext => "Serve remote listener without TLS behind a proxy (0/1)",
             Self::RemoteDashboard => "Serve the web dashboard on the remote listener (0/1)",
+            Self::Journal => "Journal direct mail so it survives a crash (1; needs persistence)",
+            Self::JournalBatch => "Journal ops per commit (a positive number)",
+            Self::JournalFlushMs => "Journal flush interval in milliseconds",
+            Self::JournalSync => "Journal commit durability: off, normal or full (full fsyncs every send)",
             Self::GatewayAddr => "HTTP gateway HOST:PORT for keyless apps (loopback only; needs both Access settings)",
             Self::AccessTeam => "Cloudflare Access team name that guards the HTTP gateway",
             Self::AccessAud => "AUD tag of the Cloudflare Access app that guards the HTTP gateway",
@@ -528,6 +565,79 @@ pub fn plain_mode_enabled(value: Option<&str>) -> bool {
     }
 }
 
+/// `MENTISCHAT_UNSIGNED`: `1` accepts unsigned writes, unset or `0` does not;
+/// anything else is refused. One check for startup, `check-config` and the
+/// dashboard's restart: the daemon never starts on a value they accepted and
+/// it refused.
+///
+/// # Errors
+///
+/// A message naming the variable (the value is cut to 32 characters).
+pub fn unsigned_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<bool, String> {
+    match lookup("MENTISCHAT_UNSIGNED").as_deref() {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "MENTISCHAT_UNSIGNED must be 0 or 1, not {:?}",
+            other.chars().take(32).collect::<String>()
+        )),
+    }
+}
+
+/// The journal settings: `None` unless `MENTISCHAT_JOURNAL=1`.
+/// `MENTISCHAT_JOURNAL_BATCH` (ops per commit), `MENTISCHAT_JOURNAL_FLUSH_MS`
+/// and `MENTISCHAT_JOURNAL_SYNC` (`off`, `normal`, `full`) override the
+/// defaults. The three are checked even while the journal is off, so a typo
+/// surfaces before it is switched on.
+///
+/// # Errors
+///
+/// A message naming the variable (the value is cut to 32 characters).
+pub fn journal_config<F: Fn(&str) -> Option<String>>(
+    lookup: F,
+) -> Result<Option<crate::bus::JournalConfig>, String> {
+    use crate::bus::{JournalConfig, JournalSync};
+    let cut = |raw: &str| raw.chars().take(32).collect::<String>();
+    let mut config = JournalConfig::default();
+    if let Some(raw) = lookup("MENTISCHAT_JOURNAL_BATCH") {
+        config.batch_max_ops = raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                format!(
+                    "MENTISCHAT_JOURNAL_BATCH must be a positive number, got {:?}",
+                    cut(&raw)
+                )
+            })?;
+    }
+    if let Some(raw) = lookup("MENTISCHAT_JOURNAL_FLUSH_MS") {
+        let ms = raw.parse::<u64>().map_err(|_| {
+            format!(
+                "MENTISCHAT_JOURNAL_FLUSH_MS must be a number of milliseconds, got {:?}",
+                cut(&raw)
+            )
+        })?;
+        config.flush_interval = std::time::Duration::from_millis(ms);
+    }
+    if let Some(raw) = lookup("MENTISCHAT_JOURNAL_SYNC") {
+        config.sync = raw.parse::<JournalSync>().map_err(|_| {
+            format!(
+                "MENTISCHAT_JOURNAL_SYNC must be off, normal or full, got {:?}",
+                cut(&raw)
+            )
+        })?;
+    }
+    match lookup("MENTISCHAT_JOURNAL").as_deref() {
+        Some("1") => Ok(Some(config)),
+        None | Some("0") | Some("") => Ok(None),
+        Some(other) => Err(format!(
+            "MENTISCHAT_JOURNAL must be 0 or 1, not {:?}",
+            cut(other)
+        )),
+    }
+}
+
 fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, ConfigError> {
     let normalized = value
         .map(|v| v.trim().to_string())
@@ -556,11 +666,37 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
             parse_duration(&val).map_err(|message| ConfigError::InvalidValue { key, message })?;
             Ok(Some(val))
         }
+        EnvKey::JournalBatch => {
+            val.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    key,
+                    message: "must be a positive number".into(),
+                })?;
+            Ok(Some(val))
+        }
+        EnvKey::JournalFlushMs => {
+            val.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
+                key,
+                message: "must be a number of milliseconds".into(),
+            })?;
+            Ok(Some(val))
+        }
+        EnvKey::JournalSync => {
+            val.parse::<crate::bus::JournalSync>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    key,
+                    message: "must be off, normal or full".into(),
+                })?;
+            Ok(Some(val))
+        }
         EnvKey::Persist
         | EnvKey::Plain
         | EnvKey::Unsigned
         | EnvKey::RemotePlaintext
-        | EnvKey::RemoteDashboard => match val.as_str() {
+        | EnvKey::RemoteDashboard
+        | EnvKey::Journal => match val.as_str() {
             "0" | "1" => Ok(Some(val)),
             _ => Err(ConfigError::InvalidValue {
                 key,
@@ -910,7 +1046,8 @@ impl RuntimeConfig {
         Retention::from_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         let remote =
             remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
-        let unsigned = lookup("MENTISCHAT_UNSIGNED").as_deref() == Some("1");
+        let unsigned = unsigned_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        journal_config(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         if remote.is_some() && unsigned {
             return Err(ConfigError::InvalidRestartConfig(
                 "MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1".into(),

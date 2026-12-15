@@ -204,7 +204,7 @@ async fn run_daemon() -> ExitCode {
     // set MENTISCHAT_PERSIST=0 to run ephemerally and wipe on start/stop.
     let persist = std::env::var("MENTISCHAT_PERSIST").as_deref() != Ok("0");
     // Opt-in durable direct mail (MENTISCHAT_JOURNAL=1); needs the store.
-    let journal = match journal_config(|var| std::env::var(var).ok()) {
+    let journal = match mentischat::config::journal_config(|var| std::env::var(var).ok()) {
         Ok(config) => {
             if config.is_some() && !persist {
                 eprintln!(
@@ -309,14 +309,10 @@ async fn run_daemon() -> ExitCode {
         }
         other => other,
     };
-    let unsigned = match std::env::var("MENTISCHAT_UNSIGNED").as_deref() {
-        Err(_) | Ok("0") => false,
-        Ok("1") => true,
-        Ok(other) => {
-            eprintln!(
-                "mentischat: MENTISCHAT_UNSIGNED must be 0 or 1, not {:?}",
-                other.chars().take(32).collect::<String>()
-            );
+    let unsigned = match mentischat::config::unsigned_flag(|var| std::env::var(var).ok()) {
+        Ok(unsigned) => unsigned,
+        Err(e) => {
+            eprintln!("mentischat: {e}");
             return ExitCode::from(2);
         }
     };
@@ -766,41 +762,6 @@ async fn flush_journal_forever(bus: Arc<Bus>, every: Duration) {
         let flusher = bus.clone();
         let _ = tokio::task::spawn_blocking(move || flusher.flush_journal()).await;
     }
-}
-
-/// The journal settings from the environment: `None` unless
-/// `MENTISCHAT_JOURNAL=1`. `MENTISCHAT_JOURNAL_BATCH` (ops per commit),
-/// `MENTISCHAT_JOURNAL_FLUSH_MS` and `MENTISCHAT_JOURNAL_SYNC`
-/// (`off`, `normal`, `full`) override the defaults.
-fn journal_config(
-    get: impl Fn(&str) -> Option<String>,
-) -> Result<Option<mentischat::bus::JournalConfig>, String> {
-    use mentischat::bus::{JournalConfig, JournalSync};
-    if get("MENTISCHAT_JOURNAL").as_deref() != Some("1") {
-        return Ok(None);
-    }
-    let mut config = JournalConfig::default();
-    if let Some(raw) = get("MENTISCHAT_JOURNAL_BATCH") {
-        config.batch_max_ops = raw
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| {
-                format!("MENTISCHAT_JOURNAL_BATCH must be a positive number, got {raw:?}")
-            })?;
-    }
-    if let Some(raw) = get("MENTISCHAT_JOURNAL_FLUSH_MS") {
-        let ms = raw.parse::<u64>().map_err(|_| {
-            format!("MENTISCHAT_JOURNAL_FLUSH_MS must be a number of milliseconds, got {raw:?}")
-        })?;
-        config.flush_interval = Duration::from_millis(ms);
-    }
-    if let Some(raw) = get("MENTISCHAT_JOURNAL_SYNC") {
-        config.sync = raw
-            .parse::<JournalSync>()
-            .map_err(|e| format!("MENTISCHAT_JOURNAL_SYNC: {e}"))?;
-    }
-    Ok(Some(config))
 }
 
 /// The supervisor of the daemon's HTTP gateway; nothing in a build without

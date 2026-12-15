@@ -427,10 +427,32 @@ fn test_check_config_validates_what_a_restart_validates() {
         ("MENTISCHAT_LISTEN_PORT", "http", "MENTISCHAT_LISTEN_PORT"),
         ("MENTISCHAT_READ_TTL", "soon", "MENTISCHAT_READ_TTL"),
         ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:9483", "TLS"),
+        (
+            "MENTISCHAT_JOURNAL_SYNC",
+            "always",
+            "MENTISCHAT_JOURNAL_SYNC",
+        ),
+        ("MENTISCHAT_JOURNAL_BATCH", "0", "MENTISCHAT_JOURNAL_BATCH"),
+        (
+            "MENTISCHAT_JOURNAL_FLUSH_MS",
+            "fast",
+            "MENTISCHAT_JOURNAL_FLUSH_MS",
+        ),
+        ("MENTISCHAT_UNSIGNED", "maybe", "MENTISCHAT_UNSIGNED"),
     ] {
         let (code, _, err) = check(&[(name, value)]);
         assert_eq!(code, Some(2), "{name}: {err}");
         assert!(err.contains(want), "{name}: {err}");
+        // The daemon itself refuses the same value, the same way, before
+        // serving anything.
+        let mut cmd = command(dir.path());
+        let out = cmd.env(name, value).output().expect("runs");
+        assert_eq!(out.status.code(), Some(2), "{name}: startup agrees");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(want),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // It takes no argument, and starts nothing: the data directory stays empty.

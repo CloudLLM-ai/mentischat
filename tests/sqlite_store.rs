@@ -588,3 +588,69 @@ async fn store_errors_describe_themselves_and_name_their_source() {
     assert!(snap.to_string().starts_with("stored snapshot:"));
     assert!(snap.source().is_some());
 }
+
+/// A database file with the given schema version, left closed and
+/// checkpointed (one file, no WAL).
+fn db_with_version(path: &std::path::Path, version: i64) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    conn.execute_batch("CREATE TABLE marker(x INTEGER); INSERT INTO marker VALUES (7);")
+        .unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+/// A database from a newer release is refused with a clear message and left
+/// byte for byte unchanged (no pragma, no WAL file, no write).
+#[test]
+fn a_newer_schema_version_refuses_to_start_and_leaves_the_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STORE_FILE);
+    db_with_version(&path, 99);
+    let before = std::fs::read(&path).unwrap();
+    let err = Bus::new(dir.path())
+        .unwrap()
+        .with_store(&path)
+        .err()
+        .expect("refused");
+    let text = err.to_string();
+    assert!(
+        text.contains("newer mentischat") && text.contains("99"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before, "bytes unchanged");
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with("-wal") || n.ends_with("-shm")),
+        "no WAL files: {names:?}"
+    );
+}
+
+/// An older version and an unset one (0) open and migrate; the current one
+/// opens as it is. The stored version ends at the current schema's.
+#[test]
+fn older_zero_and_equal_schema_versions_open() {
+    for version in [0, 1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE);
+        db_with_version(&path, version);
+        Bus::new(dir.path())
+            .unwrap()
+            .with_store(&path)
+            .unwrap_or_else(|e| panic!("version {version}: {e}"));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let now: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(now, 2, "version {version} migrated");
+        let marker: i64 = conn
+            .query_row("SELECT x FROM marker", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marker, 7, "existing data kept");
+    }
+}

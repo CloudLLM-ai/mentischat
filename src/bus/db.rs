@@ -174,6 +174,15 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     /// Stored snapshot payload could not be parsed.
     Snapshot(snapshot::SnapshotError),
+    /// The database was written by a newer release (its `user_version` is
+    /// above what this build knows). It is left untouched: opening it could
+    /// rewrite tables this build does not understand.
+    SchemaTooNew {
+        /// The version stored in the file.
+        found: i64,
+        /// The newest version this build reads.
+        supported: i64,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -182,6 +191,12 @@ impl fmt::Display for StoreError {
             Self::Io(e) => write!(f, "store io: {e}"),
             Self::Sqlite(e) => write!(f, "sqlite store: {e}"),
             Self::Snapshot(e) => write!(f, "stored snapshot: {e}"),
+            Self::SchemaTooNew { found, supported } => write!(
+                f,
+                "the database was written by a newer mentischat (schema version {found}, \
+                 this build reads up to {supported}); it was left untouched. Run the newer \
+                 release, or move the file away to start fresh"
+            ),
         }
     }
 }
@@ -192,6 +207,7 @@ impl std::error::Error for StoreError {
             Self::Io(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Snapshot(e) => Some(e),
+            Self::SchemaTooNew { .. } => None,
         }
     }
 }
@@ -935,6 +951,9 @@ impl Store {
     /// database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Before anything can write: not a pragma, not the WAL, not even a
+        // permission change.
+        refuse_newer_schema(path)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -952,6 +971,15 @@ impl Store {
             .open(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let conn = Connection::open(path)?;
+        // A newer version can still be only in the WAL (not yet checkpointed
+        // into the header the first check read): ask SQLite, a read.
+        let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
         init_connection(&conn, true)?;
         restrict_sidecar_perms(path);
         Ok(Self {
@@ -1848,6 +1876,38 @@ impl Store {
             top_agents,
             recent_events,
         })
+    }
+}
+
+/// The `user_version` stored in the database header at `path` (bytes 60 to
+/// 64, big endian), read without opening SQLite so nothing is written, WAL
+/// files included. `None` when the file is absent, empty or not a SQLite
+/// database (SQLite will then create or reject it as before).
+fn stored_schema_version(path: &Path) -> Result<Option<i64>, StoreError> {
+    use std::io::Read;
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut header = [0u8; 100];
+    if file.read_exact(&mut header).is_err() || !header.starts_with(b"SQLite format 3\0") {
+        return Ok(None);
+    }
+    Ok(Some(i64::from(u32::from_be_bytes([
+        header[60], header[61], header[62], header[63],
+    ]))))
+}
+
+/// Fail [`StoreError::SchemaTooNew`] when the file at `path` was written by a
+/// newer schema version. An older or zero version passes (and migrates).
+fn refuse_newer_schema(path: &Path) -> Result<(), StoreError> {
+    match stored_schema_version(path)? {
+        Some(found) if found > SCHEMA_VERSION => Err(StoreError::SchemaTooNew {
+            found,
+            supported: SCHEMA_VERSION,
+        }),
+        _ => Ok(()),
     }
 }
 

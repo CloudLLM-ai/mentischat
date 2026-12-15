@@ -14,11 +14,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     if let Ok(frame) = serde_json::from_str::<Value>(text) {
-        let listed = frame.get("type").and_then(Value::as_str) == Some("hello")
-            && frame
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .map(|caps| caps.iter().any(|c| c.as_str() == Some(CAP_ACK_RECEIPTS)));
+        // `None` unless the frame is a `hello` with a `capabilities` array.
+        let listed = (frame.get("type").and_then(Value::as_str) == Some("hello"))
+            .then(|| frame.get("capabilities").and_then(Value::as_array))
+            .flatten()
+            .map(|caps| caps.iter().any(|c| c.as_str() == Some(CAP_ACK_RECEIPTS)));
         match (ack_receipts_in(&frame), listed) {
             (None, None) => {}
             (Some(AckReceipts::Supported), Some(true)) => {}

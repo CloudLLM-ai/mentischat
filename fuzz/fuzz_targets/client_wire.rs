@@ -77,12 +77,20 @@ fuzz_target!(|data: &[u8]| {
             assert!(valid(&agent) && valid_harness(&harness));
             assert!(loopback_if_local(&endpoint));
         }
-        Ok(Command::Stream {
-            agent,
-            harness,
-            endpoint,
-            ..
-        }) => {
+        Ok(
+            Command::Stream {
+                agent,
+                harness,
+                endpoint,
+                ..
+            }
+            | Command::Listen {
+                agent,
+                harness,
+                endpoint,
+                ..
+            },
+        ) => {
             assert!(valid(&agent) && valid_harness(&harness));
             assert!(loopback_if_local(&endpoint));
         }

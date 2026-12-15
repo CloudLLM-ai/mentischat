@@ -102,9 +102,11 @@ async fn world() -> World {
             async move {
                 if req.uri().path() != "/ws" {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let armed = arm
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok();
+                    let n = arm.load(Ordering::SeqCst);
+                    let armed = n > 0
+                        && arm
+                            .compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok();
                     if armed {
                         hit.fetch_add(1, Ordering::SeqCst);
                         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();

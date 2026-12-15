@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -640,12 +641,15 @@ async fn dropping_a_listen_future_keeps_the_pull_in_flight() {
         let token = CancelToken::new();
         let fut = l.listen(Duration::from_secs(30), &token);
         tokio::pin!(fut);
-        // A zero timeout polls the future once before it looks at the clock.
-        let polled = tokio::time::timeout(Duration::ZERO, fut.as_mut()).await;
-        assert!(polled.is_err(), "still waiting on the pull");
+        // Exactly one poll. A zero `timeout` is not that: the timer rounds up
+        // to a millisecond, and a quick pull could finish inside it.
+        let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "still waiting on the pull");
     }
     let out = listen(&mut l, Duration::from_secs(30)).await;
     assert_eq!(bodies(&out), ["in flight"]);
+    let pulls = l.stats().snapshot().pulls;
+    assert_eq!(pulls, 1, "the second listen collected the first one's pull");
 }
 
 /// A page is at most `limit` messages, `remaining` counts what is still

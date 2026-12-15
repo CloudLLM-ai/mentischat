@@ -95,6 +95,31 @@ async fn ping_pong_to_100_over_parked_pulls() {
     );
 }
 
+/// A player that leaves the roster the moment its game ends, as the benchmark's
+/// processes do, must not take its last number with it: `play` returns only
+/// once that number is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_that_leaves_at_once_still_delivers_its_last_number() {
+    for to in [9, 10] {
+        let (addr, _dir) = daemon().await;
+        let pong = Player::join(&addr, "pong", "ping", Mode::Ws).await.unwrap();
+        let ping = Player::join(&addr, "ping", "pong", Mode::Ws).await.unwrap();
+        let play = |p: Player, me: &'static str, opens: bool| {
+            let addr = addr.clone();
+            async move {
+                let hops = p.play(opens, to).await.unwrap();
+                Player::leave(&addr, me).await;
+                hops.len()
+            }
+        };
+        let both = async { tokio::join!(play(ping, "ping", true), play(pong, "pong", false)) };
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the last number arrives");
+        assert_eq!(a + b, to as usize);
+    }
+}
+
 /// The wake-up socket paces itself, per socket: every number waits at least
 /// `SETTLE` (the burst window) before its frame, and one player's frames are
 /// never closer together than `COOLDOWN`. Because the cooldown is per socket,

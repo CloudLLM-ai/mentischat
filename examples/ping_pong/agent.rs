@@ -292,6 +292,8 @@ pub struct Player {
     /// The connection sends go out on (`Notify` and `Poll`); `Ws` sends on
     /// its stream.
     out: Option<Conn>,
+    /// The last number this player sent.
+    last_sent: Option<u32>,
 }
 
 impl Player {
@@ -328,11 +330,13 @@ impl Player {
             mode,
             inbox,
             out,
+            last_sent: None,
         })
     }
 
     async fn send(&mut self, n: u32) -> Result<(), PlayError> {
         let body = format!("{n} {}", now_us());
+        self.last_sent = Some(n);
         match (&mut self.inbox, &mut self.out) {
             (Inbox::Ws(ws), _) => {
                 let frame = json!({"type": "send", "ref": n, "to": self.peer, "body": body});
@@ -408,7 +412,27 @@ impl Player {
                 expect = n + 2;
             }
         }
+        self.confirm_last_send(to).await?;
         Ok(hops)
+    }
+
+    /// Wait for the receipt of the number `to` when this player sent it on
+    /// its stream. A `/ws` send is accepted only once its receipt is back:
+    /// leaving the roster before that can overtake the frame, the daemon then
+    /// refuses it, and the peer waits for a number that never comes.
+    async fn confirm_last_send(&mut self, to: u32) -> Result<(), PlayError> {
+        let (Inbox::Ws(ws), Some(sent)) = (&mut self.inbox, self.last_sent) else {
+            return Ok(()); // an HTTP send was confirmed by its response
+        };
+        while sent == to {
+            let frame = next_frame(ws).await?;
+            match frame["type"].as_str() {
+                Some("receipt") if frame["ref"] == to => break,
+                Some("error") => return Err(PlayError::Daemon(frame.to_string())),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Leave the roster (best effort; a keyless name needs no proof).

@@ -288,7 +288,8 @@ const state = {
   env: null,
   envOpen: false,
   envDrafts: {},
-  drafts: {},
+  drafts: Object.create(null),
+  sending: new Set(),
 };
 let renderSeq = 0;
 
@@ -630,7 +631,11 @@ async function roomOp(op, agent, extra, inRoom) {
   const room = inRoom || state.room;
   try {
     await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
-    if (op !== 'send') toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
+    if (op === 'send') {
+      const key = lower(room);
+      if (state.drafts[key] === extra.text) delete state.drafts[key];
+      if (lower(state.room || '') === key && $('chat-text')?.value === extra.text) $('chat-text').value = '';
+    } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
     await refreshOverview(true);
     loadChat(false);
   } catch (e) { toast(e.message, false); }
@@ -672,11 +677,15 @@ function drawChat(r, st) {
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       const value = text.value;
-      if (!value.trim()) return;
-      text.value = '';
-      state.drafts[lower(r.room)] = '';
-      await roomOp('send', null, { text: value });
-      text.focus();
+      const key = lower(r.room);
+      if (!value.trim() || state.sending.has(key)) return;
+      state.sending.add(key);
+      try {
+        await roomOp('send', null, { text: value }, r.room);
+      } finally {
+        state.sending.delete(key);
+        if (state.view === 'rooms' && lower(state.room || '') === key) $('chat-text')?.focus();
+      }
     });
   }
 }

@@ -788,3 +788,53 @@ async fn a_shutdown_cancelled_midway_still_ends_the_supervisor_and_its_gateway()
     assert!(scope.is_closed());
     drop(stuck);
 }
+
+/// How many times the log says the gateway is not serving and will retry.
+fn warnings(logs: &mentischat::tui::LogBuffer) -> usize {
+    logs.lines()
+        .iter()
+        .filter(|l| l.contains("the gateway is not serving; it will retry"))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_binds_and_ends_at_once_logs_one_warning() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (supervisor, attempts) = supervise_with(&link, move |_| {
+        Ok(launched(
+            Task::EndsAfter(Duration::from_secs(1)),
+            dropped.clone(),
+        ))
+    });
+    // Many retries: each binds, serves for a second and ends.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(attempts.load(Ordering::SeqCst) >= 6);
+    assert_eq!(warnings(&logs), 1, "{:?}", logs.lines());
+    supervisor.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_a_healthy_run_is_logged_again() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (supervisor, attempts) = supervise_with(&link, move |n| match n {
+        // The first attempt cannot bind: the first warning.
+        0 => Err(refused()),
+        // The second serves for longer than the healthy interval, then ends.
+        1 => Ok(launched(
+            Task::EndsAfter(HEALTHY_AFTER + Duration::from_secs(1)),
+            dropped.clone(),
+        )),
+        // The rest cannot bind.
+        _ => Err(refused()),
+    });
+    tokio::time::sleep(HEALTHY_AFTER + Duration::from_secs(120)).await;
+    assert!(attempts.load(Ordering::SeqCst) >= 4);
+    // One for the first failure, one for the end of the healthy run, and none
+    // for the repeats between and after.
+    assert_eq!(warnings(&logs), 2, "{:?}", logs.lines());
+    supervisor.shutdown().await;
+}

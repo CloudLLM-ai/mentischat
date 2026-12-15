@@ -229,7 +229,8 @@ where
 {
     let mut wanted = link.watch_wanted();
     let mut backoff = Backoff::new();
-    // Whether the last attempt failed and the failure was logged.
+    // Whether a failure was logged and the gateway has not served for
+    // [`HEALTHY_AFTER`], or been switched, since.
     let mut failing = false;
     loop {
         if !*wanted.borrow_and_update() {
@@ -270,7 +271,6 @@ where
                     continue;
                 }
                 let started = Instant::now();
-                failing = false;
                 announce(
                     &link,
                     GatewayState::Serving {
@@ -280,11 +280,16 @@ where
                 match serve_until(&mut wanted, launched).await {
                     Served::Switched => {
                         backoff.reset();
+                        failing = false;
                         continue;
                     }
                     Served::Ended(reason, detail) => {
+                        // Only a run that served for a healthy while counts as
+                        // recovered; one that bound and ended at once is the
+                        // same failure over again.
                         if started.elapsed() >= HEALTHY_AFTER {
                             backoff.reset();
+                            failing = false;
                         }
                         (reason, detail)
                     }

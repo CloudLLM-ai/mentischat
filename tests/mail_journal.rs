@@ -730,3 +730,34 @@ async fn mail_pruned_from_memory_is_deleted_from_the_journal() {
         bus.journal_rows().unwrap()
     );
 }
+
+/// A commit that keeps failing cannot pin an unbounded amount of message body
+/// in the queue: past `max_pending_bytes` the queue is dropped, and once the
+/// store recovers the journal is rewritten from live memory.
+#[tokio::test]
+async fn the_pending_queue_is_bounded_in_bytes_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let config = JournalConfig {
+        batch_max_ops: 10_000,
+        max_pending_ops: 10_000,
+        max_pending_bytes: 150_000,
+        ..JournalConfig::default()
+    };
+    let bus = open_with(dir.path(), &now, config);
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.inject_store_fault(Some(StoreFault::Write));
+    for _ in 0..10 {
+        bus.send(&name("Ann"), &name("Bob"), "x".repeat(50_000))
+            .await
+            .unwrap();
+        // Two 50 KB bodies fit; the third overflows and empties the queue.
+        assert!(bus.journal_stats().unwrap().pending_ops <= 2);
+    }
+    assert!(bus.journal_stats().unwrap().dropped_ops > 0);
+    bus.inject_store_fault(None);
+    bus.flush_journal().unwrap();
+    assert_eq!(bus.journal_stats().unwrap().resyncs, 1);
+    assert_eq!(bus.journal_rows().unwrap(), 10);
+}

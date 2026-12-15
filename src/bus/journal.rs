@@ -34,8 +34,9 @@
 //!   Unread mail is never compacted.
 //! * **Failure.** A failed commit keeps its ops queued (in order) and marks
 //!   persistence health degraded ([`PersistenceHealth`](super::PersistenceHealth));
-//!   the next flush retries. Past [`JournalConfig::max_pending_ops`] new ops
-//!   are dropped and counted instead of growing without bound, and the next
+//!   the next flush retries. Past [`JournalConfig::max_pending_ops`] or
+//!   [`JournalConfig::max_pending_bytes`] ops are dropped (and, for bytes, the
+//!   queue's messages released) and counted instead of growing without bound, and the next
 //!   successful flush rewrites the journal from live memory.
 //!
 //! Bodies are stored exactly as sent. An end-to-end encrypted or signed
@@ -47,7 +48,7 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -139,6 +140,12 @@ pub struct JournalConfig {
     /// Queue cap. Past it, ops are dropped and counted, and the journal is
     /// rewritten from live memory by the next successful flush.
     pub max_pending_ops: usize,
+    /// Queue cap in bytes of message body (plus a fixed per-op overhead):
+    /// each queued op holds its message alive, so a commit that keeps
+    /// failing must not pin `max_pending_ops` bodies of 64 KiB. Past it the
+    /// whole queue is dropped (releasing the messages), counted, and the
+    /// next successful flush rewrites the journal from live memory.
+    pub max_pending_bytes: usize,
 }
 
 impl Default for JournalConfig {
@@ -148,6 +155,7 @@ impl Default for JournalConfig {
             flush_interval: Duration::from_millis(50),
             sync: JournalSync::Normal,
             max_pending_ops: 65_536,
+            max_pending_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -207,10 +215,24 @@ pub(super) enum Op {
     Compact(u64),
 }
 
+impl Op {
+    /// What the op pins in memory: the message body for an upsert, plus a
+    /// fixed overhead for the op itself.
+    fn cost(&self) -> usize {
+        const OP_OVERHEAD: usize = 256;
+        match self {
+            Self::Upsert(m) => OP_OVERHEAD + m.body.len(),
+            _ => OP_OVERHEAD,
+        }
+    }
+}
+
 /// The queue and counters behind [`JournalStats`].
 pub(super) struct Journal {
     pub config: JournalConfig,
     pending: Mutex<Vec<Op>>,
+    /// Bytes held by the ops in `pending`; changed only under its lock.
+    pending_bytes: AtomicUsize,
     /// Serializes flushes so a failed batch goes back in front of newer ops
     /// without another flusher committing past it.
     pub flush_gate: Mutex<()>,
@@ -233,6 +255,7 @@ impl Journal {
         Self {
             config,
             pending: Mutex::new(Vec::new()),
+            pending_bytes: AtomicUsize::new(0),
             flush_gate: Mutex::new(()),
             resync: AtomicBool::new(false),
             committed_ops: AtomicU64::new(0),
@@ -250,10 +273,21 @@ impl Journal {
     pub(super) fn push(&self, ops: impl IntoIterator<Item = Op>) -> bool {
         let mut pending = self.pending.lock();
         for op in ops {
-            if pending.len() >= self.config.max_pending_ops {
+            let cost = op.cost();
+            let held = self.pending_bytes.load(Relaxed);
+            if held.saturating_add(cost) > self.config.max_pending_bytes {
+                // Too much body held: release every queued message and let
+                // the resync rewrite the journal from live memory.
+                self.dropped_ops
+                    .fetch_add(pending.len() as u64 + 1, Relaxed);
+                pending.clear();
+                self.pending_bytes.store(0, Relaxed);
+                self.resync.store(true, Relaxed);
+            } else if pending.len() >= self.config.max_pending_ops {
                 self.dropped_ops.fetch_add(1, Relaxed);
                 self.resync.store(true, Relaxed);
             } else {
+                self.pending_bytes.fetch_add(cost, Relaxed);
                 pending.push(op);
             }
         }
@@ -264,19 +298,33 @@ impl Journal {
     pub(super) fn take_batch(&self) -> Vec<Op> {
         let mut pending = self.pending.lock();
         let n = pending.len().min(self.config.batch_max_ops);
-        pending.drain(..n).collect()
+        let batch: Vec<Op> = pending.drain(..n).collect();
+        self.release(&batch);
+        batch
     }
 
     /// Put a batch that failed to commit back in front, in order.
     pub(super) fn requeue(&self, mut batch: Vec<Op>) {
         let mut pending = self.pending.lock();
+        self.pending_bytes
+            .fetch_add(batch.iter().map(Op::cost).sum(), Relaxed);
         batch.append(&mut pending);
         *pending = batch;
     }
 
     /// Forget everything queued: the journal is about to be rewritten whole.
     pub(super) fn discard_pending(&self) {
-        self.pending.lock().clear();
+        let mut pending = self.pending.lock();
+        pending.clear();
+        self.pending_bytes.store(0, Relaxed);
+    }
+
+    /// Lower the byte count by what `batch` held. Call with the queue lock.
+    fn release(&self, batch: &[Op]) {
+        let freed: usize = batch.iter().map(Op::cost).sum();
+        let _ = self
+            .pending_bytes
+            .fetch_update(Relaxed, Relaxed, |b| Some(b.saturating_sub(freed)));
     }
 
     pub(super) fn owes_resync(&self) -> bool {

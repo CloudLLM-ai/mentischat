@@ -602,7 +602,29 @@ fn reply_body(reply: Value) -> Result<Value, ClientError> {
     Ok(out)
 }
 
-fn msg_id(msg: &Value) -> Option<u64> {
+/// The id to acknowledge for a pushed batch holding `ids`, when the messages
+/// in `held` could not be handed over yet: the highest id below every held id,
+/// or `None` when nothing can be acknowledged.
+///
+/// A stream ack is cumulative (`upTo` reads every leased id up to it), so
+/// acknowledging past a held message would drop it. Messages above a held one
+/// stay leased and come back, with the held one, when the stream is replaced.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::stream::contiguous_ack;
+///
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[]), Some(5));
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[4]), Some(3));
+/// assert_eq!(contiguous_ack(&[3, 4, 5], &[3]), None);
+/// ```
+pub fn contiguous_ack(ids: &[u64], held: &[u64]) -> Option<u64> {
+    let ceiling = held.iter().copied().min().unwrap_or(u64::MAX);
+    ids.iter().copied().filter(|id| *id < ceiling).max()
+}
+
+pub(crate) fn msg_id(msg: &Value) -> Option<u64> {
     msg.get("id")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
@@ -718,27 +740,62 @@ pub(crate) struct StreamKeyCache {
     rooms: HashMap<String, (Instant, HashMap<String, String>)>,
 }
 
+/// What asking the daemon for a sender's key came back with. Only the first
+/// two are answers about the sender: [`Unavailable`](Self::Unavailable) says
+/// nothing about the signature, so it must not become `verified: false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyLookup {
+    /// The key the daemon binds (or the room pins) for the sender, hex.
+    Found(String),
+    /// The daemon answered and has no such key: the sender is unknown to it.
+    Unbound,
+    /// The daemon could not be asked (transport failure, 5xx): try again.
+    Unavailable,
+}
+
+impl KeyLookup {
+    fn matches(&self, key_hex: &str) -> bool {
+        matches!(self, Self::Found(k) if k == key_hex)
+    }
+}
+
+/// One pushed batch after verification: what can be handed over, what has to
+/// wait, and how many items were not messages at all.
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    /// Unwrapped messages, each with `verified` set, in push order.
+    pub ready: Vec<Value>,
+    /// Ids of messages whose verification could not be decided yet.
+    pub held: Vec<u64>,
+    /// Items that were not an object with an id: dropped, not acknowledged
+    /// individually (they carry no id) and not allowed to hide their
+    /// neighbours.
+    pub malformed: usize,
+}
+
 impl StreamKeyCache {
-    async fn bound(&mut self, client: &Client, agent: &str, refresh: bool) -> Option<String> {
+    async fn bound(&mut self, client: &Client, agent: &str, refresh: bool) -> KeyLookup {
         let folded = agent.to_ascii_lowercase();
         let now = Instant::now();
         if !refresh {
             if let Some((fetched, found)) = self.bound.get(&folded) {
                 if now.saturating_duration_since(*fetched) < KEY_CACHE_TTL {
-                    return found.clone();
+                    return found.clone().map_or(KeyLookup::Unbound, KeyLookup::Found);
                 }
             }
         }
-        let found = client
-            .whois(agent)
-            .await
-            .ok()
-            .and_then(|v| v["publicKey"].as_str().map(str::to_string));
+        let found = match client.whois(agent).await {
+            Ok(v) => v["publicKey"].as_str().map(str::to_string),
+            // The daemon answered: this sender has no key. Anything else
+            // (it could not be reached) is not an answer and is not cached.
+            Err(ClientError::Daemon { status, .. }) if status < 500 => None,
+            Err(_) => return KeyLookup::Unavailable,
+        };
         if self.bound.len() >= MAX_CACHED_KEYS && !self.bound.contains_key(&folded) {
             self.bound.clear();
         }
         self.bound.insert(folded, (now, found.clone()));
-        found
+        found.map_or(KeyLookup::Unbound, KeyLookup::Found)
     }
 
     async fn pinned(
@@ -747,7 +804,7 @@ impl StreamKeyCache {
         room: &str,
         agent: &str,
         refresh: bool,
-    ) -> Option<String> {
+    ) -> KeyLookup {
         let folded_room = room.to_ascii_lowercase();
         let folded_agent = agent.to_ascii_lowercase();
         let now = Instant::now();
@@ -756,7 +813,15 @@ impl StreamKeyCache {
                 now.saturating_duration_since(*fetched) < KEY_CACHE_TTL
             });
         if !fresh {
-            if let Ok(info) = client.room(room).await {
+            let info = match client.room(room).await {
+                Ok(info) => Some(info),
+                // The room cannot be read (the sender left it, say): the
+                // bound key answers instead. A daemon that cannot be reached
+                // answers nothing.
+                Err(ClientError::Daemon { status, .. }) if status < 500 => None,
+                Err(_) => return KeyLookup::Unavailable,
+            };
+            if let Some(info) = info {
                 let mut pins = HashMap::new();
                 if let Some(members) = info["members"].as_array() {
                     for m in members {
@@ -776,25 +841,31 @@ impl StreamKeyCache {
             .get(&folded_room)
             .and_then(|(_, pins)| pins.get(&folded_agent))
         {
-            return Some(key.clone());
+            return KeyLookup::Found(key.clone());
         }
         self.bound(client, agent, refresh).await
     }
 
-    /// Unwrap and verify a batch of signed messages, refreshing cached keys on
-    /// mismatch (e.g. after a key rotation or newly joined member).
-    pub(crate) async fn unwrap_signed(
-        &mut self,
-        client: &Client,
-        messages: Vec<Value>,
-    ) -> Vec<Value> {
-        let mut out = Vec::with_capacity(messages.len());
+    /// Unwrap and verify a pushed batch, refreshing cached keys on mismatch
+    /// (e.g. after a key rotation or newly joined member).
+    ///
+    /// A message whose signature or key is wrong comes back `verified: false`,
+    /// as a fact about it. One whose key could not be looked up is *held*, not
+    /// marked: the lookup failing says nothing about the sender. An item that
+    /// is not an object with an id is counted as malformed and skipped; it
+    /// never stops the items around it.
+    pub(crate) async fn stage(&mut self, client: &Client, messages: Vec<Value>) -> Staged {
+        let mut staged = Staged::default();
         for mut message in messages {
+            let Some(id) = message.is_object().then(|| msg_id(&message)).flatten() else {
+                staged.malformed += 1;
+                continue;
+            };
             let body = message["body"].as_str().unwrap_or_default().to_string();
             let from = message["from"].as_str().unwrap_or_default().to_string();
             let Ok(env) = Envelope::parse(&body) else {
                 message["verified"] = json!(false);
-                out.push(message);
+                staged.ready.push(message);
                 continue;
             };
             let env_hex = env.key.to_hex();
@@ -802,7 +873,7 @@ impl StreamKeyCache {
                 Some(room) => {
                     let ok = env.verify(room, &from).is_ok();
                     let mut exp = self.pinned(client, room, &from, false).await;
-                    if ok && exp.as_deref() != Some(env_hex.as_str()) {
+                    if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.pinned(client, room, &from, true).await;
                     }
                     (ok, exp)
@@ -811,18 +882,54 @@ impl StreamKeyCache {
                     let to = message["to"].as_str().unwrap_or_default();
                     let ok = env.verify_direct(&from, to).is_ok();
                     let mut exp = self.bound(client, &from, false).await;
-                    if ok && exp.as_deref() != Some(env_hex.as_str()) {
+                    if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.bound(client, &from, true).await;
                     }
                     (ok, exp)
                 }
             };
-            let verified = signed && expected.as_deref() == Some(env_hex.as_str());
+            // A bad signature is bad whatever the daemon says about the key.
+            if signed && expected == KeyLookup::Unavailable {
+                staged.held.push(id);
+                continue;
+            }
             message["body"] = json!(env.body);
-            message["verified"] = json!(verified);
-            out.push(message);
+            message["verified"] = json!(signed && expected.matches(&env_hex));
+            staged.ready.push(message);
         }
-        out
+        staged
+    }
+}
+
+/// Ids handed over but not yet acknowledged, so a copy the daemon sends again
+/// (an ack it never heard, a stream replaced meanwhile) is not handed over a
+/// second time. Bounded by [`MAX_SEEN_IDS`], above the daemon's in-flight
+/// window.
+#[derive(Debug, Default)]
+pub(crate) struct SeenIds {
+    ids: std::collections::BTreeSet<u64>,
+}
+
+/// Most unacknowledged ids remembered; past it the lowest are forgotten.
+const MAX_SEEN_IDS: usize = 4096;
+
+impl SeenIds {
+    /// True if `id` was handed over already and not acknowledged since.
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Remember `id` as handed over.
+    pub(crate) fn insert(&mut self, id: u64) {
+        self.ids.insert(id);
+        if self.ids.len() > MAX_SEEN_IDS {
+            self.ids.pop_first();
+        }
+    }
+
+    /// Forget every id up to `up_to`: the daemon will not send those again.
+    pub(crate) fn acknowledged(&mut self, up_to: u64) {
+        self.ids = self.ids.split_off(&up_to.saturating_add(1));
     }
 }
 
@@ -873,25 +980,36 @@ pub async fn run_stdio(
             ev = stream.next_event() => {
                 match ev {
                     Some(StreamEvent::Messages(raw)) => {
-                        let max_id = raw.iter().filter_map(msg_id).max();
+                        let ids: Vec<u64> = raw.iter().filter_map(msg_id).collect();
                         let secure = client.secure_rooms();
                         let mut plain = Vec::with_capacity(raw.len());
-                        let mut touched_secure = Vec::new();
+                        // Secure rooms touched, with the ids of their wake-up stubs.
+                        let mut touched_secure: Vec<(String, Vec<u64>)> = Vec::new();
                         for msg in raw {
                             if let Some(r) = msg["room"].as_str() {
                                 let folded = r.to_ascii_lowercase();
                                 if secure.contains(&folded) {
-                                    if !touched_secure.contains(&folded) {
-                                        touched_secure.push(folded);
+                                    let id = msg_id(&msg);
+                                    match touched_secure.iter_mut().find(|(r, _)| *r == folded) {
+                                        Some((_, stubs)) => stubs.extend(id),
+                                        None => touched_secure.push((folded, id.into_iter().collect())),
                                     }
                                     continue;
                                 }
                             }
                             plain.push(msg);
                         }
-                        let mut decoded = keys.unwrap_signed(&client, plain).await;
-                        let mut secure_failed = false;
-                        for room in touched_secure {
+                        let staged = keys.stage(&client, plain).await;
+                        let mut held = staged.held;
+                        let mut decoded = staged.ready;
+                        if staged.malformed > 0 {
+                            write_ndjson(
+                                &mut output,
+                                &json!({ "type": "warning", "message": format!("{} malformed item(s) skipped", staged.malformed) }),
+                            )
+                            .await?;
+                        }
+                        for (room, stubs) in touched_secure {
                             match client.sync(&room).await {
                                 Ok(_) => {
                                     let _ = client.maybe_self_update(&room, &policy).await;
@@ -910,7 +1028,7 @@ pub async fn run_stdio(
                                     }
                                 }
                                 Err(e) => {
-                                    secure_failed = true;
+                                    held.extend(stubs);
                                     write_ndjson(
                                         &mut output,
                                         &json!({
@@ -930,10 +1048,29 @@ pub async fn run_stdio(
                             }
                             write_ndjson(&mut output, &msg).await?;
                         }
-                        if !secure_failed {
-                            if let Some(up_to) = max_id {
-                                let _ = stream.ack(up_to);
-                            }
+                        // Acknowledged only now that the output is written, and only up
+                        // to the first message that could not be handled: a cumulative
+                        // ack past it would drop it.
+                        let ack_error = match contiguous_ack(&ids, &held) {
+                            Some(up_to) => stream.ack_confirmed(up_to).await.err(),
+                            None => None,
+                        };
+                        if let Some(e) = ack_error {
+                            write_ndjson(
+                                &mut output,
+                                &json!({ "type": "warning", "error": "ack_failed", "message": e.to_string() }),
+                            )
+                            .await?;
+                        }
+                        if !held.is_empty() {
+                            // The held mail returns with the next stream; say so and
+                            // end this one rather than leave it leased and silent.
+                            let message = format!(
+                                "{} message(s) held: sender keys could not be checked; reconnect to receive them",
+                                held.len()
+                            );
+                            write_ndjson(&mut output, &json!({ "type": "warning", "error": "held", "message": message })).await?;
+                            return Err(ClientError::Transport(message));
                         }
                     }
                     Some(StreamEvent::Skipped(count)) => {

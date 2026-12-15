@@ -183,6 +183,11 @@ pub struct Bus {
     /// The opt-in durable mail journal, see [`journal`]; `None` unless
     /// [`with_journal`](Self::with_journal) enabled it.
     journal: Option<journal::Journal>,
+    /// Held shared by a direct send from before it checks `closed` until its
+    /// message is filed and journaled; [`close`](Self::close) takes it
+    /// exclusively after setting `closed`, so every send that was accepted is
+    /// in the snapshot and journal close writes, and no later one is.
+    send_gate: parking_lot::RwLock<()>,
     /// Whether the state came from a clean-shutdown snapshot (SQLite or
     /// legacy file), which is then the authority for mail over the journal.
     restored_from_snapshot: bool,
@@ -232,6 +237,7 @@ impl Bus {
             telemetry: db::Telemetry::default(),
             persist_health: health::PersistTracker::default(),
             journal: None,
+            send_gate: parking_lot::RwLock::new(()),
             restored_from_snapshot: false,
         })
     }
@@ -1056,6 +1062,7 @@ impl Bus {
         body: String,
     ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
+        let _gate = self.send_gate.read();
         let state = self.open()?;
         if state.require_signatures {
             return Err(MailErr::UnsignedSend { to: to.to_string() });
@@ -1096,6 +1103,7 @@ impl Bus {
         signature: &crate::signed::Signature,
     ) -> Result<SendReceipt, MailErr> {
         validate_body(&body)?;
+        let _gate = self.send_gate.read();
         let (state, sender) = self.active(from)?;
         let key = sender
             .inner
@@ -1716,6 +1724,9 @@ impl Bus {
     /// `{data_dir}/snapshot.json`.
     pub async fn close(&self) {
         self.state.closed.store(true, Ordering::Relaxed);
+        // Wait for the sends that passed their `closed` check; later ones
+        // see it set. The guard is dropped at once: nothing new can start.
+        drop(self.send_gate.write());
         self.state.wake_all();
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.

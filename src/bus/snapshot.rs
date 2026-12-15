@@ -1015,6 +1015,7 @@ impl Bus {
             telemetry: super::db::Telemetry::default(),
             persist_health: super::health::PersistTracker::default(),
             journal: None,
+            send_gate: parking_lot::RwLock::new(()),
             restored_from_snapshot: false,
             legacy_snapshot: false,
         })

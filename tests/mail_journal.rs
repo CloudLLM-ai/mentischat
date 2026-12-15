@@ -832,3 +832,47 @@ async fn a_failed_commit_fails_the_send_under_full_sync_only() {
         .await
         .unwrap();
 }
+
+/// Every send that returned `Ok` while the bus was closing is in what close
+/// wrote: a send that passed its `closed` check cannot enqueue its mail after
+/// close's final flush and snapshot. Senders race `close` over many rounds;
+/// after a restart the recipient holds exactly the accepted bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_accepted_send_survives_a_concurrent_close() {
+    for round in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let now = clock();
+        let bus = Arc::new(open(dir.path(), &now));
+        bus.register(&name("Ann")).await.unwrap();
+        bus.register(&name("Bob")).await.unwrap();
+        let senders: Vec<_> = (0..3)
+            .map(|t| {
+                let bus = bus.clone();
+                tokio::spawn(async move {
+                    let mut accepted = Vec::new();
+                    for i in 0.. {
+                        let body = format!("{t}-{i}");
+                        match bus.send(&name("Ann"), &name("Bob"), body.clone()).await {
+                            Ok(_) => accepted.push(body),
+                            Err(_) => return accepted,
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    unreachable!()
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        bus.close().await;
+        let mut accepted = Vec::new();
+        for s in senders {
+            accepted.extend(s.await.unwrap());
+        }
+        drop(bus);
+        let bus = open(dir.path(), &now);
+        let mut held = bodies(&bus, "Bob").await;
+        held.sort();
+        accepted.sort();
+        assert_eq!(held, accepted, "round {round}");
+    }
+}

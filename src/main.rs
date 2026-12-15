@@ -158,6 +158,14 @@ async fn run_daemon() -> ExitCode {
     // Rooms, mail and stats persist in SQLite (`mentischat.db`) by default;
     // set MENTISCHAT_PERSIST=0 to run ephemerally and wipe on start/stop.
     let persist = std::env::var("MENTISCHAT_PERSIST").as_deref() != Ok("0");
+    // Opt-in durable direct mail (MENTISCHAT_JOURNAL=1); needs the store.
+    let journal = match journal_config(|var| std::env::var(var).ok()) {
+        Ok(config) => config.filter(|_| persist),
+        Err(e) => {
+            eprintln!("mentischat: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let data_dir = match std::env::var("MENTISCHAT_DIR") {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -276,7 +284,10 @@ async fn run_daemon() -> ExitCode {
     // an in-memory database.
     let store_path = data_dir.join(mentischat::bus::STORE_FILE);
     let attached = if persist {
-        bus.with_store(&store_path)
+        bus.with_store(&store_path).and_then(|bus| match journal {
+            Some(config) => bus.with_journal(config),
+            None => Ok(bus),
+        })
     } else {
         mentischat::bus::remove_store_files(&store_path)
             .map_err(mentischat::bus::StoreError::Io)
@@ -314,6 +325,9 @@ async fn run_daemon() -> ExitCode {
     runtime_config.attach_bus(bus.clone());
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
     let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
+    let journal_flusher = bus
+        .journal_flush_interval()
+        .map(|every| tokio::spawn(flush_journal_forever(bus.clone(), every)));
 
     let quit = Arc::new(Notify::new());
     runtime_config.attach_daemon(quit.clone(), bound_addr);
@@ -456,6 +470,9 @@ async fn run_daemon() -> ExitCode {
     .await;
     sweeper.abort();
     stats_flusher.abort();
+    if let Some(flusher) = &journal_flusher {
+        flusher.abort();
+    }
     if let Some(task) = remote_server {
         task.abort();
         let _ = task.await;
@@ -600,6 +617,56 @@ async fn flush_stats_forever(bus: Arc<Bus>) {
         }
         bus.flush_stats();
     }
+}
+
+/// Commit queued mail-journal ops every `every` while the daemon runs: the
+/// window of mail a crash can lose under `normal` and `off` sync.
+async fn flush_journal_forever(bus: Arc<Bus>, every: Duration) {
+    let mut tick = tokio::time::interval(every.max(Duration::from_millis(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if bus.is_closed() {
+            return;
+        }
+        // A failure is logged and counted by the bus and retried next tick.
+        let _ = bus.flush_journal();
+    }
+}
+
+/// The journal settings from the environment: `None` unless
+/// `MENTISCHAT_JOURNAL=1`. `MENTISCHAT_JOURNAL_BATCH` (ops per commit),
+/// `MENTISCHAT_JOURNAL_FLUSH_MS` and `MENTISCHAT_JOURNAL_SYNC`
+/// (`off`, `normal`, `full`) override the defaults.
+fn journal_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<mentischat::bus::JournalConfig>, String> {
+    use mentischat::bus::{JournalConfig, JournalSync};
+    if get("MENTISCHAT_JOURNAL").as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let mut config = JournalConfig::default();
+    if let Some(raw) = get("MENTISCHAT_JOURNAL_BATCH") {
+        config.batch_max_ops = raw
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                format!("MENTISCHAT_JOURNAL_BATCH must be a positive number, got {raw:?}")
+            })?;
+    }
+    if let Some(raw) = get("MENTISCHAT_JOURNAL_FLUSH_MS") {
+        let ms = raw.parse::<u64>().map_err(|_| {
+            format!("MENTISCHAT_JOURNAL_FLUSH_MS must be a number of milliseconds, got {raw:?}")
+        })?;
+        config.flush_interval = Duration::from_millis(ms);
+    }
+    if let Some(raw) = get("MENTISCHAT_JOURNAL_SYNC") {
+        config.sync = raw
+            .parse::<JournalSync>()
+            .map_err(|e| format!("MENTISCHAT_JOURNAL_SYNC: {e}"))?;
+    }
+    Ok(Some(config))
 }
 
 async fn shutdown_signal(bus: Arc<Bus>, quit: Arc<Notify>, persist: Arc<AtomicBool>) {

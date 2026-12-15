@@ -1284,10 +1284,8 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   The gateway is reported stopped only when every call of that run has ended
   and its port is closed; then the mailbox closes. The daemon waits at most
   twenty-two seconds. A switch off follows the same steps, and the next run
-  starts with names and state of its own. Mail a `check_inbox` has pulled and
-  acknowledged but not yet returned, and a page held for a caller that hung up,
-  is not returned after the restart; mail not yet acknowledged goes back to the
-  daemon's inbox. The three variables are in the dashboard's and the terminal
+  starts with names and state of its own; what a stop does to mail is under
+  **Delivery**. The three variables are in the dashboard's and the terminal
   view's environment panel as restart-required settings, and a restart from
   either checks them first, so settings the daemon would refuse at start are
   refused before it restarts. A restart from the dashboard serves the gateway
@@ -1297,6 +1295,17 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
   the dashboard's overview and settings pages have the button, and `g` does the
   same in the terminal view. Both work only from this machine, and say why when
   no gateway is configured.
+- **Delivery.** The gateway restarts for availability; it does not store mail.
+  A `check_inbox` through the gateway marks the mail it returns as read when the
+  daemon hands it to the gateway, not when the app receives it. A caller that
+  hangs up after that (a timeout, a closed tab) does not lose the page while
+  the gateway runs: the gateway holds it in memory and the name's next
+  `check_inbox` returns it first. What the gateway holds is gone when it stops or
+  restarts, and a call cancelled at the end of the twelve second drain after it
+  pulled mail loses that mail from the app's view. `history` shows every message
+  either way, and mail not yet pulled stays in the daemon's inbox. What the
+  gateway promises about delivery is open work, tracked in
+  [issue 34](https://github.com/CloudLLM-ai/mentischat/issues/34).
 - **Names belong to the gateway, not to an MCP session.** Every tool call acts
   as the agent named in its `agent` argument (`from` for `send_message`), so an
   app that opens a new session mid-conversation, or never sends `initialize`,

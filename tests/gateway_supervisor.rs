@@ -631,3 +631,69 @@ async fn a_gateway_that_ends_on_its_own_takes_its_calls_with_it() {
     assert!(scope.is_closed());
     supervisor.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn switching_off_during_a_pending_start_never_reports_serving() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task_dropped = dropped.clone();
+    let supervisor = supervise(link.clone(), move || {
+        let task_dropped = task_dropped.clone();
+        async move {
+            // A start that takes five seconds to come up.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(launched(Task::Obeys, task_dropped))
+        }
+    });
+    until(&link, |s| matches!(s, GatewayState::Starting)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let off = tokio::time::Instant::now();
+    link.set_wanted(false).unwrap();
+    until(&link, stopped).await;
+    // Off took hold at once, not when the start came back.
+    assert!(
+        off.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        off.elapsed()
+    );
+    // Past the moment the start would have finished: still stopped.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(link.state(), GatewayState::Stopped);
+    let lines = logs.lines();
+    assert!(
+        !lines.iter().any(|l| l.contains("the gateway is serving")),
+        "{lines:?}"
+    );
+    assert!(!dropped.load(Ordering::SeqCst), "nothing was ever started");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_finishes_as_the_switch_goes_off_is_stopped_unreported() {
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let task_dropped = dropped.clone();
+    let switch = link.clone();
+    let supervisor = supervise(link.clone(), move || {
+        let (task_dropped, switch) = (task_dropped.clone(), switch.clone());
+        async move {
+            // The gateway comes up at the moment the operator switches it off.
+            switch.set_wanted(false).unwrap();
+            Ok(launched(Task::Obeys, task_dropped))
+        }
+    });
+    until(&link, stopped).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the gateway was left running"
+    );
+    let lines = logs.lines();
+    assert!(
+        !lines.iter().any(|l| l.contains("the gateway is serving")),
+        "{lines:?}"
+    );
+    supervisor.shutdown().await;
+}

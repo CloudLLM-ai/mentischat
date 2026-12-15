@@ -119,6 +119,16 @@ struct Generation {
     scope: Scope,
 }
 
+impl Generation {
+    /// The run `launched` describes, and the sender that tells it to stop.
+    fn of(launched: Launched) -> (Self, oneshot::Sender<()>) {
+        let Launched {
+            stop, task, scope, ..
+        } = launched;
+        (Self { task, scope }, stop)
+    }
+}
+
 impl Drop for Generation {
     fn drop(&mut self) {
         self.scope.close();
@@ -215,8 +225,35 @@ where
             continue;
         }
         announce(&link, GatewayState::Starting);
-        let (reason, detail) = match timeout(LAUNCH_TIMEOUT, launch()).await {
+        // The start is watched against the switch: switching off abandons it
+        // at once, and the future it left is dropped.
+        let launching = timeout(LAUNCH_TIMEOUT, launch());
+        tokio::pin!(launching);
+        let launched = loop {
+            tokio::select! {
+                done = &mut launching => break Some(done),
+                changed = wanted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if !*wanted.borrow_and_update() {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(launched) = launched else {
+            continue;
+        };
+        let (reason, detail) = match launched {
             Ok(Ok(launched)) => {
+                // A start that finished as the switch went off is stopped
+                // before it is ever reported serving.
+                if !*wanted.borrow() {
+                    let (mut generation, stop) = Generation::of(launched);
+                    stop_generation(&mut generation, stop).await;
+                    continue;
+                }
                 let started = Instant::now();
                 failing = false;
                 announce(
@@ -271,10 +308,7 @@ enum Served {
 /// ended (cancelled after [`DRAIN_TIMEOUT`] if it had not) and its listener is
 /// closed.
 async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> Served {
-    let Launched {
-        stop, task, scope, ..
-    } = launched;
-    let mut generation = Generation { task, scope };
+    let (mut generation, stop) = Generation::of(launched);
     loop {
         tokio::select! {
             done = &mut generation.task => {
@@ -290,6 +324,14 @@ async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> 
             }
         }
     }
+    stop_generation(&mut generation, stop).await;
+    Served::Switched
+}
+
+/// Stop a run of the gateway: close admission, tell the server to stop, give
+/// the work [`DRAIN_TIMEOUT`] to finish and cancel what remains, then close
+/// the listener, aborting its task after [`STOP_TIMEOUT`].
+async fn stop_generation(generation: &mut Generation, stop: oneshot::Sender<()>) {
     generation.scope.close();
     let _ = stop.send(());
     if !generation.scope.drain(DRAIN_TIMEOUT).await {
@@ -300,7 +342,6 @@ async fn serve_until(wanted: &mut watch::Receiver<bool>, launched: Launched) -> 
         generation.task.abort();
         let _ = (&mut generation.task).await;
     }
-    Served::Switched
 }
 
 /// Close the scope, cancel the work still in it and wait until none is left.

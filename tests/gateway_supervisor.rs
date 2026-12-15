@@ -697,3 +697,22 @@ async fn a_start_that_finishes_as_the_switch_goes_off_is_stopped_unreported() {
     );
     supervisor.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_with_no_call_in_flight_does_not_wait_out_the_drain() {
+    let link = GatewayLink::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (supervisor, _) =
+        supervise_with(&link, move |_| Ok(launched(Task::Obeys, dropped.clone())));
+    until(&link, serving).await;
+    let began = tokio::time::Instant::now();
+    supervisor.shutdown().await;
+    assert_eq!(link.state(), GatewayState::Stopped);
+    // Paused time moves only when everything waits, so any wait for the drain
+    // shows as seconds.
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        began.elapsed()
+    );
+}

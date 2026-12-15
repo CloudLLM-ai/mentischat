@@ -234,6 +234,7 @@ impl Harness {
 
 struct World {
     dir: tempfile::TempDir,
+    bus: Arc<Bus>,
     daemon: Daemon,
     front: Front,
 }
@@ -247,7 +248,7 @@ async fn world() -> World {
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = mentischat::build_router(bus);
+    let app = mentischat::build_router(bus.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -259,6 +260,7 @@ async fn world() -> World {
     World {
         front: front(addr).await,
         daemon: Daemon::new(addr),
+        bus,
         dir,
     }
 }
@@ -447,6 +449,20 @@ async fn interrupted_stdio_output_leaves_the_mail_unacknowledged() {
     ));
     let ended = tokio::time::timeout(Duration::from_secs(5), first).await;
     assert!(ended.is_ok(), "bridge with a dead stdout ends");
+    // The bridge has hung up, but the daemon sees its stream close a moment
+    // later; until then the stream holds Bob's inbox and a second session is
+    // refused `inbox_leased` (#39). Start the second once it has closed.
+    let bob_name = mentischat::names::AgentName::parse("bob").unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while w.bus.whois(&bob_name).await.unwrap().presence.streams > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the daemon closes the first bridge's stream"
+    );
 
     alice
         .send_direct("bob", "No reply needed: m1")

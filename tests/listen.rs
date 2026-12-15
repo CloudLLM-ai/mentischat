@@ -102,11 +102,30 @@ fn only_mail_frames_parse_as_wakes() {
     }
 }
 
+/// What the daemon renders (`mail_frame`) the listener reads back unchanged:
+/// the invariant the `listen_wake` fuzz target checks over arbitrary frames.
+#[test]
+fn a_frame_the_daemon_renders_parses_back_to_the_same_digest() {
+    use mentischat::bus::MailDigest;
+    let digest = MailDigest {
+        unread: 7,
+        from: vec!["Vega".into(), "Or\"ion".into()],
+        rooms: vec!["ops".into()],
+        newest: u64::MAX,
+    };
+    let wake = parse_wake(&mentischat::notify::mail_frame(&digest)).expect("parses");
+    assert_eq!(
+        (wake.unread, wake.from, wake.rooms, wake.newest),
+        (7, digest.from, digest.rooms, u64::MAX)
+    );
+}
+
 /// Settings out of range are refused up front, each naming the setting.
 #[test]
 fn config_validation_names_the_bad_setting() {
     assert!(ListenConfig::default().validate().is_ok());
-    let cases: [(fn(&mut ListenConfig), &str); 5] = [
+    type Tweak = fn(&mut ListenConfig);
+    let cases: [(Tweak, &str); 5] = [
         (|c| c.limit = 0, "limit"),
         (|c| c.limit = 10_000, "limit"),
         (|c| c.jitter = 1.5, "jitter"),

@@ -929,19 +929,12 @@ fn test_client_commands_reach_a_remote_listener() {
 /// captured daemon logs newest-first even in plain mode.
 #[test]
 fn test_dashboard_live_env_update_and_in_place_restart() {
-    use std::net::TcpListener;
-
-    let probe = TcpListener::bind("127.0.0.1:0").expect("free port");
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut cmd = command(dir.path());
-    cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string())
-        .env("MENTISCHAT_DASHBOARD_PIN", "testpin123456")
-        .env("MENTISCHAT_PERSIST", "1");
-
-    let daemon = Running::start(cmd);
+    // A parallel test can take the probed port before the daemon binds it.
+    let (daemon, port) = Running::start_on_free_port(dir.path(), |cmd| {
+        cmd.env("MENTISCHAT_DASHBOARD_PIN", "testpin123456")
+            .env("MENTISCHAT_PERSIST", "1");
+    });
     let addr = daemon.addr;
     assert_eq!(addr.port(), port);
     let pid_before = daemon.child.id();
@@ -1036,6 +1029,27 @@ fn test_dashboard_live_env_update_and_in_place_restart() {
 
     let status = daemon.terminate();
     assert!(status.success(), "clean shutdown after restart: {status:?}");
+}
+
+/// A daemon whose port is taken exits before serving: `try_start` reports it
+/// and `start_on_free_port` recovers on a fresh port (the flake behind the
+/// dashboard restart test when the suite runs in parallel).
+#[test]
+fn test_a_taken_port_is_an_error_and_free_port_start_recovers() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let held_port = held.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_LISTEN_PORT", held_port.to_string());
+    let err = Running::try_start(cmd)
+        .err()
+        .expect("a taken port must not serve");
+    assert!(err.contains("never logged that it is serving"), "{err}");
+
+    let (daemon, port) = Running::start_on_free_port(dir.path(), |_| {});
+    assert_eq!(daemon.addr.port(), port);
+    assert_ne!(port, held_port);
+    assert!(daemon.terminate().success());
 }
 
 /// A file the daemon cannot open at startup stops it with a reason that

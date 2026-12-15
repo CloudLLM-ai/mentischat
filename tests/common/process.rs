@@ -14,6 +14,18 @@ use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_mentischat");
 pub const STARTUP: Duration = Duration::from_secs(30);
+/// How many fresh ports [`Running::start_on_free_port`] tries.
+pub const PORT_ATTEMPTS: usize = 8;
+
+/// A loopback port nothing listens on right now. Another process may take it
+/// before the caller binds it: see [`Running::start_on_free_port`].
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind a probe port")
+        .local_addr()
+        .expect("probe address")
+        .port()
+}
 
 /// A command for the daemon with the test environment: plain logs without
 /// colour, a private data directory, an OS-chosen port, no inherited knobs.
@@ -48,7 +60,18 @@ pub struct Running {
 
 impl Running {
     /// Start the daemon from `cmd` and wait for its "serving" line.
-    pub fn start(mut cmd: Command) -> Self {
+    ///
+    /// # Panics
+    ///
+    /// When the daemon exits or stays silent before it reports serving; use
+    /// [`Running::try_start`] where that is an expected outcome.
+    pub fn start(cmd: Command) -> Self {
+        Self::try_start(cmd).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// [`Running::start`] that reports a daemon which never served (it exited,
+    /// for example on a port that is taken) instead of panicking.
+    pub fn try_start(mut cmd: Command) -> Result<Self, String> {
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -76,14 +99,36 @@ impl Running {
             let line = running
                 .lines
                 .recv_timeout(left)
-                .expect("the daemon never logged that it is serving");
+                .map_err(|why| format!("the daemon never logged that it is serving: {why:?}"))?;
             let served = served_addr(&line);
             running.startup_log.push(line);
             if let Some(addr) = served {
                 running.addr = addr;
-                return running;
+                return Ok(running);
             }
         }
+    }
+
+    /// Start a daemon on a port probed in advance (`configure` sets everything
+    /// but the port), retrying on a fresh port when another process took the
+    /// probed one between the probe and the bind. Returns the daemon and its port.
+    ///
+    /// # Panics
+    ///
+    /// When every attempt fails.
+    pub fn start_on_free_port(dir: &Path, configure: impl Fn(&mut Command)) -> (Self, u16) {
+        let mut last = String::new();
+        for _ in 0..PORT_ATTEMPTS {
+            let port = free_port();
+            let mut cmd = command(dir);
+            configure(&mut cmd);
+            cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string());
+            match Self::try_start(cmd) {
+                Ok(daemon) => return (daemon, port),
+                Err(why) => last = why,
+            }
+        }
+        panic!("no free port after {PORT_ATTEMPTS} attempts: {last}");
     }
 
     /// Send SIGTERM and wait for the process to exit.

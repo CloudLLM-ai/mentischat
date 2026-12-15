@@ -876,3 +876,51 @@ async fn every_accepted_send_survives_a_concurrent_close() {
         assert_eq!(held, accepted, "round {round}");
     }
 }
+
+/// Room sends are gated by close too: every plain room message accepted while
+/// the bus was closing is in the clean-shutdown snapshot, so after a restart
+/// the other member still holds exactly the accepted bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_accepted_room_send_survives_a_concurrent_close() {
+    let lab = common::room("lab");
+    for round in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let now = clock();
+        let bus = Arc::new(open(dir.path(), &now));
+        bus.register(&name("Ann")).await.unwrap();
+        bus.register(&name("Bob")).await.unwrap();
+        bus.create_room(&name("Ann"), &lab, false, None)
+            .await
+            .unwrap();
+        bus.join_room(&name("Bob"), &lab).await.unwrap();
+        let senders: Vec<_> = (0..3)
+            .map(|t| {
+                let (bus, lab) = (bus.clone(), lab.clone());
+                tokio::spawn(async move {
+                    let mut accepted = Vec::new();
+                    for i in 0.. {
+                        let body = format!("{t}-{i}");
+                        match bus.send_room(&name("Ann"), &lab, body.clone()).await {
+                            Ok(_) => accepted.push(body),
+                            Err(_) => return accepted,
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    unreachable!()
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        bus.close().await;
+        let mut accepted = Vec::new();
+        for s in senders {
+            accepted.extend(s.await.unwrap());
+        }
+        drop(bus);
+        let bus = open(dir.path(), &now);
+        let mut held = bodies(&bus, "Bob").await;
+        held.sort();
+        accepted.sort();
+        assert_eq!(held, accepted, "round {round}");
+    }
+}

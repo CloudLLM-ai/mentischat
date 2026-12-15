@@ -183,8 +183,9 @@ pub struct Bus {
     /// The opt-in durable mail journal, see [`journal`]; `None` unless
     /// [`with_journal`](Self::with_journal) enabled it.
     journal: Option<journal::Journal>,
-    /// Held shared by a direct send from before it checks `closed` until its
-    /// message is filed and journaled; [`close`](Self::close) takes it
+    /// Held shared by a send (direct or room, plain or signed), a signed room
+    /// operation, a pull and a stream ack from before it checks `closed` until
+    /// its message is filed and journaled; [`close`](Self::close) takes it
     /// exclusively after setting `closed`, so every send that was accepted is
     /// in the snapshot and journal close writes, and no later one is.
     send_gate: parking_lot::RwLock<()>,
@@ -1299,6 +1300,8 @@ impl Bus {
         who: Option<&SessionId>,
         page: Page,
     ) -> Result<Option<Taken>, MailErr> {
+        // Held so close sees this pull's read marks in its snapshot.
+        let _gate = self.send_gate.read();
         match state.pull(agent, who, self.now_ms(), page) {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
             Pulled::Leased(retry_after_ms) => Err(lease::leased(&agent.name, retry_after_ms)),
@@ -1548,6 +1551,7 @@ impl Bus {
         body: String,
     ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
+        let _gate = self.send_gate.read();
         let (state, sender) = self.active(from)?;
         let (msg, heard) = state.send_room(
             &sender,

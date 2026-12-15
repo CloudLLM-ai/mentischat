@@ -985,6 +985,9 @@ impl Bus {
     /// the agent may not know); `not_a_member`; `room_exists`; the room caps;
     /// `invalid_body` and `storage_full` for a send; `shutting_down`.
     pub async fn signed_op(&self, req: SignedRequest) -> Result<SignedOutcome, MailErr> {
+        // Shared with every other send until the op is applied: see
+        // `Bus::close`, which waits for it so an accepted op is snapshotted.
+        let _gate = self.send_gate.read();
         let (state, agent) = self.active(&req.agent)?;
         let key = agent.inner.lock().key.ok_or_else(|| MailErr::KeyRequired {
             agent: agent.name.to_string(),
@@ -1288,6 +1291,7 @@ impl Bus {
     fn signed_sends(&self, run: Vec<SignedRequest>) -> Vec<Result<SignedOutcome, MailErr>> {
         let count = run.len();
         let fail_all = |e: MailErr| (0..count).map(|_| Err(e.clone())).collect::<Vec<_>>();
+        let _gate = self.send_gate.read();
         let (state, agent) = match self.active(&run[0].agent) {
             Ok(found) => found,
             Err(e) => return fail_all(e),

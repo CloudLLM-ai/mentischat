@@ -433,6 +433,8 @@ impl Bus {
     ///
     /// `shutting_down`.
     pub fn stream_ack(&self, session: &StreamSession, up_to: u64) -> Result<usize, MailErr> {
+        // Held so close sees this ack in its snapshot (see `Bus::close`).
+        let _gate = self.send_gate.read();
         let state = self.open()?;
         let acked = state.stream_ack(&session.agent, session.epoch, up_to, self.now_ms());
         self.journal_read(&acked);

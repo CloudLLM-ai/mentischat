@@ -4049,7 +4049,7 @@ pub struct LocalTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
     fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         write!(w, "{}", now.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z"))
     }
 }
@@ -4081,7 +4081,10 @@ fn short_clock(rfc3339: &str) -> String {
 /// ```
 pub fn local_clock(rfc3339: &str, tz: &jiff::tz::TimeZone) -> String {
     match rfc3339.parse::<jiff::Timestamp>() {
-        Ok(t) => t.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string(),
+        Ok(t) => t
+            .to_zoned_datetime(tz.clone())
+            .strftime("%H:%M:%S")
+            .to_string(),
         Err(_) => rfc3339.get(11..19).unwrap_or(rfc3339).to_string(),
     }
 }

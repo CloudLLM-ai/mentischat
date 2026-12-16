@@ -1512,12 +1512,19 @@ Source of truth: `src/bus/model.rs`.
 ## launchd (optional)
 
 ```bash
-make install                 # puts mentischat in ~/.cargo/bin
-launchd/install.sh           # writes the plist for THIS checkout and loads it
+cargo install mentischat     # puts mentischat in ~/.cargo/bin
+
+# the service files are in the repository, not in the crate
+git clone --depth 1 --branch v0.4.0 https://github.com/CloudLLM-ai/mentischat ~/mentischat
+~/mentischat/launchd/install.sh     # writes the plist and loads it
 
 # to unload:
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.mentischat.plist
 ```
+
+Keep that folder: the service starts through a script in it. Nothing is built
+there. In a checkout you work in, `make install` then `launchd/install.sh` runs
+your own build.
 
 `launchd/install.sh` rewrites the plist's one per-machine value (the absolute
 path to `run.sh`) so the committed copy does not have to match your checkout.
@@ -1712,8 +1719,8 @@ magnitude; multi-pair numbers moved by about 30% between runs.
 | Engine, many pairs | same, 8 / 32 pairs on a worker per core | about 1.2M messages/s in total (the earlier figure under-counted the work) |
 | Room fan-out | send to a room of 2 / 16 / 128 members | 2.3M / 2.2M / 1.1M sends/s, on a fresh room each |
 | REST handlers, no socket | `cargo bench --bench rest` | `POST /messages` about 0.5M req/s, batch of 64 about 0.8M messages/s |
-| Over WebSocket | `http_load --mode ws`, 64 clients each with a sender and a receiver stream | about 1.5M messages/s sent, 1.25M delivered end to end, push latency p50 3 ms and p99 10 ms (1 client: 0.21M delivered, p50 0.2 ms) |
-| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients | single sends about 66k req/s; batches of 64 about 3.8M messages/s (60k req/s); pulls with `limit=256` about 34k pulls/s returning 2.2M messages/s |
+| Over WebSocket | `http_load --mode ws`, 64 clients each with a sender and a receiver stream | about 1.4M messages/s sent, 1.2M delivered end to end, push latency p50 5 ms and p99 9 ms (1 client: 0.21M delivered, p50 0.2 ms) |
+| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients | single sends about 66k req/s; batches of 64 about 1.9M messages/s (30k req/s); pulls with `limit=256` about 22k pulls/s returning 1.4M messages/s (0.3.0 reached 3.5M and 2.0M; see [#53](https://github.com/CloudLLM-ai/mentischat/issues/53)) |
 
 The engine is not the limit: a request over HTTP costs about 15 microseconds
 of hyper, syscalls and (in the load generator) the client, against about 2

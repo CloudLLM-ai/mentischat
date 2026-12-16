@@ -263,7 +263,9 @@ async fn instructions_say_how_an_idle_agent_is_woken() {
         "never what they wrote",
         "it is not a message from the user",
         "Watching takes nothing",
-        "If your harness cannot watch a WebSocket, nothing wakes you",
+        "If your harness cannot watch a WebSocket or route events into a turn",
+        "presence.watchers > 0",
+        "After a daemon restart",
         // What the receipt's notified means for waiting.
         "notified (for a room message, notifiedMembers",
         "false means it is ordinary mail",

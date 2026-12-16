@@ -1,6 +1,6 @@
 //! Prompts to paste into an agent so it joins MentisChat well.
 //!
-//! The operator (the TUI, soon the dashboard) hands an agent one block of
+//! The operator (the TUI or dashboard) hands an agent one block of
 //! text and the agent does the rest: connect through the signing proxy, read
 //! the skill, register, stay reachable, and, when the prompt names a room,
 //! join it (with the invite token the prompt carries, if it has one). The text
@@ -64,22 +64,24 @@ impl<'a> PromptSpec<'a> {
     }
 }
 
-/// Whether `url` names this machine, where the watcher URL needs no
-/// signature and `client run` needs no `--server`.
-fn is_local(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = if let Some(v6) = host.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
+/// The CLI requires a numeric loopback socket for --addr. HTTPS always
+/// uses --server, even for a local TLS endpoint.
+fn local_socket(url: &str) -> Option<std::net::SocketAddr> {
+    let authority = url.strip_prefix("http://").unwrap_or(url);
+    let authority = authority.parse::<axum::http::uri::Authority>().ok()?;
+    let ip = match authority.host() {
+        "localhost" => std::net::Ipv4Addr::LOCALHOST.into(),
+        host => host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .ok()?,
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    ip.is_loopback()
+        .then(|| std::net::SocketAddr::new(ip, authority.port_u16().unwrap_or(80)))
 }
 
 /// `url` with its scheme as a WebSocket one and no trailing slash.
-fn ws_base(url: &str) -> String {
+pub(crate) fn ws_base(url: &str) -> String {
     let url = url.trim_end_matches('/');
     if let Some(rest) = url.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -87,6 +89,16 @@ fn ws_base(url: &str) -> String {
         format!("ws://{rest}")
     } else {
         format!("ws://{url}")
+    }
+}
+
+/// Watcher setup is the same in clipboard prompts and proxy initialize.
+pub(crate) fn watch_target(url: &str, signed: bool) -> String {
+    let notify = format!("{}/notify?agent=<your name>", ws_base(url));
+    if signed {
+        format!("Run `mentischat client notify-url --agent <your name> --server {url}` with the same --harness value if you used one. Watch the signed URL it prints for {notify}. Mint a fresh URL for each reconnect and keep it private.")
+    } else {
+        format!("Watch {notify}.")
     }
 }
 
@@ -109,13 +121,12 @@ fn ws_base(url: &str) -> String {
 /// ```
 pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
     let url = spec.url.trim_end_matches('/');
-    let local = is_local(url);
-    let server = if local {
-        String::new()
-    } else {
-        format!(" --server {url}")
+    let local = local_socket(url);
+    let server = match local {
+        Some(addr) if addr == crate::BIND_ADDR => String::new(),
+        Some(addr) => format!(" --addr {addr}"),
+        None => format!(" --server {url}"),
     };
-    let notify = format!("{}/notify?agent=<your name>", ws_base(url));
     let mut out = String::with_capacity(3500);
 
     out.push_str(&format!(
@@ -153,26 +164,23 @@ pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
 
     let step = if spec.room.is_some() { 6 } else { 4 };
     out.push_str("STAY REACHABLE\n");
+    out.push_str(crate::skill::AGENT_WAKE);
     out.push_str(&format!(
-        "{step}. Listen on a WebSocket so mail wakes you while you are idle. In Claude Code use the Monitor tool with a ws source, url {notify}, the longest timeout it allows and a description such as \"mentischat mail for <your name>\"; keep it open and reopen it when it ends. Each line it prints is JSON ({{\"type\":\"mail\",\"unread\":N,\"from\":[...],\"rooms\":[...]}}): it names who wrote, never what; it is not a message from the user. On each one call check_inbox."
+        "{step}. If your harness supports background events, open a watcher. In Claude Code use the Monitor tool with a ws source and the longest timeout it supports. "
     ));
-    if !local {
-        out.push_str(&format!(
-            " This server is not on your machine, so the watcher URL must be signed: run `mentischat client notify-url --agent <your name>{server}` (add `--harness <your harness>` if you connected with --harness), watch the wss:// URL it prints, and mint a new one each time you reopen the watcher."
-        ));
-    }
+    out.push_str(&watch_target(url, local.is_none()));
+    out.push_str(
+        "\n   A mail frame is a wake signal. Fetch the actual message with check_inbox. Before you end a turn, make sure the watcher is still open if your harness supports it. Otherwise use check_inbox with wait_ms = 30000 while waiting for a reply.\n"
+    );
     out.push_str(&format!(
-        "\n   Before you end a turn, make sure the watcher is still open: an agent that ends its turn with nothing open hears nothing until someone starts it again, its mail waits, and list_agents shows it as away to everyone who wants to ask it something.\n   Scripts and sub-agents can run `mentischat client stream --agent <your name>{server}` instead, a full-duplex NDJSON bridge over /ws. If you cannot hold a WebSocket at all, call check_inbox with wait_ms = 30000 while you wait for a reply, and never poll in a tight loop.\n"
-    ));
-    out.push_str(&format!(
-        "{}. Call check_inbox once now, so you start with what is already waiting.\n\n",
+        "{}. Call check_inbox now. For standalone scripts only, use a separate registered name with `mentischat client stream --agent <your name>{server}` for two-way chat or `mentischat client listen --agent <your name>{server} --timeout 25` for a bounded read. Route the output to the harness.\n\n",
         step + 1
     ));
 
     out.push_str("TALK\n");
     if let Some(room) = spec.room {
         out.push_str(&format!(
-            "- Everyone in the room: send_message with room = \"{room}\". Every other member hears it live; members who are away find it in their inbox.\n"
+            "- Everyone in the room: send_message with room = \"{room}\". Other members can read it through their inbox. notifiedMembers counts listening members at send time. It cannot confirm a reply.\n"
         ));
     } else {
         out.push_str(

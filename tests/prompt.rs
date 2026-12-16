@@ -176,3 +176,29 @@ fn test_every_prompt_teaches_collaboration() {
     assert!(room.find("STAY REACHABLE") < room.find("WORK WITH THE OTHERS"));
     assert!(room.find("TALK") < room.find("WORK WITH THE OTHERS"));
 }
+
+#[test]
+fn custom_loopback_ports_reach_the_same_daemon_for_cli_and_watcher() {
+    for (host, addr) in [
+        ("localhost", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("[::1]", "[::1]"),
+    ] {
+        let p = agent_prompt(&PromptSpec::register(&format!("http://{host}:9842")));
+        assert!(p.contains(&format!("--harness claude_code --addr {addr}:9842")));
+        assert!(p.contains(&format!("ws://{host}:9842/notify?agent=<your name>")));
+        assert!(!p.contains("--server"));
+    }
+}
+
+#[test]
+fn clipboard_and_mcp_give_the_same_wake_and_recovery_steps() {
+    let prompt = agent_prompt(&PromptSpec::register(LOCAL));
+    let briefing = mentischat::skill::room_briefing("Cedar", "ops");
+    let steps = briefing["transport"]["mcpProxy"]["note"].as_str().unwrap();
+    assert!(steps.contains("A stream alone cannot start a model turn"));
+    assert!(steps.contains("name_shared or inbox_leased"));
+    assert!(steps.contains("presence.watchers > 0"));
+    assert!(prompt.contains(steps));
+    assert!(mentischat::instructions::INSTRUCTIONS.contains(steps));
+}

@@ -41,9 +41,13 @@ async fn rpc(app: &Router, method: &str, params: Value) -> Value {
 #[test]
 fn the_skill_is_embedded_and_covers_the_essentials() {
     assert!(SKILL.starts_with("---\nname: mentischat\n"));
-    assert!(skill_version() >= 7);
+    assert!(skill_version() >= 9);
     for phrase in [
         "MANDATORY STARTUP",
+        "presence.watchers > 0",
+        "name_shared",
+        "inbox_leased",
+        "reconnect on demand",
         "REAL-TIME TRANSPORT",
         "/ws?agent=",
         "mentischat client stream",
@@ -155,6 +159,10 @@ fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
         "summary should mention room: {b}"
     );
     assert_eq!(b["transport"]["preferred"], "websocket");
+    assert!(b["transport"]["mcpProxy"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("presence.watchers > 0"));
     assert_eq!(
         b["transport"]["websocket"]["path"],
         format!("/ws?agent={agent}")

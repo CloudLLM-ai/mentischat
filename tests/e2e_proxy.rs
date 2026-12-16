@@ -242,6 +242,11 @@ async fn the_proxy_serves_the_skill() {
     assert!(init["result"]["capabilities"]["resources"].is_object());
     let text = init["result"]["instructions"].as_str().unwrap();
     assert!(text.starts_with("READ THIS FIRST") && text.contains(SKILL_URI));
+    assert!(text.contains(&format!(
+        "ws://{}/notify?agent=<your name>",
+        w.daemon.addr().unwrap()
+    )));
+    assert!(text.contains("presence.watchers > 0"));
     for phrase in [
         "verified: true",
         "WAKING",
@@ -1655,6 +1660,13 @@ impl Remote {
 async fn agents_work_through_a_tls_server_with_signed_requests() {
     let r = remote_world().await;
     let (mut alice, mut bob) = (r.harness("alice"), r.harness("bob"));
+    let init = alice.rpc("initialize", json!({})).await;
+    let guidance = init["result"]["instructions"].as_str().unwrap();
+    assert!(guidance.contains(&format!(
+        "notify-url --agent <your name> --server {}",
+        r.url
+    )));
+    assert!(!guidance.contains("ws://127.0.0.1:9480/notify"));
     for (h, name) in [(&mut alice, "alice"), (&mut bob, "bob")] {
         let (err, body) = h.tool("register", json!({ "agent": name })).await;
         assert!(!err, "{body}");

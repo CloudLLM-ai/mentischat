@@ -443,10 +443,13 @@ async fn api_prompt(
     headers: HeaderMap,
     Json(body): Json<PromptBody>,
 ) -> Response {
-    let url = ctx.advertised_url(&headers);
+    // The advertised URL opens the page. CLI and WebSocket paths start at
+    // the daemon, just as they do in the terminal's Info.url.
+    let page = ctx.advertised_url(&headers);
+    let page = page.trim_end_matches('/');
+    let url = page.strip_suffix(DASHBOARD_PATH).unwrap_or(page);
     let Some(room) = body.room else {
-        return Json(json!({ "prompt": agent_prompt(&PromptSpec::register(&url)) }))
-            .into_response();
+        return Json(json!({ "prompt": agent_prompt(&PromptSpec::register(url)) })).into_response();
     };
     let room = match RoomName::parse(&room) {
         Ok(room) => room,
@@ -465,7 +468,7 @@ async fn api_prompt(
             room: room.to_string(),
         });
     };
-    let mut spec = PromptSpec::room(&url, &found.room, !found.public);
+    let mut spec = PromptSpec::room(url, &found.room, !found.public || found.encrypted);
     if let Some(token) = body.token.as_deref() {
         spec = spec.with_token(token);
     }

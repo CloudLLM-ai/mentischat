@@ -225,6 +225,13 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
   </form>
 </nav>
 <main id="app"></main>
+<dialog id="prompt-dialog" aria-labelledby="prompt-heading" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;width:min(90vw,720px)">
+  <form method="dialog" class="modal-head">
+    <strong id="prompt-heading">Copy agent prompt with Ctrl+C or Cmd+C</strong>
+    <button type="submit" class="btn btn-sm">Close</button>
+  </form>
+  <textarea id="prompt-text" readonly aria-label="Agent prompt" rows="16" style="width:100%;font-family:var(--mono)"></textarea>
+</dialog>
 <div id="log-modal" class="modal-backdrop" hidden data-act="closemodal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Full log entry">
     <div class="modal-head">
@@ -300,9 +307,19 @@ async function copyPrompt(room, token) {
   try {
     const r = await post('/prompt', room ? { room, token: token || undefined } : {});
     try { await navigator.clipboard.writeText(r.prompt); toast('agent prompt copied'); }
-    catch { toast('the browser refused the clipboard', false); }
+    catch {
+      // Some browsers deny clipboard writes after an asynchronous request.
+      const dialog = $('prompt-dialog'), text = $('prompt-text');
+      text.value = r.prompt;
+      dialog.showModal();
+      text.focus();
+      text.select();
+    }
   } catch (e) { toast(e.message, false); }
 }
+
+// The text may contain a single-use invite. Discard it on close or Escape.
+$('prompt-dialog').addEventListener('close', () => { $('prompt-text').value = ''; });
 
 function toast(text, ok = true) {
   const t = $('toast');

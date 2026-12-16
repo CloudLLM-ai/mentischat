@@ -1980,6 +1980,7 @@ async fn the_env_panel_cannot_set_the_dashboard_pin() {
 /// body, never the URL.
 #[tokio::test]
 async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
+    use mentischat::prompt::{agent_prompt, PromptSpec};
     let (_d, _bus, app) = app_with(Some("4242"));
     let cookie = login(&app).await;
     for (room, public) in [("lobby", true), ("vault", false)] {
@@ -1997,12 +1998,14 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     let r = act(&app, &cookie, "/prompt", json!({})).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert_eq!(p, agent_prompt(&PromptSpec::register(ORIGIN)));
     assert!(p.contains("register with agent ="), "{p}");
     assert!(!p.contains("JOIN #"), "{p}");
 
     // A public room is joined by name.
     let r = act(&app, &cookie, "/prompt", json!({ "room": "lobby" })).await;
     let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert_eq!(p, agent_prompt(&PromptSpec::room(ORIGIN, "lobby", false)));
     assert!(p.contains("JOIN #lobby") && p.contains("join_room"), "{p}");
     assert!(!p.contains("mci1."), "{p}");
 
@@ -2010,6 +2013,7 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     // name does not matter and the page's say-so is not needed.
     let r = act(&app, &cookie, "/prompt", json!({ "room": "VAULT" })).await;
     let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert_eq!(p, agent_prompt(&PromptSpec::room(ORIGIN, "vault", true)));
     assert!(p.contains("JOIN #vault") && p.contains("invite"), "{p}");
 
     // A token is carried once, for its own room.
@@ -2021,6 +2025,10 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     )
     .await;
     let p = r.json()["prompt"].as_str().unwrap().to_string();
+    assert_eq!(
+        p,
+        agent_prompt(&PromptSpec::room(ORIGIN, "vault", true).with_token("mci1.testtoken"))
+    );
     assert_eq!(p.matches("mci1.testtoken").count(), 1, "{p}");
 
     // A token without a room is not printed.

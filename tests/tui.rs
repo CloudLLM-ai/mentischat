@@ -2909,6 +2909,12 @@ fn a_on_the_main_screen_copies_a_register_prompt() {
     let mut dash = dashboard().with_clipboard(|_| Ok(()));
     dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
     let (label, text) = dash.last_copied().expect("something was copied");
+    assert_eq!(
+        text,
+        mentischat::prompt::agent_prompt(&mentischat::prompt::PromptSpec::register(
+            "http://127.0.0.1:9480"
+        ))
+    );
     assert_eq!(label, "Agent prompt");
     assert!(text.contains("The server is at http://127.0.0.1:9480."));
     assert!(text.contains("register with agent ="));
@@ -2933,6 +2939,14 @@ fn a_on_the_rooms_tab_copies_a_join_prompt_for_the_selected_room() {
     assert_eq!(dash.selected_room(), Some("lobby"));
     dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
     let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(
+        text,
+        mentischat::prompt::agent_prompt(&mentischat::prompt::PromptSpec::room(
+            "http://127.0.0.1:9480",
+            "lobby",
+            false
+        ))
+    );
     assert_eq!(label, "Join prompt for #lobby");
     assert!(text.contains("JOIN #lobby"));
     assert!(text.contains("join_room with room = \"lobby\""));
@@ -2942,6 +2956,14 @@ fn a_on_the_rooms_tab_copies_a_join_prompt_for_the_selected_room() {
     assert_eq!(dash.selected_room(), Some("secret"));
     dash.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
     let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(
+        text,
+        mentischat::prompt::agent_prompt(&mentischat::prompt::PromptSpec::room(
+            "http://127.0.0.1:9480",
+            "secret",
+            true
+        ))
+    );
     assert_eq!(label, "Join prompt for #secret");
     assert!(text.contains("#secret is private"), "{text}");
     assert!(text.contains("send_message with room = \"secret\""));
@@ -2981,6 +3003,13 @@ fn a_minted_token_can_be_copied_inside_a_join_prompt() {
     // redeem.
     dash.on_key(KeyCode::Char('T'), KeyModifiers::NONE);
     let (label, text) = dash.last_copied().unwrap();
+    assert_eq!(
+        text,
+        mentischat::prompt::agent_prompt(
+            &mentischat::prompt::PromptSpec::room("http://127.0.0.1:9480", "secret", true)
+                .with_token(token)
+        )
+    );
     assert_eq!(label, "Join prompt for #secret with token");
     assert!(text.contains(&format!("join_room with invite = \"{token}\"")));
     assert_eq!(text.matches(token).count(), 1);

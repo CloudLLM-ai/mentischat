@@ -1563,10 +1563,13 @@ async fn an_admin_pauses_resumes_and_deletes_a_room() {
         .tool("send_message", say("alice", "/pause release freeze"))
         .await;
     assert!(!err, "{done}");
-    let (_, inbox) = bob
-        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 0 }))
+    // The command reply can beat the notice on Bob’s independent stream.
+    // Wait for delivery on both transitions, returning as soon as it arrives.
+    let (err, inbox) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 5000 }))
         .await;
-    let shown = inbox.to_string();
+    assert!(!err, "{inbox}");
+    let shown = inbox["messages"][0]["body"].as_str().unwrap();
     assert!(
         shown.contains("paused by alice") && shown.contains("release freeze"),
         "{shown}"
@@ -1586,10 +1589,17 @@ async fn an_admin_pauses_resumes_and_deletes_a_room() {
 
     let (err, done) = alice.tool("send_message", say("alice", "/resume")).await;
     assert!(!err, "{done}");
-    let (_, inbox) = bob
-        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 0 }))
+    let (err, inbox) = bob
+        .tool("check_inbox", json!({ "agent": "bob", "wait_ms": 5000 }))
         .await;
-    assert!(inbox.to_string().contains("resumed by alice"), "{inbox}");
+    assert!(!err, "{inbox}");
+    assert!(
+        inbox["messages"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("resumed by alice"),
+        "{inbox}"
+    );
     let (err, sent) = bob
         .tool("send_message", say("bob", "No reply needed: back"))
         .await;

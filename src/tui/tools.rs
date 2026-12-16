@@ -71,6 +71,7 @@ impl Dashboard {
                 f.render_widget(Clear, area);
                 let help = " 1 Logs   2 Rooms   3 Stats   e Environment   Tab Focus pane
  M Mail (Agents: selected recipient)   A Activity and expiry sweep
+ Agents  most recently seen first   Enter Details   D Remove a gone agent
 
  Rooms
  J Join   L Leave   Tab or click to type   Enter Inspect latest   a Copy prompt
@@ -110,7 +111,7 @@ impl Dashboard {
             self.activity.paste(text);
             return;
         }
-        if self.overlay.is_some() || self.log_popup.is_some() {
+        if self.overlay.is_some() || self.log_popup.is_some() || self.removal.is_some() {
             return;
         }
         if self.composing() && self.room_prompt.is_none() && self.env_edit.is_none() {

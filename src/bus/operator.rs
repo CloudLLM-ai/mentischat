@@ -235,7 +235,73 @@ impl Bus {
     }
 }
 
+/// What [`Bus::remove_absent_agent`] did.
+#[derive(Debug)]
+pub enum AgentRemoval {
+    /// The agent left the roster, with the mail addressed to it.
+    Removed(super::DiscardOutcome),
+    /// Nothing changed: it has a stream, a watcher or a waiting
+    /// `check_inbox` open, so it is here.
+    Connected,
+    /// Nothing changed: it was seen more recently than the caller said.
+    SeenSince,
+    /// Nothing changed: it is the daemon's own operator agent.
+    Resident,
+}
+
 impl Bus {
+    /// Drop an agent that is gone from the roster before the idle sweep
+    /// would: for the operator, who cannot sign for a name whose key someone
+    /// else holds.
+    ///
+    /// It does to one agent what [`sweep`](Self::sweep) does to every idle
+    /// one. The mail addressed to it is deleted, it leaves its rooms, and its
+    /// name is held for [`Retention::name_hold`](super::Retention::name_hold).
+    /// A bound name stays reserved for its key, so its owner can come back
+    /// with `reclaim` and nobody else can take it.
+    ///
+    /// `idle` is how long the caller believes the agent has been away. An
+    /// agent seen more recently than that, or with a connection open, is kept.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered` when the name is not on the roster; `shutting_down`.
+    pub async fn remove_absent_agent(
+        &self,
+        name: &crate::names::AgentName,
+        idle: std::time::Duration,
+    ) -> Result<AgentRemoval, MailErr> {
+        let state = self.open()?;
+        let key = name.folded();
+        let agent = state
+            .roster
+            .get(&key)
+            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        if state.residents.read().contains(&key) {
+            return Ok(AgentRemoval::Resident);
+        }
+        if agent.signal.listening() {
+            return Ok(AgentRemoval::Connected);
+        }
+        let now_ms = self.now_ms();
+        if agent.inner.lock().last_seen_ms > now_ms.saturating_sub(idle.as_millis() as u64) {
+            return Ok(AgentRemoval::SeenSince);
+        }
+        let until_ms = now_ms.saturating_add(self.retention().name_hold.as_millis() as u64);
+        let (agent, discarded, room_keys) = state
+            .remove_agent(&key, Some(agent.gen), until_ms)
+            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        let agent = agent.name.to_string();
+        self.store_removal(&key, &room_keys);
+        self.telemetry
+            .record_event("agent_deregistered", Some(&agent), None, None, now_ms);
+        tracing::info!(%agent, discarded, "agent removed by the operator");
+        Ok(AgentRemoval::Removed(super::DiscardOutcome {
+            agent,
+            discarded,
+        }))
+    }
+
     /// Never let the idle sweep drop `name`: for the daemon's own operator
     /// agent, which acts only when someone uses the dashboard and must not
     /// lose its rooms and roles in between. Leaving the roster on purpose

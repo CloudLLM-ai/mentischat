@@ -504,6 +504,8 @@ async fn run_daemon() -> ExitCode {
             let mail_operator = op_handle.clone();
             let activity_bus = bus.clone();
             let activity_handle = handle.clone();
+            let removal_bus = bus.clone();
+            let removal_handle = handle.clone();
             let action_bus = bus;
             let action_handle = handle;
             tui::run_guarded(
@@ -553,6 +555,13 @@ async fn run_daemon() -> ExitCode {
                                     .block_on(key_bus.agent_key(&agent))
                                     .ok()?
                                     .map(|k| k.fingerprint)
+                            })
+                            .with_agent_remover(move |name, idle| {
+                                removal_handle.block_on(tui::execute_agent_removal(
+                                    &removal_bus,
+                                    name,
+                                    idle,
+                                ))
                             })
                             .with_mail_handler(move |action| {
                                 let op = mail_operator

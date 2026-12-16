@@ -220,6 +220,7 @@ does not tell you whether the agent read your message.
 | Issue or revoke an invite | **t**, enter an agent or `*` with optional lifetime in seconds. **X** accepts a token or ID | Room invite controls |
 | Inspect an agent and its room keys | **Tab** to Agents, select a row, **Enter** | Overview and Rooms |
 | Read and send direct mail | **M**, optionally from an agent row. **Tab** switches fields, **PgUp/PgDn** changes pages | Mail |
+| Remove an agent that is gone | **D** on its row, then **y**. The table lists the most recently seen first. Its direct mail is deleted and it leaves its rooms; a name with a key stays reserved for that key. A connected agent is kept | Not yet |
 | Inspect traffic and expire old data | **A**, **/** filter, **Space** pause, **v** hide or show permitted previews, **S** then **y** sweep | Activity and Settings |
 | Search logs | **1**, **/** search, **f** cycle levels, **Space** pause | Logs |
 | Review statistics and configuration | **3** then **w** for time windows, **e** for environment | Stats and Settings |

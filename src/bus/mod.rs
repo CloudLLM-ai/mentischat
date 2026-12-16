@@ -93,7 +93,7 @@ pub use model::{
 };
 pub use notify::{MailDigest, NotifySession};
 pub use operator::{
-    OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage, OperatorView,
+    AgentRemoval, OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage, OperatorView,
 };
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,
@@ -967,11 +967,7 @@ impl Bus {
         match state.remove_agent(&key, Some(agent.gen), until_ms) {
             Some((agent, discarded, room_keys)) => {
                 let agent_name = agent.name.to_string();
-                self.journal_forget_to(&key);
-                self.persist_agent_by_key(&key);
-                for room in &room_keys {
-                    self.persist_room_by_key(room);
-                }
+                self.store_removal(&key, &room_keys);
                 self.telemetry.record_event(
                     "agent_deregistered",
                     Some(&agent_name),
@@ -985,6 +981,16 @@ impl Bus {
                 })
             }
             None => Err(state.unregistered(name.as_str())),
+        }
+    }
+
+    /// Bring the store and the journal up to date after the agent `key` left
+    /// the roster and the rooms in `room_keys`.
+    fn store_removal(&self, key: &str, room_keys: &[String]) {
+        self.journal_forget_to(key);
+        self.persist_agent_by_key(key);
+        for room in room_keys {
+            self.persist_room_by_key(room);
         }
     }
 
@@ -1680,11 +1686,7 @@ impl Bus {
             if let Some((agent, discarded, room_keys)) = state.remove_agent(&key, None, until_ms) {
                 out.discarded += discarded;
                 out.dropped_agents.push(agent.name.to_string());
-                self.journal_forget_to(&key);
-                self.persist_agent_by_key(&key);
-                for room in &room_keys {
-                    self.persist_room_by_key(room);
-                }
+                self.store_removal(&key, &room_keys);
             }
         }
         if !out.is_empty() {

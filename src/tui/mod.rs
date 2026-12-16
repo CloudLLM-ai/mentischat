@@ -34,11 +34,13 @@ use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 use crate::gateway_link::GatewayState;
 
 mod activity;
+mod agents;
 mod banner;
 mod compose;
 mod mail;
 mod tools;
 pub use activity::{execute_activity_action, ActivityAction, ActivityOutcome, ActivityPane};
+pub use agents::execute_agent_removal;
 pub use mail::{execute_mail_action, MailAction, MailOutcome, MailPane};
 mod log_buffer;
 mod painter;
@@ -417,6 +419,11 @@ pub struct Dashboard {
     last_invite_token: Option<(String, String)>,
     /// Optional handler executing room actions (`Operator` in the daemon).
     agent_key: Option<tools::AgentKeyLookup>,
+    /// Removing an agent: the daemon's handler, the open question and what
+    /// the last answer did.
+    agent_remover: Option<agents::AgentRemover>,
+    removal: Option<agents::Removal>,
+    agent_status: Option<(bool, String)>,
     room_handler: Option<RoomActionHandler>,
     /// Last rendered clickable rectangle of the `DASHBOARD` tile.
     dashboard_url_rect: Rect,
@@ -512,6 +519,9 @@ impl Dashboard {
             room_status: None,
             last_invite_token: None,
             agent_key: None,
+            agent_remover: None,
+            removal: None,
+            agent_status: None,
             room_handler: None,
             dashboard_url_rect: Rect::default(),
             env_table_area: Rect::default(),
@@ -652,10 +662,7 @@ impl Dashboard {
             self.apply_log_filter();
         }
         self.refresh_overlay();
-        self.overview = overview;
-        let sel = self.table.selected().unwrap_or(0);
-        self.table
-            .select(Some(sel.min(self.overview.agents.len().saturating_sub(1))));
+        self.show_roster(overview);
     }
 
     /// The pane the arrow keys currently scroll.
@@ -710,6 +717,7 @@ impl Dashboard {
         }
         self.draw_copy_toast(f, f.area());
         self.draw_overlay(f);
+        self.draw_removal(f);
         if let Some(editor) = &self.editor {
             editor.draw(f);
         }
@@ -1994,8 +2002,12 @@ impl Dashboard {
 
     fn draw_agents(&mut self, f: &mut Frame, area: Rect) {
         let count = self.overview.agents.len();
-        let block =
+        let mut block =
             panel(self.focus == Focus::Agents).title(format!(" Registered agents ({count}) "));
+        if let Some((ok, text)) = &self.agent_status {
+            let color = if *ok { Color::Green } else { Color::Red };
+            block = block.title(Line::styled(format!(" {} ", plain(text)), bold(color)));
+        }
         if count == 0 {
             let msg =
                 Paragraph::new(Span::styled("no agents registered yet", secondary())).block(block);
@@ -2336,7 +2348,9 @@ impl Dashboard {
             ]
         };
         let needs_restart = self.config.needs_restart();
-        let pane_hints: Vec<[Span; 2]> = if self.log_popup.is_some() {
+        let pane_hints: Vec<[Span; 2]> = if self.removal.is_some() {
+            vec![hint("y", "remove"), hint("n/Esc", "cancel")]
+        } else if self.log_popup.is_some() {
             vec![
                 hint("↑↓", "scroll"),
                 hint("PgUp/PgDn", "page"),
@@ -2386,6 +2400,7 @@ impl Dashboard {
                 (Focus::Agents, _) => vec![
                     hint("↑↓", "select row"),
                     hint("Enter", "details"),
+                    hint("D", "remove"),
                     hint("M", "mail"),
                 ],
                 (Focus::Env, _) => vec![
@@ -2401,6 +2416,7 @@ impl Dashboard {
             && self.env_edit.is_none()
             && self.log_popup.is_none()
             && self.room_prompt.is_none()
+            && self.removal.is_none()
         {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
@@ -3402,6 +3418,12 @@ impl Dashboard {
     /// clicking a visible log row opens its full popup; clicking `[×]` or
     /// outside the popup closes it; scroll wheel scrolls the popup or pane.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        if self.removal.is_some() {
+            if kind == MouseEventKind::Down(MouseButton::Left) {
+                self.click_removal(column, row);
+            }
+            return;
+        }
         if self.editor.is_some()
             || self.overlay.is_some()
             || self.room_prompt.is_some()
@@ -3625,6 +3647,13 @@ impl Dashboard {
     /// Applies one key press. Returns `true` when the user asked to quit
     /// (`q`, `Esc` when no overlay is open, `Ctrl-C`, or confirmed restart `R`).
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if self.removal.is_some() {
+            if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+                return true;
+            }
+            self.answer_removal(code);
+            return false;
+        }
         if self.editor.is_some() || self.overlay.is_some() {
             if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
                 return true;
@@ -3893,6 +3922,9 @@ impl Dashboard {
                 }
             }
             KeyCode::Enter if self.focus == Focus::Agents => self.open_agent_details(),
+            KeyCode::Char('D') | KeyCode::Delete if self.focus == Focus::Agents => {
+                self.ask_removal();
+            }
             KeyCode::Enter if self.focus == Focus::Env => self.open_env_editor(),
             KeyCode::Char(' ') if self.focus == Focus::Env => self.cycle_selected_env(),
             KeyCode::Char('d') | KeyCode::Backspace if self.focus == Focus::Env => {

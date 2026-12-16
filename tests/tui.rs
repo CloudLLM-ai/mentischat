@@ -3,12 +3,12 @@
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mentischat::bus::{
-    AgentOverview, Ban, Bus, OperatorMember, OperatorRoom, OperatorRoomMessage, Overview, Role,
-    SignedRequest, TrafficLog,
+    AgentOverview, Ban, Bus, OperatorMember, OperatorRoom, OperatorRoomMessage, Overview, Presence,
+    Role, SignedRequest, TrafficLog,
 };
 use mentischat::config::{EnvKey, RuntimeConfig};
 use mentischat::dashboard::operator::Operator;
@@ -974,8 +974,6 @@ fn clicking_a_log_entry_opens_full_popup_that_closes_cleanly() {
 /// bottom toast notification. Secret PIN values are never copied.
 #[test]
 fn clicking_values_auto_selects_copies_to_clipboard_and_shows_bottom_toast() {
-    use std::sync::Mutex;
-
     let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = copied.clone();
     let cfg = Arc::new(RuntimeConfig::from_env(
@@ -1356,8 +1354,6 @@ fn rooms_tab_switches_by_click_and_key_and_streams_live_messages() {
 /// invite tokens, revoke peer access (kick/ban/unban), and create new rooms.
 #[test]
 fn rooms_tab_creates_invites_mints_tokens_and_revokes_peer_access() {
-    use std::sync::Mutex;
-
     let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = actions.clone();
     let mut dash = dashboard().with_room_handler(move |act| {
@@ -1846,8 +1842,6 @@ async fn stats_tab_renders_telemetry_and_switches_windows() {
 /// optimistically, and deletes it from both `Bus` and SQLite end-to-end.
 #[tokio::test]
 async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
-    use std::sync::Mutex;
-
     let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = actions.clone();
     let mut dash = dashboard().with_room_handler(move |act| {
@@ -1939,8 +1933,6 @@ async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
 /// demote, kick, ban, or unban them by click or hotkey.
 #[test]
 fn rooms_left_split_shows_participants_and_promotes_selected_member() {
-    use std::sync::Mutex;
-
     let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = actions.clone();
     let mut dash = dashboard().with_room_handler(move |act| {
@@ -2313,8 +2305,6 @@ fn tui_env_persist_space_toggle_and_bidi_sanitization() {
 
 #[test]
 fn tui_rooms_prompts_create_revoke_delete_and_message_popup() {
-    use std::sync::Mutex;
-
     let actions: Arc<Mutex<Vec<RoomAction>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = actions.clone();
     let mut dash = dashboard().with_room_handler(move |act| {
@@ -2574,8 +2564,6 @@ fn tui_stats_tab_renders_empty_and_populated_reports_and_handles_window_clicks_a
 
 #[test]
 fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
-    use std::sync::Mutex;
-
     let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let copied_ref = copied.clone();
     let mut dash = dashboard().with_clipboard(move |text| {
@@ -3814,4 +3802,156 @@ fn oversized_paste_cannot_submit_a_partial_room_draft() {
             text: "new draft".into()
         }]
     );
+}
+
+fn focus_agents(dash: &mut Dashboard) {
+    while dash.focus() != Focus::Agents {
+        dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    }
+}
+
+fn press(dash: &mut Dashboard, c: char) {
+    assert!(!dash.on_key(KeyCode::Char(c), KeyModifiers::NONE));
+}
+
+#[test]
+fn the_agents_table_lists_the_most_recently_seen_first() {
+    let mut dash = dashboard();
+    dash.update(
+        vec![],
+        overview(
+            0,
+            vec![
+                agent("Ancient", 90_000, 0),
+                agent("Fresh", 2, 0),
+                agent("Middle", 600, 0),
+            ],
+        ),
+    );
+    let text = rendered(&mut dash, 120, 40);
+    let at = |n: &str| text.find(n).unwrap_or_else(|| panic!("{n} in {text}"));
+    assert!(at("Fresh") < at("Middle") && at("Middle") < at("Ancient"));
+}
+
+/// Rows move every second now, so the marker follows the agent: a removal
+/// confirmed a moment later must not land on whoever took its row.
+#[test]
+fn the_marker_stays_on_its_agent_when_the_rows_move() {
+    let mut dash = dashboard();
+    dash.update(
+        vec![],
+        overview(0, vec![agent("Vega", 1, 0), agent("Orion", 50, 0)]),
+    );
+    focus_agents(&mut dash);
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(dash.selected_agent(), Some("Orion"));
+    dash.update(
+        vec![],
+        overview(0, vec![agent("Vega", 60, 0), agent("Orion", 0, 0)]),
+    );
+    assert_eq!(dash.selected_agent(), Some("Orion"));
+    // Outside the table nobody is choosing, and the top is what matters.
+    dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    dash.update(
+        vec![],
+        overview(0, vec![agent("Vega", 0, 0), agent("Orion", 9, 0)]),
+    );
+    assert_eq!(dash.selected_agent(), Some("Vega"));
+}
+
+#[test]
+fn removing_an_agent_asks_first_and_names_what_goes() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let mut dash = dashboard().with_agent_remover(move |name, idle| {
+        seen.lock()
+            .unwrap()
+            .push((name.to_string(), idle.as_secs()));
+        Ok(format!("removed {name}, 3 messages deleted"))
+    });
+    let gone = AgentOverview {
+        provider: Some("anthropic".into()),
+        harness_name: Some("claude_code".into()),
+        model_name: Some("claude-opus".into()),
+        ..agent("Orion", 7_200, 3)
+    };
+    let roster = overview(0, vec![agent("Vega", 1, 0), gone]);
+    dash.update(vec![], roster.clone());
+    focus_agents(&mut dash);
+    assert!(rendered(&mut dash, 120, 40).contains("D remove"));
+    dash.on_key(KeyCode::Down, KeyModifiers::NONE);
+
+    press(&mut dash, 'D');
+    let text = rendered(&mut dash, 120, 40);
+    for part in [
+        "Are you sure you want to remove Orion?",
+        "anthropic",
+        "claude_code",
+        "claude-opus",
+        "2h",
+        "3 messages waiting",
+    ] {
+        assert!(text.contains(part), "{part} in {text}");
+    }
+    // Neither Enter nor a cancel removes anything, and q does not quit.
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut dash, 'q');
+    press(&mut dash, 'n');
+    assert!(!rendered(&mut dash, 120, 40).contains("Are you sure"));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // The question is about the agent it named, even if the rows move.
+    press(&mut dash, 'D');
+    dash.update(
+        vec![],
+        overview(0, vec![agent("Zed", 0, 0), agent("Vega", 1, 0)]),
+    );
+    press(&mut dash, 'y');
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "Orion");
+    assert!((7_199..7_230).contains(&calls[0].1), "{calls:?}");
+    assert!(rendered(&mut dash, 120, 40).contains("removed Orion, 3 messages deleted"));
+}
+
+#[test]
+fn the_removal_question_can_be_answered_with_the_mouse() {
+    let mut dash = dashboard().with_agent_remover(|_, _| Err("Orion was just seen".into()));
+    dash.update(vec![], overview(0, vec![agent("Orion", 7_200, 0)]));
+    focus_agents(&mut dash);
+    for (button, kept) in [("[n] Cancel", false), ("[y] Remove", true)] {
+        press(&mut dash, 'D');
+        let buf = painted(&mut dash, 100, 30);
+        let (x, y) = (0..30)
+            .find_map(|y| {
+                let row = row_text(&buf, y);
+                let at = row.find(button)?;
+                Some((row[..at].chars().count() as u16, y))
+            })
+            .expect("button");
+        dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x + 1, y);
+        let text = rendered(&mut dash, 100, 30);
+        assert!(!text.contains("Are you sure"));
+        assert_eq!(text.contains("Orion was just seen"), kept);
+    }
+    // A tiny terminal still draws it.
+    press(&mut dash, 'D');
+    painted(&mut dash, 12, 4);
+}
+
+#[test]
+fn a_connected_agent_is_not_offered_for_removal() {
+    let mut dash = dashboard();
+    let here = AgentOverview {
+        presence: Presence {
+            listening: true,
+            ..Presence::default()
+        },
+        ..agent("Vega", 4_000, 0)
+    };
+    dash.update(vec![], overview(0, vec![here]));
+    focus_agents(&mut dash);
+    press(&mut dash, 'D');
+    let text = rendered(&mut dash, 120, 40);
+    assert!(text.contains("Vega is connected") && !text.contains("Are you sure"));
 }

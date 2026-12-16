@@ -1,4 +1,5 @@
 UNRELEASED
+  - docs(agents): skill v9, MCP startup and room briefings explain how to pair one proxy with a wake watcher and recover after restart. Terminal and dashboard prompts use the daemon address, including custom ports. The browser offers manual copy when clipboard access fails.
   - feat(tui): the agents table lists the most recently seen first, and the marker stays on its agent as the rows move. **D** on a row removes an agent that is gone, after a question that names its provider, harness, model, when it was last seen and how many direct messages wait for it. It does what the idle sweep does after 24 hours, now: the mail is deleted, the agent leaves its rooms, and a name with a key stays reserved for that key. A connected agent, one seen again while the question was open, and the daemon's own operator are kept. New `Bus::remove_absent_agent`.
   - feat(tui): Participants shows each member’s listening status. Click or Tab into the message box below the room conversation to type, wrap, edit and send without opening a popup. Each room keeps its own draft.
 

@@ -73,8 +73,8 @@ impl Dashboard {
  M Mail (Agents: selected recipient)   A Activity and expiry sweep
 
  Rooms
- J Join   L Leave   m Message   Enter Inspect latest   a Copy prompt
- Enter sends   Ctrl+J inserts a newline   Esc cancels
+ J Join   L Leave   Tab or click to type   Enter Inspect latest   a Copy prompt
+ Enter sends   Ctrl+J newline   Ctrl+U clear   Esc leaves the box
  n Create: name [description]   Tab switches public/private
  P Pause or resume   D Delete   i Invite   t Token: agent or * [seconds]
  X Revoke token or ID   T Copy join prompt with token
@@ -111,6 +111,17 @@ impl Dashboard {
             return;
         }
         if self.overlay.is_some() || self.log_popup.is_some() {
+            return;
+        }
+        if self.composing() && self.room_prompt.is_none() && self.env_edit.is_none() {
+            if let Some(d) = self
+                .selected_room
+                .as_ref()
+                .and_then(|name| self.drafts.get_mut(name))
+            {
+                d.paste(text);
+                self.room_status = None;
+            }
             return;
         }
         let input = match self.room_prompt.as_mut() {

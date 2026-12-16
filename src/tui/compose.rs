@@ -1,19 +1,19 @@
 //! Terminal input for operator messages. A draft always names its destination,
 //! even if a refresh removes the selected room or changes its membership.
 
-use super::{bold, plain, secondary, Dashboard, RoomAction};
+use super::{bold, plain, secondary, Dashboard, Focus, MainTab, RoomAction, RoomsSubFocus};
 use crate::bus::MAX_BODY_BYTES;
 use ratatui::{
     crossterm::event::{KeyCode, KeyModifiers},
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
     Frame,
 };
 
 enum Purpose {
-    Post(String),
+    Post,
     Pause(String),
     Resume(String),
     Revoke(String),
@@ -22,10 +22,10 @@ enum Purpose {
 
 pub(super) struct Editor {
     purpose: Purpose,
-    text: String,
+    pub(super) text: String,
     // A byte offset, always on a character boundary.
     cursor: usize,
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 impl Editor {
@@ -72,15 +72,17 @@ impl Editor {
             KeyCode::End => self.cursor = self.text.len(),
             KeyCode::Delete => {
                 self.text.drain(self.cursor..next);
+                self.error = None;
             }
             KeyCode::Backspace => {
                 self.text.drain(prev..self.cursor);
+                self.error = None;
                 self.cursor = prev;
             }
-            KeyCode::Enter if matches!(self.purpose, Purpose::Post(_)) => self.insert("\n"),
+            KeyCode::Enter if matches!(self.purpose, Purpose::Post) => self.insert("\n"),
             KeyCode::Char('j')
                 if mods.contains(KeyModifiers::CONTROL)
-                    && matches!(self.purpose, Purpose::Post(_)) =>
+                    && matches!(self.purpose, Purpose::Post) =>
             {
                 self.insert("\n")
             }
@@ -96,20 +98,20 @@ impl Editor {
 
     pub(super) fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        if !matches!(self.purpose, Purpose::Post(_)) && text.trim_end().contains('\n') {
+        if !matches!(self.purpose, Purpose::Post) && text.trim_end().contains('\n') {
             self.error = Some("Expected one line".into());
             return;
         }
-        self.insert(if matches!(self.purpose, Purpose::Post(_)) {
+        self.insert(if matches!(self.purpose, Purpose::Post) {
             &text
         } else {
             text.trim_end()
         });
     }
 
-    pub(super) fn draw(&self, f: &mut Frame, operator: &str) {
+    pub(super) fn draw(&self, f: &mut Frame) {
         let title = match &self.purpose {
-            Purpose::Post(room) => format!("Message #{room} as {operator}"),
+            Purpose::Post => return,
             Purpose::Pause(room) => format!("Pause #{room} · optional reason sent to members"),
             Purpose::Resume(room) => format!("Resume #{room}?"),
             Purpose::Revoke(room) => format!("Revoke invite for #{room} · paste token or ID"),
@@ -117,13 +119,7 @@ impl Editor {
         };
         let area = f.area();
         let w = area.width.min(98);
-        let h = area
-            .height
-            .min(if matches!(self.purpose, Purpose::Post(_)) {
-                10
-            } else {
-                6
-            });
+        let h = area.height.min(6);
         let popup = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -139,7 +135,6 @@ impl Editor {
         let [body, footer] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
         let hint = match &self.purpose {
-            Purpose::Post(_) => "Enter send · Ctrl+J newline · Esc cancel",
             Purpose::Search => "Enter apply · Esc cancel",
             _ => "Enter confirm · Esc cancel",
         };
@@ -148,83 +143,236 @@ impl Editor {
             |e| Span::styled(plain(e), bold(Color::Red)),
         );
         f.render_widget(Paragraph::new(note), footer);
+        self.draw_text(f, body, true);
+    }
+
+    // All offsets are in the original UTF-8 draft. Visual wraps never become
+    // newlines in the message. Rendering and hit testing share these rows.
+    fn rows(&self, body: Rect) -> (Vec<std::ops::Range<usize>>, usize, usize) {
+        let width = usize::from(body.width.max(1));
+        let mut rows = Vec::new();
+        let (mut start, mut col) = (0, 0);
+        for (offset, ch) in self.text.char_indices() {
+            if ch == '\n' {
+                rows.push(start..offset);
+                start = offset + 1;
+                col = 0;
+                continue;
+            }
+            let cells = cell_width(ch);
+            if col > 0 && col + cells > width {
+                rows.push(start..offset);
+                start = offset;
+                col = 0;
+            }
+            col += cells;
+        }
+        rows.push(start..self.text.len());
+        if col >= width {
+            rows.push(self.text.len()..self.text.len());
+        }
+        let caret = rows
+            .partition_point(|row| row.start <= self.cursor)
+            .saturating_sub(1);
+        let first = (caret + 1).saturating_sub(usize::from(body.height));
+        (rows, caret, first)
+    }
+
+    fn draw_text(&self, f: &mut Frame, body: Rect, focused: bool) {
         if body.is_empty() {
             return;
         }
-        // Wrap by terminal cells, including wide glyphs. Keep the insertion point
-        // visible when a paste is longer than the editor.
-        let mut line = Line::default();
-        let mut lines = Vec::new();
-        let mut column = 0;
-        let mut caret = 0;
-        for (part, cursor) in [
-            (&self.text[..self.cursor], false),
-            ("█", true),
-            (&self.text[self.cursor..], false),
-        ] {
-            for (i, segment) in part.split('\n').enumerate() {
-                if i > 0 {
-                    lines.push(std::mem::take(&mut line));
-                    column = 0;
-                }
-                let safe = plain(segment);
-                let mut start = 0;
-                for (offset, ch) in safe.char_indices() {
-                    let mut buf = [0; 4];
-                    let width = Span::raw(&*ch.encode_utf8(&mut buf)).width();
-                    if column + width > usize::from(body.width) {
-                        if start < offset {
-                            line.push_span(safe[start..offset].to_owned());
-                        }
-                        start = offset;
-                        lines.push(std::mem::take(&mut line));
-                        column = 0;
-                    }
-                    column += width;
-                }
-                if cursor {
-                    caret = lines.len();
-                }
-                let style = if cursor {
-                    bold(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-                line.push_span(Span::styled(safe[start..].to_owned(), style));
-            }
+        let (rows, caret, first) = self.rows(body);
+        let lines: Vec<_> = rows
+            .iter()
+            .skip(first)
+            .take(body.height.into())
+            .map(|row| Line::raw(plain(&self.text[row.clone()])))
+            .collect();
+        f.render_widget(Paragraph::new(lines), body);
+        if focused {
+            let column = Span::raw(plain(&self.text[rows[caret].start..self.cursor])).width();
+            f.set_cursor_position((
+                body.x + (column as u16).min(body.width - 1),
+                body.y + (caret - first) as u16,
+            ));
         }
-        lines.push(line);
-        let first = (caret + 1).saturating_sub(usize::from(body.height));
-        f.render_widget(Paragraph::new(lines.split_off(first)), body);
+    }
+
+    fn position(&mut self, body: Rect, click: Option<(u16, u16)>, down: bool) {
+        if body.is_empty() {
+            return;
+        }
+        let (rows, caret, first) = self.rows(body);
+        let (target, column) = if let Some((x, y)) = click {
+            (first + usize::from(y - body.y), usize::from(x - body.x))
+        } else {
+            let col = Span::raw(plain(&self.text[rows[caret].start..self.cursor])).width();
+            (
+                if down {
+                    caret + 1
+                } else {
+                    caret.saturating_sub(1)
+                },
+                col,
+            )
+        };
+        let Some(row) = rows.get(target) else {
+            if click.is_some() {
+                self.cursor = self.text.len();
+            }
+            return;
+        };
+        self.cursor = row.start;
+        let mut col = 0;
+        for ch in self.text[row.clone()].chars() {
+            col += cell_width(ch);
+            if col > column {
+                break;
+            }
+            self.cursor += ch.len_utf8();
+        }
+        // A soft wrap shares its end offset with the next row.
+        if rows
+            .get(target + 1)
+            .is_some_and(|next| next.start == self.cursor)
+        {
+            self.cursor = self.text[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+        }
+    }
+}
+
+fn cell_width(ch: char) -> usize {
+    if ch.is_ascii() || ch.is_control() {
+        return 1;
+    }
+    Span::raw(plain(ch.encode_utf8(&mut [0; 4]))).width()
+}
+
+fn input_body(area: Rect) -> Rect {
+    if area.height >= 3 {
+        Block::bordered().inner(area)
+    } else {
+        area
     }
 }
 
 impl Dashboard {
-    fn posting_room(&self) -> Result<String, String> {
-        let r = self
-            .selected_room_index()
-            .and_then(|i| self.rooms.get(i))
-            .ok_or("Select a room first")?;
-        if !r.signed {
-            return Err("Cannot sign a post in an unsigned room".into());
-        }
-        if r.encrypted {
-            return Err("Post from an MLS client in encrypted rooms".into());
-        }
-        if !self.is_operator_member(r) {
-            return Err(self.view_only_hint(r));
-        }
-        if r.paused && !self.is_operator_admin(r) {
-            return Err("Room paused. Only admins can post.".into());
-        }
-        Ok(r.room.clone())
+    pub(super) fn posting_room(&self) -> Option<&str> {
+        let room = self.rooms.get(self.selected_room_index()?)?;
+        (room.signed
+            && !room.encrypted
+            && self.is_operator_member(room)
+            && (!room.paused || self.is_operator_admin(room)))
+        .then_some(room.room.as_str())
     }
 
-    pub(super) fn open_message(&mut self) {
+    pub(super) fn composing(&self) -> bool {
+        self.main_tab == MainTab::Rooms
+            && self.focus == Focus::Logs
+            && self.rooms_subfocus == RoomsSubFocus::Composer
+    }
+
+    pub(super) fn focus_composer(&mut self) -> bool {
+        let Some(room) = self.posting_room().map(str::to_owned) else {
+            return false;
+        };
         self.last_invite_token = None;
-        match self.posting_room() {
-            Ok(room) => self.editor = Some(Editor::new(Purpose::Post(room), String::new())),
-            Err(e) => self.room_status = Some((false, e)),
+        self.focus = Focus::Logs;
+        self.rooms_subfocus = RoomsSubFocus::Composer;
+        self.drafts
+            .entry(room)
+            .or_insert_with(|| Editor::new(Purpose::Post, String::new()));
+        true
+    }
+
+    pub(super) fn click_composer(&mut self, column: u16, row: u16) {
+        let body = input_body(self.composer_area);
+        if self.focus_composer() && super::rect_contains(body, column, row) {
+            if let Some(draft) = self
+                .selected_room
+                .as_ref()
+                .and_then(|name| self.drafts.get_mut(name))
+            {
+                draft.position(body, Some((column, row)), false);
+            }
+        }
+    }
+
+    pub(super) fn draw_composer(&self, f: &mut Frame, area: Rect, room: &str) {
+        if area.is_empty() {
+            return;
+        }
+        let focused = self.composing();
+        let style = if focused {
+            bold(Color::Cyan)
+        } else {
+            secondary()
+        };
+        let title = format!(
+            " Message #{} as {} ",
+            plain(room),
+            plain(&self.operator_name())
+        );
+        let body = input_body(area);
+        if area.height >= 3 {
+            let block = Block::bordered().border_style(style).title(title.as_str());
+            f.render_widget(block, area);
+        }
+        if let Some(draft) = self
+            .drafts
+            .get(room)
+            .filter(|d| focused || !d.text.is_empty())
+        {
+            draft.draw_text(f, body, focused);
+        } else {
+            let hint = if area.height >= 3 {
+                "Click or Tab to type"
+            } else {
+                &title
+            };
+            f.render_widget(Paragraph::new(Span::styled(hint, style)), body);
+        }
+    }
+
+    pub(super) fn compose_key(&mut self, key: KeyCode, mods: KeyModifiers) {
+        let Some(room) = self.selected_room.clone() else {
+            return;
+        };
+        let Some(editor) = self.drafts.get_mut(&room) else {
+            return;
+        };
+        if key == KeyCode::Esc {
+            self.rooms_subfocus = RoomsSubFocus::Messages;
+            return;
+        }
+        if matches!(key, KeyCode::Up | KeyCode::Down) {
+            editor.position(input_body(self.composer_area), None, key == KeyCode::Down);
+            return;
+        }
+        if key != KeyCode::Enter || mods.contains(KeyModifiers::SHIFT) {
+            editor.edit(key, mods);
+            self.room_status = None;
+            return;
+        }
+        if editor.text.trim().is_empty() || editor.error.is_some() {
+            return;
+        }
+        let text = editor.text.clone();
+        if self.posting_room() != Some(room.as_str()) {
+            return;
+        }
+        self.dispatch_room_action(RoomAction::SendMessage {
+            room: room.clone(),
+            text,
+        });
+        if matches!(self.room_status, Some((true, _))) {
+            self.drafts
+                .insert(room, Editor::new(Purpose::Post, String::new()));
+            self.room_msg_scroll = 0;
         }
     }
 
@@ -281,25 +429,7 @@ impl Dashboard {
                 self.refilter_logs();
                 return;
             }
-            Purpose::Post(room) => {
-                let error = match self.posting_room() {
-                    Ok(name) if name != *room => {
-                        Some("Room changed. Cancel and select the destination again.".into())
-                    }
-                    Err(e) => Some(e),
-                    _ if editor.text.trim().is_empty() => Some("Enter a message".into()),
-                    _ => None,
-                };
-                if let Some(e) = error {
-                    editor.error = Some(e);
-                    self.editor = Some(editor);
-                    return;
-                }
-                RoomAction::SendMessage {
-                    room: room.clone(),
-                    text: editor.text.clone(),
-                }
-            }
+            Purpose::Post => return,
             Purpose::Pause(room) => RoomAction::PauseRoom {
                 room: room.clone(),
                 reason: editor.text.trim().to_owned(),
@@ -314,8 +444,6 @@ impl Dashboard {
         if let Some((false, err)) = &self.room_status {
             editor.error = Some(err.clone());
             self.editor = Some(editor);
-        } else if matches!(editor.purpose, Purpose::Post(_)) {
-            self.room_msg_scroll = 0;
         } else if matches!(editor.purpose, Purpose::Revoke(_)) {
             self.last_invite_token = None;
         }

@@ -230,6 +230,7 @@ enum RoomsSubFocus {
     List,
     Participants,
     Messages,
+    Composer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,7 +354,8 @@ pub struct Dashboard {
     overlay: Option<tools::Overlay>,
     mail: MailPane,
     activity: ActivityPane,
-    room_btn_message: Rect,
+    composer_area: Rect,
+    drafts: std::collections::HashMap<String, compose::Editor>,
     log_source: Vec<String>,
     log_filter: String,
     log_paused: bool,
@@ -459,7 +461,8 @@ impl Dashboard {
             overlay: None,
             mail: MailPane::default(),
             activity: ActivityPane::default(),
-            room_btn_message: Rect::default(),
+            composer_area: Rect::default(),
+            drafts: Default::default(),
             log_source: Vec::new(),
             log_filter: String::new(),
             log_paused: false,
@@ -594,7 +597,15 @@ impl Dashboard {
             .selected_room
             .as_deref()
             .is_some_and(|sel| self.rooms.iter().any(|r| r.room.eq_ignore_ascii_case(sel)));
+        self.drafts
+            .retain(|name, _| self.rooms.iter().any(|r| r.room == *name));
+        if self.rooms_subfocus == RoomsSubFocus::Composer
+            && (!still_exists || self.posting_room() != self.selected_room.as_deref())
+        {
+            self.rooms_subfocus = RoomsSubFocus::List;
+        }
         if !still_exists {
+            self.room_status = None;
             self.selected_room = self.rooms.first().map(|r| r.room.clone());
             self.room_msg_scroll = 0;
             self.room_messages_for = None;
@@ -700,7 +711,7 @@ impl Dashboard {
         self.draw_copy_toast(f, f.area());
         self.draw_overlay(f);
         if let Some(editor) = &self.editor {
-            editor.draw(f, &self.operator_name());
+            editor.draw(f);
         }
     }
 
@@ -959,7 +970,7 @@ impl Dashboard {
     }
 
     fn draw_main_panel(&mut self, f: &mut Frame, area: Rect) {
-        self.room_btn_message = Rect::default();
+        self.composer_area = Rect::default();
         match self.main_tab {
             MainTab::Logs => {
                 self.room_list_area = Rect::default();
@@ -1384,10 +1395,28 @@ impl Dashboard {
             return;
         };
 
-        let [head_area, members_area, msgs_area, bar_area] = Layout::vertical([
+        let writable = self.posting_room().is_some();
+        let height = if writable {
+            right_area.height.saturating_sub(4).min(
+                if self.composing()
+                    || self
+                        .drafts
+                        .get(&room.room)
+                        .is_some_and(|d| !d.text.is_empty())
+                {
+                    5
+                } else {
+                    3
+                },
+            )
+        } else {
+            0
+        };
+        let [head_area, members_area, msgs_area, composer, bar_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
+            Constraint::Length(height),
             Constraint::Length(1),
         ])
         .areas(right_area);
@@ -1532,24 +1561,6 @@ impl Dashboard {
                 Style::new().fg(Color::Red),
             ));
         }
-        let members_area = if room.signed
-            && !room.encrypted
-            && self.is_operator_member(&room)
-            && (!room.paused || is_op_admin)
-            && members_area.width >= 11
-        {
-            let [button, remaining] =
-                Layout::horizontal([Constraint::Length(11), Constraint::Fill(1)])
-                    .areas(members_area);
-            self.room_btn_message = button;
-            f.render_widget(
-                Paragraph::new(Span::styled(" [Message]", bold(Color::Green))),
-                button,
-            );
-            remaining
-        } else {
-            members_area
-        };
         f.render_widget(Paragraph::new(Line::from(access_spans)), members_area);
 
         // Live streaming message pane (chronological, auto-following newest at bottom).
@@ -1599,6 +1610,8 @@ impl Dashboard {
             }
         }
 
+        self.composer_area = composer;
+        self.draw_composer(f, composer, &room.room);
         self.draw_room_bottom_bar(f, bar_area, Some(&room));
     }
 
@@ -1700,6 +1713,27 @@ impl Dashboard {
             );
             return;
         }
+        if self.composing() {
+            if let Some(error) = self
+                .selected_room()
+                .and_then(|r| self.drafts.get(r))
+                .and_then(|d| d.error.as_deref())
+            {
+                f.render_widget(
+                    Paragraph::new(Span::styled(plain(error), bold(Color::Red))),
+                    area,
+                );
+                return;
+            }
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    " Enter send · Ctrl+J newline · Esc leave input",
+                    secondary(),
+                )),
+                area,
+            );
+            return;
+        }
         let hint = match room {
             None => " n new room".into(),
             Some(r) if !r.signed => " Unsigned room · n new room".into(),
@@ -1707,7 +1741,7 @@ impl Dashboard {
             Some(r) if !self.is_operator_admin(r) => {
                 self.view_only_hint(r)
             }
-            _ => " m message · P pause/resume · i invite · t token · x revoke · D del · n new · L leave".to_string(),
+            _ => " Tab to type · P pause/resume · i invite · t token · x revoke · D del · n new · L leave".to_string(),
         };
         f.render_widget(Paragraph::new(Span::styled(hint, secondary())), area);
     }
@@ -2309,6 +2343,14 @@ impl Dashboard {
                 hint("Click/c", "copy"),
                 hint("Esc/Enter", "close"),
             ]
+        } else if self.composing() {
+            vec![
+                hint("Enter", "send"),
+                hint("Ctrl+J", "newline"),
+                hint("Ctrl+U", "clear"),
+                hint("Tab", "pane"),
+                hint("Esc", "unfocus"),
+            ]
         } else if self.env_edit.is_some() {
             vec![hint("Enter", "save"), hint("Esc", "cancel")]
         } else if self.room_prompt.is_some() {
@@ -2328,7 +2370,6 @@ impl Dashboard {
                 ],
                 (Focus::Logs, MainTab::Rooms) => vec![
                     hint("?", "help"),
-                    hint("m", "message"),
                     hint("↑↓", "scroll"),
                     hint("←→", "tab"),
                     hint("Tab", "pane"),
@@ -2356,7 +2397,11 @@ impl Dashboard {
             }
         };
         let mut common = Vec::new();
-        if self.env_edit.is_none() && self.log_popup.is_none() && self.room_prompt.is_none() {
+        if !self.composing()
+            && self.env_edit.is_none()
+            && self.log_popup.is_none()
+            && self.room_prompt.is_none()
+        {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
             // The key follows what is asked for, not what the gateway is
@@ -2430,7 +2475,7 @@ impl Dashboard {
                         self.selected_participant = Some(row.agent.clone());
                     }
                 }
-                RoomsSubFocus::Messages => {
+                RoomsSubFocus::Messages | RoomsSubFocus::Composer => {
                     // Chronological (newest at bottom): Up scrolls back into
                     // older messages, Down moves toward the live bottom.
                     self.room_msg_scroll = if up {
@@ -2818,6 +2863,7 @@ impl Dashboard {
                 } else if is_leave {
                     self.apply_local_membership(&target_room, false);
                 } else if is_delete {
+                    self.drafts.remove(&target_room);
                     self.rooms
                         .retain(|r| !r.room.eq_ignore_ascii_case(&target_room));
                     if self
@@ -2866,6 +2912,9 @@ impl Dashboard {
         else {
             return;
         };
+        if !joined {
+            self.drafts.remove(&r.room);
+        }
         r.members.retain(|m| !m.agent.eq_ignore_ascii_case(&op));
         if joined {
             r.invited.retain(|i| !i.eq_ignore_ascii_case(&op));
@@ -2901,7 +2950,7 @@ impl Dashboard {
             return if room.paused {
                 " Paused · only admins can post · L leave".into()
             } else {
-                format!(" m message · L leave · {tail}")
+                format!(" Tab to type · L leave · {tail}")
             };
         }
         match self.join_eligibility(room) {
@@ -3395,6 +3444,9 @@ impl Dashboard {
         }
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.composing() && !rect_contains(self.composer_area, column, row) {
+                    self.rooms_subfocus = RoomsSubFocus::Messages;
+                }
                 if rect_contains(self.dashboard_url_rect, column, row) {
                     let url = self.info.dashboard_url();
                     self.copy_value(CopyTarget::DashboardUrl, "Dashboard URL", url);
@@ -3429,10 +3481,10 @@ impl Dashboard {
                     self.focus = Focus::Logs;
                     self.open_log_popup(self.log_scroll.saturating_add(offset));
                 } else if self.main_tab == MainTab::Rooms
-                    && rect_contains(self.room_btn_message, column, row)
+                    && rect_contains(self.composer_area, column, row)
                 {
                     self.focus = Focus::Logs;
-                    self.open_message();
+                    self.click_composer(column, row);
                 } else if self.main_tab == MainTab::Rooms
                     && rect_contains(self.room_btn_invite, column, row)
                 {
@@ -3593,6 +3645,13 @@ impl Dashboard {
         if self.room_prompt.is_some() {
             return self.on_room_prompt_key(code, mods);
         }
+        if self.composing() && !matches!(code, KeyCode::Tab | KeyCode::BackTab) {
+            if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+                return true;
+            }
+            self.compose_key(code, mods);
+            return false;
+        }
         match code {
             KeyCode::Char('?') => self.overlay = Some(tools::Overlay::Help),
             KeyCode::Char('M') => {
@@ -3607,9 +3666,6 @@ impl Dashboard {
                 self.open_mail(to);
             }
             KeyCode::Char('A') => self.open_activity(),
-            KeyCode::Char('m') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
-                self.open_message()
-            }
             KeyCode::Char('P') if self.focus == Focus::Logs && self.main_tab == MainTab::Rooms => {
                 self.open_pause()
             }
@@ -3705,7 +3761,12 @@ impl Dashboard {
                             self.rooms_subfocus = RoomsSubFocus::Messages;
                             return false;
                         }
-                        RoomsSubFocus::Messages => {}
+                        RoomsSubFocus::Messages => {
+                            if self.focus_composer() {
+                                return false;
+                            }
+                        }
+                        RoomsSubFocus::Composer => {}
                     }
                 }
                 self.focus = match (self.focus, self.show_env) {
@@ -3721,6 +3782,10 @@ impl Dashboard {
                 let in_rooms = self.main_tab == MainTab::Rooms && !self.rooms.is_empty();
                 if self.focus == Focus::Logs && in_rooms {
                     match self.rooms_subfocus {
+                        RoomsSubFocus::Composer => {
+                            self.rooms_subfocus = RoomsSubFocus::Messages;
+                            return false;
+                        }
                         RoomsSubFocus::Messages => {
                             self.rooms_subfocus = RoomsSubFocus::Participants;
                             return false;
@@ -3737,7 +3802,7 @@ impl Dashboard {
                     (Focus::Logs, false) | (Focus::Env, _) => Focus::Agents,
                     (Focus::Agents, _) => Focus::Logs,
                 };
-                if self.focus == Focus::Logs && in_rooms {
+                if self.focus == Focus::Logs && in_rooms && !self.focus_composer() {
                     self.rooms_subfocus = RoomsSubFocus::Messages;
                 }
             }

@@ -3383,8 +3383,10 @@ fn participant_can_compose_without_triggering_dashboard_shortcuts() {
         unread: 0,
     });
     let (mut dash, actions) = join_dash(vec![room], Ok("sent".into()));
-    assert!(rendered(&mut dash, 120, 32).contains("[Message]"));
-    dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(rendered(&mut dash, 120, 32).contains("Click or Tab to type"));
+    for _ in 0..3 {
+        dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    }
     for c in "quiet 🚀".chars() {
         assert!(!dash.on_key(KeyCode::Char(c), KeyModifiers::NONE));
     }
@@ -3421,7 +3423,7 @@ fn mouse_composer_posts_verified_multiline_message_on_real_bus() {
     let rooms = rt.block_on(bus.operator_view()).unwrap().rooms;
     assert_eq!(rooms[0].description.as_deref(), Some("Talking to agents"));
     dash.update_rooms(rooms, None);
-    let (x, y) = find(&painted(&mut dash, 140, 36), "[Message]");
+    let (x, y) = find(&painted(&mut dash, 140, 36), "Click or Tab to type");
     dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x, y);
     dash.on_paste("qD\r\nhello 🌎!");
     dash.on_key(KeyCode::Left, KeyModifiers::NONE);
@@ -3446,7 +3448,9 @@ fn failed_send_keeps_draft_and_refresh_cannot_redirect_it() {
         vec![sample_rooms()[1].clone()],
         Err("delivery failed".into()),
     );
-    dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+    for _ in 0..3 {
+        dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+    }
     dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
     assert!(actions.lock().unwrap().is_empty());
     dash.on_paste("private draft");
@@ -3476,8 +3480,10 @@ fn blocked_rooms_never_dispatch_plaintext() {
     unsigned.signed = false;
     for room in [paused, encrypted, unsigned, sample_rooms()[0].clone()] {
         let (mut dash, actions) = join_dash(vec![room], Ok("ok".into()));
-        assert!(!rendered(&mut dash, 140, 32).contains("[Message]"));
-        dash.on_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(!rendered(&mut dash, 140, 32).contains("Click or Tab to type"));
+        for _ in 0..3 {
+            dash.on_key(KeyCode::Tab, KeyModifiers::NONE);
+        }
         dash.on_paste("secret");
         dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(actions.lock().unwrap().is_empty());
@@ -3713,4 +3719,99 @@ fn participants_follow_live_presence_without_losing_unread_counts() {
         let (_, y) = find(&buf, "* operator");
         assert!(row_text(&buf, y).contains("away"));
     }
+}
+
+#[test]
+fn inline_room_draft_wraps_and_survives_tab_and_resize_without_inserting_newlines() {
+    let (mut dash, actions) = join_dash(vec![sample_rooms()[1].clone()], Ok("sent".into()));
+    let none = KeyModifiers::NONE;
+    for _ in 0..3 {
+        dash.on_key(KeyCode::Tab, none);
+    }
+    let text = format!("start{}end", "x".repeat(68));
+    dash.on_paste(&text);
+    let buf = painted(&mut dash, 90, 40);
+    let (_, top) = find(&buf, "startxxx");
+    let (_, bottom) = find(&buf, "xxxend");
+    assert!(bottom > top);
+    dash.on_key(KeyCode::Tab, none);
+    assert_eq!(dash.focus(), Focus::Agents);
+    dash.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert!(rendered(&mut dash, 148, 40).contains(&text));
+    dash.on_key(KeyCode::Enter, none);
+    dash.on_key(KeyCode::Char('m'), none);
+    dash.on_key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    dash.on_paste("q?AD");
+    dash.on_key(KeyCode::Enter, none);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![
+            RoomAction::SendMessage {
+                room: "secret".into(),
+                text
+            },
+            RoomAction::SendMessage {
+                room: "secret".into(),
+                text: "m\nq?AD".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn inline_room_drafts_stay_with_their_room_and_support_mouse_and_arrow_edits() {
+    let first = sample_rooms()[1].clone();
+    let mut second = first.clone();
+    second.room = "second".into();
+    let (mut dash, actions) = join_dash(vec![first, second], Ok("sent".into()));
+    let none = KeyModifiers::NONE;
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let (x, y) = find(&painted(&mut dash, 120, 40), "Click or Tab to type");
+    dash.on_mouse(click, x, y);
+    dash.on_paste("first line\nsecond line");
+    let (x, y) = find(&painted(&mut dash, 120, 40), "second line");
+    dash.on_mouse(click, x + 2, y);
+    dash.on_key(KeyCode::Up, none);
+    dash.on_paste("!");
+    let (x, y) = find(&painted(&mut dash, 120, 40), "#second");
+    dash.on_mouse(click, x, y);
+    assert!(!rendered(&mut dash, 120, 40).contains("fi!rst"));
+    dash.on_key(KeyCode::Up, none);
+    let (x, y) = find(&painted(&mut dash, 120, 40), "fi!rst line");
+    dash.on_mouse(click, x, y);
+    dash.on_key(KeyCode::Enter, none);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::SendMessage {
+            room: "secret".into(),
+            text: "fi!rst line\nsecond line".into()
+        }]
+    );
+}
+
+#[test]
+fn oversized_paste_cannot_submit_a_partial_room_draft() {
+    let (mut dash, actions) = join_dash(vec![sample_rooms()[1].clone()], Ok("sent".into()));
+    let none = KeyModifiers::NONE;
+    for _ in 0..3 {
+        dash.on_key(KeyCode::Tab, none);
+    }
+    dash.on_paste("partial");
+    dash.on_paste(&"x".repeat(mentischat::bus::MAX_BODY_BYTES));
+    assert!(rendered(&mut dash, 130, 38).contains("Nothing inserted"));
+    dash.on_key(KeyCode::Enter, none);
+    assert!(actions.lock().unwrap().is_empty());
+    dash.on_key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    dash.on_paste("new draft");
+    dash.on_key(KeyCode::Esc, none);
+    assert!(rendered(&mut dash, 130, 38).contains("new draft"));
+    dash.on_key(KeyCode::Tab, none);
+    dash.on_key(KeyCode::Enter, none);
+    assert_eq!(
+        *actions.lock().unwrap(),
+        vec![RoomAction::SendMessage {
+            room: "secret".into(),
+            text: "new draft".into()
+        }]
+    );
 }

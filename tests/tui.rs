@@ -3687,3 +3687,30 @@ async fn the_g_key_switches_the_gateway() {
     dash.on_key(KeyCode::Char('g'), none);
     assert!(cfg.gateway().wanted());
 }
+
+#[test]
+fn participants_follow_live_presence_without_losing_unread_counts() {
+    let mut dash = dashboard();
+    dash.set_main_tab(MainTab::Rooms);
+    let mut room = sample_rooms()[1].clone();
+    room.members[1].agent = "VegaWithAVeryLongName".into();
+    dash.update_rooms(vec![room], None);
+    let mut vega = agent("VegaWithAVeryLongName", 600, 0);
+    for (listening, takeovers, expected) in
+        [(true, 0, "live"), (false, 0, "away"), (true, 1, "shared")]
+    {
+        vega.presence.listening = listening;
+        vega.presence.takeovers = takeovers;
+        dash.update(
+            vec![],
+            overview(0, vec![vega.clone(), agent("Operator", 0, 0)]),
+        );
+        let buf = painted(&mut dash, 90, 40);
+        let (_, y) = find(&buf, "* operator");
+        let y = y + 1;
+        let row = row_text(&buf, y);
+        assert!(row.contains("(1)") && row.contains(expected), "{row}");
+        let (_, y) = find(&buf, "* operator");
+        assert!(row_text(&buf, y).contains("away"));
+    }
+}

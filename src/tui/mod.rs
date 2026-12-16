@@ -1774,80 +1774,108 @@ impl Dashboard {
                 list_area,
             );
         } else {
-            let lines: Vec<Line> = rows
+            for (row, (i, p)) in rows
                 .iter()
                 .enumerate()
                 .skip(self.room_participants_offset)
                 .take(visible)
-                .map(|(i, p)| {
-                    let is_sel = sel_idx == Some(i);
-                    let marker = if is_sel {
-                        Span::styled(
-                            MARKER,
-                            if focused {
-                                bold(Color::Yellow)
-                            } else {
-                                secondary()
-                            },
+                .enumerate()
+            {
+                let is_sel = sel_idx == Some(i);
+                let marker = if is_sel {
+                    Span::styled(
+                        MARKER,
+                        if focused {
+                            bold(Color::Yellow)
+                        } else {
+                            secondary()
+                        },
+                    )
+                } else {
+                    Span::raw(NO_MARKER)
+                };
+                let (badge, name_style, suffix) = match p.kind {
+                    ParticipantKind::Admin => (
+                        Span::styled("* ", bold(Color::Yellow)),
+                        if is_sel {
+                            bold(Color::Yellow)
+                        } else {
+                            Style::new().fg(Color::Yellow)
+                        },
+                        if p.unread > 0 {
+                            format!(" ({})", p.unread)
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    ParticipantKind::Member => (
+                        Span::raw("  "),
+                        if is_sel {
+                            bold(Color::White)
+                        } else {
+                            Style::new().fg(Color::White)
+                        },
+                        if p.unread > 0 {
+                            format!(" ({})", p.unread)
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    ParticipantKind::Invited => (
+                        Span::styled("+ ", Style::new().fg(Color::Cyan)),
+                        if is_sel {
+                            bold(Color::Cyan)
+                        } else {
+                            secondary()
+                        },
+                        " inv".to_string(),
+                    ),
+                    ParticipantKind::Banned => (
+                        Span::styled("× ", Style::new().fg(Color::Red)),
+                        if is_sel {
+                            bold(Color::Red)
+                        } else {
+                            Style::new().fg(Color::Red)
+                        },
+                        " ban".to_string(),
+                    ),
+                };
+                let status = if matches!(p.kind, ParticipantKind::Admin | ParticipantKind::Member) {
+                    self.overview
+                        .agents
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&p.agent))
+                        .map_or_else(
+                            || Span::styled("—", secondary()),
+                            |a| listening_cell(&a.presence),
                         )
-                    } else {
-                        Span::raw(NO_MARKER)
-                    };
-                    let (badge, name_style, suffix) = match p.kind {
-                        ParticipantKind::Admin => (
-                            Span::styled("* ", bold(Color::Yellow)),
-                            if is_sel {
-                                bold(Color::Yellow)
-                            } else {
-                                Style::new().fg(Color::Yellow)
-                            },
-                            if p.unread > 0 {
-                                format!(" ({})", p.unread)
-                            } else {
-                                String::new()
-                            },
+                } else {
+                    Span::raw("")
+                };
+                let line = Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1);
+                let suffix = Span::styled(suffix, secondary());
+                let status_width = if status.width() == 0 { 0 } else { 7 };
+                let name = Line::from(vec![
+                    marker,
+                    badge,
+                    Span::styled(plain(&p.agent), name_style),
+                ]);
+                let [label, count, _, state] = Layout::horizontal([
+                    Constraint::Length(
+                        (name.width() as u16).min(
+                            line.width
+                                .saturating_sub(status_width + suffix.width() as u16),
                         ),
-                        ParticipantKind::Member => (
-                            Span::raw("  "),
-                            if is_sel {
-                                bold(Color::White)
-                            } else {
-                                Style::new().fg(Color::White)
-                            },
-                            if p.unread > 0 {
-                                format!(" ({})", p.unread)
-                            } else {
-                                String::new()
-                            },
-                        ),
-                        ParticipantKind::Invited => (
-                            Span::styled("+ ", Style::new().fg(Color::Cyan)),
-                            if is_sel {
-                                bold(Color::Cyan)
-                            } else {
-                                secondary()
-                            },
-                            " inv".to_string(),
-                        ),
-                        ParticipantKind::Banned => (
-                            Span::styled("× ", Style::new().fg(Color::Red)),
-                            if is_sel {
-                                bold(Color::Red)
-                            } else {
-                                Style::new().fg(Color::Red)
-                            },
-                            " ban".to_string(),
-                        ),
-                    };
-                    Line::from(vec![
-                        marker,
-                        badge,
-                        Span::styled(plain(&p.agent), name_style),
-                        Span::styled(suffix, secondary()),
-                    ])
-                })
-                .collect();
-            f.render_widget(Paragraph::new(lines), list_area);
+                    ),
+                    Constraint::Length(suffix.width() as u16),
+                    Constraint::Fill(1),
+                    Constraint::Length(status_width),
+                ])
+                .areas(line);
+                f.render_widget(Paragraph::new(name), label);
+                f.render_widget(Paragraph::new(suffix), count);
+                f.render_widget(Paragraph::new(status).right_aligned(), state);
+            }
         }
 
         let Some(bar_area) = action_area else {

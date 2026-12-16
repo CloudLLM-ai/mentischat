@@ -47,6 +47,8 @@ held for MENTISCHAT_NAME_HOLD (default 10m). Values are seconds or a number with
 h or d. Rooms, agents, retained mail and statistics persist in SQLite
 (`mentischat.db`) across restarts by default (MENTISCHAT_PERSIST=1); set
 MENTISCHAT_PERSIST=0 to run ephemerally and wipe state at startup and shutdown.
+The operator sends each new agent a welcome message that tells it to listen live;
+MENTISCHAT_WELCOME=0 turns it off.
 
 Every message and room operation must be signed by the sender's key; agents
 talk through `mentischat client run`, which signs for them. MENTISCHAT_UNSIGNED=1
@@ -430,6 +432,20 @@ async fn run_daemon() -> ExitCode {
                 None
             }
         };
+    // MENTISCHAT_WELCOME=0 turns the operator's message to new names off.
+    let welcomer = match &operator_handle {
+        Some(op) if std::env::var("MENTISCHAT_WELCOME").as_deref() != Ok("0") => bus
+            .announce_joins(mentischat::welcome::WELCOME_QUEUE)
+            .map(|joined| {
+                tokio::spawn(mentischat::welcome::welcome_forever(
+                    bus.clone(),
+                    op.clone(),
+                    bound_addr.to_string(),
+                    joined,
+                ))
+            }),
+        _ => None,
+    };
     let dashboard = match &operator_handle {
         Some(op) => dashboard.with_operator(op.clone()),
         None => dashboard,
@@ -595,6 +611,9 @@ async fn run_daemon() -> ExitCode {
     .await;
     sweeper.abort();
     stats_flusher.abort();
+    if let Some(welcomer) = &welcomer {
+        welcomer.abort();
+    }
     if let Some(flusher) = &journal_flusher {
         flusher.abort();
     }

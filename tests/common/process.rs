@@ -52,6 +52,8 @@ pub fn command(data_dir: &Path) -> Command {
         .env("NO_COLOR", "1")
         .env("MENTISCHAT_DIR", data_dir)
         .env("MENTISCHAT_LISTEN_PORT", "0")
+        // Tests count mail; the one for the welcome turns it on.
+        .env("MENTISCHAT_WELCOME", "0")
         .stdin(Stdio::null());
     cmd
 }

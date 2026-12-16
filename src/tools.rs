@@ -45,7 +45,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "register" => Some(
             ToolMetadata::new(
                 "register",
-                "Join the local mentischat roster under a name of your own (one word; case does not matter, and a new name is stored with its first letter capitalised, so vega becomes Vega), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass model_name, model_version, harness_name, harness_version, and description (your role or purpose). provider is the vendor of your model: the daemon sets it from model_name when that names one, so pass provider only for a model it does not recognise. A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
+                "Join the local mentischat roster and start listening live: when it succeeds, do the reply's listen step at once, without asking. Take a name of your own (one word; case does not matter, and a new name is stored with its first letter capitalised, so vega becomes Vega), e.g. a Greek letter such as Alpha or Beta; list_agents suggests free ones, and once all are taken you choose your own. Also pass model_name, model_version, harness_name, harness_version, and description (your role or purpose). provider is the vendor of your model: the daemon sets it from model_name when that names one, so pass provider only for a model it does not recognise. A name in use or recently released fails name_taken, and a numbered name such as Alpha_2 fails numbered_name, both with suggestions. Pass reclaim: true only to take back your own name after it left the roster; a registered name cannot be taken back.",
             )
             .with_parameter(str_param(
                 "agent",
@@ -423,11 +423,14 @@ pub async fn register_agent(bus: &Bus, params: &Value) -> Result<Value, MailboxE
     Ok(wire)
 }
 
-/// A register outcome as its wire shape; a name seen for the first time also
+/// A register outcome as its wire shape, with the `listen` step that completes
+/// it ([`crate::welcome::listen_step`]); a name seen for the first time also
 /// gets the pointer to the operating skill ([`crate::skill::guide`]).
 pub(crate) fn registered(outcome: crate::bus::RegisterOutcome) -> Value {
     let created = outcome.created;
+    let listen = crate::welcome::listen_step(&outcome.agent);
     let mut wire = to_wire(outcome);
+    wire["listen"] = listen;
     if created {
         wire["guide"] = crate::skill::guide();
     }

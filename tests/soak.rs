@@ -439,6 +439,7 @@ fn free_port() -> u16 {
 fn start_daemon(dir: &std::path::Path, port: u16) -> Running {
     let mut cmd = command(dir);
     cmd.env("MENTISCHAT_PERSIST", "1")
+        .env("MENTISCHAT_WELCOME", "0")
         .env("MENTISCHAT_LISTEN_PORT", port.to_string())
         // Short enough that read mail expires several times during a long run,
         // so a leak in the expiry path would show.

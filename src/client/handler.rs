@@ -425,11 +425,12 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         Ok(client) => client,
         Err(e) => return refused(failure(&e)),
     };
-    let mut result = register(&mut client, daemon.clone(), args).await;
+    let harness = Some(home.harness.as_str());
+    let mut result = register(&mut client, daemon.clone(), args, harness).await;
     if still_registered(&result) && !wants_reclaim(args) {
         let mut reclaim = args.clone();
         reclaim["reclaim"] = json!(true);
-        let taken_back = register(&mut client, daemon.clone(), &reclaim).await;
+        let taken_back = register(&mut client, daemon.clone(), &reclaim, harness).await;
         if taken_back["isError"] != true {
             result = taken_back;
         }
@@ -698,7 +699,8 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
         ("check_inbox", _, _) => return check_inbox(bound, policy, args).await,
         ("join_room", None, Some(room)) => Some(join(&mut bound.client, room).await),
         ("register", _, _) => {
-            let res = register(&mut bound.client, daemon.clone(), args).await;
+            let harness = bound.claim.as_ref().map(|c| c.home.harness.clone());
+            let res = register(&mut bound.client, daemon.clone(), args, harness.as_deref()).await;
             if res["isError"] != true && is_own_name(&bound.client, args) {
                 bound.connect_stream_eager().await;
             }
@@ -955,7 +957,13 @@ fn reserved_for(result: &Value, own_hex: &str) -> bool {
 /// Register, then bind this client's key. A reclaim is signed here and sent
 /// to `POST /agents` with its proof, since the daemon's tool takes none;
 /// anything else goes to the daemon's tool unchanged.
-async fn register(client: &mut Client, daemon: Daemon, args: &Value) -> Value {
+async fn register(
+    client: &mut Client,
+    daemon: Daemon,
+    args: &Value,
+    harness: Option<&str>,
+) -> Value {
+    let base_url = daemon.base_url();
     let mut result = if wants_reclaim(args) {
         match client.reclaim(args).await {
             Ok(value) => tool_result(&value, false),
@@ -987,6 +995,7 @@ async fn register(client: &mut Client, daemon: Daemon, args: &Value) -> Value {
         if let Some(err) = secure.get("secureError") {
             body["secureError"] = err.clone();
         }
+        crate::welcome::localize_listen_step(&mut body, &base_url, harness);
         result = tool_result(&body, false);
     }
     result

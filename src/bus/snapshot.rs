@@ -1029,6 +1029,7 @@ impl Bus {
             send_gate: parking_lot::RwLock::new(()),
             restored_from_snapshot: false,
             legacy_snapshot: false,
+            joined: std::sync::OnceLock::new(),
         })
     }
 

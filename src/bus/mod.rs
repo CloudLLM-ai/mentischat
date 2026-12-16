@@ -196,6 +196,9 @@ pub struct Bus {
     /// Whether the state came from `snapshot.json`, which is deleted only
     /// once a store holds it (or a later close rewrites it).
     legacy_snapshot: bool,
+    /// Where names that join the roster are announced, see
+    /// [`announce_joins`](Self::announce_joins).
+    joined: std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentName>>,
 }
 
 impl Bus {
@@ -241,7 +244,20 @@ impl Bus {
             journal: None,
             send_gate: parking_lot::RwLock::new(()),
             restored_from_snapshot: false,
+            joined: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The names that join the roster from now on, in order; a name that only
+    /// refreshes its registration is not one. At most `capacity` wait to be
+    /// taken, and a registration never waits for the reader: past that its
+    /// name is not announced. There is one reader: `None` after the first call.
+    pub fn announce_joins(
+        &self,
+        capacity: usize,
+    ) -> Option<tokio::sync::mpsc::Receiver<AgentName>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        self.joined.set(tx).ok().map(|()| rx)
     }
 
     /// Attach a SQLite durable store at `path` (typically
@@ -879,6 +895,7 @@ impl Bus {
             persist(r.raise_counter(&key, key_counter));
         }
         let outcome = register_outcome(&agent, true);
+        let joined = agent.name.clone();
         state.add_agent(key.clone(), Arc::new(agent));
         holds.remove(&key);
         drop(holds);
@@ -896,6 +913,11 @@ impl Bus {
             outcome.provider.as_deref(),
             now,
         );
+        if let Some(tx) = self.joined.get() {
+            if let Ok(joined) = AgentName::parse(&joined) {
+                let _ = tx.try_send(joined);
+            }
+        }
         Ok(outcome)
     }
 

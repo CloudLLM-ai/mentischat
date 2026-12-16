@@ -280,6 +280,12 @@ async fn two_harnesses_converse_in_a_secure_room_with_the_usual_tools() {
         let (err, body) = h.tool("register", json!({ "agent": name })).await;
         assert!(!err, "{body}");
         assert_eq!(body["secure"], true, "{body}");
+        let url = body["listen"]["url"].as_str().expect("what to watch");
+        let path = format!("/notify?agent={}", body["agent"].as_str().unwrap());
+        assert!(
+            url.starts_with("ws://127.0.0.1:") && url.ends_with(&path),
+            "{url}"
+        );
     }
     let (err, room) = alice
         .tool(

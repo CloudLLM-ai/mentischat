@@ -789,6 +789,15 @@ impl Telemetry {
         out
     }
 
+    /// Put back what a failed flush [took](Self::take), ahead of anything
+    /// recorded since, so the next flush writes it once and events keep
+    /// their order.
+    fn restore(&self, taken: PendingTelemetry) {
+        let mut rare = self.rare.lock();
+        let since = std::mem::replace(&mut *rare, taken);
+        rare.absorb(since);
+    }
+
     /// What [`take`](Self::take) would return, leaving it pending.
     fn merged(&self) -> PendingTelemetry {
         let mut out = PendingTelemetry::default();
@@ -1694,8 +1703,20 @@ impl Store {
         if !telemetry.has_pending() && next_id <= 1 {
             return Ok(());
         }
-        self.injected()?;
         let batch = telemetry.take();
+        let written = self.write_telemetry(&batch, next_id);
+        if written.is_err() {
+            // Nothing was committed: keep the counts for the next flush.
+            telemetry.restore(batch);
+        }
+        written
+    }
+
+    /// Write `batch` and the `next_id` watermark in one transaction.
+    fn write_telemetry(&self, batch: &PendingTelemetry, next_id: u64) -> Result<(), StoreError> {
+        // A fault injected for tests fails where a real write would: after
+        // the counts were taken.
+        self.injected()?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         if next_id > 1 {
@@ -1729,9 +1750,9 @@ impl Store {
                     lat_100_500ms = lat_100_500ms + excluded.lat_100_500ms,
                     lat_ge_500ms = lat_ge_500ms + excluded.lat_ge_500ms",
             )?;
-            for (bucket_ms, d) in batch.buckets {
+            for (bucket_ms, d) in &batch.buckets {
                 stmt.execute(params![
-                    bucket_ms as i64,
+                    *bucket_ms as i64,
                     d.msgs_sent as i64,
                     d.msgs_delivered as i64,
                     d.direct_sent as i64,
@@ -1771,9 +1792,9 @@ impl Store {
                     bans = bans + excluded.bans,
                     last_active_ms = MAX(last_active_ms, excluded.last_active_ms)",
             )?;
-            for (folded, r) in batch.rooms {
+            for (folded, r) in &batch.rooms {
                 stmt.execute(params![
-                    &*folded,
+                    &**folded,
                     r.room_name,
                     i64::from(r.private),
                     r.msgs_sent as i64,
@@ -1807,9 +1828,9 @@ impl Store {
                     ws_connects = ws_connects + excluded.ws_connects,
                     last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
             )?;
-            for (folded, a) in batch.agents {
+            for (folded, a) in &batch.agents {
                 stmt.execute(params![
-                    &*folded,
+                    &**folded,
                     a.agent_name,
                     a.provider,
                     a.description,
@@ -1829,7 +1850,7 @@ impl Store {
                 "INSERT INTO events(ts_ms, kind, actor, room, detail)
                  VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
-            for e in batch.events {
+            for e in &batch.events {
                 stmt.execute(params![e.ts_ms as i64, e.kind, e.actor, e.room, e.detail])?;
             }
         }
@@ -2360,5 +2381,41 @@ mod telemetry_tests {
         );
         let kinds: Vec<_> = taken.events.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["room_created", "join"]);
+    }
+
+    /// Regression: a flush that failed after taking the counts dropped them,
+    /// so a busy or full disk lost up to one flush interval of statistics and
+    /// audit events. They go back, ahead of anything recorded meanwhile, and
+    /// the next flush writes them once.
+    #[test]
+    fn a_failed_flush_keeps_its_counts_for_the_next() {
+        let store = Store::open_in_memory().unwrap();
+        let telemetry = Telemetry::default();
+        telemetry.record_direct_send("Vega", 5, T);
+        telemetry.record_event("first", Some("Vega"), None, None, T);
+
+        store.inject_fault(Some(super::super::health::StoreFault::Busy));
+        store
+            .flush_telemetry(&telemetry, 7)
+            .expect_err("the store is busy");
+        telemetry.record_direct_send("vega", 5, T);
+        telemetry.record_event("second", Some("Vega"), None, None, T);
+
+        store.inject_fault(None);
+        store.flush_telemetry(&telemetry, 7).unwrap();
+        assert!(!telemetry.has_pending());
+        let report = store
+            .stats_report(&telemetry, StatsWindow::All, T, 7)
+            .unwrap();
+        assert_eq!((report.totals.msgs_sent, report.totals.bytes_sent), (2, 10));
+        assert_eq!(report.top_agents.len(), 1);
+        assert_eq!(report.top_agents[0].msgs_sent, 2);
+        let kinds: Vec<_> = report
+            .recent_events
+            .iter()
+            .rev()
+            .map(|e| e.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["first", "second"], "events keep their order");
     }
 }

@@ -29,6 +29,7 @@ pub mod listen;
 pub mod proxy;
 pub mod refresh;
 pub mod session;
+mod stdin;
 pub mod stream;
 
 pub use http::{Daemon, Endpoint};

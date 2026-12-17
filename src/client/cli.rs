@@ -832,7 +832,7 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             };
             let daemon = connect(&endpoint, &identity)?;
             let client = Client::open(identity, daemon.clone())?;
-            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdin = super::stdin::stdin();
             stream::run_stdio(client, daemon, update, stdin, tokio::io::stdout()).await
         }
         Command::Whois {
@@ -875,7 +875,7 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             endpoint,
             update,
         } => {
-            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdin = super::stdin::stdin();
             proxy::serve_unbound(
                 &root,
                 &harness,
@@ -900,7 +900,7 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             let identity = Identity::open(&root, &agent)?;
             let daemon = connect(&endpoint, &identity)?;
             let client = Client::open(identity, daemon.clone())?;
-            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdin = super::stdin::stdin();
             proxy::serve(client, daemon, update, stdin, tokio::io::stdout())
                 .await
                 .map_err(|e| ClientError::Transport(e.to_string()))

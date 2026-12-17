@@ -121,3 +121,10 @@ path = "fuzz_targets/client_files.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "listen_wake"
+path = "fuzz_targets/listen_wake.rs"
+test = false
+doc = false
+bench = false

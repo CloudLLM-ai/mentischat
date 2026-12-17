@@ -365,7 +365,8 @@ impl Player {
     /// # Errors
     ///
     /// [`PlayError::Sequence`] when a number arrives out of turn, from anyone
-    /// but the peer, or malformed; I/O and daemon errors as for
+    /// but the peer, or malformed (other mail, such as the operator's
+    /// welcome, is set aside); I/O and daemon errors as for
     /// [`Player::join`].
     pub async fn play(mut self, opens: bool, to: u32) -> Result<Vec<Hop>, PlayError> {
         let mut hops = Vec::new();
@@ -380,13 +381,20 @@ impl Player {
             for m in self.inbox.next(&me).await? {
                 let recv_us = now_us();
                 let from = m["from"].as_str().unwrap_or_default();
-                if !from.eq_ignore_ascii_case(&self.peer) {
-                    return Err(PlayError::Sequence(format!(
-                        "{me} got mail from {from}, expected {}",
-                        self.peer
-                    )));
-                }
                 let body = m["body"].as_str().unwrap_or_default();
+                if !from.eq_ignore_ascii_case(&self.peer) {
+                    // Mail that is not part of the game, such as the welcome
+                    // the daemon's operator sends every new name, is set
+                    // aside; a number from anyone but the peer is cross-talk.
+                    if is_number(body) {
+                        return Err(PlayError::Sequence(format!(
+                            "{me} got a number from {from}, expected {}",
+                            self.peer
+                        )));
+                    }
+                    eprintln!("{me}: set aside a message from {from}");
+                    continue;
+                }
                 let mut parts = body.split(' ');
                 let (Some(Ok(n)), Some(Ok(sent_us))) = (
                     parts.next().map(str::parse::<u32>),
@@ -458,6 +466,13 @@ impl Player {
     pub fn addr(&self) -> &str {
         &self.addr
     }
+}
+
+/// Whether `body` looks like a move of the game: a number and a send time.
+fn is_number(body: &str) -> bool {
+    let mut parts = body.split(' ');
+    parts.next().is_some_and(|n| n.parse::<u32>().is_ok())
+        && parts.next().is_some_and(|t| t.parse::<u64>().is_ok())
 }
 
 /// Timing of a whole game, from both players' hops.

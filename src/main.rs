@@ -432,6 +432,15 @@ async fn run_daemon() -> ExitCode {
                 None
             }
         };
+    // Claim the operator's name before the first request is served: agents
+    // are told to answer it first, so no client may take it before the
+    // daemon does. A name another key already holds stays theirs, and the
+    // operator's actions fail until it is freed.
+    if let Some(op) = &operator_handle {
+        if let Err(e) = op.present(&bus).await {
+            tracing::error!(error = %e, operator = %operator, "could not claim the operator's name");
+        }
+    }
     // MENTISCHAT_WELCOME=0 turns the operator's message to new names off.
     let welcomer = match &operator_handle {
         Some(op) if std::env::var("MENTISCHAT_WELCOME").as_deref() != Ok("0") => bus
@@ -440,7 +449,7 @@ async fn run_daemon() -> ExitCode {
                 tokio::spawn(mentischat::welcome::welcome_forever(
                     bus.clone(),
                     op.clone(),
-                    bound_addr.to_string(),
+                    reachable(bound_addr).to_string(),
                     joined,
                 ))
             }),
@@ -677,6 +686,20 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
     let err = cmd.exec();
     eprintln!("mentischat: restart failed (exec): {err}");
     ExitCode::FAILURE
+}
+
+/// `addr` as a local client reaches it: loopback for a wildcard bind
+/// (`0.0.0.0` or `::`), which is no address to connect to.
+fn reachable(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            (std::net::Ipv4Addr::LOCALHOST, addr.port()).into()
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            (std::net::Ipv6Addr::LOCALHOST, addr.port()).into()
+        }
+        _ => addr,
+    }
 }
 
 /// Bind and serve the remote listener (see `mentischat::remote`) on its own

@@ -1743,3 +1743,28 @@ fn test_a_child_that_outlives_its_deadline_fails_the_test_by_name() {
         .expect("spawn sleep");
     common::process::output_within(child, "`sleeper`", std::time::Duration::from_millis(300));
 }
+
+/// Regression: the daemon claimed its operator's name only at the operator's
+/// first action, so any client that registered `Operator` first held it, its
+/// messages arrived `verified` and `from: Operator`, and agents are told to
+/// answer that name first. The name is the operator's before the daemon
+/// answers its first request, with or without the welcome message.
+#[test]
+fn the_operator_name_is_taken_before_the_first_request() {
+    for welcome in ["0", "1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = command(dir.path());
+        cmd.env("MENTISCHAT_WELCOME", welcome);
+        let daemon = Running::start(cmd);
+        for name in ["Operator", "operator"] {
+            let body = format!(r#"{{"agent":"{name}"}}"#);
+            let (status, reply) = http(daemon.addr, "POST", "/agents", Some(&body));
+            assert_eq!(status, 409, "welcome={welcome}: {name} was free: {reply}");
+            assert!(reply.contains("name_taken"), "{reply}");
+        }
+        let (status, roster) = http(daemon.addr, "GET", "/agents", None);
+        assert_eq!(status, 200);
+        assert!(roster.contains(r#""name":"Operator""#), "{roster}");
+        daemon.terminate();
+    }
+}

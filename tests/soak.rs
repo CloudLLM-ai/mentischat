@@ -597,9 +597,10 @@ fn run_soak(total: Duration, check_growth: bool) {
     let (status, health) = call(&addr, "GET", "/health", None);
     assert_eq!(status, 200, "{health}");
     let health: Value = serde_json::from_str(&health).expect("health JSON");
+    // The soak's agents and the operator, which every daemon registers.
     assert_eq!(
         health["agents"],
-        AGENTS.len(),
+        AGENTS.len() + 1,
         "the roster survived the restart: {health}"
     );
     // The watchers were closed by the stop; they arm again before work resumes.

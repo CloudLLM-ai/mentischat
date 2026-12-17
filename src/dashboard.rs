@@ -770,6 +770,19 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     match ctx.bus.operator_view().await {
         Ok(view) => {
             let mut body = serde_json::to_value(&view).unwrap_or(Value::Null);
+            // Only attach display metadata. Never expose a client session ID.
+            if let Some(agents) = body["agents"].as_array_mut() {
+                for agent in agents {
+                    if let Some(entry) = agent["name"].as_str().and_then(crate::directory::lookup) {
+                        agent["directory"] = json!({
+                            "id": entry.id,
+                            "display": entry.display,
+                            "project": entry.project,
+                            "role": entry.role,
+                        });
+                    }
+                }
+            }
             let operator = ctx.operator.as_ref().ok().map(|op| {
                 let key = op.public_key();
                 json!({

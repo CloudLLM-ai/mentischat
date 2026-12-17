@@ -281,6 +281,7 @@ const state = {
   view: 'overview',
   room: null,
   overview: null,
+  roster: { group: 'project', project: '', provider: '', role: '' },
   feed: [],
   latest: 0,
   paused: false,
@@ -404,7 +405,7 @@ function render() {
 
 function agentOptions(filter = () => true) {
   return state.overview.agents.filter(a => a.fingerprint && !isMe(a.name) && filter(a))
-    .map(a => `<option value="${esc(a.name)}">`).join('');
+    .map(a => `<option value="${esc(a.name)}">${esc(agentLabel(a))}</option>`).join('');
 }
 
 function formatMeta(name, version) {
@@ -463,11 +464,45 @@ function gatewaySwitch(g) {
   return ` <button class="btn btn-sm" type="button" data-act="gateway" data-wanted="${on ? '1' : '0'}" title="Until the daemon next starts">${on ? 'Switch on' : 'Switch off'}</button>`;
 }
 
+// Labels are descriptive only. All actions and option values keep the wire name.
+function agentLabel(a) {
+  const d = a.directory;
+  return d ? `${d.display} [${d.id}]` : a.name;
+}
+
+function rosterView(agents, filters) {
+  const fields = ['project', 'provider', 'role'];
+  const field = (a, key) => (key === 'provider' ? a.provider : a.directory?.[key]) || 'Unassigned';
+  function select(key, label, values) {
+    // Keep a filter when its last worker goes offline between refreshes.
+    if (filters[key] && !values.includes(filters[key])) values.push(filters[key]);
+    return `<select data-roster="${key}" aria-label="${label}">
+      <option value="">${label}</option>
+      ${values.map(v => `<option value="${esc(v)}" ${filters[key] === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+    </select>`;
+  }
+  const controls = fields.map(key => {
+    const values = [...new Set(agents.map(a => field(a, key)))].sort();
+    return select(key, 'All ' + key + 's', values);
+  }).join('') + ' Group by ' + select('group', 'None', fields);
+  const groups = new Map();
+  for (const a of agents) {
+    if (fields.some(key => filters[key] && filters[key] !== field(a, key))) continue;
+    const heading = filters.group ? field(a, filters.group) : '';
+    if (!groups.has(heading)) groups.set(heading, []);
+    groups.get(heading).push(a);
+  }
+  return { controls, groups: [...groups].sort(([a], [b]) => a.localeCompare(b)) };
+}
+
 function renderOverview() {
   const o = state.overview;
-  const agents = o.agents.map(a => `
+  const {controls, groups} = rosterView(o.agents, state.roster);
+  const row = a => `
     <tr>
-      <td><strong>${esc(a.name)}</strong>${isMe(a.name) ? ' <span class="badge badge-blue">you</span>' : ''}</td>
+      <td><strong>${esc(agentLabel(a))}</strong>${a.directory ? `<br><span class="muted">Route · ${esc(a.name)}</span>` : ''}${isMe(a.name) ? ' <span class="badge badge-blue">you</span>' : ''}</td>
+      <td>${esc(a.directory?.project || '—')}</td>
+      <td>${esc(a.directory?.role || '—')}</td>
       <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
       <td>${formatMeta(a.harnessName, a.harnessVersion)}</td>
       <td>${formatMeta(a.modelName, a.modelVersion)}</td>
@@ -483,7 +518,11 @@ function renderOverview() {
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}">Traffic</button>
         ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>`}
       </td>
-    </tr>`).join('');
+    </tr>`;
+  const agents = groups.map(([heading, members]) => {
+    const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
+    return `<tbody>${header}${members.map(row).join('')}</tbody>`;
+  }).join('') || '<tbody><tr><td colspan="15">No agents match these filters.</td></tr></tbody>';
   const dashUrl = (o.dashboard && o.dashboard.url) || location.origin + '/dashboard';
   app.innerHTML = `
     <h1>Overview</h1>
@@ -503,11 +542,17 @@ function renderOverview() {
     </div>
     ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
     <h2>Agents</h2>
-    ${o.agents.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
-      <tbody>${agents}</tbody></table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
+    ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and roles come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
+    ${o.agents.length ? `<div class="toolbar">${controls}</div>
+      <div class="table-wrap"><table>
+      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      ${agents}</table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
 
+  app.querySelectorAll('[data-roster]').forEach(el => el.addEventListener('change', () => {
+    state.roster[el.dataset.roster] = el.value;
+    renderOverview();
+  }));
   $('copy-agent-prompt').addEventListener('click', () => copyPrompt());
 }
 

@@ -89,11 +89,20 @@ fn config(access: &TestAccess) -> GatewayConfig {
 }
 
 async fn start(world: &World, config: GatewayConfig) -> Running {
-    let bound = gateway::bind(
+    start_with_recipient(world, config, None).await
+}
+
+async fn start_with_recipient(
+    world: &World,
+    config: GatewayConfig,
+    recipient: Option<mentischat::names::AgentName>,
+) -> Running {
+    let bound = gateway::bind_with_target(
         &world.clients,
         world.daemon.clone(),
         UpdatePolicy::default(),
         config,
+        recipient,
     )
     .await
     .unwrap();
@@ -1608,4 +1617,73 @@ async fn a_reply_pulled_for_a_hung_up_send_survives_a_gateway_restart() {
         1,
         "ping once: {sent}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_gateway_limits_sender_target_and_tools() {
+    let mut gw = gateway().await;
+    gw.running.take().unwrap().stop().await;
+    gw.running = Some(
+        start_with_recipient(
+            &gw.world,
+            config(&gw.access),
+            Some(mentischat::names::AgentName::parse("Astra").unwrap()),
+        )
+        .await,
+    );
+    let mut local = Local::spawn(&gw.world, "Astra");
+    local.tool("register", json!({"agent":"Astra"})).await;
+    let tools = gw.rpc("tools/list", json!({})).await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    gw.register("ChatGPT-Voice").await;
+    for (tool, args) in [
+        ("register", json!({"agent":"Astra"})),
+        ("check_inbox", json!({"agent":"Astra"})),
+        ("deregister", json!({"agent":"ChatGPT-Voice"})),
+        (
+            "send_message",
+            json!({"from":"ChatGPT-Voice","room":"ops","body":"message"}),
+        ),
+        (
+            "send_message",
+            json!({"from":"ChatGPT-Voice","to":"Other","body":"message"}),
+        ),
+        (
+            "send_message",
+            json!({"from":"Other","to":"Astra","body":"message"}),
+        ),
+        (
+            "send_message",
+            json!({"from":"ChatGPT-Voice","agent":"Other","to":"Astra","body":"message"}),
+        ),
+    ] {
+        let (error, reply) = gw.tool(tool, args).await;
+        assert!(error);
+        assert_eq!(reply["error"], "voice_restricted");
+    }
+    let (error, reply) = gw
+        .tool(
+            "send_message",
+            json!({"from":"ChatGPT-Voice","to":"Astra","body":"DiarioBitcoin status"}),
+        )
+        .await;
+    assert!(!error, "{reply}");
+    let (_, page) = local
+        .tool("check_inbox", json!({"agent":"Astra","wait_ms":2000}))
+        .await;
+    assert_eq!(page["messages"][0]["verified"], true);
+    assert_eq!(page["messages"][0]["from"], "ChatGPT-Voice");
+    local
+        .tool(
+            "send_message",
+            json!({"from":"Astra","to":"ChatGPT-Voice","body":"Ready"}),
+        )
+        .await;
+    let (_, page) = gw
+        .tool(
+            "check_inbox",
+            json!({"agent":"ChatGPT-Voice","wait_ms":2000}),
+        )
+        .await;
+    assert_eq!(page["messages"][0]["body"], "Ready");
 }

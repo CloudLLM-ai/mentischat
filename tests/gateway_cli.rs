@@ -80,3 +80,20 @@ fn the_gateway_command_is_loopback_and_gateway_only() {
         assert!(parse_with(&args(&line), no_env).is_err(), "{line}");
     }
 }
+
+#[test]
+fn voice_mode_requires_a_single_recipient_and_http() {
+    let cmd = format!("{BASE} --access-team org --access-aud aud --voice-target");
+    let Command::RunHttp {
+        voice_target: Some(target),
+        ..
+    } = parse_with(&args(&format!("{cmd} Astra")), no_env).unwrap()
+    else {
+        panic!("missing target")
+    };
+    assert_eq!(target.as_str(), "Astra");
+    for bad in ["chatgpt-voice", "-name", "Astra --voice-target Vega"] {
+        assert!(parse_with(&args(&format!("{cmd} {bad}")), no_env).is_err());
+    }
+    assert!(parse_with(&args("run --harness codex --voice-target Astra"), no_env).is_err());
+}

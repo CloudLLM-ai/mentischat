@@ -33,6 +33,7 @@ mod names;
 pub mod request;
 pub mod scope;
 pub mod supervisor;
+mod voice;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -272,6 +273,7 @@ pub const DEFAULT_RATE_LIMIT: u32 = 300;
 
 /// The state every request shares.
 struct Gateway {
+    voice_target: Option<crate::names::AgentName>,
     home: Unbound,
     policy: UpdatePolicy,
     names: NameTable,
@@ -311,6 +313,22 @@ pub async fn bind(
     policy: UpdatePolicy,
     config: GatewayConfig,
 ) -> Result<BoundGateway, ClientError> {
+    bind_with_target(client_dir, daemon, policy, config, None).await
+}
+
+/// Bind a gateway, optionally restricting its caller to ChatGPT-Voice
+/// and a single direct-message recipient.
+///
+/// # Errors
+///
+/// Same as [`bind`].
+pub async fn bind_with_target(
+    client_dir: &Path,
+    daemon: Daemon,
+    policy: UpdatePolicy,
+    config: GatewayConfig,
+    voice_target: Option<crate::names::AgentName>,
+) -> Result<BoundGateway, ClientError> {
     require_loopback(config.listen).map_err(|e| ClientError::Usage(e.to_string()))?;
     let listener = TcpListener::bind(config.listen)
         .await
@@ -318,6 +336,7 @@ pub async fn bind(
     let home = Unbound::new(client_dir, HARNESS, daemon);
     let callers = Callers::load(home.dir(), config.log_email)?;
     let gateway = Gateway {
+        voice_target,
         home,
         policy,
         names: NameTable::new(),
@@ -566,11 +585,28 @@ async fn dispatch(
         initialize(gateway, &request, line)
     } else if request.method == "tools/list" {
         match tools_list(gateway.home.daemon()).await {
-            Ok(tools) => rpc_result(id, json!({ "tools": gateway_tools(tools) })),
+            Ok(tools) => {
+                let mut tools = gateway_tools(tools);
+                if gateway.voice_target.is_some() {
+                    voice::restrict_tools(&mut tools);
+                }
+                rpc_result(id, json!({ "tools": tools }))
+            }
             Err(e) => rpc_error(id, -32603, &e.to_string()),
         }
     } else if request.method == "tools/call" {
         match request.tool_call() {
+            Some(call)
+                if gateway
+                    .voice_target
+                    .as_ref()
+                    .is_some_and(|t| !voice::allows(t.as_str(), call.tool, call.args)) =>
+            {
+                rpc_result(
+                    id,
+                    super::handler::tool_result(&json!({"error":"voice_restricted"}), true),
+                )
+            }
             Some(call) => {
                 let Ok(permit) = gateway.in_flight.clone().try_acquire_owned() else {
                     let mut response = status(StatusCode::SERVICE_UNAVAILABLE);
@@ -662,7 +698,7 @@ fn initialize(gateway: &Gateway, request: &Request, line: &mut Line) -> Value {
         "protocolVersion": protocol,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "mentischat-gateway", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": instructions::initialize(&gateway.held()),
+        "instructions": gateway.voice_target.as_ref().map_or_else(||instructions::initialize(&gateway.held()), |t| voice::instructions(t.as_str())),
     });
     rpc_result(request.id.clone().unwrap_or(Value::Null), result)
 }

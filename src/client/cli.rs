@@ -34,7 +34,7 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                              [--update-messages N] [--update-minutes M]
        mentischat client run --harness gateway --http 127.0.0.1:PORT
                              --access-team TEAM --access-aud AUD
-                             [--max-names N] [--rate-limit PER_MINUTE]
+                             [--voice-target NAME] [--max-names N] [--rate-limit PER_MINUTE]
                              [--addr HOST:PORT | --server URL]
        mentischat client key init|show [--harness NAME] --agent NAME
        mentischat client key import [--harness NAME] --agent NAME
@@ -149,6 +149,8 @@ pub enum Command {
         update: UpdatePolicy,
         /// The gateway's listener, access and limits.
         gateway: GatewayConfig,
+        /// Restrict the remote caller to ChatGPT-Voice and this single recipient.
+        voice_target: Option<AgentName>,
     },
     /// Create the identity if missing, then print its public key.
     KeyInit {
@@ -354,6 +356,7 @@ pub fn parse_with(
     let mut update = UpdatePolicy::default();
     let mut seed_file = None;
     let mut expected = None;
+    let mut voice_target = None;
     let mut http: Option<SocketAddr> = None;
     let mut access_team = var(crate::ACCESS_TEAM_VAR).filter(|v| !v.is_empty());
     let mut access_aud = var(crate::ACCESS_AUD_VAR).filter(|v| !v.is_empty());
@@ -393,6 +396,14 @@ pub fn parse_with(
                     .parse()
                     .map_err(|_| err("--update-minutes is not a whole number"))?;
                 update.interval = std::time::Duration::from_secs(minutes.saturating_mul(60));
+            }
+            "--voice-target" => {
+                let target = AgentName::parse(value).map_err(|_| err("invalid --voice-target"))?;
+                if value.eq_ignore_ascii_case("ChatGPT-Voice")
+                    || voice_target.replace(target).is_some()
+                {
+                    return Err(err("choose one --voice-target distinct from ChatGPT-Voice"));
+                }
             }
             "--http" => {
                 http = Some(value.parse().map_err(|_| err("--http is not HOST:PORT"))?);
@@ -470,6 +481,9 @@ pub fn parse_with(
     let agent = valid(agent, "--agent is not a valid agent name")?;
     let harness = valid(harness, "--harness is not a valid name")?;
     let words: Vec<&str> = words.iter().map(|w| w.as_str()).collect();
+    if voice_target.is_some() && (words.as_slice() != ["run"] || http.is_none()) {
+        return Err(err("--voice-target requires run --http"));
+    }
     match (words.as_slice(), agent) {
         (["run"], agent) if http.is_some() => {
             if agent.is_some() || harness.as_deref() != Some(HARNESS) {
@@ -482,6 +496,7 @@ pub fn parse_with(
                 GatewayConfig::new(listen, access_team, access_aud, max_names, rate_limit)
                     .map_err(|e| err(&e.to_string()))?;
             Ok(Command::RunHttp {
+                voice_target,
                 endpoint,
                 update,
                 gateway,
@@ -891,7 +906,13 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             endpoint,
             update,
             gateway,
-        } => gateway::serve_http(&root, endpoint.daemon()?, update, gateway).await,
+            voice_target,
+        } => {
+            gateway::bind_with_target(&root, endpoint.daemon()?, update, gateway, voice_target)
+                .await?
+                .run()
+                .await
+        }
         Command::Run {
             identity: RunAs::Agent(agent),
             endpoint,

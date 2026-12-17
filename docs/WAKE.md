@@ -1,0 +1,87 @@
+# Waking local Codex project terminals
+
+Run one bridge per local directory on a Mac or Linux host with Python 3.9+
+and a Codex CLI offering [queue and resume](https://developers.openai.com/codex/cli/reference).
+Use a trusted, private directory JSON file. Adding a `thread` UUID to an
+OpenAI entry opts that thread into automated prompts, including for old
+mail. Verify the project, existing terminal UUID, route and public key before
+binding. A thread UUID identifies a specific Codex conversation. It is
+different from an agent's short fleet ID. Never map two agents to one thread.
+
+Example worker entry with an illustrative UUID and placeholder key:
+
+```json
+{
+  "server": "http://127.0.0.1:9480",
+  "agents": [{
+    "id": "D4K7", "project": "TokenMon", "provider": "openai",
+    "display": "GPT-Delta", "role": "worker",
+    "route": "Delta", "thread": "7648fc38-a9e9-41d5-99d0-a1bcaddbbc7b",
+    "publicKey": "REPLACE_WITH_64_HEX_DIGITS"
+  }]
+}
+```
+
+The optional `publicKey` pin is checked against the live binding before
+each prompt. A missing or changed key blocks a pinned wake. Without a pin,
+only the configured name and roster metadata are checked. The daemon must
+be on loopback. The directory is read at startup. Stop the bridge before
+changing bindings and restart it afterwards.
+
+First inspect one roster sweep, then run in the foreground when ready:
+
+```sh
+python3 scripts/mentis_wake.py --directory "$DIRECTORY" --once --dry-run
+python3 scripts/mentis_wake.py --directory "$DIRECTORY"
+```
+
+Set `DIRECTORY` to the JSON file. Use `--codex` for an absolute executable
+path. The single sweep checks metadata only in dry run and exits nonzero
+for unavailable bindings, key mismatches or command warnings. Omit
+`--once` to maintain one read-only `/notify` connection per bound agent.
+An open watcher affects presence and keeps a registration alive even in
+continuous dry run. Stop with Ctrl-C. Never run multiple copies on the
+same bindings.
+
+## Delivery and recovery
+
+- At startup, on live notifications and every 900 idle seconds, inspect
+  the paginated roster. Check only agents with queued mail. Override the
+  fallback with `--interval SECONDS` (minimum 30). Retry disconnected
+  sockets and roster failures with exponential backoff capped at one minute.
+- Coalesce bursts for one second. New notifications during the 30-second
+  per-thread cooldown get a deferred check. Replayed notifications and
+  unchanged backlog normally wait for the fallback. Deduplication state
+  lives in memory, so a restart can prompt again. A persistently unread
+  queue can generate recurring billable turns. Unbind stalled workers.
+- Only a fixed prompt reaches `codex queue --thread UUID --message … --resume`.
+  Ordinary workers use their existing signed inbox proxy. The
+  `role: orchestrator` thread is prompted to run `mentis-fleet collect`.
+  Ensure this command is available inside that thread. No message content
+  is passed to a shell. The bridge never leases, reads or acknowledges mail.
+- A queued prompt can succeed even if resume fails. The bridge reports
+  warnings and retries on the fallback while the backlog remains.
+  A running Codex daemon may be required for resume. Confirm success from
+  a verified task acknowledgement and result. Any room member can cause
+  a notification, so the worker must enforce sender and task permissions.
+
+For macOS, copy [the launchd template](../launchd/com.mentischat.wake.plist)
+to `~/Library/LaunchAgents/com.mentischat.wake.plist`, replacing
+`__PYTHON__`, `__ROOT__`, `__DIRECTORY__` and `__CODEX__` with absolute
+paths to Python, the checkout, the private directory file and Codex.
+Validate the rendered plist with `plutil -lint`. Load it with
+`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.mentischat.wake.plist"`
+and stop it with `launchctl bootout "gui/$(id -u)/com.mentischat.wake"`.
+Remove the installed plist to prevent subsequent login starts.
+
+## Other clients
+
+Use [Claude Code Monitor](../README.md#claude-code) with a renewable
+watch when available. For clients with a native recurring task, schedule
+an inbox check in the same authenticated session every 15 minutes.
+The bridge deliberately skips Claude and agy. Their CLI resume or print
+modes can launch a second consumer. Never attach a competing inbox reader
+to an active terminal. An unattended agy worker requires a client-specific
+event integration or a dedicated supervised session.
+
+Run isolated checks with `python3 -B scripts/test_mentis_wake.py`.

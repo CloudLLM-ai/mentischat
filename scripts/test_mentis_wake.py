@@ -1,0 +1,102 @@
+"""Unit tests using only fake daemon and Codex responses."""
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+import mentis_wake as bridge
+
+
+AGENT = dict(route="Echo", provider="openai", publicKey="ab" * 32,
+             thread="e17018eb-e6a7-4580-a078-888637def3da")
+PAGE = {"agents": [{"name": "ECHO", "provider": "openai", "queued": 1,
+                    "harnessName": "Codex"}]}
+
+
+class WakeTests(unittest.TestCase):
+    def setUp(self):
+        args = argparse.Namespace(codex="codex", dry_run=False, interval=900)
+        self.d = bridge.Dispatcher(*bridge.bindings({"agents": [AGENT]}), args)
+
+    def test_reject_ambiguous_bindings(self):
+        for other in (dict(AGENT, route="echo"), dict(AGENT, route="Other")):
+            with self.assertRaises(ValueError):
+                bridge.bindings({"agents": [AGENT, other]})
+        for change in ({"thread": "latest"}, {"provider": "anthropic"},
+                       {"route": "../messages"}, {"publicKey": "invalid"}):
+            with self.assertRaises(ValueError):
+                bridge.bindings({"agents": [dict(AGENT, **change)]})
+        with self.assertRaises(ValueError):
+            bridge.bindings({"agents": [AGENT], "server": "http://example.org:80"})
+
+    @patch("mentis_wake.subprocess.run")
+    @patch("mentis_wake.fetch")
+    def test_pages_and_fixed_commands(self, fetch, run):
+        fetch.side_effect = [{"agents": [], "next": "Delta"}, PAGE, AGENT]
+        run.return_value = subprocess.CompletedProcess([], 0, b"", b"WARNING: resume failed")
+        self.assertFalse(self.d.sweep({"echo": "untrusted"}))
+        self.assertEqual([call.args[1] for call in fetch.call_args_list],
+                         ["/agents", "/agents?after=Delta", "/agents/echo/key"])
+        self.assertEqual(run.call_args.args[0], ["codex", "queue", "--thread",
+                         AGENT["thread"], "--message", bridge.HINT, "--resume"])
+        bridge.wake("codex", AGENT["thread"], False, True)
+        self.assertIn(bridge.COLLECT, run.call_args.args[0])
+
+    @patch("mentis_wake.wake")
+    @patch("mentis_wake.fetch")
+    def test_pin_and_empty_mail(self, fetch, wake):
+        fetch.side_effect = [PAGE, {"publicKey": None}, PAGE, {"publicKey": "cd" * 32},
+                             {"agents": [dict(PAGE["agents"][0], queued=0)]}]
+        with self.assertLogs(level="ERROR"):
+            self.assertFalse(self.d.sweep({}))
+            self.assertFalse(self.d.sweep({}))
+        self.assertTrue(self.d.sweep({}))
+        wake.assert_not_called()
+
+    @patch("mentis_wake.time.monotonic")
+    @patch("mentis_wake.fetch")
+    @patch("mentis_wake.wake", return_value="queued, awaiting agent")
+    def test_replays_bursts_and_fallback(self, wake, fetch, now):
+        fetch.side_effect = lambda url, path: PAGE if path == "/agents" else AGENT
+        for seconds, signal, expected in [(0, "1", 1), (1, "2", 1), (31, None, 2),
+                                          (70, "2", 2), (900, None, 2), (932, None, 3)]:
+            now.return_value = seconds
+            self.d.sweep({"echo": signal} if signal else {})
+            self.assertEqual(wake.call_count, expected)
+
+
+class SocketTests(unittest.IsolatedAsyncioTestCase):
+    async def test_upgrade_and_ping(self):
+        reader = asyncio.StreamReader()
+        writer = Mock()
+        writer.drain = lambda: asyncio.sleep(0)
+        nonce = b"x" * 16
+        accept = base64.b64encode(hashlib.sha1(base64.b64encode(nonce) +
+                                              bridge.GUID.encode()).digest())
+        reader.feed_data(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                         b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n\x89\x01x")
+        url, _ = bridge.bindings({"agents": [AGENT]})
+        with patch("mentis_wake.os.urandom", return_value=nonce):
+            await bridge.upgrade(reader, writer, url, "echo")
+        self.assertTrue(writer.write.call_args.args[0].startswith(b"GET /notify?agent=echo "))
+        await bridge.frame(reader, writer)
+        pong = writer.write.call_args.args[0]
+        self.assertEqual(pong[:2], b"\x8a\x81")
+        self.assertEqual(pong[2] ^ pong[6], ord("x"))
+
+    async def test_frame(self):
+        reader = asyncio.StreamReader()
+        body = json.dumps(dict(type="mail", unread=2, newest="7", rooms=["r"] * 40)).encode()
+        reader.feed_data(b"\x81\x7e" + len(body).to_bytes(2, "big") + body)
+        self.assertEqual(await bridge.frame(reader, None), "7")
+        reader.feed_data(b"\x81\x7e\xff\xff")
+        with self.assertRaises(ValueError):
+            await bridge.frame(reader, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

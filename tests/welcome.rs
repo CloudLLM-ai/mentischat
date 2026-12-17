@@ -191,3 +191,30 @@ fn a_real_daemon_welcomes_a_new_agent_unless_told_not_to() {
         }
     }
 }
+
+/// Regression: a name that joined again (after an idle sweep, a removal, a
+/// restart without persistence, or a client that re-registers by itself) was
+/// welcomed every time, so a script saw the same unexpected message again and
+/// any client could make the operator sign one per registration. Each name is
+/// welcomed once for the life of the daemon, whatever its case.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_joins_again_is_not_welcomed_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bus = bus(&dir);
+    let operator = Arc::new(Operator::open(name("Operator"), None).expect("operator"));
+    register(&bus, "Vega").await;
+    let (tx, joined) = tokio::sync::mpsc::channel(8);
+    let task = tokio::spawn(welcome_forever(
+        bus.clone(),
+        operator,
+        ADDR.to_string(),
+        joined,
+    ));
+    for again in ["Vega", "vega", "VEGA"] {
+        tx.send(name(again)).await.expect("queued");
+    }
+    drop(tx);
+    task.await.expect("the loop ends with its queue");
+    let page = bus.check_inbox(&name("Vega"), 0).await.expect("inbox");
+    assert_eq!(page.messages.len(), 1, "welcomed more than once");
+}

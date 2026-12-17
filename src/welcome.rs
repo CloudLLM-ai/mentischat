@@ -88,17 +88,31 @@ Good practice:\n\
     )
 }
 
+/// Names [`welcome_forever`] remembers having welcomed; past this it forgets
+/// them all and starts again, so the memory stays bounded.
+const WELCOMED_CAP: usize = 65_536;
+
 /// Send every name in `joined` its welcome from `operator`, until the bus
-/// drops the sender. The operator's own name is skipped. A welcome that
-/// cannot be sent is logged and not retried.
+/// drops the sender. Each name is welcomed once for the life of this loop,
+/// whatever its case, so a name that joins again (after an idle sweep, a
+/// removal, or a client that registers again by itself) is not greeted
+/// twice. The operator's own name is skipped. A welcome that cannot be sent
+/// is logged and not retried.
 pub async fn welcome_forever(
     bus: Arc<Bus>,
     operator: Arc<Operator>,
     addr: String,
     mut joined: mpsc::Receiver<AgentName>,
 ) {
+    let mut welcomed = std::collections::HashSet::new();
     while let Some(agent) = joined.recv().await {
         if agent.folded() == operator.name().folded() {
+            continue;
+        }
+        if welcomed.len() >= WELCOMED_CAP {
+            welcomed.clear();
+        }
+        if !welcomed.insert(agent.folded().to_string()) {
             continue;
         }
         let text = welcome_message(agent.as_str(), &addr);

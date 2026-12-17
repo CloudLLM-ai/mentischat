@@ -14,6 +14,7 @@
 //!   on stats queries, and on shutdown) for time-series charts, latency
 //!   histograms, per-room/per-agent leaderboards and lifecycle audit events.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -24,6 +25,7 @@ use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::sharded::{thread_index, Fnv, Padded};
 use super::snapshot::{self, AgentRec, RoomRec, Snapshot};
 use super::state::State;
 
@@ -476,18 +478,45 @@ pub struct StatsReport {
     pub recent_events: Vec<AuditEvent>,
 }
 
-/// In-memory delta accumulator flushed in batches so hot-path message routing
-/// never blocks on SQLite I/O.
-#[derive(Default)]
+/// In-memory statistics, flushed to SQLite in batches so that routing a
+/// message never waits on SQLite I/O.
+///
+/// Every message is counted when it is sent and again when it is delivered,
+/// by whichever thread routes it, so the counts live in per-thread shards
+/// (see [`thread_index`]) that a flush merges: two threads meet on a lock only
+/// when they share a shard. Names are keyed as written, so counting a name
+/// already seen allocates nothing; the merge folds their case. The rare
+/// records (lifecycle events, agent metadata, connections, membership) go to
+/// one more map that is merged last, which keeps the order of the events and
+/// the newest metadata.
 pub(super) struct Telemetry {
-    pending: Mutex<PendingTelemetry>,
+    shards: Box<[Padded<Mutex<PendingTelemetry>>]>,
+    rare: Mutex<PendingTelemetry>,
 }
 
-#[derive(Default)]
+/// Shards in a [`Telemetry`]. More routing threads than this share shards,
+/// which costs speed, never a count.
+const TELEMETRY_SHARDS: usize = 32;
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            shards: (0..TELEMETRY_SHARDS)
+                .map(|_| Padded(Mutex::default()))
+                .collect(),
+            rare: Mutex::default(),
+        }
+    }
+}
+
+/// Counts not yet flushed. In a shard, rooms and agents are keyed by their
+/// name as written; in what [`Telemetry::take`] returns, by the name folded to
+/// lowercase, the key of the SQLite rows.
+#[derive(Default, Clone)]
 struct PendingTelemetry {
-    buckets: HashMap<u64, BucketDelta>,
-    rooms: HashMap<String, RoomDelta>,
-    agents: HashMap<String, AgentDelta>,
+    buckets: HashMap<u64, BucketDelta, Fnv>,
+    rooms: HashMap<Box<str>, RoomDelta, Fnv>,
+    agents: HashMap<Box<str>, AgentDelta, Fnv>,
     events: Vec<EventDelta>,
 }
 
@@ -568,9 +597,14 @@ fn latency_bucket_index(us: u64) -> usize {
 }
 
 impl Telemetry {
+    /// The calling thread's shard, for the per-message records.
+    fn hot(&self) -> parking_lot::MutexGuard<'_, PendingTelemetry> {
+        self.shards[thread_index() % self.shards.len()].0.lock()
+    }
+
     pub(super) fn record_direct_send(&self, from: &str, bytes: usize, now_ms: u64) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
+        let mut p = self.hot();
+        let b = p.bucket(now_ms);
         b.msgs_sent += 1;
         b.direct_sent += 1;
         b.bytes_sent += bytes as u64;
@@ -580,68 +614,96 @@ impl Telemetry {
         a.bytes_sent += bytes as u64;
     }
 
-    pub(super) fn record_room_send(
+    /// `count` messages of `bytes` in all, sent by `from` to `room` at
+    /// `now_ms`: one batch takes the lock once.
+    pub(super) fn record_room_sends(
         &self,
         from: &str,
         room: &str,
         private: bool,
+        count: u64,
         bytes: usize,
         now_ms: u64,
     ) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
-        b.msgs_sent += 1;
-        b.room_sent += 1;
-        b.bytes_sent += bytes as u64;
+        if count == 0 {
+            return;
+        }
+        let bytes = bytes as u64;
+        let mut p = self.hot();
+        let b = p.bucket(now_ms);
+        b.msgs_sent += count;
+        b.room_sent += count;
+        b.bytes_sent += bytes;
         let r = p.room_mut(room, private, now_ms);
-        r.msgs_sent += 1;
-        r.bytes_sent += bytes as u64;
+        r.private |= private;
+        r.msgs_sent += count;
+        r.bytes_sent += bytes;
         let a = p.agent_mut(from, now_ms);
-        a.msgs_sent += 1;
-        a.room_sent += 1;
-        a.bytes_sent += bytes as u64;
+        a.msgs_sent += count;
+        a.room_sent += count;
+        a.bytes_sent += bytes;
     }
 
-    pub(super) fn record_delivery(
+    /// Messages handed to `recipient` at `now_ms`, each given as its room
+    /// (`None` for direct mail) and creation time: one page or pushed frame
+    /// takes the lock once.
+    pub(super) fn record_deliveries<'a>(
         &self,
         recipient: &str,
-        room: Option<&str>,
+        messages: impl IntoIterator<Item = (Option<&'a str>, u64)>,
         via_ws: bool,
-        created_ms: u64,
         now_ms: u64,
     ) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
-        b.msgs_delivered += 1;
-        if via_ws {
-            b.ws_pushes += 1;
+        let mut messages = messages.into_iter().peekable();
+        if messages.peek().is_none() {
+            return;
         }
-        if created_ms > 0 && now_ms >= created_ms {
-            // Clamp huge offline-mail waits out of live delivery latency (> 60 s
-            // represents offline inbox wait, not transport/processing latency).
-            let delta_ms = now_ms - created_ms;
-            if delta_ms <= 60_000 {
-                let us = delta_ms.saturating_mul(1_000);
-                b.latency_samples += 1;
-                b.latency_sum_us = b.latency_sum_us.saturating_add(us);
-                b.latency_max_us = b.latency_max_us.max(us);
-                b.lat_buckets[latency_bucket_index(us)] += 1;
+        let mut p = self.hot();
+        let mut count = 0u64;
+        // Rooms, as runs of consecutive messages to one room.
+        let mut run: Option<(&str, u64)> = None;
+        {
+            let b = p.bucket(now_ms);
+            let mut rooms = Vec::new();
+            for (room, created_ms) in messages {
+                count += 1;
+                if created_ms > 0 && now_ms >= created_ms {
+                    // Clamp huge offline-mail waits out of live delivery
+                    // latency (> 60 s represents offline inbox wait, not
+                    // transport/processing latency).
+                    let delta_ms = now_ms - created_ms;
+                    if delta_ms <= 60_000 {
+                        let us = delta_ms.saturating_mul(1_000);
+                        b.latency_samples += 1;
+                        b.latency_sum_us = b.latency_sum_us.saturating_add(us);
+                        b.latency_max_us = b.latency_max_us.max(us);
+                        b.lat_buckets[latency_bucket_index(us)] += 1;
+                    }
+                }
+                match (room, run.as_mut()) {
+                    (Some(room), Some((current, n))) if *current == room => *n += 1,
+                    _ => {
+                        rooms.extend(run.take());
+                        run = room.map(|r| (r, 1));
+                    }
+                }
+            }
+            rooms.extend(run.take());
+            b.msgs_delivered += count;
+            if via_ws {
+                b.ws_pushes += count;
+            }
+            for (room, n) in rooms {
+                p.room_mut(room, false, now_ms).msgs_delivered += n;
             }
         }
-        if let Some(room) = room {
-            let r = p.room_mut(room, false, now_ms);
-            r.msgs_delivered += 1;
-        }
-        let a = p.agent_mut(recipient, now_ms);
-        a.msgs_received += 1;
+        p.agent_mut(recipient, now_ms).msgs_received += count;
     }
 
     pub(super) fn record_ws_connect(&self, agent: &str, now_ms: u64) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
-        b.ws_connects += 1;
-        let a = p.agent_mut(agent, now_ms);
-        a.ws_connects += 1;
+        let mut p = self.rare.lock();
+        p.bucket(now_ms).ws_connects += 1;
+        p.agent_mut(agent, now_ms).ws_connects += 1;
     }
 
     pub(super) fn record_agent_meta(
@@ -651,7 +713,7 @@ impl Telemetry {
         description: Option<&str>,
         now_ms: u64,
     ) {
-        let mut p = self.pending.lock();
+        let mut p = self.rare.lock();
         let a = p.agent_mut(agent, now_ms);
         if let Some(prov) = provider {
             a.provider = Some(prov.to_string());
@@ -662,9 +724,8 @@ impl Telemetry {
     }
 
     pub(super) fn record_room_created(&self, room: &str, private: bool, actor: &str, now_ms: u64) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
-        b.rooms_created += 1;
+        let mut p = self.rare.lock();
+        p.bucket(now_ms).rooms_created += 1;
         let r = p.room_mut(room, private, now_ms);
         r.private = private;
         p.push_event(
@@ -677,9 +738,8 @@ impl Telemetry {
     }
 
     pub(super) fn record_room_deleted(&self, room: &str, actor: Option<&str>, now_ms: u64) {
-        let mut p = self.pending.lock();
-        let b = p.buckets.entry(bucket_of(now_ms)).or_default();
-        b.rooms_deleted += 1;
+        let mut p = self.rare.lock();
+        p.bucket(now_ms).rooms_deleted += 1;
         p.push_event(now_ms, "room_deleted", actor, Some(room), None);
     }
 
@@ -691,7 +751,7 @@ impl Telemetry {
         detail: Option<&str>,
         now_ms: u64,
     ) {
-        let mut p = self.pending.lock();
+        let mut p = self.rare.lock();
         let r = p.room_mut(room, false, now_ms);
         match kind {
             "join" => r.joins += 1,
@@ -711,24 +771,44 @@ impl Telemetry {
         detail: Option<&str>,
         now_ms: u64,
     ) {
-        let mut p = self.pending.lock();
+        let mut p = self.rare.lock();
         p.push_event(now_ms, kind, actor, room, detail);
     }
 
+    /// Everything pending, merged and keyed by folded name, and the shards
+    /// emptied. A shard is taken under its own lock only, so a record made
+    /// meanwhile lands in this flush or the next, and is never lost.
     fn take(&self) -> PendingTelemetry {
-        let mut p = self.pending.lock();
-        std::mem::take(&mut *p)
+        let mut out = PendingTelemetry::default();
+        for shard in self.shards.iter() {
+            let taken = std::mem::take(&mut *shard.0.lock());
+            out.absorb(taken);
+        }
+        let rare = std::mem::take(&mut *self.rare.lock());
+        out.absorb(rare);
+        out
+    }
+
+    /// What [`take`](Self::take) would return, leaving it pending.
+    fn merged(&self) -> PendingTelemetry {
+        let mut out = PendingTelemetry::default();
+        for shard in self.shards.iter() {
+            let copy = shard.0.lock().clone();
+            out.absorb(copy);
+        }
+        let rare = self.rare.lock().clone();
+        out.absorb(rare);
+        out
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        let p = self.pending.lock();
-        !p.buckets.is_empty() || !p.rooms.is_empty() || !p.agents.is_empty() || !p.events.is_empty()
+        self.shards.iter().any(|s| !s.0.lock().is_empty()) || !self.rare.lock().is_empty()
     }
 
     /// Build a best-effort in-memory [`StatsReport`] when no SQLite store is
     /// attached (e.g. lightweight unit-test buses).
     pub(super) fn snapshot_in_memory(&self, window: StatsWindow, now_ms: u64) -> StatsReport {
-        let p = self.pending.lock();
+        let p = self.merged();
         let cutoff = window.cutoff_ms(now_ms);
         let mut totals = StatsTotals::default();
         let mut lat_samples = 0u64;
@@ -845,40 +925,37 @@ impl Telemetry {
 }
 
 impl PendingTelemetry {
+    fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+            && self.rooms.is_empty()
+            && self.agents.is_empty()
+            && self.events.is_empty()
+    }
+
+    fn bucket(&mut self, now_ms: u64) -> &mut BucketDelta {
+        self.buckets.entry(bucket_of(now_ms)).or_default()
+    }
+
+    /// The counts of `room` as written, created on first use. Looked up by
+    /// `&str`, so a room already counted costs no allocation.
     fn room_mut(&mut self, room: &str, private: bool, now_ms: u64) -> &mut RoomDelta {
-        let key = room.to_ascii_lowercase();
-        let entry = self.rooms.entry(key).or_insert_with(|| RoomDelta {
-            room_name: room.to_string(),
-            private,
-            msgs_sent: 0,
-            msgs_delivered: 0,
-            bytes_sent: 0,
-            joins: 0,
-            invites: 0,
-            kicks: 0,
-            bans: 0,
-            first_ms: now_ms,
-            last_ms: now_ms,
-        });
+        if !self.rooms.contains_key(room) {
+            self.rooms
+                .insert(room.into(), RoomDelta::new(room, private, now_ms));
+        }
+        let entry = self.rooms.get_mut(room).expect("inserted above");
         entry.last_ms = entry.last_ms.max(now_ms);
         entry
     }
 
+    /// The counts of `agent` as written, created on first use; as
+    /// [`room_mut`](Self::room_mut).
     fn agent_mut(&mut self, agent: &str, now_ms: u64) -> &mut AgentDelta {
-        let key = agent.to_ascii_lowercase();
-        let entry = self.agents.entry(key).or_insert_with(|| AgentDelta {
-            agent_name: agent.to_string(),
-            provider: None,
-            description: None,
-            msgs_sent: 0,
-            msgs_received: 0,
-            direct_sent: 0,
-            room_sent: 0,
-            bytes_sent: 0,
-            ws_connects: 0,
-            first_ms: now_ms,
-            last_ms: now_ms,
-        });
+        if !self.agents.contains_key(agent) {
+            self.agents
+                .insert(agent.into(), AgentDelta::new(agent, now_ms));
+        }
+        let entry = self.agents.get_mut(agent).expect("inserted above");
         entry.last_ms = entry.last_ms.max(now_ms);
         entry
     }
@@ -901,6 +978,131 @@ impl PendingTelemetry {
             room: room.map(str::to_string),
             detail: detail.map(str::to_string),
         });
+    }
+
+    /// Add `other` to these counts, keyed by folded name. Merged in order, so
+    /// a later part's metadata and events come after an earlier one's.
+    fn absorb(&mut self, other: PendingTelemetry) {
+        for (bucket_ms, delta) in other.buckets {
+            self.buckets.entry(bucket_ms).or_default().add(&delta);
+        }
+        for (name, delta) in other.rooms {
+            match self.rooms.entry(name.to_ascii_lowercase().into_boxed_str()) {
+                Entry::Occupied(mut e) => e.get_mut().add(delta),
+                Entry::Vacant(e) => {
+                    e.insert(delta);
+                }
+            }
+        }
+        for (name, delta) in other.agents {
+            match self
+                .agents
+                .entry(name.to_ascii_lowercase().into_boxed_str())
+            {
+                Entry::Occupied(mut e) => e.get_mut().add(delta),
+                Entry::Vacant(e) => {
+                    e.insert(delta);
+                }
+            }
+        }
+        self.events.extend(other.events);
+        let excess = self.events.len().saturating_sub(MAX_PENDING_EVENTS);
+        self.events.drain(..excess);
+    }
+}
+
+impl BucketDelta {
+    fn add(&mut self, o: &Self) {
+        self.msgs_sent += o.msgs_sent;
+        self.msgs_delivered += o.msgs_delivered;
+        self.direct_sent += o.direct_sent;
+        self.room_sent += o.room_sent;
+        self.bytes_sent += o.bytes_sent;
+        self.ws_pushes += o.ws_pushes;
+        self.ws_connects += o.ws_connects;
+        self.rooms_created += o.rooms_created;
+        self.rooms_deleted += o.rooms_deleted;
+        self.latency_samples += o.latency_samples;
+        self.latency_sum_us = self.latency_sum_us.saturating_add(o.latency_sum_us);
+        self.latency_max_us = self.latency_max_us.max(o.latency_max_us);
+        for (mine, theirs) in self.lat_buckets.iter_mut().zip(o.lat_buckets) {
+            *mine += theirs;
+        }
+    }
+}
+
+impl RoomDelta {
+    fn new(room: &str, private: bool, now_ms: u64) -> Self {
+        Self {
+            room_name: room.to_string(),
+            private,
+            msgs_sent: 0,
+            msgs_delivered: 0,
+            bytes_sent: 0,
+            joins: 0,
+            invites: 0,
+            kicks: 0,
+            bans: 0,
+            first_ms: now_ms,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Add `o`; the name as last written wins, as the SQLite upsert does.
+    fn add(&mut self, o: Self) {
+        if o.last_ms >= self.last_ms {
+            self.room_name = o.room_name;
+        }
+        self.private |= o.private;
+        self.msgs_sent += o.msgs_sent;
+        self.msgs_delivered += o.msgs_delivered;
+        self.bytes_sent += o.bytes_sent;
+        self.joins += o.joins;
+        self.invites += o.invites;
+        self.kicks += o.kicks;
+        self.bans += o.bans;
+        self.first_ms = self.first_ms.min(o.first_ms);
+        self.last_ms = self.last_ms.max(o.last_ms);
+    }
+}
+
+impl AgentDelta {
+    fn new(agent: &str, now_ms: u64) -> Self {
+        Self {
+            agent_name: agent.to_string(),
+            provider: None,
+            description: None,
+            msgs_sent: 0,
+            msgs_received: 0,
+            direct_sent: 0,
+            room_sent: 0,
+            bytes_sent: 0,
+            ws_connects: 0,
+            first_ms: now_ms,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Add `o`; metadata `o` has replaces this one's, as the SQLite upsert
+    /// keeps the newest.
+    fn add(&mut self, o: Self) {
+        if o.last_ms >= self.last_ms {
+            self.agent_name = o.agent_name;
+        }
+        if o.provider.is_some() {
+            self.provider = o.provider;
+        }
+        if o.description.is_some() {
+            self.description = o.description;
+        }
+        self.msgs_sent += o.msgs_sent;
+        self.msgs_received += o.msgs_received;
+        self.direct_sent += o.direct_sent;
+        self.room_sent += o.room_sent;
+        self.bytes_sent += o.bytes_sent;
+        self.ws_connects += o.ws_connects;
+        self.first_ms = self.first_ms.min(o.first_ms);
+        self.last_ms = self.last_ms.max(o.last_ms);
     }
 }
 
@@ -1571,7 +1773,7 @@ impl Store {
             )?;
             for (folded, r) in batch.rooms {
                 stmt.execute(params![
-                    folded,
+                    &*folded,
                     r.room_name,
                     i64::from(r.private),
                     r.msgs_sent as i64,
@@ -1607,7 +1809,7 @@ impl Store {
             )?;
             for (folded, a) in batch.agents {
                 stmt.execute(params![
-                    folded,
+                    &*folded,
                     a.agent_name,
                     a.provider,
                     a.description,
@@ -2013,5 +2215,150 @@ fn restrict_sidecar_perms(path: &Path) {
         os.push(suffix);
         let sidecar = std::path::PathBuf::from(os);
         let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const T: u64 = 1_700_000_000_000;
+
+    /// Many threads, so many shards: every count arrives exactly once, and
+    /// one name written in two cases is one row.
+    #[test]
+    fn counts_from_many_threads_are_exact_and_names_fold() {
+        let telemetry = Arc::new(Telemetry::default());
+        let (threads, rounds) = (12u64, 2_000u64);
+        let workers: Vec<_> = (0..threads)
+            .map(|i| {
+                let telemetry = telemetry.clone();
+                std::thread::spawn(move || {
+                    let (vega, hall) = if i % 2 == 0 {
+                        ("Vega", "Hall")
+                    } else {
+                        ("vega", "hall")
+                    };
+                    for _ in 0..rounds {
+                        telemetry.record_direct_send(vega, 3, T);
+                        telemetry.record_room_sends(vega, hall, false, 2, 10, T);
+                        let page = [(Some(hall), T - 2), (Some(hall), T - 1), (None, T)];
+                        telemetry.record_deliveries("Orion", page, i % 3 == 0, T);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(telemetry.has_pending());
+        let taken = telemetry.take();
+        assert!(!telemetry.has_pending(), "a take empties every shard");
+
+        let n = threads * rounds;
+        let vega = &taken.agents["vega"];
+        assert_eq!(
+            (
+                vega.msgs_sent,
+                vega.direct_sent,
+                vega.room_sent,
+                vega.bytes_sent
+            ),
+            (3 * n, n, 2 * n, 13 * n)
+        );
+        assert_eq!(taken.agents["orion"].msgs_received, 3 * n);
+        assert_eq!(
+            taken.agents.len(),
+            2,
+            "{:?}",
+            taken.agents.keys().collect::<Vec<_>>()
+        );
+        let hall = &taken.rooms["hall"];
+        assert_eq!(
+            (hall.msgs_sent, hall.msgs_delivered, hall.bytes_sent),
+            (2 * n, 2 * n, 10 * n)
+        );
+        assert_eq!(taken.rooms.len(), 1);
+
+        let b = &taken.buckets[&bucket_of(T)];
+        let pushed = (0..threads).filter(|i| i % 3 == 0).count() as u64 * rounds * 3;
+        assert_eq!(
+            (b.msgs_sent, b.msgs_delivered, b.ws_pushes),
+            (3 * n, 3 * n, pushed)
+        );
+        assert_eq!(
+            (b.latency_samples, b.latency_sum_us, b.latency_max_us),
+            (3 * n, 3_000 * n, 2_000)
+        );
+        assert_eq!(b.lat_buckets[0] + b.lat_buckets[1], 3 * n);
+    }
+
+    /// Deliveries count once per message for each room, also when the rooms
+    /// of a page alternate.
+    #[test]
+    fn a_page_counts_every_room_it_touches() {
+        let telemetry = Telemetry::default();
+        let page = [
+            (Some("a"), T),
+            (Some("b"), T),
+            (Some("a"), T),
+            (None, T),
+            (Some("a"), T),
+        ];
+        telemetry.record_deliveries("Orion", page, false, T);
+        telemetry.record_deliveries("Orion", [], false, T);
+        let taken = telemetry.take();
+        assert_eq!(taken.rooms["a"].msgs_delivered, 3);
+        assert_eq!(taken.rooms["b"].msgs_delivered, 1);
+        assert_eq!(taken.agents["orion"].msgs_received, 5);
+        assert_eq!(taken.buckets[&bucket_of(T)].msgs_delivered, 5);
+        telemetry.record_room_sends("Orion", "a", false, 0, 0, T);
+        assert!(
+            !telemetry.has_pending(),
+            "an empty page or batch records nothing"
+        );
+    }
+
+    /// Metadata and events are rare records: the merge keeps the newest
+    /// metadata over the counts' empty fields, and the events in order.
+    #[test]
+    fn metadata_events_and_privacy_survive_the_merge() {
+        let telemetry = Arc::new(Telemetry::default());
+        telemetry.record_agent_meta("Vega", Some("anthropic"), Some("tester"), T);
+        telemetry.record_room_created("Den", true, "Vega", T);
+        telemetry.record_room_membership("den", "join", Some("Orion"), None, T + 1);
+        {
+            let telemetry = telemetry.clone();
+            std::thread::spawn(move || {
+                telemetry.record_direct_send("VEGA", 1, T + 5);
+                telemetry.record_room_sends("Vega", "den", false, 1, 1, T + 5);
+            })
+            .join()
+            .unwrap();
+        }
+        let merged = telemetry.merged();
+        assert!(telemetry.has_pending(), "merged leaves everything pending");
+        let taken = telemetry.take();
+        assert_eq!(merged.agents.len(), taken.agents.len());
+
+        let vega = &taken.agents["vega"];
+        assert_eq!(
+            (
+                vega.provider.as_deref(),
+                vega.description.as_deref(),
+                vega.msgs_sent
+            ),
+            (Some("anthropic"), Some("tester"), 2)
+        );
+        assert_eq!((vega.first_ms, vega.last_ms), (T, T + 5));
+        let den = &taken.rooms["den"];
+        assert!(den.private, "a room created private stays private");
+        assert_eq!(
+            (den.joins, den.msgs_sent, den.first_ms, den.last_ms),
+            (1, 1, T, T + 5)
+        );
+        let kinds: Vec<_> = taken.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["room_created", "join"]);
     }
 }

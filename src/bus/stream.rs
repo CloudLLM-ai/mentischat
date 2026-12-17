@@ -344,15 +344,15 @@ impl Bus {
             .stream_lease(&session.agent, session.epoch, now)
             .map_err(|()| state.unregistered(&session.agent.name))?;
         Ok(leased.map(|batch| {
-            for m in &batch.messages {
-                self.telemetry.record_delivery(
-                    &session.agent.name,
-                    m.room.as_deref(),
-                    true,
-                    m.created_ms,
-                    now,
-                );
-            }
+            self.telemetry.record_deliveries(
+                &session.agent.name,
+                batch
+                    .messages
+                    .iter()
+                    .map(|m| (m.room.as_deref(), m.created_ms)),
+                true,
+                now,
+            );
             Push {
                 messages: batch.messages.iter().map(|m| m.to_wire()).collect(),
                 skipped: batch.skipped,
@@ -373,15 +373,15 @@ impl Bus {
             .stream_lease(&session.agent, session.epoch, now)
             .map_err(|()| state.unregistered(&session.agent.name))?;
         Ok(leased.map(|batch| {
-            for m in &batch.messages {
-                self.telemetry.record_delivery(
-                    &session.agent.name,
-                    m.room.as_deref(),
-                    true,
-                    m.created_ms,
-                    now,
-                );
-            }
+            self.telemetry.record_deliveries(
+                &session.agent.name,
+                batch
+                    .messages
+                    .iter()
+                    .map(|m| (m.room.as_deref(), m.created_ms)),
+                true,
+                now,
+            );
             let mut json = String::new();
             if !batch.messages.is_empty() {
                 let size: usize = batch.messages.iter().map(|m| m.wire_len + 1).sum();
@@ -434,7 +434,7 @@ impl Bus {
     /// `shutting_down`.
     pub fn stream_ack(&self, session: &StreamSession, up_to: u64) -> Result<usize, MailErr> {
         // Held so close sees this ack in its snapshot (see `Bus::close`).
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let state = self.open()?;
         let acked = state.stream_ack(&session.agent, session.epoch, up_to, self.now_ms());
         self.journal_read(&acked);

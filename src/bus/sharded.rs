@@ -47,6 +47,26 @@ impl Hasher for FnvHasher {
     }
 }
 
+/// A number for the calling thread, handed out in turn on its first call and
+/// the same for the rest of its life: callers take it modulo their shard
+/// count, so the threads of a runtime spread evenly over the shards and each
+/// keeps writing the same one.
+pub(super) fn thread_index() -> usize {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    INDEX.with(|index| {
+        index.get().unwrap_or_else(|| {
+            let mine = NEXT.fetch_add(1, Ordering::Relaxed);
+            index.set(Some(mine));
+            mine
+        })
+    })
+}
+
 type Shard<V> = RwLock<HashMap<String, V, Fnv>>;
 
 /// A map split by key hash into independently locked shards.

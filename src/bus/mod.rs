@@ -47,6 +47,7 @@ mod clock;
 mod convos;
 mod db;
 mod delivery;
+mod gate;
 mod health;
 mod journal;
 mod keyring;
@@ -186,10 +187,10 @@ pub struct Bus {
     journal: Option<journal::Journal>,
     /// Held shared by a send (direct or room, plain or signed), a signed room
     /// operation, a pull and a stream ack from before it checks `closed` until
-    /// its message is filed and journaled; [`close`](Self::close) takes it
-    /// exclusively after setting `closed`, so every send that was accepted is
+    /// its message is filed and journaled; [`close`](Self::close) waits for
+    /// all of them after setting `closed`, so every send that was accepted is
     /// in the snapshot and journal close writes, and no later one is.
-    send_gate: parking_lot::RwLock<()>,
+    send_gate: gate::Gate,
     /// Whether the state came from a clean-shutdown snapshot (SQLite or
     /// legacy file), which is then the authority for mail over the journal.
     restored_from_snapshot: bool,
@@ -242,7 +243,7 @@ impl Bus {
             telemetry: db::Telemetry::default(),
             persist_health: health::PersistTracker::default(),
             journal: None,
-            send_gate: parking_lot::RwLock::new(()),
+            send_gate: gate::Gate::default(),
             restored_from_snapshot: false,
             joined: std::sync::OnceLock::new(),
         })
@@ -1114,7 +1115,7 @@ impl Bus {
         body: String,
     ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let state = self.open()?;
         if state.require_signatures {
             return Err(MailErr::UnsignedSend { to: to.to_string() });
@@ -1155,7 +1156,7 @@ impl Bus {
         signature: &crate::signed::Signature,
     ) -> Result<SendReceipt, MailErr> {
         validate_body(&body)?;
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let (state, sender) = self.active(from)?;
         let key = sender
             .inner
@@ -1352,7 +1353,7 @@ impl Bus {
         page: Page,
     ) -> Result<Option<Taken>, MailErr> {
         // Held so close sees this pull's read marks in its snapshot.
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         match state.pull(agent, who, self.now_ms(), page) {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
             Pulled::Leased(retry_after_ms) => Err(lease::leased(&agent.name, retry_after_ms)),
@@ -1361,15 +1362,15 @@ impl Bus {
                 let now = self.now_ms();
                 self.journal_read(&batch.messages);
                 self.traffic.read(&agent.name, &batch.messages, now);
-                for m in &batch.messages {
-                    self.telemetry.record_delivery(
-                        &agent.name,
-                        m.room.as_deref(),
-                        false,
-                        m.created_ms,
-                        now,
-                    );
-                }
+                self.telemetry.record_deliveries(
+                    &agent.name,
+                    batch
+                        .messages
+                        .iter()
+                        .map(|m| (m.room.as_deref(), m.created_ms)),
+                    false,
+                    now,
+                );
                 Taken {
                     agent: agent.name.clone(),
                     messages: batch.messages,
@@ -1602,7 +1603,7 @@ impl Bus {
         body: String,
     ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let (state, sender) = self.active(from)?;
         let (msg, heard) = state.send_room(
             &sender,
@@ -1614,10 +1615,11 @@ impl Bus {
         )?;
         self.traffic.sent(&msg, traffic::Body::Plain);
         let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
-        self.telemetry.record_room_send(
+        self.telemetry.record_room_sends(
             &msg.from,
             room.as_str(),
             private,
+            1,
             msg.body.len(),
             msg.created_ms,
         );
@@ -1792,7 +1794,7 @@ impl Bus {
         self.state.closed.store(true, Ordering::Relaxed);
         // Wait for the sends that passed their `closed` check; later ones
         // see it set. The guard is dropped at once: nothing new can start.
-        drop(self.send_gate.write());
+        self.send_gate.wait_for_all();
         self.state.wake_all();
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.

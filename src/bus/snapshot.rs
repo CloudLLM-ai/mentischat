@@ -1026,7 +1026,7 @@ impl Bus {
             telemetry: super::db::Telemetry::default(),
             persist_health: super::health::PersistTracker::default(),
             journal: None,
-            send_gate: parking_lot::RwLock::new(()),
+            send_gate: super::gate::Gate::default(),
             restored_from_snapshot: false,
             legacy_snapshot: false,
             joined: std::sync::OnceLock::new(),

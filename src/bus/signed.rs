@@ -987,7 +987,7 @@ impl Bus {
     pub async fn signed_op(&self, req: SignedRequest) -> Result<SignedOutcome, MailErr> {
         // Shared with every other send until the op is applied: see
         // `Bus::close`, which waits for it so an accepted op is snapshotted.
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let (state, agent) = self.active(&req.agent)?;
         let key = agent.inner.lock().key.ok_or_else(|| MailErr::KeyRequired {
             agent: agent.name.to_string(),
@@ -1118,10 +1118,11 @@ impl Bus {
                 )?;
                 self.traffic.sent(&msg, super::traffic::Body::Signed);
                 let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
-                self.telemetry.record_room_send(
+                self.telemetry.record_room_sends(
                     &msg.from,
                     room.as_str(),
                     private,
+                    1,
                     body.len(),
                     msg.created_ms,
                 );
@@ -1291,7 +1292,7 @@ impl Bus {
     fn signed_sends(&self, run: Vec<SignedRequest>) -> Vec<Result<SignedOutcome, MailErr>> {
         let count = run.len();
         let fail_all = |e: MailErr| (0..count).map(|_| Err(e.clone())).collect::<Vec<_>>();
-        let _gate = self.send_gate.read();
+        let _gate = self.send_gate.enter();
         let (state, agent) = match self.active(&run[0].agent) {
             Ok(found) => found,
             Err(e) => return fail_all(e),
@@ -1362,6 +1363,8 @@ impl Bus {
         };
         let (mut outcomes, heard) = sent;
         let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
+        // Counted once for the whole batch, under one lock.
+        let (mut count, mut bytes) = (0u64, 0usize);
         outcomes.reverse();
         let results: Vec<Result<SignedOutcome, MailErr>> = slots
             .into_iter()
@@ -1370,18 +1373,15 @@ impl Bus {
                     let sent = outcomes.pop().expect("one outcome per prepared send");
                     sent.map(|msg| {
                         self.traffic.sent(&msg, super::traffic::Body::Signed);
-                        self.telemetry.record_room_send(
-                            &msg.from,
-                            room.as_str(),
-                            private,
-                            msg.body.len(),
-                            msg.created_ms,
-                        );
+                        count += 1;
+                        bytes += msg.body.len();
                         SignedOutcome::Sent(SendReceipt::new(&msg, Reach::Room(heard)))
                     })
                 })
             })
             .collect();
+        self.telemetry
+            .record_room_sends(&agent.name, room.as_str(), private, count, bytes, now_ms);
         if run.iter().any(|req| {
             matches!(&req.op, SignedOp::Send { body } if crate::signed::mls_commit_epoch(body).is_some())
         }) {

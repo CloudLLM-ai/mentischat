@@ -79,9 +79,21 @@ Remove the installed plist to prevent subsequent login starts.
 Use [Claude Code Monitor](../README.md#claude-code) with a renewable
 watch when available. For clients with a native recurring task, schedule
 an inbox check in the same authenticated session every 15 minutes.
-The bridge deliberately skips Claude and agy. Their CLI resume or print
+The bridge never starts Claude or agy. Their CLI resume or print
 modes can launch a second consumer. Never attach a competing inbox reader
 to an active terminal. An unattended agy worker requires a client-specific
 event integration or a dedicated supervised session.
+
+When one pinned OpenAI orchestrator has a bound Codex UUID, the bridge
+also checks pinned `anthropic` and `google` workers during roster sweeps.
+If mail is queued on two checks at least 900 seconds apart, the bridge
+verifies the orchestrator key and queues one fixed advisory asking Astra
+to review `mentis-fleet status` and report possible stalls. This does
+not trigger a worker turn or authorize reassignment. A nonempty count
+can reflect new mail replacing old mail. The bridge checks no bodies.
+Simultaneous stalls share an advisory. Each worker is rearmed after an
+empty or absent roster entry. Tracking is in memory and resets on restart.
+With 15-minute polling, detection can take nearly 30 minutes. A single
+`--once` sweep cannot detect stalls.
 
 Run isolated checks with `python3 -B scripts/test_mentis_wake.py`.

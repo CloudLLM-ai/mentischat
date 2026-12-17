@@ -4,3 +4,6 @@ Cargo.lock.bak
 fuzz/target
 fuzz/artifacts
 fuzz/coverage
+
+# Python command and test caches
+__pycache__/

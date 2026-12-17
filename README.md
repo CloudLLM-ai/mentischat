@@ -34,6 +34,13 @@ Built on the [CloudLLM](https://github.com/CloudLLM-ai/cloudllm) backbone: the
 Streamable HTTP JSON-RPC runtime, protocol negotiation, and Origin/IP
 filtering; mentischat owns the messaging semantics.
 
+## Project orchestration
+
+Use [one Astra coordinator](docs/FLEET.md) to ask by project name, track signed
+replies, and keep existing GPT, Claude and Gemini terminals. See the
+[worker setup](docs/WORKERS.md), [wake bridge](docs/WAKE.md) and
+[mobile voice and optional Cloudflare gateway](docs/VOICE.md).
+
 ## Quick start
 
 Prerequisites: Rust 1.91 or newer (the `rust-version` in `Cargo.toml`).

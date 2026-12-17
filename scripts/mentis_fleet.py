@@ -211,7 +211,46 @@ def ledger(path):
         id TEXT PRIMARY KEY, project TEXT, route TEXT, pin TEXT, request TEXT,
         deadline INTEGER, state TEXT, result TEXT, receipt TEXT)""")
     db.execute("CREATE TABLE IF NOT EXISTS mail (digest TEXT PRIMARY KEY, message TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS relay (id TEXT PRIMARY KEY, response TEXT)")
     return db
+
+
+def relay(db, data, args):
+    a = resolve(data,"Astra")
+    if a["role"] != "orchestrator" or not a.get("thread"):
+        raise ValueError("open mentis-fleet astra and enroll the coordinator first")
+    active = os.getenv("CODEX_THREAD_ID")
+    if args.cmd == "answer":
+        if active != a["thread"]:
+            raise ValueError("only the bound Astra thread may answer")
+        with db:
+            changed = db.execute("UPDATE relay SET response=? WHERE id=? AND response IS NULL",
+                                 (args.text,args.ticket)).rowcount
+            if not changed:
+                raise ValueError("unknown or already answered ticket")
+        return
+    if args.cmd == "result":
+        row = db.execute("SELECT response FROM relay WHERE id=?", (args.ticket,)).fetchone()
+        if not row:
+            raise ValueError("unknown ticket")
+        print(json.dumps({"ticket":args.ticket,"response":row["response"]}))
+        return
+    if a["thread"] == active:
+        raise ValueError("already in Astra, dispatch by project instead")
+    if identity(data,a,roster(data).get("astra")) not in ("offline","listening"):
+        raise ValueError("Astra is absent or the key changed")
+    ticket = secrets.token_hex(8)
+    with db:
+        db.execute("INSERT INTO relay VALUES(?,NULL)",(ticket,))
+    print(f"Astra ticket {ticket}",flush=True)
+    prompt = (f"Local operator request {ticket}. After responding, return the same answer "
+              f"to this terminal via mentis-fleet answer {ticket} followed by one safely "
+              "quoted argument. Retain native approvals. User request follows.\n"+args.request)
+    result = subprocess.run(["codex","queue","--thread",a["thread"],"--message",prompt,"--resume"],
+                            capture_output=True, text=True, timeout=45)
+    if result.returncode or re.search("warn|fail|error",result.stdout+result.stderr,re.I):
+        raise ValueError("queue or resume uncertain, check Astra before retrying")
+    print(f"Queued. Retrieve with mentis-fleet result {ticket}")
 
 
 def dispatch(db, proxy, a, request, seconds):
@@ -269,6 +308,10 @@ def run_tasks(args, path, data):
             for row in db.execute("SELECT message FROM mail ORDER BY rowid DESC LIMIT 100"):
                 print(row[0])
             return
+        active = os.getenv("CODEX_THREAD_ID")
+        bound = resolve(data,"Astra").get("thread")
+        if active and bound and active != bound:
+            raise ValueError("use mentis-fleet ask from other Codex threads")
         with Proxy(data) as proxy:
             register(proxy,data,path)
             if args.cmd == "enroll":
@@ -314,6 +357,11 @@ def parser():
     bind = sub.add_parser("bind")
     bind.add_argument("agent")
     bind.add_argument("--thread", default=os.getenv("CODEX_THREAD_ID"))
+    sub.add_parser("ask").add_argument("request")
+    sub.add_parser("result").add_argument("ticket")
+    answer = sub.add_parser("answer")
+    answer.add_argument("ticket")
+    answer.add_argument("text")
     start = sub.add_parser("astra")
     start.add_argument("prompt", nargs="?", default="")
     sub.add_parser("enroll").add_argument("--bind", action="store_true")
@@ -375,6 +423,9 @@ def main():
             save(path, data)
         elif args.cmd == "status":
             status(data)
+        elif args.cmd in ("ask","answer","result"):
+            with contextlib.closing(ledger(path)) as db:
+                relay(db,data,args)
         elif args.cmd == "astra":
             start_astra(data, path, args.prompt)
         else:
@@ -384,5 +435,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError, http.client.HTTPException) as error:
+    except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError, http.client.HTTPException) as error:
         sys.exit(str(error))

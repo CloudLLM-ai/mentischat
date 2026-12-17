@@ -35,3 +35,49 @@ class Directory(unittest.TestCase):
         self.data["server"]="http://127.0.0.1:9480@host:80"
         with self.assertRaises(ValueError):
             f.validate(self.data)
+
+
+class Install(unittest.TestCase):
+    def test_installer_preserves_config(self):
+        import install_fleet
+        with f.tempfile.TemporaryDirectory() as home:
+            home = f.Path(home)
+            install_fleet.install(home)
+            path = home/".cloudllm/mentischat/directory.json"
+            initial = path.read_bytes()
+            install_fleet.install(home)
+            self.assertEqual(initial,path.read_bytes())
+            self.assertTrue((home/".local/bin/mentis-fleet").is_symlink())
+
+    def test_coordinator_only_binds_complete_turn(self):
+        import bootstrap_astra
+        start = '{"type":"thread.started","thread_id":"7648fc38-a9e9-41d5-99d0-a1bcaddbbc7b"}\n'
+        with self.assertRaises(ValueError):
+            bootstrap_astra.thread_id(start)
+        self.assertEqual(bootstrap_astra.thread_id(start+'{"type":"turn.completed"}'),
+                         "7648fc38-a9e9-41d5-99d0-a1bcaddbbc7b")
+
+
+class Relay(unittest.TestCase):
+    @patch("mentis_fleet.subprocess.run")
+    @patch("mentis_fleet.roster",return_value={"astra":{}})
+    @patch("mentis_fleet.identity",return_value="listening")
+    def test_round_trip(self, identity, roster, run):
+        run.return_value = f.subprocess.CompletedProcess([],0,"","")
+        data={"agents":[]}
+        f.add(data,"Astra","Fleet","openai","orchestrator",".")
+        a=data["agents"][0]
+        a.update(publicKey="a"*64,thread=str(f.uuid.uuid4()))
+        parse=f.parser()[0].parse_args
+        with f.tempfile.TemporaryDirectory() as root, f.contextlib.closing(f.ledger(f.Path(root)/"d")) as db:
+            f.relay(db,data,parse(["ask","status"]))
+            ticket=db.execute("SELECT id FROM relay").fetchone()[0]
+            self.assertIn(ticket,run.call_args.args[0][-2])
+            answer=parse(["answer",ticket,"ready"])
+            with self.assertRaises(ValueError):
+                f.relay(db,data,answer)
+            with patch.dict(f.os.environ,CODEX_THREAD_ID=a["thread"]):
+                f.relay(db,data,answer)
+                with self.assertRaises(ValueError):
+                    f.relay(db,data,answer)
+            self.assertEqual(db.execute("SELECT response FROM relay").fetchone()[0],"ready")

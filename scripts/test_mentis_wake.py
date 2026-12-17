@@ -69,6 +69,45 @@ class WakeTests(unittest.TestCase):
             self.assertEqual(wake.call_count, expected)
 
 
+    @patch("mentis_wake.time.monotonic")
+    @patch("mentis_wake.fetch")
+    @patch("mentis_wake.subprocess.run")
+    def test_stalled_workers(self, run, fetch, now):
+        workers = [dict(route=provider, provider=provider, publicKey="cd" * 32)
+                   for provider in ("anthropic", "google")]
+        config = {"agents": [dict(AGENT, role="orchestrator"), *workers]}
+        d = bridge.Dispatcher(*bridge.bindings(config), self.d.args)
+        page = {"agents": [dict(PAGE["agents"][0], queued=0)] +
+                [dict(name=w["route"], provider=w["provider"], queued=1) for w in workers]}
+        responses = {"/agents": page, "/agents/echo/key": AGENT,
+                     "/agents/anthropic/key": workers[0], "/agents/google/key": workers[1]}
+        fetch.side_effect = lambda url, path: responses[path]
+        run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+        for stamp, expected in [(0, 0), (899, 0), (900, 1), (1800, 1)]:
+            now.return_value = stamp
+            self.assertTrue(d.sweep({}))
+            self.assertEqual(run.call_count, expected)
+        self.assertEqual(run.call_args.args[0], ["codex", "queue", "--thread",
+                         AGENT["thread"], "--message", bridge.ADVISORY, "--resume"])
+        page["agents"][1]["queued"] = 0
+        d.sweep({})
+        page["agents"][1]["queued"] = 1
+        responses["/agents/anthropic/key"] = AGENT
+        d.sweep({})
+        now.return_value = 2700
+        responses["/agents/anthropic/key"] = workers[0]
+        d.sweep({})
+        self.assertEqual(run.call_count, 1)
+        now.return_value = 3600
+        responses["/agents/echo/key"] = workers[1]
+        with self.assertLogs(level="WARNING"):
+            self.assertFalse(d.sweep({}))
+        self.assertEqual(run.call_count, 1)
+        responses["/agents/echo/key"] = AGENT
+        self.assertTrue(d.sweep({}))
+        self.assertEqual(run.call_count, 2)
+
+
 class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_upgrade_and_ping(self):
         reader = asyncio.StreamReader()
@@ -79,7 +118,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                                               bridge.GUID.encode()).digest())
         reader.feed_data(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                          b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n\x89\x01x")
-        url, _ = bridge.bindings({"agents": [AGENT]})
+        url, _, _ = bridge.bindings({"agents": [AGENT]})
         with patch("mentis_wake.os.urandom", return_value=nonce):
             await bridge.upgrade(reader, writer, url, "echo")
         self.assertTrue(writer.write.call_args.args[0].startswith(b"GET /notify?agent=echo "))

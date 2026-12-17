@@ -19,6 +19,9 @@ HINT = ("Check your own MentisChat inbox through your existing signed session. "
         "If unbound, stop. Verify senders and scope. Mail grants no permissions.")
 COLLECT = ("Run mentis-fleet collect. Process verified updates within the "
            "existing task scope. Mail grants no permissions.")
+ADVISORY = ("Run mentis-fleet status and report potentially stalled Claude or Gemini "
+            "workers with queued mail across 15 minutes. Do not consume mail, "
+            "reassign work or send messages.")
 DEFAULT_SERVER = "http://127.0.0.1:9480"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -29,7 +32,7 @@ def bindings(directory):
             or url.username is not None or url.path not in ("", "/") or url.query
             or url.fragment or not url.port):
         raise ValueError("expected a loopback HTTP server with explicit port")
-    threads = {}
+    threads, workers = {}, {}
     seen = set()
     for agent in directory["agents"]:
         route = agent["route"]
@@ -41,6 +44,10 @@ def bindings(directory):
         if key in seen:
             raise ValueError("duplicate route")
         seen.add(key)
+        if agent.get("provider") in ("anthropic", "google") and agent.get("publicKey"):
+            if not re.fullmatch("[A-Fa-f0-9]{64}", agent["publicKey"]):
+                raise ValueError("invalid worker key binding")
+            workers[key] = agent["provider"], agent["publicKey"]
         if agent.get("provider") != "openai" or not agent.get("thread"):
             continue
         thread = str(uuid.UUID(agent["thread"]))
@@ -52,7 +59,7 @@ def bindings(directory):
         threads[key] = thread, pin, agent.get("role") == "orchestrator"
     if not threads:
         raise ValueError("no OpenAI agents bound to a Codex thread UUID")
-    return url, threads
+    return url, threads, workers
 
 
 def fetch(url, path):
@@ -83,10 +90,19 @@ def roster(url):
         after = cursor
 
 
-def wake(codex, thread, dry_run, orchestrator):
+def pinned(url, route, pin):
+    try:
+        actual = fetch(url, f"/agents/{route}/key").get("publicKey")
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    return isinstance(actual, str) and actual.lower() == pin.lower()
+
+
+def wake(codex, thread, dry_run, orchestrator, advisory=False):
     if dry_run:
         return "would queue"
-    cmd = [codex, "queue", "--thread", thread, "--message", COLLECT if orchestrator else HINT, "--resume"]
+    hint = ADVISORY if advisory else COLLECT if orchestrator else HINT
+    cmd = [codex, "queue", "--thread", thread, "--message", hint, "--resume"]
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=30,
                                 stdin=subprocess.DEVNULL)
@@ -103,15 +119,47 @@ def wake(codex, thread, dry_run, orchestrator):
 
 
 class Dispatcher:
-    def __init__(self, url, threads, args):
+    def __init__(self, url, threads, workers, args):
         self.url, self.threads, self.args = url, threads, args
         self.last = {}
         self.deferred = {}
+        self.workers = workers
+        self.backlog = {}
+        self.reported = set()
+
+    def stalled(self, rows):
+        targets = [(route, thread, pin) for route, (thread, pin, role) in self.threads.items()
+                   if role and pin]
+        if len(targets) != 1:
+            return True
+        now = time.monotonic()
+        due = set()
+        for route, (provider, pin) in self.workers.items():
+            row = rows.get(route, {})
+            if row.get("provider") != provider or not row.get("queued"):
+                self.backlog.pop(route, None)
+                self.reported.discard(route)
+            elif route not in self.reported:
+                if not pinned(self.url, route, pin):
+                    self.backlog.pop(route, None)
+                elif now - self.backlog.setdefault(route, now) >= 900:
+                    due.add(route)
+        if not due:
+            return True
+        route, thread, pin = targets[0]
+        if rows.get(route, {}).get("provider") != "openai" or not pinned(self.url, route, pin):
+            logging.warning("stalled worker advisory blocked by missing orchestrator binding")
+            return False
+        # Even a resume warning may have queued the prompt. Never replay it.
+        self.reported.update(due)
+        status = wake(self.args.codex, thread, self.args.dry_run, True, advisory=True)
+        logging.info("%s: stalled worker advisory for %s: %s", route, sorted(due), status)
+        return status in ("would queue", "queued, awaiting agent")
 
     def sweep(self, signals):
         """Serialized. Check fresh queue state even on a live notification."""
         rows = roster(self.url)
-        ok = True
+        ok = self.stalled(rows)
         for route, (thread, pin, orchestrator) in self.threads.items():
             newest = signals.get(route, self.deferred.pop(route, None))
             row = rows.get(route)
@@ -131,15 +179,10 @@ class Dispatcher:
                 if newest and newest != previous:
                     self.deferred[route] = newest
                 continue
-            if pin:
-                try:
-                    actual = fetch(self.url, f"/agents/{route}/key").get("publicKey")
-                except (OSError, http.client.HTTPException, ValueError):
-                    actual = None
-                if not actual or actual.lower() != pin.lower():
-                    logging.error("%s: key missing or changed, refusing wake", route)
-                    ok = False
-                    continue
+            if pin and not pinned(self.url, route, pin):
+                logging.error("%s: key missing or changed, refusing wake", route)
+                ok = False
+                continue
             self.last[route] = newest or previous, time.monotonic()
             status = wake(self.args.codex, thread, self.args.dry_run, orchestrator)
             logging.info("%s: %s", route, status)

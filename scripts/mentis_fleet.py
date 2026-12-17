@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Local project directory and signed task coordinator for MentisChat."""
 import argparse
+import hashlib
+import sqlite3
+import select as select_io
+import time
 import contextlib
 import fcntl
 import http.client
@@ -149,6 +153,151 @@ def locked(path):
         yield
 
 
+class Proxy:
+    """One signed client per operation. Only this client may pull Astra mail."""
+    def __init__(self, data, binary="mentischat", harness="fleet"):
+        if os.getenv("MENTISCHAT_SERVER"):
+            raise ValueError("unset MENTISCHAT_SERVER for local fleet")
+        self.proc = subprocess.Popen([binary, "client", "run", "--harness", harness, "--addr",
+                                      urlsplit(data.get("server", SERVER)).netloc],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.serial = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
+
+    def call(self, name, **args):
+        self.serial += 1
+        req = dict(jsonrpc="2.0", id=self.serial, method="tools/call",
+                   params=dict(name=name, arguments=args))
+        print(json.dumps(req), file=self.proc.stdin, flush=True)
+        if not select_io.select([self.proc.stdout], [], [], 45)[0]:
+            raise ValueError("proxy timeout, check history before retry")
+        reply = json.loads(self.proc.stdout.readline())
+        if reply.get("id") != self.serial or "result" not in reply:
+            raise ValueError(f"{name}: {reply.get('error')}")
+        result = reply["result"]
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            raise ValueError(f"{name}: {text}")
+        return json.loads(text)
+
+
+def register(proxy, data, path):
+    a = resolve(data, "Astra")
+    if a["role"] != "orchestrator" or a["provider"] != "openai":
+        raise ValueError("invalid Astra identity")
+    proxy.call("register", agent="Astra", provider="openai", harness_name="codex",
+               model_name="GPT-6.3-Astra", description="Project coordinator")
+    state = identity(data, a, roster(data).get("astra"), enroll=True)
+    if state not in ("listening","offline"):
+        raise ValueError(state)
+    save(path, data)
+
+
+def ledger(path):
+    db = sqlite3.connect(path.with_suffix(".sqlite3"))
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS task (
+        id TEXT PRIMARY KEY, project TEXT, route TEXT, pin TEXT, request TEXT,
+        deadline INTEGER, state TEXT, result TEXT, receipt TEXT)""")
+    db.execute("CREATE TABLE IF NOT EXISTS mail (digest TEXT PRIMARY KEY, message TEXT)")
+    return db
+
+
+def dispatch(db, proxy, a, request, seconds):
+    tid = secrets.token_hex(8)
+    deadline = int(time.time()) + seconds
+    body = (f"Waiting for your reply\nTASK {tid} {request}\nDeadline UTC {time.strftime('%FT%TZ', time.gmtime(deadline))}. "
+            f"Stay within existing permissions. Reply directly to Astra with 'No reply needed' "
+            f"then a newline then ACK {tid}, followed in a separate message with the same marker "
+            f"and DONE {tid} <result> or BLOCKED {tid} <reason>.")
+    with db:
+        db.execute("INSERT INTO task VALUES(?,?,?,?,?,?,'uncertain',NULL,NULL)",
+                   (tid,a["project"],a["route"],a["publicKey"],request,deadline))
+    receipt = proxy.call("send_message", **{"from":"Astra","to":a["route"],"body":body})
+    with db:
+        db.execute("UPDATE task SET state='sent', receipt=? WHERE id=?", (json.dumps(receipt),tid))
+    return dict(id=tid,project=a["project"],agent=a["id"],notified=receipt.get("notified"))
+
+
+def record(db, data, msg):
+    raw = json.dumps(msg,sort_keys=True)
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    sender = msg.get("from","")
+    match = re.fullmatch(r"No reply needed\s+(ACK|DONE|BLOCKED) ([a-f0-9]{16})(?:\s+(.+))?",
+                         msg.get("body","").strip(), re.S)
+    if not match or msg.get("verified") is not True or msg.get("room") or msg.get("to","").lower() != "astra":
+        with db:
+            db.execute("INSERT OR IGNORE INTO mail VALUES(?,?)", (digest,raw))
+        return {"unmatched":msg.get("id"),"from":sender}
+    event,tid,body = match.groups()
+    row = db.execute("SELECT * FROM task WHERE id=?", (tid,)).fetchone()
+    accepted = False
+    if row and sender.lower() == row["route"].lower() and (event=="ACK" or body):
+        try:
+            a = resolve(data,sender)
+            accepted = (a["route"] == row["route"] and a.get("publicKey") == row["pin"]
+                        and get(data,f"/agents/{sender}/key").get("publicKey") == row["pin"])
+        except (ValueError, OSError, http.client.HTTPException):
+            pass
+    with db:
+        db.execute("INSERT OR IGNORE INTO mail VALUES(?,?)", (digest,raw))
+        if not accepted:
+            return {"unmatched":msg.get("id"),"from":sender}
+        if row["state"] not in ("DONE","BLOCKED"):
+            db.execute("UPDATE task SET state=?,result=? WHERE id=?", (event,body,tid))
+        return dict(db.execute("SELECT id,project,state,result FROM task WHERE id=?", (tid,)).fetchone())
+
+
+def run_tasks(args, path, data):
+    with contextlib.closing(ledger(path)) as db:
+        if args.cmd == "tasks":
+            for row in db.execute("SELECT id,project,route,state,deadline,result FROM task ORDER BY rowid DESC LIMIT 100"):
+                print(json.dumps(dict(row,overdue=row["deadline"] < time.time() and row["state"] not in ("DONE","BLOCKED"))))
+            return
+        if args.cmd == "mail":
+            for row in db.execute("SELECT message FROM mail ORDER BY rowid DESC LIMIT 100"):
+                print(row[0])
+            return
+        with Proxy(data) as proxy:
+            register(proxy,data,path)
+            if args.cmd == "enroll":
+                if args.bind:
+                    a = resolve(data,"Astra")
+                    thread = str(uuid.UUID(os.environ.get("CODEX_THREAD_ID","")))
+                    if a.setdefault("thread",thread) != thread:
+                        raise ValueError("Astra already bound to a different thread")
+                    save(path,data)
+                return
+            if args.cmd == "dispatch":
+                worker = select(data,args.project,args.role,args.provider,args.agent,args.allow_offline)
+                print(json.dumps(dispatch(db,proxy,worker,args.request,args.seconds)))
+                return
+            if args.cmd == "voice-reply":
+                voice = resolve(data,"ChatGPT-Voice")
+                if identity(data,voice,roster(data).get("chatgpt-voice")) not in ("offline","listening"):
+                    raise ValueError("voice identity not trusted")
+                print(json.dumps(proxy.call("send_message",to="ChatGPT-Voice",body="No reply needed\n"+args.text)))
+                return
+            for page in range(20):
+                result = proxy.call("check_inbox", agent="Astra", wait_ms=0 if page else args.wait*1000)
+                for msg in result["messages"]:
+                    print(json.dumps(record(db,data,msg)))
+                if not result.get("remaining"):
+                    return
+            raise ValueError("page limit reached, collect again")
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--directory", type=Path, default=os.environ.get("MENTISCHAT_DIRECTORY", DEFAULT))
@@ -167,6 +316,19 @@ def parser():
     bind.add_argument("--thread", default=os.getenv("CODEX_THREAD_ID"))
     start = sub.add_parser("astra")
     start.add_argument("prompt", nargs="?", default="")
+    sub.add_parser("enroll").add_argument("--bind", action="store_true")
+    sub.add_parser("collect").add_argument("--wait",type=int,default=0,choices=range(31))
+    sub.add_parser("tasks")
+    sub.add_parser("mail")
+    sub.add_parser("voice-reply").add_argument("text")
+    send = sub.add_parser("dispatch")
+    send.add_argument("project")
+    send.add_argument("request")
+    send.add_argument("--provider",choices=PREFIX)
+    send.add_argument("--agent")
+    send.add_argument("--role")
+    send.add_argument("--allow-offline",action="store_true")
+    send.add_argument("--seconds",type=int,default=300)
     return p, sub
 
 
@@ -215,6 +377,8 @@ def main():
             status(data)
         elif args.cmd == "astra":
             start_astra(data, path, args.prompt)
+        else:
+            run_tasks(args,path,data)
 
 
 if __name__ == "__main__":

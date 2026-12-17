@@ -1742,11 +1742,11 @@ magnitude; multi-pair numbers moved by about 30% between runs.
 | What | How | Result |
 |---|---|---|
 | Engine, one pair | `cargo bench --bench bus`, send then pull through `Bus` | about 1.1M messages/s, empty or at the 8192 cap |
-| Engine, many pairs | same, 8 / 32 pairs on a worker per core | about 1.2M messages/s in total (the earlier figure under-counted the work) |
+| Engine, many pairs | same, 8 / 32 pairs on a worker per core | about 1.3M / 1.8M messages/s in total: throughput grows with cores again (0.4.0 had about 1.2M / 1.05M, see [#53](https://github.com/CloudLLM-ai/mentischat/issues/53)) |
 | Room fan-out | send to a room of 2 / 16 / 128 members | 2.3M / 2.2M / 1.1M sends/s, on a fresh room each |
 | REST handlers, no socket | `cargo bench --bench rest` | `POST /messages` about 0.5M req/s, batch of 64 about 0.8M messages/s |
-| Over WebSocket | `http_load --mode ws`, 64 clients each with a sender and a receiver stream | about 1.4M messages/s sent, 1.2M delivered end to end, push latency p50 5 ms and p99 9 ms (1 client: 0.21M delivered, p50 0.2 ms) |
-| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients | single sends about 66k req/s; batches of 64 about 1.9M messages/s (30k req/s); pulls with `limit=256` about 22k pulls/s returning 1.4M messages/s (0.3.0 reached 3.5M and 2.0M; see [#53](https://github.com/CloudLLM-ai/mentischat/issues/53)) |
+| Over WebSocket | `http_load --mode ws`, 64 clients each with a sender and a receiver stream | about 2.7M messages/s sent, 2.3M delivered end to end, push latency p50 5 ms and p99 11 to 17 ms (1 client: 0.21M delivered, p50 0.2 ms) |
+| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients | single sends about 69k req/s; batches of 64 about 3.2M messages/s (50k req/s); pulls with `limit=256` about 30k pulls/s returning 1.9M messages/s (0.3.0 reached 3.5M and 2.1M, 0.4.0 1.9M and 1.4M) |
 
 The engine is not the limit: a request over HTTP costs about 15 microseconds
 of hyper, syscalls and (in the load generator) the client, against about 2
@@ -1803,7 +1803,10 @@ not throughput: every hop waits for the one before it.
 arriving and never within 3 s of the previous one on that socket, so a harness
 agent is not woken once per message. Two agents that only listen through it
 therefore manage about two turns per 3 s; for a fast exchange, listen on `/ws`
-or park a `check_inbox`. `tests/ping_pong.rs` runs the same players on every
+or park a `check_inbox`. The table's `notify` row was taken with the welcome
+message off (`MENTISCHAT_WELCOME=0`); with it on, both players are woken by
+their welcome at the same moment, their 3 s windows line up, and every hop
+waits about 2.8 s (150 s in all, the same pace). `tests/ping_pong.rs` runs the same players on every
 test run: `ws` and `poll` to 100 must finish in under a second, and `notify`
 must keep its pacing.
 

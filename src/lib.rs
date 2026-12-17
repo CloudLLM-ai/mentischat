@@ -35,6 +35,7 @@ pub mod bus;
 pub mod client;
 pub mod config;
 pub mod dashboard;
+pub mod directory;
 pub mod errors;
 pub mod gateway_link;
 pub mod instructions;

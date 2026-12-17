@@ -29,6 +29,14 @@ thread UUID privately and refuses a second binding. Alternatively open
 `mentis-fleet enroll --bind`. Never bind a worker thread to Astra.
 
 - Open or resume the dedicated conversation with `mentis-fleet astra`.
+  When resuming a bound thread, the launcher supplies the dedicated
+  astra_fleet stdio MCP server using session-only Codex overrides. Its
+  tools support status, dispatch, collect, tasks, answer and voice-reply.
+  No generic command execution or name management is exposed. For a thread
+  started without this launcher, including a cold queue resume, client
+  overrides may be absent. Open the bound conversation with the launcher
+  to use those tools. A new configuration does not resolve an already
+  pending approval.
 - In another Codex conversation ask the mentis-fleet skill to relay your
   request. Restart the client if it has not discovered the new skill.
   From a shell use `mentis-fleet ask "Summarize TokenMon blockers"`.

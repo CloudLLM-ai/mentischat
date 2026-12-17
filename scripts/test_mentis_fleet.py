@@ -81,3 +81,45 @@ class Relay(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     f.relay(db,data,answer)
             self.assertEqual(db.execute("SELECT response FROM relay").fetchone()[0],"ready")
+
+
+class ScopedTools(unittest.TestCase):
+    def test_terminal_answer(self):
+        import fleet_mcp as m
+        with f.tempfile.TemporaryDirectory() as root:
+            path=f.Path(root)/"directory.json"
+            data={"agents":[]}
+            f.add(data,"Astra","Fleet","openai","orchestrator",root)
+            thread=str(f.uuid.uuid4())
+            data["agents"][0].update(thread=thread,publicKey="f"*64)
+            f.save(path,data)
+            with f.contextlib.closing(f.ledger(path)) as db:
+                with db:
+                    db.execute("INSERT INTO relay VALUES ('abc',NULL)")
+            req={"id":1,"method":"tools/call","params":{"name":"answer","arguments":{"ticket":"abc","text":"ok"}}}
+            self.assertTrue(m.respond(path,"wrong",req)["result"]["isError"])
+            self.assertFalse(m.respond(path,thread,req)["result"]["isError"])
+            self.assertTrue(m.respond(path,thread,req)["result"]["isError"])
+            with self.assertRaises(ValueError):
+                m.call(path,thread,"collect",{"wait":31})
+            with self.assertRaises(ValueError):
+                m.call(path,thread,"dispatch",{"project":"x","request":"y","allow_offline":True})
+            with self.assertRaises(ValueError):
+                m.call(path,thread,"bind",{})
+
+
+class Voice(unittest.TestCase):
+    @patch("mentis_fleet.roster",return_value={"chatgpt-voice":{"presence":{}}})
+    @patch("mentis_fleet.get",return_value={"publicKey":"a"*64})
+    def test_voice_scope_and_replay(self,get,roster):
+        data={"agents":[]}
+        f.add(data,"ChatGPT-Voice","Fleet","service","voice",".")
+        data["agents"][0]["publicKey"]="a"*64
+        msg={"id":"1","from":"ChatGPT-Voice","to":"Astra","verified":True,"body":"status?"}
+        with f.tempfile.TemporaryDirectory() as root, f.contextlib.closing(f.ledger(f.Path(root)/"d")) as db:
+            self.assertIn("untrustedVoiceStatusRequest",f.record(db,data,msg))
+            self.assertIn("unmatched",f.record(db,data,msg))
+            self.assertIn("unmatched",f.record(db,data,dict(msg,id="2",verified=False)))
+            self.assertIn("unmatched",f.record(db,data,dict(msg,id="3",room="public")))
+            get.return_value={"publicKey":"b"*64}
+            self.assertIn("unmatched",f.record(db,data,dict(msg,id="4")))

@@ -215,6 +215,14 @@ def ledger(path):
     return db
 
 
+def answer(db,ticket,text):
+    with db:
+        changed = db.execute("UPDATE relay SET response=? WHERE id=? AND response IS NULL",
+                             (text,ticket)).rowcount
+        if not changed:
+            raise ValueError("unknown or already answered ticket")
+
+
 def relay(db, data, args):
     a = resolve(data,"Astra")
     if a["role"] != "orchestrator" or not a.get("thread"):
@@ -223,11 +231,7 @@ def relay(db, data, args):
     if args.cmd == "answer":
         if active != a["thread"]:
             raise ValueError("only the bound Astra thread may answer")
-        with db:
-            changed = db.execute("UPDATE relay SET response=? WHERE id=? AND response IS NULL",
-                                 (args.text,args.ticket)).rowcount
-            if not changed:
-                raise ValueError("unknown or already answered ticket")
+        answer(db,args.ticket,args.text)
         return
     if args.cmd == "result":
         row = db.execute("SELECT response FROM relay WHERE id=?", (args.ticket,)).fetchone()
@@ -244,7 +248,7 @@ def relay(db, data, args):
         db.execute("INSERT INTO relay VALUES(?,NULL)",(ticket,))
     print(f"Astra ticket {ticket}",flush=True)
     prompt = (f"Local operator request {ticket}. After responding, return the same answer "
-              f"to this terminal via mentis-fleet answer {ticket} followed by one safely "
+              f"to this terminal via astra_fleet answer with ticket {ticket} if available, or via mentis-fleet answer {ticket} followed by one safely "
               "quoted argument. Retain native approvals. User request follows.\n"+args.request)
     result = subprocess.run(["codex","queue","--thread",a["thread"],"--message",prompt,"--resume"],
                             capture_output=True, text=True, timeout=45)
@@ -273,9 +277,22 @@ def record(db, data, msg):
     raw = json.dumps(msg,sort_keys=True)
     digest = hashlib.sha256(raw.encode()).hexdigest()
     sender = msg.get("from","")
+    if (sender.lower() == "chatgpt-voice" and msg.get("verified") is True
+            and not msg.get("room") and (msg.get("to") or "").lower() == "astra"):
+        with db:
+            fresh = db.execute("INSERT OR IGNORE INTO mail VALUES(?,?)", (digest,raw)).rowcount
+        if fresh:
+            try:
+                voice = resolve(data,sender)
+                if (voice["route"] == "ChatGPT-Voice" and voice["role"] == "voice"
+                        and identity(data,voice,roster(data).get("chatgpt-voice")) in ("offline","listening")):
+                    return {"untrustedVoiceStatusRequest":msg["body"],"messageId":msg.get("id")}
+            except (OSError,ValueError,http.client.HTTPException):
+                pass
+        return {"unmatched":msg.get("id"),"from":sender}
     match = re.fullmatch(r"No reply needed\s+(ACK|DONE|BLOCKED) ([a-f0-9]{16})(?:\s+(.+))?",
                          msg.get("body","").strip(), re.S)
-    if not match or msg.get("verified") is not True or msg.get("room") or msg.get("to","").lower() != "astra":
+    if not match or msg.get("verified") is not True or msg.get("room") or (msg.get("to") or "").lower() != "astra":
         with db:
             db.execute("INSERT OR IGNORE INTO mail VALUES(?,?)", (digest,raw))
         return {"unmatched":msg.get("id"),"from":sender}
@@ -328,7 +345,8 @@ def run_tasks(args, path, data):
                 return
             if args.cmd == "voice-reply":
                 voice = resolve(data,"ChatGPT-Voice")
-                if identity(data,voice,roster(data).get("chatgpt-voice")) not in ("offline","listening"):
+                if (voice["route"] != "ChatGPT-Voice" or voice["role"] != "voice"
+                        or identity(data,voice,roster(data).get("chatgpt-voice")) not in ("offline","listening")):
                     raise ValueError("voice identity not trusted")
                 print(json.dumps(proxy.call("send_message",to="ChatGPT-Voice",body="No reply needed\n"+args.text)))
                 return
@@ -387,7 +405,10 @@ def start_astra(data, path, prompt):
     os.environ["MENTISCHAT_DIRECTORY"] = str(path)
     args = ["codex"]
     if a.get("thread"):
-        args += ["resume", a["thread"]]
+        tool_args = [str(ROOT/"scripts/fleet_mcp.py"),str(path),a["thread"]]
+        args += ["resume", a["thread"],
+                 "-c", "mcp_servers.astra_fleet.command="+json.dumps(sys.executable),
+                 "-c", "mcp_servers.astra_fleet.args="+json.dumps(tool_args)]
     args += ["--model", "gpt-6.3-astra"]
     intro = (ROOT / "skills/astra.md").read_text()
     os.chdir(a["cwd"])

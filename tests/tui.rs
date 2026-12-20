@@ -556,17 +556,24 @@ fn the_selected_row_is_marked_without_a_bar_and_only_when_focused() {
 }
 
 #[test]
-fn agent_table_leads_with_last_seen_and_queued_at_both_widths() {
+fn agent_table_leads_with_last_seen_queued_name_and_model_at_both_widths() {
+    let mut dash = dashboard();
+    let mut agent = agent("Astra", 4, 2);
+    agent.model_name = Some("GPT-6".into());
+    dash.update(vec![], overview(2, vec![agent]));
     for width in [110, 170] {
-        let buf = painted(&mut sample(), width, 36);
+        let buf = painted(&mut dash, width, 36);
         let (_, y) = find(&buf, "LAST SEEN");
         for (line, expected) in [
-            (y, ["LAST", "SEEN", "QUEUED", "NAME"]),
-            (y + 1, ["4s", "ago", "2", "claude_code"]),
+            (y, ["LAST", "SEEN", "QUEUED", "NAME", "MODEL"]),
+            (y + 1, ["4s", "ago", "2", "Astra", "GPT-6"]),
         ] {
             let row = row_text(&buf, line);
             let text = row.trim_start_matches(|c: char| !c.is_alphanumeric());
-            assert!(text.split_whitespace().take(4).eq(expected), "{row}");
+            assert!(
+                text.split_whitespace().take(expected.len()).eq(expected),
+                "{row}"
+            );
         }
     }
 }

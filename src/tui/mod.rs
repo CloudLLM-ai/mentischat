@@ -2034,9 +2034,9 @@ impl Dashboard {
                 Cell::from(ago(a.seen_secs_ago)),
                 Cell::from(queued),
                 Cell::from(plain(&a.name)),
+                Cell::from(or_dash(model.as_deref())),
                 Cell::from(or_dash(a.provider.as_deref())),
                 Cell::from(or_dash(harness.as_deref())),
-                Cell::from(or_dash(model.as_deref())),
                 Cell::from(listening_cell(&a.presence)),
             ];
             if wide {
@@ -2050,9 +2050,9 @@ impl Dashboard {
             ("LAST SEEN", 10, 9),
             ("QUEUED", 7, 6),
             ("NAME", 18, 13),
+            ("MODEL", 24, 10),
             ("PROVIDER", 15, 12),
             ("HARNESS", 22, 12),
-            ("MODEL", 24, 10),
             ("LISTEN", 8, 6),
         ]
         .into_iter()

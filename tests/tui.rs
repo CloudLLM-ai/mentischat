@@ -522,9 +522,10 @@ fn table_header_is_bold_yellow() {
 fn the_selected_row_is_marked_without_a_bar_and_only_when_focused() {
     let mut dash = sample();
     let buf = painted(&mut dash, 110, 36);
+    let marker = find(&buf, "LAST SEEN").0 - 2;
     let (x, y) = find(&buf, "claude_code");
     assert_eq!(
-        buf[(x - 2, y)].symbol(),
+        buf[(marker, y)].symbol(),
         " ",
         "no marker while the logs have focus"
     );
@@ -538,9 +539,9 @@ fn the_selected_row_is_marked_without_a_bar_and_only_when_focused() {
         (x, y),
         "the columns do not move when focus changes"
     );
-    assert_eq!(buf[(x - 2, y)].symbol(), "›");
-    assert_eq!(buf[(x - 2, y)].fg, Color::Yellow);
-    for col in x - 2..buf.area.width - 1 {
+    assert_eq!(buf[(marker, y)].symbol(), "›");
+    assert_eq!(buf[(marker, y)].fg, Color::Yellow);
+    for col in marker..buf.area.width - 1 {
         let cell = &buf[(col, y)];
         assert!(
             !cell.modifier.contains(Modifier::REVERSED),
@@ -550,8 +551,24 @@ fn the_selected_row_is_marked_without_a_bar_and_only_when_focused() {
     }
     assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
     let (gx, gy) = find(&buf, "grok_build");
-    assert_eq!(buf[(gx - 2, gy)].symbol(), " ");
+    assert_eq!(buf[(marker, gy)].symbol(), " ");
     assert!(!buf[(gx, gy)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn agent_table_leads_with_last_seen_and_queued_at_both_widths() {
+    for width in [110, 170] {
+        let buf = painted(&mut sample(), width, 36);
+        let (_, y) = find(&buf, "LAST SEEN");
+        for (line, expected) in [
+            (y, ["LAST", "SEEN", "QUEUED", "NAME"]),
+            (y + 1, ["4s", "ago", "2", "claude_code"]),
+        ] {
+            let row = row_text(&buf, line);
+            let text = row.trim_start_matches(|c: char| !c.is_alphanumeric());
+            assert!(text.split_whitespace().take(4).eq(expected), "{row}");
+        }
+    }
 }
 
 #[test]

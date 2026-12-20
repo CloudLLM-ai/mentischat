@@ -2031,59 +2031,36 @@ impl Dashboard {
             // WAKE and READ only where there is room: a narrow terminal keeps
             // the columns it always had.
             let mut cells = vec![
+                Cell::from(ago(a.seen_secs_ago)),
+                Cell::from(queued),
                 Cell::from(plain(&a.name)),
                 Cell::from(or_dash(a.provider.as_deref())),
                 Cell::from(or_dash(harness.as_deref())),
                 Cell::from(or_dash(model.as_deref())),
-                Cell::from(ago(a.seen_secs_ago)),
                 Cell::from(listening_cell(&a.presence)),
             ];
             if wide {
                 cells.push(Cell::from(wake_cell(&a.presence)));
-            }
-            cells.push(Cell::from(queued));
-            if wide {
                 cells.push(Cell::from(read_cell(a.last_read_secs_ago)));
             }
             cells.push(Cell::from(or_dash(a.description.as_deref())));
             Row::new(cells)
         });
-        let mut names = vec![
-            "NAME",
-            "PROVIDER",
-            "HARNESS",
-            "MODEL",
-            "LAST SEEN",
-            "LISTEN",
-        ];
-        let mut widths = if wide {
-            vec![
-                Constraint::Length(18),
-                Constraint::Length(15),
-                Constraint::Length(22),
-                Constraint::Length(24),
-                Constraint::Length(10),
-                Constraint::Length(8),
-            ]
-        } else {
-            vec![
-                Constraint::Length(13),
-                Constraint::Length(12),
-                Constraint::Length(12),
-                Constraint::Length(10),
-                Constraint::Length(9),
-                Constraint::Length(6),
-            ]
-        };
+        let (mut names, mut widths): (Vec<_>, Vec<_>) = [
+            ("LAST SEEN", 10, 9),
+            ("QUEUED", 7, 6),
+            ("NAME", 18, 13),
+            ("PROVIDER", 15, 12),
+            ("HARNESS", 22, 12),
+            ("MODEL", 24, 10),
+            ("LISTEN", 8, 6),
+        ]
+        .into_iter()
+        .map(|(name, full, compact)| (name, Constraint::Length(if wide { full } else { compact })))
+        .unzip();
         if wide {
-            names.push("WAKE");
-            widths.push(Constraint::Length(8));
-        }
-        names.push("QUEUED");
-        widths.push(Constraint::Length(if wide { 7 } else { 6 }));
-        if wide {
-            names.push("READ");
-            widths.push(Constraint::Length(9));
+            names.extend(["WAKE", "READ"]);
+            widths.extend([Constraint::Length(8), Constraint::Length(9)]);
         }
         names.push("DESCRIPTION");
         widths.push(Constraint::Fill(1));

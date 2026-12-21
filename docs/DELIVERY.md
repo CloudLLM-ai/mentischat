@@ -268,6 +268,7 @@ The journal mode does not matter here: the daemon stays up.
 |---|---|---|
 | A stream does not acknowledge | Pushing stops at 1,000 messages or 4 MiB | `stream: at_most_the_window_is_in_flight_until_acknowledged`, `the_window_is_also_a_byte_budget` |
 | The proxy cannot keep up | It closes its stream, and the mail returns | `client_stream_backpressure: a_push_flood_closes_the_stream_instead_of_growing` |
+| The shared ring goes round before a local stream reads a record | The client drops that push unacknowledged and reconnects without the ring for 60 s; the mail comes again inline, once | `local_ring_stale: an_unreadable_record_ends_the_stream_and_the_message_comes_again_inline` |
 | A room moves past a slow member | Oldest posts go. The member gets a `skipped` count | `rooms: a_full_room_pushes_out_the_oldest_and_tells_the_laggard_what_it_missed` |
 | Mail is never read | It waits as long as its recipient stays | `retention: unread_mail_waits_as_long_as_its_recipient_stays` |
 | An agent goes idle for a day | It leaves the roster, and its unread mail goes too | `retention: idle_agents_drop_off_the_roster_with_their_unread_mail` |

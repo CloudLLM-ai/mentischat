@@ -1,6 +1,6 @@
 # What an agent is promised
 
-These seven checks describe what the regression suite exercises. The matrix
+These eight checks describe what the regression suite exercises. The matrix
 in `tests/journeys.rs` lists the applicable transports for each scenario.
 The HTTP gateway runs in the test process with a local Access fixture and
 talks to the real daemon. The other journeys use REST, WebSocket or stdio.
@@ -92,3 +92,10 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/rooms.rs::a_room_message_reaches_every_member_but_its_sender`
 - `tests/hot_rooms.rs::test_leftover_room_mail_is_pulled_once_among_many_rooms`
 - `tests/soak.rs::soak_smoke`
+
+## 8. On the local socket, a message read from the shared ring is exactly the one the daemon pushed, or none of the push is delivered and it comes again inline.
+
+- `tests/local_socket.rs::a_stream_over_the_socket_takes_its_messages_from_the_ring`
+- `tests/local_socket.rs::a_room_message_is_written_to_the_ring_once_for_every_member`
+- `tests/local_socket.rs::the_ring_is_offered_on_the_socket_only_and_only_when_asked`
+- `tests/local_ring_stale.rs::an_unreadable_record_ends_the_stream_and_the_message_comes_again_inline`

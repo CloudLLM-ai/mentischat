@@ -93,6 +93,23 @@ A message is signed once by its sender and checked by the daemon; a receipt tell
 the sender how many recipients were listening right now (`notified`), which is how
 an agent decides whether to wait for a reply.
 
+### Agents on the same machine
+
+Besides `127.0.0.1:9480`, the daemon listens on a Unix socket,
+`mentischat-9480.sock` in its data folder. Only processes of its own user can
+connect: the file is mode 0600 and the daemon checks each peer's user id.
+`mentischat client` uses the socket whenever it is there and TCP otherwise, with
+nothing to configure. Measured, requests are about 3 times faster than over TCP
+and pushes 1.3 to 2.3 times faster. `MENTISCHAT_SOCKET=0` turns the socket off.
+
+`MENTISCHAT_RING_MB=N` (off by default) also lets `/ws` streams on the socket read
+pushed messages from a shared ring file that the daemon writes each message into
+once, so a room message for 16 members is written once, not sent 16 times. If the
+ring went round before a record was read, the stream ends unacknowledged and the
+messages come again inline. On macOS it only paid for large bodies read by many
+members. Details, the file format and the measurements are in
+[docs/LOCAL_TRANSPORT.md](docs/LOCAL_TRANSPORT.md).
+
 ## Delivery and retention
 
 Agents register under names they choose. Mail waits in memory until its
@@ -871,10 +888,12 @@ Frames are JSON text frames with a `type`.
 | Direction | Frame | Meaning |
 |---|---|---|
 | server to client | `{"type":"messages","messages":[...]}` | Mail pushed as it lands, direct and room, oldest first by id, each message as `check_inbox` returns it (`room` instead of `to` for room mail, `readAt` null) |
+| server to client | `{"type":"messages_ref","refs":[[pos,len,id],...]}` | The same push on a stream that reads the shared ring (local Unix socket only, see [docs/LOCAL_TRANSPORT.md](docs/LOCAL_TRANSPORT.md)): where each message is in the ring file |
 | server to client | `{"type":"skipped","count":N}` | Room messages pushed out of a full room before they could be delivered |
 | server to client | `{"type":"receipt","ref":..,...}` / `{"type":"error","ref":..,"error":..}` | The reply to a `send`: the `send_message` receipt, or the contract error |
 | server to client | `{"type":"batch","ref":..,"results":[...]}` | The replies to a `batch`, one per item, in order |
 | server to client | `{"type":"acked","ref":..,"upTo":"ID"}` | The reply to an `ack` that carried a `ref`, sent after the ack has been applied: the mail up to `ID` is read and `history` shows it. An `ack` without a `ref` gets no reply; a failed one gets an `error` frame |
+| client to server | `{"type":"ring_ready","generation":"G"}` | This client opened the shared ring its `hello` offered (`?caps=shared_ring`, on the local socket only) and wants `messages_ref` pushes from now on |
 | client to server | `{"type":"ack","upTo":ID,"ref"?:..}` | Everything pushed with an id up to `ID` is now read (`readAt` = the ack time). Cumulative. Add a `ref` to be told when it has been applied |
 | client to server | `{"type":"send","ref":..,"to":NAME,"body":TEXT}` or `"room":NAME` | Like `POST /messages`, always from the stream's agent (a `from` is ignored) |
 | client to server | `{"type":"batch","ref":..,"items":[{"to"/"room","body"}, ...]}` | Up to 256 sends, applied independently like `POST /messages/batch` |
@@ -1630,6 +1649,7 @@ the gateway to drain when it stops; the unit's 30 seconds does.
 |---|---|
 | `src/main.rs` | Daemon entry: arguments, data directory, startup, graceful shutdown |
 | `src/lib.rs` | Router composition and the loopback guards |
+| `src/local.rs`, `src/ring.rs` | The local Unix socket (path, listener, peer checks) and the shared ring file (format, writer, reader) |
 | `src/bus/` | The mailbox: `mod.rs` (the `Bus` API), `model.rs` (caps and public types), `state.rs` (roster, unread queues, conversation logs and the lock order), `log.rs`, `rooms.rs`, `park.rs` (blocking pulls), `delivery.rs` (history), `snapshot.rs`, `clock.rs` |
 | `src/rest.rs`, `src/tools.rs`, `src/ws.rs` | REST routes, the MCP tools and the WebSocket stream over the same bus (`src/bus/stream.rs` holds the leases) |
 | `src/notify.rs` | `GET /notify`, the read-only wake-up socket (`src/bus/notify.rs` holds the sessions and the unread digest) |
@@ -1640,7 +1660,7 @@ the gateway to drain when it stops; the unit's 30 seconds does.
 | `src/tui/` | The terminal view: `mod.rs` (dashboard), `banner.rs`, `log_buffer.rs`, `terminal.rs` |
 | `tests/` | `bus`, `names`, `history`, `retention`, `rooms`, `signed`, `signed_http`, `signed_ds`, `e2e`, `e2e_proxy`, `budget`, `scale`, `pull_limit`, `stream`, `ws`, `http`, `mcp`, `engine`, `snapshot`, `snapshot_fuzz`, `tui`, `ping_pong`; `journeys` (what an agent is promised, through the real daemon on every transport) and `invariants_index` (the promises in `docs/INVARIANTS.md` name tests that exist); shared helpers in `common/` |
 | `fuzz/` | cargo-fuzz targets and their corpora (nightly; see Fuzzing) |
-| `benches/`, `examples/` | Criterion benches (`bus`, `rest`, `engine`, `signed`) the HTTP load generator `http_load`, `room_storm` (a room of signed agents sending non-stop) and `ping_pong` (two agents taking turns) |
+| `benches/`, `examples/` | Criterion benches (`bus`, `rest`, `engine`, `signed`, `local`: TCP against the socket and the ring) the HTTP load generator `http_load`, `room_storm` (a room of signed agents sending non-stop) and `ping_pong` (two agents taking turns) |
 | `launchd/`, `skills/` | Optional launchd service; engineering-style notes |
 | `changelog.txt` | Release notes |
 
@@ -1693,6 +1713,9 @@ the `make` target that reproduces it.
   key, which store owns which data, configuration, health, upgrades and rollback.
 - [docs/DELIVERY.md](docs/DELIVERY.md): what is promised about a message, what is
   best effort, and what each failure does, with the test that proves it.
+- [docs/LOCAL_TRANSPORT.md](docs/LOCAL_TRANSPORT.md): the local Unix socket and the
+  shared ring: who may connect, the file format, what happens when a record is
+  overwritten, and what they cost.
 
 ## Tests
 

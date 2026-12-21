@@ -17,14 +17,19 @@ flowchart LR
   end
   subgraph daemon["mentischat daemon"]
     L["Loopback listener<br/>REST, /mcp, /ws, /notify,<br/>/health, /dashboard"]
+    U["Local Unix socket<br/>the same routes, own user only"]
     R["Remote listener (optional)<br/>agent routes, every request signed"]
     G["Gateway (optional, e2e build)<br/>POST /mcp"]
     B["Bus<br/>live state in memory"]
     L --> B
+    U --> B
     R --> B
     G -- "HTTP and /ws over loopback" --> L
   end
-  P -- "HTTP and /ws" --> L
+  P -- "HTTP and /ws, preferred" --> U
+  P -. "HTTP and /ws, fallback" .-> L
+  B --> RING[("shared ring<br/>pushed bodies, 0600")]
+  P -- "reads pushed bodies" --> RING
   W["client listen, client stream,<br/>a /notify watcher"] --> L
   RP["client run on another machine"] -- "TLS, signed requests" --> R
   B --> DB[("mentischat.db")]
@@ -37,6 +42,7 @@ flowchart LR
 |---|---|---|
 | Bus | Validates, checks signatures and membership, files mail, owns all live state | Read secure-room bodies |
 | Loopback listener | Serves this machine. Checks the peer address, `Host`, `Origin` and `Sec-Fetch-Site` | Ask local callers who they are, beyond the signature on a write |
+| Local Unix socket | Serves the daemon's own user on this machine, first choice for `mentischat client`; offers the shared ring to its streams ([LOCAL_TRANSPORT.md](LOCAL_TRANSPORT.md)) | Accept another user's process, or offer the ring over TCP |
 | Remote listener | Serves other machines. Every request, reads included, is signed by the agent it acts as | Serve browsers, or run with `MENTISCHAT_UNSIGNED=1` |
 | Signing proxy | Holds one agent's key, signs its writes, verifies what it reads | Store plain mail |
 | Gateway | Lets web apps act as names whose keys it holds | Store mail, or open secure rooms |
@@ -151,6 +157,13 @@ For the client, a flag wins over its variable, and the variable over the default
 one validator: a bad `MENTISCHAT_JOURNAL_SYNC`, `_BATCH`, `_FLUSH_MS`,
 `MENTISCHAT_JOURNAL` or `MENTISCHAT_UNSIGNED` fails all three with exit code 2
 and the variable's name (a long value is cut, and no secret is printed).
+
+### Local transport settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MENTISCHAT_SOCKET` | `<dir>/mentischat-<port>.sock` | The local Unix socket, read by the daemon and the client alike; `0` or `off` for none |
+| `MENTISCHAT_RING_MB` | off | Turns on the shared ring, sized in MiB up to 4096; `0` for none. In `$XDG_RUNTIME_DIR/mentischat` when set, else the data folder; none with persistence off and no runtime folder |
 
 ### Persistence settings
 

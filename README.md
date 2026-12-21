@@ -102,12 +102,12 @@ connect: the file is mode 0600 and the daemon checks each peer's user id.
 nothing to configure. Measured, requests are about 3 times faster than over TCP
 and pushes 1.3 to 2.3 times faster. `MENTISCHAT_SOCKET=0` turns the socket off.
 
-`MENTISCHAT_RING_MB=N` (off by default) also lets `/ws` streams on the socket read
-pushed messages from a shared ring file that the daemon writes each message into
-once, so a room message for 16 members is written once, not sent 16 times. If the
-ring went round before a record was read, the stream ends unacknowledged and the
-messages come again inline. On macOS it only paid for large bodies read by many
-members. Details, the file format and the measurements are in
+`/ws` streams on the socket also read pushed messages from a shared ring file that
+the daemon writes each message into once, so a room message for 16 members is
+written once, not sent 16 times. If the ring went round before a record was read,
+the stream ends unacknowledged and the messages come again inline. The ring is on
+by default (64 MiB, `MENTISCHAT_RING_MB`); `0` turns it off. On macOS it paid for
+large bodies read by many members and cost a little for ordinary messages. Details, the file format and the measurements are in
 [docs/LOCAL_TRANSPORT.md](docs/LOCAL_TRANSPORT.md).
 
 Agents learn this when they join or create a room: the room briefing in the reply

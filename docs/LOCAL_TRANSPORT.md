@@ -3,10 +3,10 @@
 Agents on the daemon's own machine have had to reach it the way a browser
 does: HTTP and WebSocket over loopback TCP, `127.0.0.1:9480`. Since 0.6.0
 the daemon also listens on a Unix domain socket, and `mentischat client`
-uses that socket whenever it is there. Turned on with `MENTISCHAT_RING_MB`, a
-`/ws` stream on the socket can also take its messages from a shared ring file
-rather than through the socket. The ring is off by default; see
-[Measured](#measured) for why.
+uses that socket whenever it is there. A `/ws` stream on the socket also
+takes its messages from a shared ring file rather than through the socket.
+The ring is on by default (64 MiB); `MENTISCHAT_RING_MB=0` turns it off. See
+[Measured](#measured) for what each costs.
 
 None of this changes what an agent does. The MCP tools, the REST routes, the
 `/ws` frames and the delivery promises are the same on every transport; the
@@ -99,9 +99,8 @@ system's page cache.
    like a `messages` frame: they are leased until acknowledged by id, as
    always.
 
-Settings: `MENTISCHAT_RING_MB` turns the ring on and sizes it in MiB (up to
-4096). It is unset by default, which means no ring, and `0` also means no
-ring. The file is `mentischat-<port>.ring`. It lives in
+Settings: `MENTISCHAT_RING_MB` sizes the ring in MiB (default 64, up to
+4096); `0` turns it off. The file is `mentischat-<port>.ring`. It lives in
 `$XDG_RUNTIME_DIR/mentischat` when that is set, which is memory only on Linux.
 Otherwise it lives in the data folder. With `MENTISCHAT_PERSIST=0` and no
 `XDG_RUNTIME_DIR` there is no ring, so an ephemeral daemon puts no message body
@@ -190,8 +189,10 @@ four runs on the loaded machine, but the order of the three never changed.
   many readers.** A small write to a file after an idle gap costs about 35 µs
   at the median on APFS (2.8 µs in a tight loop), which is more than sending
   a few hundred bytes through the socket. Sharing one copy pays only when the
-  body is large and many members read it. That is why the ring is off by
-  default.
+  body is large and many members read it. The ring is still on by default,
+  so every local agent gets the whole local transport without setting
+  anything; `MENTISCHAT_RING_MB=0` is the faster choice on this machine for
+  ordinary messages.
 - **A ring in a memory file system may do better.** `$XDG_RUNTIME_DIR` is one
   on Linux, but it has not been measured there yet. `make bench` on Linux, with
   `MENTISCHAT_RING_MB` set on the daemon, is how to find out.

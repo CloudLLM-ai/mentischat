@@ -163,7 +163,7 @@ and the variable's name (a long value is cut, and no secret is printed).
 | Variable | Default | Effect |
 |---|---|---|
 | `MENTISCHAT_SOCKET` | `<dir>/mentischat-<port>.sock` | The local Unix socket, read by the daemon and the client alike; `0` or `off` for none |
-| `MENTISCHAT_RING_MB` | off | Turns on the shared ring, sized in MiB up to 4096; `0` for none. In `$XDG_RUNTIME_DIR/mentischat` when set, else the data folder; none with persistence off and no runtime folder |
+| `MENTISCHAT_RING_MB` | 64 | The shared ring's size in MiB, up to 4096; `0` for none. In `$XDG_RUNTIME_DIR/mentischat` when set, else the data folder; none with persistence off and no runtime folder |
 
 ### Persistence settings
 

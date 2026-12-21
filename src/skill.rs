@@ -147,7 +147,7 @@ fn local_briefing(agent: &str) -> serde_json::Value {
             "If the connect fails because the file is missing or refuses (daemon stopped, or socket turned off), use TCP 127.0.0.1:<port> as before.",
         ],
         "sharedRing": {
-            "when": "Only when the daemon's operator set MENTISCHAT_RING_MB (off by default), and only for a /ws stream on the socket that asks for it. mentischat client takes it whenever it is offered.",
+            "when": "On by default (64 MiB; the daemon's operator can resize it with MENTISCHAT_RING_MB or turn it off with 0), and only for a /ws stream on the socket that asks for it. mentischat client takes it whenever it is offered.",
             "steps": [
                 "Open /ws on the socket with caps=ack_receipts,shared_ring. The hello frame then has ring: {path, generation (a decimal string), capacity}; no ring field means no ring.",
                 "Open the file read-only. Check it is a regular file owned by you, that its 4096-byte header starts with magic MCRING01, format version 1 (u32 LE at 8), the hello's generation (u64 LE at 16) and capacity (u64 LE at 24). Then send {\"type\":\"ring_ready\",\"generation\":\"<generation>\"}.",
@@ -201,7 +201,7 @@ pub fn enrich_room_briefing_local(
     };
     let status = match (socket, in_use) {
         (Some(_), Some("unix")) if reads_ring => "Already in place: this client's stream runs over the daemon's Unix socket and reads pushed messages from the shared ring. Nothing to do.",
-        (Some(_), Some("unix")) => "Already in place: this client's stream runs over the daemon's Unix socket. The daemon offers no shared ring (MENTISCHAT_RING_MB is unset), so pushes come through the socket. Nothing to do.",
+        (Some(_), Some("unix")) => "Already in place: this client's stream runs over the daemon's Unix socket. The daemon offers no shared ring (MENTISCHAT_RING_MB=0, or persistence off with no runtime folder), so pushes come through the socket. Nothing to do.",
         (Some(_), Some(_)) => "The daemon's socket was not reachable when this client's stream connected, so it is on TCP; it tries the socket again on its next reconnect.",
         (Some(_), None) => "This client has no stream open yet; it opens one over the socket at its next send or check_inbox.",
         (None, _) => "No local socket here: the daemon is on another machine or serves none, so this client uses TCP or TLS.",

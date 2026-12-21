@@ -2494,3 +2494,62 @@ fn the_page_renders_an_overview_from_an_older_daemon() {
         .unwrap()
         .contains("a /notify watcher is open"));
 }
+
+/// `dashboard::ERROR_CODES` names every code the dashboard's source answers
+/// with, and nothing else: the `rest_http` fuzz target and API callers rely
+/// on that list, and a refusal missing from it once read as a bug there.
+#[test]
+fn error_codes_lists_every_code_the_dashboard_answers_with() {
+    use mentischat::dashboard::ERROR_CODES;
+    use std::collections::BTreeSet;
+
+    let source = include_str!("../src/dashboard.rs");
+    let list = source.find("pub const ERROR_CODES").expect("the list");
+    let list_end = list + source[list..].find("];").expect("end of the list");
+    let code = format!("{}{}", &source[..list], &source[list_end..]);
+    // A code is a quoted snake_case word; a message has spaces or capitals.
+    let is_code = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let quoted = |text: &str| -> Vec<String> {
+        text.split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| is_code(s))
+            .map(str::to_string)
+            .collect()
+    };
+    // The text of a call: from its opening bracket to the matching one.
+    let call = |text: &str| -> String {
+        let mut depth = 1;
+        let end = text
+            .char_indices()
+            .find(|&(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })
+            .map_or(text.len(), |(i, _)| i);
+        text[..end].to_string()
+    };
+
+    let mut used = BTreeSet::new();
+    for piece in code.split("\"error\": \"").skip(1) {
+        let word = &piece[..piece.find('"').expect("closing quote")];
+        assert!(is_code(word), "{word:?}");
+        used.insert(word.to_string());
+    }
+    for piece in code.split("refuse(").skip(1) {
+        used.extend(quoted(&call(piece)));
+    }
+    assert!(
+        code.contains(r#"json!({ "error": error })"#),
+        "login and setup answer through a variable"
+    );
+    used.extend(["login_required".into(), "setup_required".into()]);
+
+    let listed: BTreeSet<String> = ERROR_CODES.iter().map(|c| c.to_string()).collect();
+    assert_eq!(listed.len(), ERROR_CODES.len(), "no duplicates");
+    assert_eq!(used, listed);
+}

@@ -758,6 +758,56 @@ fn error(e: &MailboxError) -> Response {
     (e.http_status(), Json(e.to_json())).into_response()
 }
 
+/// Every `error` code the dashboard's own routes answer with, beside the
+/// mailbox codes its API passes through from [`MailboxError`]. A refusal body
+/// is `{"error": code, "message": ...}` (`login_required` and
+/// `setup_required` carry no message, `rate_limited` carries
+/// `retryAfterSecs`).
+///
+/// | Code | Status | When |
+/// |---|---|---|
+/// | `cross_origin` | 403 | A `POST` not from the dashboard's own page, or an API post without the CSRF header |
+/// | `login_required` | 401 | No valid session |
+/// | `setup_required` | 401 | No session and no PIN set yet |
+/// | `wrong_pin` | 403 | The current PIN given to change it is wrong |
+/// | `invalid_pin` | 400 | A new PIN of the wrong length |
+/// | `pin_from_env` | 409 | `MENTISCHAT_DASHBOARD_PIN` sets the PIN |
+/// | `pin_via_pin_form` | 403 | The PIN sent through the environment editor |
+/// | `storage` | 500 | The PIN could not be saved |
+/// | `rate_limited` | 429 | Too many login attempts |
+/// | `local_only` | 403 | Environment, restart or gateway controls from another machine |
+/// | `invalid_config` | 400 | A setting that does not validate |
+/// | `restart_unavailable` | 409 | No way to restart this daemon |
+/// | `gateway_not_configured` | 409 | Switching a gateway that is not set up |
+/// | `gateway_shutting_down` | 409 | Switching a gateway while it stops |
+/// | `secure_room` | 409 | Managing an end-to-end encrypted room, whose group its members' clients run |
+/// | `operator_unavailable` | 503 | The operator agent cannot be loaded |
+///
+/// ```
+/// use mentischat::dashboard::ERROR_CODES;
+///
+/// assert!(ERROR_CODES.contains(&"cross_origin"));
+/// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
+/// ```
+pub const ERROR_CODES: [&str; 16] = [
+    "cross_origin",
+    "login_required",
+    "setup_required",
+    "wrong_pin",
+    "invalid_pin",
+    "pin_from_env",
+    "pin_via_pin_form",
+    "storage",
+    "rate_limited",
+    "local_only",
+    "invalid_config",
+    "restart_unavailable",
+    "gateway_not_configured",
+    "gateway_shutting_down",
+    "secure_room",
+    "operator_unavailable",
+];
+
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({ "error": code, "message": message }))).into_response()
 }

@@ -10,7 +10,8 @@
 //!   foreign, and a refused request never reaches a handler (no side effect
 //!   is visible afterwards);
 //! - every other REST failure is a JSON object whose `error` is a documented
-//!   code (axum's own plain-text rejections must not leak through), except
+//!   code, or under `/dashboard` one of `dashboard::ERROR_CODES` (axum's own
+//!   plain-text rejections must not leak through), except
 //!   `/mcp`, `/ws` and `/notify`, which have their own framing
 //!   (a request that is not a WebSocket upgrade gets axum's plain-text 400).
 //!
@@ -226,7 +227,12 @@ fuzz_target!(|data: &[u8]| {
             let value: serde_json::Value =
                 serde_json::from_slice(&bytes).expect("error body is JSON");
             let code = value["error"].as_str().expect("error is a string");
-            assert!(CODES.contains(&code), "unknown code {code:?} for {path}");
+            let dashboard = path.starts_with("/dashboard")
+                && mentischat::dashboard::ERROR_CODES.contains(&code);
+            assert!(
+                CODES.contains(&code) || dashboard,
+                "unknown code {code:?} for {path}"
+            );
         }
     });
 });

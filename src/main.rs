@@ -477,6 +477,9 @@ async fn run_daemon() -> ExitCode {
     }
     let dashboard_config = dashboard.clone();
     let app = mentischat::build_router_with(bus.clone(), dashboard);
+    // Before anything says the daemon is serving: an unregistered SIGTERM
+    // would kill it outright, with no save and the socket left behind.
+    let stop_signals = StopSignals::install();
     let remote_server = match remote {
         Some(_) if unsigned => {
             eprintln!(
@@ -625,6 +628,7 @@ async fn run_daemon() -> ExitCode {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal(
+        stop_signals,
         shutdown_bus,
         quit,
         runtime_config.persist_flag(),
@@ -974,28 +978,57 @@ async fn stop_gateway(gateway: GatewayServer) {
     let () = gateway;
 }
 
+/// SIGTERM and SIGINT, registered when the daemon starts serving rather than
+/// when the server is first polled. Until a process registers a signal, its
+/// default action kills it at once; the daemon logs that it is serving (and
+/// supervisors and tests act on that line) before the server is polled, so a
+/// stop in that window skipped the save and left the socket file behind.
+struct StopSignals {
+    terminate: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl StopSignals {
+    /// Register both signals now. One that cannot be registered (no signal
+    /// driver) is never received, as before.
+    fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self {
+            terminate: signal(SignalKind::terminate()).ok(),
+            interrupt: signal(SignalKind::interrupt()).ok(),
+        }
+    }
+
+    /// Wait for either signal.
+    async fn recv(&mut self) {
+        async fn one(sig: Option<&mut tokio::signal::unix::Signal>) {
+            match sig {
+                Some(sig) => {
+                    sig.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = one(self.terminate.as_mut()) => {}
+            () = one(self.interrupt.as_mut()) => {}
+        }
+    }
+}
+
 /// Wait for the stop signal, then stop in order: the gateway first, while the
 /// mailbox still answers the calls it is draining, then the mailbox. The
 /// daemon's own listener stops accepting once this returns.
 async fn shutdown_signal(
+    mut signals: StopSignals,
     bus: Arc<Bus>,
     quit: Arc<Notify>,
     persist: Arc<AtomicBool>,
     gateway: GatewayServer,
 ) {
-    use tokio::signal::unix::{signal, SignalKind};
-    let terminate = async {
-        match signal(SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate => {}
-        _ = quit.notified() => {}
+        () = signals.recv() => {}
+        () = quit.notified() => {}
     }
     tracing::info!("shutting down");
     stop_gateway(gateway).await;

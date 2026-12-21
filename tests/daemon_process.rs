@@ -1891,3 +1891,24 @@ fn test_socket_and_ring_settings() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("MENTISCHAT_RING_MB"), "{stderr}");
 }
+
+/// A stop that arrives the moment the daemon says it is serving is a clean
+/// stop: exit code 0 and the socket removed. The daemon used to register its
+/// SIGTERM handler only once the server was first polled, after that line, so
+/// an early SIGTERM killed it outright (no save, socket file left behind).
+#[test]
+fn test_a_stop_right_after_the_serving_line_is_a_clean_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for attempt in 0..8 {
+        let daemon = Running::start(command(dir.path()));
+        let socket = dir
+            .path()
+            .join(format!("mentischat-{}.sock", daemon.addr.port()));
+        let status = daemon.terminate();
+        assert_eq!(status.code(), Some(0), "attempt {attempt}: {status:?}");
+        assert!(
+            !socket.exists(),
+            "attempt {attempt}: the socket was left behind"
+        );
+    }
+}

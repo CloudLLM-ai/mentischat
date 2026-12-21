@@ -276,8 +276,6 @@ impl EnvKey {
         Self::Persist,
         Self::ListenPort,
         Self::Dir,
-        Self::Socket,
-        Self::RingMb,
         Self::Plain,
         Self::Unsigned,
         Self::Operator,
@@ -294,6 +292,8 @@ impl EnvKey {
         Self::GatewayAddr,
         Self::AccessTeam,
         Self::AccessAud,
+        Self::Socket,
+        Self::RingMb,
     ];
 
     /// The exact environment variable name.

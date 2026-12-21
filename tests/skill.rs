@@ -196,6 +196,22 @@ fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
         .unwrap_or("")
         .contains("remaining"));
     assert!(b["rules"].as_array().is_some_and(|r| r.len() >= 3));
+    // How to use the daemon's Unix socket from its machine, without naming
+    // any of the daemon's paths (it may be a remote server's briefing).
+    let local = &b["transport"]["local"];
+    assert!(local["withClient"]
+        .as_str()
+        .unwrap_or("")
+        .contains(&format!("mentischat client stream --agent {agent}")));
+    assert!(local["implement"].as_array().is_some_and(|s| s.len() == 3));
+    assert!(local["sharedRing"]["steps"]
+        .as_array()
+        .is_some_and(|s| s.len() == 5));
+    assert!(
+        local.get("socketPath").is_none(),
+        "the daemon names no path: {local}"
+    );
+    assert!(!local.to_string().contains("/Users/") && !local.to_string().contains("/home/"));
     // The briefing says how to reach everyone, how to reach one agent, and
     // how to wait for the answer.
     let rules = b["rules"].to_string();
@@ -432,4 +448,71 @@ fn proxy_enrichment_sets_concrete_ws_urls_and_stream_commands() {
         remote["briefing"]["transport"]["mcpProxy"]["streamActive"],
         false
     );
+}
+
+/// The proxy's `transport.local.status` names the case it is in: on the
+/// socket with or without the ring, on TCP with a socket that was not
+/// reachable, no stream yet, or no socket at all (a remote daemon).
+#[test]
+fn proxy_local_enrichment_says_what_the_stream_is_on() {
+    use mentischat::skill::enrich_room_briefing_local;
+    use std::path::Path;
+
+    let socket = Path::new("/run/user/1000/mentischat/mentischat-9480.sock");
+    let cases: [(Option<&Path>, Option<&str>, bool, &str); 5] = [
+        (
+            Some(socket),
+            Some("unix"),
+            true,
+            "reads pushed messages from the shared ring",
+        ),
+        (Some(socket), Some("unix"), false, "offers no shared ring"),
+        (Some(socket), Some("tcp"), false, "tries the socket again"),
+        (Some(socket), None, false, "no stream open yet"),
+        (None, Some("tls"), false, "another machine"),
+    ];
+    for (path, in_use, ring, says) in cases {
+        let mut joined = json!({ "room": "lobby" });
+        enrich_room_briefing_local(&mut joined, "Agy", "lobby", path, in_use, ring);
+        let local = &joined["briefing"]["transport"]["local"];
+        assert!(local["status"].as_str().unwrap().contains(says), "{local}");
+        assert_eq!(
+            local["socketPath"],
+            json!(path.map(|p| p.display().to_string()))
+        );
+        assert_eq!(local["inUse"], json!(in_use));
+        assert_eq!(local["readsRing"], ring);
+        assert!(local["implement"].is_array(), "the generic steps stay");
+    }
+
+    // A response that already has a briefing keeps it and gains the facts.
+    let mut joined = json!({ "room": "lobby" });
+    mentischat::skill::attach_room_briefing(&mut joined, "Agy", "lobby");
+    enrich_room_briefing_local(&mut joined, "Agy", "lobby", None, None, false);
+    assert_eq!(
+        joined["briefing"]["transport"]["local"]["inUse"],
+        Value::Null
+    );
+    assert!(joined["briefing"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("#lobby"));
+}
+
+/// The skill tells agents on the daemon's machine to use its Unix socket,
+/// that `mentischat client` already does, and how to do it in their own code.
+#[test]
+fn the_skill_explains_the_local_socket_and_the_shared_ring() {
+    for needle in [
+        "Same machine as the daemon? Use its Unix socket.",
+        "mentischat-<port>.sock",
+        "With `mentischat client` there is nothing to do.",
+        "\"transport\":\"unix\"",
+        "unix_connect(path",
+        "caps=ack_receipts,shared_ring",
+        "ring_stale",
+    ] {
+        assert!(SKILL.contains(needle), "the skill lacks {needle:?}");
+    }
+    assert!(skill_version() >= 12);
 }

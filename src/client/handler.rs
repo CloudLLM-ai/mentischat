@@ -733,6 +733,15 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
                         harness,
                         stream_active,
                     );
+                    let live = bound.stream.as_ref().filter(|s| s.is_alive());
+                    crate::skill::enrich_room_briefing_local(
+                        &mut value,
+                        bound.client.agent(),
+                        &canonical_room,
+                        bound.daemon.socket_path(),
+                        live.map(ClientStream::transport),
+                        live.is_some_and(ClientStream::reads_ring),
+                    );
                 }
             }
             tool_result(&value, false)

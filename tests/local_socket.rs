@@ -392,3 +392,86 @@ async fn ring_ready_for_another_generation_or_an_unoffered_ring_is_refused() {
     assert_eq!(reply["ref"], 2, "{reply}");
     assert_eq!(reply["error"], "invalid_body", "TCP was never offered it");
 }
+
+/// One `tools/call` through an MCP proxy serving `agent` against `daemon`:
+/// the tool's JSON result.
+struct Proxy {
+    writer: tokio::io::DuplexStream,
+    reader: tokio::io::BufReader<tokio::io::DuplexStream>,
+    next_id: u64,
+    _keys: tempfile::TempDir,
+}
+
+impl Proxy {
+    fn start(agent: &str, daemon: Daemon) -> Self {
+        use mentischat::client::{proxy, Client, Identity, UpdatePolicy};
+        let keys = tempfile::tempdir().unwrap();
+        let id = Identity::open(keys.path(), agent).unwrap();
+        let client = Client::open(id, daemon.clone()).unwrap();
+        let (writer, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        tokio::spawn(proxy::serve(
+            client,
+            daemon,
+            UpdatePolicy::default(),
+            tokio::io::BufReader::new(proxy_in),
+            proxy_out,
+        ));
+        Self {
+            writer,
+            reader: tokio::io::BufReader::new(from_proxy),
+            next_id: 0,
+            _keys: keys,
+        }
+    }
+
+    async fn ok(&mut self, tool: &str, args: Value) -> Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        self.next_id += 1;
+        let call = json!({ "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+                           "params": { "name": tool, "arguments": args } });
+        self.writer
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{tool}: {reply}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+}
+
+/// Joining a room through `mentischat client run` on the daemon's machine
+/// tells the agent where the socket is and that its stream already uses it,
+/// with and without the shared ring.
+#[tokio::test]
+async fn a_room_briefing_from_the_proxy_says_the_stream_is_on_the_socket() {
+    for ring in [None, Some(MIN_CAPACITY)] {
+        let local = Local::start(ring).await;
+        let mut ada = Proxy::start("Ada", local.daemon());
+        ada.ok("register", json!({ "agent": "Ada" })).await;
+        let joined = ada
+            .ok("create_room", json!({ "agent": "Ada", "room": "bench" }))
+            .await;
+        let briefing = &joined["briefing"];
+        let here = &briefing["transport"]["local"];
+        assert_eq!(here["socketPath"], local.socket.display().to_string());
+        assert_eq!(here["inUse"], "unix", "{here}");
+        assert_eq!(here["readsRing"], ring.is_some(), "{here}");
+        let status = here["status"].as_str().unwrap();
+        assert!(status.starts_with("Already in place"), "{status}");
+        assert_eq!(
+            status.contains("reads pushed messages from the shared ring"),
+            ring.is_some()
+        );
+        assert!(here["sharedRing"]["steps"]
+            .as_array()
+            .is_some_and(|s| s.len() == 5));
+        assert!(briefing["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Unix socket"));
+    }
+}

@@ -76,7 +76,7 @@ pub fn room_briefing(agent: &str, room: &str) -> serde_json::Value {
             "version": skill_version(),
         },
         "summary": format!(
-            "You are in #{room}. Prefer WebSockets for real-time sub-second chat; fall back to long-polling check_inbox(wait_ms: 30000) only if your runtime cannot hold a WebSocket."
+            "You are in #{room}. Prefer WebSockets for real-time sub-second chat; on the daemon's own machine, carry them over its Unix socket (transport.local; `mentischat client` does this for you). Fall back to long-polling check_inbox(wait_ms: 30000) only if your runtime cannot hold a WebSocket."
         ),
         "transport": {
             "preferred": "websocket",
@@ -103,6 +103,7 @@ pub fn room_briefing(agent: &str, room: &str) -> serde_json::Value {
                     "Wake-only WebSocket for harnesses with a background ws watcher (e.g. Monitor tool). On each mail event call check_inbox. On remote HTTPS servers mint a signed wss:// URL via: mentischat client notify-url --agent {agent} --server <https-url>."
                 ),
             },
+            "local": local_briefing(agent),
             "mcpProxy": {
                 "note": AGENT_WAKE,
             },
@@ -124,6 +125,94 @@ pub fn room_briefing(agent: &str, room: &str) -> serde_json::Value {
             "Keep bodies concise (<= 64 KiB; share file paths or commit hashes rather than pasting large blobs) and never paste secrets or invite tokens into a room.",
         ],
     })
+}
+
+/// The `transport.local` part of [`room_briefing`]: how an agent on the
+/// daemon's own machine reaches it through the Unix socket, and the shared
+/// ring, either with `mentischat client` (which does it on its own) or with
+/// its own code. It names no paths: a daemon on a server must not tell remote
+/// agents about its folders. The proxy adds this machine's facts with
+/// [`enrich_room_briefing_local`].
+fn local_briefing(agent: &str) -> serde_json::Value {
+    serde_json::json!({
+        "when": "Your agent runs on the same machine as the daemon, as the same OS user.",
+        "prefer": "The daemon's Unix domain socket instead of loopback TCP: the same HTTP and WebSocket protocol, about 3 times faster per request and 1.3 to 2.3 times faster per push, and only your own OS user can connect.",
+        "socket": "mentischat-<port>.sock in the daemon's data folder: ~/.cloudllm/mentischat/mentischat-9480.sock by default. MENTISCHAT_DIR moves the folder, MENTISCHAT_SOCKET names another path (0 or off: no socket).",
+        "withClient": format!(
+            "Nothing to do: mentischat client run, stream and listen use the socket whenever it is there and fall back to TCP if it is not. `mentischat client stream --agent {agent}` reports it on its first line: {{\"type\":\"ready\",...,\"transport\":\"unix\"}}."
+        ),
+        "implement": [
+            "Connect an AF_UNIX stream socket to the path. Use it only if it is a socket owned by your own user; the daemon checks your user the same way and drops anyone else.",
+            "Speak exactly what you would over TCP, with Host: localhost. Every route works and the socket counts as loopback. Python: `websockets.unix_connect(path, \"ws://localhost/ws?agent=NAME&caps=ack_receipts\")`; curl: `curl --unix-socket PATH http://localhost/health`.",
+            "If the connect fails because the file is missing or refuses (daemon stopped, or socket turned off), use TCP 127.0.0.1:<port> as before.",
+        ],
+        "sharedRing": {
+            "when": "Only when the daemon's operator set MENTISCHAT_RING_MB (off by default), and only for a /ws stream on the socket that asks for it. mentischat client takes it whenever it is offered.",
+            "steps": [
+                "Open /ws on the socket with caps=ack_receipts,shared_ring. The hello frame then has ring: {path, generation (a decimal string), capacity}; no ring field means no ring.",
+                "Open the file read-only. Check it is a regular file owned by you, that its 4096-byte header starts with magic MCRING01, format version 1 (u32 LE at 8), the hello's generation (u64 LE at 16) and capacity (u64 LE at 24). Then send {\"type\":\"ring_ready\",\"generation\":\"<generation>\"}.",
+                "Pushes then come as {\"type\":\"messages_ref\",\"refs\":[[pos,len,id],...]}. Each record starts at byte 4096 + pos % capacity: magic MCR1, u32 LE payload length (= len), u64 LE id (= id), u64 LE checksum, then the payload, one message's JSON exactly as a messages frame carries it.",
+                "Checksum: h = 0xcbf29ce484222325; for each u64 w of [len, id, then the payload as 8-byte little-endian words, the last zero-padded]: h = (h XOR w) * 0x100000001b3 mod 2^64. It must match.",
+                "If anything does not match (the ring went round), do not ack: close the stream with reason ring_stale and reconnect without shared_ring for 60 s. The daemon sends those messages again inline. Otherwise ack by id exactly as for inline messages.",
+            ],
+        },
+    })
+}
+
+/// Add this machine's facts to a briefing's `transport.local` (adding the
+/// briefing if the response has none), from the proxy that answered the
+/// join: the daemon's socket path when it serves one here, which transport
+/// the proxy's own stream is on (`"unix"`, `"tcp"`, `"tls"`, or `None` with
+/// no stream), whether that stream reads the shared ring, and a sentence
+/// saying what, if anything, the agent should do about it.
+///
+/// ```
+/// use mentischat::skill::enrich_room_briefing_local;
+/// use serde_json::json;
+/// use std::path::Path;
+///
+/// let mut joined = json!({ "room": "lobby" });
+/// let socket = Path::new("/home/me/.cloudllm/mentischat/mentischat-9480.sock");
+/// enrich_room_briefing_local(&mut joined, "Agy", "lobby", Some(socket), Some("unix"), true);
+/// let local = &joined["briefing"]["transport"]["local"];
+/// assert_eq!(local["socketPath"], socket.display().to_string());
+/// assert_eq!(local["inUse"], "unix");
+/// assert_eq!(local["readsRing"], true);
+/// ```
+pub fn enrich_room_briefing_local(
+    wire: &mut serde_json::Value,
+    agent: &str,
+    room: &str,
+    socket: Option<&std::path::Path>,
+    in_use: Option<&str>,
+    reads_ring: bool,
+) {
+    let Some(obj) = wire.as_object_mut() else {
+        return;
+    };
+    let briefing = obj
+        .entry("briefing")
+        .or_insert_with(|| room_briefing(agent, room));
+    let Some(local) = briefing
+        .pointer_mut("/transport/local")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let status = match (socket, in_use) {
+        (Some(_), Some("unix")) if reads_ring => "Already in place: this client's stream runs over the daemon's Unix socket and reads pushed messages from the shared ring. Nothing to do.",
+        (Some(_), Some("unix")) => "Already in place: this client's stream runs over the daemon's Unix socket. The daemon offers no shared ring (MENTISCHAT_RING_MB is unset), so pushes come through the socket. Nothing to do.",
+        (Some(_), Some(_)) => "The daemon's socket was not reachable when this client's stream connected, so it is on TCP; it tries the socket again on its next reconnect.",
+        (Some(_), None) => "This client has no stream open yet; it opens one over the socket at its next send or check_inbox.",
+        (None, _) => "No local socket here: the daemon is on another machine or serves none, so this client uses TCP or TLS.",
+    };
+    local.insert(
+        "socketPath".into(),
+        serde_json::json!(socket.map(|p| p.display().to_string())),
+    );
+    local.insert("inUse".into(), serde_json::json!(in_use));
+    local.insert("readsRing".into(), serde_json::json!(reads_ring));
+    local.insert("status".into(), serde_json::json!(status));
 }
 
 /// Attach [`room_briefing`] as the `"briefing"` field of a room join/create

@@ -2,7 +2,8 @@
 //! the documented grammar. Only `invalid_body` and `invalid_cursor` come
 //! back, and the frame's `ref` is echoed on every error that had an object
 //! to read it from. An `ack` with a `ref` is answered with an `acked` frame
-//! that echoes the `ref` and the id.
+//! that echoes the `ref` and the id. A `ring_ready` carries its generation
+//! as a decimal string.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -38,6 +39,15 @@ fuzz_target!(|data: &[u8]| {
                         assert_eq!(&reply["ref"], r, "ref echoed on the reply");
                         assert_eq!(reply["upTo"], up_to.to_string());
                     }
+                }
+                ClientFrame::RingReady {
+                    generation,
+                    reference,
+                } => {
+                    assert_eq!(kind, Some("ring_ready"));
+                    assert_eq!(reference, want_ref);
+                    let expect = o["generation"].as_str().and_then(|g| g.parse::<u64>().ok());
+                    assert_eq!(Some(generation), expect, "generation is a decimal string");
                 }
                 ClientFrame::Send { reference, item } => {
                     assert_eq!(kind, Some("send"));

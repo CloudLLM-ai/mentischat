@@ -194,6 +194,15 @@ pub enum EnvKey {
     /// Data directory (`~/.cloudllm/mentischat` default).
     #[serde(rename = "MENTISCHAT_DIR")]
     Dir,
+    /// Local Unix socket for agents on this machine (see [`crate::local`]):
+    /// unset for `mentischat-<port>.sock` in the data directory, `0` or `off`
+    /// for none, else its path.
+    #[serde(rename = "MENTISCHAT_SOCKET")]
+    Socket,
+    /// Shared ring size in MiB (see [`crate::ring`]), `0` for none; 64 by
+    /// default.
+    #[serde(rename = "MENTISCHAT_RING_MB")]
+    RingMb,
     /// Plain log mode instead of interactive terminal view (`0` or `1`).
     #[serde(rename = "MENTISCHAT_PLAIN")]
     Plain,
@@ -267,6 +276,8 @@ impl EnvKey {
         Self::Persist,
         Self::ListenPort,
         Self::Dir,
+        Self::Socket,
+        Self::RingMb,
         Self::Plain,
         Self::Unsigned,
         Self::Operator,
@@ -295,6 +306,8 @@ impl EnvKey {
             Self::Persist => "MENTISCHAT_PERSIST",
             Self::ListenPort => "MENTISCHAT_LISTEN_PORT",
             Self::Dir => "MENTISCHAT_DIR",
+            Self::Socket => crate::local::SOCKET_VAR,
+            Self::RingMb => crate::local::RING_VAR,
             Self::Plain => "MENTISCHAT_PLAIN",
             Self::Unsigned => "MENTISCHAT_UNSIGNED",
             Self::Operator => "MENTISCHAT_OPERATOR",
@@ -322,6 +335,8 @@ impl EnvKey {
             }
             Self::ListenPort
             | Self::Dir
+            | Self::Socket
+            | Self::RingMb
             | Self::Plain
             | Self::Unsigned
             | Self::Operator
@@ -354,6 +369,8 @@ impl EnvKey {
             | Self::Journal => ValueKind::Bool,
             Self::ListenPort => ValueKind::Port,
             Self::Dir | Self::TlsCert | Self::TlsKey => ValueKind::Path,
+            // A path, or `0`/`off`, which a path editor would refuse.
+            Self::Socket => ValueKind::Text,
             Self::Operator => ValueKind::AgentName,
             Self::DashboardPin => ValueKind::Secret,
             Self::RemoteAddr | Self::GatewayAddr => ValueKind::SocketAddr,
@@ -361,7 +378,8 @@ impl EnvKey {
             | Self::AccessAud
             | Self::JournalBatch
             | Self::JournalFlushMs
-            | Self::JournalSync => ValueKind::Text,
+            | Self::JournalSync
+            | Self::RingMb => ValueKind::Text,
         }
     }
 
@@ -375,6 +393,8 @@ impl EnvKey {
             Self::Persist => "1",
             Self::ListenPort => "9480",
             Self::Dir => "~/.cloudllm/mentischat",
+            Self::Socket => "<dir>/mentischat-<port>.sock",
+            Self::RingMb => "64",
             Self::Plain => "0 (TUI on TTY)",
             Self::Unsigned => "0",
             Self::Operator => crate::dashboard::operator::DEFAULT_OPERATOR,
@@ -407,6 +427,8 @@ impl EnvKey {
             }
             Self::ListenPort => "Loopback TCP port on 127.0.0.1 (0 picks a free port)",
             Self::Dir => "Directory for mentischat.db, keys.jsonl, operator.key, dashboard.pin",
+            Self::Socket => "Unix socket local agents prefer over TCP (0 or off for none)",
+            Self::RingMb => "Shared ring local agents read pushed messages from, in MiB (0 for none)",
             Self::Plain => "Use plain log output (1) instead of interactive terminal view (0)",
             Self::Unsigned => "Accept unsigned local writes and rooms (1, dev only)",
             Self::Operator => "Agent name used by the web dashboard to sign room actions",
@@ -711,6 +733,31 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
             Ok(Some(val))
         }
         EnvKey::Dir | EnvKey::TlsCert | EnvKey::TlsKey | EnvKey::AccessTeam | EnvKey::AccessAud => {
+            Ok(Some(val))
+        }
+        EnvKey::Socket => {
+            if !matches!(val.trim(), "0" | "off") && !crate::local::fits(std::path::Path::new(&val))
+            {
+                return Err(ConfigError::InvalidValue {
+                    key,
+                    message: format!(
+                        "must be 0, off or a path of at most {} bytes",
+                        crate::local::MAX_SOCKET_PATH
+                    ),
+                });
+            }
+            Ok(Some(val))
+        }
+        EnvKey::RingMb => {
+            crate::local::ring_capacity(|_| Some(val.clone())).map_err(|_| {
+                ConfigError::InvalidValue {
+                    key,
+                    message: format!(
+                        "must be a whole number of MiB from 0 (off) to {}",
+                        crate::local::MAX_RING_MB
+                    ),
+                }
+            })?;
             Ok(Some(val))
         }
         EnvKey::Operator => {
@@ -1048,6 +1095,7 @@ impl RuntimeConfig {
             remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
         let unsigned = unsigned_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         journal_config(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        crate::local::check_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         if remote.is_some() && unsigned {
             return Err(ConfigError::InvalidRestartConfig(
                 "MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1".into(),

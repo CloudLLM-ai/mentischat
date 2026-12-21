@@ -414,6 +414,11 @@ fn accepted_and_refused(key: &str) -> (&'static str, Option<&'static str>) {
         "MENTISCHAT_GATEWAY_ADDR" | "MENTISCHAT_ACCESS_TEAM" | "MENTISCHAT_ACCESS_AUD" => {
             ("", None)
         }
+        "MENTISCHAT_SOCKET" => (
+            "/tmp/mentischat-test.sock",
+            Some("/tmp/a-socket-path-far-longer-than-any-operating-system-lets-a-unix-domain-socket-path-be-named/in-any-folder/mentischat.sock"),
+        ),
+        "MENTISCHAT_RING_MB" => ("16", Some("lots")),
         other => panic!("{other} has no row: add it to this table"),
     }
 }

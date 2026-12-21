@@ -16,12 +16,17 @@
 //! - `{"type":"messages","messages":[...]}`: pushed mail, direct and room,
 //!   oldest first by id, in the shape `check_inbox` returns. Pushed mail is
 //!   leased, not read, until acknowledged (see [`crate::bus`] streams).
+//! - `{"type":"messages_ref","refs":[[pos,len,id],...]}`: the same push, for
+//!   a stream that reads the shared ring (see below): where each message's
+//!   JSON is in the ring file, oldest first. Such a stream still gets plain
+//!   `messages` frames whenever the ring cannot take a batch.
 //! - `{"type":"skipped","count":N}`: room messages pushed out of a full room
 //!   before they could be delivered.
 //! - `{"type":"hello","capabilities":[...]}`: sent once, before anything else,
 //!   only to a client that asked with `?caps=a,b` (comma-separated). It lists
 //!   the asked-for capabilities this daemon has; today that is `ack_receipts`
-//!   (an `ack` with a `ref` is answered with `acked`). A client that sends no
+//!   (an `ack` with a `ref` is answered with `acked`) and, on the local Unix
+//!   socket only, `shared_ring` (see below). A client that sends no
 //!   `caps` never sees it, and a daemon that predates it ignores `caps` and
 //!   sends none, which a client reads as "capabilities unknown".
 //! - `{"type":"acked","ref":..,"upTo":"ID"}`: the reply to an `ack` that
@@ -53,8 +58,28 @@
 //!   256 signed room operations applied in order like `POST /signed/ops` with
 //!   an array, replying with `{"type":"signed_ops","ref":..,"results":[...]}`.
 //!
+//! - `{"type":"ring_ready","generation":"G"}`: this client has opened the
+//!   shared ring the `hello` announced, and from now on wants `messages_ref`
+//!   pushes instead of `messages`. Refused (`invalid_body`) on a stream that
+//!   was not offered that ring.
+//!
 //! A malformed or unknown frame gets an `error` frame (with its `ref` if it
 //! had one) and the connection stays open.
+//!
+//! # The shared ring
+//!
+//! A stream opened over the local Unix socket (see [`crate::local`]) by a
+//! client that asks for `caps=shared_ring` is offered the daemon's shared ring
+//! file (see [`crate::ring`]) when it has one: the `hello` lists
+//! `shared_ring` and adds `"ring":{"path":"...","generation":"G","capacity":N}`
+//! (the generation as a decimal string, since it may exceed what a JSON
+//! number holds exactly). The client opens the file read-only, checks the
+//! generation and that the file is its own user's, and answers `ring_ready`.
+//! Pushes after that carry references. A client that cannot read a record
+//! drops the whole push unacknowledged and reconnects without the ring; the
+//! daemon then sends those messages again inline, as it would after any
+//! stream that ended without an ack. A stream over TCP is never offered the
+//! ring.
 //!
 //! # Lifetime
 //!
@@ -97,6 +122,10 @@ pub(crate) const SEND_LIMIT: Duration = Duration::from_secs(30);
 /// The capability name for `acked` replies to an `ack` that carries a `ref`.
 pub const CAP_ACK_RECEIPTS: &str = "ack_receipts";
 
+/// The capability name for `messages_ref` pushes from the shared ring,
+/// offered only on the local Unix socket (see the [module docs](self)).
+pub const CAP_SHARED_RING: &str = "shared_ring";
+
 /// The capabilities this daemon can announce in a `hello` frame.
 const SUPPORTED_CAPS: &[&str] = &[CAP_ACK_RECEIPTS];
 
@@ -117,6 +146,27 @@ const MAX_CAPS_ASKED: usize = 16;
 /// assert_eq!(hello["capabilities"], serde_json::json!(["ack_receipts"]));
 /// ```
 pub fn hello_for(caps: &str) -> Option<Value> {
+    hello_with(caps, None)
+}
+
+/// [`hello_for`] on a stream that may be offered the shared `ring`: when the
+/// client asked for [`CAP_SHARED_RING`] and there is a ring, the `hello` lists
+/// it and says where the ring is.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::ring::{RingWriter, MIN_CAPACITY};
+/// use mentischat::ws::hello_with;
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let ring = RingWriter::create(&dir.path().join("r"), MIN_CAPACITY, 9).unwrap();
+/// let hello = hello_with("shared_ring", Some(&ring)).unwrap();
+/// assert_eq!(hello["capabilities"], serde_json::json!(["shared_ring"]));
+/// assert_eq!(hello["ring"]["generation"], "9");
+/// assert!(hello_with("ack_receipts", Some(&ring)).unwrap().get("ring").is_none());
+/// ```
+pub fn hello_with(caps: &str, ring: Option<&crate::ring::RingWriter>) -> Option<Value> {
     let asked: Vec<&str> = caps
         .split(',')
         .map(str::trim)
@@ -126,12 +176,24 @@ pub fn hello_for(caps: &str) -> Option<Value> {
     if asked.is_empty() {
         return None;
     }
-    let have: Vec<&str> = SUPPORTED_CAPS
+    let mut have: Vec<&str> = SUPPORTED_CAPS
         .iter()
         .copied()
         .filter(|c| asked.contains(c))
         .collect();
-    Some(json!({"type": "hello", "capabilities": have}))
+    let ring = ring.filter(|_| asked.contains(&CAP_SHARED_RING));
+    if ring.is_some() {
+        have.push(CAP_SHARED_RING);
+    }
+    let mut hello = json!({"type": "hello", "capabilities": have});
+    if let Some(ring) = ring {
+        hello["ring"] = json!({
+            "path": ring.path().display().to_string(),
+            "generation": ring.generation().to_string(),
+            "capacity": ring.capacity(),
+        });
+    }
+    Some(hello)
 }
 
 /// What a `hello` frame says about acknowledgement receipts.
@@ -177,6 +239,7 @@ pub fn ack_receipts_in(frame: &Value) -> Option<AckReceipts> {
 /// Upgrade to a stream for `?agent=`.
 pub async fn upgrade(
     State(bus): State<Arc<Bus>>,
+    local: Option<axum::Extension<crate::local::LocalTransport>>,
     query: Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -201,10 +264,34 @@ pub async fn upgrade(
     if let Err(e) = bus.check_stream_open(&agent, session.as_ref()) {
         return e.into_response();
     }
-    let hello = q.get("caps").and_then(|caps| hello_for(caps));
+    let offered = local.and_then(|axum::Extension(local)| local.ring);
+    let hello = q
+        .get("caps")
+        .and_then(|caps| hello_with(caps, offered.as_deref()));
+    // Only a stream whose hello named the ring may switch to it.
+    let ring = RingUse {
+        offered: offered.filter(|_| hello.as_ref().is_some_and(|h| h.get("ring").is_some())),
+        on: std::sync::atomic::AtomicBool::new(false),
+    };
     ws.max_message_size(MAX_BATCH_BODY_BYTES)
-        .on_upgrade(move |socket| run(bus, agent, session, hello, socket))
+        .on_upgrade(move |socket| run(bus, agent, session, hello, ring, socket))
         .into_response()
+}
+
+/// The shared ring as one stream uses it: offered in its `hello`, and on once
+/// the client answered `ring_ready`.
+struct RingUse {
+    offered: Option<Arc<crate::ring::RingWriter>>,
+    on: std::sync::atomic::AtomicBool,
+}
+
+impl RingUse {
+    /// The ring to push through, once the client is ready for it.
+    fn active(&self) -> Option<&crate::ring::RingWriter> {
+        self.offered
+            .as_deref()
+            .filter(|_| self.on.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// Why a socket's loop ended; shared with the notify route.
@@ -220,6 +307,7 @@ async fn run(
     agent: AgentName,
     who: Option<SessionId>,
     hello: Option<Value>,
+    ring: RingUse,
     mut socket: WebSocket,
 ) {
     let session = match bus.open_stream_as(&agent, who.as_ref()) {
@@ -240,7 +328,7 @@ async fn run(
             return;
         }
     }
-    let ending = serve(&bus, &session, &mut socket).await;
+    let ending = serve(&bus, &session, &ring, &mut socket).await;
     // Leases return when the session drops, before the close handshake.
     drop(session);
     close(socket, ending).await;
@@ -265,7 +353,12 @@ pub(crate) async fn close(mut socket: WebSocket, ending: Ending) {
 const COALESCE: Duration = Duration::from_millis(1);
 
 /// Push mail and handle frames until something ends the stream.
-async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> Ending {
+async fn serve(
+    bus: &Bus,
+    session: &StreamSession,
+    ring: &RingUse,
+    socket: &mut WebSocket,
+) -> Ending {
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
@@ -292,7 +385,7 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
         if since < COALESCE {
             tokio::time::sleep(COALESCE - since).await;
         }
-        match push_mail(bus, session, socket).await {
+        match push_mail(bus, session, ring.active(), socket).await {
             Ok(true) => {
                 last_push = Instant::now();
                 // Under a steady flow this loop never reaches the select
@@ -304,7 +397,7 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
                         None | Some(Err(_)) => Some(Ending::Dropped),
                         Some(Ok(frame)) => {
                             last_heard = Instant::now();
-                            on_frame(bus, session, socket, frame).await
+                            on_frame(bus, session, ring, socket, frame).await
                         }
                     };
                     if let Some(ending) = ended {
@@ -329,7 +422,7 @@ async fn serve(bus: &Bus, session: &StreamSession, socket: &mut WebSocket) -> En
                 None | Some(Err(_)) => Some(Ending::Dropped),
                 Some(Ok(frame)) => {
                     last_heard = Instant::now();
-                    on_frame(bus, session, socket, frame).await
+                    on_frame(bus, session, ring, socket, frame).await
                 }
             },
         };
@@ -356,9 +449,10 @@ fn stop_reason(bus: &Bus, session: &StreamSession) -> Option<Ending> {
 async fn push_mail(
     bus: &Bus,
     session: &StreamSession,
+    ring: Option<&crate::ring::RingWriter>,
     socket: &mut WebSocket,
 ) -> Result<bool, Ending> {
-    match bus.stream_push_frame(session) {
+    match bus.stream_push_frame_via(session, ring) {
         Ok(Some(push)) => send_push(socket, push)
             .await
             .map(|()| true)
@@ -387,11 +481,12 @@ async fn on_ping(socket: &mut WebSocket, last_heard: Instant) -> Option<Ending> 
 async fn on_frame(
     bus: &Bus,
     session: &StreamSession,
+    ring: &RingUse,
     socket: &mut WebSocket,
     frame: Frame,
 ) -> Option<Ending> {
     let reply = match frame {
-        Frame::Text(text) => reply_to(bus, session, text.as_str()).await,
+        Frame::Text(text) => reply_to(bus, session, ring, text.as_str()).await,
         Frame::Binary(_) => Some(error_frame(&MailboxError::InvalidBody, None)),
         Frame::Close(_) => return Some(Ending::Dropped),
         Frame::Ping(_) | Frame::Pong(_) => None,
@@ -474,6 +569,14 @@ pub enum ClientFrame {
         /// The frame's `ref`, echoed on the `acked` reply or on an error.
         reference: Option<Value>,
     },
+    /// `{"type":"ring_ready","generation":"G"}`: the client reads the shared
+    /// ring of generation `G` and wants references from now on.
+    RingReady {
+        /// The generation the client opened, as the `hello` gave it.
+        generation: u64,
+        /// The frame's `ref`, echoed on an error.
+        reference: Option<Value>,
+    },
     /// `{"type":"send","to"|"room":..,"body":..}`: one send from this
     /// stream's agent.
     Send {
@@ -544,6 +647,14 @@ pub fn parse_frame(text: &str) -> Result<ClientFrame, FrameError> {
                 reference: reference.clone(),
             })
             .ok_or_else(|| refuse(MailboxError::InvalidCursor)),
+        Some("ring_ready") => frame
+            .get("generation")
+            .and_then(|g| g.as_str()?.parse::<u64>().ok())
+            .map(|generation| ClientFrame::RingReady {
+                generation,
+                reference: reference.clone(),
+            })
+            .ok_or_else(|| refuse(MailboxError::InvalidBody)),
         Some("send") => Ok(ClientFrame::Send {
             reference: reference.clone(),
             item: Value::Object(frame),
@@ -565,9 +676,24 @@ pub fn parse_frame(text: &str) -> Result<ClientFrame, FrameError> {
 }
 
 /// Handle one client text frame; the reply to send, if any.
-async fn reply_to(bus: &Bus, session: &StreamSession, text: &str) -> Option<Value> {
+async fn reply_to(bus: &Bus, session: &StreamSession, ring: &RingUse, text: &str) -> Option<Value> {
     match parse_frame(text) {
         Err(e) => Some(error_frame(&e.error, e.reference.as_ref())),
+        Ok(ClientFrame::RingReady {
+            generation,
+            reference,
+        }) => {
+            if ring
+                .offered
+                .as_ref()
+                .is_some_and(|r| r.generation() == generation)
+            {
+                ring.on.store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            } else {
+                Some(error_frame(&MailboxError::InvalidBody, reference.as_ref()))
+            }
+        }
         Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack_live(session, up_to) {
             Ok(Some(_)) => reference.map(|r| acked_frame(up_to, &r)),
             Ok(None) => Some(superseded_frame(reference.as_ref())),

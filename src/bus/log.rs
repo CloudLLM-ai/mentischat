@@ -70,7 +70,15 @@ pub(super) struct Msg {
     /// recipient a push serves: a room message goes to many streams and is
     /// serialized once.
     wire_json: OnceLock<Box<str>>,
+    /// Where the unread wire JSON was last written in the shared ring (see
+    /// [`crate::ring`]), or [`NOT_IN_RING`]. Several streams push one room
+    /// message; the first writes it and the rest point at the same record
+    /// while the ring has not come round to it.
+    ring_pos: AtomicU64,
 }
+
+/// [`Msg::ring_pos`] for a message not in the shared ring.
+const NOT_IN_RING: u64 = u64::MAX;
 
 impl Msg {
     /// Build a message. `body_json_len` is the body's size once JSON-escaped
@@ -105,6 +113,7 @@ impl Msg {
             dead: AtomicBool::new(false),
             wire_len,
             wire_json: OnceLock::new(),
+            ring_pos: AtomicU64::new(NOT_IN_RING),
         }
     }
 
@@ -145,6 +154,16 @@ impl Msg {
             return Cow::Owned(build(self));
         }
         Cow::Borrowed(self.wire_json.get_or_init(|| build(self).into_boxed_str()))
+    }
+
+    /// Where this message was last written in the shared ring, if it was.
+    pub(super) fn ring_pos(&self) -> Option<u64> {
+        Some(self.ring_pos.load(Relaxed)).filter(|&pos| pos != NOT_IN_RING)
+    }
+
+    /// Remember where this message was written in the shared ring.
+    pub(super) fn set_ring_pos(&self, pos: u64) {
+        self.ring_pos.store(pos, Relaxed);
     }
 
     /// The wire shape. Builds the id and timestamps here, so call it after

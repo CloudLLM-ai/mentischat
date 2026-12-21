@@ -40,6 +40,15 @@ MENTISCHAT_OBSERVE=0 keeps it to names, ids and sizes. Plain logs carry these
 lines, without message text, only with MENTISCHAT_OBSERVE=1.
 MENTISCHAT_DIR overrides the data directory (default ~/.cloudllm/mentischat).
 
+Agents on this machine reach it faster through a Unix socket,
+mentischat-<port>.sock in the data directory, mode 0600 and only for processes
+of the daemon's own user; `mentischat client` uses it whenever it is there and
+TCP otherwise. MENTISCHAT_SOCKET sets another path, or 0 for no socket. Streams
+on the socket read pushed messages from a shared ring file, written once per
+message, of MENTISCHAT_RING_MB MiB (default 64; 0 for none). It lives in
+$XDG_RUNTIME_DIR when set (memory only), else beside the socket; with
+MENTISCHAT_PERSIST=0 and no XDG_RUNTIME_DIR there is no ring.
+
 Unread mail waits until it is read. Read mail is deleted MENTISCHAT_READ_TTL
 (default 24h) after it was read. Agents idle for MENTISCHAT_AGENT_TTL (default
 24h) leave the roster with the mail sent to them, and a name that leaves is
@@ -481,6 +490,10 @@ async fn run_daemon() -> ExitCode {
         },
         None => None,
     };
+    let local_server = match serve_local(&app, bound_addr.port(), &data_dir, persist) {
+        Ok(local) => local,
+        Err(code) => return code,
+    };
     #[cfg(feature = "e2e")]
     let gateway_server: GatewayServer = gateway.map(|(config, dir)| {
         mentischat::client::gateway::supervisor::serve(
@@ -630,6 +643,9 @@ async fn run_daemon() -> ExitCode {
         task.abort();
         let _ = task.await;
     }
+    if let Some(local) = local_server {
+        local.stop().await;
+    }
     running.store(false, Ordering::Relaxed);
     if let Some(view) = view {
         match view.join() {
@@ -749,6 +765,131 @@ async fn serve_remote(
             }
         }),
     })
+}
+
+/// The local socket's server task and the files it owns, removed on the way
+/// out.
+struct LocalServer {
+    task: tokio::task::JoinHandle<()>,
+    socket: PathBuf,
+    ring: Option<PathBuf>,
+}
+
+impl LocalServer {
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        mentischat::local::remove_socket(&self.socket);
+        if let Some(ring) = self.ring {
+            let _ = std::fs::remove_file(ring);
+        }
+    }
+}
+
+/// Serve `app` on the local Unix socket too (see `mentischat::local`), with
+/// the shared ring when there is a place for it: `$XDG_RUNTIME_DIR` (memory
+/// only), else the data folder when persistence is on. With persistence off
+/// and no runtime folder there is no ring, so no message body reaches the
+/// disk. A socket that cannot be bound is logged and skipped: agents still
+/// reach the daemon over TCP. Only a malformed `MENTISCHAT_RING_MB` stops
+/// the start.
+fn serve_local(
+    app: &axum::Router,
+    port: u16,
+    data_dir: &std::path::Path,
+    persist: bool,
+) -> Result<Option<LocalServer>, ExitCode> {
+    use mentischat::local::{self, LocalListener, LocalTransport};
+
+    local::check_settings(|var| std::env::var(var).ok()).map_err(|e| {
+        eprintln!("mentischat: {e}");
+        ExitCode::from(2)
+    })?;
+    let capacity = local::ring_capacity(|var| std::env::var(var).ok()).unwrap_or(None);
+    let env = |var: &str| match var {
+        // The daemon's own data folder, whatever HOME says.
+        "MENTISCHAT_DIR" => Some(data_dir.display().to_string()),
+        _ => std::env::var(var).ok(),
+    };
+    let Some(socket) = local::socket_path(env, port) else {
+        tracing::info!("local socket off ({}=0)", local::SOCKET_VAR);
+        return Ok(None);
+    };
+    let listener = match LocalListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::warn!(path = %socket.display(), error = %e, "local socket not served; local agents use TCP");
+            return Ok(None);
+        }
+    };
+    let ring_dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(runtime) => Some(PathBuf::from(runtime).join("mentischat")),
+        None if persist => Some(data_dir.to_path_buf()),
+        None => None,
+    };
+    let ring = match (capacity, ring_dir) {
+        (Some(capacity), Some(dir)) => open_ring(&dir.join(local::ring_file_name(port)), capacity),
+        (None, _) => None,
+        (Some(_), None) => {
+            tracing::info!(
+                "shared ring off: MENTISCHAT_PERSIST=0 and no XDG_RUNTIME_DIR to keep it in memory"
+            );
+            None
+        }
+    };
+    tracing::info!(
+        socket = %socket.display(),
+        ring = ring.as_ref().map(|r| r.path().display().to_string()).unwrap_or_else(|| "off".into()),
+        ring_mib = ring.as_ref().map_or(0, |r| r.capacity() >> 20),
+        "serving local agents on the Unix socket"
+    );
+    let ring_path = ring.as_ref().map(|r| r.path().to_path_buf());
+    let app = app
+        .clone()
+        .layer(axum::Extension(LocalTransport { ring }))
+        .into_make_service_with_connect_info::<SocketAddr>();
+    let task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener.into_serve(), app).await {
+            tracing::error!(error = %e, "local socket server stopped");
+        }
+    });
+    Ok(Some(LocalServer {
+        task,
+        socket,
+        ring: ring_path,
+    }))
+}
+
+/// Create the shared ring at `path`, in a folder only this user can open;
+/// `None` (logged) when it cannot be made.
+fn open_ring(path: &std::path::Path, capacity: u64) -> Option<Arc<mentischat::ring::RingWriter>> {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(dir) = path.parent() {
+        if !dir.exists() {
+            if let Err(e) = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+            {
+                tracing::warn!(dir = %dir.display(), error = %e, "shared ring off: cannot make its folder");
+                return None;
+            }
+        }
+    }
+    let generation = match mentischat::invite::random_id() {
+        Ok(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default()),
+        Err(e) => {
+            tracing::warn!(error = %e, "shared ring off: no random bytes for its generation");
+            return None;
+        }
+    };
+    match mentischat::ring::RingWriter::create(path, capacity, generation) {
+        Ok(ring) => Some(Arc::new(ring)),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "shared ring off: cannot create it");
+            None
+        }
+    }
 }
 
 /// Expire read mail and idle agents on the retention's interval until the

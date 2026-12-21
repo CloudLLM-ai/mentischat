@@ -1768,3 +1768,112 @@ fn the_operator_name_is_taken_before_the_first_request() {
         daemon.terminate();
     }
 }
+
+/// One request over the daemon's Unix socket, as a client would send it.
+fn http_over_socket(socket: &Path, path: &str) -> String {
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(socket).expect("connect to the socket");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+/// The daemon serves local agents on `mentischat-<port>.sock` in its data
+/// folder, with the shared ring beside it, both mode 0600, and removes both
+/// on a clean stop.
+#[test]
+fn test_the_local_socket_and_ring_live_in_the_data_folder_until_a_clean_stop() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = Running::start(command(dir.path()));
+    let port = daemon.addr.port();
+    let socket = dir.path().join(format!("mentischat-{port}.sock"));
+    let ring = dir.path().join(format!("mentischat-{port}.ring"));
+    let meta = std::fs::symlink_metadata(&socket).expect("the socket exists");
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let ring_meta = std::fs::metadata(&ring).expect("the ring exists");
+    assert_eq!(ring_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(ring_meta.len(), 4096 + (64 << 20), "64 MiB by default");
+
+    let reply = http_over_socket(&socket, "/health");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains(r#""ok":true"#), "{reply}");
+
+    let status = daemon.terminate();
+    assert_eq!(status.code(), Some(0));
+    assert!(!socket.exists(), "a clean stop removes the socket");
+    assert!(!ring.exists(), "a clean stop removes the ring");
+}
+
+/// `MENTISCHAT_SOCKET=0` serves no socket; `MENTISCHAT_RING_MB` sizes or
+/// turns off the ring and a bad value stops the start; with persistence off
+/// the ring goes to `XDG_RUNTIME_DIR` or nowhere, so no body reaches the disk.
+#[test]
+fn test_socket_and_ring_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let files = |port: u16| {
+        (
+            dir.path().join(format!("mentischat-{port}.sock")),
+            dir.path().join(format!("mentischat-{port}.ring")),
+        )
+    };
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_SOCKET", "0");
+    let daemon = Running::start(cmd);
+    let (socket, ring) = files(daemon.addr.port());
+    assert!(!socket.exists() && !ring.exists());
+    assert_eq!(daemon.terminate().code(), Some(0));
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_RING_MB", "0");
+    let daemon = Running::start(cmd);
+    let (socket, ring) = files(daemon.addr.port());
+    assert!(socket.exists() && !ring.exists());
+    assert_eq!(daemon.terminate().code(), Some(0));
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_RING_MB", "2");
+    let daemon = Running::start(cmd);
+    let (_, ring) = files(daemon.addr.port());
+    assert_eq!(std::fs::metadata(&ring).unwrap().len(), 4096 + (2 << 20));
+    assert_eq!(daemon.terminate().code(), Some(0));
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0");
+    let daemon = Running::start(cmd);
+    let (socket, ring) = files(daemon.addr.port());
+    assert!(
+        socket.exists() && !ring.exists(),
+        "persistence off and no runtime folder: no ring"
+    );
+    assert_eq!(daemon.terminate().code(), Some(0));
+
+    let runtime = tempfile::tempdir().expect("runtime dir");
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0")
+        .env("XDG_RUNTIME_DIR", runtime.path());
+    let daemon = Running::start(cmd);
+    let port = daemon.addr.port();
+    let in_memory = runtime
+        .path()
+        .join("mentischat")
+        .join(format!("mentischat-{port}.ring"));
+    assert!(in_memory.exists(), "the ring goes to the runtime folder");
+    assert!(!files(port).1.exists());
+    assert_eq!(daemon.terminate().code(), Some(0));
+    assert!(!in_memory.exists());
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_RING_MB", "lots");
+    let (code, stderr) = run_to_exit(cmd);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("MENTISCHAT_RING_MB"), "{stderr}");
+}

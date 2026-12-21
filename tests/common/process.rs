@@ -45,6 +45,10 @@ pub fn command(data_dir: &Path) -> Command {
         "MENTISCHAT_GATEWAY_ADDR",
         "MENTISCHAT_ACCESS_TEAM",
         "MENTISCHAT_ACCESS_AUD",
+        "MENTISCHAT_SOCKET",
+        "MENTISCHAT_RING_MB",
+        // The shared ring would go there, outside the test's folder.
+        "XDG_RUNTIME_DIR",
     ] {
         cmd.env_remove(var);
     }

@@ -27,6 +27,7 @@ use tokio::sync::futures::Notified;
 
 use super::clock::Clock;
 use super::lease;
+use super::log::Msg;
 use super::park::ParkGuard;
 use super::state::{Agent, AgentState, Key, Page, State, Take};
 use super::{Bus, MailErr, Message, SessionId, MAX_STREAM_BYTES, MAX_STREAM_IN_FLIGHT};
@@ -367,6 +368,29 @@ impl Bus {
     ///
     /// As [`stream_push`](Self::stream_push).
     pub fn stream_push_frame(&self, session: &StreamSession) -> Result<Option<PushFrame>, MailErr> {
+        self.stream_push_frame_via(session, None)
+    }
+
+    /// [`stream_push_frame`](Self::stream_push_frame) for a stream that reads
+    /// the shared `ring` (see [`crate::ring`]): each message is written to the
+    /// ring unless it is already there and intact, and the frame is
+    /// `{"refs":[[pos,len,id],...],"type":"messages_ref"}` instead of the
+    /// messages themselves. Should the ring refuse the batch (a message larger
+    /// than [`RingWriter::max_payload`](crate::ring::RingWriter::max_payload),
+    /// a failed write) the frame carries the messages inline as usual, so a
+    /// stream that reads the ring must still accept `messages` frames.
+    ///
+    /// Leasing, the in-flight window and acknowledgement are exactly those of
+    /// an inline push.
+    ///
+    /// # Errors
+    ///
+    /// As [`stream_push`](Self::stream_push).
+    pub fn stream_push_frame_via(
+        &self,
+        session: &StreamSession,
+        ring: Option<&crate::ring::RingWriter>,
+    ) -> Result<Option<PushFrame>, MailErr> {
         let state = self.open()?;
         let now = self.now_ms();
         let leased = state
@@ -382,19 +406,12 @@ impl Bus {
                 true,
                 now,
             );
-            let mut json = String::new();
-            if !batch.messages.is_empty() {
-                let size: usize = batch.messages.iter().map(|m| m.wire_len + 1).sum();
-                json.reserve(size + 40);
-                json.push_str("{\"messages\":[");
-                for (i, m) in batch.messages.iter().enumerate() {
-                    if i > 0 {
-                        json.push(',');
-                    }
-                    json.push_str(&m.wire_json());
-                }
-                json.push_str("],\"type\":\"messages\"}");
-            }
+            let json = if batch.messages.is_empty() {
+                String::new()
+            } else {
+                ring.and_then(|ring| ring_frame(ring, &batch.messages))
+                    .unwrap_or_else(|| inline_frame(&batch.messages))
+            };
             PushFrame {
                 json,
                 count: batch.messages.len(),
@@ -442,4 +459,78 @@ impl Bus {
             .read(&session.agent.name, &acked, self.now_ms());
         Ok(acked.len())
     }
+}
+
+/// `{"messages":[...],"type":"messages"}` from each message's cached JSON.
+fn inline_frame(messages: &[Arc<Msg>]) -> String {
+    let size: usize = messages.iter().map(|m| m.wire_len + 1).sum();
+    let mut json = String::with_capacity(size + 40);
+    json.push_str("{\"messages\":[");
+    for (i, m) in messages.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&m.wire_json());
+    }
+    json.push_str("],\"type\":\"messages\"}");
+    json
+}
+
+/// `{"refs":[[pos,len,id],...],"type":"messages_ref"}`, writing to `ring`
+/// the messages not already in it; `None` when the ring refuses them.
+fn ring_frame(ring: &crate::ring::RingWriter, messages: &[Arc<Msg>]) -> Option<String> {
+    use std::fmt::Write as _;
+    let wires: Vec<_> = messages.iter().map(|m| m.wire_json()).collect();
+    let mut refs: Vec<Option<crate::ring::RingRef>> = messages
+        .iter()
+        .zip(&wires)
+        .map(|(m, wire)| {
+            // Only unread JSON is shared between streams; a read message's
+            // differs by its read time, so it is written afresh.
+            let pos = m
+                .ring_pos()
+                .filter(|&pos| m.read_at_ms().is_none() && ring.is_live(pos))?;
+            Some(crate::ring::RingRef {
+                pos,
+                len: u32::try_from(wire.len()).ok()?,
+                id: m.id,
+            })
+        })
+        .collect();
+    let missing: Vec<(u64, &[u8])> = refs
+        .iter()
+        .zip(messages.iter().zip(&wires))
+        .filter(|(r, _)| r.is_none())
+        .map(|(_, (m, wire))| (m.id, wire.as_bytes()))
+        .collect();
+    if !missing.is_empty() {
+        let written = match ring.append(&missing) {
+            Ok(written) => written,
+            Err(e) => {
+                tracing::debug!(error = %e, "push sent inline: the shared ring refused it");
+                return None;
+            }
+        };
+        let mut written = written.into_iter();
+        for (slot, m) in refs.iter_mut().zip(messages) {
+            if slot.is_none() {
+                let r = written.next()?;
+                if m.read_at_ms().is_none() {
+                    m.set_ring_pos(r.pos);
+                }
+                *slot = Some(r);
+            }
+        }
+    }
+    let mut json = String::with_capacity(refs.len() * 40 + 40);
+    json.push_str("{\"refs\":[");
+    for (i, r) in refs.iter().enumerate() {
+        let r = (*r)?;
+        if i > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "[{},{},{}]", r.pos, r.len, r.id);
+    }
+    json.push_str("],\"type\":\"messages_ref\"}");
+    Some(json)
 }

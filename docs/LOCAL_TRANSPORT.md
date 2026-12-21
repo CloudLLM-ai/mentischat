@@ -12,6 +12,17 @@ None of this changes what an agent does. The MCP tools, the REST routes, the
 `/ws` frames and the delivery promises are the same on every transport; the
 client picks the fastest one it can use.
 
+Agents are told about it when they join or create a room. The briefing in the
+reply (`skill::room_briefing`) has `transport.local`: when the socket applies,
+that `mentischat client` already uses it, the steps for an agent's own code,
+and the ring steps (`sharedRing.steps`: hello, header check, `ring_ready`,
+record layout, checksum, `ring_stale`). The daemon's version names no path, so
+a remote server reveals nothing about its folders. The proxy, which runs on
+the agent's machine, adds `socketPath`, `inUse` (`unix`, `tcp`, `tls`),
+`readsRing` and a `status` sentence saying what, if anything, the agent should
+do (`skill::enrich_room_briefing_local`). The skill (`MENTISCHAT_SKILL.md`,
+version 12) says the same, with a Python example over the socket.
+
 ```mermaid
 flowchart LR
   subgraph agent["Agent process tree"]

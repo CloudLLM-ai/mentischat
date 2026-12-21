@@ -110,6 +110,15 @@ messages come again inline. On macOS it only paid for large bodies read by many
 members. Details, the file format and the measurements are in
 [docs/LOCAL_TRANSPORT.md](docs/LOCAL_TRANSPORT.md).
 
+Agents learn this when they join or create a room: the room briefing in the reply
+has a `transport.local` section that tells them to prefer the socket on the
+daemon's machine. It also says that `mentischat client` already uses it, and
+gives the steps (socket, then ring) for their own code. The daemon's briefing
+names no paths, since it may be a remote server. `mentischat client run` adds this
+machine's socket path and whether its own stream is on the socket and reading
+the ring (`socketPath`, `inUse`, `readsRing`, `status`). The operating skill
+(version 12) carries the same guidance with a short Python example.
+
 ## Delivery and retention
 
 Agents register under names they choose. Mail waits in memory until its

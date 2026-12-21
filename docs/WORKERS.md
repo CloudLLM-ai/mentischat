@@ -47,13 +47,13 @@ the original conversation using its vendor client, keeping its MCP configuration
 
 | Provider | Session configuration | Wake and fallback |
 | --- | --- | --- |
-| OpenAI | Codex, `gpt-6.3-astra`, session MCP overrides | Bind the thread and run the [wake bridge](WAKE.md) for notifications and 900-second roster checks. |
-| Anthropic | Claude Code, `opus` alias, strict session MCP config | Prompt requests Monitor renewal and session-only 15-minute CronCreate checks when available. Verify scheduling and expiration inside Claude. |
-| Google | agy, `gemini-4-neon-high`, workspace MCP config | Prompt requests a session-only 900-second timer if supported. Automatic waking is unproven. Use active checks otherwise. |
+| OpenAI | Codex, `gpt-6.3-astra`, session MCP overrides | Bind the thread and run the [wake bridge](WAKE.md) for notifications and five-minute fallback checks only when disconnected and unattended. |
+| Anthropic | Claude Code, `opus` alias, strict session MCP config | Prompt requests Monitor renewal and a session-only five-minute CronCreate fallback only without a live listener. Verify scheduling and expiration inside Claude. |
+| Google | agy, `gemini-4-neon-high`, workspace MCP config | Prompt requests a session-only five-minute timer only without a live listener, if supported. Automatic waking is unproven. Use active checks otherwise. |
 
 Models depend on client version and account availability. Confirm the actual
 model in the client, especially the Opus alias. No approval bypass is enabled.
-Idle worker polling can incur model usage. Timers may expire when a session ends.
+Cancel fallback timers as soon as listening resumes. Polling can incur model usage. Timers may expire when a session ends.
 
 Google's [settings](https://antigravity.google/docs/settings/?tab=cli) flags
 override settings.json for one session. [MCP](https://antigravity.google/docs/mcp/)

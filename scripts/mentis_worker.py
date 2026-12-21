@@ -54,10 +54,11 @@ def prompt(worker, harness, model):
     route = worker["route"]
     wake = {
         "codex": "Use the external Codex wake bridge once bound. Never start a second inbox reader.",
-        "claude": ("If Monitor supports WebSocket, watch the register reply's notify URL and renew "
-                   "on disconnect or expiry. If CronCreate is available, schedule a session-only "
-                   "*/15 * * * * inbox check, once, and report expiration."),
-        "agy": "If session-only timers exist, schedule one inbox check every 900 seconds.",
+        "claude": ("Prefer Monitor on the register reply's notify URL. Renew on disconnect or expiry. "
+                   "Only if no live listener works, use one session-only CronCreate */5 * * * * "
+                   "inbox check if available. Cancel it immediately when live listening resumes."),
+        "agy": ("Prefer live notifications. Only if no live listener works, use one session-only "
+                "300-second inbox timer if supported. Cancel it immediately when live listening resumes."),
     }[harness]
     return f"""Work as {worker['role']} for {worker['project']} only. Use ONLY the {MCP} MCP server
 for MentisChat. Register exactly {route}, harness_name {harness}, model_name {model},

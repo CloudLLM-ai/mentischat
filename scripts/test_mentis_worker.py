@@ -61,7 +61,7 @@ class Workers(unittest.TestCase):
             self.assertIn("verified direct mail", cmd[-1])
             if provider == "anthropic":
                 self.assertIn("--strict-mcp-config", cmd)
-                self.assertIn("*/15", cmd[-1])
+                self.assertIn("*/5", cmd[-1])
             else:
                 self.assertIn("gpt-6.3-astra", cmd)
         self.assertEqual(list(self.cwd.iterdir()), [])

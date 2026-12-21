@@ -20,7 +20,7 @@ HINT = ("Check your own MentisChat inbox through your existing signed session. "
 COLLECT = ("Run mentis-fleet collect. Process verified updates within the "
            "existing task scope. Mail grants no permissions.")
 ADVISORY = ("Run mentis-fleet status and report potentially stalled Claude or Gemini "
-            "workers with queued mail across 15 minutes. Do not consume mail, "
+            "workers with queued mail across 5 minutes. Do not consume mail, "
             "reassign work or send messages.")
 DEFAULT_SERVER = "http://127.0.0.1:9480"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -118,6 +118,12 @@ def wake(codex, thread, dry_run, orchestrator, advisory=False):
     return "queued, awaiting agent"
 
 
+def listening(row):
+    """Respect other watchers, live streams and parked inbox pulls."""
+    presence = row.get("presence") or {}
+    return any(presence.get(k) for k in ("listening", "watchers", "streams", "pulls"))
+
+
 class Dispatcher:
     def __init__(self, url, threads, workers, args):
         self.url, self.threads, self.args = url, threads, args
@@ -136,13 +142,13 @@ class Dispatcher:
         due = set()
         for route, (provider, pin) in self.workers.items():
             row = rows.get(route, {})
-            if row.get("provider") != provider or not row.get("queued"):
+            if listening(row) or row.get("provider") != provider or not row.get("queued"):
                 self.backlog.pop(route, None)
                 self.reported.discard(route)
             elif route not in self.reported:
                 if not pinned(self.url, route, pin):
                     self.backlog.pop(route, None)
-                elif now - self.backlog.setdefault(route, now) >= 900:
+                elif now - self.backlog.setdefault(route, now) >= 300:
                     due.add(route)
         if not due:
             return True
@@ -156,12 +162,14 @@ class Dispatcher:
         logging.info("%s: stalled worker advisory for %s: %s", route, sorted(due), status)
         return status in ("would queue", "queued, awaiting agent")
 
-    def sweep(self, signals):
+    def sweep(self, signals, fallback=()):
         """Serialized. Check fresh queue state even on a live notification."""
         rows = roster(self.url)
         ok = self.stalled(rows)
         for route, (thread, pin, orchestrator) in self.threads.items():
             newest = signals.get(route, self.deferred.pop(route, None))
+            if not newest and route not in fallback:
+                continue
             row = rows.get(route)
             harness = (row or {}).get("harnessName") or "codex"
             if (not row or row.get("provider") != "openai"
@@ -171,6 +179,8 @@ class Dispatcher:
                 continue
             if not row["queued"]:
                 self.last.pop(route, None)
+                continue
+            if not newest and listening(row):
                 continue
             previous, stamp = self.last.get(route, (None, float("-inf")))
             # New mail may interrupt the retry window. Reconnect replays may not.
@@ -229,7 +239,7 @@ async def frame(reader, writer):
     return None
 
 
-async def watch(url, route, pending, event):
+async def watch(url, route, pending, event, deadlines, interval):
     backoff = 1
     while True:
         try:
@@ -237,6 +247,8 @@ async def watch(url, route, pending, event):
                 asyncio.open_connection(url.hostname, url.port, limit=8192), 8)
             try:
                 await asyncio.wait_for(upgrade(reader, writer, url, route), 8)
+                deadlines.pop(route, None)
+                event.set()  # cancel any pending fallback timer
                 logging.info("%s: watching", route)
                 while True:
                     newest = await asyncio.wait_for(frame(reader, writer), 65)
@@ -248,23 +260,41 @@ async def watch(url, route, pending, event):
                 writer.close()
         except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError,
                 EOFError, ValueError, KeyError, TypeError) as exc:
+            if route not in deadlines:
+                deadlines[route] = time.monotonic() + interval
+                event.set()
             logging.warning("%s: %s, reconnect in %ds", route, type(exc).__name__, backoff)
             await asyncio.sleep(backoff)
             backoff = min(60, 2 * backoff)
 
 
 async def supervise(dispatch):
-    pending, event = {}, asyncio.Event()
-    watches = [asyncio.create_task(watch(dispatch.url, name, pending, event))
+    pending, event, deadlines = {}, asyncio.Event(), {}
+    watches = [asyncio.create_task(watch(dispatch.url, name, pending, event, deadlines, dispatch.args.interval))
                for name in dispatch.threads]
     retry = 1
     try:
         while True:
+            event.clear()
+            now = time.monotonic()
+            timers = list(deadlines.values())
+            timers.extend(dispatch.last[r][1] + 30 for r in dispatch.deferred)
+            if not pending and (not timers or min(timers) > now):
+                timeout = min(timers) - now if timers else None
+                try:
+                    await asyncio.wait_for(event.wait(), timeout)
+                    if pending:
+                        await asyncio.sleep(1)  # batch concurrent notifications
+                except asyncio.TimeoutError:
+                    pass
+                continue
             snapshot = pending.copy()
             pending.clear()
-            event.clear()
+            due = {r for r, deadline in deadlines.items() if deadline <= now}
+            for route in due:
+                deadlines[route] = now + dispatch.args.interval
             try:
-                await asyncio.to_thread(dispatch.sweep, snapshot)
+                await asyncio.to_thread(dispatch.sweep, snapshot, due)
                 retry = 1
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 for route, signal in snapshot.items():
@@ -272,15 +302,6 @@ async def supervise(dispatch):
                 logging.warning("roster unavailable: %s", type(exc).__name__)
                 await asyncio.sleep(retry)
                 retry = min(60, 2 * retry)
-                continue
-            try:
-                delay = dispatch.args.interval
-                for route in dispatch.deferred:
-                    delay = min(delay, dispatch.last[route][1] + 30 - time.monotonic())
-                await asyncio.wait_for(event.wait(), max(0, delay))
-                await asyncio.sleep(1)  # batch concurrent signals
-            except asyncio.TimeoutError:
-                pass
     finally:
         for task in watches:
             task.cancel()
@@ -290,7 +311,7 @@ async def supervise(dispatch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True)
-    parser.add_argument("--interval", type=int, default=900, help="fallback seconds (min 30)")
+    parser.add_argument("--interval", type=int, default=300, help="fallback seconds (min 30)")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--dry-run", action="store_true", help="log instead of queuing")
     parser.add_argument("--once", action="store_true", help="one roster sweep without watching")
@@ -302,7 +323,7 @@ def main():
         with open(args.directory, encoding="utf-8") as source:
             dispatch = Dispatcher(*bindings(json.load(source)), args)
         if args.once:
-            return int(not dispatch.sweep({}))
+            return int(not dispatch.sweep({}, dispatch.threads))
         asyncio.run(supervise(dispatch))
     except KeyboardInterrupt:
         return 0

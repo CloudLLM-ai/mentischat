@@ -19,7 +19,7 @@ PAGE = {"agents": [{"name": "ECHO", "provider": "openai", "queued": 1,
 
 class WakeTests(unittest.TestCase):
     def setUp(self):
-        args = argparse.Namespace(codex="codex", dry_run=False, interval=900)
+        args = argparse.Namespace(codex="codex", dry_run=False, interval=300)
         self.d = bridge.Dispatcher(*bridge.bindings({"agents": [AGENT]}), args)
 
     def test_reject_ambiguous_bindings(self):
@@ -52,9 +52,9 @@ class WakeTests(unittest.TestCase):
         fetch.side_effect = [PAGE, {"publicKey": None}, PAGE, {"publicKey": "cd" * 32},
                              {"agents": [dict(PAGE["agents"][0], queued=0)]}]
         with self.assertLogs(level="ERROR"):
-            self.assertFalse(self.d.sweep({}))
-            self.assertFalse(self.d.sweep({}))
-        self.assertTrue(self.d.sweep({}))
+            self.assertFalse(self.d.sweep({}, {"echo"}))
+            self.assertFalse(self.d.sweep({}, {"echo"}))
+        self.assertTrue(self.d.sweep({}, {"echo"}))
         wake.assert_not_called()
 
     @patch("mentis_wake.time.monotonic")
@@ -63,9 +63,9 @@ class WakeTests(unittest.TestCase):
     def test_replays_bursts_and_fallback(self, wake, fetch, now):
         fetch.side_effect = lambda url, path: PAGE if path == "/agents" else AGENT
         for seconds, signal, expected in [(0, "1", 1), (1, "2", 1), (31, None, 2),
-                                          (70, "2", 2), (900, None, 2), (932, None, 3)]:
+                                          (70, "2", 2), (330, None, 2), (331, None, 3)]:
             now.return_value = seconds
-            self.d.sweep({"echo": signal} if signal else {})
+            self.d.sweep({"echo": signal} if signal else {}, {"echo"})
             self.assertEqual(wake.call_count, expected)
 
 
@@ -83,7 +83,7 @@ class WakeTests(unittest.TestCase):
                      "/agents/anthropic/key": workers[0], "/agents/google/key": workers[1]}
         fetch.side_effect = lambda url, path: responses[path]
         run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
-        for stamp, expected in [(0, 0), (899, 0), (900, 1), (1800, 1)]:
+        for stamp, expected in [(0, 0), (299, 0), (300, 1), (600, 1)]:
             now.return_value = stamp
             self.assertTrue(d.sweep({}))
             self.assertEqual(run.call_count, expected)
@@ -108,7 +108,69 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
 
 
+    @patch("mentis_wake.wake")
+    @patch("mentis_wake.roster")
+    def test_no_fallback_for_live_clients(self, roster, wake):
+        for key in ("listening", "watchers", "streams", "pulls"):
+            roster.return_value = {"echo":dict(PAGE["agents"][0], presence={key:1})}
+            self.d.sweep({}, {"echo"})
+        roster.return_value = {"echo": PAGE["agents"][0]}
+        self.d.sweep({"another":"42"})
+        wake.assert_not_called()
+
+    @patch("mentis_wake.wake", return_value="queued, awaiting agent")
+    @patch("mentis_wake.pinned", return_value=True)
+    @patch("mentis_wake.roster")
+    def test_real_signal_still_wakes_listener(self, roster, pinned, wake):
+        roster.return_value = {"echo":dict(PAGE["agents"][0], presence={"listening":True})}
+        self.d.sweep({"echo":"42"})
+        wake.assert_called_once()
+
+
 class SocketTests(unittest.IsolatedAsyncioTestCase):
+    async def test_watch_cancels_fallback_on_reconnect(self):
+        url, _, _ = bridge.bindings({"agents": [AGENT]})
+        deadlines = {}
+        event = asyncio.Event()
+        gate = asyncio.Event()
+        async def backoff(seconds):
+            await gate.wait()
+        reader, writer = asyncio.StreamReader(), Mock()
+        with patch("mentis_wake.asyncio.open_connection",
+                   side_effect=[OSError(), (reader, writer)]) as connect, \
+                patch("mentis_wake.upgrade", return_value=None), \
+                patch("mentis_wake.asyncio.sleep", backoff), \
+                self.assertLogs(level="WARNING"):
+            task = asyncio.create_task(bridge.watch(url, "echo", {}, event, deadlines, 300))
+            try:
+                await asyncio.wait_for(event.wait(), 1)
+                self.assertAlmostEqual(deadlines["echo"] - bridge.time.monotonic(), 300, delta=1)
+                event.clear()
+                gate.set()
+                await asyncio.wait_for(event.wait(), 1)
+                self.assertNotIn("echo", deadlines)
+                self.assertEqual(connect.call_count, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_idle_supervisor_does_not_sweep(self):
+        ready = asyncio.Event()
+        async def live(url, name, pending, event, deadlines, interval):
+            event.set()
+            ready.set()
+            await asyncio.Event().wait()
+        dispatch = Mock(threads={"echo":None}, deferred={})
+        with patch("mentis_wake.watch", live):
+            task = asyncio.create_task(bridge.supervise(dispatch))
+            try:
+                await asyncio.wait_for(ready.wait(), 1)
+                await asyncio.sleep(0)
+                dispatch.sweep.assert_not_called()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_upgrade_and_ping(self):
         reader = asyncio.StreamReader()
         writer = Mock()

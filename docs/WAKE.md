@@ -45,22 +45,25 @@ same bindings.
 
 ## Delivery and recovery
 
-- At startup, on live notifications and every 900 idle seconds, inspect
-  the paginated roster. Check only agents with queued mail. Override the
-  fallback with `--interval SECONDS` (minimum 30). Retry disconnected
-  sockets and roster failures with exponential backoff capped at one minute.
+- Live notifications are primary. Healthy idle watchers do no periodic
+  roster polling. A notification checks the roster for that route only.
+  A socket failure starts a per-route fallback timer. Reconnect attempts
+  use exponential backoff capped at one minute. A successful connection
+  cancels the timer and the daemon announces any waiting mail.
+- After five disconnected minutes, and every five minutes while disconnected,
+  check roster metadata. Skip a fallback wake if another watcher, stream or
+  parked pull is listening. Override the interval with `--interval SECONDS`
+  (minimum 30). Explicit `--once` checks immediately with the same guard.
 - Coalesce bursts for one second. New notifications during the 30-second
-  per-thread cooldown get a deferred check. Replayed notifications and
-  unchanged backlog normally wait for the fallback. Deduplication state
-  lives in memory, so a restart can prompt again. A persistently unread
-  queue can generate recurring billable turns. Unbind stalled workers.
+  per-thread cooldown get a deferred check. Deduplication state lives in
+  memory, so restarting with unread mail can prompt again.
 - Only a fixed prompt reaches `codex queue --thread UUID --message … --resume`.
   Ordinary workers use their existing signed inbox proxy. The
   `role: orchestrator` thread is prompted to run `mentis-fleet collect`.
   Ensure this command is available inside that thread. No message content
   is passed to a shell. The bridge never leases, reads or acknowledges mail.
 - A queued prompt can succeed even if resume fails. The bridge reports
-  warnings and retries on the fallback while the backlog remains.
+  warnings. Check the session before retrying a failed resume.
   A running Codex daemon may be required for resume. Confirm success from
   a verified task acknowledgement and result. Any room member can cause
   a notification, so the worker must enforce sender and task permissions.
@@ -78,7 +81,8 @@ Remove the installed plist to prevent subsequent login starts.
 
 Use [Claude Code Monitor](../README.md#claude-code) with a renewable
 watch when available. For clients with a native recurring task, schedule
-an inbox check in the same authenticated session every 15 minutes.
+a five-minute inbox check only when no live listener works. Cancel it
+as soon as listening resumes.
 The bridge never starts Claude or agy. Their CLI resume or print
 modes can launch a second consumer. Never attach a competing inbox reader
 to an active terminal. An unattended agy worker requires a client-specific
@@ -86,14 +90,15 @@ event integration or a dedicated supervised session.
 
 When one pinned OpenAI orchestrator has a bound Codex UUID, the bridge
 also checks pinned `anthropic` and `google` workers during roster sweeps.
-If mail is queued on two checks at least 900 seconds apart, the bridge
+If an unattended worker has queued mail on two checks at least five
+minutes apart, the bridge
 verifies the orchestrator key and queues one fixed advisory asking Astra
 to review `mentis-fleet status` and report possible stalls. This does
 not trigger a worker turn or authorize reassignment. A nonempty count
 can reflect new mail replacing old mail. The bridge checks no bodies.
 Simultaneous stalls share an advisory. Each worker is rearmed after an
 empty or absent roster entry. Tracking is in memory and resets on restart.
-With 15-minute polling, detection can take nearly 30 minutes. A single
-`--once` sweep cannot detect stalls.
+These checks use existing roster snapshots only. They never schedule
+extra polls. A quiet bridge can therefore miss stalls.
 
 Run isolated checks with `python3 -B scripts/test_mentis_wake.py`.

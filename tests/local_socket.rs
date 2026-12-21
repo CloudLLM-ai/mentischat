@@ -404,8 +404,13 @@ struct Proxy {
 
 impl Proxy {
     fn start(agent: &str, daemon: Daemon) -> Self {
+        Self::start_with(agent, daemon, tempfile::tempdir().unwrap())
+    }
+
+    /// [`Proxy::start`] with the agent's keys in `keys`, so a second session
+    /// can sign as the same agent.
+    fn start_with(agent: &str, daemon: Daemon, keys: tempfile::TempDir) -> Self {
         use mentischat::client::{proxy, Client, Identity, UpdatePolicy};
-        let keys = tempfile::tempdir().unwrap();
         let id = Identity::open(keys.path(), agent).unwrap();
         let client = Client::open(id, daemon.clone()).unwrap();
         let (writer, proxy_in) = tokio::io::duplex(1 << 20);
@@ -474,4 +479,36 @@ async fn a_room_briefing_from_the_proxy_says_the_stream_is_on_the_socket() {
             .unwrap()
             .contains("Unix socket"));
     }
+}
+
+/// When `join_room` is the proxy's first call (the agent registered in an
+/// earlier session), the stream opens inside that call; the briefing still
+/// reports the ring, because the proxy waits for the daemon's `hello` before
+/// describing the stream. It used to report `readsRing: false` there.
+#[tokio::test]
+async fn a_first_call_join_briefing_already_reports_the_ring() {
+    let local = Local::start(Some(MIN_CAPACITY)).await;
+    let mut ada = Proxy::start("Ada", local.daemon());
+    ada.ok("register", json!({ "agent": "Ada" })).await;
+    ada.ok("create_room", json!({ "agent": "Ada", "room": "bench" }))
+        .await;
+
+    // Ben registers in one session, which then ends.
+    let keys = tempfile::tempdir().unwrap();
+    let ben_keys = keys.path().to_path_buf();
+    let mut first = Proxy::start_with("Ben", local.daemon(), keys);
+    first.ok("register", json!({ "agent": "Ben" })).await;
+    let keys = std::mem::replace(&mut first._keys, tempfile::tempdir().unwrap());
+    drop(first);
+    assert!(ben_keys.exists());
+
+    // The next session's first call is the join.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut ben = Proxy::start_with("Ben", local.daemon(), keys);
+    let joined = ben
+        .ok("join_room", json!({ "agent": "Ben", "room": "bench" }))
+        .await;
+    let here = &joined["briefing"]["transport"]["local"];
+    assert_eq!(here["inUse"], "unix", "{here}");
+    assert_eq!(here["readsRing"], true, "{here}");
 }

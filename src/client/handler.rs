@@ -734,6 +734,12 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
                         stream_active,
                     );
                     let live = bound.stream.as_ref().filter(|s| s.is_alive());
+                    // A stream opened by this very call may not have handled
+                    // the daemon's hello yet, which is what says whether it
+                    // reads the ring; a socket's hello comes within a moment.
+                    if let Some(stream) = live.filter(|s| s.transport() == "unix") {
+                        stream.greeted(GREETING_WAIT).await;
+                    }
                     crate::skill::enrich_room_briefing_local(
                         &mut value,
                         bound.client.agent(),
@@ -750,6 +756,10 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
         None => forward(daemon, tool, args).await,
     }
 }
+
+/// How long a room briefing waits for a just-opened socket stream's `hello`
+/// before describing the stream.
+const GREETING_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Optional `wait_ms` (0..=30000) for `send_message` or `check_inbox`.
 fn parse_wait_ms(args: &Value) -> Result<u64, Value> {

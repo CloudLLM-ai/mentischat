@@ -268,6 +268,9 @@ struct Link {
     ring: std::sync::OnceLock<crate::ring::RingReader>,
     /// Messages read from the shared ring rather than received inline.
     ring_reads: AtomicU64,
+    /// True once the daemon's first frame (its `hello`, when it sends one)
+    /// has been handled, or the stream closed; see [`ClientStream::greeted`].
+    greeted: watch::Sender<bool>,
 }
 
 impl Link {
@@ -282,6 +285,7 @@ impl Link {
         }
         self.alive.store(false, Ordering::Release);
         self.stop.send_replace(true);
+        self.greeted.send_replace(true);
         // Dropping the senders wakes each waiter with a closed error.
         self.inflight.lock().clear();
     }
@@ -410,6 +414,7 @@ impl ClientStream {
             transport,
             ring: std::sync::OnceLock::new(),
             ring_reads: AtomicU64::new(0),
+            greeted: watch::channel(false).0,
         });
 
         tokio::spawn(write_loop(
@@ -451,6 +456,20 @@ impl ClientStream {
     /// or `tls`.
     pub fn transport(&self) -> &'static str {
         self.link.transport
+    }
+
+    /// Wait, at most `within`, until the daemon's first frame on this stream
+    /// has been handled: its `hello`, which says whether acknowledgements get
+    /// receipts and offers the shared ring. Until then [`reads_ring`]
+    /// reads false even on a stream that is about to use the ring. True when
+    /// the frame came (or the stream closed) in time.
+    ///
+    /// [`reads_ring`]: Self::reads_ring
+    pub async fn greeted(&self, within: Duration) -> bool {
+        let mut seen = self.link.greeted.subscribe();
+        tokio::time::timeout(within, async move { seen.wait_for(|g| *g).await.is_ok() })
+            .await
+            .unwrap_or(false)
     }
 
     /// Whether pushed messages come from the shared ring file.
@@ -1199,9 +1218,9 @@ async fn read_loop(
         match frame {
             Some(Ok(WsMessage::Text(text))) => {
                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
-                    if let Err(reason) =
-                        route_frame(val, text.as_str().len(), &link, &incoming, &control)
-                    {
+                    let routed = route_frame(val, text.as_str().len(), &link, &incoming, &control);
+                    link.greeted.send_replace(true);
+                    if let Err(reason) = routed {
                         if reason == OVERLOADED_REASON {
                             tracing::warn!(
                                 "pushed mail exceeded the stream's queue bound; closing"

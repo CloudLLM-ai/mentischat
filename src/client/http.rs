@@ -1,8 +1,13 @@
 //! How the client reaches the daemon.
 //!
-//! On loopback, a minimal HTTP/1.1 client: one request per connection
-//! (`Connection: close`), JSON in and out, no TLS and no pool, since the
-//! daemon only listens there and checks `Host`.
+//! On this machine, a minimal HTTP/1.1 client: one request per connection
+//! (`Connection: close`), JSON in and out, no TLS and no pool. It goes over
+//! the daemon's local Unix socket when there is one (see [`crate::local`]),
+//! after checking that the daemon runs as this user, and over loopback TCP
+//! otherwise: an older daemon, the socket turned off with
+//! `MENTISCHAT_SOCKET=0`, or a path the operating system cannot take. The
+//! choice is made per request, so a daemon restarted with or without its
+//! socket is picked up at once.
 //!
 //! Against a server on another machine (`--server https://host`), HTTPS
 //! through `reqwest`, with each request signed as the agent that makes it (see
@@ -14,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixStream};
 
 use super::ClientError;
 use crate::signed::Keypair;
@@ -49,7 +54,7 @@ impl Endpoint {
     /// to a loopback host), or a CA file that cannot be read.
     pub fn daemon(&self) -> Result<Daemon, ClientError> {
         match self {
-            Self::Local(addr) => Ok(Daemon::new(*addr)),
+            Self::Local(addr) => Ok(Daemon::discover(*addr)),
             Self::Remote { url, ca_file } => Daemon::remote(url, ca_file.as_deref()),
         }
     }
@@ -61,6 +66,8 @@ impl Endpoint {
 pub struct Daemon {
     kind: Kind,
     signer: Option<Arc<Signer>>,
+    /// The local Unix socket to try before TCP; only for a local daemon.
+    socket: Option<Arc<Path>>,
 }
 
 #[derive(Clone)]
@@ -91,17 +98,94 @@ impl std::fmt::Debug for Daemon {
 }
 
 impl Daemon {
-    /// The daemon listening on loopback at `addr`.
+    /// The daemon listening on loopback at `addr`, reached over TCP only.
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             kind: Kind::Local(addr),
             signer: None,
+            socket: None,
         }
     }
 
-    /// The default daemon, [`crate::BIND_ADDR`].
+    /// The daemon at `addr`, reached over its local Unix socket where the
+    /// environment says it is ([`crate::local::socket_path`] for `addr`'s
+    /// port) and over TCP when it is not there. An `addr` that is not
+    /// loopback, `MENTISCHAT_SOCKET=0`, or a path too long for a socket gets
+    /// TCP only.
+    ///
+    /// ```
+    /// use mentischat::client::http::Daemon;
+    ///
+    /// let addr = "127.0.0.1:9480".parse().unwrap();
+    /// let daemon = Daemon::new(addr).with_socket("/tmp/mentischat-9480.sock");
+    /// assert_eq!(
+    ///     daemon.socket_path(),
+    ///     Some(std::path::Path::new("/tmp/mentischat-9480.sock"))
+    /// );
+    /// assert_eq!(Daemon::new(addr).socket_path(), None);
+    /// ```
+    pub fn discover(addr: SocketAddr) -> Self {
+        let daemon = Self::new(addr);
+        if !addr.ip().is_loopback() {
+            return daemon;
+        }
+        match crate::local::socket_path(|var| std::env::var(var).ok(), addr.port()) {
+            Some(path) if crate::local::fits(&path) => daemon.with_socket(path),
+            _ => daemon,
+        }
+    }
+
+    /// The same local daemon, trying the Unix socket at `path` before TCP.
+    /// A remote daemon is returned unchanged.
+    pub fn with_socket(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        if matches!(self.kind, Kind::Local(_)) {
+            self.socket = Some(Arc::from(path.into().into_boxed_path()));
+        }
+        self
+    }
+
+    /// The local socket this daemon is tried at first, if any.
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket.as_deref()
+    }
+
+    /// The default daemon, [`crate::BIND_ADDR`], found as
+    /// [`discover`](Self::discover) finds it.
     pub fn local() -> Self {
-        Self::new(crate::BIND_ADDR)
+        Self::discover(crate::BIND_ADDR)
+    }
+
+    /// A connection to the local socket, when there is one and its daemon
+    /// runs as this user; `None` means "use TCP". A socket answered by
+    /// another user's process is logged once and skipped.
+    pub(crate) async fn local_socket(&self) -> Option<UnixStream> {
+        let path = self.socket.as_deref()?;
+        match crate::local::connect(path).await {
+            Ok(stream) => Some(stream),
+            Err(e) if crate::local::means_absent(&e) => None,
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(path = %path.display(), error = %e, "not using the local socket; falling back to TCP");
+                }
+                None
+            }
+        }
+    }
+
+    /// How a request reaches this daemon right now: `unix:<path>` when its
+    /// local socket answers, else `tcp:<addr>`, or the `https://` URL of a
+    /// remote server. It connects to find out, so it reflects the daemon as
+    /// it is now.
+    pub async fn transport(&self) -> String {
+        match &self.kind {
+            Kind::Local(addr) => match (self.local_socket().await, self.socket.as_deref()) {
+                (Some(_), Some(path)) => format!("unix:{}", path.display()),
+                _ => format!("tcp:{addr}"),
+            },
+            Kind::Remote(r) => r.base.clone(),
+        }
     }
 
     /// A server at `url` (`https://host[:port]`), trusting `ca_file` besides
@@ -151,6 +235,7 @@ impl Daemon {
                 http,
             })),
             signer: None,
+            socket: None,
         })
     }
 
@@ -304,7 +389,18 @@ impl Daemon {
     ) -> Result<(u16, Value), ClientError> {
         let payload = body.map(Value::to_string).unwrap_or_default();
         match &self.kind {
-            Kind::Local(addr) => exchange_local(*addr, method, path, &payload).await,
+            Kind::Local(addr) => {
+                let request = local_request(*addr, method, path, &payload);
+                match self.local_socket().await {
+                    Some(stream) => exchange_on(stream, &request).await,
+                    None => {
+                        let tcp = TcpStream::connect(*addr)
+                            .await
+                            .map_err(|e| ClientError::Transport(e.to_string()))?;
+                        exchange_on(tcp, &request).await
+                    }
+                }
+            }
             Kind::Remote(remote) => {
                 self.exchange_remote(remote, method, path, payload.into_bytes())
                     .await
@@ -376,18 +472,22 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-async fn exchange_local(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    payload: &str,
-) -> Result<(u16, Value), ClientError> {
-    let io = |e: std::io::Error| ClientError::Transport(e.to_string());
-    let request = format!(
+/// One HTTP/1.1 request to the local daemon. The `Host` is the loopback
+/// address on either transport, which is what the daemon checks.
+fn local_request(addr: SocketAddr, method: &str, path: &str, payload: &str) -> String {
+    format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
-    );
-    let mut stream = TcpStream::connect(addr).await.map_err(io)?;
+    )
+}
+
+/// Send `request` on `stream` and read the whole reply (the daemon closes
+/// the connection after it).
+async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: &str,
+) -> Result<(u16, Value), ClientError> {
+    let io = |e: std::io::Error| ClientError::Transport(e.to_string());
     stream.write_all(request.as_bytes()).await.map_err(io)?;
     let mut raw = Vec::new();
     stream

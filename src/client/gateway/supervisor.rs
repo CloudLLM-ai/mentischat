@@ -183,7 +183,8 @@ impl Supervisor {
 }
 
 /// Supervise the gateway `config` describes: its key folder is `client_dir`
-/// and it reaches the daemon on `daemon`.
+/// and it reaches the daemon on `daemon`, over its local socket when it has
+/// one (see [`Daemon::discover`]).
 pub fn serve(
     link: Arc<GatewayLink>,
     client_dir: PathBuf,
@@ -193,7 +194,13 @@ pub fn serve(
     supervise(link, move || {
         let (dir, config) = (client_dir.clone(), config.clone());
         async move {
-            let bound = bind(&dir, Daemon::new(daemon), UpdatePolicy::default(), config).await?;
+            let bound = bind(
+                &dir,
+                Daemon::discover(daemon),
+                UpdatePolicy::default(),
+                config,
+            )
+            .await?;
             let addr = bound.addr()?;
             let scope = bound.scope();
             let (stop, stopped) = oneshot::channel();

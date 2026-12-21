@@ -31,11 +31,27 @@ struct Client {
 }
 
 impl Client {
-    fn start(command: &str, keys: &Path, addr: SocketAddr) -> Self {
-        let mut child = Command::new(BIN)
-            .args(["client", command, "--agent", "Orion"])
+    /// `mentischat client <command>` for the daemon at `addr` whose data
+    /// folder is `data`, so it finds the daemon's local socket there.
+    fn start(command: &str, keys: &Path, addr: SocketAddr, data: &Path) -> Self {
+        Self::start_with(command, keys, addr, data, |_| {})
+    }
+
+    fn start_with(
+        command: &str,
+        keys: &Path,
+        addr: SocketAddr,
+        data: &Path,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["client", command, "--agent", "Orion"])
             .args(["--addr", &addr.to_string()])
             .env("MENTISCHAT_CLIENT_DIR", keys)
+            .env("MENTISCHAT_DIR", data)
+            .env_remove("MENTISCHAT_SOCKET");
+        configure(&mut cmd);
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -121,11 +137,11 @@ fn a_replaced_stream_exits_while_its_stdin_is_open() {
     let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let daemon = daemon(dir.path());
 
-    let mut first = Client::start("stream", keys.path(), daemon.addr);
+    let mut first = Client::start("stream", keys.path(), daemon.addr, dir.path());
     first.expect("ready line", |l| l["type"] == "ready");
     // Within the cooldown the second would be refused, not take over.
     std::thread::sleep(Duration::from_millis(TAKEOVER_COOLDOWN_MS + 500));
-    let second = Client::start("stream", keys.path(), daemon.addr);
+    let second = Client::start("stream", keys.path(), daemon.addr, dir.path());
     second.expect("ready line", |l| l["type"] == "ready");
 
     first.expect("closed line", |l| l["type"] == "closed");
@@ -141,7 +157,7 @@ fn a_replaced_stream_exits_while_its_stdin_is_open() {
 fn a_stream_answers_commands_and_ends_with_its_stdin() {
     let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let daemon = daemon(dir.path());
-    let mut stream = Client::start("stream", keys.path(), daemon.addr);
+    let mut stream = Client::start("stream", keys.path(), daemon.addr, dir.path());
     stream.expect("ready line", |l| l["type"] == "ready");
 
     // Longer than one read of the pipe, so it arrives in pieces.
@@ -160,7 +176,7 @@ fn a_stream_answers_commands_and_ends_with_its_stdin() {
 async fn a_notify_watcher_wakes_the_harness_beside_a_running_proxy() {
     let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let daemon = daemon(dir.path());
-    let mut proxy = Client::start("run", keys.path(), daemon.addr);
+    let mut proxy = Client::start("run", keys.path(), daemon.addr, dir.path());
     let call = |id: u64, tool: &str, args: Value| {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                "params": {"name": tool, "arguments": args}})
@@ -201,4 +217,28 @@ async fn a_notify_watcher_wakes_the_harness_beside_a_running_proxy() {
         let reply = proxy.expect("check_inbox reply", |l| l["id"] == id);
         assert!(reply.to_string().contains(&body), "{reply}");
     }
+}
+
+/// `client stream` reaches a local daemon over its Unix socket, found in the
+/// data folder, and says so in its ready line; with `MENTISCHAT_SOCKET=0` it
+/// uses TCP.
+#[test]
+fn a_stream_prefers_the_local_socket_and_can_be_told_to_use_tcp() {
+    let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let daemon = daemon(dir.path());
+    let stream = Client::start("stream", keys.path(), daemon.addr, dir.path());
+    let ready = stream.expect("ready line", |l| l["type"] == "ready");
+    assert_eq!(ready["transport"], "unix", "{ready}");
+    vega_sends(daemon.addr, "over the socket");
+    stream.expect("message", |l| l["body"] == "over the socket");
+    drop(stream);
+
+    std::thread::sleep(Duration::from_millis(TAKEOVER_COOLDOWN_MS + 500));
+    let tcp = Client::start_with("stream", keys.path(), daemon.addr, dir.path(), |cmd| {
+        cmd.env("MENTISCHAT_SOCKET", "0");
+    });
+    let ready = tcp.expect("ready line", |l| l["type"] == "ready");
+    assert_eq!(ready["transport"], "tcp", "{ready}");
+    vega_sends(daemon.addr, "over tcp");
+    tcp.expect("message", |l| l["body"] == "over tcp");
 }

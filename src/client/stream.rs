@@ -6,6 +6,15 @@
 //!   zero polling overhead), and
 //! - [`super::proxy`], backing `mentischat client run` with a live `/ws`
 //!   connection so sends and receives stay on one low-latency socket.
+//!
+//! Against a daemon on this machine the stream goes over its local Unix
+//! socket when there is one (see [`crate::local`]), and then asks for the
+//! shared ring (see [`crate::ring`]): pushed messages arrive as references
+//! that the reader task reads straight from the ring file. A record that
+//! cannot be read (the ring went round before it was read) ends the stream
+//! with `ring_stale`, unacknowledged, and the streams opened in the next
+//! [`RING_RETRY_AFTER`] do not ask for the ring, so the daemon sends those
+//! messages again inline.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -18,7 +27,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
@@ -40,6 +49,34 @@ const ACK_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const LEGACY_ACK_BURST: u32 = 16;
 /// The capabilities this client asks the daemon to announce (`/ws?caps=`).
 const WANTED_CAPS: &str = crate::ws::CAP_ACK_RECEIPTS;
+/// [`WANTED_CAPS`] and the shared ring, for a stream to a local daemon.
+const WANTED_CAPS_WITH_RING: &str = "ack_receipts,shared_ring";
+/// How long after a ring record could not be read new streams take their
+/// messages inline instead.
+pub const RING_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The close reason of a stream that could not read a shared ring record.
+pub const RING_STALE_REASON: &str = "ring_stale";
+
+/// When (ms since the Unix epoch) streams may ask for the shared ring again
+/// after one could not read it; 0 when they may now.
+static RING_RETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The capabilities a stream to `daemon` asks for: the shared ring too for a
+/// local daemon, unless a ring record was unreadable in the last
+/// [`RING_RETRY_AFTER`].
+fn wanted_caps(daemon: &Daemon) -> &'static str {
+    if daemon.socket_path().is_some() && now_ms() >= RING_RETRY_AT_MS.load(Ordering::Relaxed) {
+        WANTED_CAPS_WITH_RING
+    } else {
+        WANTED_CAPS
+    }
+}
 
 /// What a stream has learned about ack receipts: nothing yet (an older
 /// daemon never says), or what the daemon's `hello` announced.
@@ -74,10 +111,23 @@ const SYSTEM_CA_PATHS: &[&str] = &[
 /// agent replaces this one (see `ws::stop_reason`).
 const REPLACED_CLOSE_CODE: u16 = 4000;
 
-/// Either a plain TCP socket (`ws://`) or a TLS-wrapped socket (`wss://`).
+/// A plain TCP socket (`ws://`), a TLS-wrapped one (`wss://`), or the local
+/// daemon's Unix socket.
 pub(crate) enum Transport {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Unix(UnixStream),
+}
+
+impl Transport {
+    /// `unix`, `tcp` or `tls`.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Plain(_) => "tcp",
+            Self::Tls(_) => "tls",
+            Self::Unix(_) => "unix",
+        }
+    }
 }
 
 impl AsyncRead for Transport {
@@ -89,6 +139,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -102,6 +153,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -109,6 +161,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -116,6 +169,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -208,6 +262,12 @@ struct Link {
     out_bytes: Arc<Semaphore>,
     stop: watch::Sender<bool>,
     close_reason: parking_lot::Mutex<Option<String>>,
+    /// `unix`, `tcp` or `tls`: what the socket runs over.
+    transport: &'static str,
+    /// The shared ring, once the daemon offered it and it opened.
+    ring: std::sync::OnceLock<crate::ring::RingReader>,
+    /// Messages read from the shared ring rather than received inline.
+    ring_reads: AtomicU64,
 }
 
 impl Link {
@@ -323,12 +383,13 @@ impl ClientStream {
         agent: &str,
         session: Option<&str>,
     ) -> Result<Self, ClientError> {
-        let url_str = daemon.socket_url_with("/ws", agent, session, Some(WANTED_CAPS))?;
+        let url_str = daemon.socket_url_with("/ws", agent, session, Some(wanted_caps(daemon)))?;
         let ws = dial(daemon, url_str).await?;
         Ok(Self::from_socket(ws, agent))
     }
 
     fn from_socket(ws: WebSocketStream<Transport>, agent: &str) -> Self {
+        let transport = ws.get_ref().kind();
         let (sink, reader) = ws.split();
         let (data_tx, data_rx) = mpsc::channel(MAX_OUTBOUND_FRAMES);
         let (control_tx, control_rx) = mpsc::channel(CONTROL_LANE);
@@ -346,6 +407,9 @@ impl ClientStream {
             out_bytes: Arc::new(Semaphore::new(MAX_OUTBOUND_BYTES)),
             stop,
             close_reason: parking_lot::Mutex::new(None),
+            transport,
+            ring: std::sync::OnceLock::new(),
+            ring_reads: AtomicU64::new(0),
         });
 
         tokio::spawn(write_loop(
@@ -381,6 +445,22 @@ impl ClientStream {
     /// same agent took its place: another session is using the name.
     pub fn was_replaced(&self) -> bool {
         self.link.replaced.load(Ordering::Acquire)
+    }
+
+    /// What the stream runs over: `unix` (the local daemon's socket), `tcp`
+    /// or `tls`.
+    pub fn transport(&self) -> &'static str {
+        self.link.transport
+    }
+
+    /// Whether pushed messages come from the shared ring file.
+    pub fn reads_ring(&self) -> bool {
+        self.link.ring.get().is_some()
+    }
+
+    /// How many pushed messages were read from the shared ring so far.
+    pub fn ring_reads(&self) -> u64 {
+        self.link.ring_reads.load(Ordering::Relaxed)
     }
 
     /// True while the underlying WebSocket task is still connected.
@@ -826,6 +906,15 @@ pub(crate) async fn dial(
         .ok_or_else(|| ClientError::Transport("ws url has no host".into()))?
         .to_string();
     let is_tls = parsed.scheme() == "wss";
+    if !is_tls {
+        if let Some(unix) = daemon.local_socket().await {
+            let (ws, _) =
+                tokio_tungstenite::client_async_with_config(url_str, Transport::Unix(unix), None)
+                    .await
+                    .map_err(ws_handshake_error)?;
+            return Ok(ws);
+        }
+    }
     let port = parsed.port().unwrap_or(if is_tls { 443 } else { 80 });
     let dial_host = host.trim_start_matches('[').trim_end_matches(']');
     let tcp = TcpStream::connect((dial_host, port))
@@ -924,10 +1013,42 @@ fn closed_error() -> ClientError {
 /// Returns false when the stream must close because a pushed event does not
 /// fit the queue bounds: dropping it would lose mail without a trace, so the
 /// stream ends and the daemon takes back what was never acknowledged.
-fn route_frame(val: Value, size: usize, link: &Link, incoming: &mpsc::Sender<Queued>) -> bool {
+/// Returns the reason to close with when the stream must end: a pushed event
+/// that does not fit the queue bounds (dropping it would lose mail without a
+/// trace, so the stream ends and the daemon takes back what was never
+/// acknowledged), or a shared ring record that cannot be read.
+fn route_frame(
+    val: Value,
+    size: usize,
+    link: &Link,
+    incoming: &mpsc::Sender<Queued>,
+    control: &mpsc::Sender<WsMessage>,
+) -> Result<(), &'static str> {
+    let fits = |admitted: bool| {
+        if admitted {
+            Ok(())
+        } else {
+            Err(OVERLOADED_REASON)
+        }
+    };
     match val.get("type").and_then(Value::as_str) {
         // A malformed `hello` is ignored: the daemon's abilities stay unknown.
         Some("hello") => {
+            if link.transport == "unix" {
+                if let Some(info) = val.get("ring") {
+                    match open_ring(info) {
+                        Ok((reader, generation)) => {
+                            if link.ring.set(reader).is_ok() {
+                                let ready = json!({"type": "ring_ready", "generation": generation.to_string()});
+                                let _ = control.try_send(WsMessage::Text(ready.to_string().into()));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "shared ring not used; messages come inline")
+                        }
+                    }
+                }
+            }
             match crate::ws::ack_receipts_in(&val) {
                 Some(crate::ws::AckReceipts::Supported) => {
                     link.ack_caps.store(CAPS_ACK_RECEIPTS, Ordering::Release)
@@ -937,26 +1058,55 @@ fn route_frame(val: Value, size: usize, link: &Link, incoming: &mpsc::Sender<Que
                 }
                 None => {}
             }
-            true
+            Ok(())
         }
         Some("messages") => {
             let Some(arr) = val.get("messages").and_then(Value::as_array) else {
-                return true;
+                return Ok(());
             };
             if arr.is_empty() {
-                return true;
+                return Ok(());
             }
-            admit(
+            fits(admit(
                 link,
                 incoming,
                 StreamEvent::Messages(arr.clone()),
                 arr.len(),
                 size,
-            )
+            ))
+        }
+        Some("messages_ref") => {
+            let Some(refs) = val.get("refs").and_then(Value::as_array) else {
+                return Ok(());
+            };
+            if refs.is_empty() {
+                return Ok(());
+            }
+            let Some((messages, bytes)) = link.ring.get().and_then(|ring| read_refs(ring, refs))
+            else {
+                RING_RETRY_AT_MS.store(
+                    now_ms() + RING_RETRY_AFTER.as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+                tracing::warn!(
+                    "a shared ring record could not be read; reconnecting without the ring"
+                );
+                return Err(RING_STALE_REASON);
+            };
+            link.ring_reads
+                .fetch_add(messages.len() as u64, Ordering::Relaxed);
+            let count = messages.len();
+            fits(admit(
+                link,
+                incoming,
+                StreamEvent::Messages(messages),
+                count,
+                bytes,
+            ))
         }
         Some("skipped") => match val.get("count").and_then(Value::as_u64) {
-            Some(n) if n > 0 => admit(link, incoming, StreamEvent::Skipped(n), 0, 0),
-            _ => true,
+            Some(n) if n > 0 => fits(admit(link, incoming, StreamEvent::Skipped(n), 0, 0)),
+            _ => Ok(()),
         },
         Some("receipt") | Some("error") | Some("batch") | Some("signed_ops") | Some("acked") => {
             if let Some(id) = val.get("ref").and_then(Value::as_u64) {
@@ -965,10 +1115,46 @@ fn route_frame(val: Value, size: usize, link: &Link, incoming: &mpsc::Sender<Que
                     let _ = tx.send(val);
                 }
             }
-            true
+            Ok(())
         }
-        _ => true,
+        _ => Ok(()),
     }
+}
+
+/// Open the shared ring a `hello` announced (`{"path","generation"}`),
+/// requiring it to be this user's file.
+fn open_ring(info: &Value) -> Result<(crate::ring::RingReader, u64), String> {
+    let path = info
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("the hello's ring has no path")?;
+    let generation = info
+        .get("generation")
+        .and_then(|g| g.as_str()?.parse::<u64>().ok())
+        .ok_or("the hello's ring has no generation")?;
+    let me = crate::local::own_uid().map_err(|e| e.to_string())?;
+    crate::ring::RingReader::open(Path::new(path), generation, Some(me))
+        .map(|reader| (reader, generation))
+        .map_err(|e| e.to_string())
+}
+
+/// The messages `refs` point at in `ring`, oldest first, and their total
+/// size; `None` when any reference is malformed or its record cannot be read
+/// or is not the message it names, in which case none of them is delivered.
+fn read_refs(ring: &crate::ring::RingReader, refs: &[Value]) -> Option<(Vec<Value>, usize)> {
+    let mut messages = Vec::with_capacity(refs.len());
+    let mut bytes = 0;
+    for raw in refs {
+        let r = crate::ring::RingRef::from_json(raw)?;
+        let payload = ring.read(&r).ok()?;
+        bytes += payload.len();
+        let message: Value = serde_json::from_slice(&payload).ok()?;
+        if msg_id(&message) != Some(r.id) {
+            return None;
+        }
+        messages.push(message);
+    }
+    Some((messages, bytes))
 }
 
 /// Charge `event` against the queue bounds and queue it; false when it does
@@ -1013,9 +1199,15 @@ async fn read_loop(
         match frame {
             Some(Ok(WsMessage::Text(text))) => {
                 if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
-                    if !route_frame(val, text.as_str().len(), &link, &incoming) {
-                        tracing::warn!("pushed mail exceeded the stream's queue bound; closing");
-                        close_reason = Some(OVERLOADED_REASON.to_string());
+                    if let Err(reason) =
+                        route_frame(val, text.as_str().len(), &link, &incoming, &control)
+                    {
+                        if reason == OVERLOADED_REASON {
+                            tracing::warn!(
+                                "pushed mail exceeded the stream's queue bound; closing"
+                            );
+                        }
+                        close_reason = Some(reason.to_string());
                         break;
                     }
                 }
@@ -1421,6 +1613,7 @@ pub async fn run_stdio(
             "type": "ready",
             "agent": client.agent(),
             "server": daemon.base_url(),
+            "transport": stream.transport(),
         }),
     )
     .await?;

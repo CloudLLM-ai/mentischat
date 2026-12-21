@@ -43,10 +43,10 @@ MENTISCHAT_DIR overrides the data directory (default ~/.cloudllm/mentischat).
 Agents on this machine reach it faster through a Unix socket,
 mentischat-<port>.sock in the data directory, mode 0600 and only for processes
 of the daemon's own user; `mentischat client` uses it whenever it is there and
-TCP otherwise. MENTISCHAT_SOCKET sets another path, or 0 for no socket. Streams
-on the socket read pushed messages from a shared ring file, written once per
-message, of MENTISCHAT_RING_MB MiB (default 64; 0 for none). It lives in
-$XDG_RUNTIME_DIR when set (memory only), else beside the socket; with
+TCP otherwise. MENTISCHAT_SOCKET sets another path, or 0 for no socket.
+MENTISCHAT_RING_MB=N (off by default) also lets streams on the socket read
+pushed messages from a shared ring file of N MiB, written once per message. It
+lives in $XDG_RUNTIME_DIR when set (memory only), else beside the socket; with
 MENTISCHAT_PERSIST=0 and no XDG_RUNTIME_DIR there is no ring.
 
 Unread mail waits until it is read. Read mail is deleted MENTISCHAT_READ_TTL

@@ -38,7 +38,7 @@
 //! | 0 | 4 | record magic `MCR1` |
 //! | 4 | 4 | payload length |
 //! | 8 | 8 | message id |
-//! | 16 | 8 | FNV-1a 64 checksum of length, id and payload |
+//! | 16 | 8 | checksum of length, id and payload (see [`checksum`]) |
 //!
 //! A record never wraps: one that would run past the end of the data area
 //! starts again at its beginning, and the bytes it skipped are never read. A
@@ -93,9 +93,6 @@ pub const MIN_CAPACITY: u64 = 64 * 1024;
 
 /// The largest data area [`RingWriter::create`] accepts: 4 GiB.
 pub const MAX_CAPACITY: u64 = 4 << 30;
-
-/// The data area a daemon makes unless told otherwise: 64 MiB.
-pub const DEFAULT_CAPACITY: u64 = 64 << 20;
 
 const FILE_MAGIC: &[u8; 8] = b"MCRING01";
 const RECORD_MAGIC: &[u8; 4] = b"MCR1";
@@ -210,22 +207,33 @@ const fn record_size(len: u64) -> u64 {
     (RECORD_HEADER_LEN + len + 7) & !7
 }
 
-/// FNV-1a 64 over the length, the id and the payload. It catches a record
-/// that was overwritten or torn, not a deliberate forgery: the file is the
-/// daemon's, mode 0600 in a 0700 folder, and messages carry their own
-/// signatures.
-fn checksum(len: u32, id: u64, payload: &[u8]) -> u64 {
+/// The record checksum: FNV-1a 64 steps over 8-byte little-endian words of
+/// the length, the id and the payload (its last word padded with zeros), so
+/// a 32 KiB record costs about 4,000 multiplications rather than 32,000. It
+/// catches a record that was overwritten or torn, not a deliberate forgery:
+/// the file is the daemon's, mode 0600 in a 0700 folder, and messages carry
+/// their own signatures.
+///
+/// ```
+/// use mentischat::ring::checksum;
+///
+/// assert_ne!(checksum(3, 1, b"abc"), checksum(3, 2, b"abc"));
+/// assert_ne!(checksum(3, 1, b"abc"), checksum(3, 1, b"abd"));
+/// assert_ne!(checksum(8, 1, b"12345678"), checksum(8, 1, b"12345679"));
+/// ```
+pub fn checksum(len: u32, id: u64, payload: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = OFFSET;
-    for byte in len
-        .to_le_bytes()
-        .iter()
-        .chain(id.to_le_bytes().iter())
-        .chain(payload)
-    {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
+    let step = |hash: u64, word: u64| (hash ^ word).wrapping_mul(PRIME);
+    let mut hash = step(step(OFFSET, u64::from(len)), id);
+    let (words, rest) = payload.as_chunks::<8>();
+    for word in words {
+        hash = step(hash, u64::from_le_bytes(*word));
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        hash = step(hash, u64::from_le_bytes(last));
     }
     hash
 }

@@ -29,8 +29,8 @@
 //! [`SOCKET_VAR`] (`MENTISCHAT_SOCKET`) is read by the daemon and by the
 //! client alike: unset or empty means the default path, `0` or `off` turns the
 //! socket off, and anything else is the path to use. [`RING_VAR`]
-//! (`MENTISCHAT_RING_MB`) sizes the daemon's shared ring in MiB; `0` turns it
-//! off.
+//! (`MENTISCHAT_RING_MB`) turns on the daemon's shared ring, sized in MiB; it
+//! is off by default (see [`DEFAULT_RING_MB`] for why).
 //!
 //! # Example
 //!
@@ -64,12 +64,17 @@ use crate::ring::RingWriter;
 /// `0` or `off` for no socket, else a path.
 pub const SOCKET_VAR: &str = "MENTISCHAT_SOCKET";
 
-/// The daemon's shared ring size in MiB (default
-/// [`DEFAULT_RING_MB`]); `0` turns the ring off.
+/// The daemon's shared ring size in MiB (default [`DEFAULT_RING_MB`], off);
+/// `0` turns the ring off.
 pub const RING_VAR: &str = "MENTISCHAT_RING_MB";
 
-/// The shared ring's default size in MiB.
-pub const DEFAULT_RING_MB: u64 = crate::ring::DEFAULT_CAPACITY >> 20;
+/// The shared ring's size in MiB when [`RING_VAR`] is unset: 0, off.
+///
+/// Off by default because, measured on macOS with the ring in the data
+/// folder (`benches/local.rs`), plain pushes over the socket were faster at
+/// every message size: a write to a file after an idle gap costs more than
+/// sending the same bytes through the socket. See `docs/LOCAL_TRANSPORT.md`.
+pub const DEFAULT_RING_MB: u64 = 0;
 
 /// The largest ring [`RING_VAR`] may ask for, in MiB.
 pub const MAX_RING_MB: u64 = crate::ring::MAX_CAPACITY >> 20;
@@ -158,7 +163,7 @@ pub fn fits(path: &Path) -> bool {
 /// ```
 /// use mentischat::local::ring_capacity;
 ///
-/// assert_eq!(ring_capacity(|_| None), Ok(Some(64 << 20)));
+/// assert_eq!(ring_capacity(|_| None), Ok(None));
 /// assert_eq!(ring_capacity(|_| Some("0".into())), Ok(None));
 /// assert_eq!(ring_capacity(|_| Some("2".into())), Ok(Some(2 << 20)));
 /// assert!(ring_capacity(|_| Some("lots".into())).is_err());
@@ -166,7 +171,7 @@ pub fn fits(path: &Path) -> bool {
 pub fn ring_capacity(var: impl Fn(&str) -> Option<String>) -> Result<Option<u64>, String> {
     let raw = match var(RING_VAR) {
         Some(raw) if !raw.trim().is_empty() => raw,
-        _ => return Ok(Some(DEFAULT_RING_MB << 20)),
+        _ => return Ok(Some(DEFAULT_RING_MB << 20).filter(|&bytes| bytes > 0)),
     };
     match raw.trim().parse::<u64>() {
         Ok(0) => Ok(None),

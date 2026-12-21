@@ -1784,14 +1784,25 @@ fn http_over_socket(socket: &Path, path: &str) -> String {
 }
 
 /// The daemon serves local agents on `mentischat-<port>.sock` in its data
-/// folder, with the shared ring beside it, both mode 0600, and removes both
-/// on a clean stop.
+/// folder, with no shared ring unless asked for; asked for, the ring is beside
+/// the socket. Both are mode 0600, and a clean stop removes both.
 #[test]
 fn test_the_local_socket_and_ring_live_in_the_data_folder_until_a_clean_stop() {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = Running::start(command(dir.path()));
+    let port = daemon.addr.port();
+    assert!(dir.path().join(format!("mentischat-{port}.sock")).exists());
+    assert!(
+        !dir.path().join(format!("mentischat-{port}.ring")).exists(),
+        "the ring is off by default"
+    );
+    assert_eq!(daemon.terminate().code(), Some(0));
+
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_RING_MB", "64");
+    let daemon = Running::start(cmd);
     let port = daemon.addr.port();
     let socket = dir.path().join(format!("mentischat-{port}.sock"));
     let ring = dir.path().join(format!("mentischat-{port}.ring"));
@@ -1800,7 +1811,7 @@ fn test_the_local_socket_and_ring_live_in_the_data_folder_until_a_clean_stop() {
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     let ring_meta = std::fs::metadata(&ring).expect("the ring exists");
     assert_eq!(ring_meta.permissions().mode() & 0o777, 0o600);
-    assert_eq!(ring_meta.len(), 4096 + (64 << 20), "64 MiB by default");
+    assert_eq!(ring_meta.len(), 4096 + (64 << 20), "64 MiB as asked");
 
     let reply = http_over_socket(&socket, "/health");
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
@@ -1814,7 +1825,8 @@ fn test_the_local_socket_and_ring_live_in_the_data_folder_until_a_clean_stop() {
 
 /// `MENTISCHAT_SOCKET=0` serves no socket; `MENTISCHAT_RING_MB` sizes or
 /// turns off the ring and a bad value stops the start; with persistence off
-/// the ring goes to `XDG_RUNTIME_DIR` or nowhere, so no body reaches the disk.
+/// an asked-for ring goes to `XDG_RUNTIME_DIR` or nowhere, so no body reaches
+/// the disk.
 #[test]
 fn test_socket_and_ring_settings() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1847,7 +1859,8 @@ fn test_socket_and_ring_settings() {
     assert_eq!(daemon.terminate().code(), Some(0));
 
     let mut cmd = command(dir.path());
-    cmd.env("MENTISCHAT_PERSIST", "0");
+    cmd.env("MENTISCHAT_PERSIST", "0")
+        .env("MENTISCHAT_RING_MB", "2");
     let daemon = Running::start(cmd);
     let (socket, ring) = files(daemon.addr.port());
     assert!(
@@ -1859,6 +1872,7 @@ fn test_socket_and_ring_settings() {
     let runtime = tempfile::tempdir().expect("runtime dir");
     let mut cmd = command(dir.path());
     cmd.env("MENTISCHAT_PERSIST", "0")
+        .env("MENTISCHAT_RING_MB", "2")
         .env("XDG_RUNTIME_DIR", runtime.path());
     let daemon = Running::start(cmd);
     let port = daemon.addr.port();

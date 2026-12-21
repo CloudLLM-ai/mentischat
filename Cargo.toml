@@ -115,6 +115,11 @@ name = "signed"
 harness = false
 required-features = ["e2e"]
 
+[[bench]]
+name = "local"
+harness = false
+required-features = ["e2e"]
+
 # Test builds for `cargo mutants` (.cargo/mutants.toml): no debug information,
 # which makes the build directory about a third smaller.
 [profile.mutants]

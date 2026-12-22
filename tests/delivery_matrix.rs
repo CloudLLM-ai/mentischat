@@ -361,11 +361,9 @@ where
     .expect("a frame in time")
 }
 
-/// Rooms are not in the mail journal, whatever its sync. A kill takes the room
-/// back to its last membership change: posts after that are gone, and a post
-/// from before it that a member has read since is handed out again, same id.
+/// Full sync keeps room posts, acknowledgements and replay protection.
 #[test]
-fn a_kill_takes_a_room_back_to_its_last_membership_change() {
+fn a_kill_under_full_sync_keeps_room_posts_reads_and_counters() {
     let dir = tempfile::tempdir().expect("tempdir");
     let daemon = start(dir.path(), Journal::Full);
     let vega = Actor::enroll(daemon.addr, "Vega", 1);
@@ -384,18 +382,20 @@ fn a_kill_takes_a_room_back_to_its_last_membership_change() {
     op(lyra.join("Ops", 1));
     let first = pull(daemon.addr, "Orion");
     assert_eq!(first.len(), 1);
-    op(vega.post("Ops", 3, "after the join"));
-    assert_eq!(pull(daemon.addr, "Orion").len(), 1);
+    let again = vega.post("Ops", 3, "after the join");
+    op(again.clone());
 
     let daemon = kill_and_restart(daemon, dir.path(), Journal::Full);
-    let rooms = ok(daemon.addr, "GET", "/rooms?agent=Lyra", None);
-    assert_eq!(rooms["rooms"][0]["room"], "Ops", "{rooms}");
-    assert_eq!(pull(daemon.addr, "Orion"), first, "read once already");
+    let second = pull(daemon.addr, "Orion");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].1, "after the join");
+    let daemon = kill_and_restart(daemon, dir.path(), Journal::Full);
+    assert!(pull(daemon.addr, "Orion").is_empty());
+    assert_eq!(pull(daemon.addr, "Lyra"), second);
     let held = ok(daemon.addr, "GET", "/history/Orion?room=Ops", None);
-    assert_eq!(messages(&held), first, "the later post is gone");
-    // Its counter is gone too: the same signed request is taken as new.
-    let again = vega.post("Ops", 3, "after the join");
-    ok(daemon.addr, "POST", "/signed/ops", Some(again));
+    assert_eq!(messages(&held), [first, second].concat());
+    let (status, refusal) = call(daemon.addr, "POST", "/signed/ops", Some(again));
+    assert_eq!((status, &refusal["error"]), (409, &json!("stale_counter")));
 }
 
 /// An HTTP pull is at most once: when the reply never reaches the client, the

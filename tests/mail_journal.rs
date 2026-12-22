@@ -1008,3 +1008,48 @@ async fn a_crash_between_the_compaction_sweep_and_its_flush_resurrects_nothing()
     // Only the mail just read is left; the expired row is gone.
     assert_eq!(bus.journal_rows().unwrap(), 1, "the next sweep compacts");
 }
+
+/// A later room write must never turn a lease into an acknowledgement.
+/// Force a queue overflow too, so recovery exercises the live-state rewrite.
+#[tokio::test]
+async fn room_resync_keeps_only_the_acknowledged_stream_prefix_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open_with(
+        dir.path(),
+        &now,
+        JournalConfig {
+            max_pending_ops: 1,
+            ..JournalConfig::default()
+        },
+    );
+    let lab = common::room("lab");
+    bus.register(&name("Ann")).await.unwrap();
+    bus.register(&name("Bob")).await.unwrap();
+    bus.create_room(&name("Ann"), &lab, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("Bob"), &lab).await.unwrap();
+    let first = bus
+        .send_room(&name("Ann"), &lab, "acked".into())
+        .await
+        .unwrap();
+    bus.send_room(&name("Ann"), &lab, "leased".into())
+        .await
+        .unwrap();
+    bus.flush_journal().unwrap();
+    let stream = bus.open_stream(&name("Bob")).unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 2);
+    bus.stream_ack(&stream, first.id.parse().unwrap()).unwrap();
+    bus.send_room(&name("Ann"), &lab, "later".into())
+        .await
+        .unwrap();
+    bus.inject_store_fault(Some(StoreFault::Busy));
+    assert_eq!(bus.flush_journal(), Err(StoreFault::Busy));
+    bus.inject_store_fault(None);
+    bus.flush_journal().unwrap();
+    crash(bus);
+
+    let bus = open(dir.path(), &now);
+    assert_eq!(bodies(&bus, "Bob").await, ["leased", "later"]);
+}

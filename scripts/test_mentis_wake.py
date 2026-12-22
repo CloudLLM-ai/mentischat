@@ -62,8 +62,11 @@ class WakeTests(unittest.TestCase):
     @patch("mentis_wake.wake", return_value="queued, awaiting agent")
     def test_replays_bursts_and_fallback(self, wake, fetch, now):
         fetch.side_effect = lambda url, path: PAGE if path == "/agents" else AGENT
+        # The wake at 31 s is retried 120 s later while the mail still waits,
+        # then 600 s after that.
         for seconds, signal, expected in [(0, "1", 1), (1, "2", 1), (31, None, 2),
-                                          (70, "2", 2), (330, None, 2), (331, None, 3)]:
+                                          (70, "2", 2), (150, None, 2), (151, None, 3),
+                                          (750, None, 3), (751, None, 4)]:
             now.return_value = seconds
             self.d.sweep({"echo": signal} if signal else {}, {"echo"})
             self.assertEqual(wake.call_count, expected)
@@ -111,12 +114,78 @@ class WakeTests(unittest.TestCase):
     @patch("mentis_wake.wake")
     @patch("mentis_wake.roster")
     def test_no_fallback_for_live_clients(self, roster, wake):
-        for key in ("listening", "watchers", "streams", "pulls"):
+        for key in ("watchers", "pulls"):
             roster.return_value = {"echo":dict(PAGE["agents"][0], presence={key:1})}
             self.d.sweep({}, {"echo"})
         roster.return_value = {"echo": PAGE["agents"][0]}
         self.d.sweep({"another":"42"})
         wake.assert_not_called()
+
+    @patch("mentis_wake.wake", return_value="queued, awaiting agent")
+    @patch("mentis_wake.pinned", return_value=True)
+    @patch("mentis_wake.roster")
+    def test_a_stream_or_our_own_watcher_does_not_hide_waiting_mail(self, roster, pinned, wake):
+        # A signing proxy's stream holds mail until the model calls a tool,
+        # and the bridge's own watcher is not someone else attending.
+        self.d.connected.add("echo")
+        for presence in ({"listening": True, "streams": 1},
+                         {"listening": True, "watchers": 1}):
+            self.d.last.clear()
+            self.d.verify.clear()
+            roster.return_value = {"echo": dict(PAGE["agents"][0], presence=presence)}
+            self.d.sweep({}, {"echo"})
+        self.assertEqual(wake.call_count, 2)
+        self.d.last.clear()
+        roster.return_value = {"echo": dict(PAGE["agents"][0], presence={"watchers": 2})}
+        self.d.verify.clear()
+        self.d.sweep({}, {"echo"})
+        self.assertEqual(wake.call_count, 2, "another watcher is attending")
+
+    @patch("mentis_wake.time.monotonic")
+    @patch("mentis_wake.wake", return_value="queued, awaiting agent")
+    @patch("mentis_wake.pinned", return_value=True)
+    @patch("mentis_wake.roster")
+    def test_wakes_are_retried_until_the_mail_is_read(self, roster, pinned, wake, now):
+        row = dict(PAGE["agents"][0], queued=2)
+        roster.return_value = {"echo": row}
+        now.return_value = 0
+        self.d.sweep({"echo": "9"})
+        self.assertEqual(self.d.verify["echo"], (120, 2, 0))
+        # Unread after each wait: woken again, up to len(RETRY) wakes.
+        stamp = 0
+        for attempt, wait in enumerate(bridge.RETRY[:-1], 1):
+            stamp += wait
+            now.return_value = stamp
+            self.d.sweep({})
+            self.assertEqual(wake.call_count, attempt + 1)
+        stamp += bridge.RETRY[-1]
+        now.return_value = stamp
+        with self.assertLogs(level="ERROR"):
+            self.assertFalse(self.d.sweep({}))
+        self.assertEqual(wake.call_count, len(bridge.RETRY))
+        self.assertNotIn("echo", self.d.verify, "waits for new mail")
+        # A read in between ends the retries.
+        now.return_value = stamp + 100
+        self.d.sweep({"echo": "10"})
+        row["queued"] = 1
+        now.return_value = stamp + 100 + bridge.RETRY[0]
+        self.d.sweep({})
+        self.assertNotIn("echo", self.d.verify)
+        self.assertEqual(wake.call_count, len(bridge.RETRY) + 1)
+
+    @patch("mentis_wake.subprocess.run")
+    def test_codex_runs_with_its_own_folder_on_path(self, run):
+        # launchd's PATH has no node, which the npm launcher needs.
+        with patch.dict("mentis_wake.os.environ", {"PATH": "/usr/bin:/bin"}):
+            env = bridge.child_env("/opt/tools/bin/codex")
+        self.assertEqual(env["PATH"].split(":")[0], "/opt/tools/bin")
+        run.return_value = subprocess.CompletedProcess(
+            [], 127, b"", b"env: node: No such file or directory\n")
+        status = bridge.wake("/opt/tools/bin/codex", AGENT["thread"], False, False)
+        self.assertEqual(status, "queue failed (127): env: node: No such file or directory")
+        self.assertEqual(run.call_args.kwargs["env"]["PATH"].split(":")[0], "/opt/tools/bin")
+        self.assertEqual(bridge.check_codex("/opt/tools/bin/codex"),
+                         (False, "env: node: No such file or directory"))
 
     @patch("mentis_wake.wake", return_value="queued, awaiting agent")
     @patch("mentis_wake.pinned", return_value=True)
@@ -141,7 +210,9 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 patch("mentis_wake.upgrade", return_value=None), \
                 patch("mentis_wake.asyncio.sleep", backoff), \
                 self.assertLogs(level="WARNING"):
-            task = asyncio.create_task(bridge.watch(url, "echo", {}, event, deadlines, 300))
+            connected = set()
+            task = asyncio.create_task(bridge.watch(url, "echo", {}, event, deadlines, 300,
+                                                    connected))
             try:
                 await asyncio.wait_for(event.wait(), 1)
                 self.assertAlmostEqual(deadlines["echo"] - bridge.time.monotonic(), 300, delta=1)
@@ -149,6 +220,7 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
                 gate.set()
                 await asyncio.wait_for(event.wait(), 1)
                 self.assertNotIn("echo", deadlines)
+                self.assertIn("echo", connected)
                 self.assertEqual(connect.call_count, 2)
             finally:
                 task.cancel()
@@ -156,11 +228,11 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_supervisor_does_not_sweep(self):
         ready = asyncio.Event()
-        async def live(url, name, pending, event, deadlines, interval):
+        async def live(url, name, pending, event, deadlines, interval, connected):
             event.set()
             ready.set()
             await asyncio.Event().wait()
-        dispatch = Mock(threads={"echo":None}, deferred={})
+        dispatch = Mock(threads={"echo":None}, deferred={}, verify={}, connected=set())
         with patch("mentis_wake.watch", live):
             task = asyncio.create_task(bridge.supervise(dispatch))
             try:

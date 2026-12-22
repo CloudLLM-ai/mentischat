@@ -8,8 +8,10 @@ import hashlib
 import http.client
 import json
 import logging
+import logging.handlers
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -23,6 +25,9 @@ ADVISORY = ("Run mentis-fleet status and report potentially stalled Claude or Ge
             "workers with queued mail across 5 minutes. Do not consume mail, "
             "reassign work or send messages.")
 DEFAULT_SERVER = "http://127.0.0.1:9480"
+# Seconds after a wake at which mail still waiting means the wake did not
+# reach the model: wake again, then again later, then wait for new mail.
+RETRY = (120, 600, 1800, 3600)
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -98,6 +103,38 @@ def pinned(url, route, pin):
     return isinstance(actual, str) and actual.lower() == pin.lower()
 
 
+def child_env(codex):
+    """The environment Codex runs in. launchd starts the bridge with
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin, where the npm `codex` launcher
+    (#!/usr/bin/env node) cannot find node and every wake failed with
+    exit 127. Put the launcher's own folder first: Homebrew and nvm keep
+    node beside it."""
+    env = dict(os.environ)
+    found = shutil.which(codex, path=os.pathsep.join(
+        [os.path.dirname(codex), env.get("PATH", os.defpath)]))
+    folder = os.path.dirname(found or codex)
+    if folder:
+        env["PATH"] = os.pathsep.join([folder, env.get("PATH", os.defpath)])
+    return env
+
+
+def first_line(output):
+    """Codex's own first output line, for the log; never mail content."""
+    text = output.decode("utf-8", "replace").strip()
+    return text.splitlines()[0][:200] if text else ""
+
+
+def check_codex(codex):
+    """Run `codex --version` once, as a wake would. Returns (ok, detail)."""
+    try:
+        result = subprocess.run([codex, "--version"], capture_output=True, timeout=30,
+                                stdin=subprocess.DEVNULL, env=child_env(codex))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, type(exc).__name__
+    detail = first_line(result.stdout) or first_line(result.stderr)
+    return not result.returncode, detail
+
+
 def wake(codex, thread, dry_run, orchestrator, advisory=False):
     if dry_run:
         return "would queue"
@@ -105,23 +142,27 @@ def wake(codex, thread, dry_run, orchestrator, advisory=False):
     cmd = [codex, "queue", "--thread", thread, "--message", hint, "--resume"]
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=30,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, env=child_env(codex))
     except subprocess.TimeoutExpired:
         return "timeout, queue state unknown"
     except OSError:
         return "cannot start Codex"
     if result.returncode:
-        return f"queue failed ({result.returncode})"
+        return f"queue failed ({result.returncode}): {first_line(result.stderr)}"
     output = (result.stdout + result.stderr).lower()
     if b"warn" in output or b"fail" in output or b"error" in output:
         return "queue warning, verify resume"
     return "queued, awaiting agent"
 
 
-def listening(row):
-    """Respect other watchers, live streams and parked inbox pulls."""
+def attending(row, own=0):
+    """Whether something besides this bridge will bring the mail to the model:
+    a parked inbox pull (the model is waiting on it right now) or another
+    watcher. `own` is how many of the watchers are this bridge's. A `/ws`
+    stream does not count: a signing proxy keeps one open and holds the mail
+    until the model next calls a tool, which is exactly when it needs a wake."""
     presence = row.get("presence") or {}
-    return any(presence.get(k) for k in ("listening", "watchers", "streams", "pulls"))
+    return bool(presence.get("pulls")) or (presence.get("watchers") or 0) > own
 
 
 class Dispatcher:
@@ -132,6 +173,13 @@ class Dispatcher:
         self.workers = workers
         self.backlog = {}
         self.reported = set()
+        # route -> (deadline, mail waiting when woken, attempt): a wake not
+        # yet seen to work. Routes whose /notify watcher is connected.
+        self.verify = {}
+        self.connected = set()
+
+    def verify_due(self, now):
+        return {r for r, (deadline, _, _) in self.verify.items() if deadline <= now}
 
     def stalled(self, rows):
         targets = [(route, thread, pin) for route, (thread, pin, role) in self.threads.items()
@@ -142,7 +190,7 @@ class Dispatcher:
         due = set()
         for route, (provider, pin) in self.workers.items():
             row = rows.get(route, {})
-            if listening(row) or row.get("provider") != provider or not row.get("queued"):
+            if attending(row) or row.get("provider") != provider or not row.get("queued"):
                 self.backlog.pop(route, None)
                 self.reported.discard(route)
             elif route not in self.reported:
@@ -166,9 +214,11 @@ class Dispatcher:
         """Serialized. Check fresh queue state even on a live notification."""
         rows = roster(self.url)
         ok = self.stalled(rows)
+        now = time.monotonic()
         for route, (thread, pin, orchestrator) in self.threads.items():
             newest = signals.get(route, self.deferred.pop(route, None))
-            if not newest and route not in fallback:
+            retry = route in self.verify_due(now)
+            if not newest and route not in fallback and not retry:
                 continue
             row = rows.get(route)
             harness = (row or {}).get("harnessName") or "codex"
@@ -179,12 +229,25 @@ class Dispatcher:
                 continue
             if not row["queued"]:
                 self.last.pop(route, None)
+                if self.verify.pop(route, None):
+                    logging.info("%s: mail read", route)
                 continue
-            if not newest and listening(row):
+            if route in self.verify and row["queued"] < self.verify[route][1]:
+                logging.info("%s: reading mail", route)
+                self.verify.pop(route)
+                retry = False
+            # Without new mail, a pending wake waits for its own retry time.
+            if not newest and not retry and (
+                    route in self.verify or attending(row, int(route in self.connected))):
                 continue
             previous, stamp = self.last.get(route, (None, float("-inf")))
             # New mail may interrupt the retry window. Reconnect replays may not.
-            delay = 30 if newest and newest != previous else self.args.interval
+            if newest and newest != previous:
+                delay = 30
+            elif retry:
+                delay = 0
+            else:
+                delay = self.args.interval
             if time.monotonic() - stamp < delay:
                 if newest and newest != previous:
                     self.deferred[route] = newest
@@ -194,9 +257,19 @@ class Dispatcher:
                 ok = False
                 continue
             self.last[route] = newest or previous, time.monotonic()
+            attempt = self.verify[route][2] + 1 if retry else 0
+            if attempt >= len(RETRY):
+                logging.error("%s: %d mail still waiting after %d wakes; next wake on new mail",
+                              route, row["queued"], attempt)
+                self.verify.pop(route, None)
+                ok = False
+                continue
             status = wake(self.args.codex, thread, self.args.dry_run, orchestrator)
-            logging.info("%s: %s", route, status)
-            ok &= status in ("would queue", "queued, awaiting agent")
+            woke = status in ("would queue", "queued, awaiting agent")
+            logging.log(logging.INFO if woke else logging.ERROR, "%s: %d waiting, %s%s",
+                        route, row["queued"], status, f" (retry {attempt})" if attempt else "")
+            self.verify[route] = (time.monotonic() + RETRY[attempt], row["queued"], attempt)
+            ok &= woke
         return ok
 
 
@@ -239,7 +312,8 @@ async def frame(reader, writer):
     return None
 
 
-async def watch(url, route, pending, event, deadlines, interval):
+async def watch(url, route, pending, event, deadlines, interval, connected=None):
+    connected = set() if connected is None else connected
     backoff = 1
     while True:
         try:
@@ -248,6 +322,7 @@ async def watch(url, route, pending, event, deadlines, interval):
             try:
                 await asyncio.wait_for(upgrade(reader, writer, url, route), 8)
                 deadlines.pop(route, None)
+                connected.add(route)
                 event.set()  # cancel any pending fallback timer
                 logging.info("%s: watching", route)
                 while True:
@@ -257,6 +332,7 @@ async def watch(url, route, pending, event, deadlines, interval):
                         pending[route] = newest
                         event.set()
             finally:
+                connected.discard(route)
                 writer.close()
         except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError,
                 EOFError, ValueError, KeyError, TypeError) as exc:
@@ -270,7 +346,8 @@ async def watch(url, route, pending, event, deadlines, interval):
 
 async def supervise(dispatch):
     pending, event, deadlines = {}, asyncio.Event(), {}
-    watches = [asyncio.create_task(watch(dispatch.url, name, pending, event, deadlines, dispatch.args.interval))
+    watches = [asyncio.create_task(watch(dispatch.url, name, pending, event, deadlines,
+                                         dispatch.args.interval, dispatch.connected))
                for name in dispatch.threads]
     retry = 1
     try:
@@ -279,6 +356,7 @@ async def supervise(dispatch):
             now = time.monotonic()
             timers = list(deadlines.values())
             timers.extend(dispatch.last[r][1] + 30 for r in dispatch.deferred)
+            timers.extend(deadline for deadline, _, _ in dispatch.verify.values())
             if not pending and (not timers or min(timers) > now):
                 timeout = min(timers) - now if timers else None
                 try:
@@ -291,6 +369,7 @@ async def supervise(dispatch):
             snapshot = pending.copy()
             pending.clear()
             due = {r for r, deadline in deadlines.items() if deadline <= now}
+            due |= dispatch.verify_due(now)
             for route in due:
                 deadlines[route] = now + dispatch.args.interval
             try:
@@ -315,10 +394,22 @@ def main():
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--dry-run", action="store_true", help="log instead of queuing")
     parser.add_argument("--once", action="store_true", help="one roster sweep without watching")
+    parser.add_argument("--log", help="also log to this file (rotated at 1 MiB, 3 kept)")
     args = parser.parse_args()
     if args.interval < 30:
         parser.error("interval must be at least 30 seconds")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    handlers = [logging.StreamHandler()]
+    if args.log:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log)), exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(
+            args.log, maxBytes=2 ** 20, backupCount=3, encoding="utf-8"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
+                        handlers=handlers)
+    if not args.dry_run:
+        ready, detail = check_codex(args.codex)
+        logging.log(logging.INFO if ready else logging.ERROR,
+                    "codex %s: %s", "ready" if ready else "cannot run, every wake will fail",
+                    detail)
     try:
         with open(args.directory, encoding="utf-8") as source:
             dispatch = Dispatcher(*bindings(json.load(source)), args)

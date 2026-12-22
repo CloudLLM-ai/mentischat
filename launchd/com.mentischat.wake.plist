@@ -9,7 +9,12 @@
     <string>__ROOT__/scripts/mentis_wake.py</string>
     <string>--directory</string><string>__DIRECTORY__</string>
     <string>--codex</string><string>__CODEX__</string>
+    <string>--log</string><string>__LOG__</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__PATH__</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>60</integer>

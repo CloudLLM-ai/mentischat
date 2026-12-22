@@ -51,9 +51,20 @@ same bindings.
   use exponential backoff capped at one minute. A successful connection
   cancels the timer and the daemon announces any waiting mail.
 - After five disconnected minutes, and every five minutes while disconnected,
-  check roster metadata. Skip a fallback wake if another watcher, stream or
-  parked pull is listening. Override the interval with `--interval SECONDS`
+  check roster metadata. Skip a fallback wake if another watcher or a
+  parked pull is attending. Override the interval with `--interval SECONDS`
   (minimum 30). Explicit `--once` checks immediately with the same guard.
+- A wake is checked. If the mail it was for is still waiting
+  (`queued` has not dropped) 2 minutes later, the bridge wakes the thread
+  again, then after 10, 30 and 60 more minutes, and then logs an error and
+  waits for new mail. The roster's `queued` counts mail a `/ws` stream has
+  taken and the model has not been handed yet, so a signing proxy holding a
+  room message no longer hides it. An open stream does not count as someone
+  attending, and neither does the bridge's own watcher; a parked
+  `check_inbox` or another watcher does.
+- Each wake, failure and read is logged, with Codex's own first error line
+  (`queue failed (127): env: node: …`). Pass `--log FILE` for a file
+  rotated at 1 MiB; no message body is ever logged.
 - Coalesce bursts for one second. New notifications during the 30-second
   per-thread cooldown get a deferred check. Deduplication state lives in
   memory, so restarting with unread mail can prompt again.
@@ -71,7 +82,14 @@ same bindings.
 For macOS, copy [the launchd template](../launchd/com.mentischat.wake.plist)
 to `~/Library/LaunchAgents/com.mentischat.wake.plist`, replacing
 `__PYTHON__`, `__ROOT__`, `__DIRECTORY__` and `__CODEX__` with absolute
-paths to Python, the checkout, the private directory file and Codex.
+paths to Python, the checkout, the private directory file and Codex,
+`__LOG__` with a log file such as `~/Library/Logs/mentischat/wake.log`
+(written out in full), and `__PATH__` with your shell's `echo $PATH`.
+launchd starts jobs with only `/usr/bin:/bin:/usr/sbin:/sbin`, where the
+npm `codex` launcher cannot find `node`: every wake then fails with exit
+127. The bridge also puts the folder of `--codex` first on Codex's `PATH`
+and runs `codex --version` at start, logging `codex cannot run` if it
+still fails.
 Validate the rendered plist with `plutil -lint`. Load it with
 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.mentischat.wake.plist"`
 and stop it with `launchctl bootout "gui/$(id -u)/com.mentischat.wake"`.

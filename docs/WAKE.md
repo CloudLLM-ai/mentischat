@@ -78,6 +78,15 @@ same bindings.
   A running Codex daemon may be required for resume. Confirm success from
   a verified task acknowledgement and result. Any room member can cause
   a notification, so the worker must enforce sender and task permissions.
+- A thread takes queued prompts only between turns. A thread that waits on
+  an approval prompt, or whose last turn stopped midway, holds every prompt
+  queued for it and runs none. Before each wake the bridge reads Codex's
+  queue (`queue_*.sqlite` in `--codex-home`, default `$CODEX_HOME` or
+  `~/.codex`, read only). If the thread has held a prompt for 2 minutes
+  it queues no other and logs once: `Codex has held N prompt(s) for
+  thread T since … Open it with codex resume T`. An orchestrator that
+  must act on wakes alone should not ask for approval on the commands it
+  needs.
 
 For macOS, copy [the launchd template](../launchd/com.mentischat.wake.plist)
 to `~/Library/LaunchAgents/com.mentischat.wake.plist`, replacing

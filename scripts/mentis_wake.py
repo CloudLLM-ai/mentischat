@@ -12,6 +12,7 @@ import logging.handlers
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -28,6 +29,10 @@ DEFAULT_SERVER = "http://127.0.0.1:9480"
 # Seconds after a wake at which mail still waiting means the wake did not
 # reach the model: wake again, then again later, then wait for new mail.
 RETRY = (120, 600, 1800, 3600)
+# A prompt Codex has held this long without running it means the thread is
+# not taking turns: a long turn, an approval prompt, or a turn that stopped
+# midway. Another wake would only queue behind it.
+STALL_MS = 120_000
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -155,6 +160,29 @@ def wake(codex, thread, dry_run, orchestrator, advisory=False):
     return "queued, awaiting agent"
 
 
+def codex_backlog(home, thread):
+    """Prompts Codex holds for `thread` and has not run: (count, oldest created
+    at, in Unix ms), read from its queue database without writing to it.
+    None when there is no home or the database cannot be read."""
+    if not home:
+        return None
+    try:
+        names = sorted(n for n in os.listdir(home) if re.fullmatch(r"queue_\d+\.sqlite", n))
+    except OSError:
+        return None
+    if not names:
+        return None
+    path = os.path.join(home, names[-1])
+    try:
+        with sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=2) as db:
+            count, oldest = db.execute(
+                "SELECT count(*), min(created_at_ms) FROM queued_items WHERE thread_id = ?",
+                (thread,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return count, oldest
+
+
 def attending(row, own=0):
     """Whether something besides this bridge will bring the mail to the model:
     a parked inbox pull (the model is waiting on it right now) or another
@@ -177,6 +205,8 @@ class Dispatcher:
         # yet seen to work. Routes whose /notify watcher is connected.
         self.verify = {}
         self.connected = set()
+        # Routes whose Codex thread holds prompts it is not running (logged once).
+        self.stuck = set()
 
     def verify_due(self, now):
         return {r for r, (deadline, _, _) in self.verify.items() if deadline <= now}
@@ -264,6 +294,23 @@ class Dispatcher:
                 self.verify.pop(route, None)
                 ok = False
                 continue
+            held = codex_backlog(getattr(self.args, "codex_home", None), thread)
+            if held and held[0] and time.time() * 1000 - held[1] >= STALL_MS:
+                # Another prompt would only wait behind the ones already held.
+                if route not in self.stuck:
+                    logging.warning(
+                        "%s: Codex has held %d prompt(s) for thread %s since %s without "
+                        "running them: the thread is in a long turn, waiting on an "
+                        "approval, or stopped mid-turn. If it stays this way, open it "
+                        "with `codex resume %s` and answer or end that turn.",
+                        route, held[0], thread,
+                        time.strftime("%Y-%m-%d %H:%M", time.localtime(held[1] / 1000)),
+                        thread)
+                    self.stuck.add(route)
+                self.verify[route] = (time.monotonic() + RETRY[attempt], row["queued"], attempt)
+                ok = False
+                continue
+            self.stuck.discard(route)
             status = wake(self.args.codex, thread, self.args.dry_run, orchestrator)
             woke = status in ("would queue", "queued, awaiting agent")
             logging.log(logging.INFO if woke else logging.ERROR, "%s: %d waiting, %s%s",
@@ -392,6 +439,9 @@ def main():
     parser.add_argument("--directory", required=True)
     parser.add_argument("--interval", type=int, default=300, help="fallback seconds (min 30)")
     parser.add_argument("--codex", default="codex")
+    parser.add_argument("--codex-home",
+                        default=os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"),
+                        help="Codex's home, whose queue shows a thread that is not taking turns")
     parser.add_argument("--dry-run", action="store_true", help="log instead of queuing")
     parser.add_argument("--once", action="store_true", help="one roster sweep without watching")
     parser.add_argument("--log", help="also log to this file (rotated at 1 MiB, 3 kept)")

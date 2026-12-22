@@ -173,6 +173,40 @@ class WakeTests(unittest.TestCase):
         self.assertNotIn("echo", self.d.verify)
         self.assertEqual(wake.call_count, len(bridge.RETRY) + 1)
 
+    @patch("mentis_wake.wake", return_value="queued, awaiting agent")
+    @patch("mentis_wake.pinned", return_value=True)
+    @patch("mentis_wake.roster")
+    def test_a_thread_holding_unrun_prompts_is_reported_not_woken_again(self, roster,
+                                                                        pinned, wake):
+        import os, sqlite3, tempfile, time
+        roster.return_value = {"echo": dict(PAGE["agents"][0], queued=3)}
+        with tempfile.TemporaryDirectory() as home:
+            self.d.args.codex_home = home
+            db = sqlite3.connect(os.path.join(home, "queue_1.sqlite"))
+            db.execute("CREATE TABLE queued_items (id TEXT, thread_id TEXT, payload_json TEXT,"
+                       " queue_order INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)")
+            old = int(time.time() * 1000) - bridge.STALL_MS - 1
+            db.execute("INSERT INTO queued_items VALUES ('a', ?, '{}', 1, ?, ?)",
+                       (AGENT["thread"], old, old))
+            db.commit()
+            self.assertEqual(bridge.codex_backlog(home, AGENT["thread"]), (1, old))
+            # The thread sat on a prompt (Astra on an approval, Dec 2026): say so, once.
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertFalse(self.d.sweep({"echo": "1"}))
+            self.assertIn("codex resume " + AGENT["thread"], logs.output[0])
+            wake.assert_not_called()
+            self.assertIn("echo", self.d.verify, "checked again at the next retry")
+            # Once Codex runs what it held, wakes resume.
+            db.execute("DELETE FROM queued_items")
+            db.commit()
+            db.close()
+            self.d.last.clear()
+            self.assertTrue(self.d.sweep({"echo": "2"}))
+            wake.assert_called_once()
+            self.assertNotIn("echo", self.d.stuck)
+        self.assertIsNone(bridge.codex_backlog(None, AGENT["thread"]))
+        self.assertIsNone(bridge.codex_backlog("/nonexistent", AGENT["thread"]))
+
     @patch("mentis_wake.subprocess.run")
     def test_codex_runs_with_its_own_folder_on_path(self, run):
         # launchd's PATH has no node, which the npm launcher needs.

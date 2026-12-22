@@ -2553,3 +2553,117 @@ fn error_codes_lists_every_code_the_dashboard_answers_with() {
     assert_eq!(listed.len(), ERROR_CODES.len(), "no duplicates");
     assert_eq!(used, listed);
 }
+
+/// Log in to `app` as a client whose `Host` and `Origin` name `host`.
+async fn login_with_host(app: &Router, host: &str) -> String {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/dashboard/login")
+        .header("host", host)
+        .header("origin", format!("http://{host}"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from("pin=4242"))
+        .unwrap();
+    send(app, request).await.cookie().expect("a session cookie")
+}
+
+/// The daemon's own loopback layers refuse a forged `Host` before the
+/// dashboard sees it.
+#[tokio::test]
+async fn the_daemons_router_refuses_a_forged_host() {
+    let (_d, _bus, app) = app_with(Some("4242"));
+    let request = http::Request::builder()
+        .uri("/dashboard/login")
+        .header("host", "evil.example")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, request).await.status, 403);
+}
+
+/// `POST /dashboard/api/prompt` with `host` (and an `Origin` that names the
+/// same host, as a forging client would send) on a dashboard built from
+/// `config`; the prompt text.
+async fn prompt_for_host(config: DashboardConfig, host: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("dash"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let config = DashboardConfig {
+        pin: Some("4242".into()),
+        dir: Some(dir.path().join("dash")),
+        ..config
+    };
+    // The dashboard's own router, without the daemon's loopback layers
+    // around it: the case of an embedding or a remote listener, where
+    // nothing else has looked at `Host`.
+    let app = mentischat::dashboard::router(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login_with_host(&app, host).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/dashboard/api/prompt")
+        .header("host", host)
+        .header("origin", format!("http://{host}"))
+        .header("cookie", cookie)
+        .header("x-mentischat-dashboard", "1")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let r = send(&app, request).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    r.json()["prompt"].as_str().expect("a prompt").to_string()
+}
+
+/// Regression (#56): with no address configured, the copied prompt took its
+/// server from the request's `Host`, so a forged `Host` pointed pasted agents
+/// at another server. A `Host` that is not one of the daemon's own addresses
+/// is ignored.
+#[tokio::test]
+async fn a_forged_host_does_not_reach_the_copied_prompt() {
+    for forged in ["evil.example", "evil.example:443", "127.0.0.1.evil.example"] {
+        let prompt = prompt_for_host(DashboardConfig::default(), forged).await;
+        assert!(!prompt.contains("evil.example"), "{forged}: {prompt}");
+        assert!(prompt.contains("http://127.0.0.1:9480"), "{prompt}");
+    }
+}
+
+/// A `Host` that names the daemon's own loopback address is still used, so a
+/// library host on another port keeps a working prompt.
+#[tokio::test]
+async fn a_loopback_host_is_used_for_the_copied_prompt() {
+    for own in ["127.0.0.1:9999", "localhost:9999", "[::1]:9999"] {
+        let prompt = prompt_for_host(DashboardConfig::default(), own).await;
+        assert!(prompt.contains(&format!("http://{own}")), "{own}: {prompt}");
+    }
+}
+
+/// The configured dashboard URL always wins, whatever `Host` says.
+#[tokio::test]
+async fn the_configured_url_wins_over_a_forged_host() {
+    let config = DashboardConfig {
+        url: Some("http://127.0.0.1:7777/dashboard".into()),
+        ..Default::default()
+    };
+    let prompt = prompt_for_host(config, "evil.example").await;
+    assert!(prompt.contains("http://127.0.0.1:7777"), "{prompt}");
+    assert!(!prompt.contains("evil.example"), "{prompt}");
+}
+
+/// A `Host` that only looks like a loopback address is not one.
+#[tokio::test]
+async fn lookalike_hosts_are_not_the_daemons_own() {
+    for forged in [
+        "127.0.0.1:",
+        "127.0.0.1:80a",
+        "localhost.evil.example",
+        "[::1]x",
+    ] {
+        let prompt = prompt_for_host(DashboardConfig::default(), forged).await;
+        assert!(
+            prompt.contains("http://127.0.0.1:9480"),
+            "{forged}: {prompt}"
+        );
+    }
+}

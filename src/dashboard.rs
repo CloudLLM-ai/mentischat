@@ -26,6 +26,11 @@
 //! session cookie, kept in memory for [`SESSION_TTL`]. Wrong PINs are rate
 //! limited per client and in total. Changing the PIN ends every other session.
 //!
+//! The address the copied agent prompt and a new invite point at is the
+//! configured URL or the listener's bound address, never the request's `Host`
+//! unless that names one of the daemon's own loopback addresses, so a forged
+//! `Host` cannot send an agent that pastes the prompt unread to another server.
+//!
 //! API calls answer `401` JSON when the session is missing (`login_required`,
 //! or `setup_required` before a PIN is set), never a redirect, so the page can
 //! send the browser to the right form. Every `POST` must come from the
@@ -336,16 +341,12 @@ impl Dashboard {
         if let Some(url) = self.config.dashboard_url() {
             return url;
         }
-        let host = headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("127.0.0.1:9480");
         let scheme = if self.cookie_secure.is_empty() {
             "http"
         } else {
             "https"
         };
-        format!("{scheme}://{host}{DASHBOARD_PATH}")
+        format!("{scheme}://{}{DASHBOARD_PATH}", own_host(headers))
     }
 
     fn new_session(&self) -> String {
@@ -421,6 +422,45 @@ fn client_key(addr: IpAddr) -> IpAddr {
         },
         v4 => v4,
     }
+}
+
+/// The `HOST:PORT` the daemon's default listener uses, offered when nothing
+/// better is known.
+const DEFAULT_HOST: &str = "127.0.0.1:9480";
+
+/// The address to put in a prompt or an invite when neither the configured
+/// URL nor the listener's bound address is known: the request's `Host` only
+/// when it names one of the daemon's own (loopback) addresses, else
+/// [`DEFAULT_HOST`]. A forged `Host` would otherwise send an agent that pastes
+/// the prompt unread to another server.
+fn own_host(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .filter(|host| host_is_own(host))
+        .unwrap_or(DEFAULT_HOST)
+}
+
+/// Whether `hostport` (`host`, `host:port`, `[v6]` or `[v6]:port`, nothing
+/// else) is a loopback address of this machine: `127.0.0.1`, `localhost` or
+/// `::1`, with a numeric port if there is one.
+fn host_is_own(hostport: &str) -> bool {
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((host, "")) => (host, None),
+            Some((host, tail)) => match tail.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match hostport.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 /// What `POST /dashboard/api/prompt` is asked for.
@@ -1284,10 +1324,7 @@ async fn api_create_invite(
     };
     match op.issue_invite(&ctx.bus, &room, audience, ttl).await {
         Ok(token) => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("127.0.0.1:9480");
+            let host = own_host(&headers);
             Json(json!({
                 "room": token.invite.room,
                 "token": token.to_token(),

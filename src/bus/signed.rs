@@ -1129,6 +1129,7 @@ impl Bus {
                 if commit_epoch.is_some() {
                     self.persist_room_by_key(&room.folded());
                 }
+                self.journal_room(room)?;
                 Ok(SignedOutcome::Sent(SendReceipt::new(
                     &msg,
                     Reach::Room(heard),
@@ -1386,6 +1387,14 @@ impl Bus {
             matches!(&req.op, SignedOp::Send { body } if crate::signed::mls_commit_epoch(body).is_some())
         }) {
             self.persist_room_by_key(&room.folded());
+        }
+        if count > 0 {
+            if let Err(error) = self.journal_room(&room) {
+                return results
+                    .into_iter()
+                    .map(|result| result.and(Err(error.clone())))
+                    .collect();
+            }
         }
         results
     }

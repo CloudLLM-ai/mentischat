@@ -200,6 +200,11 @@ impl State {
             .partition(|l| l.msg.id <= up_to);
         st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
         st.leased = kept;
+        for lease in &acked {
+            if let Some(room) = &lease.room {
+                room.acknowledge(agent, lease.msg.id);
+            }
+        }
         let direct: Vec<Arc<super::log::Msg>> = acked
             .iter()
             .filter(|l| l.room.is_none())

@@ -327,7 +327,7 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
             .values()
             .map(|m| MemberRec {
                 name: m.name.to_string(),
-                cursor: m.cursor,
+                cursor: m.acknowledged,
                 skipped: st.backlog(m).1,
             })
             .collect(),
@@ -947,6 +947,7 @@ fn restore_members(
                 name: agent.name.clone(),
                 signal: agent.signal.clone(),
                 cursor: m.cursor,
+                acknowledged: m.cursor,
                 own,
                 own_ids,
                 // The backlog the cursor implies plus what it had already

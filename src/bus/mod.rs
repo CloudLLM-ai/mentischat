@@ -1645,6 +1645,7 @@ impl Bus {
             msg.body.len(),
             msg.created_ms,
         );
+        self.journal_room(room)?;
         Ok(SendReceipt::new(&msg, Reach::Room(heard)))
     }
 

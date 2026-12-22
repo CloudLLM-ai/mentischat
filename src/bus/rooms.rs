@@ -54,6 +54,8 @@ pub(super) struct Member {
     /// Id of the last room message this member has taken, or the log's head
     /// when it joined.
     pub cursor: u64,
+    /// Highest acknowledged id. A lease advances only the delivery cursor.
+    pub acknowledged: u64,
     /// Messages this member has sent to the room since it joined.
     pub own: u64,
     /// The ids of those the room may still retain, ascending: what lets the
@@ -215,6 +217,7 @@ impl RoomState {
             name: agent.name.clone(),
             signal: agent.signal.clone(),
             cursor: self.head(),
+            acknowledged: self.head(),
             own: 0,
             own_ids: VecDeque::new(),
             settled: self.appended,
@@ -404,7 +407,7 @@ impl Room {
     ///
     /// A message pushed out between the pull's look and this call was already
     /// counted as skipped, so it is not taken off the unread count again.
-    pub(super) fn commit(&self, me: &Agent, ids: &[u64]) -> (usize, u64) {
+    pub(super) fn commit(&self, me: &Agent, ids: &[u64], read: bool) -> (usize, u64) {
         let mut guard = self.inner.lock();
         let st = &mut *guard;
         let Some(member) = st.members.get(Key::fold(&me.name).as_str()) else {
@@ -421,12 +424,29 @@ impl Room {
             .get_mut(Key::fold(&me.name).as_str())
             .expect("the member was just found");
         member.cursor = cursor;
+        if read {
+            if let Some(&id) = ids.last() {
+                member.acknowledged = member.acknowledged.max(id);
+            }
+        }
         member.settled = settled;
         (left, skipped)
     }
 }
 
 impl Room {
+    /// Advance the durable position only once a lease is settled.
+    pub(super) fn acknowledge(&self, me: &Agent, id: u64) {
+        if let Some(member) = self
+            .inner
+            .lock()
+            .members
+            .get_mut(Key::fold(&me.name).as_str())
+        {
+            member.acknowledged = member.acknowledged.max(id);
+        }
+    }
+
     /// Take back what a stream had leased from this room and not yet
     /// acknowledged: `ids` ascending. The member's cursor goes back before
     /// the first of them and they count as unread again, except those pushed

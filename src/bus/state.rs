@@ -1076,7 +1076,7 @@ impl State {
             let left = if ids.is_empty() && w.skipped == 0 {
                 w.unread
             } else {
-                let (unread, lost) = rooms[*i].commit(agent, &ids);
+                let (unread, lost) = rooms[*i].commit(agent, &ids, matches!(how, Take::Read(_)));
                 skipped += lost;
                 unread
             };

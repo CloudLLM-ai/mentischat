@@ -1,10 +1,14 @@
-//! The opt-in durable mail journal (#44): direct mail that survives a crash.
+//! The opt-in durable mail journal (#44): direct and room mail that survives a crash.
 //!
-//! Without a journal, mail lives in memory and reaches disk only in the
+//! Without a journal, direct mail lives in memory and reaches disk only in the
 //! clean-shutdown snapshot, so a `kill -9` loses every message in flight.
 //! With one (see [`Bus::with_journal`](super::Bus::with_journal)) each direct
 //! message and each read mark is also written to the `mail_journal` table in
-//! SQLite, off the hot path:
+//! SQLite. Room changes queue the folded room name. Each batch snapshots
+//! each affected room once under the same persistence gate as admin writes,
+//! keeping retained posts, acknowledged positions and signed watermarks in
+//! one verified record. Retries always sample current state, so a delayed
+//! flush cannot overwrite a newer membership change with an old snapshot.
 //!
 //! * **Enqueue, never write, under a lock.** `send`, a pull and a stream ack
 //!   push an op onto a leaf-locked queue after every store lock is released.
@@ -303,6 +307,8 @@ impl MailRec {
 pub(super) enum Op {
     /// Insert the message, or move its read mark forward.
     Upsert(Arc<Msg>),
+    /// Refresh this folded room from live state at commit time.
+    Room(String),
     /// Delete every row addressed to this folded name (it left the roster).
     ForgetTo(String),
     /// Delete acknowledged rows read before this time.
@@ -523,7 +529,12 @@ impl Bus {
             }
         }
         let next_id = self.state.next_id.0.load(Relaxed);
-        store.replace_journal(&snapshot::direct_mail(&self.state), next_id)?;
+        store.replace_journal(
+            &snapshot::direct_mail(&self.state),
+            &[],
+            self.now_ms(),
+            next_id,
+        )?;
         self.restored_from_snapshot = false;
         self.journal = Some(journal);
         Ok(self)
@@ -597,9 +608,17 @@ impl Bus {
             // Ops were dropped: live memory is the truth, so write that.
             journal.discard_pending();
             journal.set_resync(false);
+            let _ordered = store.persist_gate();
+            let rooms: Vec<_> = self
+                .state
+                .rooms
+                .values_where(|_| true)
+                .iter()
+                .filter_map(|room| snapshot::room_rec(room))
+                .collect();
             let recs = snapshot::direct_mail(&self.state);
             let next_id = self.state.next_id.0.load(Relaxed);
-            if let Err(e) = store.replace_journal(&recs, next_id) {
+            if let Err(e) = store.replace_journal(&recs, &rooms, self.now_ms(), next_id) {
                 journal.set_resync(true);
                 return Err(self.journal_failed(journal, &e));
             }
@@ -611,8 +630,22 @@ impl Bus {
             if batch.is_empty() {
                 break;
             }
+            let keys: std::collections::BTreeSet<_> = batch
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Room(key) => Some(key.as_str()),
+                    _ => None,
+                })
+                .collect();
+            // Hold through COMMIT. A removed room is handled by its admin
+            // write and a recreated room is sampled under its new identity.
+            let _ordered = (!keys.is_empty()).then(|| store.persist_gate());
+            let rooms: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| snapshot::room_rec(self.state.rooms.get(key)?.as_ref()))
+                .collect();
             let next_id = self.state.next_id.0.load(Relaxed);
-            if let Err(e) = store.commit_journal(&batch, next_id) {
+            if let Err(e) = store.commit_journal(&batch, &rooms, self.now_ms(), next_id) {
                 journal.requeue(batch);
                 return Err(self.journal_failed(journal, &e));
             }
@@ -680,7 +713,17 @@ impl Bus {
         self.journal_push(vec![Op::Upsert(msg.clone())])
     }
 
-    /// `messages` were acknowledged (read); room mail is not journaled.
+    /// Queue one plain or signed room send (or a whole same-room batch).
+    /// Full sync reports a failed write even if other members saw the post.
+    pub(super) fn journal_room(&self, room: &crate::names::RoomName) -> Result<(), super::MailErr> {
+        if self.journal.is_some() {
+            self.journal_push(vec![Op::Room(room.folded())])
+                .map_err(|fault| super::MailErr::StorageUnavailable { fault })?;
+        }
+        Ok(())
+    }
+
+    /// `messages` were acknowledged (read), including settled room leases.
     ///
     /// An acknowledgement cannot be undone (the mail is already handed out),
     /// so a failed `Full` commit does not fail the read: it stays queued, is
@@ -695,12 +738,14 @@ impl Bus {
         if self.journal.is_none() {
             return Ok(());
         }
-        let direct = messages
+        let ops = messages
             .iter()
-            .filter(|m| m.room.is_none())
-            .map(|m| Op::Upsert(m.clone()))
+            .map(|m| match &m.room {
+                Some(room) => Op::Room(room.to_ascii_lowercase()),
+                None => Op::Upsert(m.clone()),
+            })
             .collect();
-        self.journal_push(direct)
+        self.journal_push(ops)
     }
 
     /// The agent under `folded` left the roster with its mail.

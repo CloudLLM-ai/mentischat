@@ -1281,9 +1281,18 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.injected()?;
+        Self::write_room(&self.conn.lock(), rec, encrypted, now_ms)
+    }
+
+    /// Shared by immediate admin writes and the enclosing journal transaction.
+    fn write_room(
+        conn: &Connection,
+        rec: &RoomRec,
+        encrypted: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let folded = rec.name.to_ascii_lowercase();
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
@@ -1557,6 +1566,8 @@ impl Store {
     pub(super) fn commit_journal(
         &self,
         ops: &[super::journal::Op],
+        rooms: &[RoomRec],
+        now_ms: u64,
         next_id: u64,
     ) -> Result<(), StoreError> {
         use super::journal::{MailRec, Op};
@@ -1586,11 +1597,15 @@ impl Store {
                         )?;
                         forget.execute(params![folded])?;
                     }
+                    Op::Room(_) => {} // Coalesced into rooms above the transaction.
                     Op::Compact(cutoff) => {
                         compact.execute(params![*cutoff as i64])?;
                     }
                 }
             }
+        }
+        for room in rooms {
+            Self::write_room(&tx, room, room_rec_is_encrypted(room), now_ms)?;
         }
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
@@ -1602,6 +1617,8 @@ impl Store {
     pub(super) fn replace_journal(
         &self,
         recs: &[super::journal::MailRec],
+        rooms: &[RoomRec],
+        now_ms: u64,
         next_id: u64,
     ) -> Result<(), StoreError> {
         self.injected()?;
@@ -1618,6 +1635,9 @@ impl Store {
         // The rewrite is now the authority: a clean snapshot (kept until
         // here, see `Bus::with_journaled_store`) goes in the same commit.
         tx.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
+        for room in rooms {
+            Self::write_room(&tx, room, room_rec_is_encrypted(room), now_ms)?;
+        }
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
         Ok(())

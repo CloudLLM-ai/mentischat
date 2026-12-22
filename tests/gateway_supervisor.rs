@@ -135,6 +135,7 @@ fn supervise_with(
     link: &Arc<GatewayLink>,
     make: impl Fn(usize) -> Result<Launched, ClientError> + Send + Sync + 'static,
 ) -> (Supervisor, Arc<AtomicUsize>) {
+    common::install_capture();
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
     let make = Arc::new(make);
@@ -233,6 +234,7 @@ async fn a_start_that_fails_at_once_still_waits_out_the_backoff() {
 #[tokio::test(start_paused = true)]
 async fn a_start_that_never_finishes_counts_as_a_failure() {
     let link = GatewayLink::new();
+    common::install_capture();
     let supervisor = supervise(link.clone(), std::future::pending);
     until(&link, |s| matches!(s, GatewayState::Starting)).await;
     tokio::time::sleep(LAUNCH_TIMEOUT + Duration::from_secs(1)).await;

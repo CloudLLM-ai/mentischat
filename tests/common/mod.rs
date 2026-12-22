@@ -100,6 +100,16 @@ impl Drop for CaptureGuard {
 /// whenever another test thread reaches it first, and the capture then misses
 /// events.
 pub fn capture_logs() -> (LogBuffer, CaptureGuard) {
+    install_capture();
+    let logs = LogBuffer::new();
+    CAPTURE.with(|slot| *slot.borrow_mut() = Some(logs.clone()));
+    (logs, CaptureGuard)
+}
+
+/// Install [`capture_logs`]'s subscriber, once per test binary. A test that
+/// logs a line another test captures calls this first: a line first reached
+/// while the subscriber is being installed can be cached as unwanted.
+pub fn install_capture() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
@@ -112,9 +122,6 @@ pub fn capture_logs() -> (LogBuffer, CaptureGuard) {
         tracing::subscriber::set_global_default(subscriber)
             .expect("no other subscriber is installed in a test binary");
     });
-    let logs = LogBuffer::new();
-    CAPTURE.with(|slot| *slot.borrow_mut() = Some(logs.clone()));
-    (logs, CaptureGuard)
 }
 
 /// The traffic lines captured so far, without their time and level.

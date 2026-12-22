@@ -426,6 +426,7 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "ready": persistence.status == crate::bus::PersistenceStatus::Healthy,
         "persistence": persistence,
         "journal": bus.journal_health(),
+        "welcome": bus.welcome_stats().snapshot(),
     });
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());

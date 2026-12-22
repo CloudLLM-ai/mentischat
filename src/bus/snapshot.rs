@@ -1030,6 +1030,7 @@ impl Bus {
             restored_from_snapshot: false,
             legacy_snapshot: false,
             joined: std::sync::OnceLock::new(),
+            welcome: crate::welcome::WelcomeStats::default(),
         })
     }
 

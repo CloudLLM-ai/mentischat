@@ -218,3 +218,88 @@ async fn a_name_that_joins_again_is_not_welcomed_again() {
     let page = bus.check_inbox(&name("Vega"), 0).await.expect("inbox");
     assert_eq!(page.messages.len(), 1, "welcomed more than once");
 }
+
+/// A registration loop cannot make the operator sign without limit (#55):
+/// of 200 names that join at once only the burst is welcomed, the rest are
+/// counted as rate limited, and every name is accounted for.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_registrations_is_welcomed_only_up_to_the_burst() {
+    use mentischat::welcome::WELCOME_BURST;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bus = bus(&dir);
+    let operator = Arc::new(Operator::open(name("Operator"), None).expect("operator"));
+    let (tx, joined) = tokio::sync::mpsc::channel(1024);
+    for i in 0..200 {
+        register(&bus, &format!("flood{i}")).await;
+        tx.send(name(&format!("flood{i}"))).await.expect("queued");
+    }
+    drop(tx);
+    welcome_forever(bus.clone(), operator, ADDR.to_string(), joined).await;
+    let counts = bus.welcome_stats().snapshot();
+    assert_eq!(counts.sent, u64::from(WELCOME_BURST), "{counts:?}");
+    assert_eq!(counts.rate_limited, 200 - u64::from(WELCOME_BURST));
+    assert_eq!(counts.queue_full, 0);
+}
+
+/// After the flood the bucket refills, so a real agent that joins later is
+/// welcomed, and a name that was limited is welcomed when it joins again.
+#[tokio::test(start_paused = true)]
+async fn the_bucket_refills_so_later_agents_and_limited_names_are_welcomed() {
+    use mentischat::welcome::WELCOME_BURST;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bus = bus(&dir);
+    let operator = Arc::new(Operator::open(name("Operator"), None).expect("operator"));
+    let (tx, joined) = tokio::sync::mpsc::channel(1024);
+    let task = tokio::spawn(welcome_forever(
+        bus.clone(),
+        operator,
+        ADDR.to_string(),
+        joined,
+    ));
+    for i in 0..(WELCOME_BURST + 5) {
+        register(&bus, &format!("Flood{i}")).await;
+        tx.send(name(&format!("Flood{i}"))).await.expect("queued");
+    }
+    register(&bus, "Real").await;
+    tx.send(name("Real")).await.expect("queued");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let limited = bus.welcome_stats().snapshot().rate_limited;
+    assert_eq!(limited, 6, "5 flood names and Real: {limited}");
+    assert!(bus
+        .check_inbox(&name("Real"), 0)
+        .await
+        .expect("inbox")
+        .messages
+        .is_empty());
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tx.send(name("Real")).await.expect("queued");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let page = bus.check_inbox(&name("Real"), 0).await.expect("inbox");
+    assert_eq!(page.messages.len(), 1, "welcomed once the bucket refilled");
+    drop(tx);
+    task.await.expect("ends");
+}
+
+/// A name dropped because the queue is full is counted, not silent.
+#[tokio::test]
+async fn a_full_queue_counts_the_names_it_drops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bus = bus(&dir);
+    let _joined = bus.announce_joins(1).expect("reader");
+    for agent in ["Alpha", "Beta", "Gamma"] {
+        register(&bus, agent).await;
+    }
+    assert_eq!(bus.welcome_stats().snapshot().queue_full, 2);
+}
+
+/// `GET /health` shows the counts.
+#[test]
+fn health_shows_the_welcome_counts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = common::process::Running::start(common::process::command(dir.path()));
+    let health = json_of(common::process::http(daemon.addr, "GET", "/health", None));
+    for key in ["sent", "rate_limited", "queue_full"] {
+        assert!(health["welcome"][key].is_u64(), "{health}");
+    }
+}

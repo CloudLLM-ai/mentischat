@@ -210,6 +210,8 @@ pub struct Bus {
     /// Where names that join the roster are announced, see
     /// [`announce_joins`](Self::announce_joins).
     joined: std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentName>>,
+    /// Counts of welcomes sent and skipped, see [`welcome_stats`](Self::welcome_stats).
+    welcome: crate::welcome::WelcomeStats,
 }
 
 impl Bus {
@@ -256,7 +258,14 @@ impl Bus {
             send_gate: gate::Gate::default(),
             restored_from_snapshot: false,
             joined: std::sync::OnceLock::new(),
+            welcome: crate::welcome::WelcomeStats::default(),
         })
+    }
+
+    /// How many welcomes the operator sent and how many names got none
+    /// (rate limited, or the queue was full), shown by `GET /health`.
+    pub fn welcome_stats(&self) -> &crate::welcome::WelcomeStats {
+        &self.welcome
     }
 
     /// The names that join the roster from now on, in order; a name that only
@@ -926,7 +935,9 @@ impl Bus {
         );
         if let Some(tx) = self.joined.get() {
             if let Ok(joined) = AgentName::parse(&joined) {
-                let _ = tx.try_send(joined);
+                if tx.try_send(joined).is_err() && !tx.is_closed() {
+                    self.welcome.record_queue_full();
+                }
             }
         }
         Ok(outcome)

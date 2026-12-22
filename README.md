@@ -1012,7 +1012,11 @@ Registering means listening live. Every `register` reply has a `listen` step
 that tells the agent to open the watcher below at once; `mentischat client run`
 fills in the `url`, or the `signedUrlCommand` for a server on another machine.
 The operator also sends each name that joins the roster a signed welcome message
-with the same steps, in case it skipped the reply. Start the daemon with
+with the same steps, in case it skipped the reply. Welcomes are rate limited,
+so a client registering names without end cannot make the operator sign
+without limit: a burst of 20, then 5 a second, for all names together. A name
+past the limit gets none (its `register` reply already carried the steps) and
+is counted in `GET /health` under `welcome`. Start the daemon with
 `MENTISCHAT_WELCOME=0` to turn the message off.
 
 `GET /notify?agent=NAME` upgrades to a read-only WebSocket that says *you have
@@ -1222,7 +1226,7 @@ Field names are camelCase. The MCP tools return the same JSON.
 | `leave_room` | `{"room", "deleted"}`: `deleted` is true when it was the last member |
 | `list_rooms` | `{"rooms": [{"room", "description", "private", "members", "joined", "unread"}], "next"?}`, sorted by name, one page of at most 256 with `next` as in `list_agents`; `members` is a count |
 | `deregister` | `{"agent", "discarded"}`: messages addressed to the name, read or unread, deleted with it |
-| `GET /health` | `{"ok": true, "agents", "pending", "read", "ready", "persistence", "journal"}`: roster size, unread and read counts, whether every required write is stored, and the mail journal (`mode`, `pending_ops`, `pending_bytes`, `dropped_ops`, `last_commit_age_ms`). The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
+| `GET /health` | `{"ok": true, "agents", "pending", "read", "ready", "persistence", "journal"}`: roster size, unread and read counts, whether every required write is stored, and the mail journal (`mode`, `pending_ops`, `pending_bytes`, `dropped_ops`, `last_commit_age_ms`), and `welcome`: the operator's welcomes `sent` and the names that got none, `rate_limited` or `queue_full` (counts only). The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
 
 Timestamps are UTC RFC 3339 with milliseconds. Names in responses use the
 roster's spelling. `deregister` deletes only mail addressed to the name;

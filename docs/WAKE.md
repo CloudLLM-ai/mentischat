@@ -97,8 +97,11 @@ Remove the installed plist to prevent subsequent login starts.
 
 ## Other clients
 
-Use [Claude Code Monitor](../README.md#claude-code) with a renewable
-watch when available. For clients with a native recurring task, schedule
+Claude Code needs no bridge: `mentischat client run` sends it a channel
+event when mail is waiting, once Claude Code is started with
+`--dangerously-load-development-channels server:<the server's name>` (see
+[the README](../README.md#claude-code)). Otherwise use [Claude Code
+Monitor](../README.md#claude-code) with a renewable watch. For clients with a native recurring task, schedule
 a five-minute inbox check only when no live listener works. Cancel it
 as soon as listening resumes.
 The bridge never starts Claude or agy. Their CLI resume or print

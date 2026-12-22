@@ -202,6 +202,51 @@ impl Bound {
         session_args(self.session.as_ref(), args)
     }
 
+    /// Between tool calls: reopen a stream that ended (the daemon restarted,
+    /// say) so mail keeps arriving and the harness can be told of it. A
+    /// stream another session took, or one inside its yield window, is left
+    /// alone. True when a stream is open.
+    pub(super) async fn keep_stream(&mut self) -> bool {
+        if self.stream.as_ref().is_some_and(ClientStream::is_alive) {
+            return true;
+        }
+        if self
+            .yielded_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return false;
+        }
+        if self.stream.as_ref().is_some_and(ClientStream::was_replaced) {
+            self.stream = None;
+            self.yielded_until = Some(std::time::Instant::now() + YIELD_TO_OTHER_SESSION);
+            return false;
+        }
+        let opened = self.ensure_stream_connected().await.is_ok();
+        if opened {
+            self.refresh.reconnected();
+        }
+        opened
+    }
+
+    /// The open stream's arrivals (see [`ClientStream::arrivals`]); `None`
+    /// without a live stream.
+    pub(super) fn arrivals(&self) -> Option<tokio::sync::watch::Receiver<super::Arrival>> {
+        self.stream
+            .as_ref()
+            .filter(|s| s.is_alive())
+            .map(ClientStream::arrivals)
+    }
+
+    /// Messages the stream holds that no tool call has handed out yet.
+    pub(super) fn waiting(&self) -> usize {
+        self.stream.as_ref().map_or(0, ClientStream::waiting_len)
+    }
+
+    /// The agent this proxy signs as.
+    pub(super) fn agent(&self) -> &str {
+        self.client.agent()
+    }
+
     /// Best-effort eager `/ws` connect right after registering so the daemon
     /// immediately pushes incoming mail to this proxy.
     async fn connect_stream_eager(&mut self) {

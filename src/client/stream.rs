@@ -185,6 +185,31 @@ pub enum StreamEvent {
     Closed(Option<String>),
 }
 
+/// What has arrived on a [`ClientStream`] so far: how many messages the
+/// daemon pushed, and who sent the newest and to which room. It changes as
+/// mail lands, while nothing is reading the stream, so a proxy can tell its
+/// harness that mail is waiting before the model next calls a tool
+/// ([`ClientStream::arrivals`]).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::Arrival;
+///
+/// let none = Arrival::default();
+/// assert_eq!(none.count, 0);
+/// assert!(none.from.is_none() && none.room.is_none());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrival {
+    /// Messages pushed on this stream since it opened, direct and room.
+    pub count: u64,
+    /// Sender of the newest one, as the daemon names it.
+    pub from: Option<String>,
+    /// Room of the newest one; `None` for a direct message.
+    pub room: Option<String>,
+}
+
 /// One batch popped from a [`ClientStream`]'s local receive queue.
 #[derive(Debug, Clone)]
 pub struct PulledBatch {
@@ -271,6 +296,9 @@ struct Link {
     /// True once the daemon's first frame (its `hello`, when it sends one)
     /// has been handled, or the stream closed; see [`ClientStream::greeted`].
     greeted: watch::Sender<bool>,
+    /// Messages pushed so far and the newest one's sender and room; see
+    /// [`ClientStream::arrivals`].
+    arrivals: watch::Sender<Arrival>,
 }
 
 impl Link {
@@ -415,6 +443,7 @@ impl ClientStream {
             ring: std::sync::OnceLock::new(),
             ring_reads: AtomicU64::new(0),
             greeted: watch::channel(false).0,
+            arrivals: watch::channel(Arrival::default()).0,
         });
 
         tokio::spawn(write_loop(
@@ -485,6 +514,13 @@ impl ClientStream {
     /// True while the underlying WebSocket task is still connected.
     pub fn is_alive(&self) -> bool {
         self.link.alive.load(Ordering::Acquire)
+    }
+
+    /// Messages received and not handed out by [`pull`](Self::pull) yet,
+    /// including those still queued behind the socket reader: what is
+    /// waiting for the agent in this process right now.
+    pub fn waiting_len(&self) -> usize {
+        self.link.queued_msgs.load(Ordering::Acquire)
     }
 
     /// Number of messages currently buffered locally and not yet popped.
@@ -760,6 +796,15 @@ impl ClientStream {
                 Ok(())
             }
         }
+    }
+
+    /// Follow what arrives on this stream: the receiver changes each time the
+    /// daemon pushes messages, whether or not anything reads them yet. The
+    /// signing proxy uses it to tell a harness that can be woken (Claude
+    /// Code's channels) that mail is waiting while the model is idle. Each
+    /// stream has its own: a reconnect starts again at zero.
+    pub fn arrivals(&self) -> watch::Receiver<Arrival> {
+        self.link.arrivals.subscribe()
     }
 
     /// Wait for the next raw [`StreamEvent`] pushed by the daemon.
@@ -1188,7 +1233,21 @@ fn admit(
     let held_msgs = link.queued_msgs.fetch_add(msgs, Ordering::AcqRel) + msgs;
     let held_bytes = link.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
     let fits = held_msgs <= MAX_QUEUED_MESSAGES && held_bytes <= MAX_QUEUED_BYTES;
+    let newest = match &event {
+        StreamEvent::Messages(list) => list.last().map(|m| {
+            let field = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+            (field("from"), field("room"))
+        }),
+        _ => None,
+    };
     if fits && incoming.try_send(Queued { event, msgs, bytes }).is_ok() {
+        if let Some((from, room)) = newest {
+            link.arrivals.send_modify(|a| {
+                a.count += msgs as u64;
+                a.from = from;
+                a.room = room;
+            });
+        }
         return true;
     }
     link.queued_msgs.fetch_sub(msgs, Ordering::AcqRel);

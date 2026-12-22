@@ -36,8 +36,9 @@ pub use http::{Daemon, Endpoint};
 pub use identity::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, Identity, SessionLock,
 };
+pub use proxy::{channel_event, ChannelMode, CHANNEL_CAPABILITY, CHANNEL_METHOD};
 pub use session::{Client, Received, UpdatePolicy};
-pub use stream::{ClientStream, PulledBatch, StreamEvent};
+pub use stream::{Arrival, ClientStream, PulledBatch, StreamEvent};
 
 /// Why a client operation failed.
 #[derive(Debug)]

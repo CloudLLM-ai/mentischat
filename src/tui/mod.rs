@@ -94,6 +94,36 @@ impl Info {
     }
 }
 
+/// Header tile widths: each tile gets what its title and value need, and the
+/// spare columns are shared equally. A row too narrow for that is split by
+/// `weights`.
+fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Constraint> {
+    // Two borders, and one blank column each side where the row has room.
+    for padding in [4, 2] {
+        let needs: Vec<usize> = tiles
+            .iter()
+            .map(|(label, value)| {
+                // The dashboard address follows a two-column status dot.
+                let dot = if *label == "DASHBOARD" { 2 } else { 0 };
+                (Line::raw(value.as_str()).width() + dot).max(label.len() + 2) + padding
+            })
+            .collect();
+        let used: usize = needs.iter().sum();
+        if let Some(spare) = usize::from(total).checked_sub(used) {
+            let (share, extra) = (spare / needs.len(), spare % needs.len());
+            return needs
+                .iter()
+                .enumerate()
+                .map(|(i, need)| {
+                    let width = need + share + usize::from(i < extra);
+                    Constraint::Length(width as u16)
+                })
+                .collect();
+        }
+    }
+    weights.iter().copied().map(Constraint::Fill).collect()
+}
+
 /// The LISTEN cell: `shared` (yellow) for a name two sessions have fought
 /// over, `live` (green) for an agent with something open to hear mail, `away`
 /// (dim) for one whose mail waits until it next looks.
@@ -826,7 +856,7 @@ impl Dashboard {
             ("AGENTS", self.overview.agents_total.to_string()),
             ("UPTIME", elapsed_clock(self.started.elapsed())),
         ];
-        let mut widths = vec![6, 4, 3, 3];
+        let mut weights = vec![6, 4, 3, 3];
         let gateway = self.config.gateway().state();
         if !matches!(gateway, GatewayState::Off) {
             let mut summary = gateway.summary(SystemTime::now());
@@ -839,9 +869,9 @@ impl Dashboard {
                 (true, _) => {}
             }
             tiles.push(("HTTP GATEWAY", summary));
-            widths.push(9);
+            weights.push(9);
         }
-        let areas = Layout::horizontal(widths.into_iter().map(Constraint::Fill)).split(area);
+        let areas = Layout::horizontal(tile_widths(&tiles, &weights, area.width)).split(area);
         self.dashboard_url_rect = areas[0];
         let dashboard_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)

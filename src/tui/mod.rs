@@ -124,7 +124,7 @@ fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Con
     weights.iter().copied().map(Constraint::Fill).collect()
 }
 
-/// The LISTEN cell: `shared` (yellow) for a name two sessions have fought
+/// Whether an agent can hear mail: `shared` (yellow) for a name two sessions have fought
 /// over, `live` (green) for an agent with something open to hear mail, `away`
 /// (dim) for one whose mail waits until it next looks.
 fn listening_cell(p: &Presence) -> Span<'static> {
@@ -137,15 +137,17 @@ fn listening_cell(p: &Presence) -> Span<'static> {
     }
 }
 
-/// The WAKE cell: the strongest wake evidence observed (a `/notify` watcher,
-/// a parked pull or only a stream), dim when there is none. Evidence about
-/// open connections, never proof the agent processed anything.
-fn wake_cell(p: &Presence) -> Span<'static> {
+/// The STATUS cell: `shared` outranks everything; otherwise the strongest wake
+/// evidence observed (a `/notify` watcher, a parked pull or only a stream),
+/// else `live` or `away`. Evidence about open connections, never proof the
+/// agent processed anything.
+fn status_cell(p: &Presence) -> Span<'static> {
     match p.wake {
+        _ if p.shared() => listening_cell(p),
         WakeEvidence::Watcher => Span::styled("watcher", Style::new().fg(Color::Green)),
         WakeEvidence::Pull => Span::styled("pull", Style::new().fg(Color::Green)),
         WakeEvidence::Stream => Span::styled("stream", Style::new().fg(Color::Cyan)),
-        WakeEvidence::None => Span::styled("—", secondary()),
+        WakeEvidence::None => listening_cell(p),
     }
 }
 
@@ -2058,45 +2060,59 @@ impl Dashboard {
             };
             let harness = format_name_version(&a.harness_name, &a.harness_version);
             let model = format_name_version(&a.model_name, &a.model_version);
-            // WAKE and READ only where there is room: a narrow terminal keeps
-            // the columns it always had.
+            // READ only where there is room.
             let mut cells = vec![
-                Cell::from(ago(a.seen_secs_ago)),
-                Cell::from(queued),
-                Cell::from(plain(&a.name)),
-                Cell::from(or_dash(model.as_deref())),
-                Cell::from(or_dash(a.provider.as_deref())),
-                Cell::from(or_dash(harness.as_deref())),
-                Cell::from(listening_cell(&a.presence)),
+                Span::raw(ago(a.seen_secs_ago)),
+                Span::raw(plain(&a.name)),
+                queued,
             ];
             if wide {
-                cells.push(Cell::from(wake_cell(&a.presence)));
-                cells.push(Cell::from(read_cell(a.last_read_secs_ago)));
+                cells.push(read_cell(a.last_read_secs_ago));
             }
-            cells.push(Cell::from(or_dash(a.description.as_deref())));
-            Row::new(cells)
+            cells.extend([
+                status_cell(&a.presence),
+                or_dash(model.as_deref()),
+                or_dash(a.provider.as_deref()),
+                or_dash(harness.as_deref()),
+                or_dash(a.description.as_deref()),
+            ]);
+            cells
         });
-        let (mut names, mut widths): (Vec<_>, Vec<_>) = [
+        let rows: Vec<Vec<Span>> = rows.collect();
+        // Each column's widest allowed size, wide and narrow.
+        let mut columns = vec![
             ("LAST SEEN", 10, 9),
-            ("QUEUED", 7, 6),
             ("NAME", 18, 13),
+            ("QUEUED", 7, 6),
+            ("STATUS", 8, 8),
             ("MODEL", 24, 10),
             ("PROVIDER", 15, 12),
             ("HARNESS", 22, 12),
-            ("LISTEN", 8, 6),
-        ]
-        .into_iter()
-        .map(|(name, full, compact)| (name, Constraint::Length(if wide { full } else { compact })))
-        .unzip();
+        ];
         if wide {
-            names.extend(["WAKE", "READ"]);
-            widths.extend([Constraint::Length(8), Constraint::Length(9)]);
+            columns.insert(3, ("READ", 9, 9));
         }
+        // A column is as wide as its longest entry, so the gap after the
+        // longest one is the same everywhere.
+        let mut widths: Vec<Constraint> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, full, compact))| {
+                let longest = rows.iter().map(|r| r[i].width()).max().unwrap_or(0);
+                let limit = if wide { full } else { compact };
+                Constraint::Length(longest.max(name.len()).min(limit) as u16)
+            })
+            .collect();
+        let mut names: Vec<&str> = columns.iter().map(|c| c.0).collect();
         names.push("DESCRIPTION");
         widths.push(Constraint::Fill(1));
+        let rows = rows
+            .into_iter()
+            .map(|cells| Row::new(cells.into_iter().map(Cell::from)));
         let header = Row::new(names).style(bold(Color::Yellow));
         let table = Table::new(rows, widths)
             .header(header)
+            .column_spacing(if wide { 3 } else { 1 })
             .block(block)
             .highlight_spacing(HighlightSpacing::Always);
         let table = if self.focus == Focus::Agents {

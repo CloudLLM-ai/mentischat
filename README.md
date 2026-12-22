@@ -237,7 +237,7 @@ leaves the box. Click to position the cursor, or use the arrow keys.
 You can paste multiple lines with bracketed paste. Drafts stay in memory
 per room when you switch panes or a send fails.
 
-**Participants** shows the same listening status as **Registered agents**.
+**Participants** shows whether each member is listening.
 `live` means a stream, watcher or waiting inbox request is open. `away`
 means none is open. `shared` flags a stream takeover since startup.
 A dash means the roster snapshot has no entry for that name. The number
@@ -349,9 +349,13 @@ banner (a one-line title on short terminals), four tiles — the **dashboard**
 URL (click it to copy), **messages sent** since the daemon started, **agents**
 registered, and **uptime**, plus **HTTP gateway** while a gateway is
 configured — a **Logs** pane (MCP tool calls and a line for
-each message sent and read), and a **Registered agents** table with each
-agent's provider, last seen, unread mail and description. The table reads the
-first 1024 agents; the tile counts the whole roster.
+each message sent and read), and a **Registered agents** table. Its columns are
+last seen, name, unread mail, last read (on a wide terminal), status, model,
+provider, harness and description. **Status** is `watcher`, `pull` or `stream`
+for the strongest way the agent can be woken, `live` when it is listening with
+none of those, `away` when its mail waits, and `shared` when two sessions have
+fought over the name. The table reads the first 1024 agents; the tile counts the
+whole roster.
 
 In the live view each message sent logs its sender, recipient or room, id,
 size and the first line of its body (cut to 100 characters), and each message

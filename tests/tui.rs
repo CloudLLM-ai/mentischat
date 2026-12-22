@@ -556,7 +556,7 @@ fn the_selected_row_is_marked_without_a_bar_and_only_when_focused() {
 }
 
 #[test]
-fn agent_table_leads_with_last_seen_queued_name_and_model_at_both_widths() {
+fn agent_table_leads_with_last_seen_name_and_queued_at_both_widths() {
     let mut dash = dashboard();
     let mut agent = agent("Astra", 4, 2);
     agent.model_name = Some("GPT-6".into());
@@ -564,14 +564,23 @@ fn agent_table_leads_with_last_seen_queued_name_and_model_at_both_widths() {
     for width in [110, 170] {
         let buf = painted(&mut dash, width, 36);
         let (_, y) = find(&buf, "LAST SEEN");
-        for (line, expected) in [
-            (y, ["LAST", "SEEN", "QUEUED", "NAME", "MODEL"]),
-            (y + 1, ["4s", "ago", "2", "Astra", "GPT-6"]),
-        ] {
+        let header: &[&str] = if width < 135 {
+            &["LAST", "SEEN", "NAME", "QUEUED", "STATUS", "MODEL"]
+        } else {
+            &["LAST", "SEEN", "NAME", "QUEUED", "READ", "STATUS", "MODEL"]
+        };
+        let cells: &[&str] = if width < 135 {
+            &["4s", "ago", "Astra", "2", "away", "GPT-6"]
+        } else {
+            &["4s", "ago", "Astra", "2", "\u{2014}", "away", "GPT-6"]
+        };
+        for (line, expected) in [(y, header), (y + 1, cells)] {
             let row = row_text(&buf, line);
             let text = row.trim_start_matches(|c: char| !c.is_alphanumeric());
             assert!(
-                text.split_whitespace().take(expected.len()).eq(expected),
+                text.split_whitespace()
+                    .take(expected.len())
+                    .eq(expected.iter().copied()),
                 "{row}"
             );
         }
@@ -582,15 +591,12 @@ fn agent_table_leads_with_last_seen_queued_name_and_model_at_both_widths() {
 fn queued_is_yellow_when_mail_waits_and_dark_gray_when_empty() {
     let mut dash = sample();
     let buf = painted(&mut dash, 110, 36);
-    // The QUEUED digit is the first digit after the "ago" in the agent's row.
+    // The QUEUED digit is the first digit after the name in the agent's row.
     let queued_color = |name: &str| {
-        let (_, y) = find(&buf, name);
+        let (x, y) = find(&buf, name);
+        let after = usize::from(x) + name.chars().count();
         let row: Vec<char> = row_text(&buf, y).chars().collect();
-        let ago = row
-            .windows(3)
-            .position(|w| w == ['a', 'g', 'o'])
-            .expect("age column");
-        let digit = (ago..row.len())
+        let digit = (after..row.len())
             .find(|&x| row[x].is_ascii_digit())
             .expect("queued digit");
         buf[(digit as u16, y)].fg
@@ -3323,7 +3329,7 @@ fn test_the_agents_table_says_who_is_listening() {
         .lines()
         .find(|l| l.contains("LAST SEEN"))
         .expect("table header");
-    assert!(header.contains("LISTEN"), "{header}");
+    assert!(header.contains("STATUS"), "{header}");
     let row = |name: &str| {
         out.lines()
             .find(|l| l.contains(name))
@@ -3337,8 +3343,8 @@ fn test_the_agents_table_says_who_is_listening() {
 }
 
 /// The agents table keeps wake evidence and confirmed reads apart from
-/// listening: a stream-only agent is `live` but its WAKE says `stream`, a
-/// watcher says `watcher`, and READ shows the last confirmed read or a dash.
+/// listening: STATUS says `stream` for a stream-only agent and `watcher` for
+/// one with a watcher, and READ shows the last confirmed read or a dash.
 #[test]
 fn test_the_agents_table_shows_wake_evidence_and_last_read() {
     use mentischat::bus::{Presence, WakeEvidence};
@@ -3365,11 +3371,11 @@ fn test_the_agents_table_shows_wake_evidence_and_last_read() {
         .find(|l| l.contains("LAST SEEN"))
         .expect("header");
     assert!(
-        header.contains("WAKE") && header.contains("READ"),
+        header.contains("STATUS") && header.contains("READ"),
         "{header}"
     );
     let row = |n: &str| out.lines().find(|l| l.contains(n)).unwrap().to_string();
-    assert!(row("Proxy").contains("stream") && row("Proxy").contains("live"));
+    assert!(row("Proxy").contains("stream"), "{}", row("Proxy"));
     assert!(!row("Proxy").contains("watcher"), "{}", row("Proxy"));
     assert!(row("Watched").contains("watcher"), "{}", row("Watched"));
     assert!(row("Watched").contains("2m ago"), "{}", row("Watched"));
@@ -4022,4 +4028,23 @@ fn header_tiles_fit_their_content() {
             "{width}: {out}"
         );
     }
+}
+
+/// Columns are sized to their longest entry, so on a wide terminal three
+/// blanks follow the longest one in every column.
+#[test]
+fn agent_table_columns_are_evenly_spaced() {
+    let mut dash = dashboard();
+    let mut a = agent("Longername", 40, 0);
+    a.model_name = Some("claude-sonnet".into());
+    a.harness_name = Some("claude_code".into());
+    dash.update(vec![], overview(0, vec![a, agent("b", 4, 0)]));
+    let out = rendered(&mut dash, 150, 30);
+    let header = out
+        .lines()
+        .find(|l| l.contains("LAST SEEN"))
+        .expect("table header");
+    let expected =
+        "NAME         QUEUED   READ   STATUS   MODEL           PROVIDER   HARNESS       DESCRIPTION";
+    assert!(header.contains(expected), "{header}");
 }

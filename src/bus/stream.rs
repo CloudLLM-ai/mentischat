@@ -15,6 +15,12 @@
 //! [`MAX_STREAM_BYTES`] bytes are in flight, so a slow reader costs a bounded
 //! amount and pushing pauses until acks free the window.
 //!
+//! An HTTP pull can lease the same way (see [`Bus::check_inbox_leased`]): the
+//! mail sits in the same lease list, tagged with an expiry instead of a
+//! stream, so the stream's end or takeover leaves it alone, an
+//! acknowledgement through [`Bus::ack_pull`] settles it, and a lapsed one goes
+//! back as unread, in order, like a stream's.
+//!
 //! A stream counts as a parked pull for as long as it lives: sends wake it
 //! through the agent's `Notify`, the idle sweep leaves its agent alone, and,
 //! as for pulls, it is counted before it looks for mail so no send is missed.
@@ -97,7 +103,7 @@ impl Drop for StreamSession {
     fn drop(&mut self) {
         let mut st = self.agent.inner.lock();
         if st.stream_epoch == self.epoch {
-            release(&self.agent, &mut st);
+            release(&self.agent, &mut st, Release::Streams);
             // The lease outlives the stream by a grace, so the session that
             // reconnects keeps its place and nobody else slips in between.
             st.lease.close(self.clock.now_ms());
@@ -105,12 +111,44 @@ impl Drop for StreamSession {
     }
 }
 
-/// Return every lease of `agent` (its state `st` locked by the caller): direct
-/// mail to the front of the unread queue in id order, room mail by rewinding
-/// the member's cursor.
-fn release(agent: &Agent, st: &mut AgentState) {
-    let leased = std::mem::take(&mut st.leased);
-    st.leased_bytes = 0;
+/// Which leases [`release`] takes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// Only what a stream pushed: its end or a newer stream's takeover.
+    Streams,
+    /// Everything, HTTP pull leases too: a key rotation or a shutdown snapshot.
+    All,
+}
+
+/// Return the leases of `agent` that `which` names (its state `st` locked by
+/// the caller): direct mail to the front of the unread queue in id order, room
+/// mail by rewinding the member's cursor.
+fn release(agent: &Agent, st: &mut AgentState, which: Release) {
+    let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.leased)
+        .into_iter()
+        .partition(|l| which == Release::All || l.expires_ms.is_none());
+    st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
+    st.leased = kept;
+    give_back(agent, st, back);
+}
+
+/// Hand every pull lease of `agent` whose time has come at `now_ms` back to
+/// the unread queue (its state `st` locked by the caller). Returns whether
+/// any went back, so a caller that is not itself about to read can wake the
+/// agent.
+pub(super) fn expire_pull_leases(agent: &Agent, st: &mut AgentState, now_ms: u64) -> bool {
+    let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.leased)
+        .into_iter()
+        .partition(|l| l.expires_ms.is_some_and(|at| at <= now_ms));
+    st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
+    st.leased = kept;
+    let any = !back.is_empty();
+    give_back(agent, st, back);
+    any
+}
+
+/// Put `leased` (already out of `st.leased`) back where it came from.
+fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Leased>) {
     let mut direct = Vec::new();
     let mut rooms: Vec<(Arc<super::rooms::Room>, Vec<u64>)> = Vec::new();
     for lease in leased {
@@ -150,7 +188,7 @@ impl State {
             st.lease
                 .open(who, now, self.lease_timing)
                 .map_err(OpenErr::Leased)?;
-            release(agent, &mut st);
+            release(agent, &mut st, Release::Streams);
             st.stream_epoch += 1;
             st.stream_epoch
         };
@@ -170,6 +208,7 @@ impl State {
         if st.removed {
             return Err(());
         }
+        expire_pull_leases(agent, &mut st, now);
         let items = MAX_STREAM_IN_FLIGHT.saturating_sub(st.leased.len());
         let bytes = MAX_STREAM_BYTES.saturating_sub(st.leased_bytes);
         if st.stream_epoch != epoch || items == 0 || bytes == 0 {
@@ -195,26 +234,7 @@ impl State {
             return Vec::new();
         }
         st.last_seen_ms = now;
-        let (acked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.leased)
-            .into_iter()
-            .partition(|l| l.msg.id <= up_to);
-        st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
-        st.leased = kept;
-        for lease in &acked {
-            if let Some(room) = &lease.room {
-                room.acknowledge(agent, lease.msg.id);
-            }
-        }
-        let direct: Vec<Arc<super::log::Msg>> = acked
-            .iter()
-            .filter(|l| l.room.is_none())
-            .map(|l| l.msg.clone())
-            .collect();
-        self.mark_read(agent, &mut st, &direct, now);
-        if !acked.is_empty() {
-            st.last_read_ms = now;
-        }
-        acked.into_iter().map(|l| l.msg).collect()
+        self.settle_leases(agent, &mut st, up_to, now, false)
     }
 
     /// End the streams of one agent: take back its leases and invalidate
@@ -223,7 +243,7 @@ impl State {
     pub(super) fn end_streams_of(&self, agent: &Agent) {
         {
             let mut st = agent.inner.lock();
-            release(agent, &mut st);
+            release(agent, &mut st, Release::All);
             st.stream_epoch += 1;
             st.lease.clear();
         }
@@ -236,7 +256,7 @@ impl State {
         self.roster.for_each(|agent| {
             let mut st = agent.inner.lock();
             if st.stream_epoch != 0 || !st.leased.is_empty() {
-                release(agent, &mut st);
+                release(agent, &mut st, Release::All);
                 st.stream_epoch += 1;
             }
             st.lease.clear();

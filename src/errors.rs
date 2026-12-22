@@ -42,6 +42,9 @@ pub enum MailboxError {
     InvalidBody,
     /// `wait_ms` present but not an integer in `0..=30000`.
     InvalidWait,
+    /// `lease_ms` present but not an integer in `1..=300000`, or the `up_to`
+    /// of an acknowledgement is not a message id.
+    InvalidLease,
     /// The name is registered or held; `reclaim` takes it anyway. Carries
     /// free names to pick instead.
     NameTaken {
@@ -279,6 +282,7 @@ impl MailboxError {
             Self::InvalidName { .. } => "invalid_name",
             Self::InvalidBody => "invalid_body",
             Self::InvalidWait => "invalid_wait",
+            Self::InvalidLease => "invalid_lease",
             Self::InvalidDescription => "invalid_description",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidLimit => "invalid_limit",
@@ -328,6 +332,7 @@ impl MailboxError {
             | Self::InvalidRoom { .. }
             | Self::InvalidBody
             | Self::InvalidWait
+            | Self::InvalidLease
             | Self::InvalidDescription
             | Self::InvalidCursor
             | Self::InvalidKey
@@ -372,6 +377,7 @@ impl MailboxError {
             Self::InvalidName { agent } => json!({ "error": self.code(), "agent": agent }),
             Self::InvalidBody
             | Self::InvalidWait
+            | Self::InvalidLease
             | Self::InvalidDescription
             | Self::InvalidCursor
             | Self::InvalidSignature

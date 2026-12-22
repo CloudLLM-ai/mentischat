@@ -50,6 +50,7 @@ pub fn router(bus: Ctx) -> Router {
         // the GET handler) is refused rather than consuming mail it does not
         // return.
         .route("/inboxes/{agent}", get(pull).head(method_not_allowed))
+        .route("/inboxes/{agent}/ack", post(ack))
         .route("/history/{agent}", get(history))
         .route("/rooms", post(create_room).get(list_rooms))
         .route("/rooms/{room}/members", post(join_room))
@@ -183,10 +184,16 @@ async fn send_batch(State(bus): State<Ctx>, body: Result<Json<Value>, JsonReject
     Ok(Json(Value::Array(results)))
 }
 
-/// `GET /inboxes/{agent}?wait_ms=&limit=&session=` — same as check_inbox:
-/// returned messages are marked read. `session` names this running session
-/// (see [`crate::bus::SessionId`]); another session holding the inbox lease
-/// makes the call fail `inbox_leased`.
+/// `GET /inboxes/{agent}?wait_ms=&limit=&session=&lease_ms=` — same as
+/// check_inbox: returned messages are marked read. `session` names this
+/// running session (see [`crate::bus::SessionId`]); another session holding
+/// the inbox lease makes the call fail `inbox_leased`.
+///
+/// With `lease_ms` the pull is opt-in *leased*: the page is not marked read
+/// but held for that many milliseconds (1 to 300000), and the reply's `lease`
+/// object gives the id to acknowledge with `POST /inboxes/{agent}/ack`. See
+/// [`crate::bus::Bus::check_inbox_leased`]. Without it nothing differs from a
+/// plain pull.
 async fn pull(
     State(bus): State<Ctx>,
     path: Result<Path<String>, PathRejection>,
@@ -194,11 +201,29 @@ async fn pull(
 ) -> Result<Response, MailboxError> {
     let agent = path_agent(path)?;
     let Query(q) = query.map_err(|_| MailboxError::InvalidWait)?;
-    let mut params = query_params(&q, &["wait_ms", "limit", "session"]);
+    let mut params = query_params(&q, &["wait_ms", "limit", "session", "lease_ms"]);
     params["agent"] = json!(agent);
     Ok(no_store_response(
-        crate::tools::check_inbox(&bus, &params).await?,
+        crate::tools::check_inbox_leased(&bus, &params).await?,
     ))
+}
+
+/// `POST /inboxes/{agent}/ack` `{ "up_to", "session"? }` — acknowledge the
+/// page a leased pull returned (`up_to` is its `lease.ack`): the mail is
+/// marked read and the lease ends. Answers `{ acked, agent, upTo,
+/// warnings? }`; `acked` 0 means nothing was left to acknowledge. Safe to
+/// repeat.
+async fn ack(
+    State(bus): State<Ctx>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, MailboxError> {
+    let mut params = json_body(body)?;
+    let Some(object) = params.as_object_mut() else {
+        return Err(MailboxError::InvalidBody);
+    };
+    object.insert("agent".to_string(), json!(path_agent(path)?));
+    Ok(no_store_response(crate::tools::ack_inbox(&bus, &params)?))
 }
 
 /// `GET /history/{agent}?with=&room=&before=` — same as the history tool.

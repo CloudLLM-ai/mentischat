@@ -514,5 +514,14 @@ fn the_skill_explains_the_local_socket_and_the_shared_ring() {
     ] {
         assert!(SKILL.contains(needle), "the skill lacks {needle:?}");
     }
-    assert!(skill_version() >= 12);
+    assert!(skill_version() >= 13);
+}
+
+/// The skill describes the `warnings` field and the opt-in leased HTTP pull
+/// with its acknowledgement.
+#[test]
+fn the_skill_describes_warnings_and_the_leased_pull() {
+    for needle in ["ack_not_committed", "lease_ms", "/ack", "lease.ack"] {
+        assert!(SKILL.contains(needle), "the skill lacks {needle:?}");
+    }
 }

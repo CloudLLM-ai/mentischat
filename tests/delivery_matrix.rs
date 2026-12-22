@@ -424,3 +424,52 @@ fn a_lost_pull_reply_leaves_the_mail_only_in_history() {
     assert!(pull(daemon.addr, "Orion").is_empty());
     assert_eq!(history(daemon.addr, "Orion"), ["reply lost"]);
 }
+
+/// The opt-in twin of the test above: a pull that asks for a lease
+/// (`lease_ms`) holds the page instead of reading it, so a lost reply costs
+/// nothing. The retry gets the same mail, and once acknowledged it is read.
+#[test]
+fn a_lost_leased_pull_reply_returns_the_mail_to_the_next_pull() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = start(dir.path(), Journal::Off);
+    let vega = Actor::enroll(daemon.addr, "Vega", 1);
+    Actor::enroll(daemon.addr, "Orion", 2);
+    let letter = vega.letter("Orion", 1, "reply lost");
+    ok(daemon.addr, "POST", "/messages", Some(letter));
+
+    let mut socket = TcpStream::connect(daemon.addr).expect("connect");
+    write!(
+        socket,
+        "GET /inboxes/Orion?lease_ms=60000 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        daemon.addr
+    )
+    .expect("send the leased pull");
+    // A repeated leased pull answers the held page without reading anything,
+    // so polling with it cannot consume the mail the socket's pull leased.
+    until("the pull leases the mail", || {
+        let held = ok(daemon.addr, "GET", "/inboxes/Orion?lease_ms=60000", None);
+        messages(&held).len() == 1
+    });
+    drop(socket); // The reply was never read.
+
+    assert!(history(daemon.addr, "Orion").is_empty(), "not read yet");
+    assert!(
+        pull(daemon.addr, "Orion").is_empty(),
+        "a default pull sees nothing"
+    );
+    let retry = ok(daemon.addr, "GET", "/inboxes/Orion?lease_ms=60000", None);
+    assert_eq!(messages(&retry).len(), 1, "the retry gets the mail");
+    let ack = retry["lease"]["ack"]
+        .as_str()
+        .expect("an ack id")
+        .to_string();
+    let done = ok(
+        daemon.addr,
+        "POST",
+        "/inboxes/Orion/ack",
+        Some(json!({ "up_to": ack })),
+    );
+    assert_eq!(done["acked"], 1);
+    assert_eq!(history(daemon.addr, "Orion"), ["reply lost"]);
+    assert!(pull(daemon.addr, "Orion").is_empty());
+}

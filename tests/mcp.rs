@@ -119,6 +119,23 @@ async fn tools_list_shows_the_mailbox_and_room_tools_pattern_free() {
     assert!(raw.contains("check_inbox"));
 }
 
+/// The `check_inbox` description mentions the `warnings` field and that only
+/// the HTTP pull can lease.
+#[tokio::test]
+async fn check_inbox_describes_warnings_and_the_leased_pull() {
+    let (_d, app) = app();
+    let (_, resp) = rpc(&app, "tools/list", json!({})).await;
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "check_inbox")
+        .expect("check_inbox is listed");
+    let description = tool["description"].as_str().unwrap();
+    for needle in ["warnings", "ack_not_committed", "lease_ms", "/ack"] {
+        assert!(description.contains(needle), "the tool lacks {needle:?}");
+    }
+}
+
 #[tokio::test]
 async fn tool_call_after_rest_register_proves_shared_bus() {
     let (_d, mut app) = app();

@@ -165,6 +165,32 @@ async fn only_agent_routes_are_served_and_browsers_are_refused() {
     assert_eq!((status, v["error"].as_str()), (403, Some("forbidden")));
 }
 
+/// A leased pull and its acknowledgement are agent routes on the remote
+/// listener: signed by the agent whose inbox they name, and refused for
+/// anyone else.
+#[tokio::test]
+async fn a_leased_pull_and_its_ack_need_the_inbox_owners_signature() {
+    let s = server();
+    let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    enroll(&s, "alice", &alice).await;
+    enroll(&s, "bob", &bob).await;
+    let ts = now_ms();
+
+    let (status, v) = send(
+        &s,
+        call("GET", "/inboxes/alice?lease_ms=5000").signed("alice", &alice, ts, 1),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let ack = || call("POST", "/inboxes/alice/ack").body(json!({ "up_to": 1 }));
+    let (status, v) = send(&s, ack()).await;
+    assert_eq!((status, v["error"].as_str()), (401, Some("unauthorized")));
+    let (status, v) = send(&s, ack().signed("bob", &bob, ts, 2)).await;
+    assert_eq!((status, v["error"].as_str()), (403, Some("forbidden")));
+    let (status, v) = send(&s, ack().signed("alice", &alice, ts, 3)).await;
+    assert_eq!((status, v["acked"].as_u64()), (200, Some(0)), "{v}");
+}
+
 #[tokio::test]
 async fn reads_need_the_signature_of_the_agent_they_read() {
     let s = server();

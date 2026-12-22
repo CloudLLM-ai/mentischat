@@ -103,6 +103,10 @@ pub(super) struct Leased {
     pub msg: Arc<Msg>,
     /// The room it came from; `None` for direct mail.
     pub room: Option<Arc<Room>>,
+    /// `None` for mail a stream pushed (owned by the stream, given back when
+    /// it ends); `Some(ms)` for mail an HTTP pull leased, which goes back to
+    /// unread once the bus clock reaches `ms` unless it is acknowledged first.
+    pub expires_ms: Option<u64>,
 }
 
 impl AgentState {
@@ -389,6 +393,20 @@ pub(super) enum Take {
     Read(u64),
     /// A stream push: out of the queue but unread, until acked.
     Lease,
+    /// An HTTP pull that leases: as [`Take::Lease`], but the lease lapses at
+    /// this time (milliseconds since the Unix epoch) and is not tied to a
+    /// stream.
+    PullLease(u64),
+}
+
+/// What acknowledging an HTTP pull's lease found.
+pub(super) enum PullAck {
+    /// The agent has left the roster.
+    Gone,
+    /// Another session holds the agent's inbox lease; retry in this many ms.
+    Leased(u64),
+    /// The mail acknowledged (none when the lease had lapsed).
+    Acked(Vec<Arc<Msg>>),
 }
 
 /// What one pull found.
@@ -412,11 +430,16 @@ fn lease_chosen(
     chosen: &[(Arc<Msg>, Option<usize>)],
     rooms: &[Arc<Room>],
     direct: usize,
+    expires_ms: Option<u64>,
 ) {
     let moved: Vec<Arc<Msg>> = st.unread.drain(..direct).collect();
     for msg in moved {
         st.leased_bytes += msg.page_len();
-        st.leased.push(Leased { msg, room: None });
+        st.leased.push(Leased {
+            msg,
+            room: None,
+            expires_ms,
+        });
     }
     for (msg, room) in chosen {
         if let Some(i) = room {
@@ -424,6 +447,7 @@ fn lease_chosen(
             st.leased.push(Leased {
                 msg: msg.clone(),
                 room: Some(rooms[*i].clone()),
+                expires_ms,
             });
         }
     }
@@ -927,6 +951,7 @@ impl State {
         who: Option<&super::SessionId>,
         now_ms: u64,
         page: Page,
+        lease_ms: Option<u32>,
     ) -> Pulled {
         let mut st = agent.inner.lock();
         if st.removed {
@@ -937,7 +962,13 @@ impl State {
         if let Err(retry_after_ms) = st.lease.pull(who, now_ms, self.lease_timing) {
             return Pulled::Leased(retry_after_ms);
         }
+        // Mail an earlier leased pull held and nobody acknowledged goes back
+        // to unread first, so this pull (leased or not) can take it again.
+        super::stream::expire_pull_leases(agent, &mut st, now_ms);
         st.last_seen_ms = now_ms;
+        if let Some(ms) = lease_ms {
+            return self.pull_leased(agent, &mut st, now_ms, ms, page);
+        }
         let hot = agent.signal.take_hot();
         let batch = if !hot.all && hot.rooms.is_empty() {
             self.take_direct(agent, &mut st, now_ms, page)
@@ -953,6 +984,98 @@ impl State {
             st.last_read_ms = now_ms;
         }
         batch.map_or(Pulled::Nothing, Pulled::Batch)
+    }
+
+    /// A pull that leases (see [`Take::PullLease`]) for `ms` from `now_ms`.
+    ///
+    /// At most one page is out at a time: while an earlier leased pull's mail
+    /// is neither acknowledged nor expired, this hands that same page out
+    /// again (same ids, lease renewed) instead of taking more. A caller whose
+    /// reply was lost therefore gets the page back on retry, and an
+    /// acknowledgement of the page's highest id covers exactly that page.
+    fn pull_leased(
+        &self,
+        agent: &Arc<Agent>,
+        st: &mut AgentState,
+        now_ms: u64,
+        ms: u32,
+        page: Page,
+    ) -> Pulled {
+        let at = now_ms.saturating_add(u64::from(ms));
+        if st.leased.iter().any(|l| l.expires_ms.is_some()) {
+            let mut messages: Vec<Arc<Msg>> = Vec::new();
+            for held in st.leased.iter_mut().filter(|l| l.expires_ms.is_some()) {
+                held.expires_ms = Some(at);
+                messages.push(held.msg.clone());
+            }
+            messages.sort_unstable_by_key(|m| m.id);
+            let remaining = st.unread.len() + self.room_unread(agent, &st.rooms);
+            return Pulled::Batch(Batch {
+                messages,
+                remaining,
+                skipped: 0,
+            });
+        }
+        let hot = agent.signal.take_hot();
+        self.take_merged(agent, st, hot, Take::PullLease(at), page)
+            .map_or(Pulled::Nothing, Pulled::Batch)
+    }
+
+    /// Acknowledge the mail an HTTP pull leased with an id up to `up_to` for
+    /// `agent`: direct mail becomes read at `now_ms`, room mail is forgotten
+    /// (its cursor already passed it). Mail a stream holds is left alone.
+    /// Returns the messages acknowledged.
+    pub(super) fn pull_ack(
+        &self,
+        agent: &Arc<Agent>,
+        who: Option<&super::SessionId>,
+        up_to: u64,
+        now_ms: u64,
+    ) -> PullAck {
+        let mut st = agent.inner.lock();
+        if st.removed {
+            return PullAck::Gone;
+        }
+        if let Err(retry_after_ms) = st.lease.pull(who, now_ms, self.lease_timing) {
+            return PullAck::Leased(retry_after_ms);
+        }
+        st.last_seen_ms = now_ms;
+        super::stream::expire_pull_leases(agent, &mut st, now_ms);
+        let acked = self.settle_leases(agent, &mut st, up_to, now_ms, true);
+        PullAck::Acked(acked)
+    }
+
+    /// Forget the leases with an id up to `up_to` that a pull (`pulled`) or a
+    /// stream owns, marking the direct ones read at `now_ms`. Returns the
+    /// messages settled.
+    pub(super) fn settle_leases(
+        &self,
+        agent: &Arc<Agent>,
+        st: &mut AgentState,
+        up_to: u64,
+        now_ms: u64,
+        pulled: bool,
+    ) -> Vec<Arc<Msg>> {
+        let (acked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.leased)
+            .into_iter()
+            .partition(|l| l.msg.id <= up_to && l.expires_ms.is_some() == pulled);
+        st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
+        st.leased = kept;
+        for lease in &acked {
+            if let Some(room) = &lease.room {
+                room.acknowledge(agent, lease.msg.id);
+            }
+        }
+        let direct: Vec<Arc<Msg>> = acked
+            .iter()
+            .filter(|l| l.room.is_none())
+            .map(|l| l.msg.clone())
+            .collect();
+        self.mark_read(agent, st, &direct, now_ms);
+        if !acked.is_empty() {
+            st.last_read_ms = now_ms;
+        }
+        acked.into_iter().map(|l| l.msg).collect()
     }
 
     /// Mark the first `n` (at most) of the agent's unread direct mail read at
@@ -1064,7 +1187,8 @@ impl State {
             Take::Read(now_ms) => {
                 self.read_first(agent, st, direct, now_ms);
             }
-            Take::Lease => lease_chosen(st, chosen, rooms, direct),
+            Take::Lease => lease_chosen(st, chosen, rooms, direct, None),
+            Take::PullLease(at) => lease_chosen(st, chosen, rooms, direct, Some(at)),
         }
         let (mut remaining, mut skipped) = (st.unread.len(), 0);
         for (i, w) in &waiting {

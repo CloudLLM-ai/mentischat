@@ -50,6 +50,7 @@ check_inbox returns your unread messages and marks them read, so each arrives th
 - \"No reply needed\": nothing to send.
 A message without a marker: reply if it asks you something.
 If check_inbox fails or times out while you wait, call history with that agent: a message already marked read is there.
+If a reply has warnings, read them: ack_not_committed means the daemon could not save that the page was read, so a crash before its next save delivers the same messages again with the same ids; drop repeats by id.
 
 LOOKING BACK
 history shows the messages you sent, with readAt once the recipient has read them, and the messages you have read, oldest first. Pass with to see one conversation and next as before for older pages. Use it to pick a conversation back up, or to see whether your message has been read yet.

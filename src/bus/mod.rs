@@ -89,6 +89,7 @@ pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
     MAX_ROOMS, MESSAGE_OVERHEAD_BYTES,
 };
+pub use model::{PullLease, MAX_PULL_LEASE_MS};
 pub use model::{ACK_NOT_COMMITTED, MAX_DIGEST_NAMES, MAX_NOTIFY_PER_AGENT};
 pub use model::{
     MAX_LIMITED_PAGE_BYTES, MAX_OVERVIEW_AGENTS, MAX_PAGE, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
@@ -116,7 +117,7 @@ use delivery::{history_page, history_rows};
 use log::{json_len, Msg};
 use ownership::{ownership, Ownership};
 use park::{ParkGuard, Signal};
-use state::{Agent, AgentMeta, Key, Page, Pulled, State};
+use state::{Agent, AgentMeta, Key, Page, PullAck, Pulled, State};
 
 type MailErr = crate::errors::MailboxError;
 
@@ -140,6 +141,8 @@ struct Taken {
     skipped: u64,
     /// The acknowledgement could not be committed (journal `sync=full`).
     uncommitted: bool,
+    /// Set when this was a leased pull that returned mail.
+    lease: Option<model::PullLease>,
 }
 
 impl Taken {
@@ -151,6 +154,7 @@ impl Taken {
     fn into_page(self) -> InboxPage {
         InboxPage {
             agent: self.agent.to_string(),
+            lease: self.lease,
             messages: self.messages.iter().map(|m| m.to_wire()).collect(),
             remaining: self.remaining as i64,
             skipped: self.skipped,
@@ -169,6 +173,25 @@ impl Taken {
             remaining: 0,
             skipped: 0,
             uncommitted: false,
+            lease: None,
+        }
+    }
+}
+
+/// How a pull hands mail out: marks it read, or leases it until acknowledged.
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    /// Read when handed out (the default).
+    Read,
+    /// Leased for this many milliseconds.
+    Lease(u32),
+}
+
+impl Delivery {
+    fn lease_ms(self) -> Option<u32> {
+        match self {
+            Self::Read => None,
+            Self::Lease(ms) => Some(ms),
         }
     }
 }
@@ -1292,8 +1315,96 @@ impl Bus {
         limit: Option<usize>,
         who: Option<&SessionId>,
     ) -> Result<InboxPage, MailErr> {
+        self.check_inbox_with(name, wait_ms, limit, who, Delivery::Read)
+            .await
+    }
+
+    /// [`check_inbox_as`](Self::check_inbox_as) that *leases* the page
+    /// instead of marking it read, for a caller that must not lose mail when
+    /// the reply never arrives (an HTTP client on a flaky link).
+    ///
+    /// The mail stays unread: it counts in the roster's `queued`, shows in
+    /// `history` as the recipient's unread mail and is not journaled as read.
+    /// The page carries a [`PullLease`] naming the id to acknowledge with
+    /// [`ack_pull`](Self::ack_pull) and how long the lease lasts (`lease_ms`,
+    /// 1 to [`MAX_PULL_LEASE_MS`]). Until then at most one page is out: a
+    /// repeated leased pull returns the same page again and renews the lease,
+    /// and a default pull sees nothing of it. When the lease lapses without an
+    /// acknowledgement the mail is unread again, in order, and a parked pull
+    /// or stream is woken for it; it is then delivered again with the same
+    /// ids, so a client drops what it already has.
+    ///
+    /// An empty result carries no lease.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_inbox_as`](Self::check_inbox_as); `invalid_lease` when
+    /// `lease_ms` is 0 or above [`MAX_PULL_LEASE_MS`].
+    pub async fn check_inbox_leased(
+        &self,
+        name: &AgentName,
+        wait_ms: u32,
+        limit: Option<usize>,
+        who: Option<&SessionId>,
+        lease_ms: u32,
+    ) -> Result<InboxPage, MailErr> {
+        if lease_ms == 0 || lease_ms > MAX_PULL_LEASE_MS {
+            return Err(MailErr::InvalidLease);
+        }
+        self.check_inbox_with(name, wait_ms, limit, who, Delivery::Lease(lease_ms))
+            .await
+    }
+
+    /// Acknowledge the page a leased pull handed out: every message it
+    /// leased with an id up to `up_to` is marked read now (and journaled as
+    /// read), and the lease ends. Mail a stream holds is not touched. Safe to
+    /// repeat: a second acknowledgement of the same id acknowledges nothing
+    /// (`acked` 0), as does one that arrives after the lease lapsed, in which
+    /// case the mail is unread again and will come back.
+    ///
+    /// `who` is the session of the pull, fenced by the inbox lease like a
+    /// pull (see [`SessionId`]).
+    ///
+    /// # Errors
+    ///
+    /// `shutting_down`; `unregistered`; `inbox_leased` when another session
+    /// holds the agent's inbox lease.
+    pub fn ack_pull(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+        up_to: u64,
+    ) -> Result<AckReport, MailErr> {
+        // Held so close sees this ack in its snapshot (see `Bus::close`).
+        let _gate = self.send_gate.enter();
+        let state = self.open()?;
+        let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
+        let now = self.now_ms();
+        let acked = match state.pull_ack(&agent, who, up_to, now) {
+            PullAck::Gone => return Err(state.unregistered(name.as_str())),
+            PullAck::Leased(retry_after_ms) => {
+                return Err(lease::leased(&agent.name, retry_after_ms))
+            }
+            PullAck::Acked(acked) => acked,
+        };
+        let uncommitted = self.journal_read(&acked).is_err();
+        self.traffic.read(&agent.name, &acked, now);
+        Ok(AckReport {
+            acked: acked.len(),
+            uncommitted,
+        })
+    }
+
+    async fn check_inbox_with(
+        &self,
+        name: &AgentName,
+        wait_ms: u32,
+        limit: Option<usize>,
+        who: Option<&SessionId>,
+        delivery: Delivery,
+    ) -> Result<InboxPage, MailErr> {
         let page = Page::limited(limit);
-        let (taken, mut signal) = self.pull_now(name, who, page)?;
+        let (taken, mut signal) = self.pull_now(name, who, page, delivery)?;
         if wait_ms == 0 || taken.delivers() {
             return Ok(taken.into_page());
         }
@@ -1309,7 +1420,7 @@ impl Bus {
                 let notified = signal.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                match self.pull_wait(name, &signal, deadline, who, page)? {
+                match self.pull_wait(name, &signal, deadline, who, page, delivery)? {
                     Pull::Ready(taken) => return Ok(taken.into_page()),
                     Pull::Retarget(fresh) => Some(fresh),
                     Pull::Park(_slot) => {
@@ -1353,10 +1464,11 @@ impl Bus {
         name: &AgentName,
         who: Option<&SessionId>,
         page: Page,
+        delivery: Delivery,
     ) -> Result<(Taken, Arc<Signal>), MailErr> {
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
-        let taken = self.take(state, &agent, name, who, page)?;
+        let taken = self.take(state, &agent, name, who, page, delivery)?;
         Ok((
             taken.unwrap_or_else(|| Taken::empty(agent.name.clone())),
             agent.signal.clone(),
@@ -1372,13 +1484,18 @@ impl Bus {
         name: &AgentName,
         who: Option<&SessionId>,
         page: Page,
+        delivery: Delivery,
     ) -> Result<Option<Taken>, MailErr> {
         // Held so close sees this pull's read marks in its snapshot.
         let _gate = self.send_gate.enter();
-        match state.pull(agent, who, self.now_ms(), page) {
+        match state.pull(agent, who, self.now_ms(), page, delivery.lease_ms()) {
             Pulled::Gone => Err(state.unregistered(name.as_str())),
             Pulled::Leased(retry_after_ms) => Err(lease::leased(&agent.name, retry_after_ms)),
             Pulled::Nothing => Ok(None),
+            Pulled::Batch(batch) if delivery.lease_ms().is_some() => {
+                let now = self.now_ms();
+                Ok(Some(self.leased_batch(agent, batch, delivery, now)))
+            }
             Pulled::Batch(batch) => Ok(Some({
                 let now = self.now_ms();
                 let uncommitted = self.journal_read(&batch.messages).is_err();
@@ -1398,9 +1515,63 @@ impl Bus {
                     remaining: batch.remaining,
                     skipped: batch.skipped,
                     uncommitted,
+                    lease: None,
                 }
             })),
         }
+    }
+
+    /// A leased pull's batch as the page to hand out: nothing is read or
+    /// journaled yet, and the lease timer is armed.
+    fn leased_batch(
+        &self,
+        agent: &Arc<Agent>,
+        batch: state::Batch,
+        delivery: Delivery,
+        now: u64,
+    ) -> Taken {
+        let ms = delivery.lease_ms().unwrap_or_default();
+        let ack = batch.messages.iter().map(|m| m.id).max().unwrap_or(0);
+        self.telemetry.record_deliveries(
+            &agent.name,
+            batch
+                .messages
+                .iter()
+                .map(|m| (m.room.as_deref(), m.created_ms)),
+            false,
+            now,
+        );
+        self.arm_lease_timer(agent.clone(), ms);
+        Taken {
+            agent: agent.name.clone(),
+            messages: batch.messages,
+            remaining: batch.remaining,
+            skipped: batch.skipped,
+            uncommitted: false,
+            lease: Some(model::PullLease {
+                ack: ack.to_string(),
+                expires_in_ms: u64::from(ms),
+            }),
+        }
+    }
+
+    /// Give a leased pull's mail back and wake the agent once `ms` have
+    /// passed, if nobody acknowledged it (or renewed the lease) by then. The
+    /// pulls and streams that come later also hand lapsed leases back when
+    /// they look, so this only matters for waking someone already waiting.
+    fn arm_lease_timer(&self, agent: Arc<Agent>, ms: u32) {
+        let clock = self.clock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(u64::from(ms) + 2)).await;
+            let returned = {
+                let mut st = agent.inner.lock();
+                !st.removed && stream::expire_pull_leases(&agent, &mut st, clock.now_ms())
+            };
+            if returned {
+                agent.signal.notify.notify_one();
+                agent.signal.ring();
+            }
+        });
     }
 
     /// One pass of a waiting pull: take mail if there is any, else say the
@@ -1416,6 +1587,7 @@ impl Bus {
         deadline: Instant,
         who: Option<&SessionId>,
         page: Page,
+        delivery: Delivery,
     ) -> Result<Pull, MailErr> {
         let state = self.open()?;
         // The agent was waiting all along; taking also records when the pull
@@ -1427,7 +1599,7 @@ impl Bus {
         // Counted as parked before the inbox is looked at, so a send that
         // lands in between wakes this pull (see `ParkGuard::try_new`).
         let slot = ParkGuard::try_new(signal.clone(), MAX_WAITERS_PER_AGENT);
-        if let Some(taken) = self.take(state, &agent, name, who, page)? {
+        if let Some(taken) = self.take(state, &agent, name, who, page, delivery)? {
             return Ok(Pull::Ready(taken));
         }
         if Instant::now() >= deadline {

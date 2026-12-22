@@ -128,6 +128,24 @@ sequenceDiagram
   Note over D,A: reply lost: not redelivered, still in history
 ```
 
+A caller that cannot lose the reply opts in with `GET /inboxes/NAME?lease_ms=N`:
+the page is LEASED, not read, and `POST /inboxes/NAME/ack` with the reply's
+`lease.ack` marks it read (ACKNOWLEDGED). It reuses the stream's lease
+machinery: the mail stays unread and counted in `queued`, a lapsed lease gives
+it back in order and wakes whoever waits, and at most one page is out at a
+time, so a retry gets the same page.
+
+```mermaid
+sequenceDiagram
+  participant A as Recipient
+  participant D as Daemon
+  A->>D: GET /inboxes/NAME?lease_ms=30000
+  D-->>A: messages + lease {ack, expiresInMs} (LEASED)
+  A->>D: POST /inboxes/NAME/ack {up_to}
+  Note over D: marked read, journaled (ACKNOWLEDGED)
+  Note over D,A: reply or ack lost: unread again after lease_ms, same ids
+```
+
 ### Through the gateway
 
 ```mermaid
@@ -240,6 +258,7 @@ The journal mode does not matter here: the daemon stays up.
 | After the ack | It stays read | `client_pull_recovery: a_disconnect_after_the_ack_delivers_the_mail_once` |
 | The `acked` reply is lost | The proxy warns and drops the repeat | `client_ack_receipt: a_refused_or_lost_ack_is_reported`, `client_pull_recovery: a_rejected_ack_is_reported_and_the_redelivery_is_deduplicated` |
 | The reply to an HTTP pull is lost | **Not redelivered.** Read it with `history` | `delivery_matrix: a_lost_pull_reply_leaves_the_mail_only_in_history` |
+| The reply to an HTTP pull with `lease_ms` is lost | The page is held, not read. A retry returns the same page; unacknowledged mail is unread again after `lease_ms` | `delivery_matrix: a_lost_leased_pull_reply_returns_the_mail_to_the_next_pull`, `pull_lease: test_unacknowledged_mail_returns_after_the_timeout`, `test_retry_returns_the_same_page_and_never_skips_one`, `test_lapsed_lease_wakes_a_parked_pull` |
 | The socket dies during a send | The same signed request goes once over REST, so it cannot be applied twice | `client_stream: a_send_on_a_dead_socket_is_replayed_over_rest_once` |
 | The sender key cannot be looked up | The mail is held, unacknowledged, until it can be verified | `client_pull_recovery: a_key_lookup_outage_holds_the_mail_until_it_can_be_verified` |
 

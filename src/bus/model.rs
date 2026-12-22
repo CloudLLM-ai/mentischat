@@ -27,6 +27,8 @@ pub const MAX_LIMITED_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_RETURN_BYTES: usize = 16 * 1024;
 /// Upper bound of `wait_ms`.
 pub const MAX_WAIT_MS: u32 = 30_000;
+/// Longest an HTTP pull may lease its page (`lease_ms`): five minutes.
+pub const MAX_PULL_LEASE_MS: u32 = 300_000;
 /// Max parked pulls per name; an additional park fails.
 pub const MAX_WAITERS_PER_AGENT: usize = 8;
 /// Cap on roster rows — bounds the number of parked pulls (8 per name).
@@ -452,6 +454,11 @@ pub struct DiscardOutcome {
 pub struct InboxPage {
     /// Pulled name.
     pub agent: String,
+    /// Present only on a pull that asked for a lease (`lease_ms`) and got
+    /// mail: what to acknowledge and how long the lease lasts. Absent from a
+    /// default pull, whose mail is read when the reply is built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<PullLease>,
     /// Delivered messages, now marked read. Each message is handed out by
     /// `check_inbox` once; `history` shows it again.
     pub messages: Vec<Message>,
@@ -470,6 +477,32 @@ pub struct InboxPage {
     /// which a client drops).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// What a leased HTTP pull tells the caller about its page (see
+/// [`Bus::check_inbox_leased`](super::Bus::check_inbox_leased)).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::PullLease;
+///
+/// let lease = PullLease { ack: "42".to_string(), expires_in_ms: 30_000 };
+/// assert_eq!(
+///     serde_json::to_string(&lease).unwrap(),
+///     r#"{"ack":"42","expiresInMs":30000}"#
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullLease {
+    /// The highest message id of the page, as a string like every id on the
+    /// wire: the `up_to` to acknowledge.
+    pub ack: String,
+    /// Milliseconds from this reply's creation until the page goes back to
+    /// unread if it is not acknowledged. A retry of the pull before then
+    /// returns the same page and renews the lease.
+    pub expires_in_ms: u64,
 }
 
 /// The warning a reader gets when its acknowledgement was not committed

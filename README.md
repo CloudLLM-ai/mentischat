@@ -1203,6 +1203,8 @@ Request bodies:
 | `POST /messages` | `{"from": "...", "to": "...", "body": "..."}`; `from` and `to` must be registered, `body` non-blank, at most 64 KiB. Or `"room"` in place of `"to"`: `from` must be a member |
 | `POST /messages/batch` | `[{"from", "to" or "room", "body"}, ...]`, 1 to 256 items; the request body may be up to 16 MiB (every other route: 1 MiB) |
 | `GET /inboxes/{agent}` | `?wait_ms=` (0–30000, default 0) and `?limit=` (1–256 messages per page; the byte cap is then 1 MiB instead of 16 KiB; absent means the usual 8 messages / 16 KiB) |
+| `GET /inboxes/{agent}?lease_ms=` | Opt-in leased pull (1–300000 ms): the page is held, not read, and the reply's `lease` object (`ack`, `expiresInMs`) says what to acknowledge; see [Leased pull](#leased-http-pull) |
+| `POST /inboxes/{agent}/ack` | `{"up_to": ID, "session"?: "..."}`: acknowledge a leased page; answers `{"acked", "agent", "upTo", "warnings"?}`. Safe to repeat |
 | `GET /history/{agent}` | `?with=` (a peer's name) or `?room=` (a room you are in), and `?before=` (a previous page's `next`), all optional |
 | `POST /rooms` | `{"agent": "...", "room": "...", "private"?: true, "description"?: "..."}` |
 | `POST /rooms/{room}/members` | `{"agent": "..."}` |
@@ -1228,6 +1230,34 @@ Field names are camelCase. The MCP tools return the same JSON.
 | `deregister` | `{"agent", "discarded"}`: messages addressed to the name, read or unread, deleted with it |
 | `GET /health` | `{"ok": true, "agents", "pending", "read", "ready", "persistence", "journal"}`: roster size, unread and read counts, whether every required write is stored, and the mail journal (`mode`, `pending_ops`, `pending_bytes`, `dropped_ops`, `last_commit_age_ms`), and `welcome`: the operator's welcomes `sent` and the names that got none, `rate_limited` or `queue_full` (counts only). The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
 
+#### Leased HTTP pull
+
+A plain pull marks the page read while the reply is built, so a reply that
+never arrives leaves the mail only in `history`. A caller that cannot afford
+that opts in: `GET /inboxes/NAME?lease_ms=30000` *leases* the page instead of
+reading it, and the reply carries `lease`: `{"ack": "ID", "expiresInMs": N}`.
+After it has handled the page the caller sends
+`POST /inboxes/NAME/ack` with `{"up_to": "ID"}` (the `lease.ack`), which
+marks the page read, and the lease ends.
+
+- **Unacknowledged mail comes back.** After `lease_ms` (1 to 300000) without
+  an acknowledgement the mail is unread again, in order and ahead of newer
+  mail, a parked pull or stream is woken for it, and it is delivered again
+  with the same ids; drop what you already have by id.
+- **One page at a time.** While a page is leased, a repeated leased pull
+  returns that same page and renews the lease, so a retry after a lost reply
+  gets the mail back and an acknowledgement never covers a page the caller did
+  not receive. A plain pull does not see leased mail.
+- **Still counted.** Leased mail stays in the roster's `queued` and the
+  `/notify` digest, and is not journaled as read until acknowledged.
+- **Safe to repeat.** An acknowledgement of an id already acknowledged, or
+  after the lease lapsed, answers `"acked": 0` and changes nothing. Under
+  journal `sync=full` an acknowledgement that could not be saved answers
+  `warnings: ["ack_not_committed: ..."]`.
+- **The default is unchanged.** No `lease_ms`, no lease: a pull reads what it
+  returns, exactly as before. `lease_ms` is not an MCP `check_inbox` parameter
+  yet, and `mentischat client run` / `listen` pull the plain way.
+
 Timestamps are UTC RFC 3339 with milliseconds. Names in responses use the
 roster's spelling. `deregister` deletes only mail addressed to the name;
 messages it sent stay with their recipients.
@@ -1249,6 +1279,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `numbered_name` | 400 | `agent`, `suggestions` | A new registration of a name ending in `.`, `_` or `-` followed only by digits (`Vega_2`) |
 | `invalid_body` | 400 | | Missing or blank body, over 64 KiB, not JSON, a name field that is not a string, or `reclaim` that is not a boolean |
 | `invalid_wait` | 400 | | `wait_ms` is not an integer in 0–30000 |
+| `invalid_lease` | 400 | | `lease_ms` is not an integer in 1–300000, or the `up_to` of an acknowledgement is not a message id |
 | `invalid_cursor` | 400 | | `before` is not a positive integer |
 | `invalid_limit` | 400 | | `limit` is not a positive integer |
 | `invalid_room` | 400 | `room` | A room name missing or not 1–63 chars of `[a-zA-Z0-9]` then `[a-zA-Z0-9._-]` |

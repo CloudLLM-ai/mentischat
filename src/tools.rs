@@ -120,7 +120,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "check_inbox" => Some(
             ToolMetadata::new(
                 "check_inbox",
-                "Return the next batch of unread messages for this registered name and mark them read: check_inbox returns each message once (history shows it again). Room messages arrive here too, mixed in oldest first with direct mail and marked with their room; skipped appears when a full room pushed messages out before you read them. wait_ms 0 just checks. While waiting for a reply, use wait_ms 30000 and call again after an empty result, up to 10 times in a row. If remaining > 0, call again with wait_ms 0.",
+                "Return the next batch of unread messages for this registered name and mark them read: check_inbox returns each message once (history shows it again). Room messages arrive here too, mixed in oldest first with direct mail and marked with their room; skipped appears when a full room pushed messages out before you read them. wait_ms 0 just checks. While waiting for a reply, use wait_ms 30000 and call again after an empty result, up to 10 times in a row. If remaining > 0, call again with wait_ms 0. A reply may carry warnings: ack_not_committed means the daemon could not save that the page was read, so a crash before its next save delivers the same messages again with the same ids; drop repeats by id and tell the user its storage is failing. This tool always reads what it returns; over HTTP, GET /inboxes/NAME?lease_ms=N leases the page until POST /inboxes/NAME/ack (see the skill).",
             )
             .with_parameter(str_param("agent", "Your registered name"))
             .with_parameter(
@@ -359,6 +359,91 @@ pub async fn check_inbox(bus: &Bus, params: &Value) -> Result<InboxPage, Mailbox
     let session = optional(params.get("session"), SessionId::parse)?;
     bus.check_inbox_as(&agent, wait_ms, limit, session.as_ref())
         .await
+}
+
+/// The leased variant of [`check_inbox`], behind `GET /inboxes/{agent}` when
+/// `lease_ms` is given: `lease_ms` (1 to [`crate::bus::MAX_PULL_LEASE_MS`])
+/// leases the page instead of marking it read, and the result carries a
+/// `lease` object. Without `lease_ms` this is exactly [`check_inbox`], so a
+/// caller can pass the query through whether or not it opted in.
+///
+/// # Errors
+///
+/// As [`check_inbox`]; `invalid_lease` for a `lease_ms` that is not an
+/// integer in range.
+pub async fn check_inbox_leased(bus: &Bus, params: &Value) -> Result<InboxPage, MailboxError> {
+    let Some(lease_ms) = parse_lease_ms(params.get("lease_ms"))? else {
+        return check_inbox(bus, params).await;
+    };
+    let agent = required_name(params, "agent")?;
+    let wait_ms = parse_wait_ms(params.get("wait_ms"))?;
+    let limit = parse_limit(params.get("limit"))?;
+    let session = optional(params.get("session"), SessionId::parse)?;
+    bus.check_inbox_leased(&agent, wait_ms, limit, session.as_ref(), lease_ms)
+        .await
+}
+
+/// What `POST /inboxes/{agent}/ack` answers.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAck {
+    /// Messages marked read by this acknowledgement.
+    pub acked: usize,
+    /// The name.
+    pub agent: String,
+    /// The id acknowledged up to, as a string.
+    pub up_to: String,
+    /// `ack_not_committed: ...` when the journal is on `sync=full` and the
+    /// acknowledgement could not be saved (see [`InboxPage`]). Absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Acknowledge the page of a leased pull (`GET /inboxes/{agent}?lease_ms=`):
+/// `agent` and `up_to` (the page's `lease.ack`, a number or a string of
+/// digits) are required, `session` is the one the pull named. `acked` counts
+/// the messages marked read; 0 means nothing was left to acknowledge (already
+/// acknowledged, or the lease had lapsed and the mail is unread again).
+///
+/// # Errors
+///
+/// `invalid_name`; `invalid_lease` when `up_to` is missing or not a message
+/// id; `invalid_body` for a bad `session`; and as [`crate::bus::Bus::ack_pull`].
+pub fn ack_inbox(bus: &Bus, params: &Value) -> Result<InboxAck, MailboxError> {
+    let agent = required_name(params, "agent")?;
+    let up_to = params
+        .get("up_to")
+        .and_then(uint)
+        .filter(|id| *id > 0)
+        .ok_or(MailboxError::InvalidLease)?;
+    let session = optional(params.get("session"), SessionId::parse)?;
+    let report = bus.ack_pull(&agent, session.as_ref(), up_to)?;
+    Ok(InboxAck {
+        acked: report.acked,
+        agent: agent.to_string(),
+        up_to: up_to.to_string(),
+        warnings: if report.uncommitted {
+            vec![crate::bus::ACK_NOT_COMMITTED.to_string()]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// Contract `lease_ms` semantics: absent/null/empty -> no lease; an integer
+/// or digit string in `1..=MAX_PULL_LEASE_MS` -> that; anything else ->
+/// `invalid_lease`.
+pub fn parse_lease_ms(v: Option<&Value>) -> Result<Option<u32>, MailboxError> {
+    let raw = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.is_empty() => return Ok(None),
+        Some(v) => uint(v),
+    };
+    raw.and_then(|w| u32::try_from(w).ok())
+        .filter(|w| (1..=crate::bus::MAX_PULL_LEASE_MS).contains(w))
+        .map(Some)
+        .ok_or(MailboxError::InvalidLease)
 }
 
 /// Pull a required name field: missing or empty is `invalid_name`, a

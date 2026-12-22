@@ -405,7 +405,9 @@ fn classify(method: &Method, path: &str) -> Access {
         | ("PUT", ["agents", _, "keypackages"]) => Access::PathAgent,
         ("POST", ["agents", _, "keypackages", "take"]) => Access::Anyone,
         ("POST", ["messages"] | ["messages", "batch"]) => Access::BodyFrom,
-        ("GET", ["inboxes", _] | ["history", _]) => Access::PathAgent,
+        ("GET", ["inboxes", _] | ["history", _]) | ("POST", ["inboxes", _, "ack"]) => {
+            Access::PathAgent
+        }
         ("GET", ["rooms"] | ["signed", "rooms", _] | ["signed", "rooms", _, "welcome"]) => {
             Access::QueryAgent
         }

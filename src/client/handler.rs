@@ -152,7 +152,14 @@ impl Bound {
             return;
         };
         match stream.ack_confirmed(up_to).await {
-            Ok(()) => self.seen.acknowledged(up_to),
+            Ok(()) => {
+                self.seen.acknowledged(up_to);
+                // The daemon could not commit this ack (journal sync=full):
+                // the next page tells the reader.
+                if let Some(warning) = stream.take_ack_warning() {
+                    self.ack_warning = Some(warning);
+                }
+            }
             Err(e) => {
                 tracing::warn!(agent = %self.client.agent(), error = %e, "deferred ack failed; the repeat will be dropped");
                 self.ack_warning = Some(format!(
@@ -1421,6 +1428,9 @@ async fn pull_from_stream(
         (Some(up_to), Some(stream)) => match stream.ack_confirmed(up_to).await {
             Ok(()) => {
                 bound.seen.acknowledged(up_to);
+                if let Some(warning) = stream.take_ack_warning() {
+                    bound.ack_warning = Some(warning);
+                }
                 None
             }
             Err(e) => Some(e),

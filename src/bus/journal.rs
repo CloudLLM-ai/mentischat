@@ -681,19 +681,26 @@ impl Bus {
     }
 
     /// `messages` were acknowledged (read); room mail is not journaled.
-    pub(super) fn journal_read(&self, messages: &[Arc<Msg>]) {
+    ///
+    /// An acknowledgement cannot be undone (the mail is already handed out),
+    /// so a failed `Full` commit does not fail the read: it stays queued, is
+    /// reported by health and retried, and the caller is told through the
+    /// error so it can warn its reader that a crash now delivers the mail
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Under `Full` sync, the failed commit's class.
+    pub(super) fn journal_read(&self, messages: &[Arc<Msg>]) -> Result<(), StoreFault> {
         if self.journal.is_none() {
-            return;
+            return Ok(());
         }
         let direct = messages
             .iter()
             .filter(|m| m.room.is_none())
             .map(|m| Op::Upsert(m.clone()))
             .collect();
-        // An acknowledgement cannot be undone (the mail is already handed
-        // out), so a failed `Full` commit is reported by health and retried,
-        // not by failing the pull: after a crash the mail returns unread.
-        let _ = self.journal_push(direct);
+        self.journal_push(direct)
     }
 
     /// The agent under `folded` left the roster with its mail.

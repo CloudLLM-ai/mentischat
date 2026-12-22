@@ -89,7 +89,7 @@ pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
     MAX_ROOMS, MESSAGE_OVERHEAD_BYTES,
 };
-pub use model::{MAX_DIGEST_NAMES, MAX_NOTIFY_PER_AGENT};
+pub use model::{ACK_NOT_COMMITTED, MAX_DIGEST_NAMES, MAX_NOTIFY_PER_AGENT};
 pub use model::{
     MAX_LIMITED_PAGE_BYTES, MAX_OVERVIEW_AGENTS, MAX_PAGE, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
     MAX_STREAM_BYTES, MAX_STREAM_IN_FLIGHT,
@@ -106,7 +106,7 @@ pub use signed::{
 };
 pub use signed_persist::{verify_signed_record, RecordSummary};
 pub use snapshot::{remove_snapshot, SnapshotError};
-pub use stream::{Push, PushFrame, StreamSession};
+pub use stream::{AckReport, Push, PushFrame, StreamSession};
 pub use traffic::{
     Activity, ActivityKind, TrafficLog, ACTIVITY_CAPACITY, ACTIVITY_WATCH_MS, PREVIEW_CHARS,
 };
@@ -138,6 +138,8 @@ struct Taken {
     messages: Vec<Arc<Msg>>,
     remaining: usize,
     skipped: u64,
+    /// The acknowledgement could not be committed (journal `sync=full`).
+    uncommitted: bool,
 }
 
 impl Taken {
@@ -152,6 +154,11 @@ impl Taken {
             messages: self.messages.iter().map(|m| m.to_wire()).collect(),
             remaining: self.remaining as i64,
             skipped: self.skipped,
+            warnings: if self.uncommitted {
+                vec![model::ACK_NOT_COMMITTED.to_string()]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -161,6 +168,7 @@ impl Taken {
             messages: Vec::new(),
             remaining: 0,
             skipped: 0,
+            uncommitted: false,
         }
     }
 }
@@ -1362,7 +1370,7 @@ impl Bus {
             Pulled::Nothing => Ok(None),
             Pulled::Batch(batch) => Ok(Some({
                 let now = self.now_ms();
-                self.journal_read(&batch.messages);
+                let uncommitted = self.journal_read(&batch.messages).is_err();
                 self.traffic.read(&agent.name, &batch.messages, now);
                 self.telemetry.record_deliveries(
                     &agent.name,
@@ -1378,6 +1386,7 @@ impl Bus {
                     messages: batch.messages,
                     remaining: batch.remaining,
                     skipped: batch.skipped,
+                    uncommitted,
                 }
             })),
         }

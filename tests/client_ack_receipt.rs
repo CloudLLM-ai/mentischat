@@ -21,6 +21,9 @@ use tokio_tungstenite::tungstenite::Message;
 enum Answer {
     /// Reply `acked` with the frame's `ref` only after the gate is released.
     AfterRelease(Arc<Notify>),
+    /// Reply `acked` at once, with the `warning` a daemon sets when its
+    /// journal could not commit the acknowledgement.
+    Warn,
     /// Never reply, like a daemon that predates `acked`.
     Never,
     /// Reply with an `error` frame carrying the `ref`.
@@ -81,6 +84,10 @@ async fn serve_one(
             (Answer::AfterRelease(gate), Some(r)) => {
                 gate.notified().await;
                 json!({"type": "acked", "ref": r, "upTo": ack["upTo"].to_string()})
+            }
+            (Answer::Warn, Some(r)) => {
+                json!({"type": "acked", "ref": r, "upTo": ack["upTo"].to_string(),
+                    "warning": "ack_not_committed: test"})
             }
             (Answer::Refuse, Some(r)) => {
                 json!({"type": "error", "ref": r, "error": "shutting_down"})
@@ -434,4 +441,17 @@ async fn a_refused_or_lost_ack_is_reported() {
     let mut stream = connected_with_mail(addr).await;
     let lost = stream.ack_confirmed(1).await;
     assert!(matches!(lost, Err(ClientError::Transport(_))), "{lost:?}");
+}
+
+/// An `acked` receipt with a `warning` still confirms the ack, and the
+/// warning is kept for the reader until taken once.
+#[tokio::test]
+async fn an_acked_warning_is_kept_for_the_reader_and_taken_once() {
+    let (addr, _seen) = stand_in(Answer::Warn).await;
+    let mut stream = connected_with_mail(addr).await;
+    assert_eq!(stream.take_ack_warning(), None);
+    stream.ack_confirmed(1).await.unwrap();
+    let warning = stream.take_ack_warning().expect("the daemon's warning");
+    assert!(warning.starts_with("ack_not_committed"), "{warning}");
+    assert_eq!(stream.take_ack_warning(), None, "taken once");
 }

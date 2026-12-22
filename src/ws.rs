@@ -35,7 +35,11 @@
 //!   `ack` without a `ref` gets no reply; one that fails gets an `error`
 //!   frame, with its `ref` if it had one. An `ack` from a stream a newer one
 //!   has replaced applies nothing and gets `{"type":"error","error":
-//!   "stream_superseded"}`, never `acked`.
+//!   "stream_superseded"}`, never `acked`. With the mail journal on
+//!   `sync=full`, an `acked` whose acknowledgement could not be committed to
+//!   disk also carries `"warning":"ack_not_committed: ..."`: the mail is read
+//!   in memory, and a crash before the next successful commit delivers it
+//!   again.
 //! - `{"type":"receipt","ref":..,...}` and `{"type":"error","ref":..,"error":..}`:
 //!   the reply to a `send`, with the `send_message` receipt or the contract
 //!   error. `{"type":"batch","ref":..,"results":[...]}`: the replies to a
@@ -694,8 +698,14 @@ async fn reply_to(bus: &Bus, session: &StreamSession, ring: &RingUse, text: &str
                 Some(error_frame(&MailboxError::InvalidBody, reference.as_ref()))
             }
         }
-        Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack_live(session, up_to) {
-            Ok(Some(_)) => reference.map(|r| acked_frame(up_to, &r)),
+        Ok(ClientFrame::Ack { up_to, reference }) => match bus.stream_ack_report(session, up_to) {
+            Ok(Some(report)) => reference.map(|r| {
+                let mut frame = acked_frame(up_to, &r);
+                if report.uncommitted {
+                    frame["warning"] = json!(crate::bus::ACK_NOT_COMMITTED);
+                }
+                frame
+            }),
             Ok(None) => Some(superseded_frame(reference.as_ref())),
             Err(e) => Some(error_frame(&e, reference.as_ref())),
         },

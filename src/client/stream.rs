@@ -376,6 +376,9 @@ pub struct ClientStream {
     /// Plain acks still to send before the next waited-on one, after a
     /// daemon of unknown capabilities did not answer.
     legacy_acks_left: u32,
+    /// The `warning` of the last `acked` receipt, until taken (see
+    /// [`take_ack_warning`](Self::take_ack_warning)).
+    ack_warning: Option<String>,
     closed_reported: bool,
 }
 
@@ -471,6 +474,7 @@ impl ClientStream {
             skipped: 0,
             agent: agent.to_string(),
             legacy_acks_left: 0,
+            ack_warning: None,
             closed_reported: false,
         }
     }
@@ -774,6 +778,9 @@ impl ClientStream {
             .await?
         {
             Waited::Reply(reply) => {
+                if let Some(warning) = reply.get("warning").and_then(Value::as_str) {
+                    self.ack_warning = Some(warning.to_owned());
+                }
                 let outcome = reply_body(reply).map(|_| ());
                 if outcome.is_ok() {
                     // An `acked` is proof, announced or not.
@@ -796,6 +803,15 @@ impl ClientStream {
                 Ok(())
             }
         }
+    }
+
+    /// The warning the daemon put on an `acked` receipt since the last call,
+    /// if any. A daemon with the mail journal on `sync=full` sets it
+    /// (`ack_not_committed: ...`) when it could not commit the
+    /// acknowledgement to disk: the mail is read, but a crash of the daemon
+    /// before it commits delivers it again. Callers pass it on to the reader.
+    pub fn take_ack_warning(&mut self) -> Option<String> {
+        self.ack_warning.take()
     }
 
     /// Follow what arrives on this stream: the receiver changes each time the
@@ -1777,6 +1793,15 @@ pub async fn run_stdio(
                             Some(up_to) => stream.ack_confirmed(up_to).await.err(),
                             None => None,
                         };
+                        if ack_error.is_none() {
+                            if let Some(message) = stream.take_ack_warning() {
+                                write_ndjson(
+                                    &mut output,
+                                    &json!({ "type": "warning", "error": "ack_not_committed", "message": message }),
+                                )
+                                .await?;
+                            }
+                        }
                         if let Some(e) = ack_error {
                             write_ndjson(
                                 &mut output,

@@ -462,7 +462,20 @@ pub struct InboxPage {
     /// pushed them out first, since its last pull. Absent when none.
     #[serde(skip_serializing_if = "is_zero")]
     pub skipped: u64,
+    /// Notices about this page. Absent when there are none. With the
+    /// journal on `sync=full`, `ack_not_committed: ...` means the mail was
+    /// handed out and is read in memory, but the daemon could not commit the
+    /// acknowledgement to disk: the page is complete, and a crash before the
+    /// next successful commit delivers the same messages again (same ids,
+    /// which a client drops).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
+
+/// The warning a reader gets when its acknowledgement was not committed
+/// (journal `sync=full`). It starts with the stable code
+/// `ack_not_committed`.
+pub const ACK_NOT_COMMITTED: &str = "ack_not_committed: the acknowledgement could not be saved to disk; these messages are read here, but if the daemon stops abnormally before it is saved they will be delivered again with the same ids";
 
 fn is_zero(n: &u64) -> bool {
     *n == 0

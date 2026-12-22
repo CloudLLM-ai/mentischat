@@ -433,12 +433,30 @@ impl Bus {
         session: &StreamSession,
         up_to: u64,
     ) -> Result<Option<usize>, MailErr> {
+        Ok(self
+            .stream_ack_report(session, up_to)?
+            .map(|report| report.acked))
+    }
+
+    /// Like [`stream_ack_live`](Self::stream_ack_live), and says whether the
+    /// acknowledgement was committed: with the journal on `sync=full` a
+    /// failed commit sets [`AckReport::uncommitted`], and the WebSocket
+    /// `acked` receipt then carries a `warning`.
+    ///
+    /// # Errors
+    ///
+    /// `shutting_down`.
+    pub fn stream_ack_report(
+        &self,
+        session: &StreamSession,
+        up_to: u64,
+    ) -> Result<Option<AckReport>, MailErr> {
         if session.taken_over() {
             return Ok(None);
         }
-        let acked = self.stream_ack(session, up_to)?;
+        let report = self.stream_ack_inner(session, up_to)?;
         // A takeover that landed meanwhile may have discarded the ack.
-        Ok((!session.taken_over()).then_some(acked))
+        Ok((!session.taken_over()).then_some(report))
     }
 
     /// Acknowledge, cumulatively, every message pushed to `session` with an
@@ -450,15 +468,43 @@ impl Bus {
     ///
     /// `shutting_down`.
     pub fn stream_ack(&self, session: &StreamSession, up_to: u64) -> Result<usize, MailErr> {
+        self.stream_ack_inner(session, up_to)
+            .map(|report| report.acked)
+    }
+
+    fn stream_ack_inner(&self, session: &StreamSession, up_to: u64) -> Result<AckReport, MailErr> {
         // Held so close sees this ack in its snapshot (see `Bus::close`).
         let _gate = self.send_gate.enter();
         let state = self.open()?;
         let acked = state.stream_ack(&session.agent, session.epoch, up_to, self.now_ms());
-        self.journal_read(&acked);
+        let uncommitted = self.journal_read(&acked).is_err();
         self.traffic
             .read(&session.agent.name, &acked, self.now_ms());
-        Ok(acked.len())
+        Ok(AckReport {
+            acked: acked.len(),
+            uncommitted,
+        })
     }
+}
+
+/// What a stream acknowledgement did.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::AckReport;
+///
+/// let report = AckReport { acked: 2, uncommitted: false };
+/// assert_eq!(report.acked, 2);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckReport {
+    /// How many messages the acknowledgement covered.
+    pub acked: usize,
+    /// True when the journal is on `sync=full` and the daemon could not
+    /// commit the acknowledgement: the mail is read in memory, and a crash
+    /// before the next successful commit delivers it again.
+    pub uncommitted: bool,
 }
 
 /// `{"messages":[...],"type":"messages"}` from each message's cached JSON.

@@ -202,6 +202,10 @@ Safe to collect, because it names no agent, body or key:
 | `persistence.failed_writes`, `last_failure` | Failed writes since start, and the class of the last one |
 | `persistence.telemetry_failures` | Lost dashboard counters. No mail is at risk |
 | `pending` | Mail waiting to be read |
+| `journal.mode` | `off` (no journal), `unsynced`, `normal` or `full` (the `MENTISCHAT_JOURNAL_SYNC` policy) |
+| `journal.pending_ops`, `pending_bytes` | Journal operations waiting for a commit, and the memory they hold. Growing while `last_commit_age_ms` grows means the store is not keeping up |
+| `journal.dropped_ops` | Operations dropped because the queue was full; the journal was then rewritten from memory |
+| `journal.last_commit_age_ms` | Milliseconds since the last successful commit; `null` before the first |
 | `gateway.state`, `gateway.reason` | Whether web apps can connect |
 | Log line `could not write the sqlite mailbox snapshot` | The last stop did not save. If unread mail was lost the stop also logs `unread message(s) lost` (a count) and exits 1; with the journal's committed mail it exits 0 |
 
@@ -213,8 +217,6 @@ Handle with care:
   `MENTISCHAT_GATEWAY_LOG_EMAIL=1` adds the email address: personal data.
 - Never ship `mentischat.db`, the client folder, `operator.key` or request headers
   to a log store.
-
-The journal's queue depth and dropped operations are not in `/health` yet.
 
 ## Upgrading from 0.3 to 0.4
 

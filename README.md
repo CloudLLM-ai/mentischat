@@ -205,7 +205,9 @@ Key behaviors:
   false`: it may not survive a restart. The field is absent when the change is
   stored, so older clients see no difference. `GET /health` reports `ready:
   false` and `persistence` `degraded` until a later write or the daemon's
-  periodic reconcile stores it.
+  periodic reconcile stores it. It also carries `journal`: the mode, the
+  queued operations and bytes, the dropped operations and the age of the last
+  commit, with no names or paths.
 - **Single instance** — binding `127.0.0.1:9480` twice exits non-zero.
 - **Readable snapshot only** — a legacy `snapshot.json` this build cannot read
   is replaced at startup under `MENTISCHAT_PERSIST=0` (it would be wiped
@@ -1220,7 +1222,7 @@ Field names are camelCase. The MCP tools return the same JSON.
 | `leave_room` | `{"room", "deleted"}`: `deleted` is true when it was the last member |
 | `list_rooms` | `{"rooms": [{"room", "description", "private", "members", "joined", "unread"}], "next"?}`, sorted by name, one page of at most 256 with `next` as in `list_agents`; `members` is a count |
 | `deregister` | `{"agent", "discarded"}`: messages addressed to the name, read or unread, deleted with it |
-| `GET /health` | `{"ok": true, "agents", "pending", "read"}`: roster size, unread and read counts. The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
+| `GET /health` | `{"ok": true, "agents", "pending", "read", "ready", "persistence", "journal"}`: roster size, unread and read counts, whether every required write is stored, and the mail journal (`mode`, `pending_ops`, `pending_bytes`, `dropped_ops`, `last_commit_age_ms`). The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
 
 Timestamps are UTC RFC 3339 with milliseconds. Names in responses use the
 roster's spelling. `deregister` deletes only mail addressed to the name;

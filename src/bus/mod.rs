@@ -73,7 +73,9 @@ pub use db::{
     StatsReport, StatsTotals, StatsWindow, Store, StoreError, STORE_FILE,
 };
 pub use health::{PersistenceHealth, PersistenceStatus, StoreFault};
-pub use journal::{JournalConfig, JournalStats, JournalSync, ParseJournalSyncError};
+pub use journal::{
+    JournalConfig, JournalHealth, JournalMode, JournalStats, JournalSync, ParseJournalSyncError,
+};
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use model::{

@@ -50,7 +50,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -179,6 +179,100 @@ pub struct JournalStats {
     pub replayed: u64,
 }
 
+/// How the daemon keeps direct mail across a crash, as `/health` reports it.
+///
+/// This folds the two settings an operator thinks of as one: whether the
+/// journal is on (`MENTISCHAT_JOURNAL`) and, if it is, its
+/// [`JournalSync`] policy.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::{JournalMode, JournalSync};
+///
+/// assert_eq!(JournalMode::Off.as_str(), "off");
+/// assert_eq!(JournalMode::from(JournalSync::Full), JournalMode::Full);
+/// assert_eq!(JournalMode::from(JournalSync::Off), JournalMode::Unsynced);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalMode {
+    /// No journal: direct mail reaches disk only in the clean-stop snapshot.
+    Off,
+    /// The journal is on with [`JournalSync::Off`]: no `fsync` at all.
+    Unsynced,
+    /// The journal is on with [`JournalSync::Normal`], the default.
+    Normal,
+    /// The journal is on with [`JournalSync::Full`]: committed before the
+    /// send returns.
+    Full,
+}
+
+impl JournalMode {
+    /// Stable lower-case wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Unsynced => "unsynced",
+            Self::Normal => "normal",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl From<JournalSync> for JournalMode {
+    fn from(sync: JournalSync) -> Self {
+        match sync {
+            JournalSync::Off => Self::Unsynced,
+            JournalSync::Normal => Self::Normal,
+            JournalSync::Full => Self::Full,
+        }
+    }
+}
+
+impl fmt::Display for JournalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The journal's state for `/health`: counts, sizes and an age, never a
+/// name, a path or a SQLite message.
+///
+/// A healthy journal has `pending_ops` near zero and `last_commit_age_ms`
+/// within a few flush intervals while mail is moving. Growing `pending_ops`
+/// and `pending_bytes` with an old (or absent) commit mean the store is not
+/// keeping up; `dropped_ops` above zero means mail was ahead of the journal
+/// at some point and it was rewritten from memory.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::bus::{Bus, JournalMode};
+///
+/// let bus = Bus::new(std::path::Path::new("/nonexistent/mentischat_demo"))?;
+/// let health = bus.journal_health();
+/// assert_eq!(health.mode, JournalMode::Off);
+/// assert_eq!(health.pending_ops, 0);
+/// assert_eq!(health.last_commit_age_ms, None);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct JournalHealth {
+    /// The journal mode.
+    pub mode: JournalMode,
+    /// Operations waiting for the next commit.
+    pub pending_ops: usize,
+    /// Bytes those operations hold in memory (message bodies plus a fixed
+    /// overhead per operation).
+    pub pending_bytes: usize,
+    /// Operations dropped since start because the queue was full.
+    pub dropped_ops: u64,
+    /// Milliseconds since the last successful commit; `None` when nothing
+    /// was committed since start (or the journal is off).
+    pub last_commit_age_ms: Option<u64>,
+}
+
 /// One journaled message as stored: bodies are kept exactly as sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MailRec {
@@ -243,6 +337,11 @@ pub(super) struct Journal {
     dropped_ops: AtomicU64,
     resyncs: AtomicU64,
     pub replayed: AtomicU64,
+    /// Zero point for `last_commit`.
+    started: Instant,
+    /// Milliseconds after `started` of the last successful commit, plus one;
+    /// zero when there has been none.
+    last_commit: AtomicU64,
 }
 
 impl Journal {
@@ -264,6 +363,8 @@ impl Journal {
             dropped_ops: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
             replayed: AtomicU64::new(0),
+            started: Instant::now(),
+            last_commit: AtomicU64::new(0),
         }
     }
 
@@ -339,6 +440,25 @@ impl Journal {
     pub(super) fn note_commit(&self, ops: usize) {
         self.commits.fetch_add(1, Relaxed);
         self.committed_ops.fetch_add(ops as u64, Relaxed);
+        self.touch_commit();
+    }
+
+    /// Record that a commit (or a resync) succeeded just now.
+    fn touch_commit(&self) {
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.last_commit.store(ms.saturating_add(1), Relaxed);
+    }
+
+    pub(super) fn health(&self) -> JournalHealth {
+        let stamp = self.last_commit.load(Relaxed);
+        let now = self.started.elapsed().as_millis() as u64;
+        JournalHealth {
+            mode: self.config.sync.into(),
+            pending_ops: self.pending.lock().len(),
+            pending_bytes: self.pending_bytes.load(Relaxed),
+            dropped_ops: self.dropped_ops.load(Relaxed),
+            last_commit_age_ms: (stamp != 0).then(|| now.saturating_sub(stamp - 1)),
+        }
     }
 
     pub(super) fn note_failure(&self) {
@@ -347,6 +467,7 @@ impl Journal {
 
     pub(super) fn note_resync(&self) {
         self.resyncs.fetch_add(1, Relaxed);
+        self.touch_commit();
     }
 
     pub(super) fn stats(&self) -> JournalStats {
@@ -426,6 +547,23 @@ impl Bus {
     /// Counters for the journal; `None` without one.
     pub fn journal_stats(&self) -> Option<JournalStats> {
         self.journal.as_ref().map(Journal::stats)
+    }
+
+    /// The journal's state for `/health`: its mode, queue size, drops and
+    /// the age of its last commit. With no journal the mode is
+    /// [`JournalMode::Off`] and every count is zero. Counts only, no names or
+    /// paths.
+    pub fn journal_health(&self) -> JournalHealth {
+        self.journal.as_ref().map_or(
+            JournalHealth {
+                mode: JournalMode::Off,
+                pending_ops: 0,
+                pending_bytes: 0,
+                dropped_ops: 0,
+                last_commit_age_ms: None,
+            },
+            Journal::health,
+        )
     }
 
     /// How often the daemon should call [`flush_journal`](Self::flush_journal);

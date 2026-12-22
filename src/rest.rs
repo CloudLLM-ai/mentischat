@@ -404,8 +404,11 @@ async fn signed_room(
     ))
 }
 
-/// `GET /health` — `{ ok, agents, pending, read, ready, persistence }`;
-/// counts and a failure class only. `ok` keeps meaning the daemon answers;
+/// `GET /health` — `{ ok, agents, pending, read, ready, persistence, journal }`;
+/// counts and a failure class only. `journal` is the mail journal's
+/// [`JournalHealth`](crate::bus::JournalHealth): `mode` (`off`, `unsynced`,
+/// `normal`, `full`), `pending_ops`, `pending_bytes`, `dropped_ops` and
+/// `last_commit_age_ms` (null before the first commit). `ok` keeps meaning the daemon answers;
 /// `ready` is false while a required SQLite write is waiting to be
 /// reconciled. On the loopback listener of a daemon it adds `gateway`: the
 /// HTTP gateway's state (see
@@ -422,6 +425,7 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "read": stats.read,
         "ready": persistence.status == crate::bus::PersistenceStatus::Healthy,
         "persistence": persistence,
+        "journal": bus.journal_health(),
     });
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());

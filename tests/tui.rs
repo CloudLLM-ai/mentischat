@@ -4008,3 +4008,18 @@ fn a_connected_agent_is_not_offered_for_removal() {
     let text = rendered(&mut dash, 120, 40);
     assert!(text.contains("Vega is connected") && !text.contains("Are you sure"));
 }
+
+/// Header tiles are sized to what they show, so the dashboard address is whole
+/// at a width where a fixed split cut it off.
+#[test]
+fn header_tiles_fit_their_content() {
+    let mut dash = dashboard();
+    dash.update(vec![], overview(1609, vec![agent("a", 0, 0)]));
+    for width in [80, 100, 136, 200] {
+        let out = rendered(&mut dash, width, 30);
+        assert!(
+            out.contains("http://127.0.0.1:9480/dashboard"),
+            "{width}: {out}"
+        );
+    }
+}

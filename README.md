@@ -178,10 +178,10 @@ Key behaviors:
   (SIGTERM/SIGINT, or `q` in the terminal view, saves them first).
   `MENTISCHAT_PERSIST=0` wipes the roster, held names, rooms and all mail at
   stop, and startup deletes whatever an earlier persisted run or a crash left.
-- **Crash-safe direct mail is opt-in** — `MENTISCHAT_JOURNAL=1` (needs
-  persistence) also writes each direct message and read mark to SQLite as it
-  happens, so a `kill -9` keeps it. `MENTISCHAT_JOURNAL_SYNC` is `off`,
-  `normal` (default: a crash loses at most the last `MENTISCHAT_JOURNAL_FLUSH_MS`,
+- **Crash-safe direct and room mail is opt-in** — `MENTISCHAT_JOURNAL=1` (needs
+  persistence) saves direct mail, retained room posts, acknowledged read
+  positions and signed counters in SQLite. `MENTISCHAT_JOURNAL_SYNC` is `off`,
+  `normal` (default, commits every `MENTISCHAT_JOURNAL_FLUSH_MS`, normally
   50 ms) or `full` (every send is on disk before it is answered, and a failed
   write fails the send); `MENTISCHAT_JOURNAL_BATCH` (default 256) is the ops
   per commit. A bad value stops the daemon at start with exit code 2, and

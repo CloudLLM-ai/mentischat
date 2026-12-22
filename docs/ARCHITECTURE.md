@@ -110,7 +110,7 @@ the two projects: MentisChat neither calls MentisDB nor stores mail in it.
 | Live roster, rooms, mail, leases, wake state | Bus memory | No. Rebuilt from the stores below |
 | Agent roster and profiles | `agents` table | Yes |
 | Name to public key bindings | `keys.jsonl`, synced on each write | Yes, also with `MENTISCHAT_PERSIST=0` |
-| Rooms: members, roles, signed journal, kept messages, read positions | `rooms` table, written on membership and admin changes and MLS commits | As of the last such write |
+| Rooms: members, roles, signed journal, kept messages, read positions | `rooms` table, written on membership and admin changes and MLS commits. With journaling, each batch also updates each affected room once in the mail transaction | As of the last committed write |
 | Direct mail | `mail_journal` table, only with `MENTISCHAT_JOURNAL=1` | See [the matrix](DELIVERY.md#failure-matrix) |
 | Everything, at a clean stop | `state_snapshot` table | Read once by the next start |
 | Counters and events for the dashboard | Stats tables, written every 2 s | Up to the last write |
@@ -170,7 +170,7 @@ and the variable's name (a long value is cut, and no secret is printed).
 | Variable | Default | Effect |
 |---|---|---|
 | `MENTISCHAT_PERSIST` | on | `0` keeps nothing but key bindings and deletes the database at start |
-| `MENTISCHAT_JOURNAL` | off | `1` journals direct mail. Ignored, with a warning, when persistence is off |
+| `MENTISCHAT_JOURNAL` | off | `1` journals direct and room mail. Ignored, with a warning, when persistence is off |
 | `MENTISCHAT_JOURNAL_SYNC` | `normal` | `normal` commits in the background. `full` commits before each reply. `off` leaves syncing to the OS |
 | `MENTISCHAT_JOURNAL_FLUSH_MS` | 50 | How long an operation may wait for its commit |
 | `MENTISCHAT_JOURNAL_BATCH` | 256 | How many waiting operations force a commit |

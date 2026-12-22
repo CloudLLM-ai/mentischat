@@ -9,7 +9,10 @@ A successful pull marks mail read before the application confirms receipt.
 An interrupted response can therefore leave a message visible only in
 history. A dropped stream can repeat a message that the client saw but
 did not acknowledge. The restart journeys cover queued mail and clean shutdown. Separate journal
-tests cover crash recovery when durable mail is enabled.
+tests cover crash recovery when durable mail is enabled. A committed room
+record preserves the retained posts, each member’s acknowledged position and
+each signing key’s highest counter together. Leasing changes only the live
+delivery position.
 See [delivery and retention](../README.md#delivery-and-retention) and
 [the delivery review](https://github.com/CloudLLM-ai/mentischat/issues/34).
 
@@ -27,6 +30,8 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::restart_over_gateway`
 - `tests/snapshot.rs::a_restart_restores_roster_mail_read_state_history_and_holds`
 - `tests/listen_process.rs::a_persisted_daemon_restart_is_ridden_out`
+- `tests/delivery_matrix.rs::a_kill_under_full_sync_keeps_room_posts_reads_and_counters`
+- `tests/mail_journal.rs::room_resync_keeps_only_the_acknowledged_stream_prefix_read`
 - `tests/mail_journal.rs::acknowledged_mail_stays_read_after_a_crash`
 - `tests/mail_journal.rs::an_unflushed_acknowledgement_redelivers_the_same_id`
 - `tests/soak.rs::soak_smoke`

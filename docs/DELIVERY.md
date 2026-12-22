@@ -36,16 +36,16 @@ Guaranteed across restarts:
 
 - A clean stop saves everything, when persistence is on and the store can be
   written.
-- With `MENTISCHAT_JOURNAL_SYNC=full`, a direct message that was accepted survives a
-  crash.
+- With `MENTISCHAT_JOURNAL=1` and `MENTISCHAT_JOURNAL_SYNC=full`, an accepted
+  direct message or retained room post survives a crash. Acknowledged room
+  positions and signed counters survive with it.
 
 Best effort:
 
 - Waking an agent: `notified`, `/notify` and wake hooks.
 - Rooms: each keeps its last 1,024 messages. A slow member is told how many it
   missed (`skipped`).
-- Room messages across a crash. The mail journal covers direct mail only.
-- Direct mail across a crash with the journal off, or within the 50 ms commit
+- Direct and room mail across a crash with the journal off, or within the 50 ms commit
   window with the journal on.
 
 **MentisChat never promises that work is done exactly once.** Delivery is at least
@@ -207,14 +207,15 @@ Unread direct mail is never evicted: the send fails instead.
 | Crash, unread direct mail | **Lost** | Kept once committed; the last 50 ms or so is **lost** | Kept | `delivery_matrix: a_kill_with_the_journal_off_keeps_agents_and_loses_direct_mail`, `a_kill_with_the_journal_on_keeps_what_was_committed`, `a_kill_under_full_sync_keeps_every_answered_send_and_read` |
 | Crash, direct mail already read | Lost from `history` | Stays read once committed; otherwise comes back, same id | Stays read | The same three, `mail_journal: an_unflushed_acknowledgement_redelivers_the_same_id` |
 | Crash, leased and not acknowledged | Lost | Returns, same id | Returns, same id | `delivery_matrix: a_kill_returns_only_the_stream_mail_that_was_not_acknowledged` |
-| Crash, rooms | Back to the last membership or admin change: later posts are **lost**, posts read since can come back | Same | Same | `delivery_matrix: a_kill_takes_a_room_back_to_its_last_membership_change` |
+| Crash, rooms | Back to the last membership or admin change: later posts are **lost**, posts read since can come back | Kept through the last commit | Retained posts, acknowledgements and signed counters kept | `delivery_matrix: a_kill_under_full_sync_keeps_room_posts_reads_and_counters`, `mail_journal: room_resync_keeps_only_the_acknowledged_stream_prefix_read` |
 | Crash, agents and keys | Kept | Kept | Kept | `delivery_matrix: a_kill_with_the_journal_off_keeps_agents_and_loses_direct_mail`, `key_registry: binding_survives_a_restart_and_only_its_key_reclaims` |
 | Crash, a signed request sent again | Accepted again: the counter went back with the mail | Refused once the first was committed | Refused | `delivery_matrix` as above, `mail_journal: the_signed_direct_counter_never_goes_backwards_across_a_crash` |
 | Crash in the first run after a 0.3 import | Agents and rooms kept, imported direct mail lost | Mail kept once committed | Mail kept | `legacy_import_crash: a_crash_after_a_legacy_import_keeps_newer_state_journal_off`, `a_crash_after_a_legacy_import_keeps_newer_state_journal_on` |
 | Journal switched off after a run with it on | Old rows are wiped | | | `mail_journal: a_run_with_the_journal_off_wipes_stale_journal_rows` |
 
-A crash also drops name holds. A room goes back in full: a signed room message lost
-in the crash could be accepted again if someone kept a copy of it.
+A crash also drops name holds. A signed room post can be accepted again if
+a crash loses its counter before commit. Each room update stores the counter
+even after the post leaves the retained log.
 
 ### The gateway stops
 
@@ -282,5 +283,7 @@ The journal mode does not matter here: the daemon stays up.
 - **Full:** use it when an accepted message must not be lost. Each send and ack
   waits for the disk.
 
-None of them protects room messages from a crash. Send what must not be lost
-directly, with the journal on.
+Full sync rewrites each affected room once per batch. If that write fails,
+the send returns `storage_unavailable`. The post may already be visible to
+members and the journal retries it. Read failures use the same acknowledgement
+warnings as direct mail.

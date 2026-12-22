@@ -1053,3 +1053,97 @@ async fn room_resync_keeps_only_the_acknowledged_stream_prefix_read() {
     let bus = open(dir.path(), &now);
     assert_eq!(bodies(&bus, "Bob").await, ["leased", "later"]);
 }
+
+/// A sender's counter must outlive its last retained envelope. A failed
+/// batch commit reports only the otherwise successful sends as unavailable.
+#[tokio::test]
+async fn signed_room_batches_keep_counters_after_eviction() {
+    use mentischat::bus::SignedRequest;
+    use mentischat::signed::{register_key_payload, Keypair, SignedOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = clock();
+    let bus = open_with(
+        dir.path(),
+        &now,
+        JournalConfig {
+            sync: JournalSync::Full,
+            ..JournalConfig::default()
+        },
+    )
+    .with_room_capacity(1);
+    let ann = Keypair::from_seed([1; 32]);
+    let bob = Keypair::from_seed([2; 32]);
+    for (who, key) in [("Ann", &ann), ("Bob", &bob)] {
+        bus.register(&name(who)).await.unwrap();
+        let proof = key.sign(&register_key_payload(who, &key.public()));
+        bus.register_key(&name(who), key.public(), &proof)
+            .await
+            .unwrap();
+    }
+    let request = |who: &str, key: &Keypair, counter, op: SignedOp| SignedRequest {
+        agent: name(who),
+        room: common::room("lab"),
+        counter,
+        signature: key.sign(&op.payload("lab", who, counter)),
+        op,
+    };
+    bus.signed_op(request(
+        "Ann",
+        &ann,
+        1,
+        SignedOp::Create {
+            description: String::new(),
+            public: true,
+        },
+    ))
+    .await
+    .unwrap();
+    bus.signed_op(request("Bob", &bob, 1, SignedOp::Join))
+        .await
+        .unwrap();
+    let post = |counter| {
+        request(
+            "Ann",
+            &ann,
+            counter,
+            SignedOp::Send {
+                body: "batch".into(),
+            },
+        )
+    };
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let results = bus.signed_ops(vec![post(2), post(2), post(3)]).await;
+    let errors: Vec<_> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap_err().code())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "storage_unavailable",
+            "stale_counter",
+            "storage_unavailable"
+        ]
+    );
+    bus.inject_store_fault(None);
+    bus.signed_op(request(
+        "Bob",
+        &bob,
+        2,
+        SignedOp::Send {
+            body: "last".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    crash(bus);
+
+    let bus = open(dir.path(), &now);
+    assert_eq!(
+        bus.signed_op(post(3)).await.unwrap_err().code(),
+        "stale_counter"
+    );
+    assert!(bodies(&bus, "Bob").await.is_empty());
+    assert_eq!(bodies(&bus, "Ann").await.len(), 1);
+}

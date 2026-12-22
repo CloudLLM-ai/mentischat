@@ -716,8 +716,24 @@ impl Bus {
     /// Queue one plain or signed room send (or a whole same-room batch).
     /// Full sync reports a failed write even if other members saw the post.
     pub(super) fn journal_room(&self, room: &crate::names::RoomName) -> Result<(), super::MailErr> {
-        if self.journal.is_some() {
-            self.journal_push(vec![Op::Room(room.folded())])
+        if let Some(journal) = &self.journal {
+            let key = room.folded();
+            // A room beyond the signed history cap cannot be snapshotted
+            // safely. Never promise a durable send for that room.
+            if journal.config.sync == JournalSync::Full
+                && self.state.rooms.get(&key).is_some_and(|room| {
+                    room.inner
+                        .lock()
+                        .signed
+                        .as_ref()
+                        .is_some_and(|s| s.overflow)
+                })
+            {
+                return Err(super::MailErr::StorageUnavailable {
+                    fault: StoreFault::Write,
+                });
+            }
+            self.journal_push(vec![Op::Room(key)])
                 .map_err(|fault| super::MailErr::StorageUnavailable { fault })?;
         }
         Ok(())

@@ -26,7 +26,7 @@
 //! [`Bus::close`] saves the whole mailbox, which the next start restores. A
 //! legacy `snapshot.json` is read once, kept until the store holds its state,
 //! and then deleted. [`Bus::with_journal`] adds an opt-in SQLite journal of
-//! direct mail and read marks so mail survives a crash; see the `journal`
+//! direct and room mail and acknowledged positions; see the `journal`
 //! module's commit, dedup, ACK and retention rules.
 
 use std::fmt;
@@ -1617,7 +1617,8 @@ impl Bus {
     /// # Errors
     ///
     /// `invalid_body`; `unregistered`; `room_not_found`; `not_a_member`;
-    /// `shutting_down`.
+    /// `shutting_down`. With full journal sync, `storage_unavailable` means
+    /// the post may be visible in memory but its commit failed.
     pub async fn send_room(
         &self,
         from: &AgentName,

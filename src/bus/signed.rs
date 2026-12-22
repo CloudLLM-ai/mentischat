@@ -984,6 +984,8 @@ impl Bus {
     /// `room_not_found` (also for a room that is not signed, or a private one
     /// the agent may not know); `not_a_member`; `room_exists`; the room caps;
     /// `invalid_body` and `storage_full` for a send; `shutting_down`.
+    /// With full journal sync a send can return `storage_unavailable` after
+    /// delivery if the room could not be committed.
     pub async fn signed_op(&self, req: SignedRequest) -> Result<SignedOutcome, MailErr> {
         // Shared with every other send until the op is applied: see
         // `Bus::close`, which waits for it so an accepted op is snapshotted.

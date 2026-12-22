@@ -36,7 +36,8 @@ pub struct OperatorAgent {
     pub harness_version: Option<String>,
     /// Whole seconds since it was last seen.
     pub seen_secs_ago: i64,
-    /// Unread direct messages addressed to it.
+    /// Messages waiting for it, direct and room, including those a stream
+    /// has taken and it has not acknowledged (the roster's count).
     pub queued: i64,
     /// Its bound key's fingerprint; `None` for a keyless name.
     pub fingerprint: Option<String>,

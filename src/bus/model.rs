@@ -289,7 +289,8 @@ pub struct RosterEntry {
     /// UTC RFC 3339 timestamp of the last register / send / check_inbox /
     /// history.
     pub last_seen: String,
-    /// Unread messages addressed to this agent.
+    /// Messages waiting for this agent, direct and room: unread, plus those a
+    /// stream has taken and the agent has not acknowledged yet.
     pub queued: i64,
     /// Whether the agent is listening for mail right now (see [`Presence`]).
     pub presence: Presence,
@@ -407,7 +408,8 @@ pub struct AgentOverview {
     pub harness_version: Option<String>,
     /// Whole seconds since the last `register` / `send` / `check_inbox`, never negative.
     pub seen_secs_ago: i64,
-    /// Unread messages addressed to this agent.
+    /// Messages waiting for this agent, direct and room: unread, plus those a
+    /// stream has taken and the agent has not acknowledged yet.
     pub queued: i64,
     /// Whole seconds since the agent last took mail (a pull that returned
     /// messages, or a stream acknowledgement); `None` if it has not since the

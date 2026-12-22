@@ -234,6 +234,39 @@ async fn room_mail_is_leased_and_wound_back_on_drop() {
     assert_eq!(page.skipped, 0);
 }
 
+async fn queued(bus: &Bus) -> i64 {
+    bus.list_agents().await.unwrap().agents[1].queued
+}
+
+/// A room message a stream has taken is still waiting for the agent until it
+/// is acknowledged, so the roster's `queued` counts it, as the `/notify`
+/// digest does. Wake bridges read `queued`: when it said 0 here, an agent
+/// whose signing proxy held a room message was never woken to read it.
+#[tokio::test]
+async fn queued_counts_leased_room_mail_until_it_is_acknowledged() {
+    let (_d, bus) = fresh_bus("queued-rooms");
+    pair(&bus).await;
+    let lobby = RoomName::parse("lobby").unwrap();
+    bus.create_room(&name("a"), &lobby, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("b"), &lobby).await.unwrap();
+    let stream = open(&bus, "b");
+    bus.send(&name("a"), &name("b"), "dm".into()).await.unwrap();
+    bus.send_room(&name("a"), &lobby, "r1".into())
+        .await
+        .unwrap();
+    assert_eq!(queued(&bus).await, 2, "before the push");
+
+    let push = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(bodies(&push.messages), ["dm", "r1"]);
+    assert_eq!(queued(&bus).await, 2, "leased, direct and room alike");
+
+    let last: u64 = push.messages[1].id.parse().unwrap();
+    bus.stream_ack(&stream, last).unwrap();
+    assert_eq!(queued(&bus).await, 0, "acknowledged");
+}
+
 #[tokio::test]
 async fn room_mail_pushed_out_while_leased_is_reported_skipped_on_return() {
     let dir = tempfile::tempdir().unwrap();

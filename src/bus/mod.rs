@@ -1988,7 +1988,9 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         harness_version: st.harness_version.clone(),
         last_seen_ms: st.last_seen_ms,
         last_read_ms: st.last_read_ms,
-        queued: (st.unread.len() + st.leased_direct() + state.room_unread(agent, &st.rooms)) as i64,
+        // Leased mail of either kind is still waiting: a stream took it, the
+        // agent has not acknowledged it. The `/notify` digest counts the same.
+        queued: (st.unread.len() + st.leased.len() + state.room_unread(agent, &st.rooms)) as i64,
         presence: agent.signal.presence(),
     }
 }

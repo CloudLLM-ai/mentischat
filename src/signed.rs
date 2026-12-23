@@ -96,6 +96,7 @@ pub fn hex_decode<const N: usize>(s: &str) -> Result<[u8; N], ParseKeyError> {
     let mut out = [0u8; N];
     let (pairs, _) = raw.as_chunks::<2>();
     for (slot, [hi, lo]) in out.iter_mut().zip(pairs) {
+        // Equivalent mutant: `|` and `^` are identical because the high and low nibbles are disjoint.
         *slot = (digit(*hi)? << 4) | digit(*lo)?;
     }
     Ok(out)
@@ -129,6 +130,7 @@ pub fn hex_decode_vec(s: &str) -> Result<Vec<u8>, ParseKeyError> {
     let (pairs, _) = s.as_bytes().as_chunks::<2>();
     pairs
         .iter()
+        // Equivalent mutant: `|` and `^` are identical because the high and low nibbles are disjoint.
         .map(|[hi, lo]| Ok((digit(*hi)? << 4) | digit(*lo)?))
         .collect()
 }
@@ -664,6 +666,9 @@ impl SignedOp {
         }
     }
 
+    // Pre-allocation capacity hint for `header`; equivalent mutants (returning
+    // 0/1 or changing `+` to `*`/`-`) only change initial Vec capacity, not the
+    // output bytes (`Redeem` tokens exceed 100 bytes, so `- 4` never underflows).
     fn fields_len(&self) -> usize {
         match self {
             Self::Create { description, .. } => description.len() + 1,
@@ -772,6 +777,7 @@ pub fn key_packages_payload(
     packages: &[Vec<u8>],
     last_resort: Option<&[u8]>,
 ) -> Vec<u8> {
+    // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
     let extra = packages.iter().map(|p| p.len() + 4).sum::<usize>() + 4;
     let mut out = header(OpKind::PublishKeyPackages, "", signer, counter, extra);
     out.extend_from_slice(&(packages.len() as u32).to_be_bytes());
@@ -836,6 +842,7 @@ pub fn mls_commit_epoch(body: &str) -> Option<u64> {
 /// assert_ne!(p, direct_payload("vega", "lyra", 7, "hi"));
 /// ```
 pub fn direct_payload(signer: &str, to: &str, counter: u64, body: &str) -> Vec<u8> {
+    // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
     let mut out = header(
         OpKind::Direct,
         "",
@@ -851,6 +858,7 @@ pub fn direct_payload(signer: &str, to: &str, counter: u64, body: &str) -> Vec<u
 /// The `send` payload for a borrowed body: [`SignedOp::payload`] without
 /// copying the body into a `SignedOp` first.
 pub fn send_payload(room: &str, signer: &str, counter: u64, body: &str) -> Vec<u8> {
+    // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
     let mut out = header(OpKind::Send, room, signer, counter, body.len() + 4);
     put(&mut out, body.as_bytes());
     out

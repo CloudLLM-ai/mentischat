@@ -830,6 +830,10 @@ impl Bus {
         }
         let binding = {
             let mut st = found.inner.lock();
+            // Equivalent mutant (sequential): line 818 already checks `bound != key`
+            // before keyring I/O and the keyring serializes concurrent binds, so
+            // this re-check only guards a concurrent first-bind TOCTOU window
+            // on an in-memory bus without a keyring.
             match st.key {
                 Some(bound) if bound != key => return Err(conflict()),
                 _ => {
@@ -1795,6 +1799,9 @@ impl State {
         let info = {
             let mut st = found.inner.lock();
             let member = st.member_for(agent);
+            // Equivalent mutant (`||` -> `&&`): `st.signed.is_none()` is checked
+            // again immediately below, and `live_room` already excludes retired
+            // rooms, so `st.retired` only guards a concurrent-delete TOCTOU window.
             if st.retired || st.signed.is_none() {
                 return Err(not_a_signed_room(room));
             }

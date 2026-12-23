@@ -440,8 +440,13 @@ Timers made settable for tests, with the production default asserted in
   keeps the production 3 s cooldown, because the pacing is what it measures.
 
 Only `soak_smoke` and `ping_pong` still wait out a production default, on
-purpose. What is left is `cargo-nextest` in CI (31 s for the tests against about 103 s
-for `cargo test`, doctests aside), which the maintainer decides.
+purpose.
+
+`make test` runs the suite with `cargo-nextest` when it is installed, as CI
+does (`taiki-e/install-action` in the `verify` job): every test in its own
+process, all of them in parallel, about 30 s for the tests against about 103 s
+for `cargo test`. Nextest does not run doctests, so `make test` runs
+`cargo test --doc` after it. Without nextest, `make test` is plain `cargo test`.
 
 ## Adopting this in another crate
 

@@ -40,6 +40,11 @@ jobs:
       - name: Install toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
+      # `make test` uses nextest when it is installed (doctests still run
+      # through cargo test); docs/ENGINEERING.md, "Test speed".
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - run: make fmt-check
       - run: make check
       - run: make clippy

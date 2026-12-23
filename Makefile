@@ -163,9 +163,17 @@ check: ## Run cargo check --release to analyze the code without compiling
 clippy: ## Run clippy and fail on warnings
 	${CARGO_CMD} clippy --release --all-targets --all-features --locked -- -D warnings
 
-# Run tests
-test: ## Run all tests using cargo test --release
+# Run tests. With cargo-nextest installed (CI installs it), each test runs in
+# its own process and the suite takes about a third of the time; nextest does
+# not run doctests, so they run after it. Without nextest, plain cargo test.
+NEXTEST := $(shell command -v cargo-nextest 2>/dev/null)
+test: ## Run all tests (cargo nextest + doctests when nextest is installed, else cargo test)
+ifdef NEXTEST
+	${CARGO_CMD} nextest run --release --all-features --locked
+	${CARGO_CMD} test --doc --release --all-features --locked
+else
 	${CARGO_CMD} test --release --all-features --locked
+endif
 
 # Generate documentation. Broken intra-doc links fail the build.
 doc: ## Generate project documentation using cargo doc --release

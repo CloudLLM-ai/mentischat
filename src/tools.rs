@@ -402,7 +402,9 @@ pub struct InboxAck {
 
 /// Acknowledge the page of a leased pull (`GET /inboxes/{agent}?lease_ms=`):
 /// `agent` and `up_to` (the page's `lease.ack`, a number or a string of
-/// digits) are required, `session` is the one the pull named. `acked` counts
+/// digits) are required, `session` is the one the pull named, and `page` (the
+/// page's `lease.page`, optional) binds the acknowledgement to that page: once
+/// the page expired or another was issued it settles nothing. `acked` counts
 /// the messages marked read; 0 means nothing was left to acknowledge (already
 /// acknowledged, or the lease had lapsed and the mail is unread again).
 ///
@@ -418,7 +420,11 @@ pub fn ack_inbox(bus: &Bus, params: &Value) -> Result<InboxAck, MailboxError> {
         .filter(|id| *id > 0)
         .ok_or(MailboxError::InvalidLease)?;
     let session = optional(params.get("session"), SessionId::parse)?;
-    let report = bus.ack_pull(&agent, session.as_ref(), up_to)?;
+    let page = match params.get("page") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(uint(value).ok_or(MailboxError::InvalidLease)?),
+    };
+    let report = bus.ack_pull_page(&agent, session.as_ref(), up_to, page)?;
     Ok(InboxAck {
         acked: report.acked,
         agent: agent.to_string(),

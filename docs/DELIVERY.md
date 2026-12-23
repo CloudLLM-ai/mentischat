@@ -138,15 +138,19 @@ the page is LEASED, not read, and `POST /inboxes/NAME/ack` with the reply's
 `lease.ack` marks it read (ACKNOWLEDGED). It reuses the stream's lease
 machinery: the mail stays unread and counted in `queued`, a lapsed lease gives
 it back in order and wakes whoever waits, and at most one page is out at a
-time, so a retry gets the same page.
+time, so a retry gets the same page. The reply's `lease.page` is that page's
+generation: the ack sends it back, and an ack for a page that expired or was
+replaced settles nothing. Room mail a lease holds also stops every other
+reader (a plain pull, a stream) from reading the room's later posts, so a
+saved position never passes leased mail.
 
 ```mermaid
 sequenceDiagram
   participant A as Recipient
   participant D as Daemon
   A->>D: GET /inboxes/NAME?lease_ms=30000
-  D-->>A: messages + lease {ack, expiresInMs} (LEASED)
-  A->>D: POST /inboxes/NAME/ack {up_to}
+  D-->>A: messages + lease {ack, page, expiresInMs} (LEASED)
+  A->>D: POST /inboxes/NAME/ack {up_to, page}
   Note over D: marked read, journaled (ACKNOWLEDGED)
   Note over D,A: reply or ack lost: unread again after lease_ms, same ids
 ```

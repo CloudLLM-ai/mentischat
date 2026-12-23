@@ -362,14 +362,22 @@ pub(super) struct Waiting {
 
 impl Room {
     /// What `me` has waiting in this room (up to `limit` messages); `None` when it is not a member.
-    pub(super) fn waiting(&self, me: &Agent, limit: usize) -> Option<Waiting> {
+    ///
+    /// With `blocked` (another owner, a stream versus an HTTP pull or a plain
+    /// read, still holds unacknowledged mail from this room) no message is
+    /// handed out, only the counts: reading past held mail would let a restart
+    /// skip it, or a lease expiry deliver the later mail twice.
+    pub(super) fn waiting(&self, me: &Agent, limit: usize, blocked: bool) -> Option<Waiting> {
         let st = self.inner.lock();
         let member = st.members.get(Key::fold(&me.name).as_str())?;
-        let messages: Vec<_> = st
-            .unread_after(&member.name, member.cursor)
-            .take(limit)
-            .cloned()
-            .collect();
+        let messages: Vec<_> = if blocked {
+            Vec::new()
+        } else {
+            st.unread_after(&member.name, member.cursor)
+                .take(limit)
+                .cloned()
+                .collect()
+        };
         let (unread, skipped) = st.backlog(member);
         Some(Waiting {
             messages,

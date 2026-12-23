@@ -162,6 +162,12 @@ pub(super) struct AgentState {
     pub leased_bytes: usize,
     /// Which stream owns the leases; a new stream takes over by raising it.
     pub stream_epoch: u64,
+    /// Generation of the page an HTTP pull most recently leased: raised for
+    /// every new page, kept when the same page is handed out again. An
+    /// acknowledgement that names a generation settles only that page.
+    pub pull_page: u64,
+    /// A task is armed to hand lapsed pull leases back (at most one per agent).
+    pub lease_timer: bool,
     /// Which session may read this agent's mail (see [`super::lease`]).
     pub lease: Lease,
     /// Folded names of rooms this agent was invited to (a hint, bounded, so
@@ -251,6 +257,8 @@ impl Agent {
                 leased: Vec::new(),
                 leased_bytes: 0,
                 stream_epoch: 0,
+                pull_page: 0,
+                lease_timer: false,
                 lease: Lease::default(),
                 invited_to: Default::default(),
                 removed: false,
@@ -424,6 +432,23 @@ pub(super) enum Pulled {
     Batch(Batch),
 }
 
+/// Whether another owner holds unacknowledged mail from `room`, so a take of
+/// kind `how` must not go past it. A room's durable position is the highest
+/// acknowledged id: a later read (or a lease of another kind, whose settlement
+/// is independent) could otherwise save a position beyond mail still leased,
+/// which a restart would skip and an expiry would deliver twice. Mail leased
+/// by the same owner (a stream pushing more, in order) does not block.
+fn held_by_other(st: &AgentState, room: &Arc<Room>, how: Take) -> bool {
+    st.leased
+        .iter()
+        .filter(|l| l.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room)))
+        .any(|l| match how {
+            Take::Read(_) => true,
+            Take::Lease => l.expires_ms.is_some(),
+            Take::PullLease(_) => l.expires_ms.is_none(),
+        })
+}
+
 /// Lease `chosen` (candidates in id order, tagged with the index of their
 /// room in `rooms`, or `None` for direct mail): the first `direct` unread
 /// direct messages move to the lease list, room messages are leased as they
@@ -488,6 +513,9 @@ pub(super) struct Batch {
     pub remaining: usize,
     /// Room messages lost to rooms filling up since the last pull.
     pub skipped: u64,
+    /// Generation of the leased page (see [`AgentState::pull_page`]); 0 when
+    /// the batch is not an HTTP pull lease.
+    pub page: u64,
 }
 
 /// The whole mailbox. See the module docs for what each lock guards and the
@@ -993,6 +1021,7 @@ impl State {
                     remaining: st.unread.len(),
                     messages,
                     skipped: 0,
+                    page: 0,
                 })
         } else {
             self.take_merged(agent, &mut st, hot, Take::Read(now_ms), page)
@@ -1031,22 +1060,35 @@ impl State {
                 messages,
                 remaining,
                 skipped: 0,
+                page: st.pull_page,
             });
         }
         let hot = agent.signal.take_hot();
-        self.take_merged(agent, st, hot, Take::PullLease(at), page)
-            .map_or(Pulled::Nothing, Pulled::Batch)
+        let Some(batch) = self.take_merged(agent, st, hot, Take::PullLease(at), page) else {
+            return Pulled::Nothing;
+        };
+        // A new page gets a new generation, so an acknowledgement of an older
+        // page (a retry, a late reply) cannot settle this one.
+        st.pull_page += 1;
+        Pulled::Batch(Batch {
+            page: st.pull_page,
+            ..batch
+        })
     }
 
     /// Acknowledge the mail an HTTP pull leased with an id up to `up_to` for
     /// `agent`: direct mail becomes read at `now_ms`, room mail is forgotten
     /// (its cursor already passed it). Mail a stream holds is left alone.
-    /// Returns the messages acknowledged.
+    /// With `page` (the generation a leased pull reported) only that page can
+    /// be settled: after the page expired or was replaced, a repeated or late
+    /// acknowledgement settles nothing. Without it, any pull-leased mail up to
+    /// `up_to` is settled. Returns the messages acknowledged.
     pub(super) fn pull_ack(
         &self,
         agent: &Arc<Agent>,
         who: Option<&super::SessionId>,
         up_to: u64,
+        page: Option<u64>,
         now_ms: u64,
     ) -> PullAck {
         let mut st = agent.inner.lock();
@@ -1057,7 +1099,15 @@ impl State {
             return PullAck::Leased(retry_after_ms);
         }
         st.last_seen_ms = now_ms;
-        super::stream::expire_pull_leases(agent, &mut st, now_ms);
+        // Mail that lapsed goes back to unread, and whoever waits for it is
+        // woken even though this call settles nothing.
+        if super::stream::expire_pull_leases(agent, &mut st, now_ms) {
+            agent.signal.notify.notify_one();
+            agent.signal.ring();
+        }
+        if page.is_some_and(|generation| generation != st.pull_page) {
+            return PullAck::Acked(Vec::new());
+        }
         let acked = self.settle_leases(agent, &mut st, up_to, now_ms, true);
         PullAck::Acked(acked)
     }
@@ -1081,6 +1131,9 @@ impl State {
         for lease in &acked {
             if let Some(room) = &lease.room {
                 room.acknowledge(agent, lease.msg.id);
+                // Reads of this room held back by these leases may go on.
+                agent.signal.mark_room(&room.name);
+                agent.signal.notify.notify_one();
             }
         }
         let direct: Vec<Arc<Msg>> = acked
@@ -1162,7 +1215,10 @@ impl State {
         let mut waiting: Vec<_> = rooms
             .iter()
             .enumerate()
-            .filter_map(|(i, room)| room.waiting(agent, page.items).map(|w| (i, w)))
+            .filter_map(|(i, room)| {
+                let blocked = held_by_other(st, room, how);
+                room.waiting(agent, page.items, blocked).map(|w| (i, w))
+            })
             .collect();
         if waiting.len() < rooms.len() {
             let member_of: Vec<&Arc<Room>> = waiting.iter().map(|(i, _)| &rooms[*i]).collect();
@@ -1230,6 +1286,7 @@ impl State {
             messages: candidates.into_iter().map(|(m, _)| m).collect(),
             remaining,
             skipped,
+            page: 0,
         })
     }
 

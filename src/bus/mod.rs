@@ -1450,12 +1450,31 @@ impl Bus {
         who: Option<&SessionId>,
         up_to: u64,
     ) -> Result<AckReport, MailErr> {
+        self.ack_pull_page(name, who, up_to, None)
+    }
+
+    /// [`ack_pull`](Self::ack_pull) bound to one page: `page` is the
+    /// [`PullLease::page`] the pull reported. Only that page is settled, so a
+    /// repeated or late acknowledgement cannot settle a different page that
+    /// was leased after the first expired or finished (its ids may be lower
+    /// than `up_to`). `None` settles any pull-leased mail up to `up_to`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ack_pull`](Self::ack_pull).
+    pub fn ack_pull_page(
+        &self,
+        name: &AgentName,
+        who: Option<&SessionId>,
+        up_to: u64,
+        page: Option<u64>,
+    ) -> Result<AckReport, MailErr> {
         // Held so close sees this ack in its snapshot (see `Bus::close`).
         let _gate = self.send_gate.enter();
         let state = self.open()?;
         let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
         let now = self.now_ms();
-        let acked = match state.pull_ack(&agent, who, up_to, now) {
+        let acked = match state.pull_ack(&agent, who, up_to, page, now) {
             PullAck::Gone => return Err(state.unregistered(name.as_str())),
             PullAck::Leased(retry_after_ms) => {
                 return Err(lease::leased(&agent.name, retry_after_ms))
@@ -1625,26 +1644,56 @@ impl Bus {
             uncommitted: false,
             lease: Some(model::PullLease {
                 ack: ack.to_string(),
+                page: batch.page.to_string(),
                 expires_in_ms: u64::from(ms),
             }),
         }
     }
 
-    /// Give a leased pull's mail back and wake the agent once `ms` have
-    /// passed, if nobody acknowledged it (or renewed the lease) by then. The
-    /// pulls and streams that come later also hand lapsed leases back when
+    /// Make sure one task is armed to give a leased pull's mail back and wake
+    /// the agent once its lease lapses without an acknowledgement or renewal.
+    /// The pulls and streams that come later also hand lapsed leases back when
     /// they look, so this only matters for waking someone already waiting.
+    ///
+    /// At most one task exists per agent however often leases are renewed: it
+    /// sleeps until the earliest pull lease is due, looks again (a renewal
+    /// moved it, or nothing is left) and ends when no pull lease remains.
     fn arm_lease_timer(&self, agent: Arc<Agent>, ms: u32) {
+        {
+            let mut st = agent.inner.lock();
+            if st.lease_timer {
+                return;
+            }
+            st.lease_timer = true;
+        }
         let clock = self.clock.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(u64::from(ms) + 2)).await;
-            let returned = {
-                let mut st = agent.inner.lock();
-                !st.removed && stream::expire_pull_leases(&agent, &mut st, clock.now_ms())
-            };
-            if returned {
-                agent.signal.notify.notify_one();
-                agent.signal.ring();
+            let mut wait = u64::from(ms);
+            loop {
+                tokio::time::sleep(Duration::from_millis(wait + 2)).await;
+                let (returned, next) = {
+                    let mut st = agent.inner.lock();
+                    let now = clock.now_ms();
+                    let returned = !st.removed && stream::expire_pull_leases(&agent, &mut st, now);
+                    let next = st
+                        .leased
+                        .iter()
+                        .filter_map(|l| l.expires_ms)
+                        .min()
+                        .filter(|_| !st.removed);
+                    if next.is_none() {
+                        st.lease_timer = false;
+                    }
+                    (returned, next.map(|at| at.saturating_sub(now)))
+                };
+                if returned {
+                    agent.signal.notify.notify_one();
+                    agent.signal.ring();
+                }
+                match next {
+                    Some(left) => wait = left,
+                    None => return,
+                }
             }
         });
     }

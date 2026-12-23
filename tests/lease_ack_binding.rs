@@ -1,0 +1,215 @@
+//! Leases, acknowledged positions and page-bound acknowledgements.
+//!
+//! * #62: a room read must not go past room mail another owner (a stream or
+//!   an HTTP pull lease) still holds, or a restart skips the held mail and an
+//!   expiry delivers the later mail twice.
+//! * #63: an acknowledgement bound to a page (`lease.page`) settles only that
+//!   page, never a different one leased after it expired or finished.
+//!
+//! Everything runs on a hand-advanced clock; nothing sleeps.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{bus_with_clock, name, register, room, ManualClock};
+use mentischat::bus::{Bus, InboxPage, Retention};
+
+const LEASE_MS: u32 = 30_000;
+
+/// A bus on a manual clock where `a` posts to a room `r` that `b` has joined.
+async fn setup() -> (tempfile::TempDir, Arc<Bus>, ManualClock) {
+    let (dir, bus, clock) = bus_with_clock("ack_binding", Retention::default());
+    register(&bus, &["a", "b"]).await;
+    bus.create_room(&name("a"), &room("r"), false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+    (dir, bus, clock)
+}
+
+fn bodies(page: &InboxPage) -> Vec<&str> {
+    page.messages.iter().map(|m| m.body.as_str()).collect()
+}
+
+async fn post(bus: &Bus, body: &str) {
+    bus.send_room(&name("a"), &room("r"), body.into())
+        .await
+        .unwrap();
+}
+
+async fn lease_one(bus: &Bus) -> InboxPage {
+    bus.check_inbox_leased(&name("b"), 0, Some(1), None, LEASE_MS)
+        .await
+        .unwrap()
+}
+
+async fn plain(bus: &Bus) -> InboxPage {
+    bus.check_inbox(&name("b"), 0).await.unwrap()
+}
+
+/// A plain pull cannot read room post 2 past leased post 1: it waits until the
+/// lease is acknowledged, then delivers 2 exactly once.
+#[tokio::test]
+async fn test_plain_pull_does_not_read_past_a_leased_room_post() {
+    let (_d, bus, _clock) = setup().await;
+    post(&bus, "p1").await;
+    post(&bus, "p2").await;
+    let page = lease_one(&bus).await;
+    assert_eq!(bodies(&page), ["p1"]);
+
+    assert!(plain(&bus).await.messages.is_empty(), "p2 must wait for p1");
+
+    let lease = page.lease.unwrap();
+    let acked = bus
+        .ack_pull_page(
+            &name("b"),
+            None,
+            lease.ack.parse().unwrap(),
+            Some(lease.page.parse().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(acked.acked, 1);
+    assert_eq!(bodies(&plain(&bus).await), ["p2"]);
+    assert!(plain(&bus).await.messages.is_empty());
+}
+
+/// When the lease lapses instead, the plain pull gets p1 then p2 in order and
+/// neither twice.
+#[tokio::test]
+async fn test_lease_expiry_redelivers_in_order_without_duplicates() {
+    let (_d, bus, clock) = setup().await;
+    post(&bus, "p1").await;
+    post(&bus, "p2").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+    assert!(plain(&bus).await.messages.is_empty());
+
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+    assert_eq!(bodies(&plain(&bus).await), ["p1", "p2"]);
+    assert!(plain(&bus).await.messages.is_empty());
+}
+
+/// A clean restart with a post still leased and a later plain pull attempted
+/// delivers both posts again: the saved position stays before the leased post.
+#[tokio::test]
+async fn test_restart_keeps_a_leased_room_post_unskipped() {
+    let (dir, bus, _clock) = setup().await;
+    post(&bus, "p1").await;
+    post(&bus, "p2").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+    assert!(plain(&bus).await.messages.is_empty());
+    bus.close().await;
+    drop(bus);
+
+    let restarted = Bus::new(&dir.path().join("ack_binding")).unwrap();
+    assert_eq!(bodies(&plain(&restarted).await), ["p1", "p2"]);
+}
+
+/// A stream holding room post p1 keeps a plain pull from reading p2, and the
+/// stream's own further pushes are not blocked by its own lease.
+#[tokio::test]
+async fn test_stream_held_room_post_blocks_other_readers_not_itself() {
+    let (_d, bus, _clock) = setup().await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    post(&bus, "p1").await;
+    let first = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(first.messages.len(), 1);
+    post(&bus, "p2").await;
+
+    assert!(plain(&bus).await.messages.is_empty(), "p2 waits for p1");
+    let more = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(more.messages[0].body, "p2", "the holder itself goes on");
+}
+
+/// A pull lease and a stream do not read past each other's room mail either.
+#[tokio::test]
+async fn test_pull_lease_and_stream_block_each_other_on_a_room() {
+    let (_d, bus, _clock) = setup().await;
+    post(&bus, "p1").await;
+    post(&bus, "p2").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+    let stream = bus.open_stream(&name("b")).unwrap();
+    assert!(bus.stream_push(&stream).unwrap().is_none());
+}
+
+/// A stream holds direct m1; an HTTP pull leases m2 and acknowledges it; the
+/// stream ends so m1 is unread again and a new lease takes it. A repeat of the
+/// first page's acknowledgement (m2's id) must not settle that new page.
+#[tokio::test]
+async fn test_repeated_ack_cannot_settle_a_different_page() {
+    let (_d, bus, _clock) = bus_with_clock("ack_page", Retention::default());
+    register(&bus, &["a", "b"]).await;
+    bus.send(&name("a"), &name("b"), "m1".into()).await.unwrap();
+    let stream = bus.open_stream(&name("b")).unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 1);
+    bus.send(&name("a"), &name("b"), "m2".into()).await.unwrap();
+
+    let first = lease_one(&bus).await;
+    assert_eq!(bodies(&first), ["m2"]);
+    let old = first.lease.unwrap();
+    let ack_old = |bus: &Bus| {
+        bus.ack_pull_page(
+            &name("b"),
+            None,
+            old.ack.parse().unwrap(),
+            Some(old.page.parse().unwrap()),
+        )
+        .unwrap()
+        .acked
+    };
+    assert_eq!(ack_old(&bus), 1);
+
+    drop(stream);
+    let second = lease_one(&bus).await;
+    assert_eq!(bodies(&second), ["m1"]);
+    assert_ne!(second.lease.as_ref().unwrap().page, old.page);
+
+    assert_eq!(ack_old(&bus), 0, "the retry must not settle m1's page");
+    let lease = second.lease.unwrap();
+    let ok = bus
+        .ack_pull_page(
+            &name("b"),
+            None,
+            lease.ack.parse().unwrap(),
+            Some(lease.page.parse().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(ok.acked, 1);
+}
+
+/// A late acknowledgement after expiry, when the same mail was leased again as
+/// a new page, settles nothing; a retry that gets the same page back keeps its
+/// generation and can still acknowledge it.
+#[tokio::test]
+async fn test_late_ack_after_expiry_does_not_settle_the_reissued_page() {
+    let (_d, bus, clock) = bus_with_clock("ack_late", Retention::default());
+    register(&bus, &["a", "b"]).await;
+    bus.send(&name("a"), &name("b"), "m1".into()).await.unwrap();
+
+    let first = lease_one(&bus).await.lease.unwrap();
+    let renewed = lease_one(&bus).await.lease.unwrap();
+    assert_eq!(first.page, renewed.page, "a renewal keeps the generation");
+
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+    let reissued = lease_one(&bus).await.lease.unwrap();
+    assert_ne!(reissued.page, first.page);
+    let stale = bus
+        .ack_pull_page(
+            &name("b"),
+            None,
+            first.ack.parse().unwrap(),
+            Some(first.page.parse().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(stale.acked, 0);
+    let fresh = bus
+        .ack_pull_page(
+            &name("b"),
+            None,
+            reissued.ack.parse().unwrap(),
+            Some(reissued.page.parse().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(fresh.acked, 1);
+}

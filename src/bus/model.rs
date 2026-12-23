@@ -498,10 +498,14 @@ pub struct InboxPage {
 /// ```
 /// use mentischat::bus::PullLease;
 ///
-/// let lease = PullLease { ack: "42".to_string(), expires_in_ms: 30_000 };
+/// let lease = PullLease {
+///     ack: "42".to_string(),
+///     page: "7".to_string(),
+///     expires_in_ms: 30_000,
+/// };
 /// assert_eq!(
 ///     serde_json::to_string(&lease).unwrap(),
-///     r#"{"ack":"42","expiresInMs":30000}"#
+///     r#"{"ack":"42","page":"7","expiresInMs":30000}"#
 /// );
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -510,6 +514,12 @@ pub struct PullLease {
     /// The highest message id of the page, as a string like every id on the
     /// wire: the `up_to` to acknowledge.
     pub ack: String,
+    /// The page's generation, as a string: echo it as `page` in the
+    /// acknowledgement and only this page can be settled by it. A retry that
+    /// gets the same page back carries the same generation; a page issued
+    /// after an expiry carries a new one, so a repeated or late
+    /// acknowledgement of the old page settles nothing of the new one.
+    pub page: String,
     /// Milliseconds from this reply's creation until the page goes back to
     /// unread if it is not acknowledged. A retry of the pull before then
     /// returns the same page and renews the lease.

@@ -208,8 +208,9 @@ async fn pull(
     ))
 }
 
-/// `POST /inboxes/{agent}/ack` `{ "up_to", "session"? }` — acknowledge the
-/// page a leased pull returned (`up_to` is its `lease.ack`): the mail is
+/// `POST /inboxes/{agent}/ack` `{ "up_to", "page"?, "session"? }` — acknowledge
+/// the page a leased pull returned (`up_to` is its `lease.ack`, `page` its
+/// `lease.page`, which binds the ack to that page): the mail is
 /// marked read and the lease ends. Answers `{ acked, agent, upTo,
 /// warnings? }`; `acked` 0 means nothing was left to acknowledge. Safe to
 /// repeat.
@@ -453,9 +454,9 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "persistence": persistence,
         "journal": bus.journal_health(),
         "welcome": bus.welcome_stats().snapshot(),
-    });
         "version": env!("CARGO_PKG_VERSION"),
         "features": crate::FEATURES,
+    });
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());
     }

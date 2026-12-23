@@ -1260,10 +1260,10 @@ Field names are camelCase. The MCP tools return the same JSON.
 A plain pull marks the page read while the reply is built, so a reply that
 never arrives leaves the mail only in `history`. A caller that cannot afford
 that opts in: `GET /inboxes/NAME?lease_ms=30000` *leases* the page instead of
-reading it, and the reply carries `lease`: `{"ack": "ID", "expiresInMs": N}`.
-After it has handled the page the caller sends
-`POST /inboxes/NAME/ack` with `{"up_to": "ID"}` (the `lease.ack`), which
-marks the page read, and the lease ends.
+reading it, and the reply carries `lease`: `{"ack": "ID", "page": "G",
+"expiresInMs": N}`. After it has handled the page the caller sends
+`POST /inboxes/NAME/ack` with `{"up_to": "ID", "page": "G"}` (the `lease.ack`
+and `lease.page`), which marks the page read, and the lease ends.
 
 - **Unacknowledged mail comes back.** After `lease_ms` (1 to 300000) without
   an acknowledgement the mail is unread again, in order and ahead of newer
@@ -1272,7 +1272,16 @@ marks the page read, and the lease ends.
 - **One page at a time.** While a page is leased, a repeated leased pull
   returns that same page and renews the lease, so a retry after a lost reply
   gets the mail back and an acknowledgement never covers a page the caller did
-  not receive. A plain pull does not see leased mail.
+  not receive. A plain pull does not see leased mail. A leased room post also
+  holds back the room's later posts from every other reader (a plain pull or a
+  stream) until it is acknowledged or expires, so the daemon never saves a
+  read position past mail that is still leased.
+- **An acknowledgement is bound to its page.** `lease.page` names the page: a
+  retry that gets the same page back carries the same `page`, and a page
+  leased after an expiry carries a new one. An acknowledgement that sends
+  `page` settles only that page, so a repeated or late acknowledgement of an
+  older page settles nothing (`"acked": 0`). Always echo `page`; without it an
+  acknowledgement settles any pull-leased mail up to `up_to`, as in 0.6.0.
 - **Still counted.** Leased mail stays in the roster's `queued` and the
   `/notify` digest, and is not journaled as read until acknowledged.
 - **Safe to repeat.** An acknowledgement of an id already acknowledged, or

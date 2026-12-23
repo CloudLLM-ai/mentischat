@@ -309,12 +309,32 @@ async fn test_rest_lease_and_ack_roundtrip() {
     let (s, none) = call(&app, "GET", "/inboxes/b", None).await;
     assert_eq!((s, none["messages"].as_array().unwrap().len()), (200, 0));
     assert!(none.get("lease").is_none());
+    let page_token = page["lease"]["page"]
+        .as_str()
+        .expect("a page generation")
+        .to_string();
+    let (_, other) = call(
+        &app,
+        "POST",
+        "/inboxes/b/ack",
+        Some(json!({ "up_to": ack, "page": "999999" })),
+    )
+    .await;
+    assert_eq!(other["acked"], 0, "an ack for another page settles nothing");
+    let (s, bad) = call(
+        &app,
+        "POST",
+        "/inboxes/b/ack",
+        Some(json!({ "up_to": ack, "page": "nope" })),
+    )
+    .await;
+    assert_eq!((s, bad["error"].as_str()), (400, Some("invalid_lease")));
 
     let (s, done) = call(
         &app,
         "POST",
         "/inboxes/b/ack",
-        Some(json!({ "up_to": ack })),
+        Some(json!({ "up_to": ack, "page": page_token })),
     )
     .await;
     assert_eq!(s, 200, "{done}");

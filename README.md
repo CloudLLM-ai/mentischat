@@ -1864,7 +1864,7 @@ magnitude; multi-pair numbers moved by about 30% between runs.
 | Room fan-out | send to a room of 2 / 16 / 128 members | 2.3M / 2.2M / 1.1M sends/s, on a fresh room each |
 | REST handlers, no socket | `cargo bench --bench rest` | `POST /messages` about 0.5M req/s, batch of 64 about 0.8M messages/s |
 | Over WebSocket | `http_load --mode ws`, 64 clients each with a sender and a receiver stream | about 2.7M messages/s sent, 2.3M delivered end to end, push latency p50 5 ms and p99 11 to 17 ms (1 client: 0.21M delivered, p50 0.2 ms) |
-| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients | single sends about 69k req/s; batches of 64 about 3.2M messages/s (50k req/s); pulls with `limit=256` about 30k pulls/s returning 1.9M messages/s (0.3.0 reached 3.5M and 2.1M, 0.4.0 1.9M and 1.4M) |
+| Over loopback HTTP | `examples/http_load.rs`, 64 keep-alive clients, 5 s, alternating 0.3.0 and this build on one machine, median of 4 rounds (2026-12-23) | batches of 64 about 3.7M messages/s (57k req/s; 0.3.0 3.6M on the same runs); pulls with `limit=256` about 2.0M messages/s (31.7k pulls/s; 0.3.0 1.96M); single sends about 69k req/s. 0.4.0 had 1.9M and 1.4M, see [#57](https://github.com/CloudLLM-ai/mentischat/issues/57) |
 
 The engine is not the limit: a request over HTTP costs about 15 microseconds
 of hyper, syscalls and (in the load generator) the client, against about 2

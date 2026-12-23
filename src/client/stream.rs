@@ -314,6 +314,9 @@ impl Link {
         self.alive.store(false, Ordering::Release);
         self.stop.send_replace(true);
         self.greeted.send_replace(true);
+        // Wake whoever watches `arrivals`: the stream owns that sender, so
+        // without this an idle watcher would never learn the link died.
+        self.arrivals.send_modify(|_| {});
         // Dropping the senders wakes each waiter with a closed error.
         self.inflight.lock().clear();
     }
@@ -844,7 +847,9 @@ impl ClientStream {
     /// daemon pushes messages, whether or not anything reads them yet. The
     /// signing proxy uses it to tell a harness that can be woken (Claude
     /// Code's channels) that mail is waiting while the model is idle. Each
-    /// stream has its own: a reconnect starts again at zero.
+    /// stream has its own: a reconnect starts again at zero. The receiver
+    /// also changes (with the count unchanged) when the stream ends, so a
+    /// watcher can tell that it should look for a new one.
     pub fn arrivals(&self) -> watch::Receiver<Arrival> {
         self.link.arrivals.subscribe()
     }

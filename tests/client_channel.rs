@@ -240,3 +240,102 @@ async fn other_harnesses_get_no_channel_events() {
         .await;
     assert_eq!(page["messages"][0]["body"], "hi");
 }
+
+/// A daemon on its own runtime at `addr` (a free port when `None`), over the
+/// data directory `data`: dropping the returned runtime kills it and every
+/// connection it held, as a process exit would.
+fn daemon_runtime(
+    data: &std::path::Path,
+    addr: Option<SocketAddr>,
+) -> (tokio::runtime::Runtime, SocketAddr) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let bus = Arc::new(
+        Bus::new(data)
+            .unwrap()
+            .with_store(&data.join("mail.db"))
+            .unwrap()
+            .with_signatures_required(),
+    );
+    let bound = rt.block_on(async {
+        let listener =
+            tokio::net::TcpListener::bind(addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+        let bound = listener.local_addr().unwrap();
+        let app = mentischat::build_router(bus);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        bound
+    });
+    (rt, bound)
+}
+
+/// An idle channel proxy whose daemon restarts, with no tool call after it,
+/// reopens its stream by itself and still tells of mail sent afterwards
+/// (issue 67: it used to wait on a watch that never changed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_channel_survives_a_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("daemon");
+    let clients = dir.path().join("clients");
+    let d = data.clone();
+    let (first, addr) = tokio::task::spawn_blocking(move || daemon_runtime(&d, None))
+        .await
+        .unwrap();
+    let world = World {
+        _bus: Arc::new(Bus::new(&dir.path().join("unused")).unwrap()),
+        clients: clients.clone(),
+        daemon: Daemon::new(addr),
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let (mut ada, _) = Harness::start(&world, "Ada", "claude-code").await;
+    let (mut bob, _) = Harness::start(&world, "Bob", "codex-mcp-client").await;
+    bob.tool(
+        "send_message",
+        json!({ "agent": "Bob", "to": "Ada", "body": "one" }),
+    )
+    .await;
+    ada.line(Duration::from_secs(5))
+        .await
+        .expect("the first event");
+    ada.tool("check_inbox", json!({ "agent": "Ada", "wait_ms": 0 }))
+        .await;
+
+    // Restart on the same port and data, and touch nothing on Ada's side.
+    // A round trip: the proxy has answered everything and waits for the
+    // next request or for mail, which is the state under test.
+    ada.rpc("ping", json!({})).await;
+    let d = data.clone();
+    let second = tokio::task::spawn_blocking(move || {
+        drop(first);
+        daemon_runtime(&d, Some(addr)).0
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    let receipt = bob
+        .tool(
+            "send_message",
+            json!({ "agent": "Bob", "to": "Ada", "body": "two" }),
+        )
+        .await;
+    assert!(
+        receipt["id"].is_string() || receipt["id"].is_number(),
+        "{receipt}"
+    );
+    let event = ada.line(Duration::from_secs(15)).await;
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let event = event.expect("an event for mail sent after the restart");
+    assert_eq!(event["method"], CHANNEL_METHOD, "{event}");
+    second.shutdown_background();
+}

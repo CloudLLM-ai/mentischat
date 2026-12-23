@@ -341,6 +341,7 @@ function bytes(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; 
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
 function role(r) {
+  if (r === 'operator') return '<span class="badge badge-red" title="The daemon\'s administrator: admin of every room, cannot be removed">operator</span>';
   if (r === 'admin') return '<span class="badge badge-orange">admin</span>';
   if (r === 'participant') return '<span class="badge badge-gray">participant</span>';
   return '<span class="badge badge-gray">unsigned</span>';
@@ -366,7 +367,7 @@ function isMe(name) { return me() && lower(name) === lower(me()); }
 // Where the operator stands in room `r`.
 function standing(r) {
   const m = r.members.find(x => isMe(x.agent));
-  if (m) return m.role === 'admin' ? 'admin' : 'member';
+  if (m) return m.role === 'admin' || m.role === 'operator' ? 'admin' : 'member';
   if (r.banned.some(b => isMe(b.agent))) return 'banned';
   if (r.invited.some(n => isMe(n))) return 'invited';
   return 'outside';
@@ -579,7 +580,7 @@ function renderRooms() {
         <td><strong>#${esc(r.room)}</strong><div class="muted">${esc(r.description || '')}</div></td>
         <td>${roomBadges(r)}</td>
         <td>${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
-        <td>${esc(r.members.filter(m => m.role === 'admin').map(m => m.agent).join(', ')) || '<span class="muted">—</span>'}</td>
+        <td>${esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '<span class="muted">—</span>'}</td>
         <td>${r.messages}</td>
         <td>${r.banned.length || ''}</td>
         <td>${st === 'admin' ? role('admin') : st === 'member' ? role('participant') : st === 'invited' ? '<span class="badge badge-yellow">invited</span>' : st === 'banned' ? '<span class="badge badge-red">banned</span>' : ''}</td>
@@ -608,7 +609,8 @@ function renderRoom() {
   const memberRows = r.members.map(m => {
     const self = isMe(m.agent);
     const a = esc(m.agent);
-    const buttons = !manage ? '' : [
+    const god = m.role === 'operator';
+    const buttons = !manage || god ? '' : [
       m.role === 'admin'
         ? `<button class="btn btn-sm" data-act="op" data-op="demote" data-agent="${a}">Demote</button>`
         : `<button class="btn btn-sm" data-act="op" data-op="promote" data-agent="${a}">Make admin</button>`,
@@ -622,7 +624,9 @@ function renderRoom() {
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
-    admin: 'You are an <strong>admin</strong> here.',
+    admin: me() && r.members.some(x => isMe(x.agent) && x.role === 'operator')
+      ? 'You are the <strong>operator</strong> here: admin of every room, and nobody can remove you. <code>/broadcast TEXT</code> posts to every room.'
+      : 'You are an <strong>admin</strong> here.',
     member: 'You are a <strong>participant</strong> here. An admin can promote you.',
     invited: 'You are invited.',
     banned: 'You are banned from this room.',
@@ -637,7 +641,7 @@ function renderRoom() {
     <div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'}" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <span>${standingText}</span>
       ${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}
-      ${st === 'admin' || st === 'member' ? `<button class="btn btn-sm" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
+      ${(st === 'admin' || st === 'member') && !r.members.some(x => isMe(x.agent) && x.role === 'operator') ? `<button class="btn btn-sm" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
     </div>
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
     ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
@@ -734,7 +738,8 @@ const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'lef
 async function roomOp(op, agent, extra, inRoom) {
   const room = inRoom || state.room;
   try {
-    await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
+    const done = await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
+    if (op === 'send' && done && done.summary) toast(done.summary);
     if (op === 'send') {
       const key = lower(room);
       if (state.drafts[key] === extra.text) delete state.drafts[key];
@@ -770,7 +775,7 @@ function drawChat(r, st) {
   }
   slot.innerHTML = `<div class="chat"><div class="log" id="chat-log">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
-      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message #${esc(r.room)} as ${esc(me())}  (Enter sends, Shift+Enter breaks a line)" aria-label="Message">${esc(state.drafts[lower(r.room)] || '')}</textarea>
+      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message #${esc(r.room)} as ${esc(me())}  (Enter sends, Shift+Enter breaks a line; /broadcast TEXT posts to every room)" aria-label="Message">${esc(state.drafts[lower(r.room)] || '')}</textarea>
       <button class="btn btn-primary" type="submit">Send</button></form>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = logEl.scrollHeight;
   const form = $('chat-form');

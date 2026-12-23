@@ -187,6 +187,10 @@ fn format_room_error(operator: &Operator, room: &str, err: MailboxError) -> Stri
         // subsequent `RoomNotFound` comes from private-room existence hiding
         // when the operator is not a member of that room. Only rewrite
         // `NotAMember` when the operator itself is missing, not a target peer.
+        MailboxError::OperatorProtected { .. } => format!(
+            "{} is the operator: nobody can remove, ban or demote it in #{room}",
+            operator.name()
+        ),
         MailboxError::NotAnAdmin { .. } | MailboxError::RoomNotFound { .. } => format!(
             "{} is not an admin of #{room} (ask a room admin to invite & promote {}, or have them mint the invite)",
             operator.name(),
@@ -304,6 +308,14 @@ pub async fn execute_room_action(
             public,
             description,
         } => create(bus, operator, room, public, description).await,
+        RoomAction::SendMessage { text, .. } if crate::broadcast::parse(&text).is_some() => {
+            let body = crate::broadcast::parse(&text).unwrap_or_default();
+            let report = operator
+                .broadcast(bus, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(RoomActionOutcome::Message(report.summary()))
+        }
         RoomAction::SendMessage { room, text } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
             check_not_encrypted(bus, &room)?;

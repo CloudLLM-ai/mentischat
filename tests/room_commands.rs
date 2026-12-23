@@ -43,6 +43,10 @@ fn every_command_parses() {
         ),
         ("/resume", RoomCommand::Resume),
         ("/delete", RoomCommand::Delete),
+        (
+            "/broadcast  maintenance at noon ",
+            RoomCommand::Broadcast("maintenance at noon".into()),
+        ),
         ("  /BAN   Mallory  ", RoomCommand::Ban(n())),
     ];
     for (text, want) in cases {
@@ -73,6 +77,7 @@ fn malformed_commands_say_why() {
     assert!(refused("/delete it").contains("takes no name"));
     assert!(refused("/ban a b").contains("at most one name"));
     assert!(refused("/ban bad!name").contains("not a valid agent name"));
+    assert!(refused("/broadcast").contains("needs a message"));
     assert!(refused("/frob").contains("not a command"));
     assert!(refused("/").contains("not a command"));
     let shown = RoomCommand::parse("/frob").unwrap_err().to_string();
@@ -102,8 +107,18 @@ fn group_changing_commands_are_known() {
 #[test]
 fn help_lists_every_command() {
     for verb in [
-        "/members", "/whois", "/key", "/invite", "/kick", "/ban", "/unban", "/promote", "/demote",
-        "/leave", "//",
+        "/members",
+        "/whois",
+        "/key",
+        "/invite",
+        "/kick",
+        "/ban",
+        "/unban",
+        "/promote",
+        "/demote",
+        "/broadcast",
+        "/leave",
+        "//",
     ] {
         assert!(HELP.contains(verb), "{verb}");
     }

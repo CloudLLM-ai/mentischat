@@ -24,7 +24,15 @@
 //! | `/unban NAME` | admins | lift a ban |
 //! | `/promote NAME` | admins | make a member an admin |
 //! | `/demote NAME` | admins | make an admin a participant |
+//! | `/pause [WHY]` | admins | lock the room: only admins post, nobody joins |
+//! | `/resume` | admins | lift a pause |
+//! | `/delete` | admins | delete the room for everyone |
+//! | `/broadcast TEXT` | the operator | post TEXT to every room the operator is in |
 //! | `/leave` | members | leave the room |
+//!
+//! `/broadcast` is the daemon operator's command (see
+//! [`crate::broadcast`]): anyone else gets `not_operator` and nothing is sent.
+//! End-to-end encrypted rooms are skipped and reported.
 //!
 //! In an end-to-end encrypted room `/invite`, `/kick` and `/ban` also change
 //! the MLS group (an add, or a Commit that removes the member's leaf), so the
@@ -67,6 +75,8 @@ pub enum RoomCommand {
     Resume,
     /// Delete the room for everyone (admins).
     Delete,
+    /// Post a message to every room the operator is in (the operator only).
+    Broadcast(String),
     /// Leave the room.
     Leave,
 }
@@ -86,6 +96,7 @@ pub const HELP: &str = "\
 /pause [WHY]     admins: lock the room (only admins post, nobody joins) and tell every member
 /resume          admins: lift a pause
 /delete          admins: delete the room for everyone in it
+/broadcast TEXT  the operator: post TEXT to every room it is in (end-to-end encrypted rooms are skipped)
 /leave           leave the room
 //text           send \"/text\" as a message";
 
@@ -143,6 +154,12 @@ impl RoomCommand {
         let Some(rest) = text.strip_prefix('/') else {
             return Ok(Parsed::Text);
         };
+        if let Some(text) = crate::broadcast::parse(text) {
+            if text.is_empty() {
+                return Err(CommandError("/broadcast needs a message".into()));
+            }
+            return Ok(Parsed::Command(Self::Broadcast(text.to_string())));
+        }
         let mut words = rest.split_whitespace();
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
         if verb == "pause" {
@@ -183,6 +200,9 @@ impl RoomCommand {
             "resume" => bare(Self::Resume),
             "delete" => bare(Self::Delete),
             "pause" => Ok(Self::Pause(name.map(str::to_string))),
+            "broadcast" => Err(CommandError(
+                "/broadcast takes a message: /broadcast TEXT".into(),
+            )),
             "whois" => named(Self::Whois),
             "invite" => named(Self::Invite),
             "token" => match name {
@@ -269,6 +289,7 @@ pub async fn run(
         RoomCommand::Pause(why) => ("pause", client.pause_room(room, why.as_deref()).await?),
         RoomCommand::Resume => ("resume", client.resume_room(room).await?),
         RoomCommand::Delete => ("delete", client.delete_room(room).await?),
+        RoomCommand::Broadcast(text) => ("broadcast", broadcast(client, room, text).await?),
         RoomCommand::Leave if secure => {
             client.leave_room(room).await?;
             ("leave", json!({ "room": room, "deleted": false }))
@@ -276,4 +297,84 @@ pub async fn run(
         RoomCommand::Leave => ("leave", client.leave_signed(room).await?),
     };
     Ok(json!({ "command": verb, "room": room, "result": result }))
+}
+
+/// The refusal for `/broadcast` by an agent that is not the operator.
+fn not_operator() -> ClientError {
+    ClientError::Daemon {
+        status: 403,
+        code: crate::broadcast::NOT_OPERATOR.to_string(),
+        body: json!({
+            "error": crate::broadcast::NOT_OPERATOR,
+            "message": "only the operator, the daemon's administrator, can /broadcast",
+        }),
+    }
+}
+
+/// Whether `info`, a room's `/members` answer, lists `agent` as the operator.
+fn is_operator_in(info: &Value, agent: &str) -> bool {
+    info["members"].as_array().into_iter().flatten().any(|m| {
+        m["role"] == "operator"
+            && m["agent"]
+                .as_str()
+                .is_some_and(|a| a.eq_ignore_ascii_case(agent))
+    })
+}
+
+/// `/broadcast`: refuse unless this agent is the operator in `room` (nothing
+/// is sent), then post `text` to every signed room it is in that is not
+/// end-to-end encrypted. A room whose group this client holds, or whose
+/// epoch is above 0, is skipped and listed.
+async fn broadcast(client: &mut Client, room: &str, text: &str) -> Result<Value, ClientError> {
+    if !is_operator_in(&client.room(room).await?, client.agent()) {
+        return Err(not_operator());
+    }
+    let mut report = crate::broadcast::Report::default();
+    let mut after: Option<String> = None;
+    let mut rooms = Vec::new();
+    loop {
+        let mut path = format!(
+            "/rooms?agent={}&limit=100",
+            crate::client::http::query_escape(client.agent())
+        );
+        if let Some(after) = &after {
+            path.push_str(&format!(
+                "&after={}",
+                crate::client::http::query_escape(after)
+            ));
+        }
+        let page = client.daemon().call("GET", &path, None).await?;
+        rooms.extend(
+            page["rooms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["joined"] == true)
+                .filter_map(|r| r["room"].as_str().map(str::to_string)),
+        );
+        match page["next"].as_str() {
+            Some(next) => after = Some(next.to_string()),
+            None => break,
+        }
+    }
+    for name in rooms {
+        let encrypted = client.is_secure(&name)
+            || client
+                .room(&name)
+                .await
+                .map(|i| i["epoch"].as_u64().unwrap_or(0) > 0)
+                .unwrap_or(true);
+        if encrypted {
+            report.skipped_secure.push(name);
+            continue;
+        }
+        match client.send_signed(&name, text).await {
+            Ok(_) => report.sent.push(name),
+            Err(e) => report.failed.push(crate::broadcast::Failure {
+                room: name,
+                code: e.daemon_code().unwrap_or("error").to_string(),
+            }),
+        }
+    }
+    Ok(json!({ "report": report, "summary": report.summary() }))
 }

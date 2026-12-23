@@ -1360,6 +1360,24 @@ async fn api_room_action(
         Ok(room) => room,
         Err(e) => return error(&e),
     };
+    // `/broadcast <text>` typed in any room's message box goes to every room
+    // the operator is in, not to this one alone.
+    if action == "send" {
+        if let Some(text) = body
+            .get("text")
+            .and_then(Value::as_str)
+            .and_then(crate::broadcast::parse)
+        {
+            return match op.broadcast(&ctx.bus, text).await {
+                Ok(report) => Json(json!({
+                    "broadcast": report,
+                    "summary": report.summary(),
+                }))
+                .into_response(),
+                Err(e) => error(&e),
+            };
+        }
+    }
     let encrypted = match ctx.bus.room_encrypted(&room) {
         Ok(Some(encrypted)) => encrypted,
         Ok(None) => {

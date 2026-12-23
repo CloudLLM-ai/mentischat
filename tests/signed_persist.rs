@@ -168,6 +168,16 @@ async fn a_signed_room_survives_a_restart_with_everything_it_had() {
         .signed_room_info(&name("alice"), &room("den"))
         .await
         .unwrap();
+    // Superseded Welcomes were dropped from the saved journal, leaving only the latest one.
+    let mut snap = snapshot_value(&bus);
+    let journal_welcomes: Vec<&Value> = den_record(&mut snap)["signed"]["journal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "welcome")
+        .collect();
+    assert_eq!(journal_welcomes.len(), 1, "{journal_welcomes:?}");
+    assert_eq!(journal_welcomes[0]["welcome"], "0909");
 
     let back = restart(&bus).await;
     let after = back
@@ -175,6 +185,15 @@ async fn a_signed_room_survives_a_restart_with_everything_it_had() {
         .await
         .unwrap();
     assert_eq!(after, before);
+    let den_entry = back
+        .list_rooms(&name("alice"))
+        .await
+        .unwrap()
+        .rooms
+        .into_iter()
+        .find(|r| r.room == "den")
+        .unwrap();
+    assert_eq!(den_entry.description.as_deref(), Some("the den"));
     assert_eq!(after.epoch, 2);
     assert_eq!(after.invited, ["carol"]);
     assert_eq!(

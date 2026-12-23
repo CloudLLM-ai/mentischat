@@ -245,3 +245,22 @@ async fn a_shutdown_lets_a_waiting_call_end_while_the_mailbox_is_open() {
     assert_eq!(page["messages"], json!([]), "{page}");
     world.bus.close().await;
 }
+
+/// `Scope::len` and `Scope::is_empty` accurately count admitted work.
+#[test]
+fn scope_len_and_is_empty_track_admitted_work() {
+    let scope = mentischat::client::gateway::scope::Scope::new();
+    assert!(scope.is_empty());
+    assert_eq!(scope.len(), 0);
+    let first = scope.admit().expect("open scope admits");
+    assert!(!scope.is_empty());
+    assert_eq!(scope.len(), 1);
+    let second = scope.admit().expect("open scope admits second");
+    assert!(!scope.is_empty());
+    assert_eq!(scope.len(), 2);
+    drop(first);
+    assert_eq!(scope.len(), 1);
+    drop(second);
+    assert!(scope.is_empty());
+    assert_eq!(scope.len(), 0);
+}

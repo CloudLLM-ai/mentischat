@@ -166,6 +166,8 @@ impl Gateway {
         args: &Value,
         user_agent: Option<&str>,
     ) -> (Value, Option<Ticket>) {
+        // Equivalent mutant (`>` -> `>=`): `wait == 0` runs `act_once` once
+        // with `wait_ms = 0`, then `left.is_zero()` is true and returns immediately.
         let wait = args
             .get("wait_ms")
             .and_then(crate::tools::uint)

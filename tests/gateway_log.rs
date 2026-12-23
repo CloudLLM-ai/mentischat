@@ -236,3 +236,100 @@ async fn the_caller_key_is_private_to_the_user_and_a_loose_one_is_refused() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn unreadable_caller_key_fails_bind_and_outcomes_and_ua_truncation_are_logged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. An unreadable caller-id.key (mode 0000) returns Storage error, not NotFound.
+    let (world, access) = (new_world().await, TestAccess::start().await);
+    let key_path = mentischat::client::harness_dir(&world.clients, "gateway").join("caller-id.key");
+    std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+    std::fs::write(&key_path, "00".repeat(32)).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = gateway::bind(
+        &world.clients,
+        world.daemon.clone(),
+        UpdatePolicy::default(),
+        config(&access, false),
+    )
+    .await;
+    assert!(refused.is_err(), "unreadable caller-id.key must fail bind");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+
+    // 2. Log lines record tool outcomes (is_error, tool_error), rpc_error, and exact 128-char User-Agent cutoff.
+    let (logs, _guard) = common::capture_logs();
+    let gateway = start(&world, config(&access, false)).await;
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let post = |body: serde_json::Value, ua: &str| {
+        client
+            .post(format!("http://{}/mcp", gateway.addr))
+            .header("cf-access-jwt-assertion", access.token())
+            .header("user-agent", ua)
+            .body(body.to_string())
+            .send()
+    };
+
+    // Successful tool call + exact 128-char User-Agent (not truncated).
+    let ua_128 = "u".repeat(128);
+    let resp = post(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "register", "arguments": { "agent": "Vega" } } }),
+        &ua_128,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // Failing tool call (isError: true, error: register_first) + 129-char User-Agent (truncated with ...).
+    let ua_129 = "v".repeat(129);
+    let resp = post(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "check_inbox", "arguments": { "agent": "Ghost" } } }),
+        &ua_129,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // Unknown JSON-RPC method -> rpc_error=-32601 + 127-char User-Agent (not truncated).
+    let ua_127 = "w".repeat(127);
+    let resp = post(
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "no_such_method" }),
+        &ua_127,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let lines = requests(&logs);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        lines[0].contains("is_error=false")
+            && lines[0].contains("tool_error=-")
+            && lines[0].contains(&format!("user_agent={ua_128}"))
+            && !lines[0].contains("..."),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("is_error=true")
+            && lines[1].contains("tool_error=register_first")
+            && lines[1].contains(&format!("user_agent={}...", "v".repeat(128))),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("rpc_error=-32601")
+            && lines[2].contains(&format!("user_agent={ua_127}"))
+            && !lines[2].contains("..."),
+        "{}",
+        lines[2]
+    );
+    gateway.stop().await;
+}

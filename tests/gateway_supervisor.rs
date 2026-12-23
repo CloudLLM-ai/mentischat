@@ -899,6 +899,50 @@ async fn off_then_on_while_a_call_drains_ends_wanted_and_serving() {
     supervisor.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn drain_timeout_exceeds_max_wait_and_end_work_warns_only_when_calls_remain() {
+    assert_eq!(
+        DRAIN_TIMEOUT,
+        Duration::from_millis(mentischat::client::gateway::MAX_WAIT_MS + 2_000)
+    );
+
+    let (logs, _guard) = common::capture_logs();
+    let link = GatewayLink::new();
+    let scope_empty = Scope::new();
+    let scope_busy = Scope::new();
+    let held_call = scope_busy.admit().expect("admit");
+    let (se, sb) = (scope_empty.clone(), scope_busy.clone());
+    let (supervisor, _) = supervise_with(&link, move |n| {
+        let s = if n == 0 { se.clone() } else { sb.clone() };
+        // Attempt 0 ends with an empty scope; attempt 1 ends with a held call.
+        Ok(launched_in(
+            Task::EndsAfter(Duration::from_secs(1)),
+            Arc::new(AtomicBool::new(false)),
+            s,
+        ))
+    });
+
+    // After attempt 0 ends with 0 calls, no "cancelling the calls still running" warning.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let cancel_warns = |b: &mentischat::tui::LogBuffer| {
+        b.lines()
+            .iter()
+            .filter(|l| l.contains("cancelling the calls still running"))
+            .count()
+    };
+    assert_eq!(cancel_warns(&logs), 0, "{:?}", logs.lines());
+
+    // Let attempt 1 start and end while `held_call` is still in `scope_busy`;
+    // drop `held_call` once `scope_busy` is closed/cancelled so `end_work` completes.
+    tokio::spawn(async move {
+        scope_busy.cancelled().await;
+        drop(held_call);
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(cancel_warns(&logs), 1, "{:?}", logs.lines());
+    supervisor.shutdown().await;
+}
+
 #[tokio::test]
 #[should_panic(expected = "did not close the scope to new work")]
 async fn a_supervisor_that_never_closes_the_scope_fails_the_test_instead_of_spinning() {

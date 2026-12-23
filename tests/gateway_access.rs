@@ -278,6 +278,8 @@ async fn an_unreachable_or_garbled_certificates_url_fails_closed() {
         access.verify(&server.token()).await,
         Err(Denied::UnknownKey)
     );
+    let rs512_tok = sign(KEY_A_DER, Some("rs512"), &claims());
+    assert_eq!(access.verify(&rs512_tok).await, Err(Denied::UnknownKey));
 }
 
 #[test]
@@ -350,4 +352,120 @@ async fn the_certificates_fetch_does_not_follow_redirects() {
         Err(Denied::CertsUnavailable)
     );
     assert_eq!(server.hits(), 0, "the redirect target was not fetched");
+}
+
+/// Token length cap (`MAX_TOKEN_BYTES = 16 KiB`) and certificates document
+/// cap (`MAX_CERTS_BYTES = 256 KiB`) are enforced at exact boundaries.
+#[tokio::test]
+async fn token_and_certs_size_limits_are_enforced_at_exact_boundaries() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Valid RS256 JWT of exact 16 KiB passes; valid RS256 JWT of >16 KiB is Malformed.
+    let (server, access) = setup().await;
+    let base_len = sign(KEY_A_DER, Some(KID), &claims_with("pad", json!(""))).len();
+    // Each 3 raw bytes adds 4 base64url chars; binary-search / adjust exact encoded length.
+    let target = 16 * 1024;
+    let mut raw_pad = (target - base_len) * 3 / 4;
+    let mut exact_tok = sign(
+        KEY_A_DER,
+        Some(KID),
+        &claims_with("pad", json!("a".repeat(raw_pad))),
+    );
+    while exact_tok.len() < target {
+        raw_pad += 1;
+        exact_tok = sign(
+            KEY_A_DER,
+            Some(KID),
+            &claims_with("pad", json!("a".repeat(raw_pad))),
+        );
+    }
+    while exact_tok.len() > target {
+        raw_pad -= 1;
+        exact_tok = sign(
+            KEY_A_DER,
+            Some(KID),
+            &claims_with("pad", json!("a".repeat(raw_pad))),
+        );
+    }
+    assert!(
+        exact_tok.len() <= target && exact_tok.len() >= target - 3,
+        "len={}",
+        exact_tok.len()
+    );
+    // Pad trailing whitespace? No, trim() strips whitespace; exact_tok.len() is within 3 bytes of 16384.
+    // Adjust exact length to 16384 using a 0..=2 byte shorter key name if needed.
+    let mut exact_16k = None;
+    for extra_key in ["p", "pa", "pad", "padd"] {
+        for delta in 0..4usize {
+            let tok = sign(
+                KEY_A_DER,
+                Some(KID),
+                &claims_with(extra_key, json!("a".repeat(raw_pad + delta))),
+            );
+            if tok.len() == target {
+                exact_16k = Some(tok);
+                break;
+            }
+        }
+        if exact_16k.is_some() {
+            break;
+        }
+    }
+    let exact_16k = exact_16k.expect("constructed exact 16 KiB JWT");
+    assert_eq!(exact_16k.len(), 16 * 1024);
+    assert_eq!(access.verify(&exact_16k).await, Ok(someone()));
+
+    let over_16k = sign(
+        KEY_A_DER,
+        Some(KID),
+        &claims_with("pad", json!("a".repeat(raw_pad + 16))),
+    );
+    assert!(over_16k.len() > 16 * 1024);
+    assert_eq!(access.verify(&over_16k).await, Err(Denied::Malformed));
+
+    // 2. Certs document of exact 256 KiB (with Content-Length) passes.
+    let jwks = key_set(&[jwk(KID, KEY_A_N)]).to_string();
+    let max_certs = 256 * 1024;
+    let exact_body = format!("{jwks}{}", " ".repeat(max_certs - jwks.len()));
+    assert_eq!(exact_body.len(), max_certs);
+
+    let serve_raw = |response_bytes: Vec<u8>| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock.write_all(&response_bytes).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/certs")
+    };
+
+    let exact_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        exact_body.len(),
+        exact_body
+    );
+    let mut cfg = server.config();
+    cfg.certs_url = Some(serve_raw(exact_http.into_bytes()).await.parse().unwrap());
+    let ok_access = Access::new(cfg).unwrap();
+    assert_eq!(ok_access.verify(&server.token()).await, Ok(someone()));
+
+    // 3. Chunked certs document of 256 KiB + 1 (no Content-Length) is rejected by body.len() > MAX_CERTS_BYTES.
+    let over_body = format!("{jwks}{}", " ".repeat(max_certs + 1 - jwks.len()));
+    assert_eq!(over_body.len(), max_certs + 1);
+    let chunked_http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        over_body.len(),
+        over_body
+    );
+    let mut cfg = server.config();
+    cfg.certs_url = Some(serve_raw(chunked_http.into_bytes()).await.parse().unwrap());
+    let over_access = Access::new(cfg).unwrap();
+    assert_eq!(
+        over_access.verify(&server.token()).await,
+        Err(Denied::CertsUnavailable)
+    );
 }

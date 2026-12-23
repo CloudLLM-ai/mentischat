@@ -723,6 +723,8 @@ fn gateway_tools(tools: Value) -> Value {
 /// under `value`.
 fn retext(value: &mut Value, cap: &str) {
     match value {
+        // Equivalent mutant (guard -> `true`): `replace("30000", cap)` leaves
+        // strings without `"30000"` unchanged; `contains` only avoids allocation.
         Value::String(text) if text.contains("30000") => *text = text.replace("30000", cap),
         Value::Array(items) => items.iter_mut().for_each(|v| retext(v, cap)),
         Value::Object(map) => map.values_mut().for_each(|v| retext(v, cap)),
@@ -741,4 +743,131 @@ fn json_reply(code: StatusCode, body: &Value) -> Response {
         HeaderValue::from_static("application/json"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retext_rewrites_strings_inside_arrays() {
+        let mut v = json!({ "examples": ["wait up to 30000 ms", 42] });
+        retext(&mut v, "10000");
+        assert_eq!(v, json!({ "examples": ["wait up to 10000 ms", 42] }));
+    }
+
+    #[tokio::test]
+    async fn park_undelivered_ignores_other_tools_and_error_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(crate::bus::Bus::new(&dir.path().join("daemon")).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon_addr = listener.local_addr().unwrap();
+        let app = crate::build_router(bus.clone());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        let config = GatewayConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("team".into()),
+            Some("aud".into()),
+            4,
+            100,
+        )
+        .unwrap();
+        let bound = bind(
+            &dir.path().join("clients"),
+            Daemon::new(daemon_addr),
+            UpdatePolicy::default(),
+            config,
+        )
+        .await
+        .unwrap();
+        let gw = bound.gateway;
+        let (reg, _) = gw
+            .call_ticketed("register", &json!({ "agent": "Vega" }), None)
+            .await;
+        assert_ne!(reg["isError"], true, "{reg}");
+
+        // A `history` result carrying non-empty messages must NOT be parked.
+        let history_res = super::super::handler::tool_result(
+            &json!({ "messages": [{ "id": "1", "body": "old" }] }),
+            false,
+        );
+        gw.park_undelivered("history", &json!({ "agent": "Vega" }), &history_res)
+            .await;
+        // An error result carrying non-empty messages must NOT be parked.
+        let err_res = super::super::handler::tool_result(
+            &json!({ "messages": [{ "id": "2", "body": "err" }] }),
+            true,
+        );
+        gw.park_undelivered("check_inbox", &json!({ "agent": "Vega" }), &err_res)
+            .await;
+
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let text = inbox["content"][0]["text"].as_str().unwrap();
+        let page: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(page["messages"], json!([]), "{page}");
+
+        // Close the daemon so `check_inbox` returns the parked page directly (without `join_pages`).
+        bus.close().await;
+
+        // Parking a `send_message` result shapes it as an inbox page (`agent`, no `id`).
+        let send_res = super::super::handler::tool_result(
+            &json!({
+                "id": "99",
+                "from": "Vega",
+                "messages": [{ "id": "100", "body": "reply" }],
+                "remaining": 0,
+            }),
+            false,
+        );
+        gw.park_undelivered("send_message", &json!({ "from": "Vega" }), &send_res)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let text = inbox["content"][0]["text"].as_str().unwrap();
+        let page: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(page["agent"], "Vega", "{page}");
+        assert!(page.get("id").is_none(), "{page}");
+        assert_eq!(page["messages"][0]["body"], "reply", "{page}");
+
+        // Parking a `check_inbox` page preserves extra fields like `skipped` (not rewritten as send_message).
+        let skip_res = super::super::handler::tool_result(
+            &json!({
+                "agent": "Vega",
+                "messages": [],
+                "remaining": 0,
+                "skipped": 3,
+            }),
+            false,
+        );
+        gw.park_undelivered("check_inbox", &json!({ "agent": "Vega" }), &skip_res)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let text = inbox["content"][0]["text"].as_str().unwrap();
+        let page: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(page["skipped"], 3, "{page}");
+    }
 }

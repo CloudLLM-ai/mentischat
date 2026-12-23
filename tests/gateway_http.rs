@@ -1633,6 +1633,12 @@ async fn voice_gateway_limits_sender_target_and_tools() {
     );
     let mut local = Local::spawn(&gw.world, "Astra");
     local.tool("register", json!({"agent":"Astra"})).await;
+    let init = gw.rpc("initialize", json!({})).await;
+    let instr = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(
+        instr.contains("ChatGPT-Voice") && instr.contains("Astra"),
+        "{instr}"
+    );
     let tools = gw.rpc("tools/list", json!({})).await;
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
     gw.register("ChatGPT-Voice").await;
@@ -1686,4 +1692,148 @@ async fn voice_gateway_limits_sender_target_and_tools() {
         )
         .await;
     assert_eq!(page["messages"][0]["body"], "Ready");
+}
+
+/// Covers remaining gateway HTTP edges: `Malformed::message`, `serve_http`
+/// non-loopback refusal, `BoundGateway::run`, `stopping()` 503 + Retry-After,
+/// JSON-RPC `-32602`/`-32603` error codes, non-name errors without hints, and
+/// string `"secure": "true"` / `"false"` handling.
+#[tokio::test]
+async fn gateway_http_edges_errors_stopping_run_and_string_secure_flag() {
+    use mentischat::client::gateway::{bind, serve_http, Malformed};
+
+    assert_eq!(Malformed::NotJson.message(), "parse error");
+    assert_eq!(Malformed::NotARequest.message(), "invalid request");
+
+    let mut gw = gateway().await;
+    gw.register("Vega").await;
+
+    // `tools/call` without params.name -> JSON-RPC -32602.
+    let bad_call = gw.rpc("tools/call", json!({})).await;
+    assert_eq!(bad_call["error"]["code"], -32602, "{bad_call}");
+
+    // String `"secure": "true"` is refused as secure_rooms_unavailable AND gets NO name hint.
+    let (is_err, reply) = gw
+        .tool(
+            "create_room",
+            json!({ "agent": "Vega", "room": "secstr", "secure": "true" }),
+        )
+        .await;
+    assert!(is_err, "{reply}");
+    assert_eq!(reply["error"], "secure_rooms_unavailable", "{reply}");
+    assert!(
+        reply.get("hint").is_none(),
+        "non-name refusal must not get a name hint: {reply}"
+    );
+
+    // String `"secure": "false"` is NOT refused as secure_rooms_unavailable.
+    let (is_err, reply) = gw
+        .tool(
+            "create_room",
+            json!({ "agent": "Vega", "room": "openstr", "secure": "false" }),
+        )
+        .await;
+    assert!(!is_err, "{reply}");
+
+    // A non-name tool error routed through `with_hint` (empty body -> client_error)
+    // must NOT receive a name-refusal `hint`.
+    let (is_err, reply) = gw
+        .tool(
+            "send_message",
+            json!({ "from": "Vega", "room": "openstr", "body": "" }),
+        )
+        .await;
+    assert!(is_err, "{reply}");
+    assert_eq!(reply["error"], "client_error", "{reply}");
+    assert!(
+        reply.get("hint").is_none(),
+        "client_error must not get a name hint: {reply}"
+    );
+
+    // `serve_http` rejects a non-loopback address immediately.
+    let mut bad_cfg = config(&gw.access);
+    bad_cfg.listen = "0.0.0.0:0".parse().unwrap();
+    assert!(serve_http(
+        &gw.world.clients,
+        gw.world.daemon.clone(),
+        UpdatePolicy::default(),
+        bad_cfg,
+    )
+    .await
+    .is_err());
+
+    // `BoundGateway::run` serves requests (and `shutdown_signal` does not return immediately),
+    // and closing its scope answers 503 with Retry-After: 1 (`stopping()`).
+    let bound = bind(
+        &gw.world.clients,
+        gw.world.daemon.clone(),
+        UpdatePolicy::default(),
+        config(&gw.access),
+    )
+    .await
+    .unwrap();
+    let addr = bound.addr().unwrap();
+    let scope = bound.scope();
+    let handle = tokio::spawn(bound.run());
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+    let ok_resp = gw
+        .http
+        .post(format!("http://{addr}/mcp"))
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(ping.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+
+    scope.close();
+    let stop_resp = gw
+        .http
+        .post(format!("http://{addr}/mcp"))
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(ping)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status().as_u16(), 503);
+    assert_eq!(
+        stop_resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    handle.abort();
+
+    // `tools/list` when the daemon is unreachable returns JSON-RPC error -32603.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_bound = bind(
+        &gw.world.clients,
+        Daemon::new(dead_addr),
+        UpdatePolicy::default(),
+        config(&gw.access),
+    )
+    .await
+    .unwrap();
+    let dead_gw_addr = dead_bound.addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dead_task = tokio::spawn(dead_bound.run_until(async {
+        let _ = stop_rx.await;
+    }));
+    let list_req = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }).to_string();
+    let resp = gw
+        .http
+        .post(format!("http://{dead_gw_addr}/mcp"))
+        .header("cf-access-jwt-assertion", gw.access.token())
+        .body(list_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], -32603, "{body}");
+    let _ = stop_tx.send(());
+    let _ = dead_task.await;
 }

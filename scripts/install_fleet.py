@@ -33,6 +33,38 @@ def install(home):
     print("Fleet directory:",directory)
 
 
+def launchd_path(codex, current):
+    """PATH for the job: codex's folder first (its npm launcher runs
+    `#!/usr/bin/env node`, and launchd's own PATH has no node), then the
+    caller's PATH, then the system folders."""
+    parts = [str(Path(codex).resolve().parent), str(Path(codex).parent)]
+    parts += [p for p in current.split(":") if p]
+    parts += ["/usr/bin","/bin","/usr/sbin","/sbin"]
+    seen = []
+    for part in parts:
+        if part not in seen:
+            seen.append(part)
+    return ":".join(seen)
+
+
+def render_job(template, values):
+    """Fill every __PLACEHOLDER__ in the launchd template's arguments and
+    environment; refuse a template that still has one afterwards."""
+    job = plistlib.loads(template)
+    def fill(text):
+        for key,value in values.items():
+            text = text.replace(key,value)
+        return text
+    job["ProgramArguments"] = [fill(arg) for arg in job["ProgramArguments"]]
+    env = job.get("EnvironmentVariables",{})
+    job["EnvironmentVariables"] = {k:fill(v) for k,v in env.items()}
+    left = [v for v in job["ProgramArguments"]+list(job["EnvironmentVariables"].values())
+            if "__" in v and v.split("__")[1].isupper()]
+    if left:
+        raise ValueError(f"template placeholders left unfilled: {left}")
+    return job
+
+
 def wake(home):
     """Install the opt-in per-user macOS watcher. Do not replace other jobs."""
     if sys.platform != "darwin":
@@ -46,11 +78,13 @@ def wake(home):
     if not codex:
         raise ValueError("codex missing from PATH")
     template = ROOT/"launchd/com.mentischat.wake.plist"
-    job = plistlib.loads(template.read_bytes())
-    values = {"__PYTHON__":sys.executable, "__DIRECTORY__":str(directory),
-              "__ROOT__":str(ROOT), "__CODEX__":codex}
-    for key,value in values.items():
-        job["ProgramArguments"] = [arg.replace(key,value) for arg in job["ProgramArguments"]]
+    log = home/"Library/Logs/mentischat/wake.log"
+    log.parent.mkdir(parents=True,exist_ok=True)
+    job = render_job(template.read_bytes(), {
+        "__PYTHON__":sys.executable, "__DIRECTORY__":str(directory),
+        "__ROOT__":str(ROOT), "__CODEX__":codex, "__LOG__":str(log),
+        "__PATH__":launchd_path(codex, os.environ.get("PATH","")),
+    })
     dest = home/"Library/LaunchAgents"/template.name
     dest.parent.mkdir(parents=True,exist_ok=True)
     if dest.exists():

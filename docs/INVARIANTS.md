@@ -2,8 +2,8 @@
 
 These eight checks describe what the regression suite exercises. The matrix
 in `tests/journeys.rs` lists the applicable transports for each scenario.
-The HTTP gateway runs in the test process with a local Access fixture and
-talks to the real daemon. The other journeys use REST, WebSocket or stdio.
+The HTTP gateway runs both standalone and inside the daemon, with a local
+Access fixture for both. The other journeys use REST, WebSocket or stdio.
 
 A successful pull marks mail read before the application confirms receipt.
 An interrupted response can therefore leave a message visible only in
@@ -24,10 +24,12 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::direct_mail_over_stream`
 - `tests/journeys.rs::direct_mail_over_proxy`
 - `tests/journeys.rs::direct_mail_over_gateway`
+- `tests/journeys.rs::direct_mail_over_daemon_gateway`
 - `tests/journeys.rs::restart_over_rest`
 - `tests/journeys.rs::restart_over_stream`
 - `tests/journeys.rs::restart_over_proxy`
 - `tests/journeys.rs::restart_over_gateway`
+- `tests/journeys.rs::restart_over_daemon_gateway`
 - `tests/snapshot.rs::a_restart_restores_roster_mail_read_state_history_and_holds`
 - `tests/listen_process.rs::a_persisted_daemon_restart_is_ridden_out`
 - `tests/delivery_matrix.rs::a_kill_under_full_sync_keeps_room_posts_reads_and_counters`
@@ -54,6 +56,7 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::direct_mail_over_rest`
 - `tests/journeys.rs::direct_mail_over_proxy`
 - `tests/journeys.rs::direct_mail_over_gateway`
+- `tests/journeys.rs::direct_mail_over_daemon_gateway`
 - `tests/history.rs::history_shows_sent_and_read_mail_but_not_unread_mail`
 - `tests/rooms.rs::check_inbox_merges_direct_and_room_mail_oldest_first_with_exact_remaining`
 - `tests/ws.rs::an_ack_marks_it_read_and_it_is_not_delivered_again`
@@ -63,6 +66,7 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/journeys.rs::direct_mail_over_stream`
 - `tests/journeys.rs::direct_mail_over_proxy`
 - `tests/journeys.rs::direct_mail_over_gateway`
+- `tests/journeys.rs::direct_mail_over_daemon_gateway`
 - `tests/journeys.rs::forged_send_over_rest`
 - `tests/journeys.rs::forged_send_over_stream`
 - `tests/signed_direct.rs::forged_replayed_and_keyless_direct_sends_are_refused`

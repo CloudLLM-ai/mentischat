@@ -286,6 +286,17 @@ async fn run_daemon() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    // Only the journeys test executable can point Access at its fixture.
+    #[cfg(all(test, feature = "e2e"))]
+    let gateway = gateway.map(|(mut config, dir)| {
+        config.access.certs_url = Some(
+            std::env::var("JOURNEY_CERTS_URL")
+                .expect("test Access")
+                .parse()
+                .expect("certs URL"),
+        );
+        (config, dir)
+    });
     #[cfg(not(feature = "e2e"))]
     if std::env::var(mentischat::GATEWAY_ADDR_VAR).is_ok_and(|v| !v.is_empty()) {
         eprintln!("mentischat: {}", mentischat::GATEWAY_NEEDS_CLIENT);
@@ -1041,4 +1052,10 @@ async fn shutdown_signal(
         SHUTDOWN_WIPE_FAILED.store(true, Ordering::SeqCst);
     }
     tracing::info!("the mailbox is closed");
+}
+
+/// Entry for the child process in tests/journeys.rs, bypassing libtest arguments.
+#[cfg(all(test, feature = "e2e"))]
+pub async fn journey_daemon() -> ExitCode {
+    run_daemon().await
 }

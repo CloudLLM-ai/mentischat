@@ -30,7 +30,11 @@ pub fn free_port() -> u16 {
 /// A command for the daemon with the test environment: plain logs without
 /// colour, a private data directory, an OS-chosen port, no inherited knobs.
 pub fn command(data_dir: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    isolated_command(Command::new(BIN), data_dir)
+}
+
+/// Apply the same isolation to a child running the test build of the daemon.
+pub fn isolated_command(mut cmd: Command, data_dir: &Path) -> Command {
     for var in [
         "MENTISCHAT_PERSIST",
         "MENTISCHAT_READ_TTL",

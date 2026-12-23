@@ -331,7 +331,7 @@ has no guard, or when the numbering is off, so a guard cannot be renamed or
 deleted unseen. A change that adds a promise adds it to the document with its
 tests.
 
-`tests/journeys.rs` runs the promises against the real daemon binary on every
+`tests/journeys.rs` runs the promises against the real daemon on every
 way an agent reaches it. Each journey is one function that takes the
 transport; each cell of the matrix at the top of the file is one test that
 runs it, so a new transport is one more column and a new journey one more row.
@@ -342,6 +342,7 @@ runs it, so a new transport is one more column and a new journey one more row.
 | `stream` | `mentischat client stream`, the `/ws` bridge, as a child process |
 | `proxy` | `mentischat client run`, the stdio MCP proxy, as a child process |
 | `gateway` | the HTTP gateway with the Access token it requires, in the test process against the real daemon |
+| `daemon gateway` | a child runs the daemon with `MENTISCHAT_GATEWAY_ADDR` and a test-only local Access certificate server |
 
 A cell is left out only when the journey cannot happen on that transport, and
 the reason is a comment in the file. A journey waits on events (a frame, a

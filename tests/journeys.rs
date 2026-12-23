@@ -1,5 +1,5 @@
 //! Agent journeys: what an agent is promised, driven through the real daemon
-//! binary on every way an agent can reach it.
+//! over every transport an agent can use.
 //!
 //! Each journey is one function that takes the transport, and each cell of
 //! the matrix below is one test that runs it, so a new transport is one more
@@ -7,15 +7,15 @@
 //! journey cannot happen on that transport, and the reason is in the comment
 //! above the row.
 //!
-//! | journey                                          | rest | stream | proxy | gateway |
-//! |--------------------------------------------------|------|--------|-------|---------|
-//! | `direct_mail`: send, read, history               | yes  | yes    | yes   | yes     |
-//! | `wake`: a watcher is woken, then the agent reads | yes  | yes    | yes   | no      |
-//! | `wake_while_held`: same, a stream holds the mail | no   | yes    | yes   | no      |
-//! | `room_wake`: a room post wakes and reads once    | yes  | yes    | yes   | no      |
-//! | `dropped_stream`: a drop before the ack          | no   | yes    | no    | no      |
-//! | `restart`: a restart between the send and read   | yes  | yes    | yes   | yes     |
-//! | `forged_send`: a forged or unsigned write        | yes  | yes    | no    | no      |
+//! | journey                                          | rest | stream | proxy | gateway | daemon gateway |
+//! |--------------------------------------------------|------|--------|-------|---------|----------------|
+//! | `direct_mail`: send, read, history               | yes  | yes    | yes   | yes     | yes            |
+//! | `wake`: a watcher is woken, then the agent reads | yes  | yes    | yes   | no      | no             |
+//! | `wake_while_held`: same, a stream holds the mail | no   | yes    | yes   | no      | no             |
+//! | `room_wake`: a room post wakes and reads once    | yes  | yes    | yes   | no      | no             |
+//! | `dropped_stream`: a drop before the ack          | no   | yes    | no    | no      | no             |
+//! | `restart`: a restart between the send and read   | yes  | yes    | yes   | yes     | yes            |
+//! | `forged_send`: a forged or unsigned write        | yes  | yes    | no    | no      | no             |
 //!
 //! The columns:
 //!
@@ -29,6 +29,9 @@
 //!   in this process, because the binary fetches Access's certificates from
 //!   Cloudflare and has no way to point at the local stand-in in
 //!   `tests/common/access.rs`. The daemon it talks to is the real binary.
+//! - **daemon gateway**: the same calls through the daemon supervisor.
+//!   A child of this test runs the daemon entry point with the local
+//!   certificate server. Only test builds have that override.
 //!
 //! The rows left out, and why: the gateway has no `/notify`, so no wake row
 //! has a gateway cell; REST holds no stream, so the rows about a held or a
@@ -47,6 +50,22 @@
 #![cfg(feature = "e2e")]
 
 mod common;
+
+// The binary CLI is unused when starting the daemon inside the test child.
+#[allow(dead_code)]
+#[path = "../src/main.rs"]
+mod daemon;
+
+/// Child entry point. An ordinary test run has no fixture and starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_child() {
+    if std::env::var_os("JOURNEY_CERTS_URL").is_some() {
+        assert_eq!(
+            daemon::journey_daemon().await,
+            std::process::ExitCode::SUCCESS
+        );
+    }
+}
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -83,6 +102,7 @@ enum Transport {
     Stream,
     Proxy,
     Gateway,
+    DaemonGateway,
 }
 
 type Wire = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -97,11 +117,36 @@ struct World {
     daemon: Option<Running>,
     addr: SocketAddr,
     http: reqwest::Client,
+    access: Option<std::sync::Arc<TestAccess>>,
 }
 
-async fn spawn_daemon(data: PathBuf, port: u16) -> Running {
+async fn spawn_daemon(
+    data: PathBuf,
+    port: u16,
+    access: Option<std::sync::Arc<TestAccess>>,
+) -> Running {
     tokio::task::spawn_blocking(move || {
-        let mut cmd = command(&data);
+        let mut cmd = if let Some(access) = access {
+            let exe = std::env::current_exe().expect("journeys");
+            let mut child =
+                common::process::isolated_command(std::process::Command::new(exe), &data);
+            child
+                .args(["--exact", "gateway_child", "--nocapture"])
+                .env(
+                    "MENTISCHAT_GATEWAY_ADDR",
+                    SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).to_string(),
+                )
+                .env("MENTISCHAT_ACCESS_TEAM", common::access::TEAM)
+                .env("MENTISCHAT_ACCESS_AUD", common::access::AUDIENCE)
+                .env("MENTISCHAT_CLIENT_DIR", data.join("gateway"))
+                .env(
+                    "JOURNEY_CERTS_URL",
+                    access.config().certs_url.expect("fixture").as_str(),
+                );
+            child
+        } else {
+            command(&data)
+        };
         cmd.env("MENTISCHAT_LISTEN_PORT", port.to_string());
         Running::start(cmd)
     })
@@ -111,9 +156,19 @@ async fn spawn_daemon(data: PathBuf, port: u16) -> Running {
 
 impl World {
     async fn start() -> Self {
+        Self::for_transport(Transport::Rest).await
+    }
+
+    async fn for_transport(transport: Transport) -> Self {
+        let access = if matches!(transport, Transport::DaemonGateway) {
+            Some(std::sync::Arc::new(TestAccess::start().await))
+        } else {
+            None
+        };
         let dir = tempfile::tempdir().expect("tempdir");
-        let daemon = spawn_daemon(dir.path().join("data"), 0).await;
+        let daemon = spawn_daemon(dir.path().join("data"), 0, access.clone()).await;
         Self {
+            access,
             addr: daemon.addr,
             daemon: Some(daemon),
             dir,
@@ -138,7 +193,12 @@ impl World {
             .await
             .expect("the daemon stops");
         assert_eq!(status.code(), Some(0), "a clean stop exits zero");
-        let again = spawn_daemon(self.dir.path().join("data"), self.addr.port()).await;
+        let again = spawn_daemon(
+            self.dir.path().join("data"),
+            self.addr.port(),
+            self.access.clone(),
+        )
+        .await;
         assert_eq!(again.addr, self.addr, "the daemon came back on its address");
         self.daemon = Some(again);
     }
@@ -369,18 +429,39 @@ fn tool_result(reply: &Value) -> (bool, Value) {
     )
 }
 
-/// The HTTP gateway in this process, with its stand-in for Access.
+/// A gateway in this process or in the daemon, with a stand-in for Access.
 struct GatewayHost {
     addr: SocketAddr,
-    access: TestAccess,
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
+    access: std::sync::Arc<TestAccess>,
+    standalone: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
     next_id: u64,
 }
 
 impl GatewayHost {
     async fn start(world: &World) -> Self {
-        let access = TestAccess::start().await;
+        if let Some(access) = &world.access {
+            let line = world
+                .daemon
+                .as_ref()
+                .expect("daemon")
+                .wait_for_log("gateway listening");
+            let addr = line
+                .split_once("addr=")
+                .expect("address")
+                .1
+                .split_whitespace()
+                .next()
+                .expect("socket")
+                .parse()
+                .expect("gateway address");
+            return Self {
+                addr,
+                access: access.clone(),
+                standalone: None,
+                next_id: 0,
+            };
+        }
+        let access = std::sync::Arc::new(TestAccess::start().await);
         let config = GatewayConfig {
             listen: "127.0.0.1:0".parse().expect("address"),
             access: access.config(),
@@ -410,8 +491,7 @@ impl GatewayHost {
         Self {
             addr,
             access,
-            stop: Some(stop),
-            task,
+            standalone: Some((stop, task)),
             next_id: 0,
         }
     }
@@ -435,9 +515,12 @@ impl GatewayHost {
     }
 
     /// Stop the gateway and wait until it has let go of its names.
-    async fn stop(mut self) {
-        let _ = self.stop.take().expect("running").send(());
-        tokio::time::timeout(WAIT, self.task)
+    async fn stop(self) {
+        let Some((stop, task)) = self.standalone else {
+            return;
+        }; // The daemon owns its gateway.
+        let _ = stop.send(());
+        tokio::time::timeout(WAIT, task)
             .await
             .expect("the gateway stops")
             .expect("the gateway task");
@@ -465,7 +548,7 @@ impl Agent {
     /// The receiver, registered where the transport needs it to be already.
     /// The gateway registers when it connects.
     async fn new(world: &World, transport: Transport, sender: &Client) -> Self {
-        if !matches!(transport, Transport::Gateway) {
+        if !matches!(transport, Transport::Gateway | Transport::DaemonGateway) {
             world.enrolled(RECEIVER).await;
         }
         Self {
@@ -486,7 +569,7 @@ impl Agent {
                 Session::Stream(child)
             }
             Transport::Proxy => Session::Proxy(Proxy::start(world, RECEIVER).await),
-            Transport::Gateway => {
+            Transport::Gateway | Transport::DaemonGateway => {
                 let mut host = GatewayHost::start(world).await;
                 let (err, reply) = host
                     .tool(
@@ -697,7 +780,7 @@ impl Agent {
 /// Promises 1 and 3: a message accepted for an agent arrives once, signed by
 /// its sender, and history then shows it.
 async fn direct_mail(transport: Transport) {
-    let world = World::start().await;
+    let world = World::for_transport(transport).await;
     let mut bravo = world.enrolled(SENDER).await;
     let mut alpha = Agent::new(&world, transport, &bravo).await;
     alpha.connect(&world).await;
@@ -888,7 +971,7 @@ async fn dropped_stream(_transport: Transport) {
 /// Promise 1 across a restart: mail sent while the receiver is away survives
 /// a clean stop of the daemon and is read once afterwards.
 async fn restart(transport: Transport) {
-    let mut world = World::start().await;
+    let mut world = World::for_transport(transport).await;
     let mut bravo = world.enrolled(SENDER).await;
     let mut alpha = Agent::new(&world, transport, &bravo).await;
     alpha.connect(&world).await;
@@ -1004,6 +1087,7 @@ cells!(direct_mail {
     direct_mail_over_stream => Stream,
     direct_mail_over_proxy => Proxy,
     direct_mail_over_gateway => Gateway,
+    direct_mail_over_daemon_gateway => DaemonGateway,
 });
 
 // The gateway has no /notify, so it has no wake cell.
@@ -1035,6 +1119,7 @@ cells!(restart {
     restart_over_stream => Stream,
     restart_over_proxy => Proxy,
     restart_over_gateway => Gateway,
+    restart_over_daemon_gateway => DaemonGateway,
 });
 
 // The proxy and the gateway sign for the caller, so only REST and the wire

@@ -402,6 +402,37 @@ loop is allowed one more row, but `page_from_newest` takes at most `MAX_BATCH`
 rows and `next` is set whenever more than that are left, so the extra row
 changes nothing the caller sees.
 
+## Test speed
+
+Measure before changing anything: libtest reports each test's time on a stable
+toolchain with the nightly flag unlocked,
+
+```bash
+RUSTC_BOOTSTRAP=1 cargo test --release --all-features -- -Z unstable-options --report-time
+```
+
+Cargo runs the test binaries one after another and the tests inside a binary
+side by side, so the suite takes as long as the sum of each binary's slowest
+test. Only a test that waits on a timer is worth speeding up, and only by
+making the timer a setting a test can shorten, never by testing less:
+
+- `GatewayConfig::read_timeout` (default `gateway::READ_TIMEOUT`, 10 s) is
+  shortened by `a_stalled_request_body_is_answered_408`, which also checks the
+  `408` does not come early.
+- `LeaseTiming::takeover_cooldown_ms` (default `TAKEOVER_COOLDOWN_MS`, 5 s) is
+  shortened through `Bus::with_lease_timing` by tests that build their own bus.
+- `an_idle_listener_does_not_burn_cpu` idles both wake modes side by side; each
+  listener's CPU time comes from its own pid.
+- `LATENCY_SAMPLES` (default 10) sets the samples of `pull_latency_percentiles`,
+  which prints numbers and asserts only that every message arrives.
+
+What still waits in real time, because the clock is a production constant of a
+daemon process the test starts: the 5 s takeover cooldown in
+`client_stdio_process`, the 8 s shutdown save retry in `shutdown_save` and
+`delivery_matrix`, the 3 s notify cooldown in `notify` and `ping_pong`, the
+drain in `gateway_scope`, and the 8 s duration of `soak_smoke`. Each would need
+an environment variable on the daemon (new, documented surface) to shorten.
+
 ## Adopting this in another crate
 
 To copy the pipeline to `cloudllm-dht` or `mentisdb`:

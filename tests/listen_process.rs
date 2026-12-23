@@ -296,8 +296,14 @@ async fn idle_cpu(wake: &str, window: Duration) -> (Duration, Duration) {
 /// CPU time (unlike wall time) does not grow when the machine is loaded.
 #[tokio::test]
 async fn an_idle_listener_does_not_burn_cpu() {
-    for wake in ["watch", "poll"] {
-        let (wall, cpu) = idle_cpu(wake, Duration::from_secs(8)).await;
+    // Both wake modes idle side by side: each listener is its own process and
+    // its CPU time is read from its own pid, so running them together keeps
+    // both measurements and halves the wait.
+    let (watch, poll) = tokio::join!(
+        idle_cpu("watch", Duration::from_secs(8)),
+        idle_cpu("poll", Duration::from_secs(8)),
+    );
+    for (wake, (wall, cpu)) in [("watch", watch), ("poll", poll)] {
         eprintln!("idle listen --wake {wake}: {cpu:?} CPU in {wall:?} wall");
         assert!(
             cpu < Duration::from_secs(1),

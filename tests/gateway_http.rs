@@ -84,6 +84,7 @@ fn config(access: &TestAccess) -> GatewayConfig {
         max_names: 16,
         rate_limit: 10_000,
         max_in_flight: gateway::MAX_IN_FLIGHT,
+        read_timeout: gateway::READ_TIMEOUT,
         log_email: false,
     }
 }
@@ -1374,10 +1375,14 @@ async fn unauthenticated_requests_do_not_starve_valid_callers() {
 
 /// A caller that sends its headers and then stalls on the body does not hold
 /// the connection open for ever: the gateway answers 408 once the read time
-/// limit passes.
+/// limit passes, and not before. The limit is shortened through
+/// `GatewayConfig::read_timeout` (the default, `gateway::READ_TIMEOUT`, is
+/// checked in `tests/gateway_config.rs`), so the test does not wait out ten
+/// seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_request_body_is_answered_408() {
-    let gw = gateway().await;
+    const LIMIT: Duration = Duration::from_millis(700);
+    let gw = gateway_with(|c| c.read_timeout = LIMIT).await;
     let mut socket = tokio::net::TcpStream::connect(gw.running.as_ref().unwrap().addr)
         .await
         .unwrap();
@@ -1387,13 +1392,19 @@ async fn a_stalled_request_body_is_answered_408() {
     );
     socket.write_all(head.as_bytes()).await.unwrap();
     let mut answer = String::new();
+    let started = std::time::Instant::now();
     let read = tokio::time::timeout(
-        gateway::READ_TIMEOUT + Duration::from_secs(5),
+        LIMIT + Duration::from_secs(5),
         BufReader::new(socket).read_line(&mut answer),
     )
     .await;
     assert!(read.is_ok(), "the gateway gave up on the stalled body");
     assert!(answer.contains("408"), "{answer}");
+    assert!(
+        started.elapsed() + Duration::from_millis(50) >= LIMIT,
+        "the 408 came before the limit: {:?}",
+        started.elapsed()
+    );
 }
 
 /// Hang up on a waiting `check_inbox` (as a caller's timeout does) and let the

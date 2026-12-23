@@ -86,6 +86,10 @@ pub struct GatewayConfig {
     /// is refused `503`. [`MAX_IN_FLIGHT`] by default. A test can lower it to
     /// reach the cap without opening dozens of sockets.
     pub max_in_flight: usize,
+    /// How long the gateway waits for a request's body before it answers
+    /// `408`. [`READ_TIMEOUT`] by default. A test can shorten it to see the
+    /// refusal without waiting out the production limit.
+    pub read_timeout: std::time::Duration,
     /// Whether the request log names the Access token's email beside the
     /// caller id. Off unless [`crate::GATEWAY_LOG_EMAIL_VAR`] asks for it.
     pub log_email: bool,
@@ -193,6 +197,7 @@ impl GatewayConfig {
             max_names,
             rate_limit,
             max_in_flight: MAX_IN_FLIGHT,
+            read_timeout: READ_TIMEOUT,
             log_email: false,
         })
     }
@@ -280,6 +285,8 @@ struct Gateway {
     max_names: usize,
     /// One permit per tool call in flight, see [`GatewayConfig::max_in_flight`].
     in_flight: Arc<tokio::sync::Semaphore>,
+    /// See [`GatewayConfig::read_timeout`].
+    read_timeout: std::time::Duration,
     access: Access,
     /// Every request is counted against one address: behind a tunnel,
     /// `cloudflared` makes every caller a loopback connection, so the peer
@@ -342,6 +349,7 @@ pub async fn bind_with_target(
         names: NameTable::new(),
         max_names: config.max_names,
         in_flight: Arc::new(tokio::sync::Semaphore::new(config.max_in_flight)),
+        read_timeout: config.read_timeout,
         access: Access::new(config.access)?,
         limiter: Limiter::new(config.rate_limit),
         failures: Limiter::new(config.rate_limit),
@@ -549,7 +557,11 @@ async fn answer(
             return response;
         }
     }
-    let bytes = match tokio::time::timeout(READ_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await
+    let bytes = match tokio::time::timeout(
+        gateway.read_timeout,
+        axum::body::to_bytes(body, MAX_BODY),
+    )
+    .await
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => return status(StatusCode::PAYLOAD_TOO_LARGE),

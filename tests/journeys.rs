@@ -468,6 +468,7 @@ impl GatewayHost {
             max_names: 16,
             rate_limit: 10_000,
             max_in_flight: gateway::MAX_IN_FLIGHT,
+            read_timeout: gateway::READ_TIMEOUT,
             log_email: false,
         };
         let bound = gateway::bind(

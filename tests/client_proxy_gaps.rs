@@ -109,11 +109,18 @@ struct World {
 }
 
 async fn world_with_capacity(capacity: usize) -> World {
+    world_with(capacity, mentischat::bus::LeaseTiming::default()).await
+}
+
+/// A daemon with `capacity` rooms and the given lease timing, for a test that
+/// would otherwise wait out the production takeover cooldown.
+async fn world_with(capacity: usize, lease: mentischat::bus::LeaseTiming) -> World {
     let dir = tempfile::tempdir().unwrap();
     let bus = Arc::new(
         Bus::new(&dir.path().join("daemon"))
             .unwrap()
             .with_room_capacity(capacity)
+            .with_lease_timing(lease)
             .with_signatures_required(),
     );
     let app = mentischat::build_router(bus);
@@ -529,7 +536,17 @@ async fn a_re_add_with_no_admin_left_to_ask_is_logged_and_does_not_break_the_inb
 #[tokio::test]
 async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back() {
     use mentischat::client::stream::ClientStream;
-    let w = world().await;
+    // A shorter takeover cooldown than the production five seconds, long
+    // enough that the refusal below lands well inside it.
+    const COOLDOWN_MS: u64 = 1_500;
+    let w = world_with(
+        mentischat::bus::DEFAULT_ROOM_CAPACITY,
+        mentischat::bus::LeaseTiming {
+            takeover_cooldown_ms: COOLDOWN_MS,
+            ..Default::default()
+        },
+    )
+    .await;
     let mut first = w.harness("alice");
     let mut bob = w.harness("bob");
     first.ok("register", json!({ "agent": "alice" })).await;
@@ -552,10 +569,7 @@ async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back()
     assert!(still.get("warnings").is_none(), "{still}");
 
     // Once the cooldown has passed the other session takes the stream.
-    tokio::time::sleep(std::time::Duration::from_millis(
-        mentischat::bus::TAKEOVER_COOLDOWN_MS + 300,
-    ))
-    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(COOLDOWN_MS + 300)).await;
     let other = ClientStream::connect_as(&w.daemon, "alice", Some("session-other"))
         .await
         .unwrap();

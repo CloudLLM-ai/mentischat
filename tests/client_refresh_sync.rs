@@ -338,7 +338,7 @@ async fn a_failed_refresh_call_is_retried_and_the_message_still_arrives() {
 }
 
 /// Pull latency percentiles (idle and one active room) at 1, 10 and 100
-/// rooms. `LATENCY_SAMPLES` sets the samples per cell (default 30; the
+/// rooms. `LATENCY_SAMPLES` sets the samples per cell (default 10; the
 /// recorded run used 300):
 /// `LATENCY_SAMPLES=300 cargo test --release --features e2e --test client_refresh_sync pull_latency_percentiles -- --nocapture`
 /// Numbers are printed (`LATENCY ...` lines), not asserted: only that every
@@ -348,7 +348,7 @@ async fn pull_latency_percentiles() {
     let samples: usize = std::env::var("LATENCY_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+        .unwrap_or(10);
     for n in [1usize, 10, 100] {
         let w = world().await;
         let (mut alice, mut bob) = w.rooms(n).await;

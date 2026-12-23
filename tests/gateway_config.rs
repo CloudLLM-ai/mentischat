@@ -47,8 +47,15 @@ fn valid_settings_make_the_configuration() {
             max_names: DEFAULT_MAX_NAMES,
             rate_limit: DEFAULT_RATE_LIMIT,
             max_in_flight: mentischat::client::gateway::MAX_IN_FLIGHT,
+            read_timeout: mentischat::client::gateway::READ_TIMEOUT,
             log_email: false,
         }
+    );
+    // The production body-read limit stays ten seconds; tests shorten it
+    // through the config.
+    assert_eq!(
+        mentischat::client::gateway::READ_TIMEOUT,
+        std::time::Duration::from_secs(10)
     );
     // Loopback is any loopback address, IPv6 included.
     assert!(make("[::1]:9482", some("aseryx"), some("abc123")).is_ok());

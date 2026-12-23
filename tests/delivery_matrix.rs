@@ -59,6 +59,8 @@ fn start(dir: &Path, journal: Journal) -> Running {
                 .env("MENTISCHAT_JOURNAL_SYNC", "full");
         }
     }
+    // A refused save is retried for one second, not the production eight.
+    cmd.env(mentischat::timing::SHUTDOWN_SAVE_RETRY_VAR, "1000");
     Running::start(cmd)
 }
 

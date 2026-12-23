@@ -54,7 +54,7 @@
 //!   the gap.
 //! - **After a send**, once [`SETTLE`] has passed with no further mail, so a
 //!   burst is one frame, and never sooner than [`COOLDOWN`] after the
-//!   previous frame, so a steady trickle costs the agent a frame every few
+//!   previous frame (a test can shorten it with [`Bus::with_notify_cooldown`]), so a steady trickle costs the agent a frame every few
 //!   seconds, not one per message.
 //! - **Never for nothing**: not when the mail was read meanwhile (by a
 //!   `check_inbox`, say), not for a send that is not newer than what the last
@@ -91,7 +91,8 @@ use crate::ws::{close, send_frame, Ending, PING_EVERY, SILENCE_LIMIT};
 /// coalescing window that turns a burst into one frame.
 pub const SETTLE: Duration = Duration::from_millis(200);
 /// The least time between two frames on one socket, so a steady trickle of
-/// mail costs the agent a frame every few seconds, not one per message.
+/// mail costs the agent a frame every few seconds, not one per message. The
+/// default of [`Bus::notify_cooldown`].
 pub const COOLDOWN: Duration = Duration::from_secs(3);
 /// Largest WebSocket message or frame a client may send. The server ignores
 /// what it sends; the bound only stops a client making the daemon buffer.
@@ -182,11 +183,12 @@ struct Pacing {
 
 impl Pacing {
     /// Mail landed: schedule a frame after the settle window, but not before
-    /// the cooldown since the previous frame has passed.
-    fn schedule(&mut self) {
+    /// `cooldown` ([`COOLDOWN`] unless the bus was built with
+    /// [`Bus::with_notify_cooldown`]) since the previous frame has passed.
+    fn schedule(&mut self, cooldown: Duration) {
         let settled = Instant::now() + SETTLE;
         self.due = Some(match self.last_sent {
-            Some(sent) => settled.max(sent + COOLDOWN),
+            Some(sent) => settled.max(sent + cooldown),
             None => settled,
         });
     }
@@ -253,7 +255,7 @@ async fn serve(bus: &Bus, session: &NotifySession, socket: &mut WebSocket) -> En
         let ended = tokio::select! {
             changed = events.changed(), if due.is_none() => match changed {
                 Ok(()) => {
-                    pacing.schedule();
+                    pacing.schedule(bus.notify_cooldown());
                     None
                 }
                 Err(_) => Some(Ending::Dropped),

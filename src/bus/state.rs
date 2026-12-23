@@ -516,6 +516,8 @@ pub(super) struct State {
     pub room_capacity: usize,
     /// The times of the inbox lease (see [`super::lease`]).
     pub lease_timing: super::lease::LeaseTiming,
+    /// Least time between two frames on one notify socket.
+    pub notify_cooldown: std::time::Duration,
     /// The recipient of a room message, which has none.
     pub no_agent: Arc<str>,
     /// Live messages, read and unread.
@@ -567,6 +569,7 @@ impl State {
             rooms: Sharded::new(),
             room_capacity: super::DEFAULT_ROOM_CAPACITY,
             lease_timing: super::lease::LeaseTiming::default(),
+            notify_cooldown: crate::notify::COOLDOWN,
             no_agent: "".into(),
             total: Padded(AtomicUsize::new(0)),
             unread: Padded(AtomicUsize::new(0)),

@@ -37,6 +37,8 @@ pub fn command(data_dir: &Path) -> Command {
 pub fn isolated_command(mut cmd: Command, data_dir: &Path) -> Command {
     for var in [
         "MENTISCHAT_PERSIST",
+        "MENTISCHAT_TAKEOVER_COOLDOWN_MS",
+        "MENTISCHAT_SHUTDOWN_SAVE_RETRY_MS",
         "MENTISCHAT_READ_TTL",
         "MENTISCHAT_AGENT_TTL",
         "MENTISCHAT_NAME_HOLD",

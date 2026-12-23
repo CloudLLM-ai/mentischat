@@ -420,18 +420,28 @@ making the timer a setting a test can shorten, never by testing less:
   shortened by `a_stalled_request_body_is_answered_408`, which also checks the
   `408` does not come early.
 - `LeaseTiming::takeover_cooldown_ms` (default `TAKEOVER_COOLDOWN_MS`, 5 s) is
-  shortened through `Bus::with_lease_timing` by tests that build their own bus.
+  shortened through `Bus::with_lease_timing` by tests that build their own bus,
+  and through the environment for tests that start the daemon.
 - `an_idle_listener_does_not_burn_cpu` idles both wake modes side by side; each
   listener's CPU time comes from its own pid.
 - `LATENCY_SAMPLES` (default 10) sets the samples of `pull_latency_percentiles`,
   which prints numbers and asserts only that every message arrives.
 
-What still waits in real time, because the clock is a production constant of a
-daemon process the test starts: the 5 s takeover cooldown in
-`client_stdio_process`, the 8 s shutdown save retry in `shutdown_save` and
-`delivery_matrix`, the 3 s notify cooldown in `notify` and `ping_pong`, the
-drain in `gateway_scope`, and the 8 s duration of `soak_smoke`. Each would need
-an environment variable on the daemon (new, documented surface) to shorten.
+Timers made settable for tests, with the production default asserted in
+`tests/timing.rs`, `tests/notify.rs` and `tests/gateway_config.rs`:
+
+- `MENTISCHAT_TAKEOVER_COOLDOWN_MS` (5 s) and `MENTISCHAT_SHUTDOWN_SAVE_RETRY_MS`
+  (8 s), environment variables on the daemon (`mentischat::timing`), used by
+  `client_stdio_process`, `shutdown_save` and `delivery_matrix`.
+- `Bus::with_notify_cooldown` (3 s) in `tests/notify.rs`.
+- `GatewayConfig::drain_timeout` (12 s) in `gateway_scope`.
+- `SOAK_SMOKE_SECONDS` (8 s of load) for `soak_smoke`. Its default is not
+  shortened: the load length is what the test checks. `tests/ping_pong.rs`
+  keeps the production 3 s cooldown, because the pacing is what it measures.
+
+Only `soak_smoke` and `ping_pong` still wait out a production default, on
+purpose. What is left is `cargo-nextest` in CI (31 s for the tests against about 103 s
+for `cargo test`, doctests aside), which the maintainer decides.
 
 ## Adopting this in another crate
 

@@ -127,6 +127,7 @@ fn launched_in(task: Task, dropped: Arc<AtomicBool>, scope: Scope) -> Launched {
         stop,
         task,
         scope,
+        drain_timeout: DRAIN_TIMEOUT,
     }
 }
 

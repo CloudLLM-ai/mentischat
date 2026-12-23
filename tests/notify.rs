@@ -57,6 +57,33 @@ async fn server() -> Server {
     serve(bus, dir).await
 }
 
+/// The cooldown the tests that wait it out run with, in place of the
+/// production three seconds ([`COOLDOWN`]).
+const TEST_COOLDOWN: Duration = Duration::from_millis(1_500);
+
+/// [`server`] with frames spaced [`TEST_COOLDOWN`] apart.
+async fn server_with_short_cooldown() -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("notify"))
+            .unwrap()
+            .with_notify_cooldown(TEST_COOLDOWN),
+    );
+    serve(bus, dir).await
+}
+
+/// The production cooldown is three seconds, and a bus keeps it until a test
+/// shortens it.
+#[test]
+fn test_the_notify_cooldown_defaults_to_three_seconds() {
+    assert_eq!(COOLDOWN, Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Bus::new(&dir.path().join("notify")).unwrap();
+    assert_eq!(bus.notify_cooldown(), COOLDOWN);
+    let bus = bus.with_notify_cooldown(Duration::from_millis(5));
+    assert_eq!(bus.notify_cooldown(), Duration::from_millis(5));
+}
+
 async fn watch(s: &Server, agent: &str) -> Client {
     let url = format!("ws://{}/notify?agent={agent}", s.addr);
     connect_async(url).await.expect("upgrade").0
@@ -158,17 +185,17 @@ async fn test_a_burst_is_coalesced_into_one_frame() {
 /// then arrives as one frame covering all of it; nothing is lost.
 #[tokio::test]
 async fn test_cooldown_spaces_frames_and_the_next_one_covers_everything() {
-    let s = server().await;
+    let s = server_with_short_cooldown().await;
     let mut ws = watch(&s, "b").await;
     tell(&s, "a", "b", "one").await;
     let first = next(&mut ws).await;
     let started = tokio::time::Instant::now();
     tell(&s, "a", "b", "two").await;
     tell(&s, "c", "b", "three").await;
-    let second = frame_within(&mut ws, COOLDOWN + Duration::from_secs(3))
+    let second = frame_within(&mut ws, TEST_COOLDOWN + Duration::from_secs(3))
         .await
         .expect("the second frame");
-    assert!(started.elapsed() + SETTLE >= COOLDOWN - Duration::from_millis(500));
+    assert!(started.elapsed() + SETTLE >= TEST_COOLDOWN - Duration::from_millis(500));
     assert_eq!(first["unread"], 1);
     assert_eq!(second["unread"], 3);
     assert_eq!(second["from"], json!(["A", "C"]));
@@ -288,12 +315,12 @@ async fn test_room_mail_notifies_members_but_not_the_sender() {
 /// but new mail is announced with the whole backlog counted.
 #[tokio::test]
 async fn test_unread_backlog_is_counted_in_the_next_frame() {
-    let s = server().await;
+    let s = server_with_short_cooldown().await;
     let mut ws = watch(&s, "b").await;
     tell(&s, "a", "b", "1").await;
     assert_eq!(next(&mut ws).await["unread"], 1);
     tell(&s, "a", "b", "2").await;
-    let second = frame_within(&mut ws, COOLDOWN + Duration::from_secs(3))
+    let second = frame_within(&mut ws, TEST_COOLDOWN + Duration::from_secs(3))
         .await
         .unwrap();
     assert_eq!(second["unread"], 2);
@@ -441,7 +468,7 @@ async fn test_a_notify_socket_and_a_stream_coexist() {
 /// anyone, for direct mail and for room mail alike.
 #[tokio::test]
 async fn test_a_watcher_announces_mail_a_stream_holds() {
-    let s = server().await;
+    let s = server_with_short_cooldown().await;
     let mut ws = stream(&s, "b").await;
     let mut notify = watch(&s, "b").await;
     s.bus

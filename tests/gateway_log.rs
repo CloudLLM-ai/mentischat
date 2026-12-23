@@ -59,6 +59,7 @@ fn config(access: &TestAccess, log_email: bool) -> GatewayConfig {
         rate_limit: 10_000,
         max_in_flight: mentischat::client::gateway::MAX_IN_FLIGHT,
         read_timeout: mentischat::client::gateway::READ_TIMEOUT,
+        drain_timeout: mentischat::client::gateway::supervisor::DRAIN_TIMEOUT,
         log_email,
     }
 }

@@ -193,6 +193,11 @@ Key behaviors:
   write fails the send); `MENTISCHAT_JOURNAL_BATCH` (default 256) is the ops
   per commit. A bad value stops the daemon at start with exit code 2, and
   `mentischat check-config` and the dashboard's restart refuse it the same way.
+- **Two waits can be shortened for tests** — `MENTISCHAT_TAKEOVER_COOLDOWN_MS`
+  (default 5000: how long a session that took a stream keeps it) and
+  `MENTISCHAT_SHUTDOWN_SAVE_RETRY_MS` (default 8000: how long a clean stop
+  retries a refused save). A value that is zero, out of range or not a number
+  is ignored with a warning in the log. See `docs/ARCHITECTURE.md`.
 - **On disk only when persisting** — the default writes `mentischat.db`
   (`0600`, with its `-wal`/`-shm` files) in the data directory, holding rooms,
   agents, retained mail and statistics. With `MENTISCHAT_PERSIST=0` the mailbox

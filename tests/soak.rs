@@ -719,7 +719,32 @@ fn assert_delivered_exactly_once(ledger: &Ledger) {
 /// restart and a clean life, which is all a short run can show.
 #[test]
 fn soak_smoke() {
-    run_soak(Duration::from_secs(8), false);
+    run_soak(smoke_duration(|var| std::env::var(var).ok()), false);
+}
+
+/// The load time of `soak_smoke`: [`SMOKE_DEFAULT_SECONDS`] unless
+/// `SOAK_SMOKE_SECONDS` asks for 2 to 600 (to lengthen the smoke run on a
+/// slow machine or shorten a debugging session); anything else is ignored.
+fn smoke_duration(lookup: impl Fn(&str) -> Option<String>) -> Duration {
+    let seconds = lookup("SOAK_SMOKE_SECONDS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (2..=600).contains(s))
+        .unwrap_or(SMOKE_DEFAULT_SECONDS);
+    Duration::from_secs(seconds)
+}
+
+/// Seconds of load `soak_smoke` runs by default.
+const SMOKE_DEFAULT_SECONDS: u64 = 8;
+
+/// The smoke run's default is eight seconds, and a bad override keeps it.
+#[test]
+fn soak_smoke_duration_defaults_to_eight_seconds_and_ignores_bad_overrides() {
+    let with = |v: &'static str| smoke_duration(move |_| Some(v.to_string()));
+    assert_eq!(smoke_duration(|_| None), Duration::from_secs(8));
+    assert_eq!(with("4"), Duration::from_secs(4));
+    for bad in ["0", "1", "601", "x", ""] {
+        assert_eq!(with(bad), Duration::from_secs(8), "{bad:?}");
+    }
 }
 
 /// The long run, for `make soak` and the weekly workflow. Duration comes from

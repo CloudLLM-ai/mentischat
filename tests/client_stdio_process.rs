@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 
 use common::process::{http, Running, BIN};
 use futures_util::StreamExt;
-use mentischat::bus::TAKEOVER_COOLDOWN_MS;
 use serde_json::{json, Value};
+
+/// The takeover cooldown the test daemons run with, in place of the
+/// production five seconds.
+const TAKEOVER_COOLDOWN_MS: u64 = 1_000;
 
 /// How long a client may take to answer, or to exit once it has nothing to do.
 const SOON: Duration = Duration::from_secs(10);
@@ -116,7 +119,10 @@ impl Drop for Client {
 /// A daemon that takes unsigned sends, with Vega on its roster to send them.
 fn daemon(dir: &Path) -> Running {
     let (daemon, _) = Running::start_on_free_port(dir, |cmd| {
-        cmd.env("MENTISCHAT_UNSIGNED", "1");
+        cmd.env("MENTISCHAT_UNSIGNED", "1").env(
+            mentischat::timing::TAKEOVER_COOLDOWN_VAR,
+            TAKEOVER_COOLDOWN_MS.to_string(),
+        );
     });
     let (status, reply) = http(daemon.addr, "POST", "/agents", Some(r#"{"agent":"Vega"}"#));
     assert_eq!(status, 200, "{reply}");

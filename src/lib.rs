@@ -51,6 +51,7 @@ pub mod ring;
 pub mod signed;
 pub mod signed_api;
 pub mod skill;
+pub mod timing;
 pub mod tools;
 pub mod tui;
 pub mod welcome;

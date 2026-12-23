@@ -90,6 +90,11 @@ pub struct GatewayConfig {
     /// `408`. [`READ_TIMEOUT`] by default. A test can shorten it to see the
     /// refusal without waiting out the production limit.
     pub read_timeout: std::time::Duration,
+    /// How long the work of a gateway told to stop has to finish before it is
+    /// cancelled. [`supervisor::DRAIN_TIMEOUT`] by default. A test can shorten
+    /// it to see a stop that waits on a call without waiting out the
+    /// production drain.
+    pub drain_timeout: std::time::Duration,
     /// Whether the request log names the Access token's email beside the
     /// caller id. Off unless [`crate::GATEWAY_LOG_EMAIL_VAR`] asks for it.
     pub log_email: bool,
@@ -198,6 +203,7 @@ impl GatewayConfig {
             rate_limit,
             max_in_flight: MAX_IN_FLIGHT,
             read_timeout: READ_TIMEOUT,
+            drain_timeout: supervisor::DRAIN_TIMEOUT,
             log_email: false,
         })
     }

@@ -109,6 +109,10 @@ pub struct Launched {
     pub task: JoinHandle<Result<(), ClientError>>,
     /// The requests and detached calls of this run.
     pub scope: Scope,
+    /// How long the work of this run has to finish once it is told to stop
+    /// ([`DRAIN_TIMEOUT`] unless [`GatewayConfig::drain_timeout`] says
+    /// otherwise).
+    pub drain_timeout: Duration,
 }
 
 /// A run of the gateway the supervisor holds. Dropped, it aborts the serving
@@ -117,15 +121,27 @@ pub struct Launched {
 struct Generation {
     task: JoinHandle<Result<(), ClientError>>,
     scope: Scope,
+    drain_timeout: Duration,
 }
 
 impl Generation {
     /// The run `launched` describes, and the sender that tells it to stop.
     fn of(launched: Launched) -> (Self, oneshot::Sender<()>) {
         let Launched {
-            stop, task, scope, ..
+            stop,
+            task,
+            scope,
+            drain_timeout,
+            ..
         } = launched;
-        (Self { task, scope }, stop)
+        (
+            Self {
+                task,
+                scope,
+                drain_timeout,
+            },
+            stop,
+        )
     }
 }
 
@@ -194,6 +210,7 @@ pub fn serve(
     supervise(link, move || {
         let (dir, config) = (client_dir.clone(), config.clone());
         async move {
+            let drain_timeout = config.drain_timeout;
             let bound = bind(
                 &dir,
                 Daemon::discover(daemon),
@@ -212,6 +229,7 @@ pub fn serve(
                 stop,
                 task,
                 scope,
+                drain_timeout,
             })
         }
     })
@@ -361,7 +379,7 @@ async fn serve_until(wanted: &mut watch::Receiver<Wanted>, launched: Launched) -
 async fn stop_generation(generation: &mut Generation, stop: oneshot::Sender<()>) {
     generation.scope.close();
     let _ = stop.send(());
-    if !generation.scope.drain(DRAIN_TIMEOUT).await {
+    if !generation.scope.drain(generation.drain_timeout).await {
         end_work(&generation.scope, "the gateway is stopping").await;
     }
     if timeout(STOP_TIMEOUT, &mut generation.task).await.is_err() {

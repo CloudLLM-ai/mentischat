@@ -85,6 +85,7 @@ fn config(access: &TestAccess) -> GatewayConfig {
         rate_limit: 10_000,
         max_in_flight: gateway::MAX_IN_FLIGHT,
         read_timeout: gateway::READ_TIMEOUT,
+        drain_timeout: gateway::supervisor::DRAIN_TIMEOUT,
         log_email: false,
     }
 }

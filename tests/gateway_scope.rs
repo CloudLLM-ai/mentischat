@@ -55,6 +55,7 @@ fn config(access: &TestAccess) -> GatewayConfig {
         rate_limit: 10_000,
         max_in_flight: mentischat::client::gateway::MAX_IN_FLIGHT,
         read_timeout: mentischat::client::gateway::READ_TIMEOUT,
+        drain_timeout: mentischat::client::gateway::supervisor::DRAIN_TIMEOUT,
         log_email: false,
     }
 }
@@ -119,18 +120,25 @@ async fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> (u16, b
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_waiting_when_the_gateway_is_switched_off_ends_before_stopped() {
-    // Longer than the old five second stop allowance, shorter than the drain.
-    const WAIT_MS: u64 = 7_000;
-    assert!(Duration::from_millis(WAIT_MS) < DRAIN_TIMEOUT);
+    // The production drain is `DRAIN_TIMEOUT` (12 s, past the old five
+    // second stop allowance); the test shortens it so the call waits
+    // 2.5 s inside a 4 s drain: it outlives the stop signal and ends by
+    // itself, answered, before the drain would cut it.
+    const WAIT_MS: u64 = 2_500;
+    const DRAIN: Duration = Duration::from_millis(4_000);
+    assert!(Duration::from_millis(WAIT_MS) < DRAIN);
+    assert!(DRAIN_TIMEOUT > Duration::from_secs(5));
 
     let world = world().await;
     let access = TestAccess::start().await;
+    let mut settings = config(&access);
+    settings.drain_timeout = DRAIN;
     let link = GatewayLink::new();
     let supervisor = serve(
         link.clone(),
         world.dir.path().join("clients"),
         world.daemon,
-        config(&access),
+        settings,
     );
     let token = access.token();
     let first = serving_at(&until(&link, |s| matches!(s, GatewayState::Serving { .. })).await);

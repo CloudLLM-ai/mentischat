@@ -23,8 +23,11 @@ static SHUTDOWN_WIPE_FAILED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_UNSAVED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long a clean stop retries a snapshot save the database refuses (a held
-/// write lock), inside the time a supervisor gives the daemon to stop.
-const SHUTDOWN_SAVE_RETRY: Duration = Duration::from_secs(8);
+/// write lock), inside the time a supervisor gives the daemon to stop. Eight
+/// seconds unless `MENTISCHAT_SHUTDOWN_SAVE_RETRY_MS` says otherwise (see
+/// [`mentischat::timing`]).
+static SHUTDOWN_SAVE_RETRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(mentischat::timing::DEFAULT_SHUTDOWN_SAVE_RETRY_MS);
 
 const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
@@ -354,6 +357,15 @@ async fn run_daemon() -> ExitCode {
     // Identities outlive the in-memory mailbox: name-to-key bindings live in
     // the key registry, which the startup clear below leaves alone.
     let registry = data_dir.join(mentischat::bus::KEY_REGISTRY_FILE);
+    let timing = mentischat::timing::DaemonTiming::from_env(|var| std::env::var(var).ok());
+    for warning in timing.warnings() {
+        tracing::warn!("{warning}");
+    }
+    SHUTDOWN_SAVE_RETRY_MS.store(timing.shutdown_save_retry.millis, Ordering::Relaxed);
+    let bus = bus.with_lease_timing(mentischat::bus::LeaseTiming {
+        takeover_cooldown_ms: timing.takeover_cooldown.millis,
+        ..Default::default()
+    });
     let bus = match bus.with_key_registry(&registry) {
         Ok((bus, load)) => {
             if load.bound > 0 || load.dropped > 0 {
@@ -1044,7 +1056,12 @@ async fn shutdown_signal(
     tracing::info!("shutting down");
     stop_gateway(gateway).await;
     if persist.load(Ordering::Relaxed) {
-        if let Err(e) = bus.close_checked(SHUTDOWN_SAVE_RETRY).await {
+        if let Err(e) = bus
+            .close_checked(Duration::from_millis(
+                SHUTDOWN_SAVE_RETRY_MS.load(Ordering::Relaxed),
+            ))
+            .await
+        {
             SHUTDOWN_UNSAVED.store(e.unsaved_unread, Ordering::SeqCst);
         }
     } else if let Err(e) = bus.shutdown().await {

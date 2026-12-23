@@ -642,6 +642,21 @@ impl Bus {
         self
     }
 
+    /// Space the frames of one `/notify` socket at least `cooldown` apart
+    /// instead of [`crate::notify::COOLDOWN`] (three seconds). For a test that
+    /// would otherwise wait the production time; a zero cooldown leaves only
+    /// the settle window ([`crate::notify::SETTLE`]) between frames.
+    pub fn with_notify_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.state.notify_cooldown = cooldown;
+        self
+    }
+
+    /// The least time between two frames on one `/notify` socket, as set by
+    /// [`Bus::with_notify_cooldown`].
+    pub fn notify_cooldown(&self) -> std::time::Duration {
+        self.state.notify_cooldown
+    }
+
     /// Hold at most `bytes` of message bodies instead of
     /// [`MAX_RETAINED_BYTES`].
     pub fn with_byte_budget(mut self, bytes: usize) -> Self {

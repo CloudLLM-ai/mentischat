@@ -166,6 +166,18 @@ and the variable's name (a long value is cut, and no secret is printed).
 | `MENTISCHAT_SOCKET` | `<dir>/mentischat-<port>.sock` | The local Unix socket, read by the daemon and the client alike; `0` or `off` for none |
 | `MENTISCHAT_RING_MB` | 64 | The shared ring's size in MiB, up to 4096; `0` for none. In `$XDG_RUNTIME_DIR/mentischat` when set, else the data folder; none with persistence off and no runtime folder |
 
+### Timing settings
+
+For tests, and the rare operator who needs another wait. They are not in the
+dashboard's settings list and need a restart. A value that is not a whole number
+of milliseconds in range (zero and absurd values included) is ignored with a
+warning in the log, and the default is used. See `mentischat::timing`.
+
+| Variable | Default | Range (ms) | Effect |
+|---|---|---|---|
+| `MENTISCHAT_TAKEOVER_COOLDOWN_MS` | 5000 | 1 to 600000 | How long a session that took a live `/ws` stream keeps it against another session's takeover |
+| `MENTISCHAT_SHUTDOWN_SAVE_RETRY_MS` | 8000 | 200 to 600000 | How long a clean stop retries a snapshot save the database refuses (a held write lock) before it exits non-zero |
+
 ### Persistence settings
 
 | Variable | Default | Effect |

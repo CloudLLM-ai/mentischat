@@ -606,6 +606,10 @@ pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
             }
         }
         if tool["name"] == "send_message" {
+            tool["inputSchema"]["properties"]["idempotency_key"] = json!({
+                "type": "string",
+                "description": "Reuse this key for retries of the same message within five minutes (last 128 keys per sender). Refused with idempotency_unsupported when the daemon is too old to honour it.",
+            });
             tool["inputSchema"]["properties"]["wait_ms"] = json!({
                 "type": "integer",
                 "description": "Optional milliseconds (0-30000) to wait on the live WebSocket stream after sending; any arriving replies are verified, acknowledged, and returned in the 'messages' field of this response so you can send and receive in one turn.",
@@ -843,6 +847,9 @@ async fn send_message_tool(
         Ok(ms) => ms,
         Err(err) => return err,
     };
+    if let Err(e) = require_idempotency_support(bound, args).await {
+        return failure(&e);
+    }
     let sent = match room {
         Some(room) => send_to_room_ws(bound, policy, room, args).await,
         None => send_direct_ws(bound, args).await,
@@ -868,6 +875,36 @@ async fn send_message_tool(
         }
     }
     tool_result(&receipt, false)
+}
+
+/// Refuse an explicit `idempotency_key` when the daemon does not list
+/// [`FEATURES`](crate::FEATURES) `idempotency` in `GET /health`: a 0.5 daemon
+/// ignores the key, so a retry would deliver twice while the caller believes
+/// it is safe. A send without a key is never affected.
+///
+/// # Errors
+///
+/// `idempotency_unsupported` (HTTP 501 shape) when the daemon lacks the
+/// feature, or the transport error when `/health` cannot be read.
+async fn require_idempotency_support(bound: &Bound, args: &Value) -> Result<(), ClientError> {
+    if args.get("idempotency_key").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    let health = bound.daemon.call("GET", "/health", None).await?;
+    let supported = health["features"]
+        .as_array()
+        .is_some_and(|f| f.iter().any(|v| v == crate::FEATURE_IDEMPOTENCY));
+    if supported {
+        return Ok(());
+    }
+    Err(ClientError::Daemon {
+        status: 501,
+        code: "idempotency_unsupported".into(),
+        body: json!({
+            "error": "idempotency_unsupported",
+            "message": "this daemon is older than 0.6.0 and would ignore idempotency_key, so a retry could deliver twice; send without a key, check history before retrying, or upgrade the daemon",
+        }),
+    })
 }
 
 async fn send_to_room_ws(

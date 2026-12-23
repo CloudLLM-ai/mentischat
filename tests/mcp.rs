@@ -831,11 +831,8 @@ async fn room_tools_describe_themselves_with_primitive_schemas() {
     assert_eq!(props("list_agents"), ["after", "limit"]);
     assert_eq!(
         props("send_message"),
-        ["body", "from", "idempotency_key", "room", "to"]
-    );
-    assert_eq!(
-        tool("send_message")["inputSchema"]["properties"]["idempotency_key"]["type"],
-        "string"
+        ["body", "from", "room", "to"],
+        "idempotency_key is added by the client, not advertised to old proxies (#66)"
     );
     assert_eq!(
         tool("send_message")["inputSchema"]["required"],

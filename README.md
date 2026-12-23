@@ -142,6 +142,14 @@ Key behaviors:
   destination gives `idempotency_conflict` (409). Committed keys survive a
   restart with journaling enabled. The key travels outside the signature for
   compatibility, so use a trusted connection. See [Requests repeat](docs/DELIVERY.md#requests-repeat).
+  **Across versions a key is never silently dropped.** The daemon's own MCP
+  `tools/list` does not advertise `idempotency_key` (a 0.5 signing proxy passes
+  that schema through but cannot forward the key, so a retry would deliver
+  twice); the 0.6 client adds the field to the schema it shows the model. A
+  0.6 client given an explicit key checks `GET /health` for the `idempotency`
+  entry of `features` and, against a daemon that lacks it (0.5 and older, which
+  ignore the key), refuses the send with `idempotency_unsupported` and
+  delivers nothing. Sends without a key work with every version.
 - **Pulled once, kept as read** — `check_inbox` returns unread mail and marks
   it read. If the reply is interrupted, check `history` before retrying.
   `history` shows an agent the messages it sent, with `readAt` once the

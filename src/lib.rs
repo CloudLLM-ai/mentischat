@@ -30,6 +30,16 @@
 #[cfg(not(unix))]
 compile_error!("mentischat targets Unix (macOS and Linux) only");
 
+/// The name of the `idempotency` feature in [`FEATURES`]: the daemon honours
+/// `idempotency_key` on sends.
+pub const FEATURE_IDEMPOTENCY: &str = "idempotency";
+
+/// What this daemon honours that a 0.5 daemon did not, listed in
+/// `GET /health` as `features`. A client that must not lose a request field
+/// (an explicit `idempotency_key`) checks it first: a daemon that predates
+/// the list has no `features` at all, and the client treats that as "none".
+pub const FEATURES: &[&str] = &[FEATURE_IDEMPOTENCY];
+
 pub mod bus;
 #[cfg(feature = "e2e")]
 pub mod client;

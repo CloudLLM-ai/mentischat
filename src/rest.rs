@@ -429,7 +429,8 @@ async fn signed_room(
     ))
 }
 
-/// `GET /health` — `{ ok, agents, pending, read, ready, persistence, journal }`;
+/// `GET /health` — `{ ok, agents, pending, read, ready, persistence, journal, version, features }`;
+/// `features` lists what this daemon honours beyond 0.5 (see [`crate::FEATURES`]);
 /// counts and a failure class only. `journal` is the mail journal's
 /// [`JournalHealth`](crate::bus::JournalHealth): `mode` (`off`, `unsynced`,
 /// `normal`, `full`), `pending_ops`, `pending_bytes`, `dropped_ops` and
@@ -453,6 +454,8 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "journal": bus.journal_health(),
         "welcome": bus.welcome_stats().snapshot(),
     });
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": crate::FEATURES,
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());
     }

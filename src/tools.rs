@@ -112,7 +112,6 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                     "A room you are in, to send to all its other members; omit when sending to one agent",
                 ),
             )
-            .with_parameter(ToolParameter::new("idempotency_key", ToolParameterType::String).with_description("Reuse this key for retries of the same message within five minutes (last 128 keys per sender)."))
             .with_parameter(str_param(
                 "body",
                 "Message text starting with a reply marker (max 64 KiB, non-empty)",

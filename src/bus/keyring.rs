@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -135,21 +135,9 @@ impl Rotation {
 
 /// The on-disk key registry, with its bindings in memory for lookups.
 pub(super) struct KeyRing {
-    path: PathBuf,
     /// Folded name -> (name as registered, binding).
     entries: Mutex<HashMap<String, (String, Bound)>>,
     file: Mutex<fs::File>,
-}
-
-impl std::fmt::Debug for KeyRing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "KeyRing({}, {} bound)",
-            self.path.display(),
-            self.entries.lock().len()
-        )
-    }
 }
 
 fn fold(name: &str) -> String {
@@ -198,7 +186,6 @@ impl KeyRing {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok((
             Self {
-                path: path.to_path_buf(),
                 entries: Mutex::new(entries),
                 file: Mutex::new(file),
             },

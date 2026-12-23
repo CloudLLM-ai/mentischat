@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime};
 use mentischat::bus::{Bus, KeyProof, Registration, Retention, KEY_REGISTRY_FILE};
 use mentischat::errors::{MailboxError, TakenReason};
 use mentischat::names::AgentName;
-use mentischat::signed::{deregister_payload, reclaim_payload, register_key_payload, Keypair};
+use mentischat::signed::{
+    deregister_payload, key_packages_payload, reclaim_payload, register_key_payload,
+    rotate_key_payload, Keypair,
+};
 
 fn name(s: &str) -> AgentName {
     AgentName::parse(s).unwrap()
@@ -75,6 +78,7 @@ async fn binding_survives_a_restart_and_only_its_key_reclaims() {
             ..
         } => {
             assert_eq!(public_key, vega.public().to_hex());
+            assert!(!suggestions.is_empty());
             assert!(!suggestions.iter().any(|s| s.eq_ignore_ascii_case("vega")));
         }
         other => panic!("expected name_taken bound, got {other:?}"),
@@ -308,4 +312,217 @@ async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
         matches!(stale, MailboxError::StaleCounter { last: 6, .. }),
         "{stale:?}"
     );
+}
+
+/// Opening an unreadable registry file returns the I/O error instead of
+/// treating it like a missing file and wiping it.
+#[test]
+fn unreadable_registry_file_fails_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    std::fs::write(&file, "not empty\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .err()
+        .expect("unreadable file must fail open");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Deregistering a keyless name writes no release line to the registry, and
+/// compacting omits `counter` when 0 while keeping non-zero counters across
+/// repeated reopens.
+#[tokio::test]
+async fn keyless_deregister_and_compaction_preserve_exact_registry_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+
+    // Deregistering a keyless agent appends nothing.
+    {
+        let b = bus(dir.path());
+        b.register(&name("Keyless")).await.unwrap();
+        b.deregister(&name("Keyless")).await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    let (b, load) = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    assert_eq!((load.bound, load.dropped), (0, 0));
+
+    // A fresh bind (counter == 0) compacts to only a `bind` line, no `counter` line.
+    let vega = keys(7);
+    b.register(&name("Vega")).await.unwrap();
+    bind(&b, "Vega", &vega).await.unwrap();
+    // Re-binding the same key on a registry-backed bus is idempotent.
+    bind(&b, "Vega", &vega).await.unwrap();
+    drop(b);
+
+    let (b, load) = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    assert_eq!((load.bound, load.dropped), (1, 0));
+    let compacted = std::fs::read_to_string(&file).unwrap();
+    assert!(!compacted.contains("\"counter\""), "{compacted}");
+
+    // Raising the counter to 10 survives TWO compactions in a row.
+    reclaim(&b, "Vega", &vega, 10).await.unwrap();
+    drop(b);
+    let (_b1, load1) = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    assert_eq!((load1.bound, load1.dropped), (1, 0));
+    let compacted = std::fs::read_to_string(&file).unwrap();
+    assert!(compacted.contains("\"counter\":10"), "{compacted}");
+
+    let (b2, load2) = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    assert_eq!((load2.bound, load2.dropped), (1, 0));
+    assert!(matches!(
+        reclaim(&b2, "Vega", &vega, 10).await,
+        Err(MailboxError::StaleCounter { last: 10, .. })
+    ));
+}
+
+/// When the registry already binds a name (or holds a newer key or higher
+/// counter than the restored registration), bind, rotate and counter updates
+/// respect the registry's state.
+#[tokio::test]
+async fn registry_guards_against_stale_snapshot_bind_rotate_and_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    let key1 = keys(11);
+    let key2 = keys(22);
+    let key3 = keys(33);
+
+    // 1. Registry binds Vega to key1 at counter 5; snapshot has Vega unbound.
+    {
+        let b = bus(dir.path());
+        b.register(&name("Vega")).await.unwrap();
+        bind(&b, "Vega", &key1).await.unwrap();
+        reclaim(&b, "Vega", &key1, 5).await.unwrap();
+    }
+    let unbound_snap = {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = Bus::new(tmp.path()).unwrap();
+        b.register(&name("Vega")).await.unwrap();
+        b.snapshot_bytes()
+    };
+    let (b, _) = Bus::from_snapshot_bytes(&unbound_snap)
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    // Binding a different key on the unbound registration conflicts with the registry.
+    assert!(matches!(
+        bind(&b, "Vega", &key2).await,
+        Err(MailboxError::KeyConflict { .. })
+    ));
+
+    // 2. Snapshot has Vega bound to key1 at key_counter 0, while registry has counter 5.
+    let bound_snap = {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = Bus::new(tmp.path()).unwrap();
+        b.register(&name("Vega")).await.unwrap();
+        bind(&b, "Vega", &key1).await.unwrap();
+        b.snapshot_bytes()
+    };
+    let (b, _) = Bus::from_snapshot_bytes(&bound_snap)
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    // Rotating at counter 5 (equal to registry's 5, > snapshot's 0) must fail KeyConflict.
+    let rot_sig = key1.sign(&rotate_key_payload("Vega", 5, &key2.public()));
+    let rot_proof = key2.sign(&register_key_payload("Vega", &key2.public()));
+    assert!(matches!(
+        b.rotate_key(&name("Vega"), key2.public(), 5, &rot_sig, &rot_proof)
+            .await,
+        Err(MailboxError::KeyConflict { .. })
+    ));
+    // Publishing KeyPackages at counter 5 (== registry's 5) does not append a duplicate counter line.
+    let before_len = std::fs::metadata(&file).unwrap().len();
+    let pkgs = vec![vec![1u8, 2, 3]];
+    let pkg_sig = key1.sign(&key_packages_payload("Vega", 5, &pkgs, None));
+    b.publish_key_packages(&name("Vega"), 5, pkgs, None, &pkg_sig)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), before_len);
+
+    // 3. Registry has already rotated Vega to key2 (counter 6), while snapshot still has key1 (counter 0).
+    let rot_sig6 = key1.sign(&rotate_key_payload("Vega", 6, &key2.public()));
+    let rot_proof6 = key2.sign(&register_key_payload("Vega", &key2.public()));
+    b.rotate_key(&name("Vega"), key2.public(), 6, &rot_sig6, &rot_proof6)
+        .await
+        .unwrap();
+    drop(b);
+
+    let (b, _) = Bus::from_snapshot_bytes(&bound_snap)
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    // Rotating from stale key1 at counter 10 (> registry's 6) must still fail KeyConflict.
+    let stale_rot = key1.sign(&rotate_key_payload("Vega", 10, &key3.public()));
+    let proof3 = key3.sign(&register_key_payload("Vega", &key3.public()));
+    assert!(matches!(
+        b.rotate_key(&name("Vega"), key3.public(), 10, &stale_rot, &proof3)
+            .await,
+        Err(MailboxError::KeyConflict { .. })
+    ));
+}
+
+/// Replaying a duplicate `bind` for the same key keeps its counter, and a
+/// `rotate` record whose counter is not strictly greater than the binding's
+/// counter is dropped on load.
+#[tokio::test]
+async fn replay_keeps_counter_on_duplicate_bind_and_drops_non_increasing_rotate() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    let key1 = keys(15);
+    let key2 = keys(25);
+    let bind_line = serde_json::json!({
+        "bind": {
+            "agent": "Vega",
+            "key": key1.public().to_hex(),
+            "proof": key1.sign(&register_key_payload("Vega", &key1.public())).to_hex(),
+        }
+    });
+    let counter_line = serde_json::json!({
+        "counter": { "agent": "vega", "counter": 5 }
+    });
+    let rotate_equal = serde_json::json!({
+        "rotate": {
+            "agent": "Vega",
+            "old_key": key1.public().to_hex(),
+            "new_key": key2.public().to_hex(),
+            "counter": 5,
+            "signature": key1.sign(&rotate_key_payload("Vega", 5, &key2.public())).to_hex(),
+            "proof": key2.sign(&register_key_payload("Vega", &key2.public())).to_hex(),
+        }
+    });
+    let text = format!("{bind_line}\n{counter_line}\n{bind_line}\n{rotate_equal}\n");
+    std::fs::write(&file, text).unwrap();
+
+    let (b, load) = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap();
+    assert_eq!(load.bound, 1);
+    assert_eq!(load.dropped, 1, "rotate with equal counter must be dropped");
+    // Counter 5 was preserved across the duplicate bind, and key1 still owns Vega.
+    assert!(matches!(
+        reclaim(&b, "Vega", &key1, 5).await,
+        Err(MailboxError::StaleCounter { last: 5, .. })
+    ));
+    assert!(matches!(
+        reclaim(&b, "Vega", &key2, 6).await,
+        Err(MailboxError::InvalidSignature)
+    ));
+    reclaim(&b, "Vega", &key1, 6).await.unwrap();
 }

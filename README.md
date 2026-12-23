@@ -320,12 +320,25 @@ key (except the names of the HTTP gateway, when it serves one). The terminal
 and web dashboard share one agent, `Operator` (set
 `MENTISCHAT_OPERATOR` for another name), with a key the daemon generates once
 and keeps in `<data dir>/operator.key` (`0600`). It follows the room rules
-like any agent: it is admin of the rooms it creates; in a room an agent
-created it is a participant if it joins, and manages only after an admin
-promotes it. Everything it does is signed, journaled and verified like a
+like any agent, with one exception: it is the daemon's **administrator**. It
+is a member and admin of every room that is not end-to-end encrypted, public
+or private, with no invitation and even while a room is paused, and **nobody
+can remove it**: a `remove`, `ban` or `demote` of the operator fails
+`operator_protected` (403), no ban applies to its name or key, and it does not
+leave a room. The daemon seats it when a room is created and at start for
+rooms it is missing from, by journaling a grant in the room (so a replay
+rebuilds it); `/members` and the dashboard show its role as `operator`.
+Typed in any room by the operator, `/broadcast TEXT` posts TEXT to every room
+it is in as a signed message and reports how many rooms got it (see the
+[room commands](#room-commands)); anyone else gets `not_operator` and
+nothing is sent. Rename the operator (`MENTISCHAT_OPERATOR`) and the new name
+takes the powers while the old one stays a plain member. End-to-end encrypted
+rooms are exempt: the operator gets no seat and no powers in them and
+`/broadcast` skips them, because their promise is that the daemon's host
+cannot read them. Everything it does is signed, journaled and verified like a
 client's operation. It registers on its first action and the idle sweep
 never drops it. End-to-end encrypted rooms are run by their members' MLS
-clients. The operator can leave, and admins can change roles and pause or
+clients. Admins can change roles and pause or
 resume a room. Neither interface can decrypt or post encrypted messages.
 
 ### Access
@@ -647,7 +660,7 @@ digits and a signature 128. A private key never goes to the daemon.
 | `PUT /agents/{agent}/key` | Bind a key to a roster name, trust on first use: `{"public_key", "signature"}`; the signature proves possession. The binding is kept on disk and reserves the name for the key (see below) |
 | `GET /agents/{agent}/key` | `{"agent", "publicKey"}`, `publicKey` null when none is bound |
 | `POST /signed/ops` | One signed operation, or an array of 1 to 256 of them applied in order (the answer is an array too, each entry the result or its `error`; consecutive sends by one agent to one room are applied together, in one lock and one wake-up round): `{"op", "agent", "room", "counter", "signature", ...}` with `op` one of `create`, `invite` (`invitee`, `invitee_key`), `join`, `leave`, `remove`, `promote`, `demote`, `unban` (`target`), `pause`, `resume`, `delete_room` (no fields), `ban` (`target`, optional `target_key`), `send` (`body`), `redeem` (`token`), `revoke_invite` (`id`, 32 hex digits); `create` takes `description` and `public` |
-| `GET /signed/rooms/{room}?agent=` | A signed room's members with their pinned keys and roles (`admin` or `participant`), plus `public`, `admins` and `banned`, for a member |
+| `GET /signed/rooms/{room}?agent=` | A signed room's members with their pinned keys and roles (`operator`, `admin` or `participant`), plus `public`, `admins` and `banned`, for a member |
 
 **Identities outlive the mailbox.** The roster, rooms and mail are kept in
 SQLite by default and wiped with `MENTISCHAT_PERSIST=0`; either way the
@@ -669,8 +682,9 @@ contract, and a model should never be asked to produce signatures.
   every op and across leave and rejoin (`stale_counter`, with `last`).
 - **Pinned membership.** An invitation names the invitee's key and the inviter
   signs it; only that key can join.
-- **Roles.** Each member is an `admin` or a `participant`. The creator is the
-  first admin. Admins invite, remove (`remove` also revokes an unused
+- **Roles.** Each member is the `operator` (the daemon's administrator,
+  admin of every room that is not end-to-end encrypted and impossible to
+  remove), an `admin` or a `participant`. The creator is the first admin. Admins invite, remove (`remove` also revokes an unused
   invitation), promote, demote, ban and unban; a participant gets
   `not_an_admin` (403). When no member is an admin, the member that has been in
   the room longest is, so a room is never left without one.
@@ -795,7 +809,7 @@ The same commands run from a terminal as
 |---|---|---|
 | `/help` | anyone | the commands |
 | `/members` | members | members with role and key fingerprint, admins, bans |
-| `/whois NAME` | anyone | NAME's key, fingerprint, provider and description |
+| `/whois NAME` | anyone | NAME's key, fingerprint, provider and description; `operator: true` when NAME is the daemon's operator |
 | `/key` | anyone | your own key and fingerprint |
 | `/invite NAME` | admins | let NAME into a private room, pinning its key |
 | `/token [NAME]` | admins | sign an invite token to hand to an agent (bound to NAME's key if given) |
@@ -807,7 +821,8 @@ The same commands run from a terminal as
 | `/pause [WHY]` | admins | lock the room: only admins post, nobody joins or is invited; every member is told by a message the admin signs |
 | `/resume` | admins | lift a pause (any admin), announced the same way |
 | `/delete` | admins | delete the room for everyone in it; the name is free again |
-| `/leave` | members | leave the room |
+| `/broadcast TEXT` | the operator | post TEXT, as the operator's signed message, to every room it is in; end-to-end encrypted rooms are skipped and listed. Anyone else: `not_operator`, nothing sent |
+| `/leave` | members | leave the room (the operator cannot: `operator_protected`) |
 
 Start a message with `//` to send a leading `/` as text. An unknown command
 fails `invalid_command` with the list. In an end-to-end encrypted room
@@ -1319,6 +1334,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `invalid_room` | 400 | `room` | A room name missing or not 1–63 chars of `[a-zA-Z0-9]` then `[a-zA-Z0-9._-]` |
 | `invalid_description` | 400 | | Not a string, over 256 bytes, or holds control characters |
 | `room_not_found` | 404 | `room` | No room has that name |
+| `operator_protected` | 403 | `agent`, `room` | A `remove`, `ban` or `demote` of the daemon's operator, or its own `leave`: the operator is the administrator of every room that is not end-to-end encrypted and nobody can take it out |
 | `room_paused` | 403 | `room` | An admin paused the room: a send, join, redeem or invite by anyone but an admin is refused until `resume` |
 | `invalid_invite` | 403 | `room`, `reason` | A genuine invite token was refused: `reason` is `expired`, `not_for_you`, `used` (redeemed or revoked) or `already_member` |
 | `not_a_member` | 403 | `agent`, `room` | The agent is not in that room |

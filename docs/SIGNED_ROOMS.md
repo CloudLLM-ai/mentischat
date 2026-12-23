@@ -194,6 +194,24 @@ Rules, enforced by the daemon:
   removed, banned or dropped off the roster), the member seated longest is the
   admin: the room is never left without one. That rule is computed from the
   order of joins, not stored, so a replayed journal gives everyone the same role.
+- **The operator.** The daemon's own agent (see `Bus::set_operator`) is the
+  administrator of every room that is not end-to-end encrypted. `remove`,
+  `ban` (of its name, or of its key under another name) and `demote` of it,
+  and its own `leave`, fail `operator_protected` (403); no ban applies to its
+  name or key; it joins any such room without an invitation and despite a
+  pause. Its seat is not a signed `join` but an unsigned daemon record,
+  `operator` (name and key), journaled in the room when it is created and, at
+  start, in each room that lacks it; a replay applies it as written (seat if
+  absent, make admin, remember the grant) and never needs to know who the
+  operator is, so a journal always replays. When the daemon starts it revokes
+  (`operator_revoked`) every grant to a name or key that is not the operator
+  it has now (a rename, or a forged record), so the old name is a plain member
+  and a forged grant outlives nothing. The first MLS Commit of a room (epoch
+  0 to 1) takes the grants back and unseats a member a grant seated: end-to-end
+  encrypted rooms are exempt, so the daemon's host still cannot read them. An
+  old journal in which an admin removed or banned the operator replays as it
+  was written; the start-up seating then puts the operator back and lifts the
+  ban. The operator's role is shown as `operator`.
 - `create`: signer has a registered key and becomes the first member and admin.
   `public: true` makes the room listed for everyone and open to any agent with a
   bound key; a private room is unlisted and invite-only.
@@ -527,8 +545,9 @@ cannot be answered; any member can run the re-add by hand.
 
 ## Limits and what is left
 
-- Two roles only, admin and participant; any admin can act on any other,
-  including demoting or banning it.
+- Two roles only, admin and participant, plus the daemon's **operator**; any
+  admin can act on any other, including demoting or banning it, except the
+  operator (see [The operator](#the-operator)).
 - A member that leaves the roster (deregistered, or dropped as idle) leaves its
   signed rooms with it. The daemon journals that as an unsigned `drop` record,
   so a replay seats the same members in the same order; a `drop` can only take

@@ -547,6 +547,8 @@ impl Limiter {
     pub(crate) fn hit(&self, ip: IpAddr, now: u64) -> Result<(), u64> {
         let window = now / 60_000;
         let mut seen = self.seen.lock();
+        // Equivalent mutants (`>` -> `==`/`<`/`>=`): lazy GC threshold only;
+        // stale-window entries are ignored by `over` and reset below on next `hit`.
         if seen.len() > 10_000 {
             seen.retain(|_, (w, _)| *w == window);
         }
@@ -602,6 +604,9 @@ impl Guard {
     /// or the table is full.
     fn fresh(&self, nonce: [u8; 16], now: u64) -> bool {
         let mut seen = self.nonces.lock();
+        // Equivalent mutant (`/` -> `%`): `MAX_NONCES % 2 == 0` only turns lazy
+        // half-full pruning into per-call pruning of nonces older than
+        // `2 * WINDOW_MS`, which already cannot pass the timestamp window.
         if seen.len() >= MAX_NONCES / 2 {
             seen.retain(|_, ts| now.saturating_sub(*ts) <= 2 * WINDOW_MS);
         }
@@ -743,6 +748,7 @@ pub async fn guard(
         None => return fail(&guard, ip, now, "missing credentials"),
     };
 
+    // Equivalent mutant (`>` -> `>=`): 1 ms boundary on a 60 s wall-clock skew window.
     if creds.ts_ms.abs_diff(now) > WINDOW_MS {
         return fail(&guard, ip, now, "stale timestamp");
     }
@@ -883,5 +889,60 @@ impl axum::serve::Listener for TlsListener {
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
         Ok(self.local)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_retains_current_window_on_gc_and_computes_exact_retry_secs() {
+        let limiter = Limiter::new(2);
+        let now = 60_000 + 10_000; // 10s into window 1 -> 50s remaining
+        let target: IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(limiter.hit(target, now), Ok(()));
+        assert_eq!(limiter.hit(target, now), Ok(()));
+        // Exceed the 10_000-entry GC threshold in the same window; `target` must NOT be evicted.
+        for i in 1u32..=10_002 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 | i));
+            let _ = limiter.hit(ip, now);
+        }
+        assert_eq!(limiter.hit(target, now), Err(50));
+    }
+
+    #[test]
+    fn guard_fresh_prunes_expired_nonces_and_keeps_two_window_replay_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(Bus::new(dir.path()).unwrap());
+        let g = Guard::new(bus, false);
+
+        // 1. Pre-fill MAX_NONCES expired entries (ts = 0); calling `fresh` at 3 * WINDOW_MS
+        //    must prune them and accept the new nonce.
+        {
+            let mut seen = g.nonces.lock();
+            for i in 0..MAX_NONCES {
+                let mut nonce = [0u8; 16];
+                nonce[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                seen.insert(nonce, 0);
+            }
+        }
+        assert!(g.fresh([0xff; 16], 3 * WINDOW_MS));
+
+        // 2. Pre-fill MAX_NONCES / 2 entries at ts = 100_000; at 100_000 + WINDOW_MS + 10_000
+        //    (70s later, within the 2 * WINDOW_MS = 120s replay horizon), an existing nonce
+        //    must still be kept and rejected as a replay.
+        let target_nonce = [0x42; 16];
+        {
+            let mut seen = g.nonces.lock();
+            seen.clear();
+            seen.insert(target_nonce, 100_000);
+            for i in 1..(MAX_NONCES / 2) {
+                let mut nonce = [0u8; 16];
+                nonce[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                seen.insert(nonce, 100_000);
+            }
+        }
+        assert!(!g.fresh(target_nonce, 100_000 + WINDOW_MS + 10_000));
     }
 }

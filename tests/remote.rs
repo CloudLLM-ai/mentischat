@@ -1084,3 +1084,113 @@ async fn any_signed_agent_reads_the_roster_and_mcp_registrations_are_limited() {
     }
     assert!(limited.is_some_and(|i| i >= 30), "{limited:?}");
 }
+
+/// Covers the remaining remote allowlist routes, percent-decoding past index 2,
+/// bodies larger than 2 KiB, and refusing query-string credentials on REST routes.
+#[tokio::test]
+async fn remote_allowlist_routes_medium_bodies_percent_decode_and_query_creds_rules() {
+    use mentischat::signed::{key_packages_payload, SignedOp};
+
+    let s = server();
+    let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    enroll(&s, "alice", &alice).await;
+    enroll(&s, "bob", &bob).await;
+    let ts = now_ms();
+
+    // Body > 2048 bytes (1024 + 1024) and <= 1 MiB is accepted by the guard (reaches handler -> 401 signature_required, not 413).
+    let medium_body = json!({ "from": "alice", "to": "bob", "body": "a".repeat(4096) });
+    let (status, v) = send(
+        &s,
+        call("POST", "/messages")
+            .body(medium_body)
+            .signed("alice", &alice, ts, 1),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (401, Some("signature_required")),
+        "{v}"
+    );
+
+    // GET /agents/{a}/key and /whois are served to any signed agent.
+    let (status, v) = send(
+        &s,
+        call("GET", "/agents/alice/key").signed("bob", &bob, ts, 2),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = send(
+        &s,
+        call("GET", "/agents/alice/whois").signed("bob", &bob, ts, 3),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // PUT /agents/{a}/keypackages (PathAgent) and POST /agents/{a}/keypackages/take (Anyone).
+    let pkgs = vec![vec![1u8, 2, 3, 4]];
+    let pkg_sig = alice.sign(&key_packages_payload("alice", 1, &pkgs, None));
+    let pkg_body = json!({
+        "counter": 1,
+        "key_packages": ["01020304"],
+        "signature": pkg_sig.to_hex(),
+    });
+    let (status, _) = send(
+        &s,
+        call("PUT", "/agents/alice/keypackages")
+            .body(pkg_body.clone())
+            .signed("bob", &bob, ts, 4),
+    )
+    .await;
+    assert_eq!(status, 403, "PathAgent refuses bob");
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/keypackages")
+            .body(pkg_body)
+            .signed("alice", &alice, ts, 5),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = send(
+        &s,
+        call("POST", "/agents/alice/keypackages/take")
+            .body(json!({ "requester": "bob" }))
+            .signed("bob", &bob, ts, 6),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // POST /signed/ops (Anyone) reaches the signed ops handler.
+    let create = SignedOp::Create {
+        description: String::new(),
+        public: false,
+    };
+    let op_sig = alice.sign(&create.payload("ops", "alice", 1));
+    let (status, v) = send(
+        &s,
+        call("POST", "/signed/ops")
+            .body(json!({
+                "agent": "alice",
+                "room": "ops",
+                "counter": 1,
+                "op": "create",
+                "description": "",
+                "signature": op_sig.to_hex(),
+            }))
+            .signed("alice", &alice, ts, 7),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // Percent-decoding at index 3 (`3 * 3 = 9 > len 7`, whereas `3 + 3 = 6 <= 7`).
+    let (status, v) = send(
+        &s,
+        call("GET", "/rooms?agent=ali%63e").signed("alice", &alice, ts, 8),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // Query-string credentials (`mc_ts`, `mc_nonce`, `mc_sig`) are only accepted on /ws and /notify.
+    let qs_rest = signed_query(&alice, HOST, "/rooms?agent=alice", (ts, [9; 16]));
+    let (status, v) = send(&s, call("GET", &qs_rest)).await;
+    assert_eq!((status, v["error"].as_str()), (401, Some("unauthorized")));
+}

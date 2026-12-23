@@ -137,6 +137,16 @@ pub enum MailboxError {
         /// The room.
         room: String,
     },
+    /// A room operation that would take the operator out of a room (remove,
+    /// ban, demote, or its own leave). The operator is the daemon's
+    /// administrator: admin of every room that is not end-to-end encrypted,
+    /// and nobody can remove it.
+    OperatorProtected {
+        /// The operator's name.
+        agent: String,
+        /// The room.
+        room: String,
+    },
     /// The agent, or the key bound to it, is banned from the room.
     Banned {
         /// The banned agent.
@@ -301,6 +311,7 @@ impl MailboxError {
             Self::RoomExists { .. } => "room_exists",
             Self::NotAMember { .. } => "not_a_member",
             Self::NotAnAdmin { .. } => "not_an_admin",
+            Self::OperatorProtected { .. } => "operator_protected",
             Self::Banned { .. } => "banned",
             Self::InvalidInvite { .. } => "invalid_invite",
             Self::RoomPaused { .. } => "room_paused",
@@ -350,6 +361,7 @@ impl MailboxError {
             | Self::NotFound => StatusCode::NOT_FOUND,
             Self::NotAMember { .. }
             | Self::NotAnAdmin { .. }
+            | Self::OperatorProtected { .. }
             | Self::Banned { .. }
             | Self::InvalidInvite { .. }
             | Self::RoomPaused { .. } => StatusCode::FORBIDDEN,
@@ -453,6 +465,7 @@ impl MailboxError {
             Self::NotAMember { agent, room }
             | Self::KeyInUse { agent, room }
             | Self::NotAnAdmin { agent, room }
+            | Self::OperatorProtected { agent, room }
             | Self::Banned { agent, room } => {
                 json!({ "error": self.code(), "agent": agent, "room": room })
             }

@@ -1490,6 +1490,12 @@ async fn operator_room_messages_and_execute_room_action_work_against_real_bus() 
             .with_signatures_required(),
     );
     let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    // This bus's operator is someone else: the `Operator` below acts as a plain
+    // agent, so the room rules for non-admins are what is under test.
+    bus.set_operator(
+        &AgentName::parse("Warden").unwrap(),
+        Keypair::from_seed([77; 32]).public(),
+    );
 
     // Register a keyed peer Vega.
     let vega_keys = Keypair::from_seed([7; 32]);
@@ -2078,6 +2084,12 @@ async fn execute_room_action_covers_named_tokens_unregistered_bans_errors_and_ta
             .with_signatures_required(),
     );
     let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    // This bus's operator is someone else: the `Operator` below acts as a plain
+    // agent, so the room rules for non-admins are what is under test.
+    bus.set_operator(
+        &AgentName::parse("Warden").unwrap(),
+        Keypair::from_seed([77; 32]).public(),
+    );
 
     // Register Agy with a bound key, and Keyless without a bound key.
     let agy_kp = Keypair::from_seed([7; 32]);
@@ -2795,6 +2807,12 @@ async fn tui_covers_empty_stats_header_clicks_env_reset_and_public_room_non_memb
             .with_signatures_required(),
     );
     let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    // This bus's operator is someone else: the `Operator` below acts as a plain
+    // agent, so the room rules for non-admins are what is under test.
+    bus.set_operator(
+        &AgentName::parse("Warden").unwrap(),
+        Keypair::from_seed([77; 32]).public(),
+    );
     let agy_kp = Keypair::from_seed([9; 32]);
     let agy_name = AgentName::parse("Agy").unwrap();
     bus.register(&agy_name).await.unwrap();
@@ -3227,6 +3245,12 @@ async fn test_join_and_leave_room_actions_run_on_a_real_bus() {
             .with_signatures_required(),
     );
     let op = Operator::open(AgentName::parse("operator").unwrap(), Some(dir.path())).unwrap();
+    // This bus's operator is someone else: the `Operator` below acts as a plain
+    // agent, so the room rules for non-admins are what is under test.
+    bus.set_operator(
+        &AgentName::parse("Warden").unwrap(),
+        Keypair::from_seed([77; 32]).public(),
+    );
     let admin_keys = Keypair::from_seed([9; 32]);
     let admin = AgentName::parse("Orion").unwrap();
     bus.register(&admin).await.unwrap();

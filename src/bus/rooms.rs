@@ -570,6 +570,9 @@ impl State {
             self.public_names.write().insert(key);
         }
         self.remember_room(agent, &made);
+        // The operator is in every room that is not end-to-end encrypted,
+        // from the moment the room exists.
+        self.seat_operator(&made);
         let info = made.inner.lock().info(&made);
         Ok(info)
     }

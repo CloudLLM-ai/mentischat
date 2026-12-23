@@ -124,6 +124,15 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             vec!["agent", "room"],
         ),
         (
+            E::OperatorProtected {
+                agent: s("Operator"),
+                room: s("r"),
+            },
+            "operator_protected",
+            S::FORBIDDEN,
+            vec!["agent", "room"],
+        ),
+        (
             E::RoomsFull { rooms: 9 },
             "rooms_full",
             S::CONFLICT,

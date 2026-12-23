@@ -131,12 +131,26 @@ impl Operator {
     /// That deletes the mail waiting for it and takes it out of its rooms, as
     /// any deregister does.
     async fn ensure(&self, bus: &Bus, counter: &mut u64) -> Result<(), MailboxError> {
+        let renewed = self.ensure_registered(bus, counter).await?;
+        // The bus learns who its operator is the first time the operator is
+        // confirmed on the roster under its key, and seats it in every room
+        // then; a registration that was redone took it out of its rooms, so
+        // that seats it again.
+        if bus.set_operator(&self.name, self.keys.public()) || renewed {
+            bus.seat_operator();
+        }
+        Ok(())
+    }
+
+    /// [`ensure`](Self::ensure)'s registration half. True when the operator
+    /// was (re)registered, which leaves it in no room.
+    async fn ensure_registered(&self, bus: &Bus, counter: &mut u64) -> Result<bool, MailboxError> {
         bus.keep_resident(&self.name);
         let mine = self.keys.public();
         let registered = match bus.agent_key(&self.name).await {
             Ok(Some(bound)) if bound.public_key == mine.to_hex() => {
                 if self.registered_as_configured(bus).await? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 *counter = micros_now().max(*counter + 1);
                 let proof = KeyProof {
@@ -174,14 +188,14 @@ impl Operator {
             };
             bus.register_with(&self.name, opts).await?;
             if bus.agent_key(&self.name).await?.is_some() {
-                return Ok(());
+                return Ok(true);
             }
         }
         let proof = self
             .keys
             .sign(&register_key_payload(self.name.as_str(), &mine));
         bus.register_key(&self.name, mine, &proof).await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the roster entry for the operator's name has the spelling a
@@ -320,6 +334,50 @@ impl Operator {
             expires_ms,
         }
         .sign(&self.keys))
+    }
+
+    /// Post `text` to every room the operator is in that is not end-to-end
+    /// encrypted, each as an ordinary signed message by the operator: the
+    /// `/broadcast` command. Rooms are visited in name order, each once. A
+    /// room that refuses (a full byte budget, a rate limit) is reported in
+    /// the result and does not stop the rest; encrypted rooms are listed as
+    /// skipped and get nothing.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_body` for an empty or oversized `text`, before anything is
+    /// sent; otherwise as [`present`](Self::present).
+    pub async fn broadcast(
+        &self,
+        bus: &Bus,
+        text: &str,
+    ) -> Result<crate::broadcast::Report, MailboxError> {
+        if text.trim().is_empty() {
+            return Err(MailboxError::InvalidBody);
+        }
+        self.present(bus).await?;
+        let mut report = crate::broadcast::Report::default();
+        for entry in bus.operator_rooms(&self.name) {
+            if entry.encrypted {
+                report.skipped_secure.push(entry.room);
+                continue;
+            }
+            let Ok(room) = RoomName::parse(&entry.room) else {
+                continue;
+            };
+            let body = SignedOp::Send {
+                body: text.to_string(),
+            };
+            match self.act(bus, &room, body).await {
+                Ok(_) => report.sent.push(entry.room),
+                Err(MailboxError::InvalidBody) => return Err(MailboxError::InvalidBody),
+                Err(e) => report.failed.push(crate::broadcast::Failure {
+                    room: entry.room,
+                    code: e.code().to_string(),
+                }),
+            }
+        }
+        Ok(report)
     }
 
     /// Make sure the operator is registered (for reads that need a roster

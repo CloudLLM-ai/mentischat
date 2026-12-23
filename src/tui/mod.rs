@@ -1573,15 +1573,15 @@ impl Dashboard {
                 if idx > 0 {
                     access_spans.push(Span::styled(", ", secondary()));
                 }
-                let style = if m.role == Some(Role::Admin) {
+                let style = if is_admin_role(m.role) {
                     bold(Color::Yellow)
                 } else {
                     Style::new().fg(Color::White)
                 };
-                let label = if m.role == Some(Role::Admin) {
-                    format!("{}*", plain(&m.agent))
-                } else {
-                    plain(&m.agent)
+                let label = match m.role {
+                    Some(Role::Operator) => format!("{} (operator)", plain(&m.agent)),
+                    Some(Role::Admin) => format!("{}*", plain(&m.agent)),
+                    _ => plain(&m.agent),
                 };
                 access_spans.push(Span::styled(label, style));
             }
@@ -2636,7 +2636,7 @@ impl Dashboard {
             let admins: Vec<&str> = room
                 .members
                 .iter()
-                .filter(|m| m.role == Some(Role::Admin))
+                .filter(|m| is_admin_role(m.role))
                 .map(|m| m.agent.as_str())
                 .collect();
             let ask = if admins.is_empty() {
@@ -2801,7 +2801,7 @@ impl Dashboard {
         let op = self.operator_name();
         room.members
             .iter()
-            .any(|m| m.role == Some(Role::Admin) && m.agent.eq_ignore_ascii_case(&op))
+            .any(|m| is_admin_role(m.role) && m.agent.eq_ignore_ascii_case(&op))
     }
 
     /// Return the selected room's canonical name if the operator can manage it,
@@ -3961,10 +3961,15 @@ impl Dashboard {
     }
 }
 
+/// Whether `role` carries admin powers: the operator and admins both do.
+fn is_admin_role(role: Option<Role>) -> bool {
+    matches!(role, Some(Role::Admin | Role::Operator))
+}
+
 fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
     let mut rows = Vec::with_capacity(room.members.len() + room.invited.len() + room.banned.len());
     for m in &room.members {
-        let kind = if m.role == Some(Role::Admin) {
+        let kind = if is_admin_role(m.role) {
             ParticipantKind::Admin
         } else {
             ParticipantKind::Member

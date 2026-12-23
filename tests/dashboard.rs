@@ -713,7 +713,7 @@ async fn the_operator_runs_rooms_from_the_dashboard() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let o = overview().await;
-    assert_eq!(role_in(&o, "ops", "Operator").as_deref(), Some("admin"));
+    assert_eq!(role_in(&o, "ops", "Operator").as_deref(), Some("operator"));
     assert_eq!(room_of(&o, "ops")["public"], true);
     let op_fp = o["dashboard"]["operator"]["fingerprint"].clone();
     let me = o["agents"]
@@ -917,6 +917,19 @@ async fn the_operator_obeys_the_room_rules() {
     let cookie = login(&app).await;
     let r = act(&app, &cookie, "/rooms/lobby/join", json!({})).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    // The operator is the administrator of every room, lobby included: it
+    // cannot be kicked itself, but it can kick.
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/lobby/kick",
+        json!({ "agent": "Operator" }),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (403, json!("operator_protected"))
+    );
     let r = act(
         &app,
         &cookie,
@@ -924,10 +937,7 @@ async fn the_operator_obeys_the_room_rules() {
         json!({ "agent": "Orion" }),
     )
     .await;
-    assert_eq!(
-        (r.status, r.json()["error"].clone()),
-        (403, json!("not_an_admin"))
-    );
+    assert_eq!(r.status, 200, "{}", r.body);
     let r = act(&app, &cookie, "/rooms/lobby/explode", json!({})).await;
     assert_eq!(r.status, 404);
     let r = act(&app, &cookie, "/rooms/nowhere/join", json!({})).await;
@@ -962,8 +972,15 @@ async fn the_operator_obeys_the_room_rules() {
             "{action}"
         );
     }
+    // The first Commit took the operator's seat back: end-to-end encrypted
+    // rooms are exempt, so there is nothing to leave.
     let r = act(&app, &cookie, "/rooms/lobby/leave", json!({})).await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (403, json!("not_a_member")),
+        "{}",
+        r.body
+    );
 }
 
 /// The operator keeps its key across restarts (the same fingerprint from the
@@ -1370,8 +1387,8 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     let r = act(&app, &cookie, "/rooms/missing/invites", json!({})).await;
     assert_eq!(r.status, 404, "{}", r.body);
 
-    // A private room created by another agent (where the operator is not a
-    // member/admin) answers 403 not_an_admin instead of 404 room_not_found.
+    // A private room created by another agent: the operator is its admin
+    // all the same (it is the daemon's administrator), so it can issue.
     let create_private = SignedOp::Create {
         description: String::new(),
         public: false,
@@ -1386,12 +1403,7 @@ async fn the_operator_issues_invites_that_agents_redeem() {
     .await
     .unwrap();
     let r = act(&app, &cookie, "/rooms/frostwire/invites", json!({})).await;
-    assert_eq!(
-        (r.status, r.json()["error"].clone()),
-        (403, json!("not_an_admin")),
-        "{}",
-        r.body
-    );
+    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 /// An invite bound to an agent needs that agent's key: a registered agent
@@ -1500,11 +1512,17 @@ async fn the_operator_pauses_resumes_and_deletes_rooms() {
         .iter()
         .all(|r| r["room"] != "hall"));
 
-    // The operator is only a member of `lobby`: no admin rights there.
+    // The operator is the daemon's administrator: admin of `lobby` too, a
+    // room another agent founded, so it may pause, resume and delete it.
     for action in ["pause", "resume", "delete"] {
         let r = act(&app, &cookie, &format!("/rooms/lobby/{action}"), json!({})).await;
-        assert_eq!(r.status, 403, "{action}: {}", r.body);
+        assert_eq!(r.status, 200, "{action}: {}", r.body);
     }
+    assert!(overview().await["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["room"] != "lobby"));
 }
 
 /// `GET /dashboard/api/logs` requires a session and returns daemon log lines

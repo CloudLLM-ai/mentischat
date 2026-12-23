@@ -203,6 +203,7 @@ impl Dashboard {
                     "#{} · {} · {} unread · {}",
                     plain(&room.room),
                     match member.role {
+                        Some(crate::bus::Role::Operator) => "operator",
                         Some(crate::bus::Role::Admin) => "admin",
                         Some(_) => "participant",
                         None => "unsigned",

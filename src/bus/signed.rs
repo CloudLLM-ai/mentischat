@@ -176,6 +176,37 @@ pub(super) struct SignedState {
     pub(super) paused: bool,
     /// Public-room rate limits; unused in a private room.
     limits: Limits,
+    /// The daemon's operator, when it is known (live state only: set by
+    /// [`Bus::seat_operator`](super::Bus::seat_operator) and at creation, never
+    /// by a replay, so a journal replays the same whoever the operator is
+    /// now). While it is set, the operator cannot be removed, banned or
+    /// demoted, and no ban applies to it.
+    pub(super) operator: Option<OperatorId>,
+    /// The members the operator's authority made admin, by folded name, with
+    /// the key it was granted to. Journaled (see [`OpRec::operator`]) so a
+    /// replay rebuilds it; a name that is no longer the operator is revoked
+    /// when the daemon starts.
+    pub(super) granted: BTreeMap<String, Grant>,
+}
+
+/// The daemon's operator as the room rules know it: its folded name and the
+/// key bound to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OperatorId {
+    /// The operator's folded name.
+    pub(super) name: String,
+    /// The key bound to the operator's name.
+    pub(super) key: PublicKey,
+}
+
+/// One authority grant to the operator in a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Grant {
+    /// The key the grant names.
+    pub(super) key: PublicKey,
+    /// Whether the grant also seated the member (it was not one): a room
+    /// that turns out to be end-to-end encrypted takes such a seat back.
+    pub(super) seated: bool,
 }
 
 /// Why [`SignedState::token_admits`] refused an invite token.
@@ -207,6 +238,9 @@ pub(super) enum Deny {
     WrongKey,
     /// The room already keeps [`MAX_BANS`] bans.
     Full,
+    /// The target is the daemon's operator, whom nobody can remove, ban or
+    /// demote.
+    OperatorProtected,
 }
 
 impl Deny {
@@ -227,6 +261,10 @@ impl Deny {
             Self::Full => MailErr::RoomFull {
                 room: room.to_string(),
                 members: MAX_BANS as i64,
+            },
+            Self::OperatorProtected => MailErr::OperatorProtected {
+                agent: target.to_string(),
+                room: room.to_string(),
             },
         }
     }
@@ -304,7 +342,65 @@ impl SignedState {
             overflow: false,
             paused: false,
             limits: Limits::default(),
+            operator: None,
+            granted: BTreeMap::new(),
         }
+    }
+
+    /// Grant the operator `name` (folded) under `key` its authority here:
+    /// seat it when it is not a member (any invitation it held is spent),
+    /// make it admin, and remember the grant. The same step for the live
+    /// daemon and for a replayed [`OpRec::operator`] record.
+    pub(super) fn grant(&mut self, name: &str, key: PublicKey) {
+        let seated = !self.pins.contains_key(name);
+        if seated {
+            self.invitations.remove(name);
+            self.welcomes.remove(name);
+            self.seat(name, key);
+        }
+        self.admins.insert(name.to_string());
+        let seated = seated || self.granted.get(name).is_some_and(|g| g.seated);
+        self.granted.insert(name.to_string(), Grant { key, seated });
+    }
+
+    /// Take back the authority granted to `name` (folded): it stays a member
+    /// but is no longer admin because of the grant.
+    pub(super) fn revoke(&mut self, name: &str) {
+        self.granted.remove(name);
+        self.admins.remove(name);
+    }
+
+    /// Take back every grant, as a room does the moment it turns out to be
+    /// end-to-end encrypted: the operator has no authority there. A member
+    /// the grant seated leaves; returns their folded names.
+    pub(super) fn strip_grants(&mut self) -> Vec<String> {
+        let granted = std::mem::take(&mut self.granted);
+        let mut gone = Vec::new();
+        for (name, grant) in granted {
+            self.admins.remove(&name);
+            if grant.seated {
+                self.unseat(&name);
+                gone.push(name);
+            }
+        }
+        gone
+    }
+
+    /// The role of the member `name` (folded): the operator when it is the
+    /// operator seated with authority, else admin or participant.
+    pub(super) fn role_of(&self, name: &str) -> Role {
+        if self.is_operator(name) && self.granted.contains_key(name) && self.is_admin(name) {
+            Role::Operator
+        } else if self.is_admin(name) {
+            Role::Admin
+        } else {
+            Role::Participant
+        }
+    }
+
+    /// Whether `name` (folded) is the operator this room knows.
+    pub(super) fn is_operator(&self, name: &str) -> bool {
+        self.operator.as_ref().is_some_and(|op| op.name == name)
     }
 
     /// Pin `key` for the member `name` (folded), seated after everyone else.
@@ -337,8 +433,14 @@ impl SignedState {
             .is_some_and(|(n, _)| n == name)
     }
 
-    /// Whether `name` (folded), or `key`, is banned.
+    /// Whether `name` (folded), or `key`, is banned. No ban applies to the
+    /// operator's name or key.
     pub(super) fn is_banned(&self, name: &str, key: Option<PublicKey>) -> bool {
+        if let Some(op) = &self.operator {
+            if op.name == name || key == Some(op.key) {
+                return false;
+            }
+        }
         self.banned.contains_key(name)
             || key.is_some_and(|k| self.banned.values().any(|b| *b == Some(k)))
     }
@@ -356,6 +458,9 @@ impl SignedState {
             .ok_or(Deny::NoTarget)?;
         if !self.is_admin(signer) {
             return Err(Deny::NotAdmin);
+        }
+        if self.protects(&target, op) {
+            return Err(Deny::OperatorProtected);
         }
         let member = self.pins.contains_key(&target);
         let invited = self.invitations.contains_key(&target);
@@ -405,6 +510,22 @@ impl SignedState {
             _ => return Err(Deny::NoTarget),
         }
         Ok(target)
+    }
+
+    /// Whether `op` would take the operator out of this room or strip its
+    /// authority: a `remove`, `demote` or `ban` of its name, or a `ban` of
+    /// its key under another name.
+    fn protects(&self, target: &str, op: &SignedOp) -> bool {
+        let Some(operator) = &self.operator else {
+            return false;
+        };
+        match op {
+            SignedOp::Remove { .. } | SignedOp::Demote { .. } => operator.name == target,
+            SignedOp::Ban { target_key, .. } => {
+                operator.name == target || *target_key == Some(operator.key)
+            }
+            _ => false,
+        }
     }
 
     /// Take `name` (folded) out as a member or invitee, with its Welcome.
@@ -513,6 +634,7 @@ impl RoomState {
     /// Apply a send that [`admit_send`](Self::admit_send) admitted and that
     /// has been stored: consume the counter, advance the epoch on a Commit.
     pub(super) fn record_send(&mut self, gate: &SendGate<'_>) {
+        let mut gone = Vec::new();
         if let (
             SendGate::Signed {
                 key,
@@ -529,11 +651,19 @@ impl RoomState {
                 signed.limits.note_send(**key, *now_ms);
             }
             if commit_epoch.is_some() {
+                // The first Commit makes the room end-to-end encrypted: the
+                // operator has no authority, and no seat, in such a room.
+                if signed.epoch == 0 {
+                    gone = signed.strip_grants();
+                }
                 signed.epoch += 1;
                 if let Some(entry) = entry {
                     signed.record(entry);
                 }
             }
+        }
+        for name in gone {
+            self.members.remove(&name);
         }
     }
 
@@ -658,12 +788,19 @@ pub struct Whois {
     pub harness_version: Option<String>,
     /// What is attending to its mail right now.
     pub presence: super::Presence,
+    /// True when this name is the daemon's operator (administrator of every
+    /// room that is not end-to-end encrypted). Absent for everyone else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator: bool,
 }
 
 /// A member's role in a signed room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// The daemon's administrator: admin of every room that is not
+    /// end-to-end encrypted, and nobody can remove, ban or demote it.
+    Operator,
     /// Invites, removes, bans, unbans, promotes and demotes.
     Admin,
     /// Sends and reads.
@@ -881,6 +1018,9 @@ impl Bus {
             harness_name: st.harness_name.clone(),
             harness_version: st.harness_version.clone(),
             presence: found.signal.presence(),
+            operator: state.operator.get().is_some_and(|op| {
+                op.name == Key::fold(&found.name).as_str() && st.key == Some(op.key)
+            }),
         })
     }
 
@@ -1092,6 +1232,16 @@ impl Bus {
                 target_key,
             } => {
                 let name = AgentName::parse(target)?;
+                if state
+                    .operator
+                    .get()
+                    .is_some_and(|op| op.name == name.folded())
+                {
+                    return Err(MailErr::OperatorProtected {
+                        agent: name.to_string(),
+                        room: room.to_string(),
+                    });
+                }
                 // A name on the roster is banned with the key bound to it; a
                 // name that is not can be banned ahead of time, as signed.
                 if let Ok(found) = state.agent(name.as_str(), &name.folded()) {
@@ -1579,6 +1729,141 @@ impl Bus {
     }
 }
 
+/// What [`State::seat_operator`] did in one room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Seating {
+    /// The operator was seated, or made admin, just now.
+    Seated,
+    /// The operator was already seated with its authority.
+    Already,
+    /// The room is end-to-end encrypted: the operator has no automatic
+    /// place in it.
+    Secure,
+    /// The room already holds [`MAX_ROOM_MEMBERS`].
+    Full,
+    /// Nothing to do: no operator, it is not on the roster under its key,
+    /// the room is gone, or the name is pinned in the room under another key.
+    Skipped,
+}
+
+impl State {
+    /// The operator's roster entry, when the operator is known and its name is
+    /// held by its key.
+    fn operator_agent(&self) -> Option<(OperatorId, Arc<Agent>)> {
+        let op = self.operator.get()?.clone();
+        let agent = self.roster.get(&op.name)?;
+        let bound = agent.inner.lock().key;
+        (bound == Some(op.key)).then_some((op, agent))
+    }
+
+    /// Whether `agent` signing with `key` is the operator.
+    pub(super) fn is_operator(&self, agent: &Agent, key: PublicKey) -> bool {
+        self.operator
+            .get()
+            .is_some_and(|op| op.key == key && op.name == Key::fold(&agent.name).as_str())
+    }
+
+    /// Give the operator its place in `found`: a member, admin by grant, in
+    /// every room that is not end-to-end encrypted. In a signed room the
+    /// grant is journaled as one record, so a replay rebuilds it; a pause, a
+    /// ban, a missing invitation and the member's own wishes do not keep it
+    /// out. Idempotent.
+    ///
+    /// Takes the room's lock, then the agent's (after releasing it), like
+    /// every join. A room that already holds [`MAX_ROOM_MEMBERS`] is left
+    /// alone: the cap holds for a replay too.
+    pub(super) fn seat_operator(&self, found: &Arc<Room>) -> Seating {
+        let Some((op, agent)) = self.operator_agent() else {
+            return Seating::Skipped;
+        };
+        let seated = {
+            let mut st = found.inner.lock();
+            if st.retired {
+                return Seating::Skipped;
+            }
+            let member = st.member_for(&agent);
+            let held = st.members.len();
+            let is_member = st.members.contains_key(&op.name);
+            let Some(signed) = st.signed.as_mut() else {
+                if is_member {
+                    return Seating::Already;
+                }
+                if held >= MAX_ROOM_MEMBERS {
+                    return Seating::Full;
+                }
+                st.members.insert(op.name.clone(), member);
+                st.invited.remove(&op.name);
+                drop(st);
+                self.remember_room(&agent, found);
+                return Seating::Seated;
+            };
+            if signed.epoch > 0 {
+                return Seating::Secure;
+            }
+            signed.operator = Some(op.clone());
+            if signed.pins.get(&op.name).is_some_and(|k| *k != op.key) {
+                return Seating::Skipped;
+            }
+            let pinned = signed.pins.contains_key(&op.name);
+            let granted = signed
+                .granted
+                .get(&op.name)
+                .is_some_and(|g| g.key == op.key);
+            if pinned && granted && signed.admins.contains(&op.name) && is_member {
+                return Seating::Already;
+            }
+            if !pinned && signed.pins.len() + signed.invitations.len() >= MAX_ROOM_MEMBERS {
+                return Seating::Full;
+            }
+            signed.grant(&op.name, op.key);
+            signed.record(&OpRec::operator(&op.name, &op.key));
+            if !is_member {
+                st.members.insert(op.name.clone(), member);
+            }
+            st.invited.remove(&op.name);
+            !is_member
+        };
+        if seated {
+            self.remember_room(&agent, found);
+        }
+        Seating::Seated
+    }
+
+    /// Bring one room in line with the operator the daemon has now: strip
+    /// bans that name it, revoke the authority granted to anyone else (the
+    /// operator was renamed, or a record names a key that is not its own),
+    /// then [`seat_operator`](Self::seat_operator). Returns whether the room
+    /// changed and what seating did.
+    pub(super) fn adopt_operator_in(&self, found: &Arc<Room>) -> (bool, Seating) {
+        let Some(op) = self.operator.get() else {
+            return (false, Seating::Skipped);
+        };
+        let mut changed = false;
+        {
+            let mut st = found.inner.lock();
+            if let Some(signed) = st.signed.as_mut() {
+                signed.operator = Some(op.clone());
+                let stale: Vec<String> = signed
+                    .granted
+                    .iter()
+                    .filter(|(name, g)| **name != op.name || g.key != op.key)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in stale {
+                    signed.revoke(&name);
+                    signed.record(&OpRec::operator_revoked(&name));
+                    changed = true;
+                }
+                signed
+                    .banned
+                    .retain(|name, key| *name != op.name && *key != Some(op.key));
+            }
+        }
+        let seating = self.seat_operator(found);
+        (changed || seating == Seating::Seated, seating)
+    }
+}
+
 impl State {
     /// A signed room in which the member `name` (folded) signs with `key` and
     /// that has accepted MLS Commits: an end-to-end encrypted room whose group
@@ -1706,6 +1991,26 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.signed_room(room)?;
+        if self.is_operator(agent, key) {
+            // The operator needs no invitation, and a pause or a ban does not
+            // keep it out; its seat is the journaled grant, not this op.
+            match self.seat_operator(&found) {
+                Seating::Seated | Seating::Already => {
+                    let mut st = found.inner.lock();
+                    if let Some(signed) = st.signed.as_mut() {
+                        signed.bump(&found, key, counter)?;
+                    }
+                    return Ok(st.info(&found));
+                }
+                Seating::Full => {
+                    return Err(MailErr::RoomFull {
+                        room: found.name.to_string(),
+                        members: MAX_ROOM_MEMBERS as i64,
+                    })
+                }
+                Seating::Secure | Seating::Skipped => {}
+            }
+        }
         if agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
@@ -1897,6 +2202,15 @@ impl State {
             let mut st = found.inner.lock();
             st.require_signed_member(&found, agent, room, key)?;
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            if signed.is_operator(name.as_str()) && signed.granted.contains_key(name.as_str()) {
+                // The operator is in every room that is not end-to-end
+                // encrypted for good: it cannot be removed, and it does not
+                // leave either. (It can delete a room it administers.)
+                return Err(MailErr::OperatorProtected {
+                    agent: agent.name.to_string(),
+                    room: found.name.to_string(),
+                });
+            }
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             st.drop_pin(name.as_str());
@@ -2090,11 +2404,7 @@ impl State {
                     agent: m.name.to_string(),
                     public_key: k.to_hex(),
                     fingerprint: k.fingerprint(),
-                    role: if signed.is_admin(folded) {
-                        Role::Admin
-                    } else {
-                        Role::Participant
-                    },
+                    role: signed.role_of(folded),
                 })
             })
             .collect();
@@ -2107,7 +2417,7 @@ impl State {
         invited.sort_unstable();
         let admins = members
             .iter()
-            .filter(|m| m.role == Role::Admin)
+            .filter(|m| m.role != Role::Participant)
             .map(|m| m.agent.clone())
             .collect();
         let banned = signed

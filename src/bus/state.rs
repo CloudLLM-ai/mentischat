@@ -575,6 +575,10 @@ pub(super) struct State {
     /// Folded names the idle sweep never drops: the daemon's own operator
     /// agent ([`Bus::keep_resident`](super::Bus::keep_resident)).
     pub residents: RwLock<HashSet<String>>,
+    /// The daemon's operator, once known ([`Bus::set_operator`](super::Bus::set_operator)):
+    /// the administrator of every room that is not end-to-end encrypted.
+    /// Set after a restore, never replayed.
+    pub operator: std::sync::OnceLock<super::signed::OperatorId>,
     /// Whether [`prune_oldest_read`](Self::prune_oldest_read) records what it
     /// deletes in `pruned` (set when the mail journal is on).
     pub track_pruned: AtomicBool,
@@ -610,6 +614,7 @@ impl State {
             keyring: None,
             require_signatures: false,
             residents: RwLock::default(),
+            operator: std::sync::OnceLock::new(),
             track_pruned: AtomicBool::new(false),
             pruned: Mutex::default(),
         }

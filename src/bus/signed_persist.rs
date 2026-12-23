@@ -40,6 +40,10 @@ use crate::signed::{
 const DROPPED: &str = "drop";
 /// The `kind` of [`OpRec::rotated`].
 const ROTATED: &str = "rotate_key";
+/// The `kind` of [`OpRec::operator`].
+const OPERATOR: &str = "operator";
+/// The `kind` of [`OpRec::operator_revoked`].
+const OPERATOR_REVOKED: &str = "operator_revoked";
 
 /// Most journal records a signed room keeps; past it the room is not saved.
 pub(super) const MAX_JOURNAL: usize = 8192;
@@ -60,7 +64,9 @@ pub(super) struct OpRec {
     pub signature: String,
     /// The operation: `create`, `invite`, `join`, `leave`, `remove`,
     /// `promote`, `demote`, `ban`, `unban`, `pause`, `resume`, `welcome` or `send` (a Commit); or
-    /// `drop`, the daemon's own unsigned record that `target` left the roster.
+    /// one of the daemon's own unsigned records: `drop` (`target` left the
+    /// roster), `operator` (`agent` under `key` is the operator, seated and
+    /// made admin) or `operator_revoked` (the grant to `target` was taken back).
     pub kind: String,
     pub description: Option<String>,
     /// `create`: set, and true, for a public room.
@@ -171,6 +177,38 @@ impl OpRec {
             token: None,
             invite_id: None,
         }
+    }
+
+    /// The daemon's record that the operator `name` (folded) under `key` was
+    /// given its authority in the room: seated if it was not a member, and
+    /// made admin. Unsigned, like [`dropped`](Self::dropped): the daemon, not
+    /// a member, decides it. A replay applies it as written; when the daemon
+    /// starts, any such grant to a name or key that is not the operator it
+    /// has now is revoked (see [`OpRec::operator_revoked`]) before a request
+    /// is served, so a record forged into a saved room outlives nothing.
+    pub(super) fn operator(name: &str, key: &PublicKey) -> Self {
+        Self {
+            agent: name.to_string(),
+            key: key.to_hex(),
+            kind: OPERATOR.to_string(),
+            ..Self::dropped("")
+        }
+        .without_target()
+    }
+
+    /// The daemon's record that the authority granted to `name` (folded) was
+    /// taken back: the operator was renamed or replaced. The member stays; it
+    /// is just not admin because of the grant any more.
+    pub(super) fn operator_revoked(name: &str) -> Self {
+        Self {
+            kind: OPERATOR_REVOKED.to_string(),
+            ..Self::dropped(name)
+        }
+    }
+
+    fn without_target(mut self) -> Self {
+        self.target = None;
+        self
     }
 
     /// The record that the member, invitee or banned name `agent` replaced
@@ -370,17 +408,23 @@ pub(super) fn replay(
     let mut description = None;
     let mut seen_keys: HashSet<PublicKey> = HashSet::new();
     for (index, record) in rec.journal.iter().enumerate() {
-        if record.kind == DROPPED || record.kind == ROTATED {
+        if [DROPPED, ROTATED, OPERATOR, OPERATOR_REVOKED].contains(&record.kind.as_str()) {
             if index == 0 {
                 return Err("first record is not create");
             }
-            if record.kind == DROPPED {
-                replay_dropped(&mut state, record)?;
-            } else {
-                let new = replay_rotated(&mut state, record)?;
-                seen_keys.insert(new);
+            match record.kind.as_str() {
+                DROPPED => replay_dropped(&mut state, record)?,
+                OPERATOR => replay_operator(&mut state, record)?,
+                OPERATOR_REVOKED => replay_operator_revoked(&mut state, record)?,
+                _ => {
+                    let new = replay_rotated(&mut state, record)?;
+                    seen_keys.insert(new);
+                }
             }
             state.journal.push(record.clone());
+            if state.pins.len() + state.invitations.len() > MAX_ROOM_MEMBERS {
+                return Err("room over its limits");
+            }
             continue;
         }
         let (op, key, signature) = record.decode().ok_or("malformed record")?;
@@ -484,6 +528,54 @@ fn replay_rotated(state: &mut SignedState, record: &OpRec) -> Result<PublicKey, 
     } else {
         Err("rotate of a key the room does not hold")
     }
+}
+
+/// An [`OpRec::operator`] record: a name and the key it holds, nothing else.
+/// The member, if it is one, must hold that key.
+fn replay_operator(state: &mut SignedState, record: &OpRec) -> Result<(), &'static str> {
+    let clean = record.counter == 0
+        && record.signature.is_empty()
+        && record.description.is_none()
+        && record.public.is_none()
+        && record.invitee.is_none()
+        && record.invitee_key.is_none()
+        && record.target.is_none()
+        && record.target_key.is_none()
+        && record.welcome.is_none()
+        && record.body.is_none()
+        && record.token.is_none()
+        && record.invite_id.is_none();
+    let (Ok(agent), Ok(key)) = (
+        AgentName::parse(&record.agent),
+        record.key.parse::<PublicKey>(),
+    ) else {
+        return Err("malformed operator record");
+    };
+    if !clean {
+        return Err("malformed operator record");
+    }
+    let name = agent.folded();
+    if state.pins.get(&name).is_some_and(|pinned| *pinned != key) {
+        return Err("operator record for a member under another key");
+    }
+    state.grant(&name, key);
+    Ok(())
+}
+
+/// An [`OpRec::operator_revoked`] record: it names a grant to take back.
+fn replay_operator_revoked(state: &mut SignedState, record: &OpRec) -> Result<(), &'static str> {
+    let name = record
+        .target
+        .as_deref()
+        .and_then(|t| AgentName::parse(t).ok())
+        .map(|t| t.folded())
+        .filter(|_| record.agent.is_empty() && record.key.is_empty() && record.counter == 0)
+        .ok_or("malformed operator record")?;
+    if !state.granted.contains_key(&name) {
+        return Err("revoke of a grant the room does not hold");
+    }
+    state.revoke(&name);
+    Ok(())
 }
 
 /// A [`OpRec::dropped`] record: it carries a member name and nothing else, and
@@ -617,6 +709,10 @@ fn apply(
             let epoch = mls_commit_epoch(body);
             if !pinned || epoch != Some(state.epoch) || body.len() > MAX_BODY_BYTES {
                 return Err("commit out of chain");
+            }
+            if state.epoch == 0 {
+                // The room turns end-to-end encrypted: no operator authority.
+                state.strip_grants();
             }
             state.epoch += 1;
             Ok(())

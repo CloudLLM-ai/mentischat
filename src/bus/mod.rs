@@ -99,7 +99,8 @@ pub use model::{
 };
 pub use notify::{MailDigest, NotifySession};
 pub use operator::{
-    AgentRemoval, OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage, OperatorView,
+    AgentRemoval, OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage,
+    OperatorRoomRef, OperatorSeating, OperatorView,
 };
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,

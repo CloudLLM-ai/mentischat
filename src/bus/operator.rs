@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::clock::rfc3339_ms;
 use super::log::Msg;
-use super::signed::{Ban, Role};
+use super::signed::{Ban, OperatorId, Role, Seating};
 use super::state::Key;
 use super::{roster_row, Bus, MailErr, Stats, MAX_OVERVIEW_AGENTS};
 use crate::signed::Envelope;
@@ -134,7 +134,130 @@ pub struct OperatorView {
     pub signatures_required: bool,
 }
 
+/// What [`Bus::seat_operator`] did across the rooms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OperatorSeating {
+    /// Rooms that exist.
+    pub rooms: usize,
+    /// Rooms the operator was seated in, or made admin of, just now.
+    pub changed: usize,
+    /// End-to-end encrypted rooms, where the operator has no automatic place.
+    pub secure: usize,
+    /// Rooms at their member cap, which the operator could not be added to.
+    pub full: usize,
+}
+
+/// A room the operator is in, as [`Bus::operator_rooms`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorRoomRef {
+    /// The room's name.
+    pub room: String,
+    /// It is end-to-end encrypted: the operator cannot post to it for the
+    /// daemon, because that would need the members' group keys.
+    pub encrypted: bool,
+}
+
 impl Bus {
+    /// Tell the bus who its operator is: the daemon's own agent, `name`,
+    /// whose bound key is `key`. From then on the room rules treat it as the
+    /// administrator of every room that is not end-to-end encrypted: it
+    /// cannot be removed, banned or demoted (`operator_protected`), no ban
+    /// applies to its name or key, and it may join any such room without an
+    /// invitation. It is not yet *in* those rooms: call
+    /// [`seat_operator`](Self::seat_operator) once the agent is on the roster,
+    /// which the dashboard's operator does by itself.
+    ///
+    /// Set once per bus, after the saved state is restored; a replay never
+    /// knows the operator, so a journal replays the same whoever it is now.
+    /// Returns false when an operator was already set (the first one stays).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::bus::Bus;
+    /// use mentischat::names::AgentName;
+    /// use mentischat::signed::Keypair;
+    ///
+    /// # let dir = std::env::temp_dir().join("mentischat_set_operator_doc");
+    /// let bus = Bus::new(&dir).unwrap();
+    /// let key = Keypair::from_seed([7; 32]).public();
+    /// let name = AgentName::parse("Operator").unwrap();
+    /// assert!(bus.set_operator(&name, key));
+    /// assert!(!bus.set_operator(&name, key), "the first operator stays");
+    /// ```
+    pub fn set_operator(
+        &self,
+        name: &crate::names::AgentName,
+        key: crate::signed::PublicKey,
+    ) -> bool {
+        self.state
+            .operator
+            .set(OperatorId {
+                name: name.folded(),
+                key,
+            })
+            .is_ok()
+    }
+
+    /// Whether `name` is the operator this bus was told about.
+    pub fn is_operator(&self, name: &crate::names::AgentName) -> bool {
+        self.state
+            .operator
+            .get()
+            .is_some_and(|op| op.name == name.folded())
+    }
+
+    /// Bring every room in line with the operator: seat it in each room that
+    /// is not end-to-end encrypted (a member, admin by grant, journaled in
+    /// signed rooms), take back authority granted to any other name or key
+    /// (the operator was renamed), and lift bans that name it. Idempotent;
+    /// the daemon runs it at start, and a new room does the same for itself
+    /// when it is created. A no-op until [`set_operator`](Self::set_operator)
+    /// and while the operator's name is not on the roster under its key.
+    pub fn seat_operator(&self) -> OperatorSeating {
+        let state = &self.state;
+        let mut report = OperatorSeating::default();
+        for (key, room) in state.rooms.entries() {
+            let (changed, seating) = state.adopt_operator_in(&room);
+            report.rooms += 1;
+            match seating {
+                Seating::Secure => report.secure += 1,
+                Seating::Full => report.full += 1,
+                _ => {}
+            }
+            if changed {
+                report.changed += 1;
+                self.persist_room_by_key(&key);
+            }
+        }
+        report
+    }
+
+    /// The rooms `name` is a member of, sorted by name, with whether each is
+    /// end-to-end encrypted. Read-only.
+    pub fn operator_rooms(&self, name: &crate::names::AgentName) -> Vec<OperatorRoomRef> {
+        let folded = name.folded();
+        let mut rooms: Vec<OperatorRoomRef> = self
+            .state
+            .rooms
+            .entries()
+            .into_iter()
+            .filter_map(|(_, room)| {
+                let st = room.inner.lock();
+                (!st.retired && st.members.contains_key(&folded)).then(|| OperatorRoomRef {
+                    room: room.name.to_string(),
+                    encrypted: st.signed.as_ref().is_some_and(|s| s.epoch > 0),
+                })
+            })
+            .collect();
+        rooms.sort_unstable_by(|a, b| {
+            a.room
+                .to_ascii_lowercase()
+                .cmp(&b.room.to_ascii_lowercase())
+        });
+        rooms
+    }
+
     /// The operator's view of every agent and room. Read-only.
     ///
     /// # Errors
@@ -183,13 +306,7 @@ impl Bus {
                     .iter()
                     .map(|(folded, m)| OperatorMember {
                         agent: m.name.to_string(),
-                        role: signed.map(|s| {
-                            if s.is_admin(folded) {
-                                Role::Admin
-                            } else {
-                                Role::Participant
-                            }
-                        }),
+                        role: signed.map(|s| s.role_of(folded)),
                         fingerprint: signed
                             .and_then(|s| s.pins.get(folded))
                             .map(|k| k.fingerprint()),

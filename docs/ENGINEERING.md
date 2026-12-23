@@ -350,6 +350,12 @@ line, a reply) with a timeout and never sleeps; read state has no event, so it
 is polled with a deadline. The suite runs in about 3 seconds as part of
 `cargo test`; `cargo test --test journeys` runs it alone.
 
+The mailbox model in `tests/delivery_matrix/mailbox_model.rs` runs eight
+random traces by default. It compares the roster and delivered messages
+with queued and unacknowledged direct and room mail across stream drops
+and full-sync journal restarts. For a longer run use
+`PROPTEST_CASES=256 cargo test --all-features --test delivery_matrix mailbox_model`.
+
 To add a journey, write the function, add its row to the matrix and its cells
 to the `cells!` list, and name the cells under the promise it guards in
 `docs/INVARIANTS.md`.

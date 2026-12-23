@@ -473,3 +473,6 @@ fn a_lost_leased_pull_reply_returns_the_mail_to_the_next_pull() {
     assert_eq!(history(daemon.addr, "Orion"), ["reply lost"]);
     assert!(pull(daemon.addr, "Orion").is_empty());
 }
+
+#[path = "delivery_matrix/mailbox_model.rs"]
+mod mailbox_model;

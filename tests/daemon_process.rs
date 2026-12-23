@@ -381,6 +381,13 @@ fn test_check_config_validates_what_a_restart_validates() {
         (Some(0), "gateway: off\n", "")
     );
 
+    // A gateway address that is set but empty is off, not an address of "".
+    let (code, out, err) = check(&[("MENTISCHAT_GATEWAY_ADDR", "")]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (Some(0), "gateway: off\n", "")
+    );
+
     // Without the client the daemon cannot serve a gateway, and says so.
     #[cfg(not(feature = "e2e"))]
     {

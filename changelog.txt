@@ -1,4 +1,5 @@
 UNRELEASED
+  - test(main): mutation-test `check-config` in `src/main.rs` (#35): 6 mutants (the dispatch guard and `check_config`), 3 caught, 2 unviable, 1 survivor (an empty `MENTISCHAT_GATEWAY_ADDR` reported as `gateway: `) killed with a test; 0 equivalent.
   - test(journeys): run direct mail and restart through the gateway served by the daemon with a local Access fixture (#35).
   - test(delivery): compare direct and room mail with a proptest model across pulls, stream leases, acknowledgements and full-sync journal restarts (#35). Set PROPTEST_CASES for longer runs.
   - test(signed): close all surviving `cargo mutants` findings in `src/signed.rs` and `src/bus/signed.rs` (#35): 65 survivors killed with behavior tests (hex decoding, formatting/hashing, payload builders, caps, rate-limit `retry_after_ms`, seat-order admin inheritance, pin mismatch refusal, invite pruning, multi-room retention, batch run splitting, welcome totals) and 18 equivalent mutants documented beside the code.

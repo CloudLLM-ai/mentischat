@@ -1133,6 +1133,10 @@ pub struct Store {
     gate: Mutex<()>,
     /// Test hook: while set, every write fails as this class of fault would.
     fault: Mutex<Option<super::health::StoreFault>>,
+    /// Test hook: runs once, at the start of the next write, before the
+    /// write can fail. Lets a test act in the window between a send being
+    /// visible and its commit.
+    before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1149,8 +1153,20 @@ impl Store {
         *self.fault.lock() = fault;
     }
 
+    /// Run `hook` once at the start of the next write (`None` clears it).
+    pub(super) fn inject_before_write(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        *self.before_write.lock() = hook;
+    }
+
     fn injected(&self) -> Result<(), StoreError> {
-        match *self.fault.lock() {
+        // The fault in force when the write starts decides it; the hook may
+        // then change it for the writes that follow.
+        let fault = *self.fault.lock();
+        let hook = self.before_write.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        match fault {
             Some(f) => Err(StoreError::Sqlite(f.to_sqlite())),
             None => Ok(()),
         }
@@ -1205,6 +1221,7 @@ impl Store {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
+            before_write: Mutex::new(None),
             path: Some(path.to_path_buf()),
         })
     }
@@ -1221,6 +1238,7 @@ impl Store {
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
+            before_write: Mutex::new(None),
             path: None,
         })
     }
@@ -1401,6 +1419,7 @@ impl Store {
     pub(super) fn save_full_snapshot(
         &self,
         snap: &Snapshot,
+        receipts: &[std::sync::Arc<super::retry::Record>],
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let payload =
@@ -1454,6 +1473,11 @@ impl Store {
                     now_ms as i64,
                 ])?;
             }
+        }
+        // Keyed-send receipts the journal had not committed ride along, so a
+        // restart that trusts this snapshot still answers a retry.
+        for record in receipts {
+            receipt_tx(&tx, record, now_ms)?;
         }
         tx.commit()?;
         if let Some(path) = &self.path {

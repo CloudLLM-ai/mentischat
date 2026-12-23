@@ -38,7 +38,12 @@ Guaranteed across restarts:
   written.
 - With `MENTISCHAT_JOURNAL=1` and `MENTISCHAT_JOURNAL_SYNC=full`, an accepted
   direct message or retained room post survives a crash. Acknowledged room
-  positions and signed counters survive with it.
+  positions and signed counters survive with it. A send whose commit fails is
+  never reported as success, even when the recipient's stream already leased
+  the message: it fails `storage_unavailable`, and a retry with the same
+  `idempotency_key` finishes the commit instead of posting again.
+- Keyed-send receipts that the journal has not committed yet are written with
+  the shutdown snapshot, so a retry after a restart is still recognised.
 
 Best effort:
 

@@ -46,9 +46,17 @@ pub(super) struct Attempt {
     digest: [u8; 32],
     journaled: bool,
     result: OnceLock<Arc<Record>>,
+    /// Set when a failed Full commit could not take the message back because
+    /// the recipient already leased it: the post stays delivered.
+    delivered: OnceLock<()>,
 }
 
 impl Attempt {
+    /// Note that the message stays delivered although its commit failed.
+    pub fn keep_delivered(&self) {
+        let _ = self.delivered.set(());
+    }
+
     pub fn stamp(&self, msg: &mut Msg, reach: Reach) {
         let record = Arc::new(Record {
             committed: OnceLock::new(),
@@ -98,6 +106,7 @@ impl Bus {
                 .into(),
             journaled: self.journal.is_some(),
             result: OnceLock::new(),
+            delivered: OnceLock::new(),
         };
         let mut cache = agent.receipts.lock().await;
         if !Arc::ptr_eq(&agent, &self.active(from)?.1) {
@@ -129,14 +138,19 @@ impl Bus {
             }
             // A failed Full write leaves room mail visible. Retry the
             // commit before promising durability, without posting again.
-            if let Destination::Room(room) = dest {
-                if record.committed.get().is_none()
-                    && self
-                        .journal
-                        .as_ref()
-                        .is_some_and(|j| j.config.sync == super::JournalSync::Full)
-                {
-                    self.journal_room(room, Some(record.clone()))?;
+            if record.committed.get().is_none()
+                && self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.config.sync == super::JournalSync::Full)
+            {
+                match dest {
+                    Destination::Room(room) => self.journal_room(room, Some(record.clone()))?,
+                    // The direct message is still queued: finish its commit.
+                    Destination::Direct(_) => {
+                        self.flush_journal()
+                            .map_err(|fault| MailErr::StorageUnavailable { fault })?;
+                    }
                 }
             }
             let mut receipt = record.receipt.clone();
@@ -166,9 +180,10 @@ impl Bus {
                     })
             }
         };
-        // Full can retract a direct message. A room post remains visible
-        // even on disk failure, so retrying must still suppress delivery.
-        if result.is_ok() || room {
+        // Full can retract a direct message. A room post, or a direct one the
+        // recipient already leased, remains visible even on disk failure, so
+        // retrying must still suppress delivery.
+        if result.is_ok() || room || attempt.delivered.get().is_some() {
             if let Some(record) = attempt.result.into_inner() {
                 record.remember(&mut cache);
             }

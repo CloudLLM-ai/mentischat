@@ -397,7 +397,11 @@ impl Bus {
         if self.legacy_snapshot {
             // Write the whole legacy state (unread mail included) into the
             // store before the file goes: a crash after this keeps it all.
-            store.save_full_snapshot(&snapshot::capture(&self.state), now)?;
+            store.save_full_snapshot(
+                &snapshot::capture(&self.state),
+                &self.uncommitted_receipts(),
+                now,
+            )?;
             snapshot::remove_snapshot(&self.data_dir)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
             self.legacy_snapshot = false;
@@ -513,6 +517,16 @@ impl Bus {
     pub fn inject_store_fault(&self, fault: Option<StoreFault>) {
         if let Some(store) = &self.store {
             store.inject_fault(fault);
+        }
+    }
+
+    /// Run `hook` once at the start of the next SQLite write, before any
+    /// injected fault applies. For tests that need to act between a send
+    /// becoming visible and its commit; a no-op without a store.
+    #[doc(hidden)]
+    pub fn inject_before_store_write(&self, hook: Box<dyn FnOnce() + Send>) {
+        if let Some(store) = &self.store {
+            store.inject_before_write(Some(hook));
         }
     }
 
@@ -1200,7 +1214,7 @@ impl Bus {
             self.now_ms(),
             retry,
         )?;
-        self.durable_or_retract(state, &msg)?;
+        self.durable_or_retract(state, &msg, retry)?;
         self.traffic.sent(&msg, traffic::Body::Plain);
         self.telemetry
             .record_direct_send(&msg.from, msg.body.len(), msg.created_ms);
@@ -1285,7 +1299,7 @@ impl Bus {
                 return Err(e);
             }
         };
-        if let Err(e) = self.durable_or_retract(state, &msg) {
+        if let Err(e) = self.durable_or_retract(state, &msg, retry) {
             let mut st = sender.inner.lock();
             if st.direct_counter == counter {
                 st.direct_counter = counter.saturating_sub(1);
@@ -1300,13 +1314,33 @@ impl Bus {
 
     /// Queue the journal op for a message just filed. Under
     /// [`JournalSync::Full`] the send is promised to be on disk: a failed
-    /// commit takes the message back and fails the send `storage_unavailable`
-    /// (unless the recipient already took it, then it stays delivered).
-    /// Other sync levels never fail here.
-    fn durable_or_retract(&self, state: &State, msg: &Arc<Msg>) -> Result<(), MailErr> {
-        match self.journal_sent(msg) {
-            Err(fault) if state.retract(msg) => Err(MailErr::StorageUnavailable { fault }),
-            _ => Ok(()),
+    /// commit takes the message back and fails the send `storage_unavailable`.
+    /// If the recipient's stream already leased it, it cannot be taken back:
+    /// the commit is tried once more and, if that fails too, the send still
+    /// fails (the message stays delivered, its op stays queued, and a keyed
+    /// retry finishes the commit before reporting success, see
+    /// [`retry`]). Other sync levels never fail here.
+    fn durable_or_retract(
+        &self,
+        state: &State,
+        msg: &Arc<Msg>,
+        retry: Option<&retry::Attempt>,
+    ) -> Result<(), MailErr> {
+        let Err(fault) = self.journal_sent(msg) else {
+            return Ok(());
+        };
+        if state.retract(msg) {
+            return Err(MailErr::StorageUnavailable { fault });
+        }
+        // Already leased or pulled, so it stays delivered and its op stays
+        // queued. Try the commit once more; never report success for mail
+        // that is not on disk (a crash would lose an accepted message).
+        match (self.flush_journal(), retry) {
+            (Ok(_), _) => Ok(()),
+            (Err(fault), retry) => {
+                retry.inspect(|r| r.keep_delivered());
+                Err(MailErr::StorageUnavailable { fault })
+            }
         }
     }
 
@@ -2108,6 +2142,24 @@ impl Bus {
         Ok(cleared)
     }
 
+    /// Keyed-send receipts no journal commit has stored yet, across every
+    /// agent. The snapshot writes them so they outlive a failed final flush.
+    fn uncommitted_receipts(&self) -> Vec<Arc<retry::Record>> {
+        self.state
+            .roster
+            .values_where(|_| true)
+            .iter()
+            .filter_map(|agent| agent.receipts.try_lock().ok())
+            .flat_map(|cache| {
+                cache
+                    .iter()
+                    .filter(|r| r.committed.get().is_none())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// Mark the bus closed: every parked waiter fails `shutting_down` and no
     /// further operations are accepted. Then discard the whole mailbox,
     /// roster and every message, read or not, so nothing outlives the server
@@ -2171,10 +2223,11 @@ impl Bus {
         if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
             tracing::warn!(error = %e, "could not flush telemetry on close");
         }
+        let receipts = self.uncommitted_receipts();
         let started = Instant::now();
         store.set_busy_timeout(SAVE_RETRY_EVERY);
         let saved = loop {
-            match store.save_full_snapshot(&snapshot, self.now_ms()) {
+            match store.save_full_snapshot(&snapshot, &receipts, self.now_ms()) {
                 Ok(()) => break true,
                 Err(e) if started.elapsed() >= retry_for => {
                     tracing::error!(error = %e, "could not write the sqlite mailbox snapshot");

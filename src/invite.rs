@@ -277,6 +277,7 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 fn base64url_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
+        // Equivalent mutant: `|` and `^` are identical because `n << 8` and `u32::from(*b)` have disjoint bits.
         let n = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
         for i in 0..=chunk.len() {
             out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
@@ -296,6 +297,7 @@ fn base64url_decode(text: &str) -> Option<Vec<u8>> {
         let mut n = 0u32;
         for &c in chunk {
             let v = ALPHABET.iter().position(|&a| a == c)? as u32;
+            // Equivalent mutant: `|` and `^` are identical because `n << 6` and 6-bit `v` have disjoint bits.
             n = n << 6 | v;
         }
         n <<= 6 * (4 - chunk.len());

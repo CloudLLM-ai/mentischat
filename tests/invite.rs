@@ -118,3 +118,45 @@ fn ids_are_random() {
     let b = mentischat::invite::random_id().unwrap();
     assert_ne!(a, b);
 }
+
+#[test]
+fn error_messages_and_name_length_bounds_match_contract() {
+    assert_eq!(
+        InviteError::Malformed.to_string(),
+        "not a well-formed invite"
+    );
+    assert_eq!(
+        InviteError::BadSignature.to_string(),
+        "the invite's signature does not verify"
+    );
+    assert_eq!(InviteError::Expired.to_string(), "the invite has expired");
+    assert_eq!(
+        InviteError::WrongKey.to_string(),
+        "the invite is for another key"
+    );
+
+    let make = |room_len: usize| {
+        Invite {
+            room: "a".repeat(room_len),
+            issuer: "Alpha".into(),
+            issuer_key: admin().public(),
+            id: [9; 16],
+            audience: None,
+            expires_ms: None,
+        }
+        .sign(&admin())
+    };
+
+    // Exact 63-byte name round-trips.
+    let max_tok = make(63);
+    assert_eq!(SignedInvite::from_bytes(&max_tok.to_bytes()), Ok(max_tok));
+    // 0-byte and 64-byte names are refused as malformed.
+    assert_eq!(
+        SignedInvite::from_bytes(&make(0).to_bytes()),
+        Err(InviteError::Malformed)
+    );
+    assert_eq!(
+        SignedInvite::from_bytes(&make(64).to_bytes()),
+        Err(InviteError::Malformed)
+    );
+}

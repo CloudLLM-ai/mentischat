@@ -696,15 +696,65 @@ pub async fn send_batch<'a>(
         return Err(MailboxError::InvalidBody);
     }
     let mut results = Vec::with_capacity(items.len());
-    for item in items {
-        let outcome = if item.is_object() {
-            send_message(bus, &params(item)).await
-        } else {
-            Err(MailboxError::InvalidBody)
+    let mut items = items.iter().peekable();
+    while let Some(item) = items.next() {
+        let first = params(item);
+        let Some(head) = plain_room_send(&first) else {
+            results.push(send_item(bus, item, &first).await);
+            continue;
         };
-        results.push(outcome.unwrap_or_else(|e| e.to_json()));
+        // A run of plain sends by one agent to one room is applied together.
+        let mut bodies = vec![head.body];
+        while let Some(next) = items.peek() {
+            let next_params = params(next);
+            match plain_room_send(&next_params) {
+                Some(more) if more.from == head.from && more.room == head.room => {
+                    bodies.push(more.body);
+                    items.next();
+                }
+                _ => break,
+            }
+        }
+        let sent = bus.send_room_run(&head.from, &head.room, bodies).await;
+        results.extend(sent.into_iter().map(|r| match r {
+            Ok(receipt) => to_wire(receipt),
+            Err(e) => e.to_json(),
+        }));
     }
     Ok(results)
+}
+
+/// One item of a batch, sent on its own like [`send_message`].
+async fn send_item(bus: &Bus, item: &Value, params: &Value) -> Value {
+    let outcome = if item.is_object() {
+        send_message(bus, params).await
+    } else {
+        Err(MailboxError::InvalidBody)
+    };
+    outcome.unwrap_or_else(|e| e.to_json())
+}
+
+/// A send that [`send_message`] would hand to [`Bus::send_room`]: a valid
+/// sender, a valid room, a string body, and none of `to`, `idempotency_key`,
+/// `counter` or `signature`. Anything else (including every item that would
+/// fail) is `None`, and is sent on its own so its error is exactly the one
+/// [`send_message`] gives.
+struct PlainRoomSend {
+    from: AgentName,
+    room: RoomName,
+    body: String,
+}
+
+fn plain_room_send(params: &Value) -> Option<PlainRoomSend> {
+    let obj = params.as_object()?;
+    let absent = |key: &str| obj.get(key).is_none_or(Value::is_null);
+    if !(absent("to") && absent("idempotency_key") && absent("counter") && absent("signature")) {
+        return None;
+    }
+    let room = optional_room(obj.get("room")).ok().flatten()?;
+    let from = required_name(params, "from").ok()?;
+    let body = obj.get("body")?.as_str()?.to_string();
+    Some(PlainRoomSend { from, room, body })
 }
 
 /// Create a room per the tool and `POST /rooms` contract: `agent` and `room`

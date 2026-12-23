@@ -654,3 +654,38 @@ fn older_zero_and_equal_schema_versions_open() {
         assert_eq!(marker, 7, "existing data kept");
     }
 }
+
+/// A batch run of room sends is counted once for the lot but counts exactly
+/// what the same sends one at a time would: every admitted message in the
+/// totals, the room and the sender, with its bytes, and none for a body that
+/// was refused.
+#[tokio::test]
+async fn a_run_of_room_sends_counts_each_admitted_message_in_the_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("run-stats");
+    let db = data.join(STORE_FILE);
+    let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+    bus.register(&name("Orion")).await.unwrap();
+    bus.create_room(&name("Orion"), &room("ops"), false, None)
+        .await
+        .unwrap();
+    let bodies = ["one", "  ", "three", "four"].map(String::from).to_vec();
+    let sent = bus
+        .send_room_run(&name("Orion"), &room("ops"), bodies)
+        .await;
+    assert_eq!(sent.iter().filter(|r| r.is_ok()).count(), 3);
+    assert!(sent[1].is_err());
+
+    let report = bus.stats_report(StatsWindow::Hour);
+    assert_eq!(report.totals.msgs_sent, 3);
+    assert_eq!(report.totals.room_sent, 3);
+    assert_eq!(report.totals.direct_sent, 0);
+    let ops = report.top_rooms.iter().find(|r| r.room == "ops").unwrap();
+    assert_eq!((ops.msgs_sent, ops.bytes_sent), (3, 3 + 5 + 4));
+    let orion = report
+        .top_agents
+        .iter()
+        .find(|a| a.agent == "Orion")
+        .unwrap();
+    assert_eq!((orion.msgs_sent, orion.room_sent), (3, 3));
+}

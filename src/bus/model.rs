@@ -234,6 +234,12 @@ impl SendReceipt {
     /// The receipt for a message just sent, with how far it reached; a room
     /// message has no `to`.
     pub(super) fn new(msg: &Msg, reach: Reach) -> Self {
+        Self::with_created_at(msg, reach, rfc3339_ms(msg.created_ms))
+    }
+
+    /// [`new`](Self::new) with `created_at` already formatted, so a run of
+    /// messages created in one instant formats the timestamp once.
+    pub(super) fn with_created_at(msg: &Msg, reach: Reach, created_at: String) -> Self {
         let (notified, notified_members) = match reach {
             Reach::Direct(heard) => (Some(heard), None),
             Reach::Room(heard) => (None, Some(heard)),
@@ -244,7 +250,7 @@ impl SendReceipt {
             from: msg.from.to_string(),
             to: msg.to.to_string(),
             room: msg.room.as_ref().map(ToString::to_string),
-            created_at: rfc3339_ms(msg.created_ms),
+            created_at,
             notified,
             notified_members,
         }

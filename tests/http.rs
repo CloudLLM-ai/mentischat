@@ -839,3 +839,71 @@ async fn a_batch_retries_a_lost_single_receipt() {
     let (_, page) = send(&mut app, req("GET", "/inboxes/b")).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
 }
+
+/// A run of plain sends to one room is applied together, yet each item still
+/// answers as `POST /messages` would: its own receipt (same keys, ascending
+/// ids), its own failure (blank body, sender outside the room, a room that is
+/// not there), and the items around the run (a keyed send, direct mail) are
+/// untouched and stay in order.
+#[tokio::test]
+async fn batch_send_applies_a_run_of_room_sends_with_each_items_own_result() {
+    let (_d, mut app) = app();
+    register_two(&mut app).await;
+    send(&mut app, post("/agents", r#"{"agent":"c"}"#)).await;
+    send(&mut app, post("/rooms", r#"{"agent":"a","room":"lobby"}"#)).await;
+    send(&mut app, post("/rooms/lobby/members", r#"{"agent":"b"}"#)).await;
+    let (_, single) = send(
+        &mut app,
+        post("/messages", r#"{"from":"a","room":"lobby","body":"solo"}"#),
+    )
+    .await;
+    let batch = r#"[
+        {"from":"a","room":"lobby","body":"r1"},
+        {"from":"a","room":"lobby","body":"r2"},
+        {"from":"a","room":"lobby","body":"   "},
+        {"from":"a","room":"lobby","body":"r3"},
+        {"from":"a","room":"nowhere","body":"lost"},
+        {"from":"a","room":"nowhere","body":"lost too"},
+        {"from":"c","room":"lobby","body":"outsider"},
+        {"from":"a","room":"lobby","body":"keyed","idempotency_key":"k1"},
+        {"from":"a","room":"lobby","body":"r4"},
+        {"from":"a","to":"b","body":"direct"},
+        {"from":"a","room":"lobby","body":"r5"}
+    ]"#;
+    let (s, v) = send(&mut app, post("/messages/batch", batch)).await;
+    assert_eq!(s, 200, "{v}");
+    let r = v.as_array().unwrap();
+    assert_eq!(r.len(), 11);
+    let error = |i: usize| r[i]["error"].as_str().unwrap_or("").to_string();
+    assert_eq!(error(2), "invalid_body");
+    assert_eq!(error(4), "room_not_found");
+    assert_eq!(error(5), "room_not_found");
+    assert_eq!(error(6), "not_a_member");
+    let keys =
+        |v: &serde_json::Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let ids: Vec<u64> = [0, 1, 3, 7, 8, 10]
+        .iter()
+        .map(|&i| {
+            assert_eq!(error(i), "", "{}", r[i]);
+            assert_eq!(r[i]["room"], "lobby");
+            assert_eq!(keys(&r[i]), keys(&single), "item {i}");
+            r[i]["id"].as_str().unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
+    assert_eq!(r[9]["to"], "B");
+
+    let (_, page) = send(&mut app, req("GET", "/inboxes/b?limit=100")).await;
+    let room_bodies: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["room"] == "lobby")
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        room_bodies,
+        ["solo", "r1", "r2", "r3", "keyed", "r4", "r5"],
+        "only the admitted sends, in batch order"
+    );
+}

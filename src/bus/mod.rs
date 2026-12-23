@@ -1841,6 +1841,115 @@ impl Bus {
         self.send_room_inner(from, room, body, None)
     }
 
+    /// Send each of `bodies`, in order, from `from` to `room`, as if by
+    /// [`send_room`](Self::send_room) one after another, but with the
+    /// per-send work done once for the lot: one roster lookup, one clock read,
+    /// one critical section and round of wake-ups in the room, one telemetry
+    /// update and one journal entry. This is what `POST /messages/batch` and
+    /// the WebSocket `batch` frame use for a run of plain sends to one room.
+    ///
+    /// One result per body, in order: a body that fails validation fails on
+    /// its own and the rest are still sent. `notifiedMembers` is counted once,
+    /// after the last message of the run.
+    ///
+    /// # Errors
+    ///
+    /// Per body: `invalid_body`; and, for every body that passed validation,
+    /// `unregistered`; `room_not_found`; `not_a_member`; `shutting_down`; or
+    /// with full journal sync `storage_unavailable` (the posts may be visible
+    /// in memory but their commit failed).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mentischat::bus::Bus;
+    /// use mentischat::names::{AgentName, RoomName};
+    ///
+    /// let dir = tempfile::tempdir()?;
+    /// let bus = Bus::new(dir.path())?;
+    /// let (a, b) = (AgentName::parse("Alpha")?, AgentName::parse("Beta")?);
+    /// let room = RoomName::parse("lobby")?;
+    /// bus.register(&a).await?;
+    /// bus.register(&b).await?;
+    /// bus.create_room(&a, &room, false, None).await?;
+    /// let sent = bus
+    ///     .send_room_run(&a, &room, vec!["one".into(), " ".into(), "three".into()])
+    ///     .await;
+    /// assert!(sent[0].is_ok());
+    /// assert!(sent[1].is_err()); // a blank body fails alone
+    /// assert!(sent[2].is_ok());
+    /// # Ok(()) }
+    /// ```
+    pub async fn send_room_run(
+        &self,
+        from: &AgentName,
+        room: &RoomName,
+        bodies: Vec<String>,
+    ) -> Vec<Result<SendReceipt, MailErr>> {
+        let count = bodies.len();
+        let fail_all = |e: MailErr| (0..count).map(|_| Err(e.clone())).collect::<Vec<_>>();
+        // Validated with no lock held; a body that fails keeps its error.
+        let mut slots: Vec<Option<MailErr>> = Vec::with_capacity(count);
+        let mut items = Vec::with_capacity(count);
+        for body in bodies {
+            match validate_body(&body) {
+                Ok(body_json_len) => {
+                    slots.push(None);
+                    items.push(rooms::RoomSend {
+                        body: body.into_boxed_str(),
+                        body_json_len,
+                        gate: signed::SendGate::Unsigned,
+                        retry: None,
+                    });
+                }
+                Err(e) => slots.push(Some(e)),
+            }
+        }
+        if items.is_empty() {
+            return slots.into_iter().flatten().map(Err).collect();
+        }
+        let _gate = self.send_gate.enter();
+        let (state, sender) = match self.active(from) {
+            Ok(found) => found,
+            Err(e) => return merge_run(slots, fail_all(e)),
+        };
+        let now_ms = self.now_ms();
+        let (outcomes, heard) = match state.send_room_many(&sender, room, items, now_ms) {
+            Ok(sent) => sent,
+            Err(e) => return merge_run(slots, fail_all(e)),
+        };
+        let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
+        let created_at = clock::rfc3339_ms(now_ms);
+        let (mut sent, mut bytes) = (0u64, 0usize);
+        let receipts: Vec<Result<SendReceipt, MailErr>> = outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome.map(|msg| {
+                    self.traffic.sent(&msg, traffic::Body::Plain);
+                    sent += 1;
+                    bytes += msg.body.len();
+                    SendReceipt::with_created_at(&msg, Reach::Room(heard), created_at.clone())
+                })
+            })
+            .collect();
+        self.telemetry
+            .record_room_sends(&sender.name, room.as_str(), private, sent, bytes, now_ms);
+        if sent > 0 {
+            if let Err(e) = self.journal_room(room, None) {
+                return merge_run(
+                    slots,
+                    receipts
+                        .into_iter()
+                        .map(|r| r.and(Err(e.clone())))
+                        .collect(),
+                );
+            }
+        }
+        merge_run(slots, receipts)
+    }
+
     fn send_room_inner(
         &self,
         from: &AgentName,
@@ -2120,6 +2229,22 @@ pub(super) fn persist(result: std::io::Result<()>) {
     if let Err(e) = result {
         eprintln!("mentischat: key registry write failed: {e}");
     }
+}
+
+/// One result per body of a run: the validation failure of a body that had
+/// one, else the next of `sent` (which has one entry per body that passed).
+fn merge_run(
+    slots: Vec<Option<MailErr>>,
+    sent: Vec<Result<SendReceipt, MailErr>>,
+) -> Vec<Result<SendReceipt, MailErr>> {
+    let mut sent = sent.into_iter();
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Some(e) => Err(e),
+            None => sent.next().expect("one result per validated body"),
+        })
+        .collect()
 }
 
 fn validate_body(body: &str) -> Result<usize, MailErr> {

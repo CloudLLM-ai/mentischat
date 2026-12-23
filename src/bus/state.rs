@@ -34,6 +34,7 @@
 //! Every path takes locks in this order, skipping the ones it does not need,
 //! and never holds a lock across an `.await`:
 //!
+//! 0. For keyed sends only, the sender’s async receipts lock (before the send gate).
 //! 1. `holds`
 //! 2. a roster shard
 //! 3. an agent
@@ -210,6 +211,7 @@ pub(super) struct Agent {
     pub indexed: AtomicBool,
     /// Woken when a new stream takes over from the current one.
     pub takeover: tokio::sync::Notify,
+    pub receipts: tokio::sync::Mutex<super::retry::Cache>,
     pub inner: Mutex<AgentState>,
 }
 
@@ -231,6 +233,7 @@ impl Agent {
             oldest_read: (AtomicU64::new(NEVER), AtomicU64::new(NEVER)),
             indexed: AtomicBool::new(false),
             takeover: tokio::sync::Notify::new(),
+            receipts: Default::default(),
             inner: Mutex::new(AgentState {
                 provider: meta.provider,
                 description: meta.description,
@@ -455,6 +458,8 @@ fn lease_chosen(
 
 /// A message on its way: what `send` hands down once both names resolve.
 struct Outgoing<'a> {
+    retry: Option<&'a super::retry::Attempt>,
+    heard: bool,
     /// The conversation it belongs to, see [`convo_key`].
     key: &'a str,
     /// The body, taken once the message is filed.
@@ -686,6 +691,7 @@ impl State {
         body: Box<str>,
         body_json_len: usize,
         now_ms: u64,
+        retry: Option<&super::retry::Attempt>,
     ) -> Result<(Arc<Msg>, bool), MailErr> {
         let (from_key, to_key) = (Key::fold(from), Key::fold(to));
         let sender = self.agent(from, from_key.as_str())?;
@@ -699,6 +705,8 @@ impl State {
                     None
                 } else {
                     let out = Outgoing {
+                        retry,
+                        heard: recipient.signal.listening(),
                         key: key.as_str(),
                         body: &mut body,
                         body_json_len,
@@ -775,9 +783,9 @@ impl State {
             self.release_bytes(len);
             Refused::Error(e)
         })?;
+        let heard = out.heard;
         let msg = self.file(out, sender, recipient);
         to_state.unread.push_back(msg.clone());
-        let heard = recipient.signal.listening();
         if recipient.signal.parked() > 0 {
             recipient.signal.notify.notify_one();
         }
@@ -900,6 +908,8 @@ impl State {
     /// the conversation on first use.
     fn file(&self, out: Outgoing<'_>, sender: &Agent, recipient: &Agent) -> Arc<Msg> {
         let Outgoing {
+            retry,
+            heard,
             key,
             body,
             body_json_len,
@@ -915,7 +925,7 @@ impl State {
                 continue;
             }
             let id = self.next_id.0.fetch_add(1, Relaxed);
-            let msg = Arc::new(Msg::new(
+            let mut msg = Msg::new(
                 id,
                 sender.name.clone(),
                 Target {
@@ -926,7 +936,11 @@ impl State {
                 body,
                 body_json_len,
                 now_ms,
-            ));
+            );
+            if let Some(a) = retry {
+                a.stamp(&mut msg, super::Reach::Direct(heard));
+            }
+            let msg = Arc::new(msg);
             log.push(msg.clone());
             return msg;
         }

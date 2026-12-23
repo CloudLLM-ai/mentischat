@@ -111,6 +111,7 @@ the two projects: MentisChat neither calls MentisDB nor stores mail in it.
 | Agent roster and profiles | `agents` table | Yes |
 | Name to public key bindings | `keys.jsonl`, synced on each write | Yes, also with `MENTISCHAT_PERSIST=0` |
 | Rooms: members, roles, signed journal, kept messages, read positions | `rooms` table, written on membership and admin changes and MLS commits. With journaling, each batch also updates each affected room once in the mail transaction | As of the last committed write |
+| Keyed sends | `journal_receipts` in the same SQLite transaction as direct mail or the room snapshot. Each sender serializes keyed sends through commit | Last 128 keys per sender for five minutes with journaling enabled |
 | Direct mail | `mail_journal` table, only with `MENTISCHAT_JOURNAL=1` | See [the matrix](DELIVERY.md#failure-matrix) |
 | Everything, at a clean stop | `state_snapshot` table | Read once by the next start |
 | Counters and events for the dashboard | Stats tables, written every 2 s | Up to the last write |

@@ -40,6 +40,8 @@ pub enum MailboxError {
     /// is not JSON, a name field that is not a string, or a `reclaim` that is
     /// not a boolean.
     InvalidBody,
+    /// This sender already used the key for another message.
+    IdempotencyConflict,
     /// `wait_ms` present but not an integer in `0..=30000`.
     InvalidWait,
     /// `lease_ms` present but not an integer in `1..=300000`, or the `up_to`
@@ -280,6 +282,7 @@ impl MailboxError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidName { .. } => "invalid_name",
+            Self::IdempotencyConflict => "idempotency_conflict",
             Self::InvalidBody => "invalid_body",
             Self::InvalidWait => "invalid_wait",
             Self::InvalidLease => "invalid_lease",
@@ -361,6 +364,7 @@ impl MailboxError {
             | Self::KeyRequired { .. }
             | Self::KeyConflict { .. }
             | Self::KeyInUse { .. }
+            | Self::IdempotencyConflict
             | Self::StaleCounter { .. }
             | Self::StaleEpoch { .. }
             | Self::InboxLeased { .. }
@@ -375,7 +379,8 @@ impl MailboxError {
     pub fn to_json(&self) -> Value {
         match self {
             Self::InvalidName { agent } => json!({ "error": self.code(), "agent": agent }),
-            Self::InvalidBody
+            Self::IdempotencyConflict
+            | Self::InvalidBody
             | Self::InvalidWait
             | Self::InvalidLease
             | Self::InvalidDescription

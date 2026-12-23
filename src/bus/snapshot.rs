@@ -125,7 +125,7 @@ pub(super) struct RoomRec {
     /// Folded names invited and not yet joined.
     invited: Vec<String>,
     /// Retained messages, oldest first; `to` and `read_ms` are unused.
-    messages: Vec<MsgRec>,
+    pub(super) messages: Vec<MsgRec>,
     /// Present for a signed room: the signed records it is rebuilt from.
     #[serde(default)]
     pub(super) signed: Option<SignedRec>,
@@ -194,6 +194,8 @@ pub(super) struct HoldRec {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct MsgRec {
+    #[serde(skip)]
+    pub(super) retry: Option<Arc<super::retry::Record>>,
     id: u64,
     from: String,
     to: String,
@@ -338,6 +340,7 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
 
 fn msg_rec(m: &Arc<Msg>) -> MsgRec {
     MsgRec {
+        retry: m.retry.upgrade().filter(|r| r.committed.get().is_none()),
         id: m.id,
         from: m.from.to_string(),
         to: m.to.to_string(),
@@ -531,6 +534,7 @@ pub(super) fn replay_mail(state: &State, recs: Vec<MailRec>) -> (usize, Vec<u64>
             continue;
         }
         messages.push(MsgRec {
+            retry: None,
             id: rec.id,
             from: rec.from,
             to: rec.to,

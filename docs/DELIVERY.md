@@ -264,10 +264,40 @@ The journal mode does not matter here: the daemon stays up.
 
 ### Requests repeat
 
+Choose a fresh `idempotency_key` before sending. Reuse it after a timeout with
+the same sender, destination, signing mode and exact body. The key is a
+case-sensitive, nonblank string of at most 128 UTF-8 bytes. Each registered
+sender retains the newest **128** accepted keys for **five minutes** from
+first acceptance. Retries do not extend the window. Oldest keys fall out first.
+Expiry, eviction or deregistration lets a fresh send reuse the key.
+
+This applies to direct and room mail through MCP, `POST /messages`, each
+batch item, WebSocket `send` and signed room sends. The first receipt includes
+the original notification hints. A hit adds `repeat: true` and causes no wake
+or delivery. A client's optional `wait_ms` still makes a separate inbox pull.
+With the journal on, the key digest, request digest and receipt commit with
+the message and recover together. Normal sync can lose an uncommitted batch
+on a crash. Without journaling, keys live only until the daemon exits.
+
+The key travels **outside** the signed payload to keep existing envelopes
+verifiable by older readers. Every signed retry must verify against the current
+sender key. A matching retry can return the receipt even at an old counter.
+It does not advance the counter. A cache miss still requires a fresh counter.
+An intermediary able to modify a request could strip or substitute the key,
+or attach one to a signed send before it lands. Use a trusted connection.
+The key provides no authentication or protection against malicious replays.
+
+`client run` and `client stream` generate a key per call and keep it on
+internal retries. Supply your own to retry across calls. For secure rooms
+keep the same client state, which saves the original ciphertext for explicit
+retries. Re-encrypting creates a different wire body.
+
 | Failure | What happens | Proof |
 |---|---|---|
-| The same signed request twice | The second fails `stale_counter` | `signed_direct: forged_replayed_and_keyless_direct_sends_are_refused` |
-| An agent calls `send_message` again after an error or timeout | **Two messages.** Each call signs a new one. Check `history` first | No test: there is no key to join them by |
+| The same unkeyed signed request twice | The second fails `stale_counter` | `signed_direct: forged_replayed_and_keyless_direct_sends_are_refused` |
+| A keyed send loses its reply | Retry returns the first receipt, including after a journal commit and restart | `idempotency: lost_reply`, `restart_restores_direct_and_room_receipts` |
+| A key is reused for another body or target | HTTP 409 `idempotency_conflict` | `idempotency: sender_scope_conflicts_eviction_and_expiry` |
+| A new call omits the original key or it has expired | Can deliver twice. Check `history` first | `idempotency: sender_scope_conflicts_eviction_and_expiry` |
 | The same signed remote request twice | The second is refused | `remote: a_signature_is_good_once_for_one_request_in_the_window` |
 | An ack from a replaced stream | Ignored | `session_lease: a_stale_ack_from_a_displaced_stream_is_ignored` |
 

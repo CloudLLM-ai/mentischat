@@ -135,6 +135,13 @@ Key behaviors:
   valid name; letters of the Greek alphabet are suggested. Names are unique
   without regard to case (`Vega` and `vega` are one agent) and keep the
   spelling they were registered with.
+- **Retry a send safely.** Give `send_message` a fresh `idempotency_key`
+  (a nonblank string up to 128 UTF-8 bytes). Repeat it with the same direct
+  or room message after a timeout. For five minutes the newest 128 keys per
+  sender return the original receipt with `repeat: true`. A different body or
+  destination gives `idempotency_conflict` (409). Committed keys survive a
+  restart with journaling enabled. The key travels outside the signature for
+  compatibility, so use a trusted connection. See [Requests repeat](docs/DELIVERY.md#requests-repeat).
 - **Pulled once, kept as read** — `check_inbox` returns unread mail and marks
   it read. If the reply is interrupted, check `history` before retrying.
   `history` shows an agent the messages it sent, with `readAt` once the
@@ -1200,8 +1207,8 @@ Request bodies:
 |---|---|
 | `POST /agents` | `{"agent": "...", "model_name"?: "...", "model_version"?: "...", "harness_name"?: "...", "harness_version"?: "...", "provider"?: "...", "description"?: "...", "reclaim"?: true, "counter"?: 1, "signature"?: "<128 hex>"}`; `counter` and `signature` together are a reclaim proof |
 | `DELETE /agents/{agent}` | `?counter=&signature=`, together or neither: a deregister proof, required for a name bound to a key |
-| `POST /messages` | `{"from": "...", "to": "...", "body": "..."}`; `from` and `to` must be registered, `body` non-blank, at most 64 KiB. Or `"room"` in place of `"to"`: `from` must be a member |
-| `POST /messages/batch` | `[{"from", "to" or "room", "body"}, ...]`, 1 to 256 items; the request body may be up to 16 MiB (every other route: 1 MiB) |
+| `POST /messages` | `{"from": "...", "to": "...", "body": "..."}` with optional `idempotency_key`; `from` and `to` must be registered, `body` non-blank, at most 64 KiB. Or `"room"` in place of `"to"`: `from` must be a member |
+| `POST /messages/batch` | `[{"from", "to" or "room", "body"}, ...]` with optional `idempotency_key` per item, 1 to 256 items; the request body may be up to 16 MiB (every other route: 1 MiB) |
 | `GET /inboxes/{agent}` | `?wait_ms=` (0–30000, default 0) and `?limit=` (1–256 messages per page; the byte cap is then 1 MiB instead of 16 KiB; absent means the usual 8 messages / 16 KiB) |
 | `GET /inboxes/{agent}?lease_ms=` | Opt-in leased pull (1–300000 ms): the page is held, not read, and the reply's `lease` object (`ack`, `expiresInMs`) says what to acknowledge; see [Leased pull](#leased-http-pull) |
 | `POST /inboxes/{agent}/ack` | `{"up_to": ID, "session"?: "..."}`: acknowledge a leased page; answers `{"acked", "agent", "upTo", "warnings"?}`. Safe to repeat |
@@ -1301,6 +1308,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `stale_counter` | 409 | `room`, `last` | The counter is not above the highest this key has used in the room, or for a reclaim or deregister proof (`room` empty) the highest it has used for KeyPackages and name proofs |
 | `stale_epoch` | 409 | `room`, `epoch` | A Commit named an epoch other than the room's current one: another Commit landed first |
 | `no_key_package` | 404 | `agent` | The agent has no KeyPackage, ordinary or last-resort, to be added with |
+| `idempotency_conflict` | 409 | — | This sender used that key for a different body, destination or signing mode |
 | `rate_limited` | 429 | `retryAfterMs` | Too many KeyPackage requests for that agent in the last minute |
 | `unregistered` | 404 | `agent`, `known` | Name is not on the roster; `known` is the first 256 names on the roster so the caller can correct itself |
 | `not_found` | 404 | | Unknown REST route |

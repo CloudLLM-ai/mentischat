@@ -582,3 +582,28 @@ async fn a_proxy_whose_stream_was_taken_over_says_so_and_does_not_take_it_back()
         assert!(other.is_alive(), "the newer stream was left alone");
     }
 }
+
+#[tokio::test]
+async fn retry_a_proxy_send_over_stream_and_http() {
+    let w = world().await;
+    let mut alice = w.harness("alice");
+    let mut bob = w.harness_on("bob", w.without_websockets().await, UpdatePolicy::default());
+    alice.ok("register", json!({"agent":"alice"})).await;
+    bob.ok("register", json!({"agent":"bob"})).await;
+    alice
+        .ok("create_room", json!({"agent":"alice","room":"lobby"}))
+        .await;
+    bob.ok("join_room", json!({"agent":"bob","room":"lobby"}))
+        .await;
+    for (sender, from, to) in [(&mut alice, "alice", "bob"), (&mut bob, "bob", "alice")] {
+        for args in [
+            json!({"from":from,"to":to,"body":"hi","idempotency_key":"direct"}),
+            json!({"from":from,"room":"lobby","body":"news","idempotency_key":"room"}),
+        ] {
+            let first = sender.ok("send_message", args.clone()).await;
+            let retry = sender.ok("send_message", args).await;
+            assert_eq!(first["id"], retry["id"]);
+            assert_eq!(retry["repeat"], true);
+        }
+    }
+}

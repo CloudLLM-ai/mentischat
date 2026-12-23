@@ -12,7 +12,9 @@ did not acknowledge. The restart journeys cover queued mail and clean shutdown. 
 tests cover crash recovery when durable mail is enabled. A committed room
 record preserves the retained posts, each member’s acknowledged position and
 each signing key’s highest counter together. Leasing changes only the live
-delivery position.
+delivery position. A keyed send and its first receipt commit together. A
+matching retry within five minutes and the newest 128 keys per sender
+returns that receipt without another delivery (`tests/idempotency.rs`).
 See [delivery and retention](../README.md#delivery-and-retention) and
 [the delivery review](https://github.com/CloudLLM-ai/mentischat/issues/34).
 

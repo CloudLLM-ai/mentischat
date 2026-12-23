@@ -78,6 +78,14 @@ CREATE TABLE IF NOT EXISTS mail_journal (
 CREATE INDEX IF NOT EXISTS mail_journal_to ON mail_journal(to_folded);
 CREATE INDEX IF NOT EXISTS mail_journal_read ON mail_journal(read_ms) WHERE read_ms != 0;
 
+CREATE TABLE IF NOT EXISTS journal_receipts (
+    sender TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    receipt TEXT NOT NULL,
+    PRIMARY KEY(sender, id)
+);
+
 CREATE TABLE IF NOT EXISTS state_snapshot (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
     version     INTEGER NOT NULL,
@@ -1281,7 +1289,12 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.injected()?;
-        Self::write_room(&self.conn.lock(), rec, encrypted, now_ms)
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::write_room(&tx, rec, encrypted, now_ms)?;
+        tx.commit()?;
+        mark_committed(std::slice::from_ref(rec));
+        Ok(())
     }
 
     /// Shared by immediate admin writes and the enclosing journal transaction.
@@ -1292,6 +1305,9 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        for record in rec.messages.iter().filter_map(|m| m.retry.as_deref()) {
+            receipt_tx(conn, record, now_ms)?;
+        }
         let folded = rec.name.to_ascii_lowercase();
         conn.execute(
             "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
@@ -1582,23 +1598,35 @@ impl Store {
                 tx.prepare("DELETE FROM mail_journal WHERE read_ms != 0 AND read_ms < ?1")?;
             for op in ops {
                 match op {
-                    Op::Upsert(m) if m.is_dead() => {
-                        note_counter_tx(&tx, &m.from, &m.body)?;
-                        delete.execute(params![m.id as i64])?;
-                    }
                     Op::Upsert(m) => {
+                        if let Some(record) = m.retry.upgrade() {
+                            receipt_tx(&tx, &record, now_ms)?;
+                        }
                         note_counter_tx(&tx, &m.from, &m.body)?;
-                        upsert.execute(mail_params(&MailRec::of(m)))?;
+                        if m.is_dead() {
+                            delete.execute(params![m.id as i64])?;
+                        } else {
+                            upsert.execute(mail_params(&MailRec::of(m)))?;
+                        }
                     }
                     Op::ForgetTo(folded) => {
+                        tx.execute(
+                            "DELETE FROM journal_receipts WHERE sender = ?1",
+                            params![folded],
+                        )?;
                         tx.execute(
                             "DELETE FROM meta WHERE key = ?1",
                             params![counter_key(folded)],
                         )?;
                         forget.execute(params![folded])?;
                     }
-                    Op::Room(_) => {} // Coalesced into rooms above the transaction.
+                    Op::Room(_, Some(record)) => receipt_tx(&tx, record, now_ms)?,
+                    Op::Room(_, None) => {} // Coalesced into rooms above the transaction.
                     Op::Compact(cutoff) => {
+                        tx.execute(
+                            "DELETE FROM journal_receipts WHERE created_ms <= ?1",
+                            params![now_ms as i64 - super::retry::WINDOW_MS as i64],
+                        )?;
                         compact.execute(params![*cutoff as i64])?;
                     }
                 }
@@ -1609,6 +1637,12 @@ impl Store {
         }
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
+        mark_committed(rooms);
+        for op in ops {
+            if let Op::Room(_, Some(record)) = op {
+                let _ = record.committed.set(());
+            }
+        }
         Ok(())
     }
 
@@ -1628,6 +1662,9 @@ impl Store {
         {
             let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
             for rec in recs {
+                if let Some(record) = &rec.retry {
+                    receipt_tx(&tx, record, now_ms)?;
+                }
                 note_counter_tx(&tx, &rec.from, &rec.body)?;
                 upsert.execute(mail_params(rec))?;
             }
@@ -1640,6 +1677,7 @@ impl Store {
         }
         upsert_next_id_tx(&tx, next_id)?;
         tx.commit()?;
+        mark_committed(rooms);
         Ok(())
     }
 
@@ -1679,7 +1717,40 @@ impl Store {
 
     /// Delete every journal row (the journal is off for this run).
     pub(super) fn clear_journal(&self) -> Result<(), StoreError> {
-        self.conn.lock().execute("DELETE FROM mail_journal", [])?;
+        self.conn
+            .lock()
+            .execute_batch("DELETE FROM mail_journal; DELETE FROM journal_receipts;")?;
+        Ok(())
+    }
+
+    /// Restore only live receipts belonging to the current registration.
+    pub(super) fn restore_receipts(
+        &self,
+        state: &super::State,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT sender,receipt FROM journal_receipts WHERE created_ms > ?1 ORDER BY sender,id",
+        )?;
+        let rows = stmt.query_map([now as i64 - super::retry::WINDOW_MS as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sender, json) = row?;
+            let Some(agent) = state.roster.get(&sender) else {
+                continue;
+            };
+            let record: super::retry::Record =
+                serde_json::from_str(&json).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+            if record.created >= agent.inner.lock().registered_ms {
+                // Startup owns the bus exclusively.
+                if let Ok(mut cache) = agent.receipts.try_lock() {
+                    let _ = record.committed.set(());
+                    std::sync::Arc::new(record).remember(&mut cache);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1692,6 +1763,7 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(super::journal::MailRec {
+                retry: None,
                 id: row.get::<_, i64>(0)? as u64,
                 from: row.get(1)?,
                 to: row.get(2)?,
@@ -2205,6 +2277,45 @@ fn note_counter_tx(
             env.counter.to_string()
         ],
     )?;
+    Ok(())
+}
+
+fn mark_committed(rooms: &[RoomRec]) {
+    for r in rooms
+        .iter()
+        .flat_map(|room| &room.messages)
+        .filter_map(|msg| msg.retry.as_ref())
+    {
+        let _ = r.committed.set(());
+    }
+}
+
+fn receipt_tx(
+    conn: &Connection,
+    record: &super::retry::Record,
+    now: u64,
+) -> Result<(), StoreError> {
+    if now.saturating_sub(record.created) >= super::retry::WINDOW_MS {
+        return Ok(());
+    }
+    let sender = record.receipt.from.to_ascii_lowercase();
+    let json = serde_json::to_string(record).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+    if conn
+        .prepare("INSERT OR IGNORE INTO journal_receipts VALUES (?1,?2,?3,?4)")?
+        .execute(params![
+            sender,
+            record.id as i64,
+            record.created as i64,
+            json
+        ])?
+        != 0
+    {
+        conn.execute(
+            "DELETE FROM journal_receipts WHERE sender=?1 AND id <=
+             (SELECT id FROM journal_receipts WHERE sender=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![sender, super::retry::CAP as i64],
+        )?;
+    }
     Ok(())
 }
 

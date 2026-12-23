@@ -185,15 +185,19 @@ pub struct Message {
 }
 
 /// Send receipt handed back to the sender.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SendReceipt {
+    /// True only when returning a previous keyed send's receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
     /// Id of the queued message.
     pub id: String,
     /// Echoed sender name.
     pub from: String,
     /// Echoed recipient name; empty (and left out) for a room message.
     #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default)]
     pub to: String,
     /// The room it went to, for a room message.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,6 +239,7 @@ impl SendReceipt {
             Reach::Room(heard) => (None, Some(heard)),
         };
         Self {
+            repeat: false,
             id: msg.id.to_string(),
             from: msg.from.to_string(),
             to: msg.to.to_string(),

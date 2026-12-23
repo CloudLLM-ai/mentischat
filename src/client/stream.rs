@@ -551,10 +551,21 @@ impl ClientStream {
         room: &str,
         text: &str,
     ) -> Result<Value, ClientError> {
+        self.send_signed_room_keyed(client, room, text, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    pub(super) async fn send_signed_room_keyed(
+        &mut self,
+        client: &mut Client,
+        room: &str,
+        text: &str,
+        key: &str,
+    ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
             let (counter, sig) = client.sign_room_send_frame(room, text);
             let frame = json!({
-                "type": "send",
+                "type": "send", "idempotency_key":key,
                 "room": room,
                 "body": text,
                 "counter": counter,
@@ -571,12 +582,16 @@ impl ClientStream {
                 // older (0.3) daemon ignored `counter`/`signature` on `/ws`
                 // `send`: replay the exact same signature over signed REST.
                 Err(ClientError::Transport(_)) => {
-                    return client.replay_room_send(room, text, (counter, &sig)).await;
+                    return client
+                        .replay_room_send(room, text, key, (counter, &sig))
+                        .await;
                 }
                 Err(ClientError::Daemon { ref code, .. })
                     if code == "signature_required" || code == "unsigned_send" =>
                 {
-                    return client.replay_room_send(room, text, (counter, &sig)).await;
+                    return client
+                        .replay_room_send(room, text, key, (counter, &sig))
+                        .await;
                 }
                 other => return other,
             }
@@ -597,10 +612,21 @@ impl ClientStream {
         to: &str,
         body: &str,
     ) -> Result<Value, ClientError> {
+        self.send_signed_direct_keyed(client, to, body, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    pub(super) async fn send_signed_direct_keyed(
+        &mut self,
+        client: &mut Client,
+        to: &str,
+        body: &str,
+        key: &str,
+    ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
             let (counter, sig) = client.sign_direct_frame(to, body);
             let frame = json!({
-                "type": "send",
+                "type": "send", "idempotency_key":key,
                 "to": to,
                 "body": body,
                 "counter": counter,
@@ -614,12 +640,12 @@ impl ClientStream {
                     client.bump_counter(last);
                 }
                 Err(ClientError::Transport(_)) => {
-                    return client.replay_direct(to, body, (counter, &sig)).await;
+                    return client.replay_direct(to, body, key, (counter, &sig)).await;
                 }
                 Err(ClientError::Daemon { ref code, .. })
                     if code == "signature_required" || code == "unsigned_send" =>
                 {
-                    return client.replay_direct(to, body, (counter, &sig)).await;
+                    return client.replay_direct(to, body, key, (counter, &sig)).await;
                 }
                 other => return other,
             }
@@ -1943,19 +1969,31 @@ async fn execute_stdio_command(
                 Err(e) => return Err(ClientError::Usage(e.0)),
             };
             if client.is_secure(room) {
-                let sent = client.send(room, &text).await?;
+                let key = crate::tools::idempotency_key(cmd)
+                    .map_err(|_| ClientError::Usage("invalid idempotency_key".into()))?;
+                let (sent, repeat) = client.send_encrypted(room, &text, key).await?;
                 let _ = client.maybe_self_update(room, policy).await;
-                return Ok(json!({
+                let mut receipt = json!({
                     "id": sent.id.to_string(),
                     "from": sent.from,
                     "room": room,
                     "createdAt": sent.created_at,
                     "encrypted": true,
-                }));
+                });
+                if repeat {
+                    receipt["repeat"] = json!(true);
+                }
+                return Ok(receipt);
             }
-            stream.send_signed_room(client, room, &text).await
+            stream
+                .send_signed_room_keyed(client, room, &text, &super::session::send_key(cmd)?)
+                .await
         }
-        (None, Some(to)) => stream.send_signed_direct(client, to, body).await,
+        (None, Some(to)) => {
+            stream
+                .send_signed_direct_keyed(client, to, body, &super::session::send_key(cmd)?)
+                .await
+        }
     }
 }
 

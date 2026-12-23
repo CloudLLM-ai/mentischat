@@ -267,7 +267,23 @@ pub async fn signed_op(bus: &Bus, params: &Value) -> Result<Value, MailboxError>
     let agent = req.agent.as_str().to_string();
     let brief = is_room_entry(&req.op);
     let (who, room) = (req.agent.clone(), req.room.clone());
-    let outcome = bus.signed_op(req).await?;
+    let outcome = if let Some(key) = crate::tools::idempotency_key(params)? {
+        let SignedOp::Send { body } = req.op else {
+            return Err(MailboxError::InvalidBody);
+        };
+        SignedOutcome::Sent(
+            bus.keyed_send(
+                &who,
+                crate::bus::Destination::Room(&room),
+                body,
+                Some((req.counter, req.signature)),
+                key,
+            )
+            .await?,
+        )
+    } else {
+        bus.signed_op(req).await?
+    };
     let mut wire = signed_outcome_wire(&outcome, &agent, brief);
     crate::tools::mark_unpersisted(bus, &mut wire, Some(&who), Some(&room));
     Ok(wire)
@@ -303,6 +319,14 @@ fn signed_request(params: &Value) -> Result<SignedRequest, MailboxError> {
 pub async fn signed_ops(bus: &Bus, items: &[Value]) -> Result<Value, MailboxError> {
     if !(1..=MAX_SIGNED_BATCH).contains(&items.len()) {
         return Err(MailboxError::InvalidBody);
+    }
+    // Preserve order across keyed requests and ordinary operations.
+    if items.iter().any(|item| !item["idempotency_key"].is_null()) {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(signed_op(bus, item).await.unwrap_or_else(|e| e.to_json()));
+        }
+        return Ok(Value::Array(out));
     }
     let mut out = vec![Value::Null; items.len()];
     let (mut good, mut order) = (Vec::new(), Vec::new());

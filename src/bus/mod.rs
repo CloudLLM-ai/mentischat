@@ -58,6 +58,8 @@ mod notify;
 mod operator;
 mod ownership;
 mod park;
+mod retry;
+pub(crate) use retry::Destination;
 mod rooms;
 mod sharded;
 mod signed;
@@ -1158,6 +1160,16 @@ impl Bus {
         to: &AgentName,
         body: String,
     ) -> Result<SendReceipt, MailErr> {
+        self.send_inner(from, to, body, None)
+    }
+
+    fn send_inner(
+        &self,
+        from: &AgentName,
+        to: &AgentName,
+        body: String,
+        retry: Option<&retry::Attempt>,
+    ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
         let _gate = self.send_gate.enter();
         let state = self.open()?;
@@ -1171,6 +1183,7 @@ impl Bus {
             body,
             body_json_len,
             self.now_ms(),
+            retry,
         )?;
         self.durable_or_retract(state, &msg)?;
         self.traffic.sent(&msg, traffic::Body::Plain);
@@ -1198,6 +1211,18 @@ impl Bus {
         body: String,
         counter: u64,
         signature: &crate::signed::Signature,
+    ) -> Result<SendReceipt, MailErr> {
+        self.send_signed_inner(from, to, body, counter, signature, None)
+    }
+
+    fn send_signed_inner(
+        &self,
+        from: &AgentName,
+        to: &AgentName,
+        body: String,
+        counter: u64,
+        signature: &crate::signed::Signature,
+        retry: Option<&retry::Attempt>,
     ) -> Result<SendReceipt, MailErr> {
         validate_body(&body)?;
         let _gate = self.send_gate.enter();
@@ -1232,6 +1257,7 @@ impl Bus {
             envelope.into_boxed_str(),
             body_json_len,
             self.now_ms(),
+            retry,
         );
         let (msg, heard) = match sent {
             Ok(sent) => sent,
@@ -1797,16 +1823,29 @@ impl Bus {
         room: &RoomName,
         body: String,
     ) -> Result<SendReceipt, MailErr> {
+        self.send_room_inner(from, room, body, None)
+    }
+
+    fn send_room_inner(
+        &self,
+        from: &AgentName,
+        room: &RoomName,
+        body: String,
+        retry: Option<&retry::Attempt>,
+    ) -> Result<SendReceipt, MailErr> {
         let body_json_len = validate_body(&body)?;
         let _gate = self.send_gate.enter();
         let (state, sender) = self.active(from)?;
         let (msg, heard) = state.send_room(
             &sender,
             room,
-            body.into_boxed_str(),
-            body_json_len,
+            rooms::RoomSend {
+                body: body.into_boxed_str(),
+                body_json_len,
+                gate: signed::SendGate::Unsigned,
+                retry,
+            },
             self.now_ms(),
-            signed::SendGate::Unsigned,
         )?;
         self.traffic.sent(&msg, traffic::Body::Plain);
         let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
@@ -1818,7 +1857,7 @@ impl Bus {
             msg.body.len(),
             msg.created_ms,
         );
-        self.journal_room(room)?;
+        self.journal_room(room, msg.retry.upgrade())?;
         Ok(SendReceipt::new(&msg, Reach::Room(heard)))
     }
 

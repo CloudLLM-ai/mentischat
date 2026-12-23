@@ -900,10 +900,11 @@ async fn send_to_room_ws(
         args["body"] = json!(text);
         return send_secure(&mut bound.client, policy, room, &args).await;
     }
+    let key = super::session::send_key(args)?;
     if bound.ensure_stream_connected().await.is_ok() {
         if let Some(stream) = bound.stream.as_mut() {
             match stream
-                .send_signed_room(&mut bound.client, room, &text)
+                .send_signed_room_keyed(&mut bound.client, room, &text, &key)
                 .await
             {
                 Ok(val) => return Ok(val),
@@ -919,15 +920,19 @@ async fn send_to_room_ws(
             }
         }
     }
-    bound.client.send_signed(room, &text).await
+    bound.client.send_signed_keyed(room, &text, &key).await
 }
 
 async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, ClientError> {
     let to = required(args, "to")?;
     let body = required(args, "body")?;
+    let key = super::session::send_key(args)?;
     if bound.ensure_stream_connected().await.is_ok() {
         if let Some(stream) = bound.stream.as_mut() {
-            match stream.send_signed_direct(&mut bound.client, to, body).await {
+            match stream
+                .send_signed_direct_keyed(&mut bound.client, to, body, &key)
+                .await
+            {
                 Ok(val) => return Ok(val),
                 // The frame may have landed before the socket died; the
                 // stream already retried it over REST with the same
@@ -941,7 +946,7 @@ async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, Client
             }
         }
     }
-    bound.client.send_direct(to, body).await
+    bound.client.send_direct_keyed(to, body, &key).await
 }
 
 /// A write in another agent's name: this client signs only for its own, so it
@@ -1089,13 +1094,19 @@ async fn send_secure(
     args: &Value,
 ) -> Result<Value, ClientError> {
     let body = arg(args, "body").ok_or_else(|| ClientError::Usage("body is required".into()))?;
-    let sent = client.send(room, body).await?;
+    let key = crate::tools::idempotency_key(args)
+        .map_err(|_| ClientError::Usage("invalid idempotency_key".into()))?;
+    let (sent, repeat) = client.send_encrypted(room, body, key).await?;
     if let Err(e) = client.maybe_self_update(room, policy).await {
         tracing::warn!(room = %room, error = %e, "self-update failed");
     }
-    Ok(json!({
+    let mut receipt = json!({
         "id": sent.id.to_string(), "from": sent.from, "room": room, "createdAt": sent.created_at,
-    }))
+    });
+    if repeat {
+        receipt["repeat"] = json!(true);
+    }
+    Ok(receipt)
 }
 
 async fn invite_secure(

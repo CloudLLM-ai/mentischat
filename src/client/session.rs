@@ -150,15 +150,28 @@ struct Entry {
     delivered: bool,
 }
 
+/// MLS generates new ciphertext on each encryption. Keep the exact wire
+/// body for explicit retries, including after a lost response and restart.
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedSend {
+    key: [u8; 32],
+    digest: [u8; 32],
+    created_ms: u64,
+    body: String,
+}
+
 /// The persisted state: OpenMLS's key-value storage and the room logs.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
+    #[serde(default)]
+    retries: Vec<EncryptedSend>,
     storage: Vec<(String, String)>,
     rooms: BTreeMap<String, RoomLog>,
 }
 
 /// One agent's keys, MLS groups and view of the daemon.
 pub struct Client {
+    retries: Vec<EncryptedSend>,
     identity: Identity,
     daemon: Daemon,
     provider: OpenMlsRustCrypto,
@@ -186,6 +199,17 @@ fn micros_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// One key per logical call, shared by counter retries and REST fallback.
+pub(super) fn send_key(args: &Value) -> Result<String, ClientError> {
+    crate::tools::idempotency_key(args)
+        .map(|k| k.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned))
+        .map_err(|e| ClientError::Daemon {
+            status: 400,
+            code: e.code().into(),
+            body: e.to_json(),
+        })
 }
 
 impl Client {
@@ -233,6 +257,7 @@ impl Client {
             provider,
             signer,
             credential,
+            retries: saved.retries,
             rooms: saved.rooms,
             last_counter: micros_now(),
         })
@@ -322,6 +347,7 @@ impl Client {
         let saved = serde_json::json!({
             "storage": values.iter().map(|(k, v)| (hex_encode(k), hex_encode(v))).collect::<Vec<_>>(),
             "rooms": self.rooms,
+            "retries":self.retries,
         });
         write_private(
             &self.identity.dir().join("state.json"),
@@ -502,6 +528,15 @@ impl Client {
     /// Sign and submit one operation, retrying once with a higher counter if
     /// the daemon says this client's counter fell behind.
     async fn post_op(&mut self, room: &str, op: SignedOp) -> Result<Value, ClientError> {
+        self.post_keyed(room, op, None).await
+    }
+
+    async fn post_keyed(
+        &mut self,
+        room: &str,
+        op: SignedOp,
+        key: Option<&str>,
+    ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
             let counter = self.next_counter();
             let payload = op.payload(room, self.agent(), counter);
@@ -510,6 +545,9 @@ impl Client {
                 "op": op.kind().as_str(), "agent": self.agent(), "room": room,
                 "counter": counter, "signature": sig.to_hex(),
             });
+            if let Some(key) = key {
+                body["idempotency_key"] = json!(key);
+            }
             match &op {
                 SignedOp::Create {
                     description,
@@ -554,7 +592,7 @@ impl Client {
                     self.last_counter = self.last_counter.max(last);
                 }
                 other => {
-                    if other.is_ok() {
+                    if other.as_ref().is_ok_and(|v| v["repeat"] != true) {
                         if let Some(log) = self.rooms.get_mut(&folded(room)) {
                             log.counter_floor = log.counter_floor.max(counter);
                         }
@@ -1056,11 +1094,12 @@ impl Client {
         &mut self,
         to: &str,
         body: &str,
+        key: &str,
         (counter, signature): (u64, &str),
     ) -> Result<Value, ClientError> {
         let request = json!({
             "from": self.agent(), "to": to, "body": body,
-            "counter": counter, "signature": signature,
+            "idempotency_key":key, "counter": counter, "signature": signature,
         });
         let sent = self.daemon.call("POST", "/messages", Some(&request)).await;
         already_delivered(sent)
@@ -1071,11 +1110,12 @@ impl Client {
         &mut self,
         room: &str,
         text: &str,
+        key: &str,
         (counter, signature): (u64, &str),
     ) -> Result<Value, ClientError> {
         let body = json!({
             "op": "send", "agent": self.agent(), "room": room, "body": text,
-            "counter": counter, "signature": signature,
+            "idempotency_key":key, "counter": counter, "signature": signature,
         });
         let sent = self.daemon.call("POST", "/signed/ops", Some(&body)).await;
         already_delivered(sent)
@@ -1087,6 +1127,16 @@ impl Client {
     ///
     /// [`ClientError::Daemon`] (`unregistered`, `queue_full`, ...).
     pub async fn send_direct(&mut self, to: &str, body: &str) -> Result<Value, ClientError> {
+        self.send_direct_keyed(to, body, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    pub(super) async fn send_direct_keyed(
+        &mut self,
+        to: &str,
+        body: &str,
+        key: &str,
+    ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
             let counter = self.next_counter();
             let sig = self.identity.keypair().sign(&crate::signed::direct_payload(
@@ -1096,7 +1146,7 @@ impl Client {
                 body,
             ));
             let request = json!({
-                "from": self.agent(), "to": to, "body": body,
+                "from": self.agent(), "to": to, "body": body, "idempotency_key":key,
                 "counter": counter, "signature": sig.to_hex(),
             });
             match self.daemon.call("POST", "/messages", Some(&request)).await {
@@ -1294,10 +1344,20 @@ impl Client {
     ///
     /// [`ClientError::Daemon`] (`not_a_member`, `rate_limited`).
     pub async fn send_signed(&mut self, room: &str, text: &str) -> Result<Value, ClientError> {
+        self.send_signed_keyed(room, text, &uuid::Uuid::new_v4().to_string())
+            .await
+    }
+
+    pub(super) async fn send_signed_keyed(
+        &mut self,
+        room: &str,
+        text: &str,
+        key: &str,
+    ) -> Result<Value, ClientError> {
         let op = SignedOp::Send {
             body: text.to_string(),
         };
-        self.post_op(room, op).await
+        self.post_keyed(room, op, Some(key)).await
     }
 
     /// Remove `target` from a signed room that is not end-to-end encrypted
@@ -1423,17 +1483,63 @@ impl Client {
     /// [`ClientError::Usage`] when the group is gone, an MLS failure, or a
     /// [`ClientError::Daemon`] rejection.
     pub async fn send(&mut self, room: &str, text: &str) -> Result<Received, ClientError> {
-        let mut group = self.live_group(room)?;
-        let out = group
-            .create_message(&self.provider, &self.signer, text.as_bytes())
-            .map_err(mls("encrypt"))?;
-        let bytes = out.to_bytes().map_err(mls("serialize message"))?;
-        let body = format!(
-            "mls/1 app {} {}",
-            group.epoch().as_u64(),
-            hex_encode(&bytes)
-        );
-        let receipt = self.post_op(room, SignedOp::Send { body }).await?;
+        self.send_encrypted(room, text, None).await.map(|(m, _)| m)
+    }
+
+    pub(super) async fn send_encrypted(
+        &mut self,
+        room: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Result<(Received, bool), ClientError> {
+        use sha2::{Digest, Sha256};
+        let now = micros_now() / 1000;
+        self.retries
+            .retain(|r| now.saturating_sub(r.created_ms) < 300_000);
+        let hash: Option<[u8; 32]> = key.map(|k| Sha256::digest(k.as_bytes()).into());
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update(folded(room))
+            .chain_update([0])
+            .chain_update(text)
+            .finalize()
+            .into();
+        let body = if let Some(prior) = self
+            .retries
+            .iter()
+            .find(|r| Some(r.key) == hash && r.digest == digest)
+        {
+            prior.body.clone()
+        } else {
+            let mut group = self.live_group(room)?;
+            let out = group
+                .create_message(&self.provider, &self.signer, text.as_bytes())
+                .map_err(mls("encrypt"))?;
+            let bytes = out.to_bytes().map_err(mls("serialize message"))?;
+            let body = format!(
+                "mls/1 app {} {}",
+                group.epoch().as_u64(),
+                hex_encode(&bytes)
+            );
+
+            if let Some(key) = hash {
+                if self.retries.len() >= 128 {
+                    self.retries.remove(0);
+                }
+                self.retries.push(EncryptedSend {
+                    key,
+                    digest,
+                    created_ms: now,
+                    body: body.clone(),
+                });
+                self.persist()?;
+            }
+            body
+        };
+        let key = key.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let receipt = self
+            .post_keyed(room, SignedOp::Send { body }, Some(&key))
+            .await?;
+        let repeat = receipt["repeat"] == true;
         let sent = Received {
             id: receipt["id"]
                 .as_str()
@@ -1444,12 +1550,20 @@ impl Client {
             body: text.to_string(),
             created_at: receipt["createdAt"].as_str().unwrap_or("").to_string(),
         };
+        if repeat
+            && self
+                .rooms
+                .get(&folded(room))
+                .is_some_and(|log| log.entries.iter().any(|e| e.message.id == sent.id))
+        {
+            return Ok((sent, true));
+        }
         self.log(room, sent.clone(), true);
         if let Some(log) = self.rooms.get_mut(&folded(room)) {
             log.sent_since_update += 1;
         }
         self.persist()?;
-        Ok(sent)
+        Ok((sent, repeat))
     }
 
     fn log(&mut self, room: &str, message: Received, delivered: bool) {

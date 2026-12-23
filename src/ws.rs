@@ -737,6 +737,9 @@ fn send_params(session: &StreamSession, item: &Value) -> Value {
     if let Some(v) = item.get("body") {
         map.insert("body".into(), v.clone());
     }
+    if let Some(v) = item.get("idempotency_key") {
+        map.insert("idempotency_key".into(), v.clone());
+    }
     if let Some(v) = item.get("counter") {
         map.insert("counter".into(), v.clone());
     }

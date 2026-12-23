@@ -991,6 +991,14 @@ impl Bus {
     /// With full journal sync a send can return `storage_unavailable` after
     /// delivery if the room could not be committed.
     pub async fn signed_op(&self, req: SignedRequest) -> Result<SignedOutcome, MailErr> {
+        self.signed_op_inner(req, None)
+    }
+
+    pub(super) fn signed_op_inner(
+        &self,
+        req: SignedRequest,
+        retry: Option<&super::retry::Attempt>,
+    ) -> Result<SignedOutcome, MailErr> {
         // Shared with every other send until the op is applied: see
         // `Bus::close`, which waits for it so an accepted op is snapshotted.
         let _gate = self.send_gate.enter();
@@ -1111,16 +1119,19 @@ impl Bus {
                 let (msg, heard) = state.send_room(
                     &agent,
                     room,
-                    envelope.into_boxed_str(),
-                    json_len,
-                    self.now_ms(),
-                    SendGate::Signed {
-                        key: &key,
-                        counter,
-                        commit_epoch,
-                        entry: entry.clone().map(Box::new),
-                        now_ms: self.now_ms(),
+                    RoomSend {
+                        body: envelope.into_boxed_str(),
+                        body_json_len: json_len,
+                        gate: SendGate::Signed {
+                            key: &key,
+                            counter,
+                            commit_epoch,
+                            entry: entry.clone().map(Box::new),
+                            now_ms: self.now_ms(),
+                        },
+                        retry,
                     },
+                    self.now_ms(),
                 )?;
                 self.traffic.sent(&msg, super::traffic::Body::Signed);
                 let private = state.rooms.get(&room.folded()).is_some_and(|r| r.private);
@@ -1135,7 +1146,7 @@ impl Bus {
                 if commit_epoch.is_some() {
                     self.persist_room_by_key(&room.folded());
                 }
-                self.journal_room(room)?;
+                self.journal_room(room, msg.retry.upgrade())?;
                 Ok(SignedOutcome::Sent(SendReceipt::new(
                     &msg,
                     Reach::Room(heard),
@@ -1339,6 +1350,7 @@ impl Bus {
                     ))
                 });
                 Ok(RoomSend {
+                    retry: None,
                     body: envelope.into_boxed_str(),
                     body_json_len: json_len,
                     gate: SendGate::Signed {
@@ -1395,7 +1407,7 @@ impl Bus {
             self.persist_room_by_key(&room.folded());
         }
         if count > 0 {
-            if let Err(error) = self.journal_room(&room) {
+            if let Err(error) = self.journal_room(&room, None) {
                 return results
                     .into_iter()
                     .map(|result| result.and(Err(error.clone())))

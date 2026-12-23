@@ -112,6 +112,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                     "A room you are in, to send to all its other members; omit when sending to one agent",
                 ),
             )
+            .with_parameter(ToolParameter::new("idempotency_key", ToolParameterType::String).with_description("Reuse this key for retries of the same message within five minutes (last 128 keys per sender)."))
             .with_parameter(str_param(
                 "body",
                 "Message text starting with a reply marker (max 64 KiB, non-empty)",
@@ -567,6 +568,33 @@ pub async fn history(bus: &Bus, params: &Value) -> Result<HistoryPage, MailboxEr
 /// tool does not list them) the send is signed: a direct message by
 /// [`Bus::send_signed`], a room message as the signed `send` operation. A
 /// daemon that requires signatures takes no other kind.
+///
+/// Pass the same `idempotency_key` on retries to get the first receipt
+/// with `repeat: true` for five minutes (newest 128 keys per sender).
+///
+/// # Errors
+///
+/// As for the selected bus send. An invalid key gives `invalid_body` and
+/// a key used for a different message gives `idempotency_conflict`.
+///
+/// # Examples
+///
+/// ```
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use mentischat::{bus::Bus, names::AgentName, tools::send_message};
+/// let dir = tempfile::tempdir()?;
+/// let bus = Bus::new(dir.path())?;
+/// for who in ["Ann", "Bob"] {
+///     bus.register(&AgentName::parse(who)?).await?;
+/// }
+/// let request = serde_json::json!({"from":"Ann","to":"Bob","body":"Hi","idempotency_key":"job"});
+/// let first = send_message(&bus, &request).await?;
+/// let retry = send_message(&bus, &request).await?;
+/// assert_eq!(retry["id"], first["id"]);
+/// assert_eq!(retry["repeat"], true);
+/// # Ok(()) }
+/// ```
 pub async fn send_message(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let from = required_name(params, "from")?;
     let room = optional_room(params.get("room"))?;
@@ -578,11 +606,18 @@ pub async fn send_message(bus: &Bus, params: &Value) -> Result<Value, MailboxErr
             .ok_or(MailboxError::InvalidBody)
     };
     let signed = send_proof(params)?;
+    let key = idempotency_key(params)?;
     if let Some(room) = room {
         if optional_name(params.get("to"))?.is_some() {
             return Err(MailboxError::InvalidBody);
         }
         let body = body(params)?;
+        if let Some(k) = key {
+            return Ok(to_wire(
+                bus.keyed_send(&from, crate::bus::Destination::Room(&room), body, signed, k)
+                    .await?,
+            ));
+        }
         return Ok(match signed {
             Some((counter, signature)) => to_wire(
                 bus.signed_op(crate::bus::SignedRequest {
@@ -598,6 +633,18 @@ pub async fn send_message(bus: &Bus, params: &Value) -> Result<Value, MailboxErr
         });
     }
     let to = required_name(params, "to")?;
+    if let Some(k) = key {
+        return Ok(to_wire(
+            bus.keyed_send(
+                &from,
+                crate::bus::Destination::Direct(&to),
+                body(params)?,
+                signed,
+                k,
+            )
+            .await?,
+        ));
+    }
     Ok(match signed {
         Some((counter, signature)) => to_wire(
             bus.send_signed(&from, &to, body(params)?, counter, &signature)
@@ -605,6 +652,15 @@ pub async fn send_message(bus: &Bus, params: &Value) -> Result<Value, MailboxErr
         ),
         None => to_wire(bus.send(&from, &to, body(params)?).await?),
     })
+}
+
+pub(crate) fn idempotency_key(params: &Value) -> Result<Option<&str>, MailboxError> {
+    let key = match params.get("idempotency_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(k)) if !k.trim().is_empty() && k.len() <= 128 => Some(k.as_str()),
+        _ => return Err(MailboxError::InvalidBody),
+    };
+    Ok(key)
 }
 
 /// The `counter` and `signature` of a signed send, both or neither.

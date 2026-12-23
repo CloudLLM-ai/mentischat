@@ -666,11 +666,15 @@ async fn stream_covers_secure_rooms_ops_skipped_pull_and_stale_counter() {
 
     // E2E encrypted send/receive over run_stdio!
     alice_io
-        .send_cmd(json!({ "room": "vault", "body": "top secret over ws", "ref": "e2e1" }))
+        .send_cmd(json!({ "room": "vault", "body": "top secret over ws", "ref": "e2e1", "idempotency_key":"secure" }))
         .await;
     let e2e_rcpt = alice_io.next_of_type("receipt").await;
     assert_eq!(e2e_rcpt["ref"], "e2e1");
     assert_eq!(e2e_rcpt["encrypted"], true);
+    alice_io.send_cmd(json!({"room":"vault","body":"top secret over ws","idempotency_key":"secure","ref":"again"})).await;
+    let retry = alice_io.next_of_type("receipt").await;
+    assert_eq!(retry["id"], e2e_rcpt["id"]);
+    assert_eq!(retry["repeat"], true);
     loop {
         let m = bob_io.next_of_type("message").await;
         if m["room"] == "vault" {

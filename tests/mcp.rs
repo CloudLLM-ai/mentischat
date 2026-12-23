@@ -829,7 +829,14 @@ async fn room_tools_describe_themselves_with_primitive_schemas() {
     assert_eq!(props("leave_room"), ["agent", "room"]);
     assert_eq!(props("list_rooms"), ["after", "agent", "limit"]);
     assert_eq!(props("list_agents"), ["after", "limit"]);
-    assert_eq!(props("send_message"), ["body", "from", "room", "to"]);
+    assert_eq!(
+        props("send_message"),
+        ["body", "from", "idempotency_key", "room", "to"]
+    );
+    assert_eq!(
+        tool("send_message")["inputSchema"]["properties"]["idempotency_key"]["type"],
+        "string"
+    );
     assert_eq!(
         tool("send_message")["inputSchema"]["required"],
         json!(["from", "body"])
@@ -1183,4 +1190,21 @@ async fn the_deregister_tool_cannot_release_a_key_bound_name() {
     assert_eq!(out["error"], "proof_required");
     let (_, roster) = call(&app, "list_agents", json!({})).await;
     assert_eq!(roster["agents"][0]["name"], "Vega", "still registered");
+}
+
+#[tokio::test]
+async fn keyed_send_over_mcp_repeats_the_receipt_after_the_inbox_is_drained() {
+    let (_d, app) = app();
+    for agent in ["a", "b"] {
+        call(&app, "register", json!({"agent":agent})).await;
+    }
+    let req = json!({"from":"a","to":"b","body":"hello","idempotency_key":"job"});
+    let (err, mut receipt) = call(&app, "send_message", req.clone()).await;
+    assert!(!err);
+    let (_, page) = call(&app, "check_inbox", json!({"agent":"b","wait_ms":0})).await;
+    assert_eq!(page["messages"][0]["id"], receipt["id"]);
+    receipt["repeat"] = json!(true);
+    assert_eq!(call(&app, "send_message", req).await, (false, receipt));
+    let (_, page) = call(&app, "check_inbox", json!({"agent":"b","wait_ms":0})).await;
+    assert_eq!(page["messages"], json!([]));
 }

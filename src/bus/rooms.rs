@@ -124,6 +124,7 @@ pub(super) type RoomSent = (Vec<Result<Arc<Msg>, MailErr>>, usize);
 
 /// One message for [`State::send_room_many`].
 pub(super) struct RoomSend<'a> {
+    pub retry: Option<&'a super::retry::Attempt>,
     pub body: Box<str>,
     /// The body's JSON-escaped size.
     pub body_json_len: usize,
@@ -818,18 +819,18 @@ impl State {
         &self,
         sender: &Arc<Agent>,
         room: &RoomName,
-        body: Box<str>,
-        body_json_len: usize,
+        item: RoomSend<'_>,
         now_ms: u64,
-        gate: SendGate<'_>,
     ) -> Result<(Arc<Msg>, usize), MailErr> {
-        let item = RoomSend {
-            body,
-            body_json_len,
-            gate,
-        };
         let (mut sent, heard) = self.send_room_many(sender, room, vec![item], now_ms)?;
-        sent.remove(0).map(|msg| (msg, heard))
+        sent.remove(0).map(|msg| {
+            let heard = msg
+                .retry
+                .upgrade()
+                .and_then(|r| r.receipt.notified_members)
+                .unwrap_or(heard);
+            (msg, heard)
+        })
     }
 
     /// Append several messages from `sender` to `room`, in order, in one
@@ -867,7 +868,7 @@ impl State {
                     st.record_send(&item.gate);
                     // Under the room's lock, so the log stays sorted by id.
                     let id = self.next_id.0.fetch_add(1, Relaxed);
-                    let msg = Arc::new(Msg::new(
+                    let mut msg = Msg::new(
                         id,
                         sender.name.clone(),
                         Target {
@@ -878,7 +879,17 @@ impl State {
                         item.body,
                         item.body_json_len,
                         now_ms,
-                    ));
+                    );
+                    if let Some(a) = item.retry {
+                        let heard = st
+                            .members
+                            .signals
+                            .iter()
+                            .filter(|s| !Arc::ptr_eq(s, &sender.signal) && s.listening())
+                            .count();
+                        a.stamp(&mut msg, super::Reach::Room(heard));
+                    }
+                    let msg = Arc::new(msg);
                     signals = Some(st.append(msg.clone(), key.as_str()));
                     Ok(msg)
                 })

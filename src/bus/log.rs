@@ -38,6 +38,9 @@ pub(super) struct Target {
 /// A mail message. Immutable once sent, apart from the two atomics.
 #[derive(Debug)]
 pub(super) struct Msg {
+    /// The cache owns the receipt. A retained message must not pin an
+    /// evicted key or revive it when a later read is journaled.
+    pub retry: std::sync::Weak<super::retry::Record>,
     /// Delivery order: strictly increasing for the life of the process (and
     /// across a persisted restart), assigned under the bus lock. Also the
     /// `history` cursor.
@@ -102,6 +105,7 @@ impl Msg {
         let target_len = room.as_ref().map_or(to.len(), |r| r.len());
         let wire_len = fixed + digits(id) + from.len() + target_len + body_json_len;
         Self {
+            retry: std::sync::Weak::new(),
             id,
             from,
             to,

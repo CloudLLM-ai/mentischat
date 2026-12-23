@@ -21,6 +21,12 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             S::BAD_REQUEST,
             vec!["agent"],
         ),
+        (
+            E::IdempotencyConflict,
+            "idempotency_conflict",
+            S::CONFLICT,
+            vec![],
+        ),
         (E::InvalidBody, "invalid_body", S::BAD_REQUEST, vec![]),
         (E::InvalidWait, "invalid_wait", S::BAD_REQUEST, vec![]),
         (E::InvalidLease, "invalid_lease", S::BAD_REQUEST, vec![]),

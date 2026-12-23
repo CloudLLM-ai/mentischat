@@ -19,6 +19,10 @@
 //!   flushes every [`JournalConfig::flush_interval`], a send flushes inline
 //!   once a full batch is waiting, and [`JournalSync::Full`] flushes on every
 //!   send and ack.
+//! * **Keyed sends.** The first receipt travels with a direct upsert or
+//!   room refresh. SQLite writes it in the same transaction, even when
+//!   another operation first snapshots the post. Recovery loads unexpired
+//!   receipts independently of read marks and message retention.
 //! * **Stable ids.** A row is keyed by the message's bus id, which the
 //!   engine issues strictly increasing, persists with each commit and
 //!   resumes past after a crash, so an id is never reused.
@@ -280,6 +284,7 @@ pub struct JournalHealth {
 /// One journaled message as stored: bodies are kept exactly as sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MailRec {
+    pub retry: Option<Arc<super::retry::Record>>,
     pub id: u64,
     pub from: String,
     pub to: String,
@@ -292,6 +297,7 @@ impl MailRec {
     /// The row for `m` as it is right now (its read mark included).
     pub(super) fn of(m: &Msg) -> Self {
         Self {
+            retry: m.retry.upgrade().filter(|r| r.committed.get().is_none()),
             id: m.id,
             from: m.from.to_string(),
             to: m.to.to_string(),
@@ -308,7 +314,7 @@ pub(super) enum Op {
     /// Insert the message, or move its read mark forward.
     Upsert(Arc<Msg>),
     /// Refresh this folded room from live state at commit time.
-    Room(String),
+    Room(String, Option<Arc<super::retry::Record>>),
     /// Delete every row addressed to this folded name (it left the roster).
     ForgetTo(String),
     /// Delete acknowledged rows read before this time.
@@ -522,6 +528,7 @@ impl Bus {
             let (restored, _dropped) = snapshot::replay_mail(&self.state, store.load_journal()?);
             journal.replayed.store(restored as u64, Relaxed);
         }
+        store.restore_receipts(&self.state, self.now_ms())?;
         for (folded, counter) in store.load_direct_counters()? {
             if let Some(agent) = self.state.roster.get(&folded) {
                 let mut st = agent.inner.lock();
@@ -633,7 +640,7 @@ impl Bus {
             let keys: std::collections::BTreeSet<_> = batch
                 .iter()
                 .filter_map(|op| match op {
-                    Op::Room(key) => Some(key.as_str()),
+                    Op::Room(key, _) => Some(key.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -715,7 +722,11 @@ impl Bus {
 
     /// Queue one plain or signed room send (or a whole same-room batch).
     /// Full sync reports a failed write even if other members saw the post.
-    pub(super) fn journal_room(&self, room: &crate::names::RoomName) -> Result<(), super::MailErr> {
+    pub(super) fn journal_room(
+        &self,
+        room: &crate::names::RoomName,
+        retry: Option<Arc<super::retry::Record>>,
+    ) -> Result<(), super::MailErr> {
         if let Some(journal) = &self.journal {
             let key = room.folded();
             // A room beyond the signed history cap cannot be snapshotted
@@ -733,7 +744,7 @@ impl Bus {
                     fault: StoreFault::Write,
                 });
             }
-            self.journal_push(vec![Op::Room(key)])
+            self.journal_push(vec![Op::Room(key, retry)])
                 .map_err(|fault| super::MailErr::StorageUnavailable { fault })?;
         }
         Ok(())
@@ -757,7 +768,7 @@ impl Bus {
         let ops = messages
             .iter()
             .map(|m| match &m.room {
-                Some(room) => Op::Room(room.to_ascii_lowercase()),
+                Some(room) => Op::Room(room.to_ascii_lowercase(), None),
                 None => Op::Upsert(m.clone()),
             })
             .collect();

@@ -817,3 +817,25 @@ async fn a_new_name_is_pointed_at_the_guide_and_the_guide_is_served() {
     let body = BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
     assert_eq!(&body[..], mentischat::skill::SKILL.as_bytes());
 }
+
+#[tokio::test]
+async fn a_batch_retries_a_lost_single_receipt() {
+    let (_d, mut app) = app();
+    register_two(&mut app).await;
+    let body = r#"{"from":"a","to":"b","body":"one","idempotency_key":"job"}"#;
+    let (_, first) = send(&mut app, post("/messages", body)).await;
+    let (_, batch) = send(
+        &mut app,
+        post("/messages/batch", &format!("[{body},{body}]")),
+    )
+    .await;
+    for i in 0..2 {
+        assert_eq!(batch[i]["id"], first["id"]);
+        assert_eq!(batch[i]["repeat"], true);
+    }
+    let (status, error) = send(&mut app, post("/messages", &body.replace("one", "two"))).await;
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "idempotency_conflict");
+    let (_, page) = send(&mut app, req("GET", "/inboxes/b")).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+}

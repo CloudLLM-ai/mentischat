@@ -17,11 +17,9 @@ fn open(dir: &std::path::Path) -> Result<Bus, StoreError> {
 
 fn operator() -> (tempfile::TempDir, Operator) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("operator.key"),
-        format!("{}\n", hex_encode(&[9; 32])),
-    )
-    .unwrap();
+    let seed = dir.path().join("operator.key");
+    std::fs::write(&seed, format!("{}\n", hex_encode(&[9; 32]))).unwrap();
+    std::fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let op = Operator::open(name("Boss"), Some(dir.path())).unwrap();
     (dir, op)
 }

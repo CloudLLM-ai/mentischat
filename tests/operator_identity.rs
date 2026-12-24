@@ -51,11 +51,13 @@ async fn an_older_operator_row_is_replaced_with_the_same_key() {
     // The seed an older daemon's operator used, and its `operator` row: the
     // old spelling, provider and harness, bound to that key. A snapshot
     // carries the row as an older daemon spelled it.
-    std::fs::write(
-        dir.path().join(OPERATOR_KEY_FILE),
-        format!("{}\n", hex_encode(&SEED)),
+    let seed_file = dir.path().join(OPERATOR_KEY_FILE);
+    std::fs::write(&seed_file, format!("{}\n", hex_encode(&SEED))).expect("seed file");
+    std::fs::set_permissions(
+        &seed_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )
-    .expect("seed file");
+    .expect("seed mode");
     let keys = Keypair::from_seed(SEED);
     let old = AgentName::parse("operator").expect("name");
     let first = Bus::from_snapshot_bytes(

@@ -190,6 +190,7 @@ async fn a_forged_binding_is_dropped_on_load() {
         k.sign(b"some other payload").to_hex()
     );
     std::fs::write(&file, forged).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let (bus, load) = Bus::new(dir.path())
         .unwrap()
@@ -508,6 +509,7 @@ async fn replay_keeps_counter_on_duplicate_bind_and_drops_non_increasing_rotate(
     });
     let text = format!("{bind_line}\n{counter_line}\n{bind_line}\n{rotate_equal}\n");
     std::fs::write(&file, text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let (b, load) = Bus::new(dir.path())
         .unwrap()

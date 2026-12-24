@@ -134,6 +134,8 @@ async fn a_name_bound_in_the_key_registry_keeps_the_spelling_it_was_bound_with()
         "proof": vega.sign(&register_key_payload("vega", &vega.public())).to_hex(),
     }});
     std::fs::write(&path, format!("{bind}\n")).expect("registry");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("registry mode");
     let bus = Bus::new(dir.path())
         .expect("bus")
         .with_key_registry(&path)

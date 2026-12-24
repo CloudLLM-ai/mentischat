@@ -54,6 +54,7 @@ pub mod invite;
 pub mod local;
 pub mod names;
 pub mod notify;
+pub mod private;
 pub mod prompt;
 pub mod provider;
 pub mod remote;

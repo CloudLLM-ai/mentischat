@@ -73,13 +73,20 @@ impl Operator {
     ///
     /// # Errors
     ///
-    /// An I/O error when the file cannot be read or written, or
-    /// `InvalidData` when it does not hold 64 hex digits.
+    /// An I/O error when the file cannot be read or written,
+    /// `PermissionDenied` when the folder or the seed is not private and ours
+    /// (a link, another user's, readable by others: see
+    /// [`private`](crate::private)), or `InvalidData` when it does not hold 64
+    /// hex digits.
     pub fn open(name: AgentName, dir: Option<&Path>) -> std::io::Result<Self> {
         let seed = match dir {
             None => random_seed()?,
             Some(dir) => {
+                // Before anything is read: the folder is private and owned by
+                // us, and a seed another account could read is not trusted.
+                crate::private::ensure_private_dir(dir)?;
                 let path = dir.join(OPERATOR_KEY_FILE);
+                crate::private::check_secret_file(&path)?;
                 match fs::read_to_string(&path) {
                     Ok(text) => hex_decode::<32>(text.trim()).map_err(|e| {
                         std::io::Error::new(
@@ -89,17 +96,10 @@ impl Operator {
                     })?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let seed = random_seed()?;
-                        fs::create_dir_all(dir)?;
-                        let tmp = dir.join(format!("{OPERATOR_KEY_FILE}.tmp"));
-                        let mut f = fs::OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(0o600)
-                            .open(&tmp)?;
-                        f.write_all(format!("{}\n", hex_encode(&seed)).as_bytes())?;
-                        f.sync_all()?;
-                        fs::rename(&tmp, &path)?;
+                        crate::private::write_private_file(
+                            &path,
+                            format!("{}\n", hex_encode(&seed)).as_bytes(),
+                        )?;
                         seed
                     }
                     Err(e) => return Err(e),

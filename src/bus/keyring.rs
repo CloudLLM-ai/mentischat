@@ -154,11 +154,9 @@ impl KeyRing {
     /// Any filesystem error creating, reading or rewriting the file.
     pub fn open(path: &Path) -> io::Result<(Self, KeyRegistryLoad)> {
         if let Some(dir) = path.parent() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+            crate::private::ensure_private_dir(dir)?;
         }
+        crate::private::check_secret_file(path)?;
         let mut entries: HashMap<String, (String, Bound)> = HashMap::new();
         let mut load = KeyRegistryLoad::default();
         match fs::File::open(path) {
@@ -405,12 +403,7 @@ fn apply(entries: &mut HashMap<String, (String, Bound)>, line: &str) -> bool {
 /// temporary file renamed over it, so a crash leaves the old or the new log.
 fn compact(path: &Path, entries: &HashMap<String, (String, Bound)>) -> io::Result<()> {
     let tmp = path.with_extension("jsonl.tmp");
-    let mut out = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut out = crate::private::create_private_tmp(&tmp)?;
     let mut names: Vec<&String> = entries.keys().collect();
     names.sort();
     for folded in names {

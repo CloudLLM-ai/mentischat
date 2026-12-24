@@ -1,0 +1,225 @@
+//! Owner-only storage: the checks the daemon makes before it trusts a path
+//! under its data folder.
+//!
+//! The operator's seed is the daemon's identity and administrator authority,
+//! so reading it from a folder or file another account could have written or
+//! read would hand that authority to anyone who can reach the folder. Every
+//! function here is a precondition the daemon establishes *before* it reads
+//! or creates a secret: the folder is a real directory (not a link) owned by
+//! the daemon's own user and mode `0700`; a secret file is a regular file
+//! owned by that user with no group or other access; a file is written
+//! through a temporary file made exclusively with mode `0600`, never through
+//! a leftover one that may be permissive or a link.
+//!
+//! The daemon's own user id is learnt without `unsafe` or a platform call, by
+//! asking the kernel who owns a file it just created.
+
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+/// The user id of this process: the owner of a file it just created.
+///
+/// # Errors
+///
+/// The error from creating the probe file in `dir`, which is also the answer
+/// to "may this user write here at all".
+fn own_uid_in(dir: &Path) -> io::Result<u32> {
+    let probe = dir.join(format!(".mentischat-owner-probe-{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)?;
+    let uid = file.metadata()?.uid();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    Ok(uid)
+}
+
+fn unsafe_path(path: &Path, why: &str, fix: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{}: {why}; {fix}", path.display()),
+    )
+}
+
+/// Make `dir` the private folder the daemon keeps its secrets in: created
+/// (with its parents) mode `0700` when missing, and when it exists a real
+/// directory, not a symbolic link, owned by this process's user, whose mode is
+/// then set to `0700`. Call this before reading anything from the folder.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] naming the path and the fix when the
+/// path is a link, is not a directory, or belongs to another user; any other
+/// I/O error from creating or changing it.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::unix::fs::PermissionsExt;
+/// let dir = std::env::temp_dir().join(format!("mentischat_private_doc_{}", std::process::id()));
+/// std::fs::create_dir_all(&dir).unwrap();
+/// std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+/// mentischat::private::ensure_private_dir(&dir).unwrap();
+/// let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+/// assert_eq!(mode & 0o777, 0o700);
+/// std::fs::remove_dir(&dir).unwrap();
+/// ```
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(unsafe_path(
+                dir,
+                "the data folder is a symbolic link",
+                "point MENTISCHAT_DIR at the real folder",
+            ))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(unsafe_path(
+                dir,
+                "the data folder is not a directory",
+                "remove it or point MENTISCHAT_DIR elsewhere",
+            ))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.uid() != own_uid_in(dir)? {
+        return Err(unsafe_path(
+            dir,
+            "the data folder belongs to another user",
+            "the daemon keeps its keys there: use a folder you own (chown it, or set MENTISCHAT_DIR)",
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Refuse the secret file at `path` unless it is a regular file (not a link)
+/// owned by this process's user with no group or other access. A missing file
+/// is fine: the caller creates it. The error says how to fix it.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::PermissionDenied`] when the file is a link, is not a
+/// regular file, belongs to another user, or is readable or writable by
+/// others (`chmod 600` it, or replace it as the README describes).
+///
+/// # Examples
+///
+/// ```
+/// use std::os::unix::fs::PermissionsExt;
+/// let dir = std::env::temp_dir().join(format!("mentischat_secret_doc_{}", std::process::id()));
+/// mentischat::private::ensure_private_dir(&dir).unwrap();
+/// let file = dir.join("seed");
+/// std::fs::write(&file, "x").unwrap();
+/// std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+/// assert!(mentischat::private::check_secret_file(&file).is_err());
+/// std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+/// assert!(mentischat::private::check_secret_file(&file).is_ok());
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+pub fn check_secret_file(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() {
+        return Err(unsafe_path(
+            path,
+            "it is not a regular file (a link or a special file)",
+            "replace it with a regular file",
+        ));
+    }
+    let own = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => own_uid_in(parent)?,
+        None => own_uid_in(Path::new("."))?,
+    };
+    if meta.uid() != own {
+        return Err(unsafe_path(
+            path,
+            "it belongs to another user",
+            "the daemon keys must be owned by the user that runs it",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(unsafe_path(
+            path,
+            &format!(
+                "its mode is {:o}, so other accounts could read or change it",
+                meta.permissions().mode() & 0o777
+            ),
+            &format!("run `chmod 600 {}` and start again", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Create `tmp` as a new file with mode `0600` that nothing else has open: a
+/// leftover with that name (permissive, or a link) is removed first and never
+/// written through, and the creation fails rather than reuse anything that
+/// appears in between.
+///
+/// # Errors
+///
+/// The I/O error from removing the leftover or creating the file.
+///
+/// # Examples
+///
+/// ```
+/// use std::os::unix::fs::PermissionsExt;
+/// let dir = std::env::temp_dir().join(format!("mentischat_tmp_doc_{}", std::process::id()));
+/// mentischat::private::ensure_private_dir(&dir).unwrap();
+/// let tmp = dir.join("seed.tmp");
+/// std::fs::write(&tmp, "stale").unwrap();
+/// std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
+/// let file = mentischat::private::create_private_tmp(&tmp).unwrap();
+/// assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+/// assert_eq!(std::fs::read(&tmp).unwrap(), b"");
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+pub fn create_private_tmp(tmp: &Path) -> io::Result<fs::File> {
+    match fs::remove_file(tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+}
+
+/// Write `bytes` to `path` through [`create_private_tmp`], sync, and rename
+/// over `path`: the file is mode `0600` from its first byte.
+///
+/// # Errors
+///
+/// The I/O error from any step; `path` is unchanged then.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = Path::new(&tmp_name);
+    let mut file = create_private_tmp(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)
+}

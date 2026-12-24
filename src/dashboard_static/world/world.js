@@ -1,0 +1,60 @@
+// Entry of the dashboard's World view. index.html loads this module once, the first time the
+// World tab opens, and renders `<div id="world-slot">` for it each time; this module mounts
+// the view into the slot, takes it down when the page leaves `#world`, and mounts it again
+// when the page comes back (a module runs once, so it watches for the slot itself).
+// `#world/<room>` opens that room's hall directly.
+import { mount } from './view.js';
+
+const CSS = '/dashboard/assets/world/world.css';
+
+/** The dashboard's JSON fetch: the CSRF header, and a 401 sends the browser to sign in. */
+export async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}), 'X-MentisChat-Dashboard': '1' };
+  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const r = await fetch('/dashboard/api' + path, { credentials: 'same-origin', ...opts, headers });
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* not JSON */ }
+  if (r.status === 401) {
+    location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
+    throw new Error('login required');
+  }
+  if (!r.ok) {
+    const err = new Error((body && (body.message || body.error)) || text || r.statusText);
+    err.code = body && body.error;
+    throw err;
+  }
+  return body;
+}
+
+function styles() {
+  if (document.querySelector(`link[href="${CSS}"]`)) return;
+  document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href: CSS }));
+}
+
+let current = null;
+
+function roomFromHash() {
+  const m = /^#world\/(.+)$/.exec(location.hash);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return null; }
+}
+
+function sync() {
+  const slot = document.getElementById('world-slot');
+  const wanted = location.hash === '#world' || location.hash.startsWith('#world/');
+  if (current && (!wanted || !slot || !slot.contains(current.dom?.root))) {
+    current.dispose();
+    current = null;
+  }
+  if (wanted && slot && !current) {
+    styles();
+    slot.replaceChildren();
+    current = mount(slot, { api, room: roomFromHash() });
+  }
+}
+
+window.addEventListener('hashchange', () => setTimeout(sync, 0));
+// The page redraws its main area (#app) on its own schedule: notice a new slot, or the old one going.
+new MutationObserver(() => sync()).observe(document.getElementById('app') || document.body, { childList: true });
+sync();

@@ -30,9 +30,9 @@
 //! use mentischat::dashboard::world::{asset, WORLD_ASSETS, WORLD_PATH};
 //!
 //! assert_eq!(WORLD_PATH, "/dashboard/assets/world/");
-//! let scene = asset("scene.js").expect("the scene module is embedded");
-//! assert_eq!(scene.content_type, "text/javascript; charset=utf-8");
-//! assert!(!scene.gzip);
+//! let entry = asset("world.js").expect("the entry module is embedded");
+//! assert_eq!(entry.content_type, "text/javascript; charset=utf-8");
+//! assert!(!entry.gzip);
 //! assert!(asset("vendor/three.module.min.js").expect("three.js is embedded").gzip);
 //! assert!(WORLD_ASSETS.iter().any(|a| a.path == "vendor/LICENSE"));
 //! assert!(asset("../index.html").is_none());
@@ -50,6 +50,7 @@ pub const WORLD_PATH: &str = "/dashboard/assets/world/";
 pub const WORLD_CACHE_CONTROL: &str = "private, no-cache";
 
 const JS: &str = "text/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
 
 /// One embedded file of the World view.
@@ -79,12 +80,20 @@ macro_rules! world_asset {
 
 /// Every file of the World; any other path under [`WORLD_PATH`] is `404`.
 #[rustfmt::skip]
-pub const WORLD_ASSETS: [WorldAsset; 8] = [
+pub const WORLD_ASSETS: [WorldAsset; 16] = [
+    world_asset!("world.js", "world.js", JS, false),
+    world_asset!("view.js", "view.js", JS, false),
     world_asset!("scene.js", "scene.js", JS, false),
     world_asset!("shaders.js", "shaders.js", JS, false),
     world_asset!("camera.js", "camera.js", JS, false),
+    world_asset!("hud.js", "hud.js", JS, false),
     world_asset!("layout.js", "layout.js", JS, false),
+    world_asset!("state.js", "state.js", JS, false),
+    world_asset!("bubbles.js", "bubbles.js", JS, false),
+    world_asset!("commands.js", "commands.js", JS, false),
+    world_asset!("feed.js", "feed.js", JS, false),
     world_asset!("avatar.js", "avatar.js", JS, false),
+    world_asset!("world.css", "world.css", CSS, false),
     world_asset!("vendor/three.module.min.js", "vendor/three.module.min.js.gz", JS, true),
     world_asset!("vendor/three.core.min.js", "vendor/three.core.min.js.gz", JS, true),
     world_asset!("vendor/LICENSE", "vendor/LICENSE", TEXT, false),

@@ -1,0 +1,264 @@
+// The World's model of the chat: rooms, agents, the recent conversation of each room, and the
+// visual effects new traffic asks for. Fed by the live stream (`GET /dashboard/api/events`) or
+// by the polling adapter (feed.js), event by event, through `reduce`. Pure: no DOM, no timers;
+// the caller passes the clock, so tests/world_state.mjs can replay any sequence.
+//
+// Secure rooms (end-to-end encrypted) are shown as sealed vaults: the model keeps that they
+// exist and how busy they are, never a body, whatever an event carries.
+
+/** Messages kept per room for the dialogue window's scrollback. */
+export const LOG_CAP = 300;
+/** Effects waiting for the scene; older ones are dropped if nobody draws them. */
+export const EFFECT_CAP = 512;
+/** Traffic timestamps kept per room, for the glow and messages per minute. */
+const TRAFFIC_CAP = 240;
+
+export const lower = s => String(s ?? '').toLowerCase();
+
+export function createWorld() {
+  return {
+    operator: null,
+    rooms: new Map(),
+    agents: new Map(),
+    effects: [],
+    /** Bumped whenever rooms or membership change, so the layout knows to run again. */
+    shape: 0,
+    /** Bumped on every change. */
+    version: 0,
+    /** Set by `resync`: the feed must fetch a fresh snapshot. */
+    stale: false,
+    lastEventId: null,
+  };
+}
+
+function roomRecord(name) {
+  return {
+    name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
+    setAside: false, lastId: 0, basePerMinute: 0, baseAt: 0, traffic: [], log: [],
+  };
+}
+
+function agentRecord(name) {
+  return { name, key: lower(name), provider: null, harness: null, listening: false, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
+}
+
+function ensureAgent(world, name) {
+  const key = lower(name);
+  let a = world.agents.get(key);
+  if (!a) { a = agentRecord(name); world.agents.set(key, a); world.shape++; }
+  return a;
+}
+
+function effect(world, e) {
+  world.effects.push(e);
+  if (world.effects.length > EFFECT_CAP) world.effects.splice(0, world.effects.length - EFFECT_CAP);
+}
+
+function setMembers(world, room, members, admins) {
+  for (const a of world.agents.values()) a.rooms.delete(room.key);
+  room.members = [...new Set((members || []).map(String))];
+  if (admins) room.admins = [...new Set(admins.map(String))];
+  for (const m of room.members) ensureAgent(world, m).rooms.add(room.key);
+  world.shape++;
+}
+
+function applySnapshot(world, data, now) {
+  const oldRooms = world.rooms;
+  world.rooms = new Map();
+  world.operator = data.operator ?? world.operator;
+  const oldAgents = world.agents;
+  world.agents = new Map();
+  for (const a of data.agents || []) {
+    const name = String(a.agent);
+    const prev = oldAgents.get(lower(name));
+    const rec = agentRecord(name);
+    Object.assign(rec, {
+      provider: a.provider ?? null, harness: a.harness ?? null, listening: !!a.listening,
+      operator: !!a.operator || (world.operator != null && lower(name) === lower(world.operator)), shared: !!a.shared,
+      lastRoom: prev?.lastRoom ?? null, lastSpoke: prev?.lastSpoke ?? 0,
+    });
+    world.agents.set(rec.key, rec);
+  }
+  if (world.operator != null) ensureAgent(world, world.operator).operator = true;
+  for (const r of data.rooms || []) {
+    const name = String(r.room);
+    const prev = oldRooms.get(lower(name));
+    const room = roomRecord(name);
+    Object.assign(room, {
+      private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
+      lastId: Number(r.lastId) || 0, basePerMinute: Number(r.perMinute) || 0, baseAt: now,
+      traffic: prev ? prev.traffic : [], log: prev ? prev.log : [],
+    });
+    // A room that turned secure forgets every body it had.
+    if (room.secure) room.log = room.log.map(seal);
+    world.rooms.set(room.key, room);
+    setMembers(world, room, r.members, r.admins || []);
+  }
+  world.stale = false;
+  world.shape++;
+}
+
+function seal(entry) {
+  const { body, ...rest } = entry;
+  return rest;
+}
+
+/** Messages per minute in `room` at `now`: what was counted lately, or the snapshot's rate while it fades. */
+export function perMinute(room, now) {
+  let recent = 0;
+  for (let i = room.traffic.length - 1; i >= 0 && now - room.traffic[i] < 60000; i--) recent++;
+  const fading = room.basePerMinute * Math.max(0, 1 - (now - room.baseAt) / 60000);
+  return Math.max(recent, Math.round(fading));
+}
+
+/** Seconds since the room last spoke, Infinity if never seen. */
+export function quietFor(room, now) {
+  return room.traffic.length ? (now - room.traffic[room.traffic.length - 1]) / 1000 : Infinity;
+}
+
+function roomMessage(world, data, now, broadcast, replay) {
+  const room = world.rooms.get(lower(data.room));
+  const from = String(data.from ?? '');
+  const speaker = ensureAgent(world, from);
+  if (!replay) { speaker.lastRoom = lower(data.room); speaker.lastSpoke = now; }
+  if (!room) return;
+  room.lastId = Math.max(room.lastId, Number(data.id) || 0);
+  const body = !room.secure && typeof data.body === 'string' ? data.body : undefined;
+  // The same message twice (a resync, or a preview first and the full text later) is kept
+  // once; a later copy only completes a cut body and brings the checked signature.
+  const known = data.id == null ? null : room.log.find(m => String(m.id) === String(data.id) && lower(m.from) === lower(from));
+  if (known) {
+    if (body !== undefined && (known.body === undefined || known.partial) && !data.partial) { known.body = body; delete known.partial; }
+    if (!data.partial) known.verified = data.verified !== false;
+    return;
+  }
+  const entry = { id: data.id ?? null, from, ts: data.ts ?? null, verified: data.verified !== false, at: now };
+  if (body !== undefined) { entry.body = body; if (data.partial) entry.partial = true; }
+  if (broadcast) entry.broadcast = true;
+  room.log.push(entry);
+  const n = room.log.length;
+  if (n > 1 && entry.id != null && room.log[n - 2].id != null && Number(room.log[n - 2].id) > Number(entry.id)) {
+    room.log.sort((a, b) => Number(a.id ?? Infinity) - Number(b.id ?? Infinity));
+  }
+  if (n > LOG_CAP) room.log.splice(0, n - LOG_CAP);
+  if (replay) return;
+  room.traffic.push(now);
+  if (room.traffic.length > TRAFFIC_CAP) room.traffic.splice(0, room.traffic.length - TRAFFIC_CAP);
+  effect(world, { type: 'spark', room: room.key, from, at: now });
+  effect(world, { type: 'bubble', room: room.key, from, at: now, id: entry.id, verified: entry.verified, body: room.secure ? null : (entry.body ?? null), secure: room.secure });
+}
+
+/**
+ * Apply one event (`{ type, data, id }`) at time `now` (ms). Returns `world`, changed in place.
+ * With `replay` (history fetched to fill a hall's scrollback) messages are kept without sparks
+ * or bubbles. Unknown event types are ignored, so a newer daemon can add some.
+ */
+export function reduce(world, event, now = Date.now(), replay = false) {
+  const data = event.data || {};
+  if (event.id != null) world.lastEventId = event.id;
+  world.version++;
+  switch (event.type) {
+    case 'snapshot':
+      applySnapshot(world, data, now);
+      break;
+    case 'message': {
+      if (data.kind === 'room') roomMessage(world, data, now, false, replay);
+      else if (data.kind === 'direct') {
+        ensureAgent(world, data.from);
+        if (data.to) ensureAgent(world, data.to);
+        if (!replay) effect(world, { type: 'plane', from: String(data.from), to: data.to == null ? null : String(data.to), at: now });
+      } else if (data.kind === 'broadcast') {
+        if (!replay) effect(world, { type: 'crier', from: String(data.from ?? ''), body: typeof data.body === 'string' ? data.body : null, at: now });
+        if (data.room) roomMessage(world, data, now, true, replay);
+      }
+      break;
+    }
+    case 'join': {
+      const room = world.rooms.get(lower(data.room));
+      if (room && !room.members.some(m => lower(m) === lower(data.agent))) {
+        room.members.push(String(data.agent));
+        ensureAgent(world, data.agent).rooms.add(room.key);
+        world.shape++;
+        effect(world, { type: 'join', room: room.key, agent: String(data.agent), at: now });
+      }
+      break;
+    }
+    case 'leave': {
+      const room = world.rooms.get(lower(data.room));
+      if (room) {
+        room.members = room.members.filter(m => lower(m) !== lower(data.agent));
+        room.admins = room.admins.filter(m => lower(m) !== lower(data.agent));
+        world.agents.get(lower(data.agent))?.rooms.delete(room.key);
+        world.shape++;
+      }
+      break;
+    }
+    case 'presence': {
+      const a = ensureAgent(world, data.agent);
+      a.listening = !!data.listening;
+      if (data.shared != null) a.shared = !!data.shared;
+      break;
+    }
+    case 'agent': {
+      if (data.change === 'registered') {
+        const a = ensureAgent(world, data.agent);
+        if (data.provider != null) a.provider = data.provider;
+      } else if (data.change === 'deregistered') {
+        const key = lower(data.agent);
+        if (world.agents.delete(key)) {
+          for (const room of world.rooms.values()) room.members = room.members.filter(m => lower(m) !== key);
+          world.shape++;
+        }
+      }
+      break;
+    }
+    case 'room': {
+      const key = lower(data.room);
+      if (data.change === 'created') {
+        if (!world.rooms.has(key)) {
+          const room = roomRecord(String(data.room));
+          room.private = !!data.private; room.secure = !!data.secure; room.baseAt = now;
+          world.rooms.set(key, room);
+          setMembers(world, room, data.members || [], data.admins || []);
+        }
+      } else if (data.change === 'deleted') {
+        if (world.rooms.delete(key)) {
+          for (const a of world.agents.values()) { a.rooms.delete(key); if (a.lastRoom === key) a.lastRoom = null; }
+          world.shape++;
+        }
+      } else {
+        const room = world.rooms.get(key);
+        if (!room) break;
+        if (data.change === 'paused') room.paused = true;
+        else if (data.change === 'resumed') room.paused = false;
+        else if (data.change === 'setAside') room.setAside = true;
+        else if (data.change === 'members') setMembers(world, room, data.members || room.members, data.admins);
+        for (const flag of ['private', 'secure', 'paused', 'setAside']) if (typeof data[flag] === 'boolean') room[flag] = data[flag];
+        if (room.secure) room.log = room.log.map(seal);
+        world.shape++;
+      }
+      break;
+    }
+    case 'resync':
+      world.stale = true;
+      break;
+    default:
+      world.version--;
+  }
+  return world;
+}
+
+/** Take the effects the scene has not drawn yet. */
+export function drainEffects(world) {
+  const out = world.effects;
+  world.effects = [];
+  return out;
+}
+
+/** The room an agent is drawn at: where it last spoke if still a member, else its first room by name. */
+export function homeRoom(agent) {
+  if (agent.lastRoom && agent.rooms.has(agent.lastRoom)) return agent.lastRoom;
+  let best = null;
+  for (const r of agent.rooms) if (best === null || r < best) best = r;
+  return best;
+}

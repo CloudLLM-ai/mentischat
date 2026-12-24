@@ -139,7 +139,7 @@ async fn every_world_file_is_served_with_a_session_and_its_type() {
 #[tokio::test]
 async fn without_a_session_the_world_files_are_not_served() {
     let (_dir, app) = app();
-    for path in ["scene.js", "vendor/three.module.min.js", "nope.js"] {
+    for path in ["world.js", "vendor/three.module.min.js", "nope.js"] {
         let r = get(&app, &format!("{WORLD_PATH}{path}"), &[]).await;
         assert_ne!(r.status, 200, "{path}");
         assert!(r.body.is_empty() || !r.body.starts_with(b"//"), "{path}");
@@ -261,4 +261,8 @@ fn the_world_fetches_nothing_from_another_host_and_writes_only_through_existing_
         assert!(!text.contains("/dashboard/api/world"), "{}", file.path);
         assert!(!text.contains("innerHTML"), "{} sets innerHTML", file.path);
     }
+    let commands = std::str::from_utf8(asset("commands.js").unwrap().body).unwrap();
+    assert!(commands.contains("/rooms/${enc(room)}/send"));
+    let feed = std::str::from_utf8(asset("feed.js").unwrap().body).unwrap();
+    assert!(feed.contains("'/dashboard/api/events'"));
 }

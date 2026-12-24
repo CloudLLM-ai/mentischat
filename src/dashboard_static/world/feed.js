@@ -1,0 +1,234 @@
+// Where the World's events come from. First choice: the live stream
+// `GET /dashboard/api/events` (Server-Sent Events: `snapshot`, `message`, `join`, `leave`,
+// `presence`, `agent`, `room`, `resync`). When the browser cannot open it (an older daemon
+// without the route, a proxy that buffers, too many streams), the same events are made from
+// the dashboard's existing polled APIs: `/overview` for rooms and agents, `/activity` for
+// traffic, and `/rooms/{room}/messages` for the full text of the room being watched.
+//
+// The converters are pure and exported for tests/world_feed.mjs.
+
+export const OVERVIEW_MS = 3000;
+export const ACTIVITY_MS = 1200;
+export const ROOM_MS = 2000;
+/** Stream failures in a row before the feed settles for polling (it tries the stream again later). */
+const STREAM_RETRIES = 2;
+const STREAM_RETRY_MS = 60000;
+const EVENT_NAMES = ['snapshot', 'message', 'join', 'leave', 'presence', 'agent', 'room', 'resync'];
+
+/** A `snapshot` event's data from the body of `GET /dashboard/api/overview`. */
+export function overviewToSnapshot(o) {
+  const operator = o?.dashboard?.operator?.name ?? null;
+  const rooms = (o?.rooms || []).map(r => ({
+    room: r.room,
+    members: (r.members || []).map(m => m.agent),
+    admins: (r.members || []).filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent),
+    private: r.public === false,
+    secure: !!r.encrypted,
+    paused: !!r.paused,
+    setAside: !!r.setAside,
+    lastId: 0,
+    perMinute: 0,
+  }));
+  const agents = (o?.agents || []).map(a => ({
+    agent: a.name,
+    provider: a.provider ?? null,
+    harness: a.harnessName ?? null,
+    listening: !!a.presence?.listening,
+    operator: operator != null && String(a.name).toLowerCase() === String(operator).toLowerCase(),
+    shared: (a.presence?.streams ?? 0) > 1,
+  }));
+  return { rooms, agents, operator };
+}
+
+/**
+ * `message` events from a page of `GET /dashboard/api/activity`: one per sent message. The feed
+ * has no signature check, only whether the body is signed; the room view's poll brings the
+ * verified flag. `secureRooms` (lowercase names) never get a body.
+ */
+export function activityToEvents(page, secureRooms = new Set()) {
+  const out = [];
+  for (const e of page?.events || []) {
+    if (e.kind !== 'sent') continue;
+    const secure = e.encrypted || (e.room != null && secureRooms.has(String(e.room).toLowerCase()));
+    const data = e.room != null
+      ? { kind: 'room', room: e.room, from: e.from, id: e.id, ts: e.at, verified: e.signed !== false }
+      : { kind: 'direct', from: e.from, to: e.to ?? null, id: e.id, ts: e.at, verified: e.signed !== false };
+    if (!secure && e.room != null && typeof e.preview === 'string') { data.body = e.preview; data.partial = true; }
+    out.push({ type: 'message', data });
+  }
+  return out;
+}
+
+/** `message` events from a page of `GET /dashboard/api/rooms/{room}/messages`, oldest first. */
+export function messagesToEvents(room, page) {
+  const list = [...(page?.messages || [])].sort((a, b) => Number(a.id) - Number(b.id));
+  return list.map(m => {
+    const data = { kind: 'room', room, from: m.from, id: m.id, ts: m.createdAt, verified: !!m.signed && !!m.verified };
+    if (!m.encrypted && typeof m.text === 'string') data.body = m.text;
+    return { type: 'message', data };
+  });
+}
+
+/**
+ * Runs the stream or the polls and hands every event to `onEvent(event, replay)`; `replay` is
+ * true for history that should fill the scrollback without sparks. `onMode('live' | 'polling'
+ * | 'offline')` says which source is in use. `api(path)` is the dashboard's JSON fetch.
+ */
+export class Feed {
+  constructor({ api, onEvent, onMode = () => {}, EventSourceImpl = globalThis.EventSource }) {
+    this.api = api;
+    this.onEvent = onEvent;
+    this.onMode = onMode;
+    this.ES = EventSourceImpl;
+    this.timers = new Set();
+    this.stopped = false;
+    this.mode = null;
+    this.failures = 0;
+    this.room = null;
+    this.roomSeen = new Map();
+    this.latest = null;
+    this.secure = new Set();
+  }
+
+  start() {
+    if (this.ES) this.openStream(); else this.startPolling();
+  }
+
+  stop() {
+    this.stopped = true;
+    this.closeStream();
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+  }
+
+  setMode(mode) {
+    if (mode !== this.mode) { this.mode = mode; this.onMode(mode); }
+  }
+
+  later(fn, ms) {
+    const t = setTimeout(() => { this.timers.delete(t); if (!this.stopped) fn(); }, ms);
+    this.timers.add(t);
+  }
+
+  // ── Live stream ─────────────────────────────────────────────────────────
+
+  openStream() {
+    let opened = false;
+    let source;
+    try {
+      source = new this.ES('/dashboard/api/events', { withCredentials: true });
+    } catch {
+      this.startPolling();
+      return;
+    }
+    this.source = source;
+    source.onopen = () => { opened = true; this.failures = 0; this.stopPolling(); this.setMode('live'); };
+    for (const name of EVENT_NAMES) {
+      source.addEventListener(name, ev => {
+        let data = {};
+        try { data = JSON.parse(ev.data || '{}'); } catch { return; }
+        if (name === 'snapshot') this.noteSecure(data.rooms || []);
+        // The stream's body is the Activity preview (the first line, cut): the watched
+        // room's poll completes it.
+        if (name === 'message' && typeof data.body === 'string') data.partial = true;
+        this.onEvent({ type: name, data, id: ev.lastEventId || null }, false);
+      });
+    }
+    source.onerror = () => {
+      // EventSource retries by itself while it was open; a stream that never opened, or a
+      // closed one, falls back to polling and tries the stream again later.
+      if (opened && source.readyState !== 2) return;
+      this.closeStream();
+      this.failures++;
+      if (this.failures >= STREAM_RETRIES) {
+        this.startPolling();
+        this.later(() => { if (this.mode === 'polling') this.openStream(); }, STREAM_RETRY_MS);
+      } else this.later(() => this.openStream(), 1500);
+    };
+  }
+
+  closeStream() {
+    if (this.source) { this.source.onerror = null; this.source.close(); this.source = null; }
+  }
+
+  noteSecure(rooms) {
+    this.secure = new Set(rooms.filter(r => r.secure).map(r => String(r.room).toLowerCase()));
+  }
+
+  // ── Polling ─────────────────────────────────────────────────────────────
+
+  startPolling() {
+    if (this.polling || this.stopped) return;
+    this.polling = true;
+    this.setMode('polling');
+    this.pollOverview();
+    this.pollActivity();
+  }
+
+  stopPolling() {
+    this.polling = false;
+  }
+
+  async pollOverview() {
+    if (!this.polling) return;
+    try {
+      const snap = overviewToSnapshot(await this.api('/overview'));
+      this.noteSecure(snap.rooms);
+      this.onEvent({ type: 'snapshot', data: snap }, false);
+      if (this.mode === 'offline') this.setMode('polling');
+    } catch {
+      this.setMode('offline');
+    }
+    if (this.polling) this.later(() => this.pollOverview(), globalThis.document?.hidden ? OVERVIEW_MS * 4 : OVERVIEW_MS);
+  }
+
+  async pollActivity() {
+    if (!this.polling) return;
+    try {
+      const page = await this.api('/activity?after=' + (this.latest ?? 0));
+      // The first page is history from before the World opened: no sparks for it.
+      const replay = this.latest === null || page.latest < this.latest;
+      this.latest = page.latest;
+      if (!replay) for (const e of activityToEvents(page, this.secure)) this.onEvent(e, false);
+    } catch { /* the overview poll reports it */ }
+    if (this.polling) this.later(() => this.pollActivity(), globalThis.document?.hidden ? ACTIVITY_MS * 4 : ACTIVITY_MS);
+  }
+
+  /**
+   * Watch `room` closely (its hall is open): its history, then its page every ROOM_MS for the
+   * full texts and the checked signatures, whichever source the rest comes from. Null stops.
+   */
+  focusRoom(room) {
+    this.room = room;
+    if (!room) return;
+    this.loadHistory(room).then(() => this.pollRoom());
+  }
+
+  async loadHistory(room) {
+    try {
+      const page = await this.api(`/rooms/${encodeURIComponent(room)}/messages`);
+      const events = messagesToEvents(room, page);
+      for (const e of events) this.onEvent(e, true);
+      this.roomSeen.set(room.toLowerCase(), Math.max(0, ...events.map(e => Number(e.data.id) || 0)));
+    } catch { /* not a member, or a secure room: the hall shows what it can */ }
+  }
+
+  async pollRoom() {
+    const room = this.room;
+    if (!room || this.stopped || this.roomTimer) return;
+    this.roomTimer = true;
+    try {
+      const page = await this.api(`/rooms/${encodeURIComponent(room)}/messages`);
+      const seen = this.roomSeen.get(room.toLowerCase()) ?? 0;
+      let top = seen;
+      for (const e of messagesToEvents(room, page)) {
+        const id = Number(e.data.id) || 0;
+        if (id > seen) this.onEvent(e, false);
+        top = Math.max(top, id);
+      }
+      this.roomSeen.set(room.toLowerCase(), top);
+    } catch { /* shown elsewhere */ }
+    this.roomTimer = false;
+    if (this.room === room) this.later(() => this.pollRoom(), ROOM_MS);
+  }
+}

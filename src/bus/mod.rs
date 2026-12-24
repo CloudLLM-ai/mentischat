@@ -407,6 +407,11 @@ impl Bus {
             self.state.require_signatures = require_signatures;
             self.state.room_capacity = room_capacity;
             self.state.byte_budget = byte_budget;
+            // Rooms that failed verification are set aside whole before
+            // anything can save over them.
+            for (rec, why) in std::mem::take(&mut *self.state.quarantine.lock()) {
+                store.quarantine_room(&rec, &why, now)?;
+            }
         }
         if self.legacy_snapshot {
             // Write the whole legacy state (unread mail included) into the
@@ -432,14 +437,28 @@ impl Bus {
         }
         {
             // Keys saved in the store but not in the restored state (the
-            // state came from a legacy file, or was built before the store).
+            // state came from a legacy file, or was built before the store),
+            // and the other way round: the union is made durable here, before
+            // the daemon serves anything, so no crash leaves rooms that need
+            // a key the store does not hold.
+            let stored = store.load_operator_keys()?;
             let mut keys = self.state.operator_keys.write();
-            for hex in store.load_operator_keys()? {
+            for hex in &stored {
                 if let Ok(key) = hex.parse() {
                     if !keys.contains(&key) {
                         keys.push(key);
                     }
                 }
+            }
+            let missing: Vec<String> = keys
+                .iter()
+                .map(|k| k.to_hex())
+                .filter(|hex| !stored.contains(hex))
+                .collect();
+            if !missing.is_empty() {
+                let mut all = stored;
+                all.extend(missing);
+                store.save_operator_keys(&all)?;
             }
         }
         self.store = Some(store);

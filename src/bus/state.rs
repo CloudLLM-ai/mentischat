@@ -583,6 +583,10 @@ pub(super) struct State {
     /// append-only. Loaded before any room is replayed, so the signed `adopt`
     /// of a past operator still replays; saved in the store's metadata.
     pub operator_keys: RwLock<Vec<crate::signed::PublicKey>>,
+    /// Rooms a restore could not verify (and why), kept for the store to set
+    /// aside: a room that fails verification is never silently lost with the
+    /// next save. Drained by the bus when it attaches the store.
+    pub quarantine: Mutex<Vec<(super::snapshot::RoomRec, String)>>,
     /// Woken when a room may need the operator's `adopt` (a room was created,
     /// or space opened in one that was full).
     pub operator_wake: tokio::sync::Notify,
@@ -623,6 +627,7 @@ impl State {
             residents: RwLock::default(),
             operator: std::sync::OnceLock::new(),
             operator_keys: RwLock::default(),
+            quarantine: Mutex::default(),
             operator_wake: tokio::sync::Notify::new(),
             track_pruned: AtomicBool::new(false),
             pruned: Mutex::default(),

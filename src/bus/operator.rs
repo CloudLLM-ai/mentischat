@@ -282,6 +282,16 @@ impl Bus {
         }
     }
 
+    /// How many rooms a restore could not verify and the store holds aside
+    /// (`quarantined_rooms`): never restored, never deleted. Zero without a
+    /// store.
+    pub fn quarantined_rooms(&self) -> u64 {
+        self.store
+            .as_ref()
+            .and_then(|store| store.quarantined_rooms().ok())
+            .unwrap_or(0)
+    }
+
     /// Whether `name` is the operator this bus was told about.
     pub fn is_operator(&self, name: &crate::names::AgentName) -> bool {
         self.state

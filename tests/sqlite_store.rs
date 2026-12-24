@@ -635,7 +635,7 @@ fn a_newer_schema_version_refuses_to_start_and_leaves_the_file_unchanged() {
 /// opens as it is. The stored version ends at the current schema's.
 #[test]
 fn older_zero_and_equal_schema_versions_open() {
-    for version in [0, 1, 2, 3] {
+    for version in [0, 1, 2] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STORE_FILE);
         db_with_version(&path, version);

@@ -68,6 +68,16 @@ CREATE TABLE IF NOT EXISTS rooms (
     updated_ms   INTEGER NOT NULL
 );
 
+-- Rooms a restore could not verify, set aside whole so a later save never
+-- loses them (see `Store::quarantine_room`).
+CREATE TABLE IF NOT EXISTS quarantined_rooms (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    record_json  TEXT NOT NULL,
+    saved_ms     INTEGER NOT NULL
+);
+
 -- Opt-in durable direct mail (#44), keyed by the bus's stable message id.
 -- `read_ms` is the acknowledgement: 0 until the recipient read it.
 CREATE TABLE IF NOT EXISTS mail_journal (
@@ -200,6 +210,18 @@ pub enum StoreError {
     /// The copy made before an upgrade could not be made or did not verify.
     /// The store was not touched.
     BackupFailed(String),
+    /// The database holds rooms written by a pre-release 0.6.0 build that
+    /// recorded the operator's authority as unsigned `operator` records.
+    /// 0.6.0 does not honor those (anyone able to edit the file could forge
+    /// one), and rooms that depend on them would fail verification, so the
+    /// store is not opened. It was left as it was.
+    DevelopmentGrants {
+        /// The rooms that hold such records.
+        rooms: Vec<String>,
+    },
+    /// A stored value the daemon relies on for trust is damaged or missing
+    /// (the list of operator keys). Nothing was changed or dropped.
+    Corrupt(String),
 }
 
 impl fmt::Display for StoreError {
@@ -213,6 +235,22 @@ impl fmt::Display for StoreError {
                 "the database was written by a newer mentischat (schema version {found}, \
                  this build reads up to {supported}); it was left untouched. Run the newer \
                  release, or move the file away to start fresh"
+            ),
+            Self::DevelopmentGrants { rooms } => write!(
+                f,
+                "this database was written by a pre-release 0.6.0 build that recorded the operator's \
+                 authority as unsigned records (rooms: {}); 0.6.0 does not honor those, so it will \
+                 not open the database, which was left as it was. To keep those rooms, restore a \
+                 copy of the database from before that build, or run that build to retire them; to \
+                 start without them, move {} and its -wal and -shm files away",
+                rooms.join(", "),
+                STORE_FILE
+            ),
+            Self::Corrupt(what) => write!(
+                f,
+                "the database is damaged: {what}. It was left as it was; restore a copy \
+                 (mentischat.db.pre-0.6.0 is the one made before the upgrade) or move the file \
+                 away to start fresh"
             ),
             Self::BackupFailed(why) => write!(
                 f,
@@ -229,7 +267,10 @@ impl std::error::Error for StoreError {
             Self::Io(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Snapshot(e) => Some(e),
-            Self::SchemaTooNew { .. } | Self::BackupFailed(_) => None,
+            Self::SchemaTooNew { .. }
+            | Self::BackupFailed(_)
+            | Self::Corrupt(_)
+            | Self::DevelopmentGrants { .. } => None,
         }
     }
 }
@@ -1137,6 +1178,10 @@ impl AgentDelta {
 
 /// Thread-safe handle to the daemon's SQLite store.
 pub struct Store {
+    /// The schema version the file had when it was opened (0 for a new one):
+    /// below the current version it is a first upgrade, and metadata that an
+    /// older release never wrote may be absent.
+    opened_version: i64,
     conn: Mutex<Connection>,
     path: Option<std::path::PathBuf>,
     /// Held while a caller reads live state and writes it here, so two
@@ -1201,6 +1246,9 @@ impl Store {
         // Before anything can write: not a pragma, not the WAL, not even a
         // permission change.
         refuse_newer_schema(path)?;
+        // Read only, before anything is copied or written: a store with
+        // unsigned grants from a development build is refused as it is.
+        refuse_development_grants(path)?;
         // The very first thing that touches an existing older store: a
         // verified copy of it as it is, before the clean-stop snapshot is
         // consumed, the journal replaced or the schema marked newer.
@@ -1230,15 +1278,17 @@ impl Store {
         // A newer version can still be only in the WAL (not yet checkpointed
         // into the header the first check read): ask SQLite, a read.
         let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let opened_version = found;
         if found > SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
                 found,
                 supported: SCHEMA_VERSION,
             });
         }
-        init_connection(&conn, true)?;
+        init_connection(&conn, true, opened_version < SCHEMA_VERSION)?;
         restrict_sidecar_perms(path);
         Ok(Self {
+            opened_version,
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
@@ -1254,8 +1304,9 @@ impl Store {
     /// [`StoreError::Sqlite`] if initialization fails.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        init_connection(&conn, false)?;
+        init_connection(&conn, false, true)?;
         Ok(Self {
+            opened_version: 0,
             conn: Mutex::new(conn),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
@@ -1291,8 +1342,47 @@ impl Store {
     }
 
     /// The keys that have ever been the operator, from the metadata table.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Corrupt`] when the row is damaged, or missing from a
+    /// store that already had one written (every store of the current
+    /// version has the row, an empty list at least).
     pub(super) fn load_operator_keys(&self) -> Result<Vec<String>, StoreError> {
-        read_operator_keys(&self.conn.lock())
+        match read_operator_keys(&self.conn.lock())? {
+            Some(keys) => Ok(keys),
+            None if self.opened_version >= SCHEMA_VERSION => Err(StoreError::Corrupt(
+                "the list of operator keys is missing".into(),
+            )),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Set aside a room that failed verification, whole, so that the next
+    /// save (which writes only live rooms) cannot lose it.
+    pub(super) fn quarantine_room(
+        &self,
+        rec: &RoomRec,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        self.conn.lock().execute(
+            "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![rec.name, reason, json, now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// How many rooms are set aside.
+    pub(super) fn quarantined_rooms(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row("SELECT count(*) FROM quarantined_rooms", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
     }
 
     /// Record `keys` (hex, oldest first) as every key that has ever been the
@@ -1429,6 +1519,7 @@ impl Store {
     fn sync_snapshot_entities(&self, snap: &Snapshot, now_ms: u64) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        write_operator_keys(&tx, &snap.operator_keys)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
         {
@@ -1492,6 +1583,9 @@ impl Store {
             params![i64::from(snap.version), payload, now_ms as i64],
         )?;
         upsert_next_id_tx(&tx, snap.next_id)?;
+        // Together with the rooms that depend on them: a store never holds a
+        // room with an `adopt` and not the key that makes it verify.
+        write_operator_keys(&tx, &snap.operator_keys)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
         {
@@ -1565,7 +1659,15 @@ impl Store {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .max(1);
-        let stored_keys = read_operator_keys(&conn)?;
+        let stored_keys = match read_operator_keys(&conn)? {
+            Some(keys) => keys,
+            None if self.opened_version >= SCHEMA_VERSION => {
+                return Err(StoreError::Corrupt(
+                    "the list of operator keys is missing".into(),
+                ))
+            }
+            None => Vec::new(),
+        };
         let snap_row: Option<String> = conn
             .query_row(
                 "SELECT payload FROM state_snapshot WHERE id = 1",
@@ -2286,8 +2388,15 @@ impl Store {
 /// 64, big endian), read without opening SQLite so nothing is written, WAL
 /// files included. `None` when the file is absent, empty or not a SQLite
 /// database (SQLite will then create or reject it as before).
-/// The `operator_keys` metadata row: a JSON array of hex keys.
-fn read_operator_keys(conn: &Connection) -> Result<Vec<String>, StoreError> {
+/// The `operator_keys` metadata row: a JSON array of hex keys. `None` when
+/// there is no row.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] when the row is not a JSON array of valid public
+/// keys: these are trust anchors, so a damaged list is an error, never an
+/// empty or shorter one.
+fn read_operator_keys(conn: &Connection) -> Result<Option<Vec<String>>, StoreError> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'operator_keys'",
@@ -2295,9 +2404,33 @@ fn read_operator_keys(conn: &Connection) -> Result<Vec<String>, StoreError> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default())
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let keys: Vec<String> = serde_json::from_str(&raw)
+        .map_err(|_| StoreError::Corrupt("the list of operator keys is not readable".into()))?;
+    for key in &keys {
+        if key.parse::<crate::signed::PublicKey>().is_err() {
+            return Err(StoreError::Corrupt(
+                "the list of operator keys holds a value that is not a public key".into(),
+            ));
+        }
+    }
+    Ok(Some(keys))
+}
+
+/// Write the operator-key row inside `tx`: the keys already stored, then any
+/// of `keys` it lacks (append-only: a key is never removed).
+fn write_operator_keys(tx: &rusqlite::Transaction<'_>, keys: &[String]) -> Result<(), StoreError> {
+    let mut all = read_operator_keys(tx)?.unwrap_or_default();
+    merge_keys(&mut all, keys);
+    let json = serde_json::to_string(&all).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('operator_keys', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![json],
+    )?;
+    Ok(())
 }
 
 /// Add to `into` the keys of `more` it lacks, keeping order.
@@ -2306,6 +2439,93 @@ fn merge_keys(into: &mut Vec<String>, more: &[String]) {
         if !into.contains(key) {
             into.push(key.clone());
         }
+    }
+}
+
+/// Fail [`StoreError::DevelopmentGrants`] when the store at `path` is an
+/// older one (below the current schema) holding a room whose signed journal
+/// has an unsigned `operator` or `operator_revoked` record, in its room rows
+/// or its clean-stop snapshot. Reads only.
+fn refuse_development_grants(path: &Path) -> Result<(), StoreError> {
+    let Some(found) = stored_schema_version(path)? else {
+        return Ok(());
+    };
+    if found >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has_grant = |room: &serde_json::Value| {
+        room.pointer("/signed/journal")
+            .and_then(|j| j.as_array())
+            .is_some_and(|journal| {
+                journal.iter().any(|r| {
+                    matches!(
+                        r.get("kind").and_then(|k| k.as_str()),
+                        Some("operator" | "operator_revoked")
+                    )
+                })
+            })
+    };
+    let name_of = |room: &serde_json::Value| {
+        room.get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    let mut rooms: Vec<String> = Vec::new();
+    let tolerant = |e: rusqlite::Error| match e {
+        rusqlite::Error::SqliteFailure(_, Some(m)) if m.contains("no such table") => None,
+        other => Some(StoreError::from(other)),
+    };
+    match conn.prepare("SELECT record_json FROM rooms") {
+        Ok(mut stmt) => {
+            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                if let Ok(room) = serde_json::from_str::<serde_json::Value>(&row?) {
+                    if has_grant(&room) {
+                        rooms.push(name_of(&room));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if let Some(e) = tolerant(e) {
+                return Err(e);
+            }
+        }
+    }
+    let payload: Result<Option<String>, _> = conn
+        .query_row("SELECT payload FROM state_snapshot WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .optional();
+    match payload {
+        Ok(Some(payload)) => {
+            if let Ok(snap) = serde_json::from_str::<serde_json::Value>(&payload) {
+                for room in snap
+                    .get("rooms")
+                    .and_then(|r| r.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    if has_grant(room) {
+                        rooms.push(name_of(room));
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if let Some(e) = tolerant(e) {
+                return Err(e);
+            }
+        }
+    }
+    rooms.sort();
+    rooms.dedup();
+    if rooms.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::DevelopmentGrants { rooms })
     }
 }
 
@@ -2416,7 +2636,15 @@ fn refuse_newer_schema(path: &Path) -> Result<(), StoreError> {
     }
 }
 
-fn init_connection(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
+/// Set the connection up and bring the schema to the current version.
+/// `upgrading` is true for a new or older store: the empty operator-key row
+/// is written in the same transaction that marks the new version, so a store
+/// at the current version always has the row, and one without it is damaged.
+fn init_connection(
+    conn: &Connection,
+    file_backed: bool,
+    upgrading: bool,
+) -> Result<(), StoreError> {
     if file_backed {
         conn.pragma_update(None, "journal_mode", "WAL")?;
     }
@@ -2426,7 +2654,14 @@ fn init_connection(conn: &Connection, file_backed: bool) -> Result<(), StoreErro
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.execute_batch(SCHEMA_SQL)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if upgrading {
+        conn.execute_batch(&format!(
+            "BEGIN;
+             INSERT OR IGNORE INTO meta(key, value) VALUES('operator_keys', '[]');
+             PRAGMA user_version = {SCHEMA_VERSION};
+             COMMIT;"
+        ))?;
+    }
     Ok(())
 }
 

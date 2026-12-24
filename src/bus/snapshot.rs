@@ -248,6 +248,16 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
     if snapshot.version != VERSION {
         return Err(SnapshotError::Version(snapshot.version));
     }
+    // The saved operator keys are trust anchors: one that does not parse is a
+    // damaged snapshot, not a key to leave out (leaving it out would make
+    // every room that depends on it fail verification and be lost).
+    for (index, key) in snapshot.operator_keys.iter().enumerate() {
+        if key.parse::<PublicKey>().is_err() {
+            return Err(SnapshotError::Corrupt(serde::de::Error::custom(format!(
+                "operator_keys[{index}] is not a public key"
+            ))));
+        }
+    }
     Ok(snapshot)
 }
 
@@ -791,7 +801,8 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
             match replay(&key, saved, &retained, &operators) {
                 Ok(replayed) => Some(replayed),
                 Err(why) => {
-                    tracing::warn!(room = %rec.name, why, "a signed room failed verification and was dropped");
+                    tracing::error!(room = %rec.name, why, "a signed room failed verification; it is set aside, not restored");
+                    state.quarantine.lock().push((rec, why.to_string()));
                     return 1;
                 }
             }

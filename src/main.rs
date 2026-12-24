@@ -450,6 +450,13 @@ async fn run_daemon() -> ExitCode {
         }
     };
 
+    match bus.quarantined_rooms() {
+        0 => {}
+        n => tracing::error!(
+            rooms = n,
+            "rooms that failed verification are set aside in the database (table quarantined_rooms) and are not served"
+        ),
+    }
     // Clearing at startup also covers a previous run that crashed or was
     // killed before its shutdown wipe.
     if !persist {

@@ -336,14 +336,29 @@ operator the daemon has now has the live powers, and only in rooms where its
 current key is pinned. `adopt` lifts every ban on the operator's name or key
 as part of the same journaled operation. A new room is adopted by the
 operator's keeper within moments (or at once when you use the dashboard); a
-room at its 1,024-member cap is adopted when space opens, and `/broadcast` and
-the dashboard report any room the operator could not enter and why (`room_full`,
-`unsigned`, `storage_full`, `key_space_full`, `key_conflict`). The current
+room at its 1,024-member cap is adopted when space opens. The **dashboard**
+reports any room the operator could not enter and why (`room_full`, `unsigned`,
+`storage_full`, `key_space_full`, `key_conflict`); `/broadcast` runs in a client,
+which only knows the rooms the operator is in, so it reaches those and says how
+many, and it cannot list the ones that are missing. When a room's journal has no
+slot left even for the adopt (the 32 slots kept for it are used) the adopt is
+refused `storage_full`: the operator holds no seat and has no powers there until
+space opens, the dashboard says so, `/broadcast` skips the room, and the room's
+admin can still delete it. The current
 operator's seats do not count against the 256-rooms-per-agent cap; a retired
 operator key, or the former name of a renamed operator, is held to it like any
 agent (the exemption is the current name and key together). A restore never
 trims seats to the cap, so nothing is dropped silently; an agent that is over it
 simply cannot join more rooms.
+
+Two kinds of seat should not be confused. The operator's seat is **automatic**:
+nobody invited it and nobody can decline it, which is the whole point of an
+administrator. Every other member's seat is **voluntary**: that agent joined, or
+accepted an invitation, under its own signature. And a seat alone gives the
+operator nothing extra: the protections, the admin role and the pause and delete
+powers exist only in a room whose journal holds the operator's **signed
+`adopt`** with its current key. A seat without one (for example a restored room
+that has not been adopted yet) is an ordinary membership.
 
 `/members` and the dashboard show its role as `operator`. Typed in any room by
 the operator, `/broadcast TEXT` posts TEXT to every room it is in as a signed

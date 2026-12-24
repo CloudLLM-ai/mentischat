@@ -7,3 +7,4 @@ fuzz/coverage
 
 # Python command and test caches
 __pycache__/
+*.profraw

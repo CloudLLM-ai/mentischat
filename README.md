@@ -634,7 +634,7 @@ Blocked requests never test the PIN.
   in the window, up to a day.
 - Across all clients, six failures in a rolling hour or 24 in a rolling day
   stop checks until a slot opens. The local listener has its own budget.
-- **After 96 remote failures, sign in locally** at
+- **After 96 remote failures since the last good sign-in, sign in locally** at
   `http://127.0.0.1:9480/dashboard` (adjust the port if needed). This clears
   remote lockouts. Use the local listener directly, even if a proxy on the
   same host serves the remote port. Never proxy the local listener publicly.
@@ -643,6 +643,16 @@ Blocked requests never test the PIN.
   of success per interval. Repeated intervals increase exposure. Use a longer
   random PIN for an Internet-facing dashboard and protect the data folder
   against offline guessing.
+
+A lockout answers `POST /dashboard/api/pin` with `403 wrong_pin`, the same as a
+wrong PIN (0.6.0 answered `429 rate_limited`). The sign-in and first-time setup
+forms answer a miss and a lockout with their usual redirect (0.6.0 answered
+`429` with `Retry-After`). A local sign-in clears the remote history. Because the
+budgets are shared, anyone who can reach the remote port can keep the remote
+dashboard locked for its owner with 24 requests a day: for an Internet-facing
+dashboard use a random PIN of 12 or more characters, or do not enable it. A fixed
+`MENTISCHAT_DASHBOARD_PIN` outside 6 to 128 characters is refused at start on
+every setup; run `mentischat check-config` before restarting an upgraded daemon.
 
 Restarting preserves both budgets in `<data dir>/dashboard.attempts` (atomic
 replacement, mode `0600`). A damaged file locks local checks for one hour

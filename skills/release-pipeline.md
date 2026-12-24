@@ -1,6 +1,6 @@
 ---
 name: release-pipeline
-description: MentisChat release engineering pipeline, modelled on MentisDB's. Gates, review, docs, tag, GitHub release, crates.io, the dbtc3 install, and the blog post on the MentisDB blog written from the release's commits and changelog. Use for every MentisChat release; hotfixes use the short path at the end.
+description: MentisChat release engineering pipeline, modelled on MentisDB's. Gates, review, docs, tag, GitHub release, crates.io, the production-server install, and the blog post on the MentisDB blog written from the release's commits and changelog. Use for every MentisChat release; hotfixes use the short path at the end.
 triggers:
   - release mentischat
   - ship mentischat
@@ -82,6 +82,7 @@ RUSTDOCFLAGS="-D warnings" make doc
 make deny
 make msrv
 make coverage            # fails under COVERAGE_MIN, 90 by default
+                         # leaves default_*.profraw in the root (now git-ignored); delete them before publish-dry-run
 make fuzz-replay         # the committed corpora
 ```
 
@@ -102,6 +103,16 @@ make ping-pong PING_PONG_MODE=all     # per-mode latency
 make room-storm                       # 50 signed agents, accepted and delivered msg/s
 SOAK_SECONDS=600 make soak            # leaks, restart, delivery
 ```
+
+`make bench-baseline` is the last *scheduled CI* run, which can be weeks old and
+was measured on another machine, so a flagged regression is only a suspect.
+Bisect it before it blocks the release: `git archive <last-tag>` into a scratch
+folder, build it with the same target directory, and alternate the two builds
+on the same machine, quiet (no Time Machine backup, no other builds; check
+`ps -Ao pcpu,comm -r`). The README's ping-pong table is a snapshot from one
+machine and day: re-measure both versions the same way before reading a gap
+in it as a regression. Say "broadly comparable within run-to-run variation",
+never "nothing got slower", unless every row is.
 
 Keep the numbers: the post quotes them, and they are the next release's baseline.
 A regression past `BENCH_THRESHOLD` blocks the release until bisected.
@@ -195,7 +206,10 @@ after the crate does.
 ## Phase 6: release, publish, install, verify
 
 1. Push `master`; confirm every workflow is green on the exact release commit.
-2. Commit the version bump (`Cargo.toml`, `Cargo.lock`, `changelog.txt` header)
+2. While other agents push to `master`, keep the version bump and the
+   changelog's version header on a `release-X.Y.Z` branch rebuilt on the
+   current `origin/master` (the header moves mentisdb.com's badge, so it must
+   not reach `master` before the tag). Commit the version bump (`Cargo.toml`, `Cargo.lock`, `changelog.txt` header)
    as `release: X.Y.Z`, then tag and push:
    ```bash
    git tag -a vX.Y.Z -m "MentisChat X.Y.Z" <sha> && git push origin vX.Y.Z
@@ -216,7 +230,7 @@ after the crate does.
    cargo search mentischat --limit 1      # shows X.Y.Z
    ```
    Confirm docs.rs built the new version (`https://docs.rs/mentischat/X.Y.Z`).
-5. Install it where it runs and prove it: on dbtc3, `cargo install mentischat`,
+5. Install it where it runs and prove it: on the production server, `cargo install mentischat`,
    restart with `sudo systemctl restart mentischat`, then check
    `mentischat --version`, `curl -s 127.0.0.1:9480/health`, the journal for the
    listener lines, and that agents can `register` with `reclaim` and read their
@@ -255,7 +269,7 @@ bump the patch version, add the changelog entry, run Phase 2 and the packet
 (`scripts/release_data.py --from vX.Y.Z`), write a short notes file and a short
 post (lead with what was fixed and why, link the full release for the rest),
 and run Phase 6 in full. A hotfix is not done until crates.io, the GitHub
-release, dbtc3, the docs sites and the blog all show it.
+release, the production server, the docs sites and the blog all show it.
 
 ## Git and commits
 

@@ -391,6 +391,7 @@ pub(super) fn replay(
         return Err("journal too long");
     }
     let mut state = SignedState::empty();
+    state.replaying = true;
     let mut description = None;
     let mut seen_keys: HashSet<PublicKey> = HashSet::new();
     for (index, record) in rec.journal.iter().enumerate() {
@@ -462,6 +463,7 @@ pub(super) fn replay(
     }
     verify_retained(room, retained, &seen_keys, &mut state)?;
     merge_saved_watermarks(&mut state, &rec.watermarks)?;
+    state.replaying = false;
     let public = state.public;
     Ok(Replayed {
         state,

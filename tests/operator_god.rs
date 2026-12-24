@@ -828,7 +828,7 @@ async fn test_an_unsigned_room_is_reported_not_seated() {
 }
 
 /// A renamed (or re-keyed) operator: the new operator gets the live powers;
-/// the old one keeps a seat as an ordinary admin; every journal replays
+/// the old one keeps a seat as a plain member; every journal replays
 /// through every restart because the old key stays on the list.
 #[tokio::test]
 async fn test_a_renamed_operator_takes_the_live_powers_and_old_journals_replay() {
@@ -847,8 +847,8 @@ async fn test_a_renamed_operator_takes_the_live_powers_and_old_journals_replay()
         );
         assert_eq!(
             role_of(&back, "alice", r, "Boss").await,
-            Some(Role::Admin),
-            "{r}: the old operator is an ordinary admin now"
+            Some(Role::Participant),
+            "{r}: the old operator is a plain member now"
         );
     }
     // The old name can be removed like anyone; the new one cannot.
@@ -974,4 +974,105 @@ async fn test_whois_marks_the_operator() {
     assert!(!bus.whois(&name("alice")).await.unwrap().operator);
     let json = serde_json::to_value(bus.whois(&name("alice")).await.unwrap()).unwrap();
     assert!(json.get("operator").is_none(), "absent for everyone else");
+}
+
+/// Rotation and retirement, the owner's procedure: the operator's authority is
+/// derived from being the daemon's current name and key, never stored, so a
+/// retired key has none, while an admin grant made to it on its own is its own.
+#[tokio::test]
+async fn test_a_retired_operator_key_has_no_authority_and_keeps_only_its_own_grants() {
+    let (_d, bus) = common::fresh_bus("god-retire");
+    let (alice, _bob) = lobbies(&bus).await;
+    let (_k, old_op) = operator("Boss", 9);
+    old_op.present(&bus).await.unwrap();
+    // Before the rename, Boss does something only an admin can.
+    old_op
+        .act(&bus, &room("lobby"), SignedOp::Pause)
+        .await
+        .unwrap();
+    old_op
+        .act(&bus, &room("lobby"), SignedOp::Resume)
+        .await
+        .unwrap();
+    // Alice promotes Boss in the lobby on its own account.
+    alice
+        .op(
+            &bus,
+            "lobby",
+            40,
+            SignedOp::Promote {
+                target: "Boss".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let back = restart(&bus).await;
+    let (_k2, new_op) = operator("Chief", 8);
+    new_op.present(&back).await.unwrap();
+    // The retired key: an admin where it was promoted, a plain member elsewhere.
+    assert_eq!(
+        role_of(&back, "alice", "lobby", "Boss").await,
+        Some(Role::Admin)
+    );
+    assert_eq!(
+        role_of(&back, "alice", "vault", "Boss").await,
+        Some(Role::Participant)
+    );
+    let err = old_op
+        .act(&back, &room("vault"), SignedOp::Pause)
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "not_an_admin");
+    // Demoted, the promotion is gone and nothing else stands behind it.
+    alice
+        .op(
+            &back,
+            "lobby",
+            41,
+            SignedOp::Demote {
+                target: "Boss".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let after = restart(&restart(&back).await).await;
+    assert_eq!(
+        role_of(&after, "alice", "lobby", "Boss").await,
+        Some(Role::Participant)
+    );
+}
+
+/// The three ways the owner changes the operator: a new seed with a new name,
+/// the same seed under a new name (each leaves the old name a plain member
+/// and the new pair in charge), and a new seed under the old name, which the
+/// daemon refuses because the old key is pinned and bound to that name.
+#[tokio::test]
+async fn test_the_owners_rotation_procedures() {
+    let (_d, bus) = common::fresh_bus("god-rotation");
+    lobbies(&bus).await;
+    let (_k, old_op) = operator("Boss", 9);
+    old_op.present(&bus).await.unwrap();
+
+    // Same seed, new name.
+    let same_key = restart(&bus).await;
+    let (_k2, renamed) = operator("Chief", 9);
+    renamed.present(&same_key).await.unwrap();
+    assert_eq!(
+        role_of(&same_key, "alice", "lobby", "Chief").await,
+        Some(Role::Operator)
+    );
+    assert_eq!(
+        role_of(&same_key, "alice", "lobby", "Boss").await,
+        Some(Role::Participant)
+    );
+
+    // New seed, same name: refused, and nobody gains authority from it.
+    let (_k3, rekeyed) = operator("Boss", 8);
+    let err = rekeyed.present(&bus).await.unwrap_err();
+    assert_eq!(code(err), "key_conflict");
+    assert_eq!(
+        role_of(&bus, "alice", "lobby", "Boss").await,
+        Some(Role::Operator),
+        "the old pair is still the operator of the running daemon until it restarts"
+    );
 }

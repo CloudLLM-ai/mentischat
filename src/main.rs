@@ -412,7 +412,7 @@ async fn run_daemon() -> ExitCode {
     };
     if let Err(e) = bus.check_operator_name(&operator_name, operator_handle.public_key()) {
         eprintln!(
-            "mentischat: could not claim the operator's name {operator_name} ({e}); another key holds it. Choose another with MENTISCHAT_OPERATOR, or free the name. The database was not touched."
+            "mentischat: could not claim the operator's name {operator_name} ({e}); another key holds it. To change the operator's key, run with a new name (MENTISCHAT_OPERATOR) and the new operator.key: the old name stays a plain member everywhere. The database was not touched."
         );
         return ExitCode::from(2);
     }
@@ -495,7 +495,7 @@ async fn run_daemon() -> ExitCode {
     // daemon does.
     if let Err(e) = operator_handle.present(&bus).await {
         eprintln!(
-            "mentischat: could not claim the operator's name {operator} ({e}); another key holds it. Choose another with MENTISCHAT_OPERATOR, or free the name."
+            "mentischat: could not claim the operator's name {operator} ({e}); another key holds it. To change the operator's key, run with a new name (MENTISCHAT_OPERATOR) and the new operator.key: the old name stays a plain member everywhere."
         );
         return ExitCode::from(2);
     }

@@ -185,6 +185,13 @@ pub(super) struct SignedState {
     /// the operator is now). Its protections apply only while this pair is
     /// pinned in the room and the room is not [`secure`](Self::secure).
     pub(super) operator: Option<OperatorId>,
+    /// The names (folded) the operator's `adopt` seated, with the key each
+    /// adopted under. Used only while a journal replays, to give an operator
+    /// of the past the admin rights it had when it signed; a room that is
+    /// live derives the operator's rights from the current operator alone.
+    adopted: HashMap<String, PublicKey>,
+    /// True while a journal replays (see [`adopted`](Self::adopted)).
+    pub(super) replaying: bool,
 }
 
 /// The daemon's operator as the room rules know it: its folded name and the
@@ -350,6 +357,8 @@ impl SignedState {
             limits: Limits::default(),
             secure: false,
             operator: None,
+            adopted: HashMap::new(),
+            replaying: false,
         }
     }
 
@@ -377,8 +386,11 @@ impl SignedState {
     }
 
     /// Apply an `adopt` by the operator `name` (folded) under `key`: seat it
-    /// (net of an invitation it held, which is spent), make it admin and lift
-    /// every ban on its name or key. A pause, a ban and a missing invitation
+    /// (net of an invitation it held, which is spent) and lift every ban on
+    /// its name or key. It does not store an admin role: the operator is an
+    /// administrator because it is the daemon's current operator (see
+    /// [`is_admin`](Self::is_admin)), so a retired or renamed operator is a
+    /// plain member and stays one. A pause, a ban and a missing invitation
     /// do not keep it out. The one rule for the live daemon and for a replay;
     /// the caller has checked that `key` is an operator key and the signature.
     pub(super) fn adopt(&mut self, name: &str, key: PublicKey) -> Result<(), AdoptFault> {
@@ -401,8 +413,23 @@ impl SignedState {
             self.welcomes.remove(name);
             self.seat(name, key);
         }
-        self.admins.insert(name.to_string());
+        self.adopted.insert(name.to_string(), key);
         Ok(())
+    }
+
+    /// Whether `name` (folded) holds an administrator's rights as the
+    /// operator, not by being made admin: the current operator, pinned in a
+    /// room that is not secure; and while a journal replays, a member an
+    /// `adopt` seated under the key it adopted with, so what an operator did
+    /// when it was one replays as it was accepted.
+    fn operator_admin(&self, name: &str) -> bool {
+        if self.replaying {
+            self.adopted
+                .get(name)
+                .is_some_and(|k| self.pins.get(name) == Some(k))
+        } else {
+            self.is_live_operator(name)
+        }
     }
 
     /// Pin `key` for the member `name` (folded), seated after everyone else.
@@ -417,6 +444,7 @@ impl SignedState {
         self.pins.remove(name);
         self.seats.remove(name);
         self.admins.remove(name);
+        self.adopted.remove(name);
     }
 
     /// Whether the member `name` (folded) is an admin: one made admin, or,
@@ -424,6 +452,9 @@ impl SignedState {
     pub(super) fn is_admin(&self, name: &str) -> bool {
         if !self.pins.contains_key(name) {
             return false;
+        }
+        if self.operator_admin(name) {
+            return true;
         }
         if self.admins.iter().any(|a| self.pins.contains_key(a)) {
             return self.admins.contains(name);
@@ -1865,7 +1896,7 @@ impl State {
         }
         match signed.pins.get(&op.name) {
             Some(pinned) if *pinned != op.key => return Some(Unseated::KeyConflict),
-            Some(_) if signed.admins.contains(&op.name) && st.members.contains_key(&op.name) => {
+            Some(_) if signed.is_live_operator(&op.name) && st.members.contains_key(&op.name) => {
                 return None
             }
             Some(_) => {}

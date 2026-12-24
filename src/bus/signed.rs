@@ -1940,6 +1940,12 @@ impl State {
         let name = Key::fold(&agent.name);
         let info = {
             let mut st = found.inner.lock();
+            // A room deleted between the lookup and this lock is gone: the
+            // operator is not seated in it and its reverse index keeps no
+            // reference to it.
+            if st.retired {
+                return Err(not_a_signed_room(room));
+            }
             let held = st.members.len() + st.invited.len();
             let was_invited = st.invited.contains(name.as_str());
             let is_member = st.members.contains_key(name.as_str());

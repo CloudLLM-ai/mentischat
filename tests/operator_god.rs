@@ -1143,3 +1143,30 @@ async fn test_encryption_status_follows_the_founders_declaration_everywhere() {
         .await
         .expect("a fake Commit in a plaintext room does not pin the key");
 }
+
+/// A room an admin deleted is gone for the operator too: the keeper does not
+/// seat it, no coverage gap names it, and the operator's own room list holds
+/// nothing for it (the reverse index is reconciled by the delete). The
+/// adopt itself rejects a room retired under the lock; that window is closed
+/// by construction, and this checks the observable outcome.
+#[tokio::test]
+async fn test_a_deleted_room_is_not_adopted_and_leaves_no_reference() {
+    let (_d, bus) = common::fresh_bus("god-deleted");
+    let (alice, _bob) = lobbies(&bus).await;
+    let (_k, op) = operator("Boss", 9);
+    op.present(&bus).await.unwrap();
+    alice
+        .op(&bus, "vault", 50, SignedOp::DeleteRoom)
+        .await
+        .unwrap();
+    op.present(&bus).await.unwrap();
+    assert!(bus.operator_coverage().iter().all(|g| g.room != "vault"));
+    assert!(bus
+        .operator_rooms(&name("Boss"))
+        .iter()
+        .all(|r| r.room != "vault"));
+    assert!(bus
+        .signed_room_info(&name("alice"), &room("vault"))
+        .await
+        .is_err());
+}

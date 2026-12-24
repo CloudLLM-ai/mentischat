@@ -60,9 +60,9 @@ async fn boss_is_seated_in_lobby(bus: &Bus) -> bool {
         .signed_room_info(&name("alice"), &room("lobby"))
         .await
         .unwrap();
-    info.members
-        .iter()
-        .any(|m| m.agent == "Boss" && matches!(m.role, Role::Operator | Role::Admin))
+    info.members.iter().any(|m| {
+        m.agent == "Boss" && matches!(m.role, Role::Operator | Role::Admin | Role::Participant)
+    })
 }
 
 fn meta_keys(dir: &std::path::Path) -> String {

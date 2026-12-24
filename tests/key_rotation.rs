@@ -234,22 +234,48 @@ async fn invitations_and_bans_follow_the_new_key() {
     assert_eq!(info.banned[0].public_key, Some(dave.keys.public().to_hex()));
 }
 
-/// The key of an end-to-end encrypted room's member is in the MLS group, so it
-/// cannot be swapped under the group: leave first.
+/// The key of a member of a room its founder declared end-to-end encrypted is
+/// in the MLS group, so it cannot be swapped under the group: leave first. The
+/// declaration (the signed `create`), not a Commit-shaped message, decides.
 #[tokio::test]
 async fn a_key_in_a_secure_room_cannot_rotate() {
     let (_d, bus) = fresh_bus("rotate-secure");
-    let (alice, mut bob) = den(&bus).await;
+    let (alice, mut bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    alice.enroll(&bus).await;
+    bob.enroll(&bus).await;
     alice
-        .say(&bus, "den", 3, "mls/1 commit 0 abcd")
+        .op(
+            &bus,
+            "den",
+            1,
+            SignedOp::CreateSecure {
+                description: String::new(),
+            },
+        )
         .await
         .unwrap();
+    alice.op(&bus, "den", 2, alice.invite(&bob)).await.unwrap();
+    bob.op(&bus, "den", 1, SignedOp::Join).await.unwrap();
     let err = bob
         .rotate(&bus, Keypair::from_seed([22; 32]), 5)
         .await
         .unwrap_err();
     assert!(matches!(err, MailboxError::KeyInUse { ref room, .. } if room == "den"));
     bob.op(&bus, "den", 2, SignedOp::Leave).await.unwrap();
+    bob.rotate(&bus, Keypair::from_seed([22; 32]), 5)
+        .await
+        .unwrap();
+}
+
+/// A Commit-shaped message in a plaintext room does not pin anyone's key.
+#[tokio::test]
+async fn a_fake_commit_in_a_plain_room_does_not_block_rotation() {
+    let (_d, bus) = fresh_bus("rotate-fake-commit");
+    let (alice, mut bob) = den(&bus).await;
+    alice
+        .say(&bus, "den", 3, "mls/1 commit 0 abcd")
+        .await
+        .unwrap();
     bob.rotate(&bus, Keypair::from_seed([22; 32]), 5)
         .await
         .unwrap();

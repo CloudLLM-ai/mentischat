@@ -15,6 +15,7 @@ import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
 import { buildHud, drawMinimap, paintAvatar, paintHead, el, Blips } from './hud.js';
+import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent } from './agentmenu.js';
 
 /** Drawn pixels per CSS pixel while the CRT is on. */
 const RETRO_RATIO = 0.5;
@@ -78,6 +79,10 @@ class WorldView {
     this.spriteOf = new Map();
     this.spriteAt = [];
     this.opSprite = -1;
+    // Where each agent stood when last placed (kept after it goes, for its fade-out), and the
+    // agent action card when open: `{ key, name, view, pending, info }`.
+    this.spots = new Map();
+    this.card = null;
     this.atlasCell = new Map();
     this.focus = -1;
     this.hover = null;
@@ -347,6 +352,7 @@ class WorldView {
     if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z));
     this.spriteAt = list;
     this.spriteOf = new Map(list.map((sp, i) => [sp.key, i]));
+    for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
     this.opSprite = operator ? list.length - 1 : -1;
     if (this.atlasDirty) { s.setAtlas(this.atlas, ATLAS_COLUMNS, this.atlas.height / 7); this.atlasDirty = false; }
     s.setSprites(list);
@@ -377,6 +383,7 @@ class WorldView {
   // ── Rooms: entering and leaving ──────────────────────────────────────────
 
   enterRoom(key) {
+    this.closeCard();
     const room = this.world.rooms.get(key);
     if (!room) { this.toast(`#${key} is gone.`, false); return; }
     if (room.secure) {
@@ -444,6 +451,8 @@ class WorldView {
     const key = this.hall;
     this.mode = 'island';
     this.hall = null;
+    this.closeCard();
+    this.spots.clear();
     this.closeDialog();
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
@@ -484,6 +493,7 @@ class WorldView {
     for (const e of fx) {
       if (e.type === 'bubble') { this.noticeBroadcast(e); this.onBubble(e); continue; }
       if (e.type === 'complete') { if (this.mode === 'hall' && e.room === this.hall) this.onComplete(e); continue; }
+      if (e.type === 'gone' || (e.type === 'leave' && this.mode === 'hall' && e.room === this.hall)) { this.fadeOut(e.agent, now, quick); continue; }
       if (this.mode !== 'island') continue;
       if (e.type === 'spark') {
         const i = this.plotIndex.get(e.room);
@@ -505,6 +515,17 @@ class WorldView {
         this.crier(e.body);
       }
     }
+  }
+
+  /** An agent left the hall or the roster: a puff where it stood, and its card closes. */
+  fadeOut(name, now, quick) {
+    const key = lower(name);
+    const at = this.spots.get(key);
+    if (this.card?.key === key && this.card.view !== 'busy') this.closeCard();
+    if (!at) return;
+    const color = linear(avatarFor(name, false).rgb);
+    this.scene.addFx({ from: [at[0], 0.05, at[2]], to: [at[0], 0.05, at[2]], start: now, duration: quick ? 0.3 : 1.1, kind: 2, size: 1.3, color });
+    this.scene.addFx({ from: [at[0], at[1] + 1.2, at[2]], to: [at[0], at[1] + 3.4, at[2]], start: now, duration: quick ? 0.3 : 1.2, kind: 0, arc: 0, size: 0.55, color });
   }
 
   /**
@@ -825,7 +846,7 @@ class WorldView {
 
   showTip(hit, p) {
     const tip = this.dom.tip;
-    if (!hit) { tip.hidden = true; this.dom.canvas.style.cursor = ''; return; }
+    if (!hit || this.card) { tip.hidden = true; this.dom.canvas.style.cursor = hit ? 'pointer' : ''; return; }
     this.dom.canvas.style.cursor = 'pointer';
     tip.replaceChildren();
     if (hit.building != null && this.mode === 'island') {
@@ -878,7 +899,12 @@ class WorldView {
       drag = null;
       if (!click) return;
       const r = canvas.getBoundingClientRect();
-      const hit = await this.scene.pick(e.clientX - r.left, e.clientY - r.top);
+      // A hover pick may be under way: wait a frame and try again rather than lose the click.
+      let hit;
+      for (let tries = 0; tries < 6 && hit === undefined && !this.stop.signal.aborted; tries++) {
+        hit = await this.scene.pick(e.clientX - r.left, e.clientY - r.top);
+        if (hit === undefined) await new Promise(res => requestAnimationFrame(res));
+      }
       this.clicked(hit);
     });
     on(canvas, 'wheel', e => {
@@ -906,13 +932,7 @@ class WorldView {
       if (p) { this.focus = hit.building; this.enterRoom(p.key); }
     } else if (hit.agent != null) {
       const sp = this.spriteAt[hit.agent];
-      if (!sp) return;
-      if (this.mode === 'island' && hit.agent !== this.opSprite) this.setFollow(sp.key);
-      else if (this.mode === 'hall') {
-        const log = this.world.rooms.get(this.hall)?.log ?? [];
-        const last = [...log].reverse().find(m => lower(m.from) === sp.key);
-        if (last) this.openDialog(last.id);
-      }
+      if (sp) this.openCard(sp.key);
     }
   }
 
@@ -932,8 +952,10 @@ class WorldView {
     const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement;
     if (typing) {
       if (e.key === 'Escape' && t === this.dom.sayInput) { e.preventDefault(); this.closeSay(); }
+      if (e.key === 'Escape' && this.card && this.dom.card.contains(t)) { e.preventDefault(); this.cardBack(); }
       return;
     }
+    if (this.card) { this.cardKey(e); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const dialogOpen = !this.dom.dialog.hidden;
@@ -957,7 +979,9 @@ class WorldView {
         return;
       case 'Enter':
         e.preventDefault();
-        this.openSay();
+        // Following an agent, Enter opens its card; otherwise the Operator speaks.
+        if (this.followed && this.world.agents.has(this.followed)) this.openCard(this.followed);
+        else this.openSay();
         return;
       case 'Tab':
         if (this.mode === 'hall') { e.preventDefault(); this.toggleDialog(); }
@@ -1084,6 +1108,157 @@ class WorldView {
     const n = this.log().length;
     this.dom.scrubRange.max = String(Math.max(0, n - 1));
     if (this.scrubAt === null) { this.dom.scrubRange.value = String(Math.max(0, n - 1)); this.dom.scrubWhen.textContent = 'live'; }
+  }
+
+  // ── The agent action card ────────────────────────────────────────────────
+
+  /** The open hall as the menu model wants it, or null on the island. */
+  cardRoom() {
+    return this.mode === 'hall' ? this.world.rooms.get(this.hall) ?? null : null;
+  }
+
+  /** Open the action card of agent `key`: its avatar, what it runs, and what the Operator may do. */
+  openCard(key) {
+    const a = this.world.agents.get(key);
+    if (!a) return;
+    this.closeSay();
+    this.dom.tip.hidden = true;
+    this.card = { key, name: a.name, view: 'menu', pending: null, info: null };
+    this.dom.card.hidden = false;
+    this.drawCard();
+    this.agentInfo(a.name).then(info => {
+      if (this.card?.key !== key || !info) return;
+      this.card.info = info;
+      this.drawCard(true);
+    });
+  }
+
+  closeCard() {
+    if (!this.card) return;
+    this.card = null;
+    this.dom.card.hidden = true;
+    this.dom.root.focus({ preventScroll: true });
+  }
+
+  /** Esc in the card: from a confirmation or a whisper back to the menu, from the menu out. */
+  cardBack() {
+    if (!this.card) return;
+    if (this.card.view === 'menu') { this.closeCard(); return; }
+    if (this.card.view === 'busy') return;
+    this.card.view = 'menu';
+    this.card.pending = null;
+    this.drawCard();
+  }
+
+  /** Keys while the card is open: arrows move between its buttons, Esc goes back. */
+  cardKey(e) {
+    const k = e.key;
+    if (k === 'Escape') { e.preventDefault(); this.cardBack(); return; }
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(k)) return;
+    e.preventDefault();
+    const items = [...this.dom.cardBody.querySelectorAll('button:not([disabled])')];
+    if (!items.length) return;
+    const at = items.indexOf(document.activeElement);
+    const next = k === 'Home' ? 0 : k === 'End' ? items.length - 1
+      : (at < 0 ? 0 : (at + (k === 'ArrowDown' || k === 'ArrowRight' ? 1 : -1) + items.length) % items.length);
+    items[next].focus();
+  }
+
+  /** What the overview says of `name` (fingerprint, harness, model, waiting mail): one read
+   * every few seconds at most, shared by every card. */
+  async agentInfo(name) {
+    const now = performance.now();
+    if (!this.overview || now - this.overview.at > 4000) {
+      try {
+        this.overview = { at: now, body: await this.api('/overview') };
+      } catch {
+        return null;
+      }
+    }
+    return (this.overview.body?.agents || []).find(x => lower(x.name) === lower(name)) ?? null;
+  }
+
+  drawCard(keepFocus = false) {
+    const c = this.card, d = this.dom;
+    if (!c) return;
+    const a = this.world.agents.get(c.key) ?? { name: c.name };
+    const operator = !!a.operator || lower(c.name) === lower(this.world.operator);
+    const room = this.cardRoom();
+    const about = describeAgent(c.info, { ...a, operator });
+    paintAvatar(d.cardPortrait, c.name, operator, 56);
+    d.cardName.textContent = c.name + (operator ? ' (the Operator: you)' : '');
+    d.cardRuns.textContent = about.runs;
+    d.cardStatus.textContent = [about.status, about.waiting].filter(Boolean).join(' · ');
+    d.cardKey.textContent = `key ${about.key}`;
+    const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
+    const body = [];
+    const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });
+    if (c.view === 'menu') {
+      const list = agentActions({ name: c.name, operator }, { operator: this.world.operator, room });
+      const menu = el('div', { class: 'w3d-card-menu', role: 'menu', 'aria-label': `Actions on ${c.name}` },
+        ...list.map(x => {
+          const b = btn(x.label + (x.confirm ? '…' : ''), x.id, () => this.cardAction(x.id), x.confirm ? 'w3d-danger' : '');
+          b.setAttribute('role', 'menuitem');
+          return b;
+        }),
+        btn('Close', 'close', () => this.closeCard()));
+      body.push(menu);
+    } else if (c.view === 'confirm') {
+      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size }, room);
+      body.push(el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
+        el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
+    } else if (c.view === 'whisper') {
+      const input = el('input', { class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', 'aria-label': `Whisper to ${c.name}`, placeholder: `A signed direct message to ${c.name}` });
+      const form = el('form', { class: 'w3d-card-whisper' }, el('label', { class: 'w3d-say-label', text: `Whisper to ${c.name}` }), input,
+        el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), el('button', { type: 'submit', class: 'w3d-btn w3d-card-item', text: 'Send', 'data-action': 'send' })));
+      form.addEventListener('submit', ev => { ev.preventDefault(); this.runAction('whisper', input.value); });
+      body.push(form);
+    } else {
+      body.push(el('p', { class: 'w3d-card-p', text: 'Working…' }));
+    }
+    d.cardBody.replaceChildren(...body);
+    const want = (focused && d.cardBody.querySelector(`[data-action="${focused}"]`))
+      || d.cardBody.querySelector(c.view === 'whisper' ? 'input' : c.view === 'confirm' ? '[data-action="cancel"]' : 'button');
+    want?.focus({ preventScroll: true });
+  }
+
+  /** A menu entry: local ones act at once, a destructive one asks first, the rest are sent. */
+  cardAction(id) {
+    const c = this.card;
+    if (!c) return;
+    if (id === 'follow') { const key = c.key; this.closeCard(); this.setFollow(key); return; }
+    if (id === 'last') {
+      const log = this.world.rooms.get(this.hall)?.log ?? [];
+      const last = [...log].reverse().find(m => lower(m.from) === c.key);
+      this.closeCard();
+      if (last) this.openDialog(last.id); else this.toast(`${c.name} has said nothing here yet.`);
+      return;
+    }
+    if (id === 'whisper') { c.view = 'whisper'; this.drawCard(); return; }
+    if (confirmCopy(id, { name: c.name })) { c.view = 'confirm'; c.pending = id; this.drawCard(); return; }
+    this.runAction(id);
+  }
+
+  /** Send action `id` (with the whisper's `text`) through the dashboard's own routes. */
+  async runAction(id, text = '') {
+    const c = this.card;
+    if (!c) return;
+    const room = this.cardRoom();
+    const a = this.world.agents.get(c.key);
+    const req = actionRequest(id, { name: c.name, operator: !!a?.operator }, room, text, this.world.operator);
+    if (!req) { if (id === 'whisper') this.toast('Type something to whisper.', false); return; }
+    c.view = 'busy';
+    this.drawCard();
+    try {
+      const reply = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
+      this.overview = null;
+      this.toast(resultText(id, c.name, room, reply));
+      this.announce(resultText(id, c.name, room, reply));
+      if (this.card === c) this.closeCard();
+    } catch (err) {
+      this.toast(failureText(id, c.name, err), false);
+      if (this.card === c) { c.view = 'menu'; c.pending = null; this.drawCard(); }
+    }
   }
 
   // ── Speaking ─────────────────────────────────────────────────────────────

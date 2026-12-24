@@ -105,19 +105,30 @@ export function buildHud(root, handlers) {
         ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'],
         ['Arrows, WASD', 'walk the Operator (the crowned figure); walk into a door to enter'],
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
-        ['Click', 'a building: enter it; an agent: follow it; a bubble: open the conversation'],
-        ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island)'],
+        ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
+        ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['Tab', 'open the conversation window in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['Esc', 'close, then back to the island'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
     button('Close', 'Close the help card', () => handlers.help(false)));
 
+  // The agent action card: who it is, then what the Operator may do (view.js fills the body).
+  d.cardPortrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
+  d.cardName = el('h2', { class: 'w3d-card-name' });
+  d.cardRuns = el('div', { class: 'w3d-card-line' });
+  d.cardStatus = el('div', { class: 'w3d-card-line' });
+  d.cardKey = el('div', { class: 'w3d-card-line w3d-card-key' });
+  d.cardBody = el('div', { class: 'w3d-card-body' });
+  d.card = el('section', { class: 'w3d-card', hidden: true, role: 'dialog', 'aria-label': 'Agent', 'aria-modal': 'false' },
+    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardRuns, d.cardStatus, d.cardKey)),
+    d.cardBody);
+
   d.toast = el('div', { class: 'w3d-toast', role: 'status', 'aria-live': 'polite' });
   d.live = el('div', { class: 'w3d-sr', 'aria-live': 'polite' });
   d.status = el('div', { class: 'w3d-status', hidden: true });
 
-  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.scrub, d.dialog, d.say, d.help, d.status, d.toast);
+  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.scrub, d.dialog, d.say, d.card, d.help, d.status, d.toast);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);
   root.append(d.root);
   return d;

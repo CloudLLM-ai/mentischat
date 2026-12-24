@@ -115,6 +115,28 @@
 .w3d-help p { font-size: 13px; color: var(--w-text-2); }
 .w3d-status { position: absolute; inset: 0; z-index: 7; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 20px; text-align: center; background: rgba(2, 4, 12, 0.85); }
 .w3d-status a { color: var(--w-brand); }
+/* The agent action card: an RPG menu on the right (the bottom on a phone). */
+.w3d-card {
+  position: absolute; right: 12px; top: 12px; z-index: 6; width: min(330px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto;
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; background: var(--w-window);
+  box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px;
+}
+.w3d-card[hidden] { display: none; }
+.w3d-card-head { display: flex; gap: 12px; align-items: flex-start; }
+.w3d-card-who { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.w3d-card-name { margin: 0; font-family: var(--w-px); font-size: 12px; color: var(--w-gold); overflow-wrap: anywhere; }
+.w3d-card-line { font-size: 12px; color: var(--w-text-2); overflow-wrap: anywhere; }
+.w3d-card-key { font-family: var(--w-px-sm); font-size: 10px; }
+.w3d-card-menu { display: flex; flex-direction: column; gap: 4px; }
+.w3d-card-item { width: 100%; text-align: left; }
+.w3d-card-item:focus { outline: 2px solid var(--w-gold); outline-offset: 1px; }
+.w3d-card-item:focus::before { content: "▶ "; color: var(--w-gold); }
+.w3d-danger { color: #ffb0b8; }
+.w3d-card-row { display: flex; gap: 8px; justify-content: flex-end; }
+.w3d-card-row .w3d-card-item { width: auto; }
+.w3d-card-q { margin: 0; font-family: var(--w-px); font-size: 12px; color: #ffb0b8; line-height: 1.5; }
+.w3d-card-p { margin: 0; font-size: 13px; line-height: 1.4; }
+.w3d-card-whisper { display: flex; flex-direction: column; gap: 6px; }
 .w3d-toast {
   position: absolute; left: 50%; top: 52px; transform: translateX(-50%); z-index: 8; max-width: min(560px, calc(100% - 24px));
   padding: 8px 12px; font-size: 13px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; opacity: 0; transition: opacity 0.2s; pointer-events: none;
@@ -134,4 +156,7 @@ html[data-motion="off"] .w3d-toast { transition: none; }
   .w3d-dialog, .w3d-say { left: 6px; right: 6px; bottom: 6px; padding: 10px; gap: 8px; }
   .w3d-d-text { font-size: 14px; max-height: 6em; }
   .w3d-bubble { max-width: 200px; font-size: 12px; }
+  .w3d-card { left: 6px; right: 6px; top: auto; bottom: 6px; width: auto; max-height: 62%; gap: 8px; padding: 10px; }
+  .w3d-card-menu { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .w3d-card-item { font-size: 10px; padding: 6px 6px; }
 }

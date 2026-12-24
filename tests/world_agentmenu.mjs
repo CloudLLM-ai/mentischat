@@ -1,0 +1,105 @@
+// Run with node --test tests/world_agentmenu.mjs. The World view's agent action card: which
+// actions it offers for which agent and where, the Operator's own sprite, what a destructive
+// action says before it runs, the request each action sends and what the toast says after.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent,
+} from '../src/dashboard_static/world/agentmenu.js';
+
+const lobby = { name: 'Lobby', key: 'lobby', members: ['Vega', 'Rigel', 'Operator'], admins: ['Vega', 'Operator'], secure: false };
+const vault = { name: 'vault', key: 'vault', members: ['Vega', 'Rigel'], admins: ['Vega'], secure: true };
+const ids = list => list.map(a => a.id);
+
+test('in a room: whisper, kick, ban, promote or demote, follow, then the agent-wide actions', () => {
+  assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: lobby })),
+    ['whisper', 'kick', 'ban', 'promote', 'last', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
+  // An admin is demoted, never promoted; case does not matter.
+  const vega = ids(agentActions({ name: 'VEGA' }, { operator: 'operator', room: lobby }));
+  assert.ok(vega.includes('demote') && !vega.includes('promote'));
+});
+
+test('on the island: no room actions, only whisper, follow and the agent-wide ones', () => {
+  assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: null })),
+    ['whisper', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
+});
+
+test('a sealed vault (end-to-end encrypted) has no moderation by the operator', () => {
+  const list = ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: vault }));
+  for (const id of ['kick', 'ban', 'promote', 'demote', 'last']) assert.ok(!list.includes(id), id);
+  assert.ok(list.includes('whisper') && list.includes('deregister'));
+});
+
+test('a room member that is not in this room gets no room actions', () => {
+  const list = ids(agentActions({ name: 'Mira' }, { operator: 'Operator', room: lobby }));
+  assert.ok(!list.includes('kick') && !list.includes('ban'));
+});
+
+test('the Operator\'s own sprite only offers Follow (the card itself is the info)', () => {
+  assert.deepEqual(ids(agentActions({ name: 'Operator', operator: true }, { operator: 'Operator', room: lobby })), ['follow']);
+  assert.deepEqual(ids(agentActions({ name: 'operator' }, { operator: 'Operator', room: null })), ['follow'], 'by name, any case');
+});
+
+test('destructive actions ask first, in the card, naming the agent and what cannot be undone', () => {
+  const list = agentActions({ name: 'Rigel' }, { operator: 'Operator', room: lobby });
+  const confirmed = list.filter(a => a.confirm).map(a => a.id);
+  assert.deepEqual(confirmed, ['kick', 'ban', 'kick-all', 'deregister', 'delete']);
+  const dereg = confirmCopy('deregister', { name: 'Rigel', queued: 12 }, lobby);
+  assert.equal(dereg.title, 'Deregister Rigel?');
+  assert.ok(dereg.body.join(' ').includes('Its 12 waiting messages are discarded.'));
+  assert.ok(dereg.body.join(' ').includes('cannot be undone'));
+  assert.equal(dereg.button, 'Deregister');
+  assert.ok(confirmCopy('deregister', { name: 'Rigel', queued: 1 }).body.join(' ').includes('Its 1 waiting message is discarded.'));
+  assert.ok(confirmCopy('deregister', { name: 'Rigel' }).body.join(' ').includes('Its waiting messages are discarded.'), 'count not known yet');
+  const del = confirmCopy('delete', { name: 'Rigel', queued: 0 });
+  assert.equal(del.title, 'Delete Rigel and free its name?');
+  assert.ok(del.body.join(' ').includes('anyone may take the name Rigel'));
+  assert.equal(confirmCopy('kick', { name: 'Rigel' }, lobby).title, 'Kick Rigel from #Lobby?');
+  assert.equal(confirmCopy('ban', { name: 'Rigel' }, lobby).title, 'Ban Rigel from #Lobby?');
+  assert.ok(confirmCopy('kick-all', { name: 'Rigel', rooms: 3 }).body[0].includes('3 rooms'));
+  assert.equal(confirmCopy('whisper', { name: 'Rigel' }), null, 'not destructive');
+});
+
+test('each action builds the request of the existing dashboard routes', () => {
+  assert.deepEqual(actionRequest('whisper', { name: 'Rigel' }, null, '  hello  '), { path: '/direct', body: { to: 'Rigel', text: 'hello' } });
+  assert.equal(actionRequest('whisper', { name: 'Rigel' }, null, '   '), null, 'nothing to say');
+  assert.deepEqual(actionRequest('kick', { name: 'Rigel' }, lobby), { path: '/rooms/Lobby/kick', body: { agent: 'Rigel' } });
+  assert.deepEqual(actionRequest('ban', { name: 'Rigel' }, lobby), { path: '/rooms/Lobby/ban', body: { agent: 'Rigel' } });
+  assert.deepEqual(actionRequest('promote', { name: 'Rigel' }, lobby), { path: '/rooms/Lobby/promote', body: { agent: 'Rigel' } });
+  assert.deepEqual(actionRequest('demote', { name: 'Vega' }, lobby), { path: '/rooms/Lobby/demote', body: { agent: 'Vega' } });
+  assert.equal(actionRequest('kick', { name: 'Rigel' }, null), null, 'a room action needs a room');
+  for (const a of ['disconnect', 'kick-all', 'deregister', 'delete']) {
+    assert.deepEqual(actionRequest(a, { name: 'grok-Iota' }, lobby), { path: `/agents/grok-Iota/${a}`, body: {} });
+  }
+  assert.deepEqual(actionRequest('kick', { name: 'a b' }, { name: 'x/y' }), { path: '/rooms/x%2Fy/kick', body: { agent: 'a b' } }, 'escaped');
+  assert.equal(actionRequest('deregister', { name: 'Operator', operator: true }, null, '', 'Operator'), null, 'never the Operator');
+  assert.equal(actionRequest('follow', { name: 'Rigel' }, lobby), null, 'local');
+});
+
+test('the toast says what happened, and why not when it failed', () => {
+  assert.equal(resultText('kick', 'Rigel', lobby, {}), 'Rigel was kicked from #Lobby.');
+  assert.equal(resultText('kick-all', 'Rigel', null, { kicked: ['a', 'b'], skipped: [{ room: 'c', reason: 'secure_room' }] }),
+    'Rigel was kicked from 2 rooms; 1 skipped.');
+  assert.equal(resultText('kick-all', 'Rigel', null, { kicked: ['a'], skipped: [] }), 'Rigel was kicked from 1 room.');
+  assert.equal(resultText('disconnect', 'Rigel', null, { streams: 2 }), 'Rigel was disconnected: 2 streams closed.');
+  assert.equal(resultText('deregister', 'Rigel', null, {}), 'Rigel was deregistered.');
+  assert.equal(resultText('delete', 'Rigel', null, {}), 'Rigel was deleted; the name is free.');
+  assert.equal(resultText('whisper', 'Rigel', null, {}), 'Whispered to Rigel.');
+  assert.equal(resultText('promote', 'Rigel', lobby, {}), 'Rigel is now an admin of #Lobby.');
+  assert.equal(failureText('ban', 'Rigel', { message: 'not an admin' }), 'Could not ban Rigel: not an admin');
+  assert.equal(failureText('kick-all', 'Rigel', { code: 'unknown_agent' }), 'Could not kick Rigel from all rooms: unknown_agent');
+});
+
+test('the card describes the agent from what the overview knows', () => {
+  const d = describeAgent({ name: 'Rigel', harnessName: 'codex', harnessVersion: '0.9', modelName: 'gpt-6', modelVersion: '1', provider: 'openai',
+    presence: { listening: true }, fingerprint: 'ab:cd', queued: 3 }, { listening: false });
+  assert.equal(d.runs, 'codex 0.9 · gpt-6 1 · openai');
+  assert.equal(d.status, 'listening');
+  assert.equal(d.key, 'ab:cd');
+  assert.equal(d.waiting, '3 waiting messages');
+  const bare = describeAgent(null, { name: 'Vega', listening: false, shared: true });
+  assert.equal(bare.runs, 'harness and model not given');
+  assert.equal(bare.status, 'away (asleep) · name shared by two sessions');
+  assert.equal(bare.key, 'no key on file');
+});

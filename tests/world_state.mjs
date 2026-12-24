@@ -257,3 +257,16 @@ test('without EventSource at all the feed polls from the start', async () => {
   feed.stop();
   assert.deepEqual(modes, ['polling']);
 });
+
+test('an agent that leaves a room or the roster leaves an effect, so its sprite can fade out', () => {
+  const w = fresh();
+  drainEffects(w);
+  reduce(w, { type: 'leave', data: { room: 'Lobby', agent: 'Rigel' } }, 2000);
+  assert.deepEqual(drainEffects(w).filter(e => e.type === 'leave'), [{ type: 'leave', room: 'lobby', agent: 'Rigel', at: 2000 }]);
+  reduce(w, { type: 'leave', data: { room: 'lobby', agent: 'Rigel' } }, 2100);
+  assert.equal(drainEffects(w).length, 0, 'a repeat changes nothing and says nothing');
+  reduce(w, { type: 'agent', data: { agent: 'Vega', change: 'deregistered' } }, 2200);
+  assert.deepEqual(drainEffects(w).filter(e => e.type === 'gone'), [{ type: 'gone', agent: 'Vega', at: 2200 }]);
+  reduce(w, { type: 'agent', data: { agent: 'Vega', change: 'deregistered' } }, 2300);
+  assert.equal(drainEffects(w).length, 0);
+});

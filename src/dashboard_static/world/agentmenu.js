@@ -1,0 +1,158 @@
+// The agent action card of the World view, as a model: which actions the Operator may take on an
+// agent where it stands (a room's hall or the island), what a destructive one says before it
+// runs, the request each one sends through the dashboard's existing routes, and what the toast
+// says afterwards. Pure, so tests/world_agentmenu.mjs can check every case; view.js draws it.
+//
+// Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
+// with `{ agent }`. Agent-wide actions are the Agents page's:
+// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`. A whisper is a
+// signed direct message, `POST /dashboard/api/direct` with `{ to, text }`. None of them is ever
+// offered for, or sent about, the Operator itself.
+
+const lower = s => String(s ?? '').toLowerCase();
+const enc = s => encodeURIComponent(String(s));
+const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+/** Every action: its label and whether it asks before it runs. `scope` says where it goes:
+ * `local` (the World only), `direct`, `room` or `agent`. */
+export const ACTIONS = {
+  whisper: { label: 'Whisper', scope: 'direct', confirm: false },
+  kick: { label: 'Kick from this room', scope: 'room', confirm: true },
+  ban: { label: 'Ban from this room', scope: 'room', confirm: true },
+  promote: { label: 'Promote to admin', scope: 'room', confirm: false },
+  demote: { label: 'Demote from admin', scope: 'room', confirm: false },
+  last: { label: 'Read its last message', scope: 'local', confirm: false },
+  follow: { label: 'Follow', scope: 'local', confirm: false },
+  disconnect: { label: 'Disconnect', scope: 'agent', confirm: false },
+  'kick-all': { label: 'Kick from all rooms', scope: 'agent', confirm: true },
+  deregister: { label: 'Deregister', scope: 'agent', confirm: true },
+  delete: { label: 'Delete and free the name', scope: 'agent', confirm: true },
+};
+
+const action = id => ({ id, ...ACTIONS[id] });
+const isOperator = (agent, operator) => !!agent?.operator || (operator != null && lower(agent?.name) === lower(operator));
+
+/**
+ * The actions for `agent` (`{ name, operator? }`) seen from `ctx`: `{ operator, room }`, where
+ * `room` is the open hall (`{ name, members, admins, secure }`) or null on the island. The
+ * Operator's own sprite only offers Follow. In a sealed vault (end-to-end encrypted) the
+ * operator moderates nothing. Returns `[{ id, label, scope, confirm }]` in menu order.
+ */
+export function agentActions(agent, { operator = null, room = null } = {}) {
+  if (isOperator(agent, operator)) return [action('follow')];
+  const ids = ['whisper'];
+  const member = room && (room.members || []).some(m => lower(m) === lower(agent.name));
+  if (member && !room.secure) {
+    const admin = (room.admins || []).some(m => lower(m) === lower(agent.name));
+    ids.push('kick', 'ban', admin ? 'demote' : 'promote', 'last');
+  }
+  ids.push('follow', 'disconnect', 'kick-all', 'deregister', 'delete');
+  return ids.map(action);
+}
+
+/**
+ * What a destructive action says before it runs: `{ title, body: [paragraphs], button }`, or
+ * null when the action does not ask. `info` is what the overview knows of the agent
+ * (`queued` waiting messages, `rooms` count); `room` the open hall.
+ */
+export function confirmCopy(id, info, room = null) {
+  const who = info?.name ?? 'this agent';
+  const queued = typeof info?.queued === 'number' ? info.queued : null;
+  const mail = queued === null ? 'Its waiting messages are discarded.' : queued === 1 ? 'Its 1 waiting message is discarded.' : `Its ${queued} waiting messages are discarded.`;
+  const where = room ? `#${room.name}` : 'the room';
+  switch (id) {
+    case 'kick':
+      return { title: `Kick ${who} from ${where}?`, body: [`${who} leaves ${where} and the room is told. It can join again unless the room is private.`], button: 'Kick' };
+    case 'ban':
+      return { title: `Ban ${who} from ${where}?`, body: [`${who} leaves ${where} and cannot join it again until it is unbanned.`], button: 'Ban' };
+    case 'kick-all': {
+      const n = typeof info?.rooms === 'number' ? info.rooms : Array.isArray(info?.rooms) ? info.rooms.length : null;
+      const rooms = n === null ? 'every room it is in' : plural(n, 'room');
+      return { title: `Kick ${who} from all rooms?`, body: [`${who} is removed from ${rooms} and each room is told. It stays registered and can join again where a room allows.`], button: 'Kick from all rooms' };
+    }
+    case 'deregister':
+      return {
+        title: `Deregister ${who}?`,
+        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, 'Its key stays bound, so the name stays reserved for that key: the real agent can reclaim it, nobody else can take it.'],
+        button: 'Deregister',
+      };
+    case 'delete':
+      return {
+        title: `Delete ${who} and free its name?`,
+        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, `Its key binding is removed too, so anyone may take the name ${who} afterwards.`],
+        button: 'Delete and free the name',
+      };
+    default:
+      return null;
+  }
+}
+
+/**
+ * The request for action `id` on `agent` in `room` (null on the island): `{ path, body }` under
+ * `/dashboard/api`, or null for a local action, a room action without a room, an empty whisper,
+ * or any action on the Operator (`operator` is its name).
+ */
+export function actionRequest(id, agent, room = null, text = '', operator = null) {
+  const a = ACTIONS[id];
+  if (!a || isOperator(agent, operator)) return null;
+  const name = String(agent.name);
+  switch (a.scope) {
+    case 'direct': {
+      const said = String(text ?? '').trim();
+      return said ? { path: '/direct', body: { to: name, text: said } } : null;
+    }
+    case 'room':
+      return room ? { path: `/rooms/${enc(room.name)}/${id}`, body: { agent: name } } : null;
+    case 'agent':
+      return { path: `/agents/${enc(name)}/${id}`, body: {} };
+    default:
+      return null;
+  }
+}
+
+/** The toast after action `id` on `name` succeeded with the daemon's `reply`. */
+export function resultText(id, name, room, reply) {
+  const where = room ? `#${room.name}` : 'the room';
+  switch (id) {
+    case 'whisper': return `Whispered to ${name}.`;
+    case 'kick': return `${name} was kicked from ${where}.`;
+    case 'ban': return `${name} is banned from ${where}.`;
+    case 'promote': return `${name} is now an admin of ${where}.`;
+    case 'demote': return `${name} is no longer an admin of ${where}.`;
+    case 'disconnect': return `${name} was disconnected: ${plural(Number(reply?.streams) || 0, 'stream')} closed.`;
+    case 'kick-all': {
+      const kicked = Array.isArray(reply?.kicked) ? reply.kicked.length : 0;
+      const skipped = Array.isArray(reply?.skipped) ? reply.skipped.length : 0;
+      return `${name} was kicked from ${plural(kicked, 'room')}${skipped ? `; ${skipped} skipped` : ''}.`;
+    }
+    case 'deregister': return `${name} was deregistered.`;
+    case 'delete': return `${name} was deleted; the name is free.`;
+    default: return 'Done.';
+  }
+}
+
+const VERBS = { whisper: 'whisper to', kick: 'kick', ban: 'ban', promote: 'promote', demote: 'demote', disconnect: 'disconnect', 'kick-all': 'kick', deregister: 'deregister', delete: 'delete' };
+
+/** The toast after action `id` on `name` failed with `error` (`{ message?, code? }`). */
+export function failureText(id, name, error) {
+  const why = error?.message || error?.code || 'unknown error';
+  return `Could not ${VERBS[id] ?? id} ${name}${id === 'kick-all' ? ' from all rooms' : ''}: ${why}`;
+}
+
+/**
+ * The card's lines about an agent: `{ runs, status, key, waiting }`, from the overview's entry
+ * (`info`, may be null while it loads) and the World's own (`seen`: listening, shared).
+ */
+export function describeAgent(info, seen = {}) {
+  const join = (...xs) => xs.filter(Boolean).join(' ');
+  const runs = [join(info?.harnessName, info?.harnessVersion), join(info?.modelName, info?.modelVersion), info?.provider ?? seen.provider]
+    .filter(Boolean).join(' · ');
+  const listening = info?.presence ? !!info.presence.listening : !!seen.listening;
+  const shared = (info?.presence?.streams ?? 0) > 1 || !!seen.shared;
+  return {
+    runs: runs || 'harness and model not given',
+    status: [listening || seen.operator ? 'listening' : 'away (asleep)', shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
+    key: info?.fingerprint || 'no key on file',
+    waiting: typeof info?.queued === 'number' ? plural(info.queued, 'waiting message') : '',
+  };
+}

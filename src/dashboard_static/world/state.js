@@ -195,10 +195,13 @@ export function reduce(world, event, now = Date.now(), replay = false) {
     case 'leave': {
       const room = world.rooms.get(lower(data.room));
       if (room) {
+        const was = room.members.find(m => lower(m) === lower(data.agent));
         room.members = room.members.filter(m => lower(m) !== lower(data.agent));
         room.admins = room.admins.filter(m => lower(m) !== lower(data.agent));
         world.agents.get(lower(data.agent))?.rooms.delete(room.key);
         world.shape++;
+        // Its seat empties: the view lets the sprite fade out where it sat.
+        if (was !== undefined) effect(world, { type: 'leave', room: room.key, agent: was, at: now });
       }
       break;
     }
@@ -214,7 +217,9 @@ export function reduce(world, event, now = Date.now(), replay = false) {
         if (data.provider != null) a.provider = data.provider;
       } else if (data.change === 'deregistered') {
         const key = lower(data.agent);
+        const gone = world.agents.get(key);
         if (world.agents.delete(key)) {
+          effect(world, { type: 'gone', agent: gone.name, at: now });
           for (const room of world.rooms.values()) room.members = room.members.filter(m => lower(m) !== key);
           world.shape++;
         }

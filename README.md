@@ -431,8 +431,17 @@ copy), copy the chosen `mentischat.db.pre-0.6.0[.N]` over `mentischat.db`, and
 copy the `keys.jsonl.pre-0.6.0[.N]` with the same number over `keys.jsonl`.
 Which number: each upgrade makes the next free one, so the highest is the copy
 from the latest upgrade, and the `.N` copies after a rollback are copies of
-the 0.5 database you went back to. Keep `operator.key`: 0.5 does not read it, and
-removing it would give the next 0.6 start a new operator key. Everything
+the 0.5 database you went back to. The copy pair is always a free one: a
+leftover database copy or registry copy from an earlier attempt is never
+overwritten, and the log line names the pair used. Keep `operator.key`: the
+0.5 daemon reads it too, and removing it would give the next 0.6 start a new
+operator key. **Before upgrading, back up `operator.key` and your client
+credentials** (each client's key file, and the dashboard's PIN and setup files in
+the data folder) to somewhere private, together with the database copy: they
+belong to the same moment, and a rollback that restores the database and
+registry but not the seed that signs for the operator leaves a daemon that
+refuses to start. If a seed or client key may have been seen by someone else,
+rotating it (new name, new seed) is the remedy, not a restore. Everything
 written after the upgrade is lost: rooms, mail, and key changes (a client that
 rotated its key since then holds a key the restored registry does not know, and
 must register again). `tests/upgrade_store.rs` runs these steps on a store

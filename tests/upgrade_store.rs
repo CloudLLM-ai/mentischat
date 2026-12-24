@@ -271,3 +271,27 @@ fn test_a_coordinated_rollback_does_not_apply_the_newer_wal() {
     assert_eq!(version(&db(dir.path())), 2, "0.5 reads it again");
     assert!(snapshot_payload(&db(dir.path())).contains(MAIL));
 }
+
+/// A leftover registry copy (here without its database copy) is never
+/// overwritten or removed: the upgrade reserves a free pair, so the new
+/// database copy and the new registry copy share the number `.2`, and the
+/// leftover stays as it was.
+#[test]
+fn test_a_registry_copy_alone_does_not_collide_with_the_next_pair() {
+    let dir = upgradable_with_registry();
+    let before = std::fs::read_to_string(dir.path().join(KEY_REGISTRY_FILE)).unwrap();
+    let leftover = dir.path().join("keys.jsonl.pre-0.6.0");
+    std::fs::write(&leftover, "an earlier copy, still wanted\n").unwrap();
+    let daemon = Running::start(started(dir.path(), false));
+    assert_eq!(daemon.terminate().code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&leftover).unwrap(),
+        "an earlier copy, still wanted\n"
+    );
+    assert!(dir.path().join("mentischat.db.pre-0.6.0.2").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("keys.jsonl.pre-0.6.0.2")).unwrap(),
+        before
+    );
+    assert!(!dir.path().join("mentischat.db.pre-0.6.0").exists());
+}

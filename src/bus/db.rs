@@ -1274,7 +1274,7 @@ impl Store {
         if let Some(copy) = backup_before_upgrade(path)? {
             tracing::info!(
                 backup = %copy.display(),
-                "copied the existing database before upgrading it; restore this file with the previous release to go back"
+                "copied the existing database (and its key registry, under the same number) before upgrading it; restore these with the previous release to go back"
             );
         }
         if let Some(parent) = path.parent() {
@@ -2662,15 +2662,21 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
     if found >= SCHEMA_VERSION {
         return Ok(None);
     }
-    let (attempt, target) = (1u32..)
-        .map(|n| (n, backup_name(path, n)))
-        .find(|(_, t)| !t.exists())
+    // One free pair: the database copy and the registry copy share a number,
+    // and neither name may be taken, so a leftover of either kind is never
+    // overwritten and a rollback finds matching files.
+    let registry = path.with_file_name(super::keyring::KEY_REGISTRY_FILE);
+    let (target, registry_copy) = (1u32..)
+        .map(|n| (backup_name(path, n), backup_name(&registry, n)))
+        .find(|(db, keys)| fs::symlink_metadata(db).is_err() && fs::symlink_metadata(keys).is_err())
         .expect("a free backup name exists");
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&target)?;
+    // Files this attempt created, so a failure removes those and no others.
+    let mut created = vec![target.clone()];
     let made = (|| -> Result<(), StoreError> {
         let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         source.execute("VACUUM INTO ?1", params![target.to_string_lossy()])?;
@@ -2703,12 +2709,19 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
     })();
     // The key registry goes with it, under the same number: a rollback that
     // restores the database must restore the bindings it was written with.
-    let registry = path.with_file_name(super::keyring::KEY_REGISTRY_FILE);
-    let registry_copy = backup_name(&registry, attempt);
-    let made = made.and_then(|()| copy_private(&registry, &registry_copy).map_err(StoreError::Io));
+    let made = made.and_then(|()| {
+        let wrote = copy_private(&registry, &registry_copy);
+        // Ours unless the name turned out to be taken after all.
+        let taken = matches!(&wrote, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
+        if !taken && registry_copy.exists() {
+            created.push(registry_copy.clone());
+        }
+        wrote.map_err(StoreError::Io)
+    });
     if let Err(e) = made {
-        let _ = fs::remove_file(&target);
-        let _ = fs::remove_file(&registry_copy);
+        for file in &created {
+            let _ = fs::remove_file(file);
+        }
         return Err(e);
     }
     Ok(Some(target))

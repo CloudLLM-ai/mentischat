@@ -39,6 +39,7 @@
 
 pub mod operator;
 pub mod pin;
+pub mod ui;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -596,6 +597,8 @@ pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
         .route("/login", get(login_page).post(login))
         .route("/setup", get(setup_page).post(setup))
         .route("/logout", post(logout))
+        // The theme, without the PIN: the sign-in page needs it (see `ui`).
+        .route("/assets/ui/{*path}", get(ui::serve))
         .nest("/api", api)
         .layer(middleware::from_fn(same_origin_posts))
         .layer(middleware::from_fn(security_headers))
@@ -624,7 +627,11 @@ async fn security_headers(request: Request, next: Next) -> Response {
     set(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(headers, header::X_FRAME_OPTIONS, "DENY");
     set(headers, header::REFERRER_POLICY, "same-origin");
-    set(headers, header::CACHE_CONTROL, "no-store");
+    // Pages and API answers are never stored; the theme's files say for
+    // themselves how they may be kept (see `ui`).
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        set(headers, header::CACHE_CONTROL, "no-store");
+    }
     response
 }
 

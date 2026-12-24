@@ -815,6 +815,11 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     if state.rooms.get(&key).is_some() {
         return set_aside(state, rec, "another room already holds this name");
     }
+    if state.quarantined_names.lock().contains(&key) {
+        // Never displaces nor shadows: the name belongs to a room that was
+        // set aside as unsavable, and this record is kept whole as well.
+        return set_aside(state, rec, "this name is reserved by a room set aside");
+    }
     if state.rooms.len() >= MAX_ROOMS {
         return set_aside(state, rec, "the daemon is at its room limit");
     }
@@ -920,9 +925,9 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         // journal: it is set aside whole rather than restored with seats
         // that left, or lost.
         state.release_bytes(reserved);
-        let raw = spare.and_then(|json| serde_json::from_str::<RoomRec>(&json).ok());
+        let raw = spare.and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
         return match raw {
-            Some(rec) => set_aside(state, rec, "the room's journal has no space for the records the restore must add (a seat or invitation whose holder left)"),
+            Some(rec) => keep_unsavable(state, &key, rec),
             None => skipped + 1,
         };
     }
@@ -1021,6 +1026,18 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> (Option
 /// A room's retained messages: the newest [`State::room_capacity`] of the
 /// valid ones whose id is free, oldest first, as many as the byte budget
 /// takes.
+/// A verified room whose restore-time trimming does not fit its journal: kept
+/// whole exactly like a live room that overflowed (see `Bus::quarantine_overflowed`),
+/// in the list the file snapshot carries and the store takes, and its name
+/// reserved, so nothing can start a second history under it. The original
+/// record is what is kept, not the trimmed one.
+fn keep_unsavable(state: &State, key: &str, rec: serde_json::Value) -> usize {
+    tracing::error!(room = %key, "a room's journal has no space for the records the restore must add (a seat or invitation whose holder left); it is set aside whole and its name reserved");
+    state.quarantined_names.lock().insert(key.to_string());
+    state.set_aside.lock().push(rec);
+    1
+}
+
 /// Keep a room that could not be restored, whole, for the store's
 /// quarantine (written before anything deletes it), and count it as skipped.
 fn set_aside(state: &State, rec: RoomRec, why: &str) -> usize {
@@ -1411,5 +1428,29 @@ mod tests {
         state.retire_unsavable(&room);
         let carol = state.agent("carol", "carol").unwrap();
         assert!(!carol.inner.lock().invited_to.contains("den"));
+    }
+
+    /// A locked database cannot stretch a stop past its budget: the wait for
+    /// the lock is the short shutdown one from the first attempt on, and the
+    /// stop fails (it does not hang) when the room cannot be set aside.
+    #[tokio::test]
+    async fn test_a_locked_database_does_not_stretch_a_zero_budget_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), true).await;
+        force_overflow(&bus);
+        let holder = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE)).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let err = bus
+            .close_checked(std::time::Duration::ZERO)
+            .await
+            .expect_err("the room could not be set aside");
+        assert_eq!(err.unsaved_rooms, 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
     }
 }

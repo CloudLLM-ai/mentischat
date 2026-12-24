@@ -76,7 +76,9 @@ Does **not** protect against:
 - **A malicious daemon lying about membership to confidentiality.** In phase 2
   who can decrypt is decided by the MLS group state clients hold, not by the
   daemon's roster of a room. The daemon's list only decides who may post.
-  A room whose journal overflows during a live departure (an older build's
+  The same holds for a verified room whose restore-time trimming (a seat or
+  invitation whose holder left) no longer fits a full journal: the original
+  record is kept and its name reserved. A room whose journal overflows during a live departure (an older build's
   history already at the cap) is set aside whole in the quarantine, with every
   message it accepted, and taken out of the live set at once: it admits nothing
   more (`storage_full`), and the rest of the state saves normally.

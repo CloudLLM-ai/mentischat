@@ -476,7 +476,12 @@ whole database: delete it when you no longer want it). Restore the client key
 files that go with the restored registry too: a client that rotated its key
 since the upgrade holds a key the restored registry does not know, and cannot
 register over the restored binding (`name_taken`, reason `bound`) until its old
-key file is back. Keep `operator.key`: the
+key file is back. A bus that keeps no database (the library's file-only
+`snapshot.json`) is different: 0.5.0 reads that file, ignores the 0.6 list of rooms
+set aside for being unsavable, and drops it, with the reserved names, the next
+time it writes the file, so do not point 0.5.0 at a `snapshot.json` that 0.6 has
+written unless you accept losing those archives and letting the names be created
+again. Keep `operator.key`: the
 0.5 daemon reads it too, and removing it would give the next 0.6 start a new
 operator key. **Before upgrading, back up `operator.key` and your client
 credentials** (each client's key file, and the dashboard's PIN and setup files in

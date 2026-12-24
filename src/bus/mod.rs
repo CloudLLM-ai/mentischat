@@ -2632,7 +2632,10 @@ impl Bus {
     ///
     /// [`CloseError`] when the snapshot could not be written and unread mail
     /// exists that no other durable copy holds (direct mail the journal
-    /// committed counts as held). The bus is closed either way.
+    /// committed counts as held), or when a live room that can no longer be
+    /// saved could not be set aside in the quarantine within `retry_for`
+    /// (`unsaved_rooms`; the previous durable state is then kept, whatever
+    /// mail there is). The bus is closed either way.
     pub async fn close_checked(&self, retry_for: Duration) -> Result<(), CloseError> {
         self.state.closed.store(true, Ordering::Relaxed);
         // Wait for the sends that passed their `closed` check; later ones
@@ -2644,13 +2647,18 @@ impl Bus {
         self.state.release_all_streams();
         let (mut snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
         let started = Instant::now();
+        if let Some(store) = &self.store {
+            // Before the first attempt: a locked database must not hold the
+            // stop for the default timeout.
+            store.set_busy_timeout(SAVE_RETRY_EVERY);
+        }
         // Rooms that can no longer be saved are set aside whole and taken out
         // of the live set, so the rest of the state is saved as usual. A
         // write that fails is retried within the shutdown budget; a room
         // that never gets set aside fails the stop, whatever mail there is.
         let mut stuck = unsaved_rooms;
         while !stuck.is_empty() {
-            stuck = self.set_aside_rooms(stuck);
+            stuck = self.set_aside_rooms(stuck, || started.elapsed() >= retry_for);
             if stuck.is_empty() || started.elapsed() >= retry_for {
                 break;
             }
@@ -2724,11 +2732,19 @@ impl Bus {
     /// [`quarantine_overflowed`](Self::quarantine_overflowed)); the names of
     /// those that could not be. Without a store the record goes into the
     /// file snapshot's own list, which cannot fail.
-    fn set_aside_rooms(&self, names: Vec<String>) -> Vec<String> {
+    ///
+    /// The first room is always attempted; the rest are left (and reported)
+    /// once `out_of_time` says the shutdown budget is spent, so a locked
+    /// database cannot stretch a stop by one wait per room.
+    fn set_aside_rooms(&self, names: Vec<String>, out_of_time: impl Fn() -> bool) -> Vec<String> {
         let now = self.now_ms();
+        let mut first = true;
         names
             .into_iter()
             .filter(|name| {
+                if !std::mem::take(&mut first) && out_of_time() && self.store.is_some() {
+                    return true;
+                }
                 let folded = Key::fold(name);
                 let Some(room) = self.state.rooms.get(folded.as_str()) else {
                     return false;
@@ -2755,8 +2771,9 @@ impl Bus {
 /// long one attempt waits for a locked database.
 pub const SAVE_RETRY_EVERY: Duration = Duration::from_millis(200);
 
-/// A clean stop could not write its snapshot, and unread mail was lost with
-/// it. A count only: no name, body or path.
+/// A clean stop could not write its snapshot and unread mail was lost with
+/// it, or a room that can no longer be saved could not be set aside in the
+/// quarantine (see [`Bus::close_checked`]). Counts only: no name, body or path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseError {
     /// Unread direct messages held only in memory when the stop failed.

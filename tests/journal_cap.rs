@@ -65,8 +65,15 @@ impl Member {
 /// older build wrote) is made by appending properly signed Commits to the
 /// snapshot's journal itself.
 async fn folder_with_journal(records: u64) -> (tempfile::TempDir, u64) {
-    let live = records.min(SOFT);
-    let (dir, next) = live_folder(live).await;
+    folder_with_journal_inv(records, false).await
+}
+
+/// [`folder_with_journal`]; with `invite` the room also holds an outstanding
+/// invitation to carol (seed 3), who is on the roster of the snapshot.
+async fn folder_with_journal_inv(records: u64, invite: bool) -> (tempfile::TempDir, u64) {
+    let others = 2 + u64::from(invite);
+    let live = records.min(SOFT - u64::from(invite));
+    let (dir, next) = live_folder(live, invite).await;
     if records <= live {
         return (dir, next);
     }
@@ -77,7 +84,7 @@ async fn folder_with_journal(records: u64) -> (tempfile::TempDir, u64) {
     let signed = &mut snap["rooms"][0]["signed"];
     let last = next + (records - live) - 1;
     for (i, counter) in (next..=last).enumerate() {
-        let epoch = live - 2 + i as u64;
+        let epoch = live - others + i as u64;
         let op = SignedOp::Send {
             body: format!("mls/1 commit {epoch} aa"),
         };
@@ -99,8 +106,13 @@ async fn folder_with_journal(records: u64) -> (tempfile::TempDir, u64) {
     (dir, last + 1)
 }
 
-async fn live_folder(records: u64) -> (tempfile::TempDir, u64) {
+async fn live_folder(records: u64, invite: bool) -> (tempfile::TempDir, u64) {
     let (_d, filler) = common::fresh_bus("cap-fill");
+    let carol = if invite {
+        Some(Member::enroll("carol", 3, &filler).await)
+    } else {
+        None
+    };
     let alice = Member::enroll("alice", 1, &filler).await;
     let bob = Member::enroll("bob", 2, &filler).await;
     let create = SignedOp::Create {
@@ -109,16 +121,24 @@ async fn live_folder(records: u64) -> (tempfile::TempDir, u64) {
     };
     alice.op(&filler, 1, create).await.unwrap();
     bob.op(&filler, 1, SignedOp::Join).await.unwrap();
-    for epoch in 0..records - 2 {
+    let first = 2 + u64::from(invite);
+    if let Some(carol) = &carol {
+        let op = SignedOp::Invite {
+            invitee: "carol".into(),
+            invitee_key: carol.keys.public(),
+        };
+        alice.op(&filler, 2, op).await.unwrap();
+    }
+    for epoch in 0..records - first {
         let body = format!("mls/1 commit {epoch} aa");
         alice
-            .op(&filler, 2 + epoch, SignedOp::Send { body })
+            .op(&filler, first + epoch, SignedOp::Send { body })
             .await
             .unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("snapshot.json"), filler.snapshot_bytes()).unwrap();
-    (dir, 2 + records - 2)
+    (dir, records)
 }
 
 fn ban_bob() -> SignedOp {
@@ -677,4 +697,86 @@ async fn test_a_file_only_bus_saves_the_rest_when_a_room_is_set_aside() {
     assert!(banned(&back).await.is_none());
     let saved = String::from_utf8_lossy(&back.snapshot_bytes()).to_string();
     assert!(saved.contains("before-departure"), "the room is kept whole");
+}
+
+/// Opens the data folder `dir` the ways an upgrade can meet a set-aside room
+/// whose name is reserved, and checks each: two file-only opens (each saves
+/// the file again), then the migration into a store and a store reopen. The
+/// archive holds `sentinel` every time, exactly once in the store, and no
+/// spelling of the name can be created.
+async fn refuse_every_spelling(bus: &Bus) {
+    let _ = bus.register(&name("erin")).await;
+    for spelling in ["big", "Big", "BIG"] {
+        let err = bus
+            .create_room(&name("erin"), &room(spelling), false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "storage_full", "{spelling}");
+    }
+}
+
+async fn assert_kept_and_reserved(dir: &std::path::Path, sentinel: &str) {
+    // As it reads inside JSON text.
+    let escaped = serde_json::to_string(sentinel).unwrap();
+    let sentinel = &escaped[1..escaped.len() - 1];
+    for round in 0..2 {
+        let bus = Bus::new(dir).unwrap();
+        refuse_every_spelling(&bus).await;
+        let bytes = String::from_utf8_lossy(&bus.snapshot_bytes()).to_string();
+        assert!(
+            bytes.contains(sentinel),
+            "file-only open {round}: archive kept; {sentinel:?}; {} bytes: {}",
+            bytes.len(),
+            &bytes[..bytes.len().min(400)]
+        );
+        bus.close_checked(std::time::Duration::ZERO).await.unwrap();
+    }
+    for round in 0..2 {
+        let bus = open(dir);
+        refuse_every_spelling(&bus).await;
+        let kept = quarantined_big(dir);
+        assert_eq!(kept.len(), 1, "store open {round}");
+        assert!(kept[0].contains(sentinel), "store open {round}: body kept");
+        bus.close_checked(std::time::Duration::ZERO).await.unwrap();
+    }
+}
+
+fn first_body(dir: &std::path::Path) -> String {
+    let snap: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("snapshot.json")).unwrap()).unwrap();
+    snap["rooms"][0]["messages"][0]["body"]
+        .as_str()
+        .expect("the fixture room retains a message")
+        .to_owned()
+}
+
+fn drop_agent(dir: &std::path::Path, agent: &str) {
+    let path = dir.join("snapshot.json");
+    let mut snap: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snap["agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| !a["name"].as_str().unwrap().eq_ignore_ascii_case(agent));
+    std::fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
+}
+
+/// A full room with an outstanding invitation whose invitee left the roster
+/// (0.5.0 could write it): the restore's `drop` does not fit. The room is not
+/// lost on the next file save and its name is not freed.
+#[tokio::test]
+async fn test_a_restore_overflow_from_a_departed_invitee_keeps_the_room_and_its_name() {
+    let (dir, _next) = folder_with_journal_inv(CAP, true).await;
+    drop_agent(dir.path(), "carol");
+    let sentinel = first_body(dir.path());
+    assert_kept_and_reserved(dir.path(), &sentinel).await;
+}
+
+/// The same for a seat whose holder left the roster.
+#[tokio::test]
+async fn test_a_restore_overflow_from_a_missing_seat_keeps_the_room_and_its_name() {
+    let (dir, _next) = folder_with_journal(CAP).await;
+    drop_agent(dir.path(), "bob");
+    let sentinel = first_body(dir.path());
+    assert_kept_and_reserved(dir.path(), &sentinel).await;
 }

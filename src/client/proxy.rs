@@ -33,7 +33,9 @@
 //! signs as it. Until then only `register`, `list_agents` and `list_rooms`
 //! work; every other tool answers `register_first`. One session at a time
 //! holds a name ([`Identity::open_locked`](super::Identity::open_locked));
-//! another asking for it gets `name_in_use`. After a `deregister` of its name
+//! another asking for it gets `name_in_use`. If the daemon takes the
+//! name but the key cannot be bound to it, `register` fails `key_binding_failed`
+//! and leaves no name behind. After a `deregister` of its name
 //! the proxy has no agent again, and the agent can register another name.
 //!
 //! # Waking the harness

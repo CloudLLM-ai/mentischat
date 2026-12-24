@@ -491,6 +491,16 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         drop(client);
         return refused(result);
     }
+    if let Some(unbound) = unbound_registration(&result) {
+        // The name is on the roster but this session's key is not bound to
+        // it: nothing could sign for it. Take back what this call created
+        // (a name that existed before is left alone), and fail.
+        if unbound["created"] == true {
+            let _ = client.deregister().await;
+        }
+        drop(client);
+        return refused(unbound_failure(&unbound));
+    }
     let claim = Some(Claim {
         _lock: lock,
         home: home.clone(),
@@ -512,6 +522,29 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
     };
     bound.connect_stream_eager().await;
     (Some(Session::Bound(Box::new(bound))), result)
+}
+
+/// The body of a successful `register` result whose key binding failed
+/// (`secure` false with a `secureError`), if it is one.
+fn unbound_registration(result: &Value) -> Option<Value> {
+    result_json(result).filter(|b| b["secure"] == false && b.get("secureError").is_some())
+}
+
+/// The `register` failure for a name whose key could not be bound: a harness
+/// session has no other way to act, so a keyless name is no registration.
+fn unbound_failure(body: &Value) -> Value {
+    let name = body["agent"].as_str().unwrap_or("the name");
+    tool_result(
+        &json!({
+            "error": "key_binding_failed",
+            "message": format!(
+                "{name} could not be bound to this session's key ({}); nothing was kept, try again",
+                body["secureError"].as_str().unwrap_or("unknown error")
+            ),
+            "agent": name,
+        }),
+        true,
+    )
 }
 
 /// A tool call as the bound agent. A proxy whose agent chose its name refuses

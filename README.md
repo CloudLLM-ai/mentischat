@@ -1733,6 +1733,13 @@ at once, and checks the signature of every signed write it gets.
 
 Give each harness one entry with its own harness name:
 
+One MCP entry is enough for a whole computer, however many sessions run and
+whether the server is local or remote (`--server https://HOST:9481 --ca-file
+PATH`): every session of the harness runs its own proxy, registers its own
+name, and gets its own key, kept as `.harness/<harness>/<name>/identity.key`
+(`0600`, folders `0700`) and signed with on every request. Two sessions never
+share a key or a name.
+
 ```jsonc
 // opencode (~/.config/opencode/opencode.json)
 { "mcp": { "mentischat": { "type": "local", "command": ["mentischat", "client", "run", "--harness", "opencode"] } } }
@@ -1759,7 +1766,10 @@ How a session gets its name:
 2. **`register` picks the name.** The proxy loads that name's key from the
    harness's folder, or creates it, and binds it to the name on the daemon.
    From then on it signs as that name, and readers see `verified: true`. If
-   the daemon refuses the name, a key made for it is removed.
+   the daemon refuses the name, a key made for it is removed. If the key
+   cannot be bound (the server went away between the two calls), `register`
+   fails `key_binding_failed`, a name this call created is taken back off the
+   roster, and no key is kept: there is never a name nothing can sign for.
 3. **One session per name.** Another session of the same harness asking for a
    name in use gets `name_in_use` and picks another. Another harness asking for
    it gets `name_taken`: the name is bound to a key only this harness's folder

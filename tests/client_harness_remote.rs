@@ -1,0 +1,301 @@
+//! One MCP entry, many sessions: every `client run --harness H` process of a
+//! computer registers its own name with its own key, against the loopback
+//! listener and against the signed remote listener.
+#![cfg(feature = "e2e")]
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use common::process::{command, Running, BIN};
+use serde_json::{json, Value};
+
+/// A long-lived `client run --harness` process speaking MCP over its pipes.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: BufReader<ChildStdout>,
+    next: u64,
+}
+
+impl Session {
+    /// Start a session of `harness` against `endpoint` (`--addr` or `--server`
+    /// arguments), keeping its keys under `keys`.
+    fn start(keys: &Path, harness: &str, endpoint: &[&str]) -> Self {
+        let mut child = Command::new(BIN)
+            .args(["client", "run", "--harness", harness])
+            .args(endpoint)
+            .env("MENTISCHAT_CLIENT_DIR", keys)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mentischat client");
+        let stdin = child.stdin.take();
+        let out = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut session = Self {
+            child,
+            stdin,
+            out,
+            next: 0,
+        };
+        session.rpc("initialize", json!({}));
+        session
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        let line = json!({"jsonrpc":"2.0","id":self.next,"method":method,"params":params});
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{line}").expect("write request");
+        stdin.flush().expect("flush");
+        let mut reply = String::new();
+        self.out.read_line(&mut reply).expect("read reply");
+        serde_json::from_str(&reply).expect("one JSON reply per line")
+    }
+
+    /// A tool call: `(is_error, the reply's JSON text)`.
+    fn tool(&mut self, name: &str, args: Value) -> (bool, Value) {
+        let reply = self.rpc("tools/call", json!({"name": name, "arguments": args}));
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or("null");
+        (
+            result["isError"] == true,
+            serde_json::from_str(text).unwrap_or(Value::Null),
+        )
+    }
+
+    /// End the session the way the harness does: close its stdin.
+    fn end(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn remote_addr(log: &[String]) -> SocketAddr {
+    log.iter()
+        .find(|l| l.contains("serving the remote listener"))
+        .and_then(|l| l.split("addr=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|a| a.parse().ok())
+        .expect("remote listener address in the log")
+}
+
+/// A daemon with a loopback listener and a plaintext remote one:
+/// `(daemon, loopback --addr, remote --server)`.
+fn daemon_with_remote(data: &Path) -> (Running, String, String) {
+    let mut cmd = command(data);
+    cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    let mut daemon = Running::start(cmd);
+    let remote = remote_addr(&daemon.drain_log());
+    let addr = daemon.addr.to_string();
+    (daemon, addr, format!("http://{remote}"))
+}
+
+/// Two concurrent sessions of one harness each register their own name and
+/// each acts as itself: list its rooms, create one, and send to the other.
+fn two_sessions_each_act_as_themselves(keys: &Path, endpoint: &[&str]) {
+    let mut red = Session::start(keys, "claude_code", endpoint);
+    let mut orion = Session::start(keys, "claude_code", endpoint);
+    let (err, v) = red.tool("register", json!({"agent": "Red"}));
+    assert!(!err && v["secure"] == true, "{v}");
+    let (err, v) = orion.tool("register", json!({"agent": "Orion"}));
+    assert!(!err && v["secure"] == true, "{v}");
+    for (session, name) in [(&mut red, "Red"), (&mut orion, "Orion")] {
+        let (err, v) = session.tool("list_rooms", json!({"agent": name}));
+        assert!(!err, "{name}: {v}");
+        let (err, v) = session.tool(
+            "create_room",
+            json!({"agent": name, "room": format!("den-{name}")}),
+        );
+        assert!(!err, "{name}: {v}");
+    }
+    let (err, v) = orion.tool(
+        "send_message",
+        json!({"from": "Orion", "to": "Red", "body": "hi"}),
+    );
+    assert!(!err, "{v}");
+    let (err, v) = red.tool("check_inbox", json!({"agent": "Red", "wait_ms": 2000}));
+    assert!(
+        !err && v["messages"][0]["body"] == "hi" && v["messages"][0]["verified"] == true,
+        "{v}"
+    );
+    let held: Vec<_> = ["red", "orion"]
+        .iter()
+        .map(|n| {
+            keys.join(".harness/claude_code")
+                .join(n)
+                .join("identity.key")
+                .exists()
+        })
+        .collect();
+    assert_eq!(held, [true, true], "one key per name");
+}
+
+/// Against the loopback listener.
+#[test]
+fn test_two_sessions_of_one_harness_act_as_their_own_names_locally() {
+    let (data, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_daemon, addr, _) = daemon_with_remote(data.path());
+    two_sessions_each_act_as_themselves(keys.path(), &["--addr", &addr]);
+}
+
+/// Against the signed remote listener, the case of one MCP entry on a computer
+/// pointing at a server.
+#[test]
+fn test_two_sessions_of_one_harness_act_as_their_own_names_remotely() {
+    let (data, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_daemon, _, server) = daemon_with_remote(data.path());
+    two_sessions_each_act_as_themselves(keys.path(), &["--server", &server]);
+}
+
+/// A name's session ends and a later one reclaims it with the same key.
+#[test]
+fn test_a_reclaim_after_restart_reuses_the_names_key_remotely() {
+    let (data, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (_daemon, _, server) = daemon_with_remote(data.path());
+    let key_file = keys.path().join(".harness/claude_code/red/identity.key");
+    let mut first = Session::start(keys.path(), "claude_code", &["--server", &server]);
+    let (err, v) = first.tool("register", json!({"agent": "Red"}));
+    assert!(!err, "{v}");
+    let before = std::fs::read(&key_file).unwrap();
+    first.end();
+    let mut again = Session::start(keys.path(), "claude_code", &["--server", &server]);
+    let (err, v) = again.tool("register", json!({"agent": "Red"}));
+    assert!(!err && v["created"] == false && v["secure"] == true, "{v}");
+    assert_eq!(std::fs::read(&key_file).unwrap(), before);
+    let (err, v) = again.tool("list_rooms", json!({"agent": "Red"}));
+    assert!(!err, "{v}");
+}
+
+// ---- a binding that fails must leave no name behind ----
+
+mod failed_bind {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{Request, Response, StatusCode};
+    use axum::Router;
+    use mentischat::bus::Bus;
+    use mentischat::client::{proxy, Daemon};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Forwards everything to `upstream` except the key binding, which it
+    /// refuses the way a flaky or restarted server would.
+    async fn forward(State(upstream): State<SocketAddr>, req: Request<Body>) -> Response<Body> {
+        let (parts, body) = req.into_parts();
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .to_string();
+        if parts.method == "PUT" && path.starts_with("/agents/") && path.contains("/key") {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from(json!({"error": "unavailable"}).to_string()))
+                .unwrap();
+        }
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let mut out = reqwest::Client::new()
+            .request(parts.method.clone(), format!("http://{upstream}{path}"));
+        for (k, v) in &parts.headers {
+            if k != "host" && k != "content-length" {
+                out = out.header(k, v);
+            }
+        }
+        let reply = out.body(bytes).send().await.unwrap();
+        let status = reply.status();
+        let text = reply.bytes().await.unwrap();
+        Response::builder()
+            .status(status)
+            .body(Body::from(text))
+            .unwrap()
+    }
+
+    async fn serve(router: Router) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        addr
+    }
+
+    /// Registering through a path where the key cannot be bound fails and
+    /// leaves neither a keyless name on the roster nor a key folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_failed_key_binding_leaves_no_name_or_key_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(
+            Bus::new(&dir.path().join("d"))
+                .unwrap()
+                .with_signatures_required(),
+        );
+        let real = serve(mentischat::build_router(bus.clone())).await;
+        let cut = serve(Router::new().fallback(forward).with_state(real)).await;
+
+        let keys = dir.path().join("keys");
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        let k = keys.clone();
+        tokio::spawn(async move {
+            proxy::serve_unbound(
+                &k,
+                "claude_code",
+                Daemon::new(cut),
+                Default::default(),
+                BufReader::new(proxy_in),
+                proxy_out,
+            )
+            .await
+        });
+        let (mut w, mut r) = (to_proxy, BufReader::new(from_proxy));
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"register","arguments":{"agent":"Orion"}}});
+        w.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "register must fail: {reply}"
+        );
+
+        let roster = reqwest::get(format!("http://{real}/agents"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let roster: Value = serde_json::from_str(&roster).unwrap();
+        let listed = roster["agents"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !listed.iter().any(|a| a["agent"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("orion"))),
+            "no keyless Orion on the server: {roster}"
+        );
+        assert!(!keys.join(".harness/claude_code/orion").exists());
+    }
+}

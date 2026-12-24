@@ -286,15 +286,28 @@ pub(super) fn agent_rec(a: &Agent) -> AgentRec {
 
 /// Everything in `state` worth keeping.
 pub(super) fn capture(state: &State) -> Snapshot {
-    capture_with(state, &|_| None)
+    capture_checked(state).0
 }
 
-/// [`capture`], where a live signed room that cannot be saved (its journal
-/// outgrew the cap) is saved as `saved(folded_name)`, the version of it the
-/// store already holds, instead of being left out. A snapshot that omitted it
-/// would replace the durable copy with nothing: the room would vanish on the
-/// next clean stop. The kept copy lacks only the changes after the overflow.
-pub(super) fn capture_with(state: &State, saved: &dyn Fn(&str) -> Option<RoomRec>) -> Snapshot {
+/// [`capture`], and the names of the live rooms it could not save: a signed
+/// room whose journal outgrew its cap is not serializable. A save that went
+/// ahead without them would replace the durable copy with nothing, and one
+/// that substituted an older copy could bring back a member who left since,
+/// so the caller must not replace durable state when the list is not empty.
+pub(super) fn capture_checked(state: &State) -> (Snapshot, Vec<String>) {
+    let mut rooms = Vec::new();
+    let mut unsaved = Vec::new();
+    for room in state.rooms.values_where(|_| true) {
+        match room_rec(&room) {
+            Some(rec) => rooms.push(rec),
+            None => {
+                let retired = room.inner.lock().retired;
+                if !retired {
+                    unsaved.push(room.name.to_string());
+                }
+            }
+        }
+    }
     let convos = state.convos.values_where(|_| true);
     let mut messages: Vec<MsgRec> = convos
         .iter()
@@ -305,7 +318,7 @@ pub(super) fn capture_with(state: &State, saved: &dyn Fn(&str) -> Option<RoomRec
         .collect();
     messages.sort_unstable_by_key(|m| m.id);
     let holds = state.holds.lock();
-    Snapshot {
+    let snapshot = Snapshot {
         version: VERSION,
         next_id: state.next_id.0.load(Relaxed),
         messages_sent: state.messages_sent(),
@@ -324,26 +337,15 @@ pub(super) fn capture_with(state: &State, saved: &dyn Fn(&str) -> Option<RoomRec
             })
             .collect(),
         messages,
-        rooms: state
-            .rooms
-            .values_where(|_| true)
-            .iter()
-            .filter_map(|room| {
-                room_rec(room).or_else(|| {
-                    let retired = room.inner.lock().retired;
-                    (!retired)
-                        .then(|| saved(Key::fold(&room.name).as_str()))
-                        .flatten()
-                })
-            })
-            .collect(),
+        rooms,
         operator_keys: state
             .operator_keys
             .read()
             .iter()
             .map(|k| k.to_hex())
             .collect(),
-    }
+    };
+    (snapshot, unsaved)
 }
 
 pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
@@ -1097,5 +1099,98 @@ impl Bus {
     /// may or may not be in it.
     pub fn snapshot_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&capture(&self.state)).expect("a snapshot serializes to JSON")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::{Bus, SignedRequest};
+    use crate::names::{AgentName, RoomName};
+    use crate::signed::{register_key_payload, Keypair, SignedOp};
+
+    /// A bus over `dir` (with a store when `stored`) holding the signed room
+    /// `den` founded by alice.
+    async fn bus_with_den(dir: &std::path::Path, stored: bool) -> Bus {
+        let bus = Bus::new(dir).unwrap();
+        let bus = if stored {
+            bus.with_store(&dir.join(crate::bus::STORE_FILE)).unwrap()
+        } else {
+            bus
+        };
+        let alice = AgentName::parse("alice").unwrap();
+        bus.register(&alice).await.unwrap();
+        let keys = Keypair::from_seed([1; 32]);
+        let key = keys.public();
+        let sig = keys.sign(&register_key_payload("alice", &key));
+        bus.register_key(&alice, key, &sig).await.unwrap();
+        let op = SignedOp::Create {
+            description: String::new(),
+            public: false,
+        };
+        let signature = keys.sign(&op.payload("den", "alice", 1));
+        bus.signed_op(SignedRequest {
+            agent: alice,
+            room: RoomName::parse("den").unwrap(),
+            counter: 1,
+            op,
+            signature,
+        })
+        .await
+        .unwrap();
+        bus
+    }
+
+    fn force_overflow(bus: &Bus) {
+        let state = bus.open().unwrap();
+        let room = state.rooms.get("den").expect("den exists");
+        room.inner.lock().signed.as_mut().unwrap().overflow = true;
+    }
+
+    /// A live room that cannot be serialized is reported, not left out.
+    #[tokio::test]
+    async fn test_capture_reports_the_rooms_it_cannot_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), false).await;
+        let state = bus.open().unwrap();
+        assert!(capture_checked(state).1.is_empty());
+        force_overflow(&bus);
+        let (snapshot, unsaved) = capture_checked(bus.open().unwrap());
+        assert_eq!(unsaved, ["den"]);
+        assert!(snapshot.rooms.is_empty());
+    }
+
+    /// A clean stop with an unserializable room keeps the durable state: the
+    /// stored row is not replaced, and the room is there after a restart,
+    /// without a stale copy standing in for it.
+    #[tokio::test]
+    async fn test_a_clean_stop_with_an_unsaveable_room_keeps_the_durable_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), true).await;
+        let before = row(dir.path());
+        force_overflow(&bus);
+        bus.close().await;
+        assert_eq!(row(dir.path()), before, "the stored room is untouched");
+        let snapshots: i64 = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE))
+            .unwrap()
+            .query_row("SELECT count(*) FROM state_snapshot", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(snapshots, 0, "no replacement snapshot was written");
+        let back = Bus::new(dir.path())
+            .unwrap()
+            .with_store(&dir.path().join(crate::bus::STORE_FILE))
+            .unwrap();
+        let alice = AgentName::parse("alice").unwrap();
+        assert!(back
+            .signed_room_info(&alice, &RoomName::parse("den").unwrap())
+            .await
+            .is_ok());
+    }
+
+    fn row(dir: &std::path::Path) -> String {
+        rusqlite::Connection::open(dir.join(crate::bus::STORE_FILE))
+            .unwrap()
+            .query_row("SELECT record_json FROM rooms", [], |r| r.get(0))
+            .unwrap()
     }
 }

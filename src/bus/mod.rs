@@ -2415,15 +2415,29 @@ impl Bus {
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.
         self.state.release_all_streams();
-        let snapshot = match &self.store {
-            Some(store) => {
-                snapshot::capture_with(&self.state, &|folded| store.load_room_rec(folded))
-            }
-            None => snapshot::capture(&self.state),
-        };
+        let (snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
         let journaled = self.journal.is_some() && self.flush_journal().is_ok();
+        if !unsaved_rooms.is_empty() {
+            // A live room that cannot be serialized must not be left out of a
+            // replacement of the durable state, nor swapped for an older copy
+            // that may still hold a member who left: keep what is durable.
+            tracing::error!(
+                rooms = ?unsaved_rooms,
+                "rooms that cannot be saved: the shutdown snapshot was not written, the previous durable state is kept"
+            );
+            let unsaved_unread = if journaled {
+                0
+            } else {
+                snapshot.unread_direct()
+            };
+            return if unsaved_unread == 0 {
+                Ok(())
+            } else {
+                Err(CloseError { unsaved_unread })
+            };
+        }
         let Some(store) = &self.store else {
             if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
                 tracing::error!(error = %e, "could not write the mailbox snapshot");

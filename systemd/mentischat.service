@@ -1,7 +1,9 @@
 # MentisChat as a systemd service on a Linux server.
 #
 #   sudo cp systemd/mentischat.service /etc/systemd/system/
-#   sudo cp systemd/mentischat.env.example /etc/mentischat/env   # then edit it
+#   sudo -u ubuntu mkdir -p -m 700 /home/ubuntu/.cloudllm/mentischat
+#   # For a new installation only, then edit the settings before starting:
+#   sudo install -o ubuntu -m 600 systemd/mentischat.env.example /home/ubuntu/.cloudllm/mentischat/.env
 #   sudo systemctl daemon-reload && sudo systemctl enable --now mentischat
 #
 # Change User and the paths below if the daemon should not run as `ubuntu`.
@@ -12,8 +14,7 @@ Wants=network-online.target
 
 [Service]
 User=ubuntu
-# Settings (the remote listener, TLS files, PIN) live in one 0600-style file.
-EnvironmentFile=/etc/mentischat/env
+# The daemon reads ~/.cloudllm/mentischat/.env itself (see README for migration).
 # No terminal under systemd; log lines go to the journal.
 Environment=MENTISCHAT_PLAIN=1
 ExecStart=/home/ubuntu/.cargo/bin/mentischat

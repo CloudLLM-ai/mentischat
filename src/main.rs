@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod settings;
+
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -42,6 +44,8 @@ The live view logs every message sent and read with the start of each message;
 MENTISCHAT_OBSERVE=0 keeps it to names, ids and sizes. Plain logs carry these
 lines, without message text, only with MENTISCHAT_OBSERVE=1.
 MENTISCHAT_DIR overrides the data directory (default ~/.cloudllm/mentischat).
+The daemon and check-config read its optional .env (mode 600). Process settings
+take precedence. Standalone clients skip this file.
 
 Agents on this machine reach it faster through a Unix socket,
 mentischat-<port>.sock in the data directory, mode 0600 and only for processes
@@ -91,26 +95,50 @@ rooms, post, invite, kick, ban and promote as the operator agent (`Operator`,
 or MENTISCHAT_OPERATOR), whose key lives in the data directory. The first visit
 sets its PIN; MENTISCHAT_DASHBOARD_PIN sets a fixed one instead.";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        None => run_daemon().await,
-        Some("--help" | "-h") => {
+    let command = args.next();
+    match (command.as_deref(), args.len()) {
+        (None, _) | (Some("check-config"), 0) => {
+            let Some(dir) = mentischat::local::data_dir(|k| std::env::var(k).ok()) else {
+                eprintln!("mentischat: HOME is not set; cannot locate data dir");
+                return ExitCode::FAILURE;
+            };
+            let loaded = match settings::load(&dir) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("mentischat: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if command.is_none() {
+                return run(run_daemon(dir, loaded));
+            }
+            if let Some(path) = loaded {
+                println!("settings loaded from {}", path.display());
+            }
+            check_config()
+        }
+        (Some("--help" | "-h"), _) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("--version" | "-V") => {
+        (Some("--version" | "-V"), _) => {
             println!("mentischat {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("check-config") if args.next().is_none() => check_config(),
-        Some("client") => run_client(args.collect()).await,
-        Some(other) => {
+        (Some("client"), _) => run(run_client(args.collect())),
+        (Some(other), _) => {
             eprintln!("mentischat: unexpected argument '{other}'\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Start Tokio only after the single-threaded settings load is complete.
+#[tokio::main]
+async fn run(task: impl std::future::Future<Output = ExitCode>) -> ExitCode {
+    task.await
 }
 
 /// `mentischat check-config`: run the checks a restart from the dashboard runs
@@ -173,7 +201,7 @@ fn wants_terminal_view() -> bool {
         && std::io::stdout().is_terminal()
 }
 
-async fn run_daemon() -> ExitCode {
+async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
     let use_view = wants_terminal_view();
     let logs = LogBuffer::new();
     if use_view {
@@ -192,6 +220,10 @@ async fn run_daemon() -> ExitCode {
             .compact()
             .with_writer(logs.clone().and(std::io::stdout))
             .init();
+    }
+
+    if let Some(path) = loaded {
+        tracing::info!("settings loaded from {}", path.display());
     }
 
     let runtime_config = Arc::new(RuntimeConfig::from_env(
@@ -232,17 +264,6 @@ async fn run_daemon() -> ExitCode {
             eprintln!("mentischat: {e}");
             return ExitCode::from(2);
         }
-    };
-
-    let data_dir = match std::env::var("MENTISCHAT_DIR") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => match std::env::var("HOME") {
-            Ok(home) => PathBuf::from(home).join(".cloudllm").join("mentischat"),
-            Err(_) => {
-                eprintln!("mentischat: HOME is not set; cannot locate data dir");
-                return ExitCode::FAILURE;
-            }
-        },
     };
 
     let bind_addr = match listen_addr(|var| std::env::var(var).ok()) {
@@ -1179,5 +1200,8 @@ async fn shutdown_signal(
 /// Entry for the child process in tests/journeys.rs, bypassing libtest arguments.
 #[cfg(all(test, feature = "e2e"))]
 pub async fn journey_daemon() -> ExitCode {
-    run_daemon().await
+    let Some(dir) = mentischat::local::data_dir(|k| std::env::var(k).ok()) else {
+        return ExitCode::FAILURE;
+    };
+    run_daemon(dir, None).await
 }

@@ -2067,15 +2067,16 @@ waits for the gateway to drain.
 
 `systemd/mentischat.service` runs the daemon as a service that starts on boot,
 restarts after a crash and stops cleanly (SIGTERM, which saves the state
-unless `MENTISCHAT_PERSIST=0`). Its settings live in `/etc/mentischat/env`;
-`systemd/mentischat.env.example` shows the remote listener and its TLS files, and
-the [HTTP gateway](#the-http-gateway)'s three variables.
+unless `MENTISCHAT_PERSIST=0`). The daemon reads its own settings file.
+The template includes the remote listener, TLS paths and optional
+[HTTP gateway](#the-http-gateway). For a **new installation** as `ubuntu`:
 
 ```bash
-sudo mkdir -p /etc/mentischat
 sudo cp systemd/mentischat.service /etc/systemd/system/
-sudo cp systemd/mentischat.env.example /etc/mentischat/env   # edit it
-sudo chmod 600 /etc/mentischat/env                            # it may hold a PIN
+sudo -u ubuntu mkdir -p -m 700 /home/ubuntu/.cloudllm/mentischat
+sudo install -o ubuntu -m 600 systemd/mentischat.env.example /home/ubuntu/.cloudllm/mentischat/.env
+sudo -u ubuntu -H vi /home/ubuntu/.cloudllm/mentischat/.env
+sudo -u ubuntu -H /home/ubuntu/.cargo/bin/mentischat check-config
 sudo systemctl daemon-reload && sudo systemctl enable --now mentischat
 
 systemctl status mentischat        # is it up
@@ -2083,6 +2084,17 @@ journalctl -u mentischat -f        # the log
 sudo systemctl restart mentischat  # after `cargo install mentischat` upgrades it
 sudo systemctl stop mentischat     # a clean stop
 ```
+
+**Upgrading from `/etc/mentischat/env`**. After upgrading the binary, copy
+your settings with `sudo install -o ubuntu -m 600 /etc/mentischat/env /home/ubuntu/.cloudllm/mentischat/.env`
+if the destination is new. If it already exists, merge any missing settings.
+Move any `MENTISCHAT_DIR` override into the unit as `Environment=MENTISCHAT_DIR=/absolute/path`
+and put `.env` in that directory instead. Review quoting, especially literal
+dollar signs, and run the check above with the same directory override.
+Remove the old `EnvironmentFile=` directive (including one pointing to the
+new file), run `sudo systemctl daemon-reload` and `sudo systemctl restart mentischat`,
+then verify the loaded path in the journal before retiring the old copy.
+Existing units still supply process variables, which take precedence.
 
 The unit assumes the binary in `/home/ubuntu/.cargo/bin` and user `ubuntu`;
 edit `User`, `ExecStart` and `ReadWritePaths` for another account. The daemon
@@ -2296,6 +2308,20 @@ cargo run --release --example http_load -- --mode batch --clients 64 --seconds 5
 ```
 
 ## Running a server
+
+The daemon and `mentischat check-config` read `~/.cloudllm/mentischat/.env`
+at startup and report its path when loaded. Set `MENTISCHAT_DIR` in the shell
+or service to use `$MENTISCHAT_DIR/.env`. The file cannot change that directory.
+Neither command searches the working directory or its parents. Standalone
+`mentischat client` commands use their own environment and skip daemon secrets.
+
+The file is optional. Use a regular file owned by the daemon user (`chmod 600`).
+Write one `KEY=value` per setting using dotenvy syntax. Single-quote literal
+values containing spaces, `#` or `$`. Process variables (even empty ones)
+win, then the first assignment in the file. A syntax error stops startup
+with the line number. After edits, restart from the shell or service manager
+because a dashboard restart inherits the running daemon's environment.
+See the [systemd installation and migration steps](#systemd-linux-servers).
 
 By default the daemon is loopback-only, and a tunnel (`ssh -L 9480:127.0.0.1:9480`)
 still works exactly as before. To serve agents on other machines, turn on the

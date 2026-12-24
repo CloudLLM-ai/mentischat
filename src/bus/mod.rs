@@ -2289,7 +2289,12 @@ impl Bus {
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.
         self.state.release_all_streams();
-        let snapshot = snapshot::capture(&self.state);
+        let snapshot = match &self.store {
+            Some(store) => {
+                snapshot::capture_with(&self.state, &|folded| store.load_room_rec(folded))
+            }
+            None => snapshot::capture(&self.state),
+        };
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
         let journaled = self.journal.is_some() && self.flush_journal().is_ok();

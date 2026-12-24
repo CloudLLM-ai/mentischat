@@ -276,6 +276,15 @@ pub(super) fn agent_rec(a: &Agent) -> AgentRec {
 
 /// Everything in `state` worth keeping.
 pub(super) fn capture(state: &State) -> Snapshot {
+    capture_with(state, &|_| None)
+}
+
+/// [`capture`], where a live signed room that cannot be saved (its journal
+/// outgrew the cap) is saved as `saved(folded_name)`, the version of it the
+/// store already holds, instead of being left out. A snapshot that omitted it
+/// would replace the durable copy with nothing: the room would vanish on the
+/// next clean stop. The kept copy lacks only the changes after the overflow.
+pub(super) fn capture_with(state: &State, saved: &dyn Fn(&str) -> Option<RoomRec>) -> Snapshot {
     let convos = state.convos.values_where(|_| true);
     let mut messages: Vec<MsgRec> = convos
         .iter()
@@ -309,7 +318,14 @@ pub(super) fn capture(state: &State) -> Snapshot {
             .rooms
             .values_where(|_| true)
             .iter()
-            .filter_map(|room| room_rec(room))
+            .filter_map(|room| {
+                room_rec(room).or_else(|| {
+                    let retired = room.inner.lock().retired;
+                    (!retired)
+                        .then(|| saved(Key::fold(&room.name).as_str()))
+                        .flatten()
+                })
+            })
             .collect(),
         operator_keys: state
             .operator_keys

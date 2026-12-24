@@ -1395,6 +1395,22 @@ impl Store {
         Ok(())
     }
 
+    /// The saved record of the room `name_folded`, if the store has one that
+    /// parses. Used to keep a room whose live journal outgrew the cap.
+    pub(super) fn load_room_rec(&self, name_folded: &str) -> Option<RoomRec> {
+        let raw: String = self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT record_json FROM rooms WHERE name_folded = ?1",
+                params![name_folded],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()??;
+        serde_json::from_str(&raw).ok()
+    }
+
     /// Remove a deleted/retired room from durable storage.
     pub(super) fn delete_room(&self, name_folded: &str) -> Result<(), StoreError> {
         self.injected()?;

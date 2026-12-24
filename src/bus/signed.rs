@@ -553,6 +553,21 @@ impl SignedState {
         }
     }
 
+    /// Room for one more journal record, or `storage_full`.
+    ///
+    /// A journaled operation is applied only after this passes, so the live
+    /// room never holds a change its journal cannot record: a room whose
+    /// journal is at [`MAX_JOURNAL`] refuses further journaled changes (a
+    /// deleted room is the way out) instead of applying them and then being
+    /// unable to save. Called under the room's lock, just before the change.
+    pub(super) fn reserve_slot(&self) -> Result<(), MailErr> {
+        if self.overflow || self.journal.len() >= MAX_JOURNAL {
+            Err(MailErr::StorageFull { pending: 0 })
+        } else {
+            Ok(())
+        }
+    }
+
     /// [`check`](Self::check), then record `counter` as the key's watermark.
     fn bump(&mut self, room: &Room, key: PublicKey, counter: u64) -> Result<(), MailErr> {
         self.check(room, key, counter)?;
@@ -616,6 +631,9 @@ impl RoomState {
                     });
                 }
                 signed.check(room, **key, *counter)?;
+                if commit_epoch.is_some() {
+                    signed.reserve_slot()?;
+                }
                 if signed.public && !signed.is_admin(name.as_str()) {
                     signed.limits.check_send(**key, *now_ms)?;
                 }
@@ -1090,6 +1108,7 @@ impl Bus {
                 room,
             });
         }
+        state.rotation_has_room(folded.as_str(), old)?;
         if let Some(ring) = &state.keyring {
             match ring.rotate(&found.name, rotation) {
                 Ok(true) => {}
@@ -1901,9 +1920,7 @@ impl State {
             }
             let member = st.member_for(agent);
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            if signed.journal.len() >= MAX_JOURNAL {
-                return Err(MailErr::StorageFull { pending: 0 });
-            }
+            signed.reserve_slot()?;
             signed.check(&found, key, counter)?;
             signed
                 .adopt(name.as_str(), key)
@@ -1943,6 +1960,25 @@ impl State {
             let signed = st.signed.as_ref()?;
             (signed.epoch > 0 && signed.pins.get(name) == Some(&key)).then(|| room.name.to_string())
         })
+    }
+
+    /// `storage_full` when a signed room that holds `old` for `name` (folded)
+    /// cannot journal the rotation: the rotation is refused whole, not applied
+    /// to the rooms that have space and lost in the one that has none.
+    fn rotation_has_room(&self, name: &str, old: PublicKey) -> Result<(), MailErr> {
+        for (_, room) in self.rooms.entries() {
+            let st = room.inner.lock();
+            let Some(signed) = st.signed.as_ref() else {
+                continue;
+            };
+            let holds = signed.pins.get(name) == Some(&old)
+                || signed.invitations.get(name) == Some(&old)
+                || signed.banned.get(name) == Some(&Some(old));
+            if holds {
+                signed.reserve_slot()?;
+            }
+        }
+        Ok(())
     }
 
     /// Move every signed room's hold on `rotation.old` for `agent` (pin,
@@ -2036,6 +2072,7 @@ impl State {
                 });
             }
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            signed.reserve_slot()?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             signed
@@ -2127,6 +2164,7 @@ impl State {
                     signed.limits.check_join(key, now_ms)?;
                     signed.limits.note_join(key, now_ms);
                 }
+                signed.reserve_slot()?;
                 signed.bump(&found, key, counter)?;
                 signed.record(entry);
                 signed.forget_welcomes(name.as_str());
@@ -2206,6 +2244,7 @@ impl State {
                 });
             }
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            signed.reserve_slot()?;
             signed.check(&found, key, counter)?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
@@ -2233,6 +2272,7 @@ impl State {
         st.require_signed_member(&found, agent, room, key)?;
         st.require_admin(&found, agent)?;
         let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+        signed.reserve_slot()?;
         signed.bump(&found, key, counter)?;
         signed.record(entry);
         signed.spent.insert(id);
@@ -2262,6 +2302,7 @@ impl State {
                     room: found.name.to_string(),
                 });
             }
+            signed.reserve_slot()?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             st.drop_pin(name.as_str());
@@ -2292,6 +2333,7 @@ impl State {
         st.require_signed_member(&found, agent, room, key)?;
         st.require_admin(&found, agent)?;
         let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+        signed.reserve_slot()?;
         signed.bump(&found, key, counter)?;
         signed.paused = matches!(op, SignedOp::Pause);
         signed.record(entry);
@@ -2356,6 +2398,7 @@ impl State {
             let mut st = found.inner.lock();
             st.require_signed_member(&found, agent, room, key)?;
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
+            signed.reserve_slot()?;
             signed.check(&found, key, counter)?;
             let target = signed
                 .manage(name.as_str(), op)
@@ -2412,6 +2455,7 @@ impl State {
         if held + welcome.len() > MAX_ROOM_WELCOME_BYTES {
             return Err(MailErr::InvalidBody);
         }
+        signed.reserve_slot()?;
         signed.bump(&found, key, counter)?;
         signed.forget_welcomes(target_key.as_str());
         signed.record(entry);

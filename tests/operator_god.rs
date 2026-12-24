@@ -702,9 +702,9 @@ async fn test_a_room_at_its_journal_cap_keeps_its_row_and_is_reported() {
     assert_eq!(gaps[0].reason, Unseated::Journal);
     let report = op.broadcast(&bus, "hello").await.unwrap();
     assert_eq!(report.unseated[0].code, "storage_full");
-    // One more Commit overflows the journal and saves the room: the old row
-    // stays rather than being deleted.
-    alice
+    // One more Commit is refused instead of overflowing the journal (see
+    // tests/journal_cap.rs for the close and crash cases).
+    let err = alice
         .op(
             &bus,
             "big",
@@ -714,7 +714,8 @@ async fn test_a_room_at_its_journal_cap_keeps_its_row_and_is_reported() {
             },
         )
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(code(err), "storage_full");
     drop(bus);
     let back = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
     assert!(

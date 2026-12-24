@@ -1085,6 +1085,12 @@ impl RuntimeConfig {
     /// TLS or `MENTISCHAT_REMOTE_PLAINTEXT=1`, remote dashboard without a
     /// saved or fixed PIN of 6 to 128 characters, or `MENTISCHAT_GATEWAY_ADDR` without both Access
     /// settings).
+    ///
+    /// The staged settings are exactly what the restarted daemon will see:
+    /// `restart_env_overrides` sets or removes every [`EnvKey`], and a removed
+    /// one is dropped again after the daemon reloads `.env` (see
+    /// `MENTISCHAT_CLEARED_KEYS` in the binary), so a cleared key is validated
+    /// as unset.
     pub fn validate_for_restart(&self) -> Result<(), ConfigError> {
         let snapshot: BTreeMap<EnvKey, Option<String>> = self.inner.read().current.clone();
         let lookup = |name: &str| {

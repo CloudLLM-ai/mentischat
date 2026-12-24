@@ -148,3 +148,36 @@ fn keys_cleared_before_a_restart_are_not_restored_from_settings_file() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// What a restart validates is what the restarted daemon will see: every
+/// setting is passed to it explicitly (set, or removed and then dropped after
+/// `.env` loads), so a setting the operator cleared is neither validated
+/// from the old process value nor brought back by `.env`.
+#[test]
+fn restart_validation_sees_cleared_settings_as_the_child_does() {
+    use mentischat::config::{EnvKey, RuntimeConfig};
+    let cfg = RuntimeConfig::from_env(
+        |k| (k == "MENTISCHAT_LISTEN_PORT").then(|| "invalid".to_string()),
+        false,
+    );
+    assert!(
+        cfg.validate_for_restart().is_err(),
+        "the bad value is refused"
+    );
+    cfg.set(EnvKey::ListenPort, None)
+        .expect("clearing is allowed");
+    assert!(
+        cfg.validate_for_restart().is_ok(),
+        "cleared, it is not validated"
+    );
+    let overrides = cfg.restart_env_overrides();
+    assert_eq!(overrides.len(), EnvKey::ALL.len(), "every key is explicit");
+    let port = overrides
+        .iter()
+        .find(|(k, _)| *k == "MENTISCHAT_LISTEN_PORT")
+        .expect("listed");
+    assert_eq!(
+        port.1, None,
+        "the child gets it removed, and .env is not re-applied"
+    );
+}

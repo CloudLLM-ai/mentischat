@@ -591,6 +591,10 @@ pub(super) struct State {
     /// durable write of its key, its publication and the reconciliation of the
     /// rooms happen under it, so two first installers cannot both persist a key.
     pub operator_install: Mutex<()>,
+    /// Serializes key rotations: slots are reserved in every room seating the
+    /// old key, the registry changes and the seats move, all under it, so two
+    /// rotations cannot both count the same last slot.
+    pub rotation_gate: Mutex<()>,
     /// Woken when a room may need the operator's `adopt` (a room was created,
     /// or space opened in one that was full).
     pub operator_wake: tokio::sync::Notify,
@@ -633,6 +637,7 @@ impl State {
             operator_keys: RwLock::default(),
             quarantine: Mutex::default(),
             operator_install: Mutex::new(()),
+            rotation_gate: Mutex::new(()),
             operator_wake: tokio::sync::Notify::new(),
             track_pruned: AtomicBool::new(false),
             pruned: Mutex::default(),

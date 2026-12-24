@@ -172,6 +172,10 @@ pub(super) struct SignedState {
     pub(super) journal: Vec<OpRec>,
     /// Set when the journal outgrew its cap: the room is not saved.
     pub(super) overflow: bool,
+    /// Live only: journal slots promised to key rotations in flight (see
+    /// [`State::reserve_rotation`]). They count against every new record, so
+    /// nothing can take a slot a rotation was promised.
+    rotating: usize,
     /// Paused by an admin: only admins can send, and nobody can join.
     pub(super) paused: bool,
     /// Public-room rate limits; unused in a private room.
@@ -357,6 +361,7 @@ impl SignedState {
             spent: HashSet::new(),
             journal: Vec::new(),
             overflow: false,
+            rotating: 0,
             paused: false,
             limits: Limits::default(),
             secure: false,
@@ -659,7 +664,7 @@ impl SignedState {
     /// ordinary slots were spent. Called under the room's lock, just before
     /// the change.
     pub(super) fn reserve(&self, extra: usize, tail: usize) -> Result<(), MailErr> {
-        let needed = self.journal.len() + 1 + self.exit_load() + extra + tail;
+        let needed = self.journal.len() + 1 + self.exit_load() + self.rotating + extra + tail;
         if self.overflow || needed > MAX_JOURNAL {
             Err(MailErr::StorageFull { pending: 0 })
         } else {
@@ -1233,21 +1238,27 @@ impl Bus {
                 room,
             });
         }
-        state.rotation_has_room(folded.as_str(), old)?;
+        let rotating = state.rotation_gate.lock();
+        let held = state.reserve_rotation(folded.as_str(), old)?;
         if let Some(ring) = &state.keyring {
             match ring.rotate(&found.name, rotation) {
                 Ok(true) => {}
                 Ok(false) => {
+                    state.release_rotation(&held);
                     return Err(MailErr::KeyConflict {
                         agent: found.name.to_string(),
-                    })
+                    });
                 }
-                Err(e) => super::persist(Err(e)),
+                Err(e) => {
+                    state.release_rotation(&held);
+                    super::persist(Err(e))
+                }
             }
         }
         {
             let mut st = found.inner.lock();
             if st.key != Some(old) {
+                state.release_rotation(&held);
                 return Err(MailErr::KeyConflict {
                     agent: found.name.to_string(),
                 });
@@ -1259,7 +1270,8 @@ impl Bus {
             st.last_resort = None;
         }
         state.end_streams_of(&found);
-        let moved = state.rotate_in_rooms(&found.name, &rotation);
+        let moved = state.rotate_in_rooms(&found.name, &rotation, &held);
+        drop(rotating);
         self.persist_agent_by_key(Key::fold(&found.name).as_str());
         for room in &moved {
             self.persist_room_by_key(room);
@@ -2125,47 +2137,82 @@ impl State {
         })
     }
 
-    /// `storage_full` when a signed room that holds `old` for `name` (folded)
-    /// cannot journal the rotation: the rotation is refused whole, not applied
-    /// to the rooms that have space and lost in the one that has none.
-    fn rotation_has_room(&self, name: &str, old: PublicKey) -> Result<(), MailErr> {
+    /// Promise one journal slot in every signed room that seats `name` (folded)
+    /// under `old`, or give them all back and say `storage_full`: the rotation
+    /// is refused whole, never applied to the rooms that have space and lost in
+    /// the one that has none. The promise counts against every other record,
+    /// so what was checked here is still there when the seats move. Call under
+    /// [`rotation_gate`](State::rotation_gate).
+    fn reserve_rotation(&self, name: &str, old: PublicKey) -> Result<Vec<Arc<Room>>, MailErr> {
+        let mut held: Vec<Arc<Room>> = Vec::new();
         for (_, room) in self.rooms.entries() {
-            let st = room.inner.lock();
-            let Some(signed) = st.signed.as_ref() else {
-                continue;
-            };
-            if signed.pins.get(name) == Some(&old) {
-                signed.reserve_slot()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Move every signed room's seat held under `rotation.old` for `agent` to
-    /// `rotation.new`, journaling the rotation there. Only seats move: an
-    /// invitation or a ban someone else placed under the old key stays as it
-    /// is (a ban also binds the name, so it still applies; an invitation has
-    /// to be issued again), which keeps a third party's hold from costing the
-    /// owner of the key a journal record in a room it never entered. A replay
-    /// still moves the holds a record of an older build says it moved.
-    fn rotate_in_rooms(&self, agent: &str, rotation: &super::keyring::Rotation) -> Vec<String> {
-        let name = Key::fold(agent);
-        let name = name.as_str();
-        let mut changed = Vec::new();
-        for (room_key, room) in self.rooms.entries() {
             let mut st = room.inner.lock();
             let Some(signed) = st.signed.as_mut() else {
                 continue;
             };
-            let mut moved = false;
-            if let Some(held) = signed.pins.get_mut(name).filter(|k| **k == rotation.old) {
-                *held = rotation.new;
-                moved = true;
+            if signed.pins.get(name) != Some(&old) {
+                continue;
             }
-            if moved {
+            if let Err(e) = signed.reserve_slot() {
+                drop(st);
+                self.release_rotation(&held);
+                return Err(e);
+            }
+            signed.rotating += 1;
+            drop(st);
+            held.push(room);
+        }
+        Ok(held)
+    }
+
+    /// Give back the slots [`reserve_rotation`](Self::reserve_rotation) promised.
+    fn release_rotation(&self, held: &[Arc<Room>]) {
+        for room in held {
+            if let Some(signed) = room.inner.lock().signed.as_mut() {
+                signed.rotating = signed.rotating.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Move every signed room's seat held under `rotation.old` for `agent` to
+    /// `rotation.new`, journaling the rotation there, and settle the slots
+    /// `held` promised. Only seats move: an invitation or a ban someone else
+    /// placed under the old key stays as it is (a ban also binds the name, so
+    /// it still applies; an invitation has to be issued again), which keeps a
+    /// third party's hold from costing the owner of the key a journal record
+    /// in a room it never entered. A seat that appeared after the promises
+    /// were made (a join racing the rotation) has no slot: it is dropped, with
+    /// the same exit record a departure gets, and the member joins again under
+    /// the new key. A replay still moves the holds a record of an older build
+    /// says it moved.
+    fn rotate_in_rooms(
+        &self,
+        agent: &str,
+        rotation: &super::keyring::Rotation,
+        held: &[Arc<Room>],
+    ) -> Vec<String> {
+        let name = Key::fold(agent);
+        let name = name.as_str();
+        let mut changed = Vec::new();
+        for (room_key, room) in self.rooms.entries() {
+            let promised = held.iter().any(|h| Arc::ptr_eq(h, &room));
+            let mut st = room.inner.lock();
+            let Some(signed) = st.signed.as_mut() else {
+                continue;
+            };
+            if promised {
+                signed.rotating = signed.rotating.saturating_sub(1);
+            }
+            if signed.pins.get(name) != Some(&rotation.old) {
+                continue;
+            }
+            if promised {
+                signed.pins.insert(name.to_string(), rotation.new);
                 signed.record(&OpRec::rotated(agent, rotation));
-                changed.push(room_key.to_string());
+            } else {
+                st.drop_unsigned(name);
             }
+            changed.push(room_key.to_string());
         }
         changed
     }
@@ -2750,5 +2797,113 @@ impl State {
 fn not_a_signed_room(room: &RoomName) -> MailErr {
     MailErr::RoomNotFound {
         room: room.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::signed::{rotate_key_payload, Keypair};
+
+    /// A bus whose public room `den` seats alice (seed 1) and bob (seed 2),
+    /// with the journal padded to exactly one free ordinary slot.
+    async fn full_den() -> (tempfile::TempDir, Bus, Keypair, Keypair) {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::new(dir.path()).unwrap();
+        let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+        for (who, keys) in [("alice", &alice), ("bob", &bob)] {
+            let name = AgentName::parse(who).unwrap();
+            bus.register(&name).await.unwrap();
+            let key = keys.public();
+            let sig = keys.sign(&register_key_payload(who, &key));
+            bus.register_key(&name, key, &sig).await.unwrap();
+        }
+        let den = RoomName::parse("den").unwrap();
+        let send = |who: &str, keys: &Keypair, counter: u64, op: SignedOp| {
+            let signature = keys.sign(&op.payload("den", who, counter));
+            SignedRequest {
+                agent: AgentName::parse(who).unwrap(),
+                room: den.clone(),
+                counter,
+                op,
+                signature,
+            }
+        };
+        let create = SignedOp::Create {
+            description: String::new(),
+            public: true,
+        };
+        bus.signed_op(send("alice", &alice, 1, create))
+            .await
+            .unwrap();
+        bus.signed_op(send("bob", &bob, 1, SignedOp::Join))
+            .await
+            .unwrap();
+        let state = bus.open().unwrap();
+        let room = state.rooms.get("den").expect("den exists");
+        let mut st = room.inner.lock();
+        let signed = st.signed.as_mut().unwrap();
+        let free = MAX_JOURNAL - ADOPT_TAIL - 1 - signed.exit_load();
+        while signed.journal.len() < free {
+            signed.journal.push(OpRec::dropped("filler"));
+        }
+        drop(st);
+        (dir, bus, alice, bob)
+    }
+
+    /// Two rotations that each count the last free slot cannot both pass: the
+    /// first one's promise (held between the scan and the registry write)
+    /// makes the second refuse `storage_full`, and giving the promise back
+    /// makes room for it again.
+    #[tokio::test]
+    async fn test_two_rotations_cannot_share_the_last_slot() {
+        let (_dir, bus, alice, bob) = full_den().await;
+        let state = bus.open().unwrap();
+        let held = state
+            .reserve_rotation("alice", alice.public())
+            .expect("the last slot is free");
+        let err = state
+            .reserve_rotation("bob", bob.public())
+            .expect_err("the slot is promised to alice's rotation");
+        assert!(matches!(err, MailErr::StorageFull { .. }));
+        // A new record is refused too while the promise stands.
+        let room = state.rooms.get("den").unwrap();
+        assert!(room
+            .inner
+            .lock()
+            .signed
+            .as_ref()
+            .unwrap()
+            .reserve_slot()
+            .is_err());
+        state.release_rotation(&held);
+        let again = state.reserve_rotation("bob", bob.public()).unwrap();
+        state.release_rotation(&again);
+    }
+
+    /// A seat that appears after the promises were made (a join racing the
+    /// rotation) has no slot: it is dropped with an exit record, not moved
+    /// past the journal's budget, and nothing is left promised.
+    #[tokio::test]
+    async fn test_a_seat_that_missed_the_promise_is_dropped_not_moved() {
+        let (_dir, bus, _alice, bob) = full_den().await;
+        let state = bus.open().unwrap();
+        let new = Keypair::from_seed([22; 32]);
+        let rotation = super::super::keyring::Rotation {
+            old: bob.public(),
+            new: new.public(),
+            counter: 9,
+            signature: bob.sign(&rotate_key_payload("bob", 9, &new.public())),
+            proof: new.sign(&register_key_payload("bob", &new.public())),
+        };
+        let moved = state.rotate_in_rooms("bob", &rotation, &[]);
+        assert_eq!(moved, vec!["den".to_string()]);
+        let room = state.rooms.get("den").unwrap();
+        let st = room.inner.lock();
+        let signed = st.signed.as_ref().unwrap();
+        assert!(!signed.pins.contains_key("bob"), "bob was dropped");
+        assert_eq!(signed.rotating, 0);
+        assert!(signed.journal.len() <= MAX_JOURNAL);
     }
 }

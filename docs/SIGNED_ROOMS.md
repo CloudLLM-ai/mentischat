@@ -314,7 +314,12 @@ someone else placed under the old key is left alone (an older build moved them,
 and a replay still honours such a record): a ban still binds the name, an invitee
 is invited again, and a third party's hold can never veto or spend the owner's
 rotation. A rotation is refused `storage_full` only by a room whose own journal
-has no ordinary slot left for the seat; leave it, then rotate. KeyPackages made under the old key are dropped. A rotation is
+has no ordinary slot left for the seat; leave it, then rotate. Rotations are
+serialized: each room seating the old key promises a slot (it counts against
+every other record) before the registry changes, and a seat that joined too late
+to be promised a slot is dropped, not moved. A crash between the registry write
+and a room's save leaves a seat under the old key; the restore drops it (a
+journaled departure) and the member is invited again under the key it has. KeyPackages made under the old key are dropped. A rotation is
 refused with `key_in_use` while the agent's key is pinned in a room that has
 accepted MLS Commits: the group knows the old key, so the agent leaves first.
 

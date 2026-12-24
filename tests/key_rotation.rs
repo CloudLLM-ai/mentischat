@@ -463,3 +463,53 @@ async fn a_rotation_ends_the_agents_open_streams() {
         .unwrap();
     assert!(stream.taken_over(), "the old key's stream is ended");
 }
+
+/// A crash between a rotation's registry write and the room's save leaves a
+/// seat under the old key while the agent is bound to the new one. The restore
+/// drops that seat (a journaled departure) instead of keeping a member that
+/// can never sign, and the member is invited again under the key it has: no
+/// split keys, no quarantine, and the same after another restart.
+#[tokio::test]
+async fn a_crash_between_the_registry_and_the_room_drops_the_split_seat() {
+    let (_d, bus) = fresh_bus("rotate-crash");
+    let (alice, mut bob) = den(&bus).await;
+    let before: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    bob.rotate(&bus, Keypair::from_seed([22; 32]), 5)
+        .await
+        .unwrap();
+    // The crash: the agent rows hold the new key, the room is the old save.
+    let mut after: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    after["rooms"] = before["rooms"].clone();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("snapshot.json"),
+        serde_json::to_vec(&after).unwrap(),
+    )
+    .unwrap();
+    let mut restored = Bus::new(dir.path()).unwrap();
+    for round in 0..2 {
+        assert_eq!(restored.quarantined_rooms(), 0, "round {round}");
+        let info = restored
+            .signed_room_info(&name("alice"), &room("den"))
+            .await
+            .expect("the room replays");
+        assert!(
+            info.members
+                .iter()
+                .all(|m| !m.agent.eq_ignore_ascii_case("bob")),
+            "the split seat was dropped, round {round}"
+        );
+        if round == 0 {
+            let bytes = restored.snapshot_bytes();
+            let again = tempfile::tempdir().unwrap();
+            std::fs::write(again.path().join("snapshot.json"), bytes).unwrap();
+            restored = Bus::new(again.path()).unwrap();
+        }
+    }
+    let counter = 3;
+    alice
+        .op(&restored, "den", counter, alice.invite(&bob))
+        .await
+        .unwrap();
+    bob.op(&restored, "den", 1, SignedOp::Join).await.unwrap();
+}

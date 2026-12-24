@@ -814,7 +814,22 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         Some(r) => rec
             .members
             .into_iter()
-            .filter(|m| r.state.pins.contains_key(&m.name.to_ascii_lowercase()))
+            .filter(|m| {
+                let folded = m.name.to_ascii_lowercase();
+                // A seat whose member's bound key is not the one it holds (a
+                // crash between a key rotation's registry write and the room's
+                // save left it under the old key) cannot sign: it is not
+                // restored, and the trimming below drops it with the same
+                // journaled record a departure gets. The member joins again
+                // under the key it has.
+                r.state.pins.get(&folded).is_some_and(|pin| {
+                    state
+                        .roster
+                        .get(&folded)
+                        .and_then(|a| a.inner.lock().key)
+                        .is_none_or(|bound| bound == *pin)
+                })
+            })
             .collect(),
         None => rec.members,
     };

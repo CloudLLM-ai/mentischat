@@ -111,3 +111,36 @@ test('the notice is shown and the parameter leaves the address bar', () => {
   assert.match(els['alerts-text'].textContent, /^3 wrong PINs were tried/);
   assert.equal(replaced, '/dashboard#rooms');
 });
+
+test('the World view loads its module once, keeps its slot, and is never redrawn by the poll', () => {
+  const els = {};
+  const appended = [];
+  const app = { id: 'app', innerHTML: '', addEventListener() {}, querySelectorAll() { return []; } };
+  const make = id => ({ id, hidden: true, textContent: '', innerHTML: '', addEventListener() {}, querySelectorAll() { return []; } });
+  const document = {
+    getElementById: id => (id === 'app' ? app : id === 'world-slot' ? (app.innerHTML.includes('id="world-slot"') ? make(id) : null)
+      : id === 'world-module' ? (appended.length ? appended[0] : null) : (els[id] ||= make(id))),
+    addEventListener() {}, querySelectorAll: () => [],
+    createElement: tag => ({ tag, listeners: {}, addEventListener(t, fn) { this.listeners[t] = fn; }, remove() { appended.splice(appended.indexOf(this), 1); } }),
+    head: { appendChild: el => appended.push(el) },
+  };
+  const location = { hash: '#world/lobby', search: '', pathname: '/dashboard' };
+  const context = vm.createContext({ document, window: {addEventListener() {}}, location, setInterval() {}, fetch: () => new Promise(() => {}), URLSearchParams });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  context.route();
+  assert.equal(state.view, 'world', '#world/<room> is the world view');
+  assert.match(app.innerHTML, /<div id="world-slot" class="world-slot"><\/div>/);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].type, 'module');
+  assert.equal(appended[0].src, '/dashboard/assets/world/world.js');
+  app.innerHTML += '<!-- the world drew here -->';
+  context.route();
+  assert.equal(appended.length, 1, 'loaded once');
+  assert.match(app.innerHTML, /the world drew here/, 'the slot is kept');
+  assert.ok(vm.runInContext('SELF_DRAWN', context).includes('world'));
+  assert.match(html, /<a class="link" href="#world" data-view="world"/);
+  // A daemon without the World files says so instead of an empty screen.
+  appended[0].listeners.error();
+  assert.equal(appended.length, 0);
+});

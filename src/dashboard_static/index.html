@@ -39,6 +39,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
     <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
     <a class="link" href="#stats" data-view="stats" title="Traffic, delivery latency and the busiest rooms and agents">Stats</a>
+    <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
     <a class="link" href="#settings" data-view="settings" title="The operator agent, the PIN, previews, the expiry sweep and the environment">Settings</a>
   </div>
   <dl class="hud" aria-label="Totals">
@@ -217,7 +218,7 @@ function setNav() {
   document.querySelectorAll('nav a.link').forEach(a => a.classList.toggle('active', a.dataset.view === state.view));
 }
 
-const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'logs', 'stats', 'settings'];
+const VIEWS = ['overview', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
 function route() {
   renderSeq++;
   const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
@@ -235,6 +236,7 @@ function route() {
 }
 
 function render() {
+  if (state.view === 'world') return renderWorld();
   if (state.view === 'activity') return renderActivity();
   if (state.view === 'logs') return renderLogs();
   if (state.view === 'stats') return renderStats();
@@ -1338,6 +1340,31 @@ function typing() {
     && (a.type !== 'checkbox' || a.id === 'previews');
 }
 
+// Views that draw and refresh themselves: the overview poll never redraws
+// them (a redraw would lose a feed's scroll, or restart the 3D world).
+const SELF_DRAWN = ['activity', 'mail', 'logs', 'stats', 'world'];
+
+// The 3D world (src/dashboard_static/world/) mounts itself into #world-slot;
+// its module is loaded on the first visit only, and it follows `#world/...`
+// and leaves when the hash does.
+const WORLD_MODULE = '/dashboard/assets/world/world.js';
+function renderWorld() {
+  if (!document.getElementById('world-slot')) {
+    app.innerHTML = '<h1 class="visually-hidden">World</h1><div id="world-slot" class="world-slot"></div>';
+  }
+  if (document.getElementById('world-module')) return;
+  const module = document.createElement('script');
+  module.type = 'module';
+  module.id = 'world-module';
+  module.src = WORLD_MODULE;
+  module.addEventListener('error', () => {
+    module.remove();
+    const slot = document.getElementById('world-slot');
+    if (slot) slot.innerHTML = '<div class="card empty">The World view could not be loaded. Reload the page to try again.</div>';
+  });
+  document.head.appendChild(module);
+}
+
 async function refreshOverview(force) {
   const seq = renderSeq;
   try {
@@ -1350,9 +1377,9 @@ async function refreshOverview(force) {
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
     updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
-    if (seq === renderSeq && state.view !== 'activity' && state.view !== 'mail' && state.view !== 'logs' && state.view !== 'stats' && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
+    if (seq === renderSeq && !SELF_DRAWN.includes(state.view) && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
   } catch (e) {
-    if (state.view !== 'activity' && state.view !== 'logs' && state.view !== 'stats') app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
+    if (!['activity', 'logs', 'stats', 'world'].includes(state.view)) app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
 }
 
@@ -1410,6 +1437,7 @@ const HELP_PLACES = {
   logs: ['Logs', 'The daemon\'s log, newest first. Choose a line to read it whole.'],
   stats: ['Stats', 'Traffic, delivery latency, and the busiest rooms and agents.'],
   settings: ['Settings', 'The operator agent, the PIN, previews, the sweep and the environment.'],
+  world: ['World', 'The rooms and agents in 3D, live. Walk into a room to watch it and speak as the operator.'],
 };
 function showHelp(target) {
   const [place, list, one] = HELP_PLACES[state.view] || HELP_PLACES.overview;

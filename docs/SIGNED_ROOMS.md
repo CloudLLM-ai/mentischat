@@ -311,7 +311,10 @@ that seat to the new key and journals a `rotate_key` record (the old key, the ne
 key, the counter and the old key's signature); replay verifies it and moves the
 same seat, without touching the room's counter watermarks. An invitation or a ban
 someone else placed under the old key is left alone (an older build moved them,
-and a replay still honours such a record): a ban still binds the name, an invitee
+and a replay still honours such a record): a ban still binds the name, and it also
+binds the keys the banned key was rotated to, under any name (the registry keeps
+the verified rotation lineage, 64 links per name, durably; a bus without a
+registry keeps it for the life of the process; an unban lifts both), an invitee
 is invited again, and a third party's hold can never veto or spend the owner's
 rotation. A rotation is refused `storage_full` only by a room whose own journal
 has no ordinary slot left for the seat; leave it, then rotate. Rotations are

@@ -617,7 +617,7 @@ fn apply(
             // The room's total is checked after every record, net of the
             // invitation this redeem spends: the live rule, `admits_seat`.
             state
-                .token_admits(room, token, name, key)
+                .token_admits(room, token, name, key, &[])
                 .map_err(|_| "redeem of an invite that does not admit")?;
             state.redeem(token, name, key);
             Ok(())

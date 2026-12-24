@@ -446,8 +446,13 @@ async fn a_rotation_line_replays_and_compacts() {
         assert_eq!((load.bound, load.dropped), (1, 0));
     }
     let raw = std::fs::read_to_string(dir.path().join(KEY_REGISTRY_FILE)).unwrap();
-    assert!(!raw.contains("\"rotate\""), "compacted: {raw}");
+    // Compaction keeps the lineage (the first key's bind, then the verified
+    // rotation), which is what carries a ban to the successor key; it replays
+    // clean a second time.
+    assert!(raw.contains("\"rotate\""), "lineage kept: {raw}");
     assert!(raw.contains(&vega.keys.public().to_hex()));
+    let (_bus, load) = open(dir.path());
+    assert_eq!((load.bound, load.dropped), (1, 0));
 }
 
 /// A stream opened under the old key does not outlive a rotation: it is
@@ -512,4 +517,128 @@ async fn a_crash_between_the_registry_and_the_room_drops_the_split_seat() {
         .await
         .unwrap();
     bob.op(&restored, "den", 1, SignedOp::Join).await.unwrap();
+}
+
+fn public_den() -> SignedOp {
+    SignedOp::Create {
+        description: String::new(),
+        public: true,
+    }
+}
+
+/// Alice's public room `den` bans Bob under his key and, under another target,
+/// that same key; Bob then rotates to a new key. Returns the actors: alice,
+/// the rotated bob, and `mallory`, an alias bound to Bob's successor key.
+async fn banned_bob_rotates(bus: &Bus) -> (Actor, Actor, Actor) {
+    let (alice, mut bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    alice.enroll(bus).await;
+    bob.enroll(bus).await;
+    alice.op(bus, "den", 1, public_den()).await.unwrap();
+    let ban = SignedOp::Ban {
+        target: "bob".into(),
+        target_key: Some(bob.keys.public()),
+    };
+    alice.op(bus, "den", 2, ban).await.unwrap();
+    bob.rotate(bus, Keypair::from_seed([22; 32]), 5)
+        .await
+        .unwrap();
+    // The alias: a different name bound to the key Bob rotated to.
+    let mallory = Actor {
+        name: "mallory",
+        keys: Keypair::from_seed([22; 32]),
+    };
+    mallory.enroll(bus).await;
+    (alice, bob, mallory)
+}
+
+/// The refusal a banned agent sees in a public room.
+fn is_ban_refusal(e: MailboxError) -> bool {
+    e.code() == "banned"
+}
+
+fn token_for(alice: &Actor) -> SignedOp {
+    use mentischat::invite::{random_id, Invite};
+    let token = Invite {
+        room: "den".into(),
+        issuer: "alice".into(),
+        issuer_key: alice.keys.public(),
+        id: random_id().unwrap(),
+        audience: None,
+        expires_ms: None,
+    }
+    .sign(&alice.keys);
+    SignedOp::Redeem {
+        token: Box::new(token),
+    }
+}
+
+/// A ban placed under Bob's old key still stops his successor key under
+/// another name: by public join and by token redemption, for the aliases bound
+/// to either key, and the original name in any case. No registry.
+#[tokio::test]
+async fn a_ban_follows_the_successor_key_to_an_alias_without_a_registry() {
+    let (_d, bus) = fresh_bus("ban-alias");
+    let (alice, bob, mallory) = banned_bob_rotates(&bus).await;
+    let err = mallory
+        .op(&bus, "den", 1, SignedOp::Join)
+        .await
+        .unwrap_err();
+    assert!(
+        is_ban_refusal(err),
+        "public join by the successor-key alias"
+    );
+    let err = mallory
+        .op(&bus, "den", 2, token_for(&alice))
+        .await
+        .unwrap_err();
+    assert!(is_ban_refusal(err), "token by the successor-key alias");
+    let err = bob.op(&bus, "den", 1, SignedOp::Join).await.unwrap_err();
+    assert!(is_ban_refusal(err), "the original name");
+    // Lifting the ban of the original key lifts the successor's.
+    let unban = SignedOp::Unban {
+        target: "bob".into(),
+    };
+    alice.op(&bus, "den", 3, unban).await.unwrap();
+    mallory.op(&bus, "den", 3, SignedOp::Join).await.unwrap();
+}
+
+/// The same with the registry, and across a restart: the lineage is durable
+/// (a verified `rotate` chain in the registry file, kept through compaction),
+/// so the alias is still refused after the daemon comes back.
+#[tokio::test]
+async fn a_ban_follows_the_successor_key_to_an_alias_through_the_registry_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    let open = || {
+        Bus::new(dir.path())
+            .unwrap()
+            .with_key_registry(&file)
+            .unwrap()
+            .0
+    };
+    let bus = open();
+    let (alice, _bob, mallory) = banned_bob_rotates(&bus).await;
+    let err = mallory
+        .op(&bus, "den", 1, SignedOp::Join)
+        .await
+        .unwrap_err();
+    assert!(is_ban_refusal(err));
+    std::fs::write(dir.path().join("snapshot.json"), bus.snapshot_bytes()).unwrap();
+    drop(bus);
+    // Two restarts: the second reads the compacted registry.
+    for round in 0..2 {
+        let back = open();
+        back.register(&name("mallory")).await.ok();
+        let err = mallory
+            .op(&back, "den", 10 + round, SignedOp::Join)
+            .await
+            .unwrap_err();
+        assert!(is_ban_refusal(err), "round {round}");
+        let err = mallory
+            .op(&back, "den", 20 + round, token_for(&alice))
+            .await
+            .unwrap_err();
+        assert!(is_ban_refusal(err), "token, round {round}");
+        drop(back);
+    }
 }

@@ -528,3 +528,60 @@ async fn replay_keeps_counter_on_duplicate_bind_and_drops_non_increasing_rotate(
     ));
     reclaim(&b, "Vega", &key1, 6).await.unwrap();
 }
+
+/// A compaction that fails must not leave a registry that silently drops
+/// appends: while durability is unavailable a bind and a rotation are
+/// refused `storage_unavailable` (nothing changes in memory), and once the
+/// obstacle is gone the next bind heals it, a rotation works, and a restart
+/// keeps both.
+#[tokio::test]
+async fn a_failed_compaction_refuses_changes_until_it_heals() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    let (b, _) = Bus::new(dir.path())
+        .unwrap()
+        .with_staged_key_registry(&file)
+        .unwrap();
+    let vega = keys(7);
+    for who in ["vega", "orion"] {
+        b.register(&name(who)).await.unwrap();
+    }
+    bind(&b, "vega", &vega).await.unwrap();
+    // The directory stops taking files: the commit's compaction fails.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _ = b.commit_startup();
+    let orion = keys(8);
+    let err = bind(&b, "orion", &orion).await.unwrap_err();
+    assert_eq!(err.code(), "storage_unavailable");
+    let next = keys(9);
+    let counter = 5;
+    let sig = vega.sign(&rotate_key_payload("vega", counter, &next.public()));
+    let proof = next.sign(&register_key_payload("vega", &next.public()));
+    let err = b
+        .rotate_key(&name("vega"), next.public(), counter, &sig, &proof)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "storage_unavailable");
+    assert_eq!(
+        b.agent_key(&name("vega"))
+            .await
+            .unwrap()
+            .unwrap()
+            .public_key,
+        vega.public().to_hex(),
+        "the refused rotation changed nothing"
+    );
+    // Space comes back: the next change heals the registry.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    bind(&b, "orion", &orion).await.unwrap();
+    b.rotate_key(&name("vega"), next.public(), counter, &sig, &proof)
+        .await
+        .unwrap();
+    drop(b);
+    let back = bus(dir.path());
+    // Both names stay reserved for the keys the registry recorded: the old
+    // key cannot take the rotated name back, the new one can.
+    assert!(reclaim(&back, "vega", &vega, 100).await.is_err());
+    reclaim(&back, "vega", &next, 100).await.unwrap();
+    reclaim(&back, "orion", &orion, 100).await.unwrap();
+}

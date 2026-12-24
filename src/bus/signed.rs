@@ -315,6 +315,7 @@ impl SignedState {
         token: &SignedInvite,
         name: &str,
         key: PublicKey,
+        lineage: &[PublicKey],
     ) -> Result<(), TokenFault> {
         let invite = &token.invite;
         let issuer = invite.issuer.to_ascii_lowercase();
@@ -331,7 +332,7 @@ impl SignedState {
         if self.pins.contains_key(name) {
             return Err(TokenFault::Member);
         }
-        if self.is_banned(name, Some(key)) {
+        if self.banned_under(name, key, lineage) {
             return Err(TokenFault::Banned);
         }
         Ok(())
@@ -510,6 +511,19 @@ impl SignedState {
     }
 
     /// Whether `name` (folded), or `key`, is banned.
+    /// [`is_banned`](Self::is_banned), and also banned when `key` descends, by
+    /// a verified chain of rotations (`lineage`: the keys it replaced), from a
+    /// key that is banned. A ban placed under an agent's old key therefore
+    /// still stops its successor key under another name, whichever name the
+    /// ban was placed on. It needs no journal record and no room capacity, so
+    /// nobody's rotation depends on it; an unban of the banned entry lifts it.
+    pub(super) fn banned_under(&self, name: &str, key: PublicKey, lineage: &[PublicKey]) -> bool {
+        self.is_banned(name, Some(key))
+            || lineage
+                .iter()
+                .any(|old| self.banned.values().any(|b| *b == Some(*old)))
+    }
+
     pub(super) fn is_banned(&self, name: &str, key: Option<PublicKey>) -> bool {
         self.banned.contains_key(name)
             || key.is_some_and(|k| self.banned.values().any(|b| *b == Some(k)))
@@ -1104,7 +1118,12 @@ impl Bus {
             match ring.bind(&found.name, key, *signature) {
                 Ok(true) => {}
                 Ok(false) => return Err(conflict()),
-                Err(e) => super::persist(Err(e)),
+                Err(e) => {
+                    tracing::error!(error = %e, "the key registry cannot record a binding; it is refused");
+                    return Err(MailErr::StorageUnavailable {
+                        fault: super::StoreFault::Write,
+                    });
+                }
             }
         }
         let binding = {
@@ -1250,8 +1269,14 @@ impl Bus {
                     });
                 }
                 Err(e) => {
+                    // The registry is the source of truth: a rotation it did
+                    // not record did not happen, and the promises go back
+                    // once, here.
                     state.release_rotation(&held);
-                    super::persist(Err(e))
+                    tracing::error!(error = %e, "the key registry cannot record the rotation; it is refused");
+                    return Err(MailErr::StorageUnavailable {
+                        fault: super::StoreFault::Write,
+                    });
                 }
             }
         }
@@ -1269,6 +1294,12 @@ impl Bus {
             st.key_packages.clear();
             st.last_resort = None;
         }
+        state
+            .rotated_from
+            .lock()
+            .entry(new_key)
+            .or_default()
+            .push(old);
         state.end_streams_of(&found);
         let moved = state.rotate_in_rooms(&found.name, &rotation, &held);
         drop(rotating);
@@ -2137,6 +2168,30 @@ impl State {
         })
     }
 
+    /// The keys `key` descends from by verified rotations: the registry's
+    /// lineage (durable) plus the rotations this process applied (which also
+    /// covers a bus without a registry, until it restarts), followed
+    /// transitively. A ban of any of them applies to `key`.
+    pub(super) fn key_lineage(&self, key: PublicKey) -> Vec<PublicKey> {
+        let mut found: Vec<PublicKey> = self
+            .keyring
+            .as_ref()
+            .map(|ring| ring.predecessors_of(key))
+            .unwrap_or_default();
+        let seen = self.rotated_from.lock();
+        let mut frontier = vec![key];
+        frontier.extend(found.iter().copied());
+        while let Some(next) = frontier.pop() {
+            for old in seen.get(&next).into_iter().flatten() {
+                if !found.contains(old) && *old != key {
+                    found.push(*old);
+                    frontier.push(*old);
+                }
+            }
+        }
+        found
+    }
+
     /// Promise one journal slot in every signed room that seats `name` (folded)
     /// under `old`, or give them all back and say `storage_full`: the rotation
     /// is refused whole, never applied to the rooms that have space and lost in
@@ -2260,11 +2315,13 @@ impl State {
         st.require_signed_member(&found, agent, room, key)?;
         st.require_admin(&found, agent)?;
         st.require_unpaused(&found)?;
-        if st
-            .signed
-            .as_ref()
-            .is_some_and(|s| s.is_banned(invitee_name.as_str(), Some(invitee_key)))
-        {
+        if st.signed.as_ref().is_some_and(|s| {
+            s.banned_under(
+                invitee_name.as_str(),
+                invitee_key,
+                &self.key_lineage(invitee_key),
+            )
+        }) {
             return Err(MailErr::Banned {
                 agent: invitee.name.to_string(),
                 room: found.name.to_string(),
@@ -2318,6 +2375,7 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.signed_room(room)?;
+        let lineage = self.key_lineage(key);
         if self.at_room_cap(agent, &agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
@@ -2350,7 +2408,7 @@ impl State {
             } else {
                 let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
                 let pinned = signed.invitations.get(name.as_str()).copied();
-                if signed.is_banned(name.as_str(), Some(key)) {
+                if signed.banned_under(name.as_str(), key, &lineage) {
                     // A private room still does not admit it exists.
                     return Err(if signed.public || pinned.is_some() {
                         MailErr::Banned {
@@ -2421,6 +2479,7 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.signed_room(room)?;
+        let lineage = self.key_lineage(key);
         if self.at_room_cap(agent, &agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
@@ -2443,13 +2502,13 @@ impl State {
             }
             let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
             let forged = signed
-                .token_admits(room.as_str(), token, name.as_str(), key)
+                .token_admits(room.as_str(), token, name.as_str(), key, &lineage)
                 .is_err_and(|f| f == TokenFault::Forged);
             if !forged {
                 st.require_unpaused(&found)?;
             }
             let signed = st.signed.as_ref().ok_or_else(|| not_a_signed_room(room))?;
-            match signed.token_admits(room.as_str(), token, name.as_str(), key) {
+            match signed.token_admits(room.as_str(), token, name.as_str(), key, &lineage) {
                 Ok(()) => {}
                 Err(TokenFault::Forged) => return Err(not_a_signed_room(room)),
                 Err(TokenFault::Spent) => return Err(refused("used")),

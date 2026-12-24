@@ -556,6 +556,7 @@ impl Bus {
                 &[],
                 self.now_ms(),
                 next_id,
+                None,
             )?;
         }
         self.restored_from_snapshot = false;
@@ -641,7 +642,7 @@ impl Bus {
                 .collect();
             let recs = snapshot::direct_mail(&self.state);
             let next_id = self.state.next_id.0.load(Relaxed);
-            if let Err(e) = store.replace_journal(&recs, &rooms, self.now_ms(), next_id) {
+            if let Err(e) = store.replace_journal(&recs, &rooms, self.now_ms(), next_id, None) {
                 journal.set_resync(true);
                 return Err(self.journal_failed(journal, &e));
             }

@@ -196,3 +196,48 @@ fn test_a_full_roster_refuses_the_operator_and_keeps_the_mail() {
         );
     }
 }
+
+/// The readiness commit is one transaction: a failure of its last metadata
+/// write (here a trigger aborting `last_started_ms`) rolls everything back,
+/// the same bus can retry, and a reopened store still has the snapshot, the
+/// journal, the receipts, the unread mail and the name hold.
+#[test]
+fn test_a_failing_last_metadata_write_rolls_the_whole_commit_back() {
+    for journal in [false, true] {
+        let dir = clean_stop(journal);
+        let before = fingerprint(dir.path());
+        let hold = |dir: &Path| {
+            Bus::new(dir)
+                .unwrap()
+                .with_staged_store(&db(dir), journal.then(JournalConfig::default))
+                .unwrap()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let bus = hold(dir.path());
+            let conn = rusqlite::Connection::open(db(dir.path())).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER stop_start BEFORE INSERT ON meta WHEN NEW.key = 'last_started_ms' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+            assert!(bus.commit_startup().is_err());
+            assert_eq!(fingerprint(dir.path()), before, "journal {journal}");
+            // A reopened store still has the mail and the held name.
+            drop(bus);
+            let again = hold(dir.path());
+            let inbox = again.check_inbox(&name("bob"), 0).await.unwrap();
+            assert!(inbox.messages.iter().any(|m| m.body.contains(MAIL)));
+            assert!(
+                again.register(&name("carol")).await.is_err(),
+                "carol's name is still held"
+            );
+            // The same bus retries once the fault is gone.
+            conn.execute_batch("DROP TRIGGER stop_start").unwrap();
+            let retry = hold(dir.path());
+            retry.commit_startup().unwrap();
+            assert_ne!(fingerprint(dir.path()).2, before.2);
+            retry.commit_startup().unwrap();
+        });
+    }
+}

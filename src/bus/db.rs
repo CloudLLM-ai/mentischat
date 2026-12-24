@@ -1317,27 +1317,10 @@ impl Store {
 
     /// Increment and return the recorded daemon start counter.
     pub(super) fn record_daemon_start(&self, now_ms: u64) -> Result<u64, StoreError> {
-        let conn = self.conn.lock();
-        let prev: u64 = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'daemon_starts'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let next = prev.saturating_add(1);
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('daemon_starts', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![next.to_string()],
-        )?;
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('last_started_ms', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![now_ms.to_string()],
-        )?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let next = daemon_start_tx(&tx, now_ms)?;
+        tx.commit()?;
         Ok(next)
     }
 
@@ -1853,6 +1836,7 @@ impl Store {
         rooms: &[RoomRec],
         now_ms: u64,
         next_id: u64,
+        counted_start: Option<u64>,
     ) -> Result<(), StoreError> {
         self.injected()?;
         let mut conn = self.conn.lock();
@@ -1875,6 +1859,10 @@ impl Store {
             Self::write_room(&tx, room, room_rec_is_encrypted(room), now_ms)?;
         }
         upsert_next_id_tx(&tx, next_id)?;
+        if let Some(started_ms) = counted_start {
+            // Readiness: the start is counted in the same commit.
+            daemon_start_tx(&tx, started_ms)?;
+        }
         tx.commit()?;
         mark_committed(rooms);
         Ok(())
@@ -1925,12 +1913,16 @@ impl Store {
     /// Journal-off start, committed: the clean-stop snapshot (read into memory
     /// at attach) and the journal rows an earlier run left are deleted in one
     /// transaction, so a failure keeps both.
-    pub(super) fn consume_for_journal_off(&self) -> Result<(), StoreError> {
+    pub(super) fn consume_for_journal_off(&self, started_ms: u64) -> Result<(), StoreError> {
         self.injected()?;
-        self.conn.lock().execute_batch(
-            "BEGIN; DELETE FROM state_snapshot WHERE id = 1; DELETE FROM mail_journal; \
-             DELETE FROM journal_receipts; COMMIT;",
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM state_snapshot WHERE id = 1; DELETE FROM mail_journal; \
+             DELETE FROM journal_receipts;",
         )?;
+        daemon_start_tx(&tx, started_ms)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2783,6 +2775,32 @@ fn note_counter_tx(
         ],
     )?;
     Ok(())
+}
+
+/// Count a daemon start and record when, inside `tx`: the last fallible
+/// write of the readiness commit, so a failure rolls the whole commit back.
+fn daemon_start_tx(tx: &rusqlite::Transaction<'_>, now_ms: u64) -> Result<u64, StoreError> {
+    let prev: u64 = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'daemon_starts'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let next = prev.saturating_add(1);
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('daemon_starts', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next.to_string()],
+    )?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('last_started_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![now_ms.to_string()],
+    )?;
+    Ok(next)
 }
 
 fn mark_committed(rooms: &[RoomRec]) {

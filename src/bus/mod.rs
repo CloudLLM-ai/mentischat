@@ -412,16 +412,18 @@ impl Bus {
         let now = self.now_ms();
         match *pending {
             Startup::Done => return Ok(()),
+            // One transaction each: the consumption and the start counters
+            // commit together or not at all, and `Done` is set only after.
             Startup::ReplaceJournal => store.replace_journal(
                 &snapshot::direct_mail(&self.state),
                 &[],
                 now,
                 self.state.next_id.0.load(Ordering::Relaxed),
+                Some(now),
             )?,
-            Startup::JournalOff => store.consume_for_journal_off()?,
+            Startup::JournalOff => store.consume_for_journal_off(now)?,
         }
         *pending = Startup::Done;
-        let _ = store.record_daemon_start(now)?;
         Ok(())
     }
 

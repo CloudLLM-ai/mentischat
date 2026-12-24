@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(shutdown): the short database wait belongs to a quarantine pass alone, and `Bus::close()` retries a locked save for up to five seconds, so a lock held for a moment during a stop no longer costs the unread mail (tenth operator review)
   - fix(rooms): a verified room whose restore-time trimming overflows its journal is kept whole in the file snapshot and the store, with its name reserved (not lost and not freed); a stop's quarantine wait follows its budget; the file-only downgrade hazard is documented
   - fix(rooms): the name of a room set aside for being unsavable is reserved durably (no second history under it), a stop that cannot set it aside fails and retries, a file-only bus saves the rest, and pending invitees lose their links
   - fix(rooms): a room whose journal outgrows its cap is set aside whole and closed at once, so the rest of the state saves and nothing more is accepted that cannot be kept

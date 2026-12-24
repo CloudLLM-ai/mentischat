@@ -2618,8 +2618,14 @@ impl Bus {
     /// roster, rooms and mail: when a SQLite [`Store`] is attached, write the
     /// full snapshot atomically and flush telemetry; otherwise write
     /// `{data_dir}/snapshot.json`.
+    ///
+    /// A save that fails because the database is locked is retried for up to
+    /// five seconds (the connection's ordinary wait), so a lock held for a
+    /// moment by another process does not cost the unread mail; a failure
+    /// after that is logged, not returned (use
+    /// [`close_checked`](Self::close_checked) to see it).
     pub async fn close(&self) {
-        let _ = self.close_checked(Duration::ZERO).await;
+        let _ = self.close_checked(db::DEFAULT_BUSY_TIMEOUT).await;
     }
 
     /// [`close`](Self::close) that retries a failed snapshot save for up to
@@ -2647,9 +2653,11 @@ impl Bus {
         self.state.release_all_streams();
         let (mut snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
         let started = Instant::now();
-        if let Some(store) = &self.store {
-            // Before the first attempt: a locked database must not hold the
-            // stop for the default timeout.
+        // Only a quarantine pass runs on the short wait (a locked database
+        // must not hold the stop past its budget room by room); the journal,
+        // telemetry and snapshot writes keep the ordinary wait below.
+        let short_wait = self.store.as_ref().filter(|_| !unsaved_rooms.is_empty());
+        if let Some(store) = short_wait {
             store.set_busy_timeout(SAVE_RETRY_EVERY);
         }
         // Rooms that can no longer be saved are set aside whole and taken out
@@ -2663,6 +2671,9 @@ impl Bus {
                 break;
             }
             tokio::time::sleep(SAVE_RETRY_EVERY).await;
+        }
+        if let Some(store) = short_wait {
+            store.set_busy_timeout(db::DEFAULT_BUSY_TIMEOUT);
         }
         if !stuck.is_empty() || self.store.is_some() || !self.state.set_aside.lock().is_empty() {
             let (again, more) = snapshot::capture_checked(&self.state);

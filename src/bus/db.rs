@@ -37,6 +37,8 @@ pub const STORE_FILE: &str = "mentischat.db";
 /// store at 3 instead of misreading it, and the first open of an older store
 /// first copies it (see `backup_before_upgrade`).
 const SCHEMA_VERSION: i64 = 3;
+/// How long a connection waits for a locked database unless a shutdown shortens it.
+pub(super) const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const BUCKET_MS: u64 = 60_000;
 const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_EVENTS: i64 = 5_000;
@@ -2925,7 +2927,11 @@ fn init_connection(
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5000i64)?;
+    conn.pragma_update(
+        None,
+        "busy_timeout",
+        DEFAULT_BUSY_TIMEOUT.as_millis() as i64,
+    )?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     if staged {

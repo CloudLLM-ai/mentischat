@@ -326,17 +326,25 @@ impl Dashboard {
             cfg
         });
         let setup_secret = if pin.source() == PinSource::Unset {
-            Some(config.setup_secret.clone().unwrap_or_else(|| {
-                let code = crate::invite::random_id()
+            let secret = choose_setup_secret(config.setup_secret.as_deref(), || {
+                crate::invite::random_id()
+                    .ok()
                     .map(|id| crate::signed::hex_encode(&id))
-                    .unwrap_or_default();
-                // Stderr, never the log buffer the dashboard serves: the
-                // code is for whoever runs the daemon.
-                eprintln!(
-                    "mentischat: dashboard first-time setup code: {code} (the dashboard asks for it when you set its PIN, because the PIN gives its holder the operator's powers over every room)"
-                );
-                code
-            }))
+            });
+            match &secret {
+                Some(code) if config.setup_secret.as_deref().map(str::trim) != Some(code) => {
+                    // Stderr, never the log buffer the dashboard serves: the
+                    // code is for whoever runs the daemon.
+                    eprintln!(
+                        "mentischat: dashboard first-time setup code: {code} (the dashboard asks for it when you set its PIN, because the PIN gives its holder the operator's powers over every room)"
+                    );
+                }
+                Some(_) => {}
+                None => tracing::error!(
+                    "no random setup code could be made, so the dashboard's first-time PIN setup is closed; set MENTISCHAT_DASHBOARD_PIN to use the dashboard"
+                ),
+            }
+            secret
         } else {
             None
         };
@@ -773,16 +781,43 @@ struct SetupForm {
     secret: String,
 }
 
+/// The code first-time PIN setup asks for: the configured one when it is not
+/// blank (trimmed), otherwise one from `random`. `None` closes the setup,
+/// which is what an RNG failure gives: there is never a guessable or empty
+/// code.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::dashboard::choose_setup_secret;
+///
+/// assert_eq!(choose_setup_secret(Some(" abc "), || None).as_deref(), Some("abc"));
+/// assert_eq!(choose_setup_secret(Some("  "), || Some("r".into())).as_deref(), Some("r"));
+/// assert_eq!(choose_setup_secret(None, || None), None);
+/// assert_eq!(choose_setup_secret(None, || Some(String::new())), None);
+/// ```
+pub fn choose_setup_secret(
+    configured: Option<&str>,
+    random: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    configured
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .or_else(random)
+        .filter(|c| !c.trim().is_empty())
+}
+
 /// `POST /dashboard/setup`: set the first PIN (only while there is none) and
 /// log in with it.
 async fn setup(State(ctx): State<Ctx>, Form(form): Form<SetupForm>) -> Response {
     // Only whoever runs the daemon has the code: a process that merely
     // reaches the port cannot choose the PIN and take the operator's powers.
-    let admitted = ctx
-        .setup_secret
-        .lock()
-        .as_deref()
-        .is_some_and(|code| pin::same_bytes(code.as_bytes(), form.secret.trim().as_bytes()));
+    let admitted = ctx.setup_secret.lock().as_deref().is_some_and(|code| {
+        !code.is_empty()
+            && !form.secret.trim().is_empty()
+            && pin::same_bytes(code.as_bytes(), form.secret.trim().as_bytes())
+    });
     if !admitted {
         let unset = ctx.pin.read().source() == PinSource::Unset;
         return Redirect::to(if unset {

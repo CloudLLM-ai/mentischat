@@ -2704,3 +2704,33 @@ async fn lookalike_hosts_are_not_the_daemons_own() {
         );
     }
 }
+
+/// A blank configured setup code is not a code: the dashboard makes its own
+/// (printed to standard error), so a blank or whitespace form field never
+/// sets the first PIN.
+#[tokio::test]
+async fn a_blank_setup_code_never_admits_a_blank_form_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(&dir.path().join("dash")).unwrap());
+    for blank in ["", "   "] {
+        let config = DashboardConfig {
+            pin: None,
+            dir: Some(dir.path().join("dash")),
+            operator: None,
+            secure_cookies: false,
+            setup_secret: Some(blank.to_string()),
+            ..Default::default()
+        };
+        let app = mentischat::build_router_with(bus.clone(), config)
+            .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+        for field in ["", "%20%20"] {
+            let r = send(&app, setup_form_with("hunter22", "hunter22", field)).await;
+            assert_eq!(
+                r.location(),
+                "/dashboard/setup?error=secret",
+                "{blank:?}/{field:?}"
+            );
+            assert!(r.cookie().is_none());
+        }
+    }
+}

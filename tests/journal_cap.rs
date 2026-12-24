@@ -12,6 +12,8 @@ use mentischat::errors::MailboxError;
 use mentischat::signed::{register_key_payload, Keypair, SignedOp};
 
 const CAP: u64 = 8192;
+/// Where ordinary changes stop: the last 2,304 slots are the recovery reserve.
+const SOFT: u64 = CAP - 2304;
 
 struct Member {
     name: &'static str,
@@ -89,18 +91,29 @@ async fn banned(bus: &Bus) -> Option<usize> {
         .map(|i| i.banned.len())
 }
 
-/// The last free slot takes the ban: it is accepted, and it is still there
-/// after a clean stop and after a crash.
+fn alice() -> Member {
+    Member {
+        name: "alice",
+        keys: Keypair::from_seed([1; 32]),
+    }
+}
+
+/// At the ordinary limit, ordinary changes (a Commit, a pause) are refused
+/// with `storage_full`, while the recovery operations still work (a ban, a
+/// leave), and what they did is there after a clean stop and after a crash.
 #[tokio::test]
-async fn test_the_last_journal_slot_takes_a_ban_that_survives_close_and_crash() {
+async fn test_recovery_operations_use_the_reserve_and_survive_close_and_crash() {
     for clean in [true, false] {
-        let (dir, next) = folder_with_journal(CAP - 1).await;
+        let (dir, next) = folder_with_journal(SOFT).await;
         let bus = open(dir.path());
-        let alice = Member {
-            name: "alice",
-            keys: Keypair::from_seed([1; 32]),
+        let commit = SignedOp::Send {
+            body: format!("mls/1 commit {} aa", SOFT - 2),
         };
-        alice.op(&bus, next, ban_bob()).await.unwrap();
+        let err = alice().op(&bus, next, commit).await.unwrap_err();
+        assert_eq!(err.code(), "storage_full");
+        let err = alice().op(&bus, next, SignedOp::Pause).await.unwrap_err();
+        assert_eq!(err.code(), "storage_full");
+        alice().op(&bus, next, ban_bob()).await.unwrap();
         assert_eq!(banned(&bus).await, Some(1));
         if clean {
             bus.close().await;
@@ -112,41 +125,55 @@ async fn test_the_last_journal_slot_takes_a_ban_that_survives_close_and_crash() 
     }
 }
 
-/// A full journal refuses the change with `storage_full` instead of applying
-/// it: the room is unchanged after the refusal, a clean stop and a crash.
+/// A member can always leave a full room, and a member's own key rotation is
+/// never vetoed by a room it holds a pin or an invitation in.
 #[tokio::test]
-async fn test_a_full_journal_refuses_changes_and_the_room_survives_close_and_crash() {
-    for clean in [true, false] {
-        let (dir, next) = folder_with_journal(CAP).await;
-        let bus = open(dir.path());
-        let alice = Member {
-            name: "alice",
-            keys: Keypair::from_seed([1; 32]),
-        };
-        let err = alice.op(&bus, next, ban_bob()).await.unwrap_err();
-        assert_eq!(err.code(), "storage_full");
-        let commit = SignedOp::Send {
-            body: format!("mls/1 commit {} aa", CAP - 2),
-        };
-        let err = alice.op(&bus, next + 1, commit).await.unwrap_err();
-        assert_eq!(err.code(), "storage_full");
-        assert_eq!(banned(&bus).await, Some(0));
-        if clean {
-            bus.close().await;
-        } else {
-            drop(bus);
-        }
-        let back = open(dir.path());
-        assert_eq!(banned(&back).await, Some(0), "the room is still there");
-    }
+async fn test_leave_and_rotation_are_not_refused_by_a_full_room() {
+    let (dir, next) = folder_with_journal(SOFT - 1).await;
+    let bus = open(dir.path());
+    let carol = Member::enroll("carol", 3, &bus).await;
+    let invite = SignedOp::Invite {
+        invitee: "carol".into(),
+        invitee_key: carol.keys.public(),
+    };
+    alice().op(&bus, next, invite).await.unwrap();
+    Member::enroll("dave", 4, &bus).await;
+    let second = SignedOp::Invite {
+        invitee: "dave".into(),
+        invitee_key: Keypair::from_seed([4; 32]).public(),
+    };
+    let err = alice().op(&bus, next + 1, second).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        "storage_full",
+        "the room is at its ordinary limit"
+    );
+    // Carol, only invited, rotates her key: not vetoed by the full room.
+    let new = Keypair::from_seed([33; 32]);
+    let new_key = new.public();
+    let counter = 1_000_000u64;
+    let sig = carol.keys.sign(&mentischat::signed::rotate_key_payload(
+        "carol", counter, &new_key,
+    ));
+    let proof = new.sign(&register_key_payload("carol", &new_key));
+    bus.rotate_key(&name("carol"), new_key, counter, &sig, &proof)
+        .await
+        .expect("rotation is not refused by an unrelated full room");
+    // Bob, a member, leaves.
+    let bob = Member {
+        name: "bob",
+        keys: Keypair::from_seed([2; 32]),
+    };
+    bob.op(&bus, 2, SignedOp::Leave).await.unwrap();
 }
 
-/// A change nobody asked for (a member leaving the roster) cannot be refused;
-/// when it overflows the journal the room is kept as last saved on a clean
-/// stop, not deleted with the snapshot that could not hold it.
+/// A roster drop is journaled in the reserve, so it never overflows: Bob
+/// deregisters and registers again with the same key before a clean stop, and
+/// after the restart he is not a member (nothing resurrects him) and the room
+/// is kept.
 #[tokio::test]
-async fn test_an_overflow_from_a_roster_drop_keeps_the_room_on_a_clean_stop() {
-    let (dir, _next) = folder_with_journal(CAP).await;
+async fn test_a_roster_drop_is_journaled_and_a_reclaimed_name_is_not_resurrected() {
+    let (dir, _next) = folder_with_journal(SOFT).await;
     let bus = open(dir.path());
     let bob = Keypair::from_seed([2; 32]);
     let proof = mentischat::bus::KeyProof {
@@ -156,7 +183,30 @@ async fn test_an_overflow_from_a_roster_drop_keeps_the_room_on_a_clean_stop() {
     bus.deregister_with(&name("bob"), Some(proof))
         .await
         .unwrap();
+    let counter = 2_000_000;
+    bus.register_with(
+        &name("bob"),
+        mentischat::bus::Registration {
+            reclaim: true,
+            proof: Some(mentischat::bus::KeyProof {
+                counter,
+                signature: bob.sign(&mentischat::signed::reclaim_payload("bob", counter)),
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     bus.close().await;
     let back = open(dir.path());
-    assert!(banned(&back).await.is_some(), "the room survived the stop");
+    let info = back
+        .signed_room_info(&name("alice"), &room("big"))
+        .await
+        .expect("the room survived the stop");
+    assert!(
+        info.members
+            .iter()
+            .all(|m| !m.agent.eq_ignore_ascii_case("bob")),
+        "bob left the room and was not put back"
+    );
 }

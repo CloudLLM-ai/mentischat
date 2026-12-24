@@ -47,6 +47,15 @@ const OBSOLETE_KINDS: [&str; 2] = ["operator", "operator_revoked"];
 
 /// Most journal records a signed room keeps; past it the room is not saved.
 pub(super) const MAX_JOURNAL: usize = 8192;
+
+/// Journal slots kept back from ordinary changes for the recovery operations
+/// (leave, remove, ban, adopt, key rotation). More than [`MAX_ROOM_MEMBERS`]
+/// so every member can still leave and be removed.
+pub(super) const RECOVERY_RESERVE: usize = 2304;
+
+/// The last journal slots, which a key rotation may not use: they stay for
+/// leave, remove, ban and adopt, so a spam of rotations cannot spend them.
+pub(super) const LAST_RESORT: usize = 256;
 /// Most Welcome bytes a room holds (see `signed.rs`).
 const MAX_ROOM_WELCOME_BYTES: usize = 1024 * 1024;
 

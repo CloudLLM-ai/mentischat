@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::rooms::{not_in_room, Room, RoomSend, RoomState};
-use super::signed_persist::{OpRec, MAX_JOURNAL};
+use super::signed_persist::{OpRec, LAST_RESORT, MAX_JOURNAL, RECOVERY_RESERVE};
 use super::state::{Agent, Key, State};
 use super::{
     validate_body, validate_description, Bus, LeaveOutcome, MailErr, Reach, RoomInfo, SendReceipt,
@@ -584,15 +584,40 @@ impl SignedState {
         }
     }
 
-    /// Room for one more journal record, or `storage_full`.
+    /// Room for one more journal record of an ordinary change, or
+    /// `storage_full`.
     ///
     /// A journaled operation is applied only after this passes, so the live
-    /// room never holds a change its journal cannot record: a room whose
-    /// journal is at [`MAX_JOURNAL`] refuses further journaled changes (a
-    /// deleted room is the way out) instead of applying them and then being
-    /// unable to save. Called under the room's lock, just before the change.
+    /// room never holds a change its journal cannot record. The journal's
+    /// last [`RECOVERY_RESERVE`] slots are not for ordinary changes (joins,
+    /// invitations, sends of Commits, pauses, promotions): they stay free for
+    /// the operations that get a member or the room out of trouble, see
+    /// [`reserve_recovery`](Self::reserve_recovery). Called under the room's
+    /// lock, just before the change.
     pub(super) fn reserve_slot(&self) -> Result<(), MailErr> {
-        if self.overflow || self.journal.len() >= MAX_JOURNAL {
+        self.reserve_below(MAX_JOURNAL - RECOVERY_RESERVE)
+    }
+
+    /// Room for one more record of a recovery operation: a leave, a removal or
+    /// ban, an adopt, or a key rotation. These may use the reserve, so nobody
+    /// can make them refusable by filling the room with ordinary records. A
+    /// rotation is allowed only above the last [`LAST_RESORT`] slots, which
+    /// stay for leave, remove, ban and adopt: rotation spam cannot spend them.
+    ///
+    /// The bound is real: each member can leave once and be removed once, bans
+    /// are capped, and ordinary joins stop below the reserve, so the reserve
+    /// outlasts every recovery operation a room can still see.
+    pub(super) fn reserve_recovery(&self, rotation: bool) -> Result<(), MailErr> {
+        let hard = if rotation {
+            MAX_JOURNAL - LAST_RESORT
+        } else {
+            MAX_JOURNAL
+        };
+        self.reserve_below(hard)
+    }
+
+    fn reserve_below(&self, limit: usize) -> Result<(), MailErr> {
+        if self.overflow || self.journal.len() >= limit {
             Err(MailErr::StorageFull { pending: 0 })
         } else {
             Ok(())
@@ -1985,7 +2010,7 @@ impl State {
             }
             let member = st.member_for(agent);
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            signed.reserve_slot()?;
+            signed.reserve_recovery(false)?;
             signed.check(&found, key, counter)?;
             signed
                 .adopt(name.as_str(), key)
@@ -2039,7 +2064,7 @@ impl State {
                 || signed.invitations.get(name) == Some(&old)
                 || signed.banned.get(name) == Some(&Some(old));
             if holds {
-                signed.reserve_slot()?;
+                signed.reserve_recovery(true)?;
             }
         }
         Ok(())
@@ -2366,7 +2391,7 @@ impl State {
                     room: found.name.to_string(),
                 });
             }
-            signed.reserve_slot()?;
+            signed.reserve_recovery(false)?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             st.drop_pin(name.as_str());
@@ -2462,7 +2487,11 @@ impl State {
             let mut st = found.inner.lock();
             st.require_signed_member(&found, agent, room, key)?;
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            signed.reserve_slot()?;
+            if matches!(op, SignedOp::Remove { .. } | SignedOp::Ban { .. }) {
+                signed.reserve_recovery(false)?;
+            } else {
+                signed.reserve_slot()?;
+            }
             signed.check(&found, key, counter)?;
             let target = signed
                 .manage(name.as_str(), op)

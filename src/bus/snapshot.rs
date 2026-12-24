@@ -892,12 +892,29 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> Option<
         .filter(|name| !st.members.contains_key(name.as_str()))
         .cloned()
         .collect();
+    // What the restore trims is journaled as the daemon's own `drop` records,
+    // so the next replay trims at the same point and the live room and its
+    // journal agree about what holds a seat.
+    let mut gone = gone;
+    gone.sort_unstable();
     for name in gone {
         signed.unseat(&name);
+        signed.record(&crate::bus::signed_persist::OpRec::dropped(&name));
     }
-    signed
+    let mut stale: Vec<String> = signed
         .invitations
-        .retain(|name, _| state.roster.get(name).is_some() && !st.members.contains_key(name));
+        .keys()
+        .filter(|name| state.roster.get(name).is_none() || st.members.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    stale.sort_unstable();
+    for name in stale {
+        signed.invitations.remove(&name);
+        signed.welcomes.remove(&name);
+        if state.roster.get(&name).is_none() {
+            signed.record(&crate::bus::signed_persist::OpRec::dropped(&name));
+        }
+    }
     let (pins, invitations) = (&signed.pins, &signed.invitations);
     signed
         .welcomes

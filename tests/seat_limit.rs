@@ -148,3 +148,57 @@ async fn test_a_redeem_at_the_total_is_net_of_the_invitation_and_replays() {
     dave.op(&bus, "packed", 1, redeem(&token)).await.unwrap();
     survives_two_restarts(&bus).await;
 }
+
+fn deregister_proof(who: &Actor, counter: u64) -> mentischat::bus::KeyProof {
+    mentischat::bus::KeyProof {
+        counter,
+        signature: who
+            .keys
+            .sign(&mentischat::signed::deregister_payload(&who.name, counter)),
+    }
+}
+
+/// An invitation whose invitee left the roster is pruned by the sweep, and the
+/// pruning is journaled: a room that was at its total admits one more join
+/// live, and a replay (two restores) sees the invitation go at the same point
+/// instead of counting a hold the live room no longer has.
+#[tokio::test]
+async fn test_a_pruned_invitation_is_journaled_so_replay_agrees() {
+    let (_d, bus) = common::fresh_bus("seat-prune");
+    packed(&bus, true, 1023).await;
+    let leaver = Actor::new("g0000", 3);
+    bus.deregister_with(&name("g0000"), Some(deregister_proof(&leaver, 1_000_000)))
+        .await
+        .unwrap();
+    bus.sweep().await.unwrap();
+    let carol = Actor::new("carol", 5);
+    carol.enroll(&bus).await;
+    carol
+        .op(&bus, "packed", 1, SignedOp::Join)
+        .await
+        .expect("the pruned invitation freed its place live");
+    survives_two_restarts(&bus).await;
+}
+
+/// The same invitee returns under another key after the sweep: it joins live
+/// as an open join, and the journal still replays.
+#[tokio::test]
+async fn test_a_pruned_invitee_returning_under_another_key_replays() {
+    let (_d, bus) = common::bus_with(
+        "seat-reuse",
+        mentischat::bus::Retention {
+            name_hold: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    packed(&bus, true, 3).await;
+    let leaver = Actor::new("g0000", 3);
+    bus.deregister_with(&name("g0000"), Some(deregister_proof(&leaver, 1_000_000)))
+        .await
+        .unwrap();
+    bus.sweep().await.unwrap();
+    let back = Actor::new("g0000", 9);
+    back.enroll(&bus).await;
+    back.op(&bus, "packed", 1, SignedOp::Join).await.unwrap();
+    survives_two_restarts(&bus).await;
+}

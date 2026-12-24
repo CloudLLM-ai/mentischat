@@ -841,11 +841,18 @@ impl RoomState {
         }
     }
 
-    /// Forget the key pinned by an invitation that will not be used.
+    /// Forget the key pinned by an invitation that will not be used, and
+    /// journal that it went (the same `drop` record as for a member): a replay
+    /// must see the invitation leave at the same point, or it would count a
+    /// hold the live room no longer has and refuse what the live room
+    /// admitted.
     pub(super) fn drop_invitation(&mut self, folded: &str) {
         if let Some(signed) = self.signed.as_mut() {
-            signed.invitations.remove(folded);
-            signed.welcomes.remove(folded);
+            if signed.invitations.remove(folded).is_some() {
+                signed.welcomes.remove(folded);
+                signed.forget_welcomes(folded);
+                signed.record(&OpRec::dropped(folded));
+            }
         }
     }
 }

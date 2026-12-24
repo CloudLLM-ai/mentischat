@@ -556,11 +556,16 @@ fn replay_dropped(state: &mut SignedState, record: &OpRec) -> Result<(), &'stati
         .map(|t| t.folded())
         .filter(|_| clean)
         .ok_or("malformed drop record")?;
-    if !state.pins.contains_key(&target) {
-        return Err("drop of a non-member");
+    if state.pins.contains_key(&target) {
+        state.unseat(&target);
+        return Ok(());
     }
-    state.unseat(&target);
-    Ok(())
+    // Or a pending invitation that went with its invitee (left the roster).
+    if state.invitations.remove(&target).is_some() {
+        state.welcomes.remove(&target);
+        return Ok(());
+    }
+    Err("drop of a non-member")
 }
 
 /// The rules of each operation after the first, as the live daemon applies them.

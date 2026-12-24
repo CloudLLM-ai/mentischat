@@ -632,12 +632,7 @@ impl Bus {
         let now = self.now_ms();
         let written = match self.state.rooms.get(folded) {
             Some(room) => {
-                let encrypted = room
-                    .inner
-                    .lock()
-                    .signed
-                    .as_ref()
-                    .is_some_and(|s| s.epoch > 0);
+                let encrypted = room.inner.lock().signed.as_ref().is_some_and(|s| s.secure);
                 match snapshot::room_rec(&room) {
                     Some(rec) => store.upsert_room(&rec, encrypted, now),
                     None => {

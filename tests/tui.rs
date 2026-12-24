@@ -1146,6 +1146,7 @@ fn sample_rooms() -> Vec<OperatorRoom> {
             public: true,
             signed: true,
             encrypted: false,
+            observed_mls: false,
             members: vec![
                 OperatorMember {
                     agent: "Agy".into(),
@@ -1171,6 +1172,7 @@ fn sample_rooms() -> Vec<OperatorRoom> {
             public: false,
             signed: true,
             encrypted: false,
+            observed_mls: false,
             members: vec![
                 OperatorMember {
                     agent: "operator".into(),
@@ -1719,6 +1721,7 @@ fn non_admin_private_room_shows_view_only_and_clear_error() {
         public: false,
         signed: true,
         encrypted: false,
+        observed_mls: false,
         members: vec![OperatorMember {
             agent: "Orion".into(),
             role: Some(Role::Admin),
@@ -2640,6 +2643,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         public: false,
         signed: true,
         encrypted: true,
+        observed_mls: false,
         paused: true,
         description: Some("MLS room".into()),
         members: vec![OperatorMember {
@@ -2657,6 +2661,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         public: true,
         signed: false,
         encrypted: false,
+        observed_mls: false,
         paused: false,
         description: None,
         members: vec![],
@@ -2669,6 +2674,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         public: false,
         signed: true,
         encrypted: false,
+        observed_mls: false,
         paused: false,
         description: None,
         members: vec![OperatorMember {
@@ -3097,6 +3103,7 @@ fn join_room(name: &str, public: bool) -> OperatorRoom {
         public,
         signed: true,
         encrypted: false,
+        observed_mls: false,
         members: vec![OperatorMember {
             agent: "Orion".into(),
             role: Some(Role::Admin),

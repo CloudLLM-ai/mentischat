@@ -646,7 +646,8 @@ function renderRoom() {
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
     ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
       <p class="muted">Pausing locks the room down and tells every member so; any admin can resume it. Deleting removes it for everyone.</p></div>` : ''}
-    ${r.encrypted ? '<div class="notice notice-warn">This room is end-to-end encrypted. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
+    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted when creating it, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
+    ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
     ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator has no seat or powers in it, and /broadcast does not reach it.</div>' : ''}
     <div class="two-col">
       <div>

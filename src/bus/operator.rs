@@ -83,8 +83,17 @@ pub struct OperatorRoom {
     pub public: bool,
     /// Its operations and messages are signed.
     pub signed: bool,
-    /// It carries MLS Commits: its bodies are end-to-end encrypted.
+    /// Its founder declared it end-to-end encrypted in the signed `create`
+    /// (`secure`): the daemon never posts plaintext to it and the operator has
+    /// no seat there. The one answer to "is this room encrypted" everywhere:
+    /// the overview, the posting form, the key-rotation guard and the stored
+    /// room rows. It is a declaration, not verified encryption.
     pub encrypted: bool,
+    /// MLS Commits were seen in a room that is not declared secure (created
+    /// before the flag existed, or by a client that did not set it). The
+    /// daemon treats it as the plaintext room it is signed as; this only tells
+    /// the owner the members may be encrypting their messages.
+    pub observed_mls: bool,
     /// Members sorted by name.
     pub members: Vec<OperatorMember>,
     /// Names invited and not yet joined, sorted.
@@ -444,7 +453,8 @@ impl Bus {
                     description: room.description.clone(),
                     public: !room.private,
                     signed: signed.is_some(),
-                    encrypted: signed.is_some_and(|s| s.epoch > 0),
+                    encrypted: signed.is_some_and(|s| s.secure),
+                    observed_mls: signed.is_some_and(|s| s.epoch > 0 && !s.secure),
                     members,
                     invited,
                     banned: signed

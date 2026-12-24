@@ -1982,14 +1982,13 @@ impl State {
 }
 
 impl State {
-    /// A signed room in which the member `name` (folded) signs with `key` and
-    /// that has accepted MLS Commits: an end-to-end encrypted room whose group
-    /// knows the key.
+    /// A signed room declared end-to-end encrypted in which the member `name`
+    /// (folded) signs with `key`: a room whose group knows the key.
     fn secure_room_of(&self, name: &str, key: PublicKey) -> Option<String> {
         self.rooms.entries().into_iter().find_map(|(_, room)| {
             let st = room.inner.lock();
             let signed = st.signed.as_ref()?;
-            (signed.epoch > 0 && signed.pins.get(name) == Some(&key)).then(|| room.name.to_string())
+            (signed.secure && signed.pins.get(name) == Some(&key)).then(|| room.name.to_string())
         })
     }
 

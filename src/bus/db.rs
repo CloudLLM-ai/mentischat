@@ -2751,13 +2751,13 @@ fn mail_params(rec: &super::journal::MailRec) -> (i64, &str, &str, String, &str,
     )
 }
 
-/// True when a serialized room's signed journal contains at least one MLS
-/// commit send (epoch > 0).
+/// True when a serialized room was founded end-to-end encrypted: its signed
+/// `create` is marked `secure`. The same answer as the live room's flag.
 fn room_rec_is_encrypted(room: &RoomRec) -> bool {
     room.signed.as_ref().is_some_and(|s| {
         s.journal
-            .iter()
-            .any(|op| op.kind == "send" && op.body.is_some())
+            .first()
+            .is_some_and(|op| op.kind == "create" && op.secure == Some(true))
     })
 }
 

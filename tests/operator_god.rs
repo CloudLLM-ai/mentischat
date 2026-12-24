@@ -1076,3 +1076,70 @@ async fn test_the_owners_rotation_procedures() {
         "the old pair is still the operator of the running daemon until it restarts"
     );
 }
+
+/// One answer to "is this room encrypted": the founder's declaration. A fake
+/// Commit in a plaintext room does not label it encrypted, hide its posting
+/// form or stop its members rotating a key; a declared room does all three
+/// before any Commit, and the stored row says the same. Observed MLS traffic
+/// in an undeclared room is reported separately.
+#[tokio::test]
+async fn test_encryption_status_follows_the_founders_declaration_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(STORE_FILE);
+    let bus = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+    let alice = Actor::new("alice", 1);
+    let bob = Actor::new("bob", 2);
+    alice.enroll(&bus).await;
+    bob.enroll(&bus).await;
+    alice.op(&bus, "plain", 1, create(false)).await.unwrap();
+    alice
+        .op(
+            &bus,
+            "plain",
+            2,
+            SignedOp::Send {
+                body: "mls/1 commit 0 aa".into(),
+            },
+        )
+        .await
+        .unwrap();
+    bob.op(&bus, "vault", 1, secure()).await.unwrap();
+
+    let view = bus.operator_view().await.unwrap();
+    let find = |n: &str| view.rooms.iter().find(|r| r.room == n).unwrap();
+    assert!(!find("plain").encrypted && find("plain").observed_mls);
+    assert!(find("vault").encrypted && !find("vault").observed_mls);
+    let column = |n: &str| -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT encrypted FROM rooms WHERE name_folded = ?1",
+                [n],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(column("plain"), 0);
+    assert_eq!(column("vault"), 1);
+
+    // Rotation: refused only where the room is declared encrypted.
+    let rotate = |who: &'static str, old: &Keypair, new_seed: u8, counter: u64| {
+        let new = Keypair::from_seed([new_seed; 32]);
+        let new_key = new.public();
+        let sig = old.sign(&mentischat::signed::rotate_key_payload(
+            who, counter, &new_key,
+        ));
+        let proof = new.sign(&register_key_payload(who, &new_key));
+        (new_key, sig, proof)
+    };
+    let (nk, sig, proof) = rotate("bob", &bob.keys, 50, 1_000_000);
+    let err = bus
+        .rotate_key(&name("bob"), nk, 1_000_000, &sig, &proof)
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "key_in_use", "bob founded a declared room");
+    let (nk, sig, proof) = rotate("alice", &alice.keys, 51, 1_000_000);
+    bus.rotate_key(&name("alice"), nk, 1_000_000, &sig, &proof)
+        .await
+        .expect("a fake Commit in a plaintext room does not pin the key");
+}

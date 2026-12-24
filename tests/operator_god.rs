@@ -1403,3 +1403,47 @@ fn test_two_first_installers_persist_only_the_winners_key() {
         assert_eq!(keys.len(), 1, "round {round}: {keys:?}");
     }
 }
+
+/// Demoting a retired operator takes only the grant: the automatic seat keeps
+/// its provenance, so after the founder leaves the heir is Bob, live and after
+/// every restore, Bob's pause as heir replays, and Boss cannot delete the room.
+#[tokio::test]
+async fn test_demoting_a_retired_operator_does_not_make_it_an_heir() {
+    let (_d, first) = common::fresh_bus("god-demote-heir");
+    let (alice, bob) = lobbies(&first).await;
+    let (_k, old_op) = operator("Boss", 9);
+    old_op.present(&first).await.unwrap();
+    let second = restart(&first).await;
+    let (_k2, new_op) = operator("Chief", 8);
+    new_op.present(&second).await.unwrap();
+    let promote = SignedOp::Promote {
+        target: "Boss".into(),
+    };
+    alice.op(&second, "lobby", 60, promote).await.unwrap();
+    let demote = SignedOp::Demote {
+        target: "Boss".into(),
+    };
+    alice.op(&second, "lobby", 61, demote).await.unwrap();
+    alice
+        .op(&second, "lobby", 62, SignedOp::Leave)
+        .await
+        .unwrap();
+    bob.op(&second, "lobby", 2, SignedOp::Pause).await.unwrap();
+    let mut bus = second;
+    for round in 0..2 {
+        bus = restart(&bus).await;
+        assert_eq!(bus.quarantined_rooms(), 0, "round {round}");
+        let info = bus
+            .signed_room_info(&name("bob"), &room("lobby"))
+            .await
+            .expect("the room replays");
+        assert!(info.paused, "Bob's pause as heir replays, round {round}");
+        new_op.present(&bus).await.unwrap();
+        let boss = Actor::new("Boss", 9);
+        let err = boss
+            .op(&bus, "lobby", 1000 + round, SignedOp::DeleteRoom)
+            .await
+            .unwrap_err();
+        assert_eq!(code(err), "not_an_admin", "round {round}");
+    }
+}

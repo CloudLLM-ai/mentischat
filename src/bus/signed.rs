@@ -190,6 +190,10 @@ pub(super) struct SignedState {
     /// of the past the admin rights it had when it signed; a room that is
     /// live derives the operator's rights from the current operator alone.
     adopted: HashMap<String, PublicKey>,
+    /// Replay only: adopted seats whose historical admin rights an old-style
+    /// demotion took back. The seat stays in [`adopted`](Self::adopted) (where
+    /// it came from, which keeps it out of succession) until it is unseated.
+    demoted_adopts: HashSet<String>,
     /// True while a journal replays (see [`adopted`](Self::adopted)).
     pub(super) replaying: bool,
 }
@@ -358,6 +362,7 @@ impl SignedState {
             secure: false,
             operator: None,
             adopted: HashMap::new(),
+            demoted_adopts: HashSet::new(),
             replaying: false,
         }
     }
@@ -447,6 +452,7 @@ impl SignedState {
             self.adopted
                 .get(name)
                 .is_some_and(|k| self.pins.get(name) == Some(k))
+                && !self.demoted_adopts.contains(name)
         } else {
             self.is_live_operator(name)
         }
@@ -465,6 +471,7 @@ impl SignedState {
         self.seats.remove(name);
         self.admins.remove(name);
         self.adopted.remove(name);
+        self.demoted_adopts.remove(name);
     }
 
     /// Whether the member `name` (folded) is an admin: one made admin, or,
@@ -536,8 +543,16 @@ impl SignedState {
                 // Journals written before admin rights were derived stored an
                 // operator's adopt as an admin grant: a replay lets a demotion
                 // of such a seat stand, as it was accepted then.
-                let legacy = self.replaying && self.adopted.remove(&target).is_some();
-                if !self.admins.remove(&target) && !legacy {
+                // An explicit grant is consumed first. Only without one does a
+                // replay take back the adopt's historical admin rights, and the
+                // seat keeps its provenance either way: a demoted automatic
+                // seat is still not an heir.
+                let explicit = self.admins.remove(&target);
+                let legacy = !explicit
+                    && self.replaying
+                    && self.adopted.contains_key(&target)
+                    && self.demoted_adopts.insert(target.clone());
+                if !explicit && !legacy {
                     return Err(Deny::NoTarget);
                 }
             }

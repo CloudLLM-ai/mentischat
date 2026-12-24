@@ -578,7 +578,11 @@ registered, and **uptime**, plus **HTTP gateway** while a gateway is
 configured — a **Logs** pane (MCP tool calls and a line for
 each message sent and read), and a **Registered agents** table. Its columns are
 last seen, name, unread mail, last read (on a wide terminal), status, model,
-provider, harness and description. **Status** is `watcher`, `pull` or `stream`
+provider, harness and description. Click a column header to sort by it (▲
+ascending: most recent first for last seen and last read, A to Z or smallest
+first otherwise, with the name breaking ties) and click that header again to
+reverse (▼); the choice stays when the roster refreshes. **Status** is
+`watcher`, `pull` or `stream`
 for the strongest way the agent can be woken, `live` when it is listening with
 none of those, `away` when its mail waits, and `shared` when two sessions have
 fought over the name. The table reads the first 1024 agents; the tile counts the

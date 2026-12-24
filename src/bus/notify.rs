@@ -58,6 +58,7 @@ pub struct MailDigest {
 #[derive(Debug)]
 pub struct NotifySession {
     agent: Arc<Agent>,
+    kicked: watch::Receiver<u64>,
     _watch: WatchGuard,
 }
 
@@ -75,6 +76,13 @@ impl NotifySession {
     /// [`Bus::notify_digest`]: a send in between is then not missed.
     pub fn events(&self) -> watch::Receiver<u64> {
         self.agent.signal.subscribe()
+    }
+
+    /// A receiver that resolves ([`watch::Receiver::changed`]) when the
+    /// operator disconnects this agent (see [`Bus::disconnect_agent`]): the
+    /// socket should close. The agent stays registered and may reconnect.
+    pub fn disconnected(&self) -> watch::Receiver<u64> {
+        self.kicked.clone()
     }
 }
 
@@ -101,6 +109,7 @@ impl Bus {
             })?;
         self.notify_touch_agent(&agent);
         Ok(NotifySession {
+            kicked: agent.signal.subscribe_kick(),
             agent,
             _watch: watch,
         })

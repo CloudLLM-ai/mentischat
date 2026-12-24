@@ -101,8 +101,8 @@ pub use model::{
 };
 pub use notify::{MailDigest, NotifySession};
 pub use operator::{
-    AgentRemoval, OperatorAgent, OperatorGap, OperatorMember, OperatorRoom, OperatorRoomMessage,
-    OperatorRoomRef, OperatorView, PRE_0_6_BACKUP,
+    AgentRemoval, Disconnected, OperatorAgent, OperatorGap, OperatorMember, OperatorRoom,
+    OperatorRoomMessage, OperatorRoomRef, OperatorView, PRE_0_6_BACKUP,
 };
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,

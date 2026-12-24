@@ -247,6 +247,7 @@ async fn serve(bus: &Bus, session: &NotifySession, socket: &mut WebSocket) -> En
     };
     // Subscribed before the first look, so mail landing in between rings.
     let mut events = session.events();
+    let mut kicked = session.disconnected();
     if let Some(ending) = announce(bus, session, socket, &mut pacing).await {
         return ending;
     }
@@ -266,6 +267,7 @@ async fn serve(bus: &Bus, session: &NotifySession, socket: &mut WebSocket) -> En
                 events.borrow_and_update();
                 announce(bus, session, socket, &mut pacing).await
             }
+            _ = kicked.changed() => Some(Ending::Close(4002, "disconnected by the operator")),
             _ = ping.tick() => on_ping(bus, session, socket, last_heard).await,
             frame = socket.recv() => match frame {
                 None | Some(Err(_)) | Some(Ok(Frame::Close(_))) => Some(Ending::Dropped),

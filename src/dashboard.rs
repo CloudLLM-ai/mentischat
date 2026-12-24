@@ -594,6 +594,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/rooms/{room}/invites", post(api_create_invite))
         .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
+        .route("/agents/{agent}/{action}", post(api_agent_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
         .route("/events", events::route(&ctx))
@@ -943,6 +944,7 @@ fn error(e: &MailboxError) -> Response {
 /// | `gateway_not_configured` | 409 | Switching a gateway that is not set up |
 /// | `gateway_shutting_down` | 409 | Switching a gateway while it stops |
 /// | `secure_room` | 409 | Managing an end-to-end encrypted room, whose group its members' clients run |
+/// | `forbidden` | 403 | An agent action aimed at the operator agent itself |
 /// | `operator_unavailable` | 503 | The operator agent cannot be loaded |
 /// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
 /// | `invalid_host` | 400 | The remote dashboard's prompt was asked with a malformed `Host` |
@@ -953,7 +955,7 @@ fn error(e: &MailboxError) -> Response {
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 18] = [
+pub const ERROR_CODES: [&str; 19] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -972,6 +974,7 @@ pub const ERROR_CODES: [&str; 18] = [
     "operator_unavailable",
     "too_many_streams",
     "invalid_host",
+    "forbidden",
 ];
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
@@ -1617,6 +1620,133 @@ async fn api_room_action(
         Ok(outcome) => Json(outcome).into_response(),
         Err(e) => error(&e),
     }
+}
+
+/// What the dashboard may do to one agent, from the path of
+/// `POST /dashboard/api/agents/{agent}/{action}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentAction {
+    /// Close its live connections; it stays registered.
+    Disconnect,
+    /// Remove it from every room it is in.
+    KickAll,
+    /// Drop it from the roster; its key binding keeps the name reserved.
+    Deregister,
+    /// Drop it from the roster and unbind its key: the name is free.
+    Delete,
+}
+
+impl AgentAction {
+    fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "disconnect" => Self::Disconnect,
+            "kick-all" => Self::KickAll,
+            "deregister" => Self::Deregister,
+            "delete" => Self::Delete,
+            _ => return None,
+        })
+    }
+}
+
+/// `POST /dashboard/api/agents/{agent}/{action}`: one operator action on one
+/// agent: `disconnect`, `kick-all`, `deregister` or `delete`. The operator is
+/// god here, so no room role is needed, but the operator agent itself is
+/// refused (`forbidden`). Behind the session and the same-origin checks like
+/// every other post, and available on the remote dashboard too.
+///
+/// * `disconnect` closes its streams and notify sockets; it stays registered.
+/// * `kick-all` removes it from every room the operator may act in, each room
+///   told as for a room kick; end-to-end encrypted rooms are reported under
+///   `skipped` because their group belongs to the members' clients.
+/// * `deregister` removes it from the roster and discards its waiting mail;
+///   its key binding stays, so only its own key can take the name again.
+/// * `delete` does that and unbinds the key, so any key may take the name.
+async fn api_agent_action(
+    State(ctx): State<Ctx>,
+    Path((agent, action)): Path<(String, String)>,
+) -> Response {
+    let Some(action) = AgentAction::parse(&action) else {
+        return error(&MailboxError::NotFound);
+    };
+    let name = match AgentName::parse(&agent) {
+        Ok(name) => name,
+        Err(e) => return error(&e),
+    };
+    if ctx
+        .operator()
+        .is_ok_and(|op| op.name().folded() == name.folded())
+    {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the operator agent is the dashboard's own identity: it cannot be disconnected, kicked or removed",
+        );
+    }
+    let done = match action {
+        AgentAction::Disconnect => ctx.bus.disconnect_agent(&name).await.map(|d| {
+            json!({ "agent": d.agent, "action": "disconnect", "streams": d.streams, "watchers": d.watchers })
+        }),
+        AgentAction::KickAll => kick_everywhere(&ctx, &name).await,
+        AgentAction::Deregister | AgentAction::Delete => {
+            let free = action == AgentAction::Delete;
+            ctx.bus.operator_deregister(&name, free).await.map(|out| {
+                json!({
+                    "agent": out.agent,
+                    "action": if free { "delete" } else { "deregister" },
+                    "discarded": out.discarded,
+                    "nameFreed": free,
+                })
+            })
+        }
+    };
+    match done {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => error(&e),
+    }
+}
+
+/// Kick `name` out of every room it is in, as the operator.
+async fn kick_everywhere(ctx: &Ctx, name: &AgentName) -> Result<Value, MailboxError> {
+    ctx.bus.whois(name).await?;
+    let op = ctx.operator().map_err(|_| MailboxError::NotFound)?;
+    let view = ctx.bus.operator_view().await?;
+    let rooms: Vec<String> = view
+        .rooms
+        .iter()
+        .filter(|r| {
+            r.members
+                .iter()
+                .any(|m| m.agent.eq_ignore_ascii_case(name.as_str()))
+        })
+        .map(|r| r.room.clone())
+        .collect();
+    let (mut kicked, mut skipped) = (Vec::new(), Vec::new());
+    for room in rooms {
+        let outcome = kick_in(ctx, op, &room, name).await;
+        match outcome {
+            Ok(()) => kicked.push(room),
+            Err(code) => skipped.push(json!({ "room": room, "reason": code })),
+        }
+    }
+    tracing::info!(agent = %name, action = "kick-all", kicked = kicked.len(), skipped = skipped.len(), "agent kicked by the operator");
+    Ok(
+        json!({ "agent": name.as_str(), "action": "kick-all", "kicked": kicked, "skipped": skipped }),
+    )
+}
+
+/// One room's kick, or the code of why it was not made.
+async fn kick_in(ctx: &Ctx, op: &Operator, room: &str, name: &AgentName) -> Result<(), String> {
+    let room = RoomName::parse(room).map_err(|e| e.code().to_string())?;
+    if ctx.bus.room_encrypted(&room).ok().flatten() == Some(true) {
+        return Err("secure_room".into());
+    }
+    let signed = SignedOp::Remove {
+        target: name.to_string(),
+    };
+    act_with_notice(&ctx.bus, op, &room, signed, None)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.code().to_string())
 }
 
 /// Apply an operator action and announce successful pause/resume changes in

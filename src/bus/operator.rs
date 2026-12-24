@@ -500,6 +500,18 @@ impl Bus {
     }
 }
 
+/// What [`Bus::disconnect_agent`] closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disconnected {
+    /// The agent's name as registered.
+    pub agent: String,
+    /// Streams that were open.
+    pub streams: usize,
+    /// Notify sockets that were open.
+    pub watchers: usize,
+}
+
 /// What [`Bus::remove_absent_agent`] did.
 #[derive(Debug)]
 pub enum AgentRemoval {
@@ -565,6 +577,96 @@ impl Bus {
             agent,
             discarded,
         }))
+    }
+
+    /// End every live connection of `name` (its streams and notify sockets)
+    /// without removing it: the agent stays on the roster with its mail and
+    /// rooms and may reconnect at once. For the dashboard's Disconnect.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered` when the name is not on the roster; `operator_protected`
+    /// for the daemon's own operator agent; `shutting_down`.
+    pub async fn disconnect_agent(
+        &self,
+        name: &crate::names::AgentName,
+    ) -> Result<Disconnected, MailErr> {
+        let state = self.open()?;
+        let key = name.folded();
+        let agent = state
+            .roster
+            .get(&key)
+            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        if state.residents.read().contains(&key) {
+            return Err(MailErr::OperatorProtected {
+                agent: agent.name.to_string(),
+                room: String::new(),
+            });
+        }
+        let presence = agent.signal.presence();
+        state.end_streams_of(&agent);
+        agent.signal.disconnect_sockets();
+        agent.signal.ring();
+        tracing::info!(agent = %agent.name, action = "disconnect", "agent disconnected by the operator");
+        Ok(Disconnected {
+            agent: agent.name.to_string(),
+            streams: presence.streams,
+            watchers: presence.watchers,
+        })
+    }
+
+    /// Remove `name` from the roster at the operator's word, with no proof of
+    /// its key: its mail is discarded, it leaves its rooms and its parked
+    /// pulls fail `unregistered`.
+    ///
+    /// With `free_name` false a bound name stays reserved for its key (the
+    /// real agent can come back with `reclaim`). With `free_name` true the
+    /// key binding and the name's hold are dropped too, so anyone may take the
+    /// name afterwards.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered` when the name is not on the roster; `operator_protected`
+    /// for the daemon's own operator agent; `shutting_down`.
+    pub async fn operator_deregister(
+        &self,
+        name: &crate::names::AgentName,
+        free_name: bool,
+    ) -> Result<super::DiscardOutcome, MailErr> {
+        let state = self.open()?;
+        let key = name.folded();
+        let agent = state
+            .roster
+            .get(&key)
+            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        if state.residents.read().contains(&key) {
+            return Err(MailErr::OperatorProtected {
+                agent: agent.name.to_string(),
+                room: String::new(),
+            });
+        }
+        let now_ms = self.now_ms();
+        let until_ms = now_ms.saturating_add(self.retention().name_hold.as_millis() as u64);
+        let (agent, discarded, room_keys) = state
+            .remove_agent(&key, Some(agent.gen), until_ms)
+            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        if free_name {
+            if let Some(ring) = &state.keyring {
+                super::persist(ring.release(&key));
+            }
+            state.holds.lock().remove(&key);
+        }
+        let agent = agent.name.to_string();
+        self.store_removal(&key, &room_keys);
+        self.telemetry
+            .record_event("agent_deregistered", Some(&agent), None, None, now_ms);
+        tracing::info!(
+            %agent,
+            discarded,
+            action = if free_name { "delete" } else { "deregister" },
+            "agent removed by the operator"
+        );
+        Ok(super::DiscardOutcome { agent, discarded })
     }
 
     /// Never let the idle sweep drop `name`: for the daemon's own operator

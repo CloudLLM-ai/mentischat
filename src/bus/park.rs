@@ -66,6 +66,9 @@ pub(super) struct Signal {
     /// (or the latest, when several land between two looks), and none takes
     /// a wake away from a parked pull, which has its own [`Notify`].
     mail: watch::Sender<u64>,
+    /// Bumped when the operator disconnects the agent: every notify socket
+    /// open at that moment ends (see [`Signal::disconnect_sockets`]).
+    kick: watch::Sender<u64>,
 }
 
 impl Default for Signal {
@@ -78,6 +81,7 @@ impl Default for Signal {
             streams: AtomicUsize::new(0),
             takeovers: AtomicU64::new(0),
             mail: watch::channel(0).0,
+            kick: watch::channel(0).0,
         }
     }
 }
@@ -161,6 +165,18 @@ impl Signal {
         if self.watching() > 0 {
             self.mail.send_modify(|n| *n = n.wrapping_add(1));
         }
+    }
+
+    /// End every notify socket open on this agent: each sees its
+    /// [`subscribe_kick`](Self::subscribe_kick) receiver change and closes.
+    pub(super) fn disconnect_sockets(&self) {
+        self.kick.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// A receiver that resolves when [`disconnect_sockets`](Self::disconnect_sockets)
+    /// is called after this point, for a new notify socket.
+    pub(super) fn subscribe_kick(&self) -> watch::Receiver<u64> {
+        self.kick.subscribe()
     }
 
     /// A receiver that has already seen everything rung so far, for a new

@@ -71,9 +71,10 @@ macro_rules! ui_asset {
 /// Every file of the theme; any other path under [`UI_PATH`] is `404`. The
 /// fonts are under the SIL Open Font License, whose text has to travel with
 /// them, so the licences are served too.
-pub const UI_ASSETS: [UiAsset; 10] = [
+pub const UI_ASSETS: [UiAsset; 11] = [
     ui_asset!("theme.css", CSS),
     ui_asset!("retro.js", JS),
+    ui_asset!("agents.js", JS),
     ui_asset!("fonts/PressStart2P-Regular.woff2", FONT),
     ui_asset!("fonts/Silkscreen-Regular.woff2", FONT),
     ui_asset!("fonts/Silkscreen-Bold.woff2", FONT),

@@ -782,11 +782,14 @@ struct RoomLog {
 /// dropped for being invalid or over a cap (the whole room counts as one).
 fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     let Ok(room_name) = RoomName::parse(&rec.name) else {
-        return 1;
+        return set_aside(state, rec, "the room's name is not valid");
     };
     let key = room_name.folded();
-    if state.rooms.get(&key).is_some() || state.rooms.len() >= MAX_ROOMS {
-        return 1;
+    if state.rooms.get(&key).is_some() {
+        return set_aside(state, rec, "another room already holds this name");
+    }
+    if state.rooms.len() >= MAX_ROOMS {
+        return set_aside(state, rec, "the daemon is at its room limit");
     }
     // A signed room is rebuilt by replaying and re-verifying its signed
     // records; one that does not verify is rejected whole, here, before it
@@ -810,6 +813,19 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
             }
         }
     };
+    // A room that lists members of whom none is on the roster is a damaged
+    // roster, not a room that ended: a room that ends on purpose is deleted
+    // (its row goes), and a signed room whose journal left no seat at all
+    // shows it ended. Neither is restored, and the first is kept whole.
+    let listed = !rec.members.is_empty();
+    let roster_has_a_member = rec
+        .members
+        .iter()
+        .any(|m| state.roster.get(&m.name.to_ascii_lowercase()).is_some());
+    let ended_on_purpose = replayed.as_ref().is_some_and(|r| r.state.pins.is_empty());
+    if listed && !roster_has_a_member && !ended_on_purpose {
+        return set_aside(state, rec, "none of the room's members is on the roster");
+    }
     let saved_members = match &replayed {
         Some(r) => rec
             .members
@@ -942,6 +958,14 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> Option<
 /// A room's retained messages: the newest [`State::room_capacity`] of the
 /// valid ones whose id is free, oldest first, as many as the byte budget
 /// takes.
+/// Keep a room that could not be restored, whole, for the store's
+/// quarantine (written before anything deletes it), and count it as skipped.
+fn set_aside(state: &State, rec: RoomRec, why: &str) -> usize {
+    tracing::error!(room = %rec.name, why, "a room could not be restored; it is set aside, not deleted");
+    state.quarantine.lock().push((rec, why.to_string()));
+    1
+}
+
 fn restore_room_log(
     state: &State,
     ids: &mut HashSet<u64>,

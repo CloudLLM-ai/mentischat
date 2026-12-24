@@ -204,3 +204,77 @@ async fn test_a_malformed_crash_row_is_quarantined_as_raw_text() {
     );
     assert_eq!(kept.len(), 2, "no duplicates: {kept:?}");
 }
+
+/// A store whose only agent row is damaged, with an intact plain room that
+/// agent sat in, as a crash left it (no clean-stop snapshot).
+async fn store_with_a_damaged_sole_agent() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = open(dir.path()).unwrap();
+    register(&bus, &["alice"]).await;
+    bus.create_room(&name("alice"), &room("lab"), false, None)
+        .await
+        .unwrap();
+    bus.close().await;
+    let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
+    conn.execute("DELETE FROM state_snapshot", []).unwrap();
+    conn.execute(
+        "UPDATE agents SET record_json = '{broken agent' WHERE name_folded = 'alice'",
+        [],
+    )
+    .unwrap();
+    store_room_survives(&conn);
+    dir
+}
+
+fn store_room_survives(conn: &rusqlite::Connection) {
+    let rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM rooms WHERE name_folded = 'lab'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "the fixture has the room");
+}
+
+/// A room none of whose members could be restored (the roster lost its only
+/// agent) is not deleted by the next save: it is set aside whole, and is
+/// still there after a close and two more starts.
+#[tokio::test]
+async fn test_a_room_whose_members_were_all_lost_is_quarantined_not_deleted() {
+    let dir = store_with_a_damaged_sole_agent().await;
+    for _ in 0..3 {
+        open(dir.path()).unwrap().close().await;
+    }
+    let kept = quarantined(dir.path());
+    assert!(
+        kept.iter()
+            .any(|(n, raw)| n == "lab" && raw.contains("Alice")),
+        "the room is kept whole: {kept:?}"
+    );
+    assert!(
+        kept.iter().any(|(_, raw)| raw == "{broken agent"),
+        "{kept:?}"
+    );
+}
+
+/// A legacy file none of whose entities survive its replay (one room with an
+/// invalid name) still has its failures set aside before the database's own
+/// state replaces it.
+#[tokio::test]
+async fn test_a_legacy_file_with_no_surviving_entity_is_quarantined() {
+    let dir = tempfile::tempdir().unwrap();
+    open(dir.path()).unwrap().close().await;
+    let mut snap: Value = serde_json::from_slice(&legacy_snapshot().await).unwrap();
+    snap["agents"] = json!([]);
+    snap["rooms"][0]["name"] = json!("bad name!");
+    std::fs::write(dir.path().join("snapshot.json"), snap.to_string()).unwrap();
+    let bus = open(dir.path()).unwrap();
+    bus.close().await;
+    let kept = quarantined(dir.path());
+    assert!(
+        kept.iter().any(|(n, _)| n == "bad name!"),
+        "the file's room is kept: {kept:?}"
+    );
+    assert!(!dir.path().join("snapshot.json").exists());
+}

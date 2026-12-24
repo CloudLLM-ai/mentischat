@@ -602,13 +602,17 @@ impl Bus {
         if !staged {
             let _ = store.record_daemon_start(now)?;
         }
+        // A legacy file's failures are set aside before any state is
+        // replaced, whether or not anything in it survived the replay: a file
+        // with no surviving entity must not be the end of its rooms.
+        if self.legacy_snapshot {
+            self.replay_legacy_with_stored_keys(&store)?;
+            self.quarantine_failed_rooms(&store, now)?;
+        }
         let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
         // Read before `restore_state`, which consumes the snapshot row.
         self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;
         if has_legacy_state {
-            if self.legacy_snapshot {
-                self.replay_legacy_with_stored_keys(&store)?;
-            }
             // Set aside, durably, before the sync below replaces the live
             // tables and before the file is removed: what the replay could
             // not verify must not exist only in the file about to go.

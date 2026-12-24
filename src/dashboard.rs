@@ -561,8 +561,8 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/rooms/{room}/{action}", post(api_room_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
-        .layer(middleware::from_fn_with_state(
         .route("/events", events::route(&ctx))
+        .layer(middleware::from_fn_with_state(
             ctx.clone(),
             require_session_api,
         ));
@@ -907,10 +907,10 @@ fn error(e: &MailboxError) -> Response {
 /// | `gateway_shutting_down` | 409 | Switching a gateway while it stops |
 /// | `secure_room` | 409 | Managing an end-to-end encrypted room, whose group its members' clients run |
 /// | `operator_unavailable` | 503 | The operator agent cannot be loaded |
+/// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
 ///
 /// ```
 /// use mentischat::dashboard::ERROR_CODES;
-/// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
 ///
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
@@ -932,16 +932,13 @@ pub const ERROR_CODES: [&str; 17] = [
     "secure_room",
     "unsigned_room",
     "operator_unavailable",
+    "too_many_streams",
 ];
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
-    "too_many_streams",
     (status, Json(json!({ "error": code, "message": message }))).into_response()
 }
 
-/// `GET /dashboard/api/overview`: agents, rooms, counts, the operator agent
-/// and the dashboard's own settings.
-async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 /// The `429` for a live event stream past the cap (see `events`).
 fn too_many_streams() -> Response {
     refuse(
@@ -951,6 +948,9 @@ fn too_many_streams() -> Response {
     )
 }
 
+/// `GET /dashboard/api/overview`: agents, rooms, counts, the operator agent
+/// and the dashboard's own settings.
+async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     // An open dashboard is what the activity feed records for.
     ctx.bus.watch_activity();
     match ctx.bus.operator_view().await {

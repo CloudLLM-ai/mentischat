@@ -160,6 +160,12 @@ export function resultText(id, name, room, reply) {
   }
 }
 
+/** Whether the toast after action `id` stays up until dismissed: a Kick all that skipped rooms
+ * lists each one and why, which takes longer to read than a toast lasts. */
+export function holdsResult(id, reply) {
+  return id === 'kick-all' && Array.isArray(reply?.skipped) && reply.skipped.length > 0;
+}
+
 const VERBS = { whisper: 'whisper to', kick: 'kick', ban: 'ban', promote: 'promote', demote: 'demote', disconnect: 'disconnect', 'kick-all': 'kick', deregister: 'deregister', delete: 'delete' };
 
 /** The toast after action `id` on `name` failed with `error` (`{ message?, code? }`). */

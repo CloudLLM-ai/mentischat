@@ -1,11 +1,12 @@
 // Run with node --test tests/world_agentmenu.mjs. The World view's agent action card: which
 // actions it offers for which agent and where, the Operator's own sprite, what a destructive
 // action says before it runs, the request each action sends and what the toast says after.
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent,
+  agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult,
 } from '../src/dashboard_static/world/agentmenu.js';
 
 const lobby = { name: 'Lobby', key: 'lobby', members: ['Vega', 'Rigel', 'Operator'], admins: ['Vega', 'Operator'], secure: false };
@@ -116,4 +117,52 @@ test('the card describes the agent from what the overview knows', () => {
   assert.equal(bare.runs, 'harness and model not given');
   assert.equal(bare.status, 'away (asleep) · name shared by two sessions');
   assert.equal(bare.key, 'no key on file');
+});
+
+test('a Kick all result that skipped rooms stays up until dismissed; every other toast fades', () => {
+  assert.equal(holdsResult('kick-all', { kicked: ['a'], skipped: [{ room: 'v', reason: 'secure_room' }] }), true);
+  assert.equal(holdsResult('kick-all', { kicked: ['a'], skipped: [] }), false);
+  assert.equal(holdsResult('deregister', { discarded: 1 }), false);
+  assert.equal(holdsResult('kick-all', null), false);
+});
+
+// The view's own toast() and dismissToast(), run on a stand-in for the view: view.js imports
+// three.js, so the two methods are lifted out of its source.
+const viewSrc = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
+function viewToast() {
+  const method = name => viewSrc.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
+  const timers = new Map(); let next = 1;
+  const make = new Function('setTimeout', 'clearTimeout', `return class { ${method('toast')} ${method('dismissToast')} };`);
+  const View = make((f, ms) => { timers.set(next, { f, ms }); return next++; }, id => timers.delete(id));
+  const v = new View();
+  v.dom = { toast: { className: 'w3d-toast', textContent: '', title: '' } };
+  return { v, el: v.dom.toast, timers };
+}
+
+test('the World toast fades after 4.2 s unless held; a held one waits for a click or Escape', () => {
+  const { v, el, timers } = viewToast();
+  v.toast('Whispered to Rigel.');
+  assert.equal(el.className, 'w3d-toast w3d-show');
+  assert.deepEqual([...timers.values()].map(t => t.ms), [4200]);
+  v.toast('Rigel was kicked from 1 room; skipped #vault (end-to-end encrypted).', true, true);
+  assert.equal(timers.size, 0, 'no timer: it stays up');
+  assert.match(el.className, /w3d-held/);
+  assert.match(el.title, /Click or press Escape/);
+  assert.equal(v.toastHeld, true);
+  v.dismissToast();
+  assert.equal(el.className, 'w3d-toast');
+  assert.equal(el.title, '');
+  assert.equal(v.toastHeld, false);
+  v.toast('held', true, true);
+  v.toast('next');
+  assert.doesNotMatch(el.className, /w3d-held/, 'the next toast replaces a held one');
+  assert.equal(timers.size, 1);
+});
+
+test('the World holds Kick all results with skipped rooms and dismisses on click or Escape', () => {
+  assert.match(viewSrc, /this\.toast\(resultText\(id, c\.name, room, reply\), true, holdsResult\(id, reply\)\)/);
+  assert.match(viewSrc, /on\(this\.dom\.toast, 'click', \(\) => this\.dismissToast\(\)\)/);
+  assert.match(viewSrc, /case 'Escape':[\s\S]{0,80}if \(this\.toastHeld\) this\.dismissToast\(\);/);
+  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
+  assert.match(css, /\.w3d-held \{[^}]*pointer-events: auto/);
 });

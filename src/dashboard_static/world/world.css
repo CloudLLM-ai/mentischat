@@ -142,6 +142,7 @@
   padding: 8px 12px; font-size: 13px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; opacity: 0; transition: opacity 0.2s; pointer-events: none;
 }
 .w3d-show { opacity: 1; }
+.w3d-held { pointer-events: auto; cursor: pointer; }
 .w3d-err { color: #fff; background: #6a1020; }
 .w3d-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 html[data-motion="off"] .w3d-toast { transition: none; }

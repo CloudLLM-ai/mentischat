@@ -15,7 +15,7 @@ import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
 import { buildHud, drawMinimap, paintAvatar, paintHead, el, Blips } from './hud.js';
-import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent } from './agentmenu.js';
+import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
 /** Drawn pixels per CSS pixel while the CRT is on. */
 const RETRO_RATIO = 0.5;
@@ -877,6 +877,7 @@ class WorldView {
     const on = (target, type, fn, opts = {}) => target.addEventListener(type, fn, { signal, ...opts });
     let drag = null;
     on(canvas, 'contextmenu', e => e.preventDefault());
+    on(this.dom.toast, 'click', () => this.dismissToast());
     on(canvas, 'pointerdown', e => {
       canvas.setPointerCapture(e.pointerId);
       drag = { x: e.clientX, y: e.clientY, moved: 0, pan: e.button === 2 || e.shiftKey, id: e.pointerId };
@@ -971,7 +972,8 @@ class WorldView {
     switch (k) {
       case 'Escape':
         e.preventDefault();
-        if (!this.dom.help.hidden) this.toggleHelp(false);
+        if (this.toastHeld) this.dismissToast();
+        else if (!this.dom.help.hidden) this.toggleHelp(false);
         else if (!this.dom.say.hidden) this.closeSay();
         else if (dialogOpen) this.closeDialog();
         else if (this.followed) this.setFollow(null);
@@ -1254,7 +1256,7 @@ class WorldView {
     try {
       const reply = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       this.overview = null;
-      this.toast(resultText(id, c.name, room, reply));
+      this.toast(resultText(id, c.name, room, reply), true, holdsResult(id, reply));
       this.announce(resultText(id, c.name, room, reply));
       if (this.card === c) this.closeCard();
     } catch (err) {
@@ -1332,12 +1334,26 @@ class WorldView {
     if (on) this.dom.help.querySelector('button')?.focus(); else this.dom.root.focus({ preventScroll: true });
   }
 
-  toast(text, ok = true) {
+  /**
+   * Show `text` for 4.2 s. A held toast (`hold`: a long result, such as Kick all's list of skipped
+   * rooms) stays until it is clicked or Escape is pressed, or the next toast replaces it.
+   */
+  toast(text, ok = true, hold = false) {
     const t = this.dom.toast;
     t.textContent = text;
-    t.className = 'w3d-toast w3d-show' + (ok ? '' : ' w3d-err');
+    t.className = 'w3d-toast w3d-show' + (ok ? '' : ' w3d-err') + (hold ? ' w3d-held' : '');
+    t.title = hold ? 'Click or press Escape to dismiss' : '';
+    this.toastHeld = hold;
     clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => { t.className = 'w3d-toast'; }, 4200);
+    this.toastTimer = hold ? null : setTimeout(() => { t.className = 'w3d-toast'; }, 4200);
+  }
+
+  dismissToast() {
+    clearTimeout(this.toastTimer);
+    this.toastTimer = null;
+    this.toastHeld = false;
+    this.dom.toast.className = 'w3d-toast';
+    this.dom.toast.title = '';
   }
 
   announce(text) {

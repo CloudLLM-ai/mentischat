@@ -971,12 +971,15 @@ fn restore_members(
         };
         let key = Key::fold(&agent.name).as_str().to_string();
         // The operator's seats come from its own signed `adopt`, not from a
-        // request of its own, so they do not count against the agent cap.
+        // request of its own, so they do not count against the agent cap. A
+        // restore applies what the journal already accepted, so it reads the
+        // saved list of operator keys (the current operator may not be set
+        // yet); the live cap is for the current operator alone.
         let operator = agent
             .inner
             .lock()
             .key
-            .is_some_and(|k| state.operator_keys.read().contains(&k));
+            .is_some_and(|k| state.is_operator_key(&k));
         if st.members.contains_key(&key)
             || st.members.len() >= MAX_ROOM_MEMBERS
             || (!operator && agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT)

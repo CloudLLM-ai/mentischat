@@ -1871,11 +1871,18 @@ impl State {
     }
 
     /// Whether `agent`, holding `held` rooms, may take no more: the
-    /// [`MAX_ROOMS_PER_AGENT`] cap, which the operator is exempt from (its
-    /// seats are its own signed `adopt`s, one for every room there is).
+    /// [`MAX_ROOMS_PER_AGENT`] cap, which only the daemon's current operator
+    /// is exempt from (its seats are its own signed `adopt`s, one for every
+    /// room there is). A retired operator key, or any other agent, is held to
+    /// the cap like everyone.
     pub(super) fn at_room_cap(&self, held: &super::state::AgentState) -> bool {
         held.rooms.len() >= MAX_ROOMS_PER_AGENT
-            && !held.key.is_some_and(|k| self.is_operator_key(&k))
+            && !held.key.is_some_and(|k| self.is_current_operator_key(&k))
+    }
+
+    /// Whether `key` is the key of the daemon's current operator.
+    pub(super) fn is_current_operator_key(&self, key: &PublicKey) -> bool {
+        self.operator.get().is_some_and(|op| op.key == *key)
     }
 
     /// Whether `key` is, or ever was, an operator key of this daemon.

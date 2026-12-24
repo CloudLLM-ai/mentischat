@@ -708,6 +708,20 @@ async fn test_operator_seats_do_not_count_against_the_agent_room_cap() {
         257,
         "none dropped on restore"
     );
+    // Once the operator is replaced, the old key's seats count: it is an
+    // ordinary agent at the cap and cannot make or join another room.
+    let (_k2, chief) = operator("Chief", 8);
+    let third = restart(&back).await;
+    chief.present(&third).await.unwrap();
+    let old = Actor {
+        name: "Boss",
+        keys: Keypair::from_seed([9; 32]),
+    };
+    let err = old
+        .op(&third, "one-more", 1, create(false))
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "too_many_rooms");
 }
 
 /// Review #13: a full room is reported, and gets the operator once space opens.

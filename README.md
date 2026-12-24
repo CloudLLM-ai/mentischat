@@ -346,8 +346,9 @@ Enter speaks as the Operator through the same signed send as the Rooms page
 back. A replay slider steps through the room's recent messages, the minimap
 moves the camera, an agent can be followed, and chiptune blips (off by default)
 mark new messages. The CRT and Motion switches apply, and so does the system's
-reduced-motion setting. The view reads the live event stream below and falls
-back to polling the dashboard when the stream is unavailable; it needs WebGL 2,
+reduced-motion setting. The view reads the live event stream
+(`/dashboard/api/events`) and falls back to polling the dashboard's other
+routes when the stream is unavailable; it needs WebGL 2,
 and the other pages remain the full dashboard. Its files are served behind the
 session from `/dashboard/assets/world/`, with three.js r185 (MIT) embedded.
 

@@ -624,54 +624,6 @@ async fn test_a_secure_room_never_gets_the_operator() {
     assert_eq!(role_of(&back, "alice", "safe", "Boss").await, None);
 }
 
-/// Review #9: the first start with the operator copies the 0.5-shaped
-/// database aside, mode 0600, before any new record is written, and that copy
-/// restores the old rooms.
-#[tokio::test]
-async fn test_the_first_operator_start_backs_the_database_up() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join(STORE_FILE);
-    {
-        let bus = std::sync::Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
-        lobbies(&bus).await;
-        bus.close().await;
-    }
-    let backup = dir.path().join(mentischat::bus::PRE_0_6_BACKUP);
-    assert!(!backup.exists());
-    {
-        let bus = std::sync::Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
-        let (_k, op) = operator("Boss", 9);
-        op.present(&bus).await.unwrap();
-        assert!(backup.exists());
-        assert_eq!(
-            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        bus.close().await;
-    }
-    // A later start does not overwrite the backup with newer state.
-    let before = std::fs::read(&backup).unwrap();
-    {
-        let bus = std::sync::Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
-        let (_k, op) = operator("Boss", 9);
-        op.present(&bus).await.unwrap();
-        bus.close().await;
-    }
-    assert_eq!(std::fs::read(&backup).unwrap(), before);
-    // The backup is a database 0.5 reads: the rooms without any `adopt`.
-    let old = tempfile::tempdir().unwrap();
-    std::fs::copy(&backup, old.path().join(STORE_FILE)).unwrap();
-    let bus = Bus::new(old.path())
-        .unwrap()
-        .with_store(&old.path().join(STORE_FILE))
-        .unwrap();
-    for r in ["lobby", "vault"] {
-        assert_eq!(role_of(&bus, "alice", r, "Boss").await, None, "{r}");
-        assert!(bus.signed_room_info(&name("alice"), &room(r)).await.is_ok());
-    }
-}
-
 /// Review #8: a room whose journal is at its cap is not adopted, is reported,
 /// and its durable row is never deleted, not even when a later Commit
 /// overflows the journal.

@@ -16,8 +16,10 @@ use super::state::Key;
 use super::{roster_row, Bus, MailErr, Stats, MAX_OVERVIEW_AGENTS};
 use crate::signed::Envelope;
 
-/// The copy of the database made before the first 0.6 write: restore it to
-/// go back to 0.5, which does not read the operator's signed `adopt` records.
+/// The base name of the copy of the database made, verified, before the first
+/// 0.6 open of an older store (`.2`, `.3`... for each later upgrade): restore
+/// it, with the 0.5 release, to go back. 0.5 refuses the upgraded store
+/// itself, which is marked with a newer schema version.
 pub const PRE_0_6_BACKUP: &str = "mentischat.db.pre-0.6.0";
 
 /// One agent as the operator sees it.
@@ -237,7 +239,7 @@ impl Bus {
     }
 
     /// Add `key` to the saved list of operator keys (and to the live one),
-    /// after the one-time backup. Durable before it returns.
+    /// Durable before it returns.
     fn record_operator_key(&self, key: crate::signed::PublicKey) -> Result<(), MailErr> {
         let fault = || MailErr::StorageUnavailable {
             fault: super::StoreFault::Write,
@@ -247,19 +249,37 @@ impl Bus {
             return Ok(());
         }
         if let Some(store) = &self.store {
-            if keys.is_empty() && store.load_operator_keys().map_err(|_| fault())?.is_empty() {
-                if let Some(path) = store.path() {
-                    store
-                        .backup_to(&path.with_file_name(PRE_0_6_BACKUP))
-                        .map_err(|_| fault())?;
-                }
-            }
             let mut saved: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
             saved.push(key.to_hex());
             store.save_operator_keys(&saved).map_err(|_| fault())?;
         }
         keys.push(key);
         Ok(())
+    }
+
+    /// `key_conflict` when the key registry already binds `name` to a key
+    /// other than `key`: the daemon asks this before it opens its store, so a
+    /// name it cannot claim is refused before anything is consumed.
+    ///
+    /// # Errors
+    ///
+    /// `key_conflict` for a name bound to another key.
+    pub fn check_operator_name(
+        &self,
+        name: &crate::names::AgentName,
+        key: crate::signed::PublicKey,
+    ) -> Result<(), MailErr> {
+        let held = self
+            .state
+            .keyring
+            .as_ref()
+            .and_then(|ring| ring.get(&name.folded()));
+        match held {
+            Some(bound) if bound.key != key => Err(MailErr::KeyConflict {
+                agent: name.to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Whether `name` is the operator this bus was told about.

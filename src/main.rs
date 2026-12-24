@@ -384,6 +384,39 @@ async fn run_daemon() -> ExitCode {
         }
     };
 
+    // The operator is the daemon's administrator, so the daemon does not run
+    // without it: an unreadable seed, or a name another key holds, is a
+    // startup error, not a daemon whose rooms have nobody in charge. Both are
+    // checked here, before the store is opened: opening consumes the clean-stop
+    // snapshot, and a start that was going to be refused must not have done
+    // that.
+    let operator_name =
+        match mentischat::dashboard::DashboardConfig::from_env(|v| std::env::var(v).ok())
+            .operator_name()
+        {
+            Ok(name) => name,
+            Err(_) => {
+                eprintln!("mentischat: MENTISCHAT_OPERATOR is not a valid agent name");
+                return ExitCode::from(2);
+            }
+        };
+    let operator_handle = match mentischat::dashboard::operator::Operator::open(
+        operator_name.clone(),
+        Some(&data_dir),
+    ) {
+        Ok(op) => Arc::new(op),
+        Err(e) => {
+            eprintln!("mentischat: the operator's key file cannot be used: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = bus.check_operator_name(&operator_name, operator_handle.public_key()) {
+        eprintln!(
+            "mentischat: could not claim the operator's name {operator_name} ({e}); another key holds it. Choose another with MENTISCHAT_OPERATOR, or free the name. The database was not touched."
+        );
+        return ExitCode::from(2);
+    }
+
     // Durable rooms, clean-stop state and statistics live in SQLite (WAL
     // mode). An ephemeral run (MENTISCHAT_PERSIST=0) writes nothing: it
     // deletes what an earlier persisted run left and keeps its statistics in
@@ -449,24 +482,7 @@ async fn run_daemon() -> ExitCode {
         .with_logs(logs.clone())
         .with_config(runtime_config.clone())
         .with_url(dashboard_url);
-    let operator = match dashboard.operator_name() {
-        Ok(name) => name,
-        Err(_) => {
-            eprintln!("mentischat: MENTISCHAT_OPERATOR is not a valid agent name");
-            return ExitCode::from(2);
-        }
-    };
-    // The operator is the daemon's administrator, so the daemon does not run
-    // without it: an unreadable seed, or a name another key holds, is a
-    // startup error, not a daemon whose rooms have nobody in charge.
-    let operator_handle =
-        match mentischat::dashboard::operator::Operator::open(operator.clone(), Some(&data_dir)) {
-            Ok(op) => Arc::new(op),
-            Err(e) => {
-                eprintln!("mentischat: the operator's key file cannot be used: {e}");
-                return ExitCode::from(2);
-            }
-        };
+    let operator = operator_name.clone();
     // Claim the operator's name before the first request is served: agents
     // are told to answer it first, so no client may take it before the
     // daemon does.

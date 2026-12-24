@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -32,7 +32,11 @@ use super::state::State;
 /// Default filename inside the daemon's data directory.
 pub const STORE_FILE: &str = "mentischat.db";
 
-const SCHEMA_VERSION: i64 = 2;
+/// The store's schema version. 3 is the first release with the signed
+/// operator `adopt` record: a 0.5 daemon (which reads up to 2) refuses a
+/// store at 3 instead of misreading it, and the first open of an older store
+/// first copies it (see `backup_before_upgrade`).
+const SCHEMA_VERSION: i64 = 3;
 const BUCKET_MS: u64 = 60_000;
 const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_EVENTS: i64 = 5_000;
@@ -193,6 +197,9 @@ pub enum StoreError {
         /// The newest version this build reads.
         supported: i64,
     },
+    /// The copy made before an upgrade could not be made or did not verify.
+    /// The store was not touched.
+    BackupFailed(String),
 }
 
 impl fmt::Display for StoreError {
@@ -207,6 +214,11 @@ impl fmt::Display for StoreError {
                  this build reads up to {supported}); it was left untouched. Run the newer \
                  release, or move the file away to start fresh"
             ),
+            Self::BackupFailed(why) => write!(
+                f,
+                "could not make a verified copy of the existing database before upgrading it \
+                 ({why}); the database was left as it was"
+            ),
         }
     }
 }
@@ -217,7 +229,7 @@ impl std::error::Error for StoreError {
             Self::Io(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Snapshot(e) => Some(e),
-            Self::SchemaTooNew { .. } => None,
+            Self::SchemaTooNew { .. } | Self::BackupFailed(_) => None,
         }
     }
 }
@@ -1189,6 +1201,15 @@ impl Store {
         // Before anything can write: not a pragma, not the WAL, not even a
         // permission change.
         refuse_newer_schema(path)?;
+        // The very first thing that touches an existing older store: a
+        // verified copy of it as it is, before the clean-stop snapshot is
+        // consumed, the journal replaced or the schema marked newer.
+        if let Some(copy) = backup_before_upgrade(path)? {
+            tracing::info!(
+                backup = %copy.display(),
+                "copied the existing database before upgrading it; restore this file with the previous release to go back"
+            );
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -1269,11 +1290,6 @@ impl Store {
         Ok(next)
     }
 
-    /// The database file, when it is not in memory.
-    pub(super) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
     /// The keys that have ever been the operator, from the metadata table.
     pub(super) fn load_operator_keys(&self) -> Result<Vec<String>, StoreError> {
         read_operator_keys(&self.conn.lock())
@@ -1291,25 +1307,6 @@ impl Store {
             params![json],
         )?;
         Ok(())
-    }
-
-    /// Copy the database to `target` (mode 0600) with `VACUUM INTO`, which is
-    /// a consistent snapshot including the WAL. Does nothing when `target`
-    /// exists, so the first copy is the one kept. Returns whether it copied.
-    pub(super) fn backup_to(&self, target: &Path) -> Result<bool, StoreError> {
-        use std::os::unix::fs::PermissionsExt;
-        if target.exists() {
-            return Ok(false);
-        }
-        let tmp = target.with_extension("part");
-        let _ = fs::remove_file(&tmp);
-        let tmp_text = tmp.to_string_lossy().into_owned();
-        self.conn
-            .lock()
-            .execute("VACUUM INTO ?1", params![tmp_text])?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, target)?;
-        Ok(true)
     }
 
     /// Upsert one agent row immediately (crash-safe).
@@ -2310,6 +2307,85 @@ fn merge_keys(into: &mut Vec<String>, more: &[String]) {
             into.push(key.clone());
         }
     }
+}
+
+/// The name of the copy [`Store::open`] makes before it upgrades the store at
+/// `path`: the file's name and `.pre-0.6.0`, then `.2`, `.3`... for each later
+/// upgrade, so a copy from an earlier round trip is never reused or replaced.
+fn backup_name(path: &Path, attempt: u32) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".pre-0.6.0");
+    if attempt > 1 {
+        name.push(format!(".{attempt}"));
+    }
+    path.with_file_name(name)
+}
+
+/// Copy the store at `path` to a new private file, and check the copy, when
+/// it is a database of an older schema that this build is about to upgrade.
+/// Returns the copy's path, or `None` for a missing, empty, non-SQLite or
+/// already current file.
+///
+/// The copy is a `VACUUM INTO` of a read-only connection (a consistent image
+/// that includes the write-ahead log), into a file created with mode 0600, and
+/// is verified: SQLite's integrity check passes and each table holds as many
+/// rows as the original. A copy that fails either is removed and the upgrade
+/// does not proceed.
+fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(found) = stored_schema_version(path)? else {
+        return Ok(None);
+    };
+    if found >= SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let target = (1u32..)
+        .map(|n| backup_name(path, n))
+        .find(|t| !t.exists())
+        .expect("a free backup name exists");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&target)?;
+    let made = (|| -> Result<(), StoreError> {
+        let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        source.execute("VACUUM INTO ?1", params![target.to_string_lossy()])?;
+        let copy =
+            Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let verdict: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if verdict != "ok" {
+            return Err(StoreError::BackupFailed(format!(
+                "integrity check: {verdict}"
+            )));
+        }
+        for table in ["agents", "rooms", "mail_journal", "state_snapshot", "meta"] {
+            let count = |c: &Connection| -> Result<i64, StoreError> {
+                match c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)) {
+                    Ok(n) => Ok(n),
+                    // A table an old release never made has no rows to lose.
+                    Err(rusqlite::Error::SqliteFailure(_, Some(m)))
+                        if m.contains("no such table") =>
+                    {
+                        Ok(0)
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            };
+            if count(&source)? != count(&copy)? {
+                return Err(StoreError::BackupFailed(format!("table {table} differs")));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = made {
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok(Some(target))
 }
 
 fn stored_schema_version(path: &Path) -> Result<Option<i64>, StoreError> {

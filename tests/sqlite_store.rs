@@ -635,7 +635,7 @@ fn a_newer_schema_version_refuses_to_start_and_leaves_the_file_unchanged() {
 /// opens as it is. The stored version ends at the current schema's.
 #[test]
 fn older_zero_and_equal_schema_versions_open() {
-    for version in [0, 1, 2] {
+    for version in [0, 1, 2, 3] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STORE_FILE);
         db_with_version(&path, version);
@@ -647,7 +647,7 @@ fn older_zero_and_equal_schema_versions_open() {
         let now: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(now, 2, "version {version} migrated");
+        assert_eq!(now, 3, "version {version} migrated");
         let marker: i64 = conn
             .query_row("SELECT x FROM marker", [], |r| r.get(0))
             .unwrap();

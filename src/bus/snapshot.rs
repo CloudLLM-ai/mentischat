@@ -970,22 +970,20 @@ fn restore_members(
             continue;
         };
         let key = Key::fold(&agent.name).as_str().to_string();
-        // The operator's seats come from its own signed `adopt`, not from a
-        // request of its own, so they do not count against the agent cap. A
-        // restore applies what the journal already accepted, so it reads the
-        // saved list of operator keys (the current operator may not be set
-        // yet); the live cap is for the current operator alone.
-        let operator = agent
-            .inner
-            .lock()
-            .key
-            .is_some_and(|k| state.is_operator_key(&k));
-        if st.members.contains_key(&key)
-            || st.members.len() >= MAX_ROOM_MEMBERS
-            || (!operator && agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT)
-        {
+        // A restore applies what was accepted when it was saved: it never
+        // trims a seat to the per-agent cap (the cap is for admission, and
+        // dropping a seat here would leave the journal's pin without a
+        // member). An agent already over the cap is logged and may not join
+        // more rooms until it leaves some.
+        if st.members.contains_key(&key) || st.members.len() >= MAX_ROOM_MEMBERS {
             *skipped += 1;
             continue;
+        }
+        if agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT {
+            tracing::warn!(
+                agent = %agent.name,
+                "restored an agent into more rooms than the per-agent cap; no more joins until it leaves some"
+            );
         }
         let unread = st
             .log

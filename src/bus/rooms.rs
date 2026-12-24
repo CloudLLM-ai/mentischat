@@ -525,7 +525,7 @@ impl State {
                 rooms: self.rooms.len() as i64,
             });
         }
-        if self.at_room_cap(&agent.inner.lock()) {
+        if self.at_room_cap(agent, &agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
                 rooms: MAX_ROOMS_PER_AGENT as i64,
@@ -607,7 +607,7 @@ impl State {
                         members: st.members.len() as i64,
                     });
                 }
-                if self.at_room_cap(&agent_st) {
+                if self.at_room_cap(agent, &agent_st) {
                     return Err(MailErr::TooManyRooms {
                         agent: agent.name.to_string(),
                         rooms: MAX_ROOMS_PER_AGENT as i64,

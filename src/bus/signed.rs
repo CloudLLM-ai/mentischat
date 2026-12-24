@@ -1927,19 +1927,15 @@ impl State {
     /// is exempt from (its seats are its own signed `adopt`s, one for every
     /// room there is). A retired operator key, or any other agent, is held to
     /// the cap like everyone.
-    pub(super) fn at_room_cap(&self, held: &super::state::AgentState) -> bool {
-        held.rooms.len() >= MAX_ROOMS_PER_AGENT
-            && !held.key.is_some_and(|k| self.is_current_operator_key(&k))
+    pub(super) fn at_room_cap(&self, agent: &Agent, held: &super::state::AgentState) -> bool {
+        held.rooms.len() >= MAX_ROOMS_PER_AGENT && !self.is_current_operator(agent, held.key)
     }
 
-    /// Whether `key` is the key of the daemon's current operator.
-    pub(super) fn is_current_operator_key(&self, key: &PublicKey) -> bool {
-        self.operator.get().is_some_and(|op| op.key == *key)
-    }
-
-    /// Whether `key` is, or ever was, an operator key of this daemon.
-    pub(super) fn is_operator_key(&self, key: &PublicKey) -> bool {
-        self.operator_keys.read().contains(key)
+    /// Whether `agent` holding `key` is the daemon's current operator: the
+    /// name and the key together, so a name that kept the seed after a rename
+    /// (or a key that is no longer the operator's) is exempt from nothing.
+    fn is_current_operator(&self, agent: &Agent, key: Option<PublicKey>) -> bool {
+        key.is_some_and(|k| self.is_operator(agent, k))
     }
 
     /// Make `room`'s signed state know the live operator, when there is one
@@ -2207,7 +2203,7 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.signed_room(room)?;
-        if self.at_room_cap(&agent.inner.lock()) {
+        if self.at_room_cap(agent, &agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
                 rooms: MAX_ROOMS_PER_AGENT as i64,
@@ -2307,7 +2303,7 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.signed_room(room)?;
-        if self.at_room_cap(&agent.inner.lock()) {
+        if self.at_room_cap(agent, &agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
                 rooms: MAX_ROOMS_PER_AGENT as i64,

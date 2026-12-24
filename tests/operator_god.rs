@@ -713,6 +713,18 @@ async fn test_operator_seats_do_not_count_against_the_agent_room_cap() {
         .await
         .unwrap_err();
     assert_eq!(code(err), "too_many_rooms");
+    // A rename that keeps the seed: the former name holds the same key but is
+    // not the current pair, so it is held to the cap too. And a restore never
+    // trims: all 257 seats are still there for the retired identities.
+    let renamed = restart(&third).await;
+    let (_k3, same_seed) = operator("Marshal", 9);
+    same_seed.present(&renamed).await.unwrap();
+    let err = old
+        .op(&renamed, "one-more", 1, create(false))
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "too_many_rooms");
+    assert_eq!(renamed.operator_rooms(&name("Boss")).len(), 257);
 }
 
 /// Review #13: a full room is reported, and gets the operator once space opens.

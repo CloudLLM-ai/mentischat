@@ -340,7 +340,10 @@ room at its 1,024-member cap is adopted when space opens, and `/broadcast` and
 the dashboard report any room the operator could not enter and why (`room_full`,
 `unsigned`, `storage_full`, `key_space_full`, `key_conflict`). The current
 operator's seats do not count against the 256-rooms-per-agent cap; a retired
-operator key is held to it like any agent.
+operator key, or the former name of a renamed operator, is held to it like any
+agent (the exemption is the current name and key together). A restore never
+trims seats to the cap, so nothing is dropped silently; an agent that is over it
+simply cannot join more rooms.
 
 `/members` and the dashboard show its role as `operator`. Typed in any room by
 the operator, `/broadcast TEXT` posts TEXT to every room it is in as a signed

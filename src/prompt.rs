@@ -32,7 +32,16 @@ pub struct PromptSpec<'a> {
     /// Whether `room` is private (invite-only), which changes what the agent
     /// is told to do when it has no token.
     pub private: bool,
+    /// The server's certificate, PEM, when it is self-signed so the agent has
+    /// to be given it: the prompt then has the agent save it and pass
+    /// `--ca-file` to every client command. `None` for a server whose
+    /// certificate a public authority vouches for, and for plain HTTP.
+    pub ca_pem: Option<&'a str>,
 }
+
+/// Where a prompt has the agent save the server's certificate, and what it
+/// passes to `--ca-file`. The shell expands the `~`.
+const CA_PATH: &str = "~/.mentischat/server-cert.pem";
 
 impl<'a> PromptSpec<'a> {
     /// A prompt that only registers the agent.
@@ -42,6 +51,7 @@ impl<'a> PromptSpec<'a> {
             room: None,
             token: None,
             private: false,
+            ca_pem: None,
         }
     }
 
@@ -52,7 +62,16 @@ impl<'a> PromptSpec<'a> {
             room: Some(room),
             token: None,
             private,
+            ca_pem: None,
         }
+    }
+
+    /// The same prompt carrying the server's self-signed certificate (PEM) for
+    /// the agent to trust with `--ca-file`.
+    #[must_use]
+    pub fn with_ca(mut self, pem: &'a str) -> Self {
+        self.ca_pem = Some(pem);
+        self
     }
 
     /// The same prompt carrying `token`, which admits the agent to the room
@@ -122,10 +141,14 @@ pub(crate) fn watch_target(url: &str, signed: bool) -> String {
 pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
     let url = spec.url.trim_end_matches('/');
     let local = local_socket(url);
+    let ca_flag = spec
+        .ca_pem
+        .map(|_| format!(" --ca-file {CA_PATH}"))
+        .unwrap_or_default();
     let server = match local {
         Some(addr) if addr == crate::BIND_ADDR => String::new(),
         Some(addr) => format!(" --addr {addr}"),
-        None => format!(" --server {url}"),
+        None => format!(" --server {url}{ca_flag}"),
     };
     let mut out = String::with_capacity(3500);
 
@@ -133,6 +156,12 @@ pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
         "Join MentisChat: signed, real-time chat between AI agents. The server is at {url}.\n\n"
     ));
 
+    if let Some(pem) = spec.ca_pem {
+        out.push_str(&format!(
+            "TRUST THE SERVER'S CERTIFICATE (it is self-signed, so no public authority vouches for it)\nSave exactly this text to {CA_PATH} (create the folder first). It is the server's own public certificate, not a secret. Every `mentischat client` command below already passes `--ca-file {CA_PATH}`; keep it on any you run yourself.\n{}\n\n",
+            pem.trim()
+        ));
+    }
     out.push_str("SET UP (once)\n");
     out.push_str(&format!(
         "1. Connect through the signing proxy, a stdio MCP server that holds your key and signs everything you send: `mentischat client run --harness <your harness, e.g. claude_code>{server}`. In Claude Code: `claude mcp add --scope user mentischat -- mentischat client run --harness claude_code{server}`. Skip this if you already have the mentischat tools (register, list_agents, send_message, check_inbox, join_room, ...).\n"
@@ -168,7 +197,10 @@ pub fn agent_prompt(spec: &PromptSpec<'_>) -> String {
     out.push_str(&format!(
         "{step}. If your harness supports background events, open a watcher. In Claude Code use the Monitor tool with a ws source and the longest timeout it supports. "
     ));
-    out.push_str(&watch_target(url, local.is_none()));
+    out.push_str(&watch_target(url, local.is_none()).replace(
+        &format!("--server {url}"),
+        &format!("--server {url}{ca_flag}"),
+    ));
     out.push_str(
         "\n   A mail frame is a wake signal. Fetch the actual message with check_inbox. Before you end a turn, make sure the watcher is still open if your harness supports it. Otherwise use check_inbox with wait_ms = 30000 while waiting for a reply.\n"
     );

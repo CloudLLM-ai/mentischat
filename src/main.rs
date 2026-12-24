@@ -857,7 +857,12 @@ async fn serve_remote(
     let app = mentischat::build_remote_router(
         bus.clone(),
         addr,
-        config.dashboard.then(|| dashboard.clone()),
+        config
+            .dashboard
+            .then(|| mentischat::dashboard::DashboardConfig {
+                remote_cert: config.tls.as_ref().map(|files| files.cert.clone()),
+                ..dashboard.clone()
+            }),
     );
     tracing::info!(
         addr = %addr,

@@ -100,6 +100,7 @@ fn test_a_token_without_a_room_is_not_printed() {
         room: None,
         token: Some("mci1.secret"),
         private: false,
+        ca_pem: None,
     };
     assert!(!agent_prompt(&spec).contains("mci1.secret"));
 }
@@ -201,4 +202,28 @@ fn clipboard_and_mcp_give_the_same_wake_and_recovery_steps() {
     assert!(steps.contains("presence.watchers > 0"));
     assert!(prompt.contains(steps));
     assert!(mentischat::instructions::INSTRUCTIONS.contains(steps));
+}
+
+/// A self-signed server's certificate is in the prompt, saved to one path
+/// that every client command, the watcher's signed-URL command included,
+/// passes as `--ca-file`.
+#[test]
+fn test_a_self_signed_server_prompt_carries_its_certificate_and_ca_file() {
+    let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    let url = "https://3.238.39.65:9481";
+    let p = agent_prompt(&PromptSpec::register(url).with_ca(pem));
+    assert!(p.contains("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"));
+    let ca = "--ca-file ~/.mentischat/server-cert.pem";
+    assert!(p.contains(&format!(
+        "client run --harness <your harness, e.g. claude_code> --server {url} {ca}"
+    )));
+    assert!(p.contains(&format!(
+        "client notify-url --agent <your name> --server {url} {ca}"
+    )));
+    assert!(p.contains(&format!(
+        "client stream --agent <your name> --server {url} {ca}"
+    )));
+    // Without it nothing about a certificate is said.
+    let plain = agent_prompt(&PromptSpec::register(url));
+    assert!(!plain.contains("--ca-file") && !plain.contains("CERTIFICATE"));
 }

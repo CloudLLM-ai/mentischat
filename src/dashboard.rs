@@ -43,6 +43,7 @@ mod events;
 mod limiter;
 pub mod operator;
 pub mod pin;
+mod remote_url;
 pub mod ui;
 
 use std::collections::HashMap;
@@ -128,6 +129,11 @@ pub struct DashboardConfig {
     /// (and so take the operator's powers). A configured one is for tests and
     /// for provisioning from a script.
     pub setup_secret: Option<String>,
+    /// The remote listener's TLS certificate file (PEM). When it holds one
+    /// self-signed certificate, the agent prompt the remote dashboard offers
+    /// carries that certificate and has the agent pass `--ca-file`. `None`
+    /// for the loopback dashboard and for a certificate with a public issuer.
+    pub remote_cert: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for DashboardConfig {
@@ -166,6 +172,7 @@ impl DashboardConfig {
             url: None,
             operator_handle: None,
             setup_secret: None,
+            remote_cert: None,
         }
     }
 
@@ -236,6 +243,8 @@ pub struct Dashboard {
     logs: LogBuffer,
     config: Arc<RuntimeConfig>,
     url: Option<String>,
+    /// See [`DashboardConfig::remote_cert`].
+    remote_cert: Option<PathBuf>,
     /// The code first-time setup asks for; `Some` only while no PIN is set.
     setup_secret: Mutex<Option<String>>,
 }
@@ -330,10 +339,23 @@ impl Dashboard {
             logs: config.logs.unwrap_or_default(),
             config: runtime_config,
             url: config.url,
+            remote_cert: config.remote_cert,
         }
     }
 
+    /// The dashboard's address as this request reached it on the remote
+    /// listener: `https://HOST[:PORT]/dashboard` from a well-formed `Host`.
+    /// `None` on the loopback listener and for a malformed `Host`.
+    fn remote_page_url(&self, headers: &HeaderMap) -> Option<String> {
+        let host = headers.get(header::HOST)?.to_str().ok()?;
+        (self.remote && remote_url::valid_host(host))
+            .then(|| format!("https://{host}{DASHBOARD_PATH}"))
+    }
+
     fn advertised_url(&self, headers: &HeaderMap) -> String {
+        if let Some(url) = self.remote_page_url(headers) {
+            return url;
+        }
         if let Some(url) = &self.url {
             return url.clone();
         }
@@ -488,11 +510,22 @@ async fn api_prompt(
 ) -> Response {
     // The advertised URL opens the page. CLI and WebSocket paths start at
     // the daemon, just as they do in the terminal's Info.url.
+    if ctx.remote && ctx.remote_page_url(&headers).is_none() {
+        return invalid_host();
+    }
     let page = ctx.advertised_url(&headers);
     let page = page.trim_end_matches('/');
     let url = page.strip_suffix(DASHBOARD_PATH).unwrap_or(page);
+    // A self-signed remote certificate is part of the prompt: the agent
+    // cannot connect without it.
+    let ca = ctx
+        .remote_cert
+        .as_deref()
+        .filter(|_| ctx.remote)
+        .and_then(remote_url::self_signed_pem);
     let Some(room) = body.room else {
-        return Json(json!({ "prompt": agent_prompt(&PromptSpec::register(url)) })).into_response();
+        return Json(json!({ "prompt": agent_prompt(&remote_url::with_ca(PromptSpec::register(url), ca.as_deref())) }))
+            .into_response();
     };
     let room = match RoomName::parse(&room) {
         Ok(room) => room,
@@ -515,7 +548,8 @@ async fn api_prompt(
     if let Some(token) = body.token.as_deref() {
         spec = spec.with_token(token);
     }
-    Json(json!({ "prompt": agent_prompt(&spec) })).into_response()
+    Json(json!({ "prompt": agent_prompt(&remote_url::with_ca(spec, ca.as_deref())) }))
+        .into_response()
 }
 
 /// The dashboard's routes, to merge into the daemon's router (which adds the
@@ -908,6 +942,7 @@ fn error(e: &MailboxError) -> Response {
 /// | `secure_room` | 409 | Managing an end-to-end encrypted room, whose group its members' clients run |
 /// | `operator_unavailable` | 503 | The operator agent cannot be loaded |
 /// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
+/// | `invalid_host` | 400 | The remote dashboard's prompt was asked with a malformed `Host` |
 ///
 /// ```
 /// use mentischat::dashboard::ERROR_CODES;
@@ -915,7 +950,7 @@ fn error(e: &MailboxError) -> Response {
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 17] = [
+pub const ERROR_CODES: [&str; 18] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -933,10 +968,21 @@ pub const ERROR_CODES: [&str; 17] = [
     "unsigned_room",
     "operator_unavailable",
     "too_many_streams",
+    "invalid_host",
 ];
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(json!({ "error": code, "message": message }))).into_response()
+}
+
+/// The `400` for a remote request whose `Host` is not a host name or address
+/// with an optional port (see `remote_url`).
+fn invalid_host() -> Response {
+    refuse(
+        StatusCode::BAD_REQUEST,
+        "invalid_host",
+        "the Host header is not a host name or address with an optional port",
+    )
 }
 
 /// The `429` for a live event stream past the cap (see `events`).

@@ -1463,16 +1463,27 @@ impl Store {
     }
 
     /// Move the stored row of the room `name_folded` into the quarantine and
-    /// delete it, in one transaction (nothing when there is no row). For a
-    /// live room that can no longer be saved: its stored copy is stale.
+    /// delete it, in one transaction (nothing when there is no row), and set
+    /// `live` (the room's name and its whole live record as JSON) aside with
+    /// it. For a live room that can no longer be saved: its stored copy is
+    /// stale, and the live copy holds what was accepted since.
     pub(super) fn quarantine_stored_room(
         &self,
         name_folded: &str,
+        live: Option<(&str, &str)>,
         reason: &str,
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.savepoint()?;
+        if let Some((name, json)) = live {
+            tx.execute(
+                "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (SELECT 1 FROM quarantined_rooms WHERE name = ?1 AND record_json = ?3)",
+                params![name, reason, json, now_ms as i64],
+            )?;
+        }
         let stored: Option<(String, String)> = tx
             .query_row(
                 "SELECT name, record_json FROM rooms WHERE name_folded = ?1",
@@ -1480,18 +1491,18 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((name, json)) = stored {
+        if let Some((name, json)) = stored.filter(|_| live.is_none()) {
             tx.execute(
                 "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
                  SELECT ?1, ?2, ?3, ?4
                  WHERE NOT EXISTS (SELECT 1 FROM quarantined_rooms WHERE name = ?1 AND record_json = ?3)",
                 params![name, reason, json, now_ms as i64],
             )?;
-            tx.execute(
-                "DELETE FROM rooms WHERE name_folded = ?1",
-                params![name_folded],
-            )?;
         }
+        tx.execute(
+            "DELETE FROM rooms WHERE name_folded = ?1",
+            params![name_folded],
+        )?;
         tx.commit()?;
         Ok(())
     }

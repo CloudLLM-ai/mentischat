@@ -357,7 +357,20 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
         Some(state) => Some(state.to_rec()?),
         None => None,
     };
-    (!st.retired).then(|| RoomRec {
+    (!st.retired).then(|| rec_of(room, &st, signed))
+}
+
+/// The whole live room as a record, journal overflow or not: what is set
+/// aside in the quarantine when the room can no longer be saved, so the
+/// history and every message accepted so far are kept.
+pub(super) fn room_rec_unchecked(room: &Room) -> RoomRec {
+    let st = room.inner.lock();
+    let signed = st.signed.as_ref().map(|s| s.to_rec_unchecked());
+    rec_of(room, &st, signed)
+}
+
+fn rec_of(room: &Room, st: &RoomState, signed: Option<SignedRec>) -> RoomRec {
+    RoomRec {
         signed,
         name: room.name.to_string(),
         private: room.private,
@@ -373,7 +386,7 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
             .collect(),
         invited: st.invited.iter().cloned().collect(),
         messages: st.log.iter().map(msg_rec).collect(),
-    })
+    }
 }
 
 fn msg_rec(m: &Arc<Msg>) -> MsgRec {
@@ -1252,22 +1265,34 @@ mod tests {
         assert!(snapshot.rooms.is_empty());
     }
 
-    /// A clean stop with an unserializable room keeps the durable state: the
-    /// stored row is not replaced, and the room is there after a restart,
-    /// without a stale copy standing in for it.
+    /// A clean stop with an unserializable room sets that room aside whole in
+    /// the quarantine (its stale stored row is not left behind to restore a
+    /// member who left) and saves everything else as usual: the room is not
+    /// live after a restart, and it is in the quarantine table.
     #[tokio::test]
-    async fn test_a_clean_stop_with_an_unsaveable_room_keeps_the_durable_state() {
+    async fn test_a_clean_stop_with_an_unsaveable_room_sets_it_aside() {
         let dir = tempfile::tempdir().unwrap();
         let bus = bus_with_den(dir.path(), true).await;
-        let before = row(dir.path());
         force_overflow(&bus);
-        bus.close().await;
-        assert_eq!(row(dir.path()), before, "the stored room is untouched");
-        let snapshots: i64 = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE))
-            .unwrap()
+        bus.close_checked(std::time::Duration::ZERO)
+            .await
+            .expect("the rest of the state is saved");
+        let conn = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE)).unwrap();
+        let live: i64 = conn
+            .query_row("SELECT count(*) FROM rooms", [], |r| r.get(0))
+            .unwrap();
+        let aside: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM quarantined_rooms WHERE name = 'den'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((live, aside), (0, 1), "no stale row; one quarantined copy");
+        let snapshots: i64 = conn
             .query_row("SELECT count(*) FROM state_snapshot", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(snapshots, 0, "no replacement snapshot was written");
+        assert_eq!(snapshots, 1, "the replacement snapshot was written");
         let back = Bus::new(dir.path())
             .unwrap()
             .with_store(&dir.path().join(crate::bus::STORE_FILE))
@@ -1276,13 +1301,7 @@ mod tests {
         assert!(back
             .signed_room_info(&alice, &RoomName::parse("den").unwrap())
             .await
-            .is_ok());
-    }
-
-    fn row(dir: &std::path::Path) -> String {
-        rusqlite::Connection::open(dir.join(crate::bus::STORE_FILE))
-            .unwrap()
-            .query_row("SELECT record_json FROM rooms", [], |r| r.get(0))
-            .unwrap()
+            .is_err());
+        assert_eq!(back.quarantined_rooms(), 1);
     }
 }

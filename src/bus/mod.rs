@@ -895,23 +895,14 @@ impl Bus {
                         if room.inner.lock().retired {
                             store.delete_room(folded)
                         } else {
-                            // Not a success, and the stored row is stale (it can
-                            // still hold a member who left, and would give the
-                            // seat back after a restart): it is moved whole to
-                            // the quarantine, in one transaction, so nothing is
-                            // lost and nothing stale is restored. The write is
-                            // reported failed and the room stays dirty.
-                            store
-                                .quarantine_stored_room(
-                                    folded,
-                                    "the room's journal outgrew its cap: the stored copy no longer matches the live room",
-                                    now,
-                                )
-                                .and_then(|()| {
-                                    Err(StoreError::Io(std::io::Error::other(
-                                        "room not persisted: its signed journal outgrew the cap; the stale stored copy was set aside",
-                                    )))
-                                })
+                            // The stored row is stale (it can still hold a
+                            // member who left, and would give the seat back
+                            // after a restart) and nothing more can be saved
+                            // for this room: it is set aside whole, with
+                            // everything accepted so far, and taken out of
+                            // the live set. A failure to do that is the
+                            // write's error, not a success.
+                            self.quarantine_overflowed(store, &room, now)
                         }
                     }
                 }
@@ -919,6 +910,37 @@ impl Bus {
             None => store.delete_room(folded),
         };
         self.settle(&health::room_entity(folded), written, "room")
+    }
+
+    /// Set a live room that can no longer be saved aside in the quarantine,
+    /// whole (its journal as it is and every message accepted so far, next to
+    /// the stale stored row it replaces), in one transaction, and only then
+    /// take it out of the live set: it accepts nothing more, so the rest of
+    /// the state saves normally and nothing accepted is lost to the
+    /// quarantine's copy. Call under the persist gate.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when the quarantine write fails; the room stays live
+    /// and the caller must not replace the durable state.
+    fn quarantine_overflowed(
+        &self,
+        store: &db::Store,
+        room: &Arc<rooms::Room>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let rec = snapshot::room_rec_unchecked(room);
+        let json =
+            serde_json::to_string(&rec).map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+        store.quarantine_stored_room(
+            Key::fold(&room.name).as_str(),
+            Some((rec.name.as_str(), json.as_str())),
+            "the room's journal outgrew its cap: it can no longer be saved, so it is set aside whole",
+            now,
+        )?;
+        tracing::error!(room = %room.name, "a room's journal outgrew its cap: it was set aside in the quarantine and closed to new messages");
+        self.state.retire_unsavable(room);
+        Ok(())
     }
 
     /// Keep name-to-key bindings in the on-disk registry at `path`
@@ -2601,7 +2623,27 @@ impl Bus {
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.
         self.state.release_all_streams();
-        let (snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
+        let (mut snapshot, mut unsaved_rooms) = snapshot::capture_checked(&self.state);
+        // Rooms that can no longer be saved are set aside whole and taken out
+        // of the live set, so the rest of the state is saved as usual. If one
+        // cannot be set aside, it stays and the replacement is refused below.
+        if let Some(store) = &self.store {
+            if !unsaved_rooms.is_empty() {
+                let _ordered = store.persist_gate();
+                let now = self.now_ms();
+                for name in std::mem::take(&mut unsaved_rooms) {
+                    let kept = self.state.rooms.get(Key::fold(&name).as_str());
+                    let outcome = kept
+                        .as_ref()
+                        .map(|room| self.quarantine_overflowed(store, room, now));
+                    if !matches!(outcome, Some(Ok(()))) {
+                        tracing::error!(room = %name, "could not set a room aside");
+                        unsaved_rooms.push(name);
+                    }
+                }
+                (snapshot, _) = snapshot::capture_checked(&self.state);
+            }
+        }
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
         let journaled = self.journal.is_some() && self.flush_journal().is_ok();

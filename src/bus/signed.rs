@@ -778,6 +778,11 @@ impl RoomState {
                 if signed.pins.get(name.as_str()) != Some(*key) {
                     return Err(MailErr::InvalidSignature);
                 }
+                // A room whose journal overflowed can never be saved again:
+                // nothing more is admitted to it (it is set aside whole).
+                if signed.overflow {
+                    return Err(MailErr::StorageFull { pending: 0 });
+                }
                 if signed.paused && !signed.is_admin(name.as_str()) {
                     return Err(MailErr::RoomPaused {
                         room: room.name.to_string(),
@@ -2328,6 +2333,39 @@ impl State {
             self.evict_member(room, name);
         }
         changed
+    }
+
+    /// Take a room that has been set aside in the quarantine out of the live
+    /// set: it stops accepting anything, its memory goes back, its members
+    /// lose their link to it, and requests for it answer `storage_full`.
+    pub(super) fn retire_unsavable(&self, room: &Arc<Room>) {
+        let key = Key::fold(&room.name);
+        let members: Vec<Arc<Agent>> = {
+            let mut st = room.inner.lock();
+            if st.retired {
+                return;
+            }
+            st.retired = true;
+            self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
+            let names: Vec<String> = st.members.keys().cloned().collect();
+            for name in &names {
+                st.members.remove(name);
+            }
+            st.invited.clear();
+            names.iter().filter_map(|n| self.agent(n, n).ok()).collect()
+        };
+        self.quarantined_names
+            .lock()
+            .insert(key.as_str().to_string());
+        self.rooms.remove_if(key.as_str(), |r| Arc::ptr_eq(r, room));
+        self.public_names.write().remove(key.as_str());
+        for member in members {
+            let mut gone = member.inner.lock();
+            gone.rooms.retain(|r| !Arc::ptr_eq(r, room));
+            gone.invited_to.remove(key.as_str());
+            drop(gone);
+            member.signal.notify.notify_waiters();
+        }
     }
 
     /// Take the whole member `name` (folded) out of `room` with the exit record

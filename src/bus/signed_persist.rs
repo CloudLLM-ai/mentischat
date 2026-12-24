@@ -350,16 +350,22 @@ impl SignedState {
         if self.overflow {
             return None;
         }
+        Some(self.to_rec_unchecked())
+    }
+
+    /// The journal as it is, overflow or not: for the copy of a room that
+    /// can no longer be saved and is set aside whole, never restored.
+    pub(super) fn to_rec_unchecked(&self) -> SignedRec {
         let mut watermarks: Vec<(String, u64)> = self
             .watermarks
             .iter()
             .map(|(k, c)| (k.to_hex(), *c))
             .collect();
         watermarks.sort_unstable();
-        Some(SignedRec {
+        SignedRec {
             journal: self.journal.clone(),
             watermarks,
-        })
+        }
     }
 
     /// Append `entry` to the journal, or mark the room too long to save.

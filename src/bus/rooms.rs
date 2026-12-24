@@ -487,11 +487,17 @@ impl State {
 
     /// A room under `key`, treating a retired one as absent.
     pub(super) fn live_room(&self, room: &RoomName) -> Result<Arc<Room>, MailErr> {
-        self.rooms
-            .get(&room.folded())
-            .ok_or_else(|| MailErr::RoomNotFound {
-                room: room.to_string(),
-            })
+        self.rooms.get(&room.folded()).ok_or_else(|| {
+            if self.quarantined_names.lock().contains(&room.folded()) {
+                // Set aside because it can no longer be saved: nothing more
+                // is admitted to it.
+                MailErr::StorageFull { pending: 0 }
+            } else {
+                MailErr::RoomNotFound {
+                    room: room.to_string(),
+                }
+            }
+        })
     }
 
     /// Create `room` with `agent` as its first member.

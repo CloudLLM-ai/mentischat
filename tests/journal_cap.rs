@@ -324,14 +324,13 @@ async fn test_a_room_at_the_hard_cap_can_still_be_deleted_by_its_admin() {
         .expect("an admin can delete a full room");
 }
 
-/// A drop that cannot be journaled (the history is at the hard cap) is a
-/// failed write, not a success: the room is reported dirty instead of leaving a
-/// stale stored row with the departed member in it.
+/// A drop that cannot be journaled (the history is at the hard cap) no longer
+/// leaves a stale stored row: the room is set aside whole in the quarantine
+/// and taken out of the live set, which is a settled write, not a dirty one.
 #[tokio::test]
-async fn test_a_drop_at_the_hard_cap_is_reported_as_a_failed_write() {
+async fn test_a_drop_at_the_hard_cap_sets_the_room_aside() {
     let (dir, _next) = folder_with_journal(CAP).await;
     let bus = open(dir.path());
-    let before = bus.persistence_health().failed_writes;
     let bob = Keypair::from_seed([2; 32]);
     let proof = mentischat::bus::KeyProof {
         counter: 1_000_000,
@@ -340,9 +339,13 @@ async fn test_a_drop_at_the_hard_cap_is_reported_as_a_failed_write() {
     bus.deregister_with(&name("bob"), Some(proof))
         .await
         .unwrap();
+    assert_eq!(bus.quarantined_rooms(), 1);
+    assert!(
+        banned(&bus).await.is_none(),
+        "the room is out of the live set"
+    );
     let health = bus.persistence_health();
-    assert!(health.failed_writes > before, "{health:?}");
-    assert!(health.dirty_entities >= 1, "{health:?}");
+    assert_eq!(health.dirty_entities, 0, "{health:?}");
 }
 
 /// Someone else's hold under a key must not veto its owner's rotation: Bob is
@@ -457,4 +460,86 @@ async fn test_a_full_legacy_room_that_needs_a_trim_is_quarantined_by_the_import(
         )
         .unwrap();
     assert_eq!(kept, 1);
+}
+
+fn quarantined_big(dir: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(dir.join(STORE_FILE)).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM quarantined_rooms WHERE name = 'big'")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows
+}
+
+/// A full legacy room loses a member (the departure cannot be journaled), with
+/// another member remaining, unrelated unread direct mail and a name hold, and
+/// persistence on with the mail journal off. The room is set aside whole and
+/// closed to new messages at once; the stop (a real `close_checked`, whose
+/// result is checked) saves everything else; and after two restarts the mail
+/// and the hold are there, the room is in the quarantine with its whole history
+/// (including the message sent before the departure), and a send after the
+/// departure was refused.
+#[tokio::test]
+async fn test_an_overflowed_room_is_set_aside_without_costing_the_rest_of_the_state() {
+    let (dir, next) = folder_with_journal(CAP).await;
+    let bus = open(dir.path());
+    common::register(&bus, &["carol", "dave"]).await;
+    bus.send(&name("carol"), &name("dave"), "unread-direct".into())
+        .await
+        .unwrap();
+    alice()
+        .op(
+            &bus,
+            next,
+            SignedOp::Send {
+                body: "before-departure".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let bob = Keypair::from_seed([2; 32]);
+    let proof = mentischat::bus::KeyProof {
+        counter: 1_000_000,
+        signature: bob.sign(&mentischat::signed::deregister_payload("bob", 1_000_000)),
+    };
+    bus.deregister_with(&name("bob"), Some(proof))
+        .await
+        .unwrap();
+    // After the departure nothing more is admitted to the room.
+    let err = alice()
+        .op(
+            &bus,
+            next + 1,
+            SignedOp::Send {
+                body: "after-departure".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "storage_full");
+    bus.close_checked(std::time::Duration::ZERO)
+        .await
+        .expect("the stop saves the rest of the state");
+    for round in 0..2 {
+        let back = open(dir.path());
+        assert_eq!(back.quarantined_rooms(), 1, "round {round}");
+        let held = back.register(&name("bob")).await;
+        assert!(held.is_err(), "the hold survives, round {round}");
+        if round == 0 {
+            let saved = String::from_utf8_lossy(&back.snapshot_bytes()).to_string();
+            assert!(saved.contains("unread-direct"), "mail kept");
+            back.close_checked(std::time::Duration::ZERO).await.unwrap();
+        } else {
+            let page = back.check_inbox(&name("dave"), 0).await.unwrap();
+            assert_eq!(page.messages.len(), 1, "the unread mail survived");
+        }
+        let kept = quarantined_big(dir.path());
+        assert_eq!(kept.len(), 1, "round {round}");
+        assert!(kept[0].contains("before-departure"), "its history is whole");
+        assert!(!kept[0].contains("after-departure"));
+    }
 }

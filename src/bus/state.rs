@@ -600,6 +600,10 @@ pub(super) struct State {
     /// old key, the registry changes and the seats move, all under it, so two
     /// rotations cannot both count the same last slot.
     pub rotation_gate: Mutex<()>,
+    /// Folded names of live rooms that were set aside because they can no
+    /// longer be saved; a request for one says `storage_full`, not that it
+    /// never existed.
+    pub quarantined_names: Mutex<std::collections::HashSet<String>>,
     /// Whether the roster and rooms have been reconciled with the key
     /// registry (once, before the first request is served).
     pub reconciled: std::sync::atomic::AtomicBool,
@@ -652,6 +656,7 @@ impl State {
             restore_dirty: Mutex::default(),
             operator_install: Mutex::new(()),
             rotation_gate: Mutex::new(()),
+            quarantined_names: Mutex::new(std::collections::HashSet::new()),
             reconciled: std::sync::atomic::AtomicBool::new(false),
             rotated_from: Mutex::new(std::collections::HashMap::new()),
             operator_wake: tokio::sync::Notify::new(),

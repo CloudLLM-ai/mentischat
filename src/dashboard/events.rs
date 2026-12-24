@@ -15,14 +15,24 @@
 //!
 //! | event | `data` |
 //! |---|---|
-//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute}], agents:[{agent, provider, harness, listening, operator, shared}], operator}` |
+//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute}], agents:[<agent record>], operator}` |
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
-//! | `presence` | `{agent, listening}` |
-//! | `agent` | `{agent, change:"registered"\|"deregistered", provider?}` |
+//! | `presence` | `{agent, listening, watchers}` |
+//! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, change:"deregistered"}` |
 //! | `room` | `{room, change:"created", private, secure, paused, members, admins}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
 //! | `resync` | `{}` |
 //!
+//! * **`<agent record>`** is one object shape everywhere an agent is
+//!   described: `{agent, provider, harness, model, listening, watchers,
+//!   operator, shared}` (`provider`, `harness` and `model` are `null` when
+//!   the agent did not say; `watchers` is the number of open `/notify`
+//!   watchers). A `registered` event carries the whole record as the roster
+//!   has it at that moment, so an agent that registers and starts listening
+//!   between two samples is born with the right `listening`. An `updated`
+//!   event carries the whole record again whenever `provider`, `harness`,
+//!   `model`, `watchers` or `shared` changes (a change of `listening` alone
+//!   is the `presence` event); a client replaces its record of that agent.
 //! * **`message.body`** is the activity feed's preview: the first line of the
 //!   text, at most 100 characters, and only while the dashboard's previews
 //!   are on. A message in an end-to-end encrypted (secure) room never has a
@@ -38,8 +48,11 @@
 //! * **`resync`**: the client fell behind (its queue of 1024 events
 //!   overflowed). Events were dropped; the server sends a fresh `snapshot`
 //!   straight after, and the client must replace what it knows with it.
-//! * At most [`MAX_STREAMS`] streams are open at once; one more is refused
-//!   `429 too_many_streams`. A stream ends when the session is logged out or
+//! * At most [`MAX_STREAMS`] streams are open at once **on the whole daemon**
+//!   (the loopback dashboard and the remote one together: the count is kept
+//!   on the bus, see [`Bus::live_subscribe`](crate::bus::Bus::live_subscribe));
+//!   one more is refused `429 too_many_streams`. The message tap stays on
+//!   until the last stream on either listener has closed. A stream ends when the session is logged out or
 //!   expires (checked every 2 seconds) and when the daemon shuts down.
 //!
 //! # Cost
@@ -69,9 +82,10 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use super::Ctx;
-use crate::bus::{LiveMessage, LiveView};
+use crate::bus::{LiveAgent, LiveGuard, LiveMessage, LiveView};
 
-/// How many streams may be open at once.
+/// How many streams may be open at once on the whole daemon, both dashboard
+/// listeners together.
 pub const MAX_STREAMS: usize = 16;
 
 /// How many events the hub keeps for a stream that is behind; a stream
@@ -166,12 +180,16 @@ impl std::fmt::Debug for Hub {
     }
 }
 
-/// Holds one of the [`MAX_STREAMS`] slots for as long as a stream lives.
-struct Slot(Arc<Hub>);
+/// Holds one of the [`MAX_STREAMS`] slots for as long as a stream lives: a
+/// claim on the bus's shared tap count and this hub's own count of streams.
+struct Slot {
+    hub: Arc<Hub>,
+    _guard: LiveGuard,
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.streams.fetch_sub(1, Ordering::AcqRel);
+        self.hub.streams.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -214,28 +232,20 @@ impl Hub {
         });
     }
 
-    /// Take a slot, turn the tap on and baseline the comparison. `Err` with
+    /// Take a slot (the tap is on while any exists), and baseline the comparison. `Err` with
     /// the response to send when the cap is reached or the daemon is closing.
     fn open(self: &Arc<Self>) -> Result<Slot, Box<Response>> {
-        let mut open = self.streams.load(Ordering::Acquire);
-        loop {
-            if open >= MAX_STREAMS {
-                let mut r = super::too_many_streams();
-                r.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-                return Err(Box::new(r));
-            }
-            match self.streams.compare_exchange_weak(
-                open,
-                open + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(now) => open = now,
-            }
-        }
-        let slot = Slot(self.clone());
+        let Some(guard) = self.ctx.bus.live_subscribe(MAX_STREAMS) else {
+            let mut r = super::too_many_streams();
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            return Err(Box::new(r));
+        };
+        self.streams.fetch_add(1, Ordering::AcqRel);
+        let slot = Slot {
+            hub: self.clone(),
+            _guard: guard,
+        };
         {
             let mut state = self.state.lock();
             if state.prev.is_none() {
@@ -244,7 +254,6 @@ impl Hub {
                     Err(e) => return Err(Box::new(super::error(&e))),
                 }
             }
-            self.ctx.bus.set_live_wanted(true);
         }
         if !self.started.swap(true, Ordering::AcqRel) {
             tokio::spawn(self.clone().run());
@@ -265,11 +274,12 @@ impl Hub {
                     let mut state = self.state.lock();
                     if self.streams.load(Ordering::Acquire) == 0 {
                         state.prev = None;
-                        self.ctx.bus.set_live_wanted(false);
-                        while taps.try_recv().is_ok() {}
                     }
                 }
                 self.wake.notified().await;
+                // The tap may have stayed on for the other listener while
+                // this hub slept: drop what piled up for nobody.
+                taps = self.ctx.bus.live_messages();
                 continue;
             }
             tokio::select! {
@@ -308,6 +318,7 @@ impl Hub {
     /// Compare the roster with the last look and publish the differences.
     /// `false` once the daemon is shutting down.
     fn on_tick(&self) -> bool {
+        let operator = self.operator();
         let Ok(view) = self.ctx.bus.live_view() else {
             return false;
         };
@@ -317,7 +328,7 @@ impl Hub {
             let events = state
                 .prev
                 .as_ref()
-                .map(|old| diff(old, &view))
+                .map(|old| diff(old, &view, operator.as_deref()))
                 .unwrap_or_default();
             rebase(&mut state, view);
             events
@@ -328,16 +339,20 @@ impl Hub {
         true
     }
 
+    /// The operator's name, when the daemon has one.
+    fn operator(&self) -> Option<String> {
+        self.ctx
+            .operator
+            .as_ref()
+            .ok()
+            .map(|op| op.name().as_str().to_string())
+    }
+
     /// A fresh snapshot with its id, or `None` once the daemon is closing.
     fn snapshot(&self) -> Option<(u64, Value)> {
         let id = self.next_id();
         let view = self.ctx.bus.live_view().ok()?;
-        let operator = self
-            .ctx
-            .operator
-            .as_ref()
-            .ok()
-            .map(|op| op.name().as_str().to_string());
+        let operator = self.operator();
         let state = self.state.lock();
         Some((
             id,
@@ -384,6 +399,34 @@ fn message_event(msg: &LiveMessage, secure: bool, previews: bool) -> Value {
     event
 }
 
+/// The agent record: one shape in the snapshot and in the `agent` events (see
+/// the [module](self) documentation).
+fn agent_json(a: &LiveAgent, operator: Option<&str>) -> Value {
+    json!({
+        "agent": a.name, "provider": a.provider, "harness": a.harness,
+        "model": a.model, "listening": a.listening, "watchers": a.watchers,
+        "operator": operator.is_some_and(|o| o.eq_ignore_ascii_case(&a.name)),
+        "shared": a.shared,
+    })
+}
+
+/// An `agent` event: the whole record plus what happened to it.
+fn agent_event(a: &LiveAgent, operator: Option<&str>, change: &str) -> Value {
+    let mut event = agent_json(a, operator);
+    event["change"] = json!(change);
+    event
+}
+
+/// Whether anything an `updated` event reports (everything but `listening`,
+/// which has its own `presence` event) differs.
+fn agent_changed(was: &LiveAgent, now: &LiveAgent) -> bool {
+    was.provider != now.provider
+        || was.harness != now.harness
+        || was.model != now.model
+        || was.watchers != now.watchers
+        || was.shared != now.shared
+}
+
 fn snapshot_json(view: &LiveView, rate: &Rate, operator: Option<&str>, sec: u64) -> Value {
     let rooms: Vec<Value> = view
         .rooms
@@ -400,31 +443,21 @@ fn snapshot_json(view: &LiveView, rate: &Rate, operator: Option<&str>, sec: u64)
     let agents: Vec<Value> = view
         .agents
         .iter()
-        .map(|a| {
-            json!({
-                "agent": a.name, "provider": a.provider, "harness": a.harness,
-                "listening": a.listening,
-                "operator": operator.is_some_and(|o| o.eq_ignore_ascii_case(&a.name)),
-                "shared": a.shared,
-            })
-        })
+        .map(|a| agent_json(a, operator))
         .collect();
     json!({ "rooms": rooms, "agents": agents, "operator": operator })
 }
 
 /// What changed between two looks at the roster, in the order the events are
-/// sent: registrations, new rooms, joins, leaves, member lists, presence,
-/// pauses, then deleted rooms and deregistrations.
-fn diff(old: &LiveView, new: &LiveView) -> Vec<(&'static str, Value)> {
+/// sent: registrations, new rooms, joins, leaves, member lists, presence and
+/// agent updates, pauses, then deleted rooms and deregistrations.
+fn diff(old: &LiveView, new: &LiveView, operator: Option<&str>) -> Vec<(&'static str, Value)> {
     let mut out = Vec::new();
     let old_agents: HashMap<&str, _> = old.agents.iter().map(|a| (a.name.as_str(), a)).collect();
     let new_agents: HashMap<&str, _> = new.agents.iter().map(|a| (a.name.as_str(), a)).collect();
     for a in &new.agents {
         if !old_agents.contains_key(a.name.as_str()) {
-            out.push((
-                "agent",
-                json!({ "agent": a.name, "change": "registered", "provider": a.provider }),
-            ));
+            out.push(("agent", agent_event(a, operator, "registered")));
         }
     }
     let old_rooms: HashMap<&str, _> = old.rooms.iter().map(|r| (r.name.as_str(), r)).collect();
@@ -463,8 +496,11 @@ fn diff(old: &LiveView, new: &LiveView) -> Vec<(&'static str, Value)> {
             if was.listening != a.listening {
                 out.push((
                     "presence",
-                    json!({ "agent": a.name, "listening": a.listening }),
+                    json!({ "agent": a.name, "listening": a.listening, "watchers": a.watchers }),
                 ));
+            }
+            if agent_changed(was, a) {
+                out.push(("agent", agent_event(a, operator, "updated")));
             }
         }
     }
@@ -588,7 +624,9 @@ mod tests {
             name: name.into(),
             provider: None,
             harness: None,
+            model: None,
             listening,
+            watchers: 0,
             shared: false,
         }
     }
@@ -623,7 +661,7 @@ mod tests {
             rooms: vec![room("r", &["A", "B"], true), room("fresh", &["A"], false)],
             set_aside: vec![],
         };
-        let events = diff(&old, &new);
+        let events = diff(&old, &new, None);
         assert_eq!(
             names(&events),
             ["agent", "join", "leave", "room", "room", "room", "presence", "room", "agent"]
@@ -634,6 +672,66 @@ mod tests {
         assert_eq!(events[8].1["change"], "deregistered");
     }
 
+    /// A registration event carries the whole agent record, so an agent that
+    /// registers already listening is not shown asleep.
+    #[test]
+    fn test_registration_event_carries_the_full_record() {
+        let mut fresh = agent("B", true);
+        fresh.provider = Some("p".into());
+        fresh.harness = Some("h".into());
+        fresh.model = Some("m".into());
+        fresh.watchers = 2;
+        fresh.shared = true;
+        let new = LiveView {
+            agents: vec![fresh],
+            ..Default::default()
+        };
+        let events = diff(&LiveView::default(), &new, Some("b"));
+        assert_eq!(
+            events[0].1,
+            json!({
+                "agent": "B", "change": "registered", "provider": "p", "harness": "h",
+                "model": "m", "listening": true, "watchers": 2, "operator": true,
+                "shared": true,
+            })
+        );
+    }
+
+    /// A change of `shared`, watchers, provider, harness or model alone is
+    /// emitted as an `updated` agent event with the whole record; a change of
+    /// `listening` alone is only a `presence` event.
+    #[test]
+    fn test_diff_emits_updates_for_every_agent_field() {
+        let base = LiveView {
+            agents: vec![agent("A", false)],
+            ..Default::default()
+        };
+        let edits: [fn(&mut LiveAgent); 5] = [
+            |a| a.shared = true,
+            |a| a.watchers = 1,
+            |a| a.provider = Some("p".into()),
+            |a| a.harness = Some("h".into()),
+            |a| a.model = Some("m".into()),
+        ];
+        for edit in edits {
+            let mut changed = base.agents[0].clone();
+            edit(&mut changed);
+            let new = LiveView {
+                agents: vec![changed],
+                ..Default::default()
+            };
+            let events = diff(&base, &new, None);
+            assert_eq!(names(&events), ["agent"]);
+            assert_eq!(events[0].1["change"], "updated");
+            assert_eq!(events[0].1["listening"], false);
+        }
+        let listening = LiveView {
+            agents: vec![agent("A", true)],
+            ..Default::default()
+        };
+        assert_eq!(names(&diff(&base, &listening, None)), ["presence"]);
+    }
+
     /// Identical views produce no events.
     #[test]
     fn test_diff_of_equal_views_is_empty() {
@@ -642,7 +740,7 @@ mod tests {
             rooms: vec![room("r", &["A"], false)],
             set_aside: vec![],
         };
-        assert!(diff(&view, &view).is_empty());
+        assert!(diff(&view, &view, None).is_empty());
     }
 
     /// A room that left the live set but is on the set-aside list was
@@ -657,7 +755,7 @@ mod tests {
             set_aside: vec!["r".into()],
             ..Default::default()
         };
-        assert_eq!(diff(&old, &new)[0].1["change"], "setAside");
+        assert_eq!(diff(&old, &new, None)[0].1["change"], "setAside");
     }
 
     /// The rate counts the last 60 seconds and forgets older buckets.

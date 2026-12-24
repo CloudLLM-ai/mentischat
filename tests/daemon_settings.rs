@@ -117,3 +117,34 @@ fn daemon_reads_settings_before_validating_and_logs_only_path() {
     )));
     assert!(!log.contains("sentinel"));
 }
+
+/// A setting the operator cleared in the dashboard stays cleared across the
+/// restart: the restarted daemon is told which keys were cleared and drops
+/// them after loading `.env`, so the file cannot bring the value back. Without
+/// the marker `.env` applies as always.
+#[test]
+fn keys_cleared_before_a_restart_are_not_restored_from_settings_file() {
+    let root = tempfile::tempdir().unwrap();
+    settings(
+        &root.path().join("data"),
+        "MENTISCHAT_LISTEN_PORT='invalid'\n",
+        0o600,
+    );
+    let out = command(root.path())
+        .env_remove("MENTISCHAT_LISTEN_PORT")
+        .arg("check-config")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), ".env supplies the bad value");
+    let out = command(root.path())
+        .env_remove("MENTISCHAT_LISTEN_PORT")
+        .env("MENTISCHAT_CLEARED_KEYS", "MENTISCHAT_LISTEN_PORT")
+        .arg("check-config")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

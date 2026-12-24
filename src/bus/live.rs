@@ -19,7 +19,7 @@
 //! a message's text is only ever [`LiveMessage::preview`], which is `None` for
 //! an end-to-end encrypted message.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -102,18 +102,21 @@ impl LiveMessage {
 
 /// The hand-off of accepted messages to the dashboard's event stream.
 ///
-/// Off until [`Bus::set_live_wanted`] turns it on, so a daemon with no
-/// stream open pays one relaxed load per message.
+/// Off until a [`LiveGuard`] exists, so a daemon with no stream open pays one
+/// relaxed load per message. The count of guards is shared by every dashboard
+/// listener on the bus (the loopback one and the remote one each have their
+/// own stream hub), so the tap goes off only when the last stream anywhere
+/// has closed, and [`Bus::live_subscribe`] enforces one daemon-wide cap.
 #[derive(Debug)]
 pub(super) struct LiveTap {
-    wanted: AtomicBool,
+    streams: AtomicUsize,
     tx: broadcast::Sender<LiveMessage>,
 }
 
 impl Default for LiveTap {
     fn default() -> Self {
         Self {
-            wanted: AtomicBool::new(false),
+            streams: AtomicUsize::new(0),
             tx: broadcast::channel(LIVE_TAP_CAPACITY).0,
         }
     }
@@ -123,10 +126,27 @@ impl LiveTap {
     /// Offer `msg` to the listeners: nothing when none is wanted.
     #[inline]
     pub(super) fn offer(&self, msg: &Arc<Msg>) {
-        if self.wanted.load(Ordering::Relaxed) {
+        if self.streams.load(Ordering::Relaxed) != 0 {
             // No receiver is not an error worth reporting.
             let _ = self.tx.send(LiveMessage(msg.clone()));
         }
+    }
+}
+
+/// A claim on the live tap, held by one open event stream. The tap is on
+/// while any guard exists, on any listener; dropping the last one turns it
+/// off. Made by [`Bus::live_subscribe`].
+pub struct LiveGuard(Arc<Bus>);
+
+impl std::fmt::Debug for LiveGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveGuard")
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.traffic.tap.streams.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -139,8 +159,12 @@ pub struct LiveAgent {
     pub provider: Option<String>,
     /// The harness it registered with, if any.
     pub harness: Option<String>,
+    /// The model it registered with, if any.
+    pub model: Option<String>,
     /// Whether anything is attending to its mail right now.
     pub listening: bool,
+    /// Open `/notify` watchers (what an agent's Monitor tool holds).
+    pub watchers: usize,
     /// Whether the name looks shared (see [`Presence::shared`](super::Presence::shared)).
     pub shared: bool,
 }
@@ -187,14 +211,34 @@ impl LiveView {
 }
 
 impl Bus {
-    /// Start or stop handing accepted messages to [`live_messages`](Self::live_messages)
-    /// receivers. Off, a send pays one relaxed load for it.
-    pub fn set_live_wanted(&self, wanted: bool) {
-        self.traffic.tap.wanted.store(wanted, Ordering::Relaxed);
+    /// Claim the live tap for one event stream: the tap hands accepted
+    /// messages to [`live_messages`](Self::live_messages) receivers until the
+    /// last [`LiveGuard`] is dropped. At most `max` guards exist at once, on
+    /// every listener together; `None` when that many already do. Off, a
+    /// send pays one relaxed load for the tap.
+    pub fn live_subscribe(self: &Arc<Self>, max: usize) -> Option<LiveGuard> {
+        let streams = &self.traffic.tap.streams;
+        let mut open = streams.load(Ordering::Acquire);
+        loop {
+            if open >= max {
+                return None;
+            }
+            match streams.compare_exchange_weak(open, open + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(LiveGuard(self.clone())),
+                Err(now) => open = now,
+            }
+        }
     }
 
-    /// A receiver of the messages accepted while the tap is wanted
-    /// ([`set_live_wanted`](Self::set_live_wanted)), oldest first. A receiver
+    /// How many [`LiveGuard`]s exist: the event streams open on every
+    /// listener.
+    pub fn live_streams(&self) -> usize {
+        self.traffic.tap.streams.load(Ordering::Acquire)
+    }
+
+    /// A receiver of the messages accepted while a [`LiveGuard`] exists
+    /// ([`live_subscribe`](Self::live_subscribe)), oldest first. A receiver
     /// more than [`LIVE_TAP_CAPACITY`] behind gets `Lagged`.
     pub fn live_messages(&self) -> broadcast::Receiver<LiveMessage> {
         self.traffic.tap.tx.subscribe()
@@ -218,7 +262,9 @@ impl Bus {
                     name: a.name.to_string(),
                     provider: st.provider.clone(),
                     harness: st.harness_name.clone(),
+                    model: st.model_name.clone(),
                     listening: presence.listening,
+                    watchers: presence.watchers,
                     shared: presence.shared(),
                 }
             })

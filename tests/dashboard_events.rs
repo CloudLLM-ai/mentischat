@@ -262,7 +262,7 @@ async fn test_events_snapshot_then_changes_in_order() {
     ids.extend(presence.iter().map(|e| e.id));
     assert_eq!(
         presence.last().unwrap().data,
-        json!({"agent": "Orion", "listening": true})
+        json!({"agent": "Orion", "listening": true, "watchers": 0})
     );
     wait.abort();
 

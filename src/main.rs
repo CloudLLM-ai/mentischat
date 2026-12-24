@@ -111,6 +111,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            forget_cleared_keys();
             if command.is_none() {
                 return run(run_daemon(dir, loaded));
             }
@@ -830,7 +831,8 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
-    for (key, value) in config.restart_env_overrides() {
+    let overrides = config.restart_env_overrides();
+    for (key, value) in &overrides {
         match value {
             Some(v) => {
                 cmd.env(key, v);
@@ -840,9 +842,51 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
             }
         }
     }
+    if let Some(cleared) = cleared_keys_marker(&overrides) {
+        cmd.env(CLEARED_KEYS, cleared);
+    }
     let err = cmd.exec();
     eprintln!("mentischat: restart failed (exec): {err}");
     ExitCode::FAILURE
+}
+
+/// The variable a restarting daemon uses to tell its successor which settings
+/// the operator cleared (see [`cleared_keys_marker`]).
+const CLEARED_KEYS: &str = "MENTISCHAT_CLEARED_KEYS";
+
+/// The value of [`CLEARED_KEYS`] for a restart: the settings that are unset
+/// in `overrides`, comma separated, or `None` when there are none.
+///
+/// Removing such a key from the child's environment is not enough: the child
+/// reloads the data directory's `.env`, which would put the value back and
+/// make "clear this setting" in the dashboard do nothing. Passing an empty
+/// value instead would change what `var_os` checks see, so the child is told
+/// by name and drops the keys right after it has loaded `.env`
+/// ([`forget_cleared_keys`]). `MENTISCHAT_DIR` is never listed: `.env` cannot
+/// set it.
+fn cleared_keys_marker(overrides: &[(&'static str, Option<String>)]) -> Option<String> {
+    let keys: Vec<&str> = overrides
+        .iter()
+        .filter(|(key, value)| value.is_none() && *key != "MENTISCHAT_DIR")
+        .map(|(key, _)| *key)
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(","))
+}
+
+/// Remove from the environment every setting named in [`CLEARED_KEYS`], and
+/// the marker itself. Call it right after `.env` is loaded, before anything
+/// reads the settings and before any thread starts. Only `MENTISCHAT_*`
+/// names other than `MENTISCHAT_DIR` are honoured.
+fn forget_cleared_keys() {
+    let Some(list) = std::env::var_os(CLEARED_KEYS) else {
+        return;
+    };
+    std::env::remove_var(CLEARED_KEYS);
+    for key in list.to_string_lossy().split(',') {
+        if key.starts_with("MENTISCHAT_") && key != "MENTISCHAT_DIR" && key != CLEARED_KEYS {
+            std::env::remove_var(key);
+        }
+    }
 }
 
 /// `addr` as a local client reaches it: loopback for a wildcard bind
@@ -1204,4 +1248,25 @@ pub async fn journey_daemon() -> ExitCode {
         return ExitCode::FAILURE;
     };
     run_daemon(dir, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleared_keys_marker;
+
+    /// Only unset keys are listed, in order, and `MENTISCHAT_DIR` never is.
+    #[test]
+    fn test_cleared_keys_marker_lists_only_unset_keys() {
+        let overrides = [
+            ("MENTISCHAT_PERSIST", Some("1".to_string())),
+            ("MENTISCHAT_REMOTE_ADDR", None),
+            ("MENTISCHAT_DIR", None),
+            ("MENTISCHAT_GATEWAY_ADDR", None),
+        ];
+        assert_eq!(
+            cleared_keys_marker(&overrides).as_deref(),
+            Some("MENTISCHAT_REMOTE_ADDR,MENTISCHAT_GATEWAY_ADDR")
+        );
+        assert_eq!(cleared_keys_marker(&overrides[..1]), None);
+    }
 }

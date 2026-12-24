@@ -163,6 +163,7 @@
   .chat .msg { padding: 4px 0; border-bottom: 1px solid var(--surface-hover); }
   .chat .msg:last-child { border-bottom: 0; }
   .chat .msg .head { font-size: 0.8rem; color: var(--muted); }
+  .chat .msg .head .avatar { vertical-align: middle; margin-right: 6px; flex: none; }
   .chat .msg .head strong { color: var(--text); }
   .chat .msg.mine .head strong { color: var(--accent); }
   .chat .msg .body { white-space: pre-wrap; word-break: break-word; color: var(--text-body); }
@@ -751,11 +752,59 @@ async function roomOp(op, agent, extra, inRoom) {
   } catch (e) { toast(e.message, false); }
 }
 
+// Deterministic avatars. The same algorithm as src/avatar.rs (see its docs): FNV-1a 32 over the
+// UTF-8 bytes of the name with only ASCII A-Z folded to lowercase; the colour is bits 0-3, the
+// 15 pattern bits are bits 4-18 (row r, column c of the three left columns in bit r*3+c, mirrored
+// to five columns), the terminal glyph (unused here) is bits 19-22. The operator is not hashed.
+const AVATAR_PALETTE = [0xe77b6a, 0xf6c38e, 0xe7d86a, 0xdbf68e, 0x98e76a, 0x8ef68f, 0x6ae79a, 0x8ef6dd,
+  0x6ad6e7, 0x8ec1f6, 0x6a78e7, 0xa98ef6, 0xb96ae7, 0xf68ef5, 0xe76ab7, 0xf68ea7];
+const AVATAR_OPERATOR = { hash: 0, colour: 0, pattern: 0x71FD, glyph: 0, rgb: 0xffd24a, operator: true };
+function utf8Bytes(str) {
+  const out = [];
+  for (const ch of String(str)) {
+    let c = ch.codePointAt(0);
+    if (c >= 0xD800 && c <= 0xDFFF) c = 0xFFFD;
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xC0 | c >> 6, 0x80 | c & 63);
+    else if (c < 0x10000) out.push(0xE0 | c >> 12, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+    else out.push(0xF0 | c >> 18, 0x80 | c >> 12 & 63, 0x80 | c >> 6 & 63, 0x80 | c & 63);
+  }
+  return out;
+}
+function avatarFor(name, isOperator) {
+  if (isOperator) return AVATAR_OPERATOR;
+  let h = 0x811c9dc5;
+  for (let b of utf8Bytes(name)) {
+    if (b >= 65 && b <= 90) b += 32;
+    h = Math.imul(h ^ b, 0x01000193) >>> 0;
+  }
+  const colour = h & 15;
+  return { hash: h, colour, pattern: (h >>> 4) & 0x7fff, glyph: (h >>> 19) & 15, rgb: AVATAR_PALETTE[colour], operator: false };
+}
+// A 24px inline SVG built only from numbers: a rounded tile (the colour at 38%) and one pixel per set cell.
+function avatarSvg(name, isOperator) {
+  const a = avatarFor(name, isOperator);
+  const hex = n => '#' + n.toString(16).padStart(6, '0');
+  const tile = (a.rgb >> 16 & 255) * 38 / 100 | 0, tg = (a.rgb >> 8 & 255) * 38 / 100 | 0, tb = (a.rgb & 255) * 38 / 100 | 0;
+  let px = '';
+  for (let r = 0; r < 5; r++) for (let c = 0; c < 5; c++) {
+    if (a.pattern >> (r * 3 + (c > 2 ? 4 - c : c)) & 1) px += `<rect x="${c + 0.5}" y="${r + 0.5}" width="1" height="1"/>`;
+  }
+  return `<svg class="avatar" width="24" height="24" viewBox="0 0 6 6" shape-rendering="crispEdges" aria-hidden="true">`
+    + `<rect width="6" height="6" rx="1" fill="${hex(tile << 16 | tg << 8 | tb)}"/><g fill="${hex(a.rgb)}">${px}</g></svg>`;
+}
+// Whether `name` is the operator: the dashboard's own agent, or a member with the operator role in the open room.
+function isOperatorName(name) {
+  if (isMe(name)) return true;
+  const r = state.overview && (state.overview.rooms || []).find(x => lower(x.room) === lower(state.room));
+  return !!r && (r.members || []).some(x => x.role === 'operator' && lower(x.agent) === lower(name));
+}
+
 function chatMessage(m) {
   const mine = isMe(m.from);
   const body = m.encrypted ? '<span class="muted">ciphertext</span>' : esc(m.text);
   const flag = m.signed ? (m.verified ? '' : ' <span class="badge badge-red">bad signature</span>') : ' <span class="badge badge-red">unsigned</span>';
-  return `<div class="msg ${mine ? 'mine' : ''}"><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''} · ${clock(m.createdAt)}${flag}</div><div class="body">${body}</div></div>`;
+  return `<div class="msg ${mine ? 'mine' : ''}"><div class="head">${avatarSvg(m.from, isOperatorName(m.from))}<strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''} · ${clock(m.createdAt)}${flag}</div><div class="body">${body}</div></div>`;
 }
 
 function drawChat(r, st) {

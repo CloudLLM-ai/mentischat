@@ -35,12 +35,14 @@ use crate::gateway_link::GatewayState;
 
 mod activity;
 mod agents;
+mod badge;
 mod banner;
 mod compose;
 mod mail;
 mod tools;
 pub use activity::{execute_activity_action, ActivityAction, ActivityOutcome, ActivityPane};
 pub use agents::execute_agent_removal;
+pub use badge::{avatar_color, nearest_256, sender_spans, ColorSupport};
 pub use mail::{execute_mail_action, MailAction, MailOutcome, MailPane};
 mod log_buffer;
 mod painter;
@@ -451,6 +453,8 @@ pub struct Dashboard {
     /// Messages currently loaded for `room_messages_for`.
     room_messages_for: Option<String>,
     room_messages: Vec<OperatorRoomMessage>,
+    /// How the avatar badges are coloured (from `NO_COLOR` and `COLORTERM`).
+    avatar_colors: ColorSupport,
     /// Lines scrolled back from the newest bottom room message; 0 follows live.
     room_msg_scroll: usize,
     /// Hit rectangles for the Chatrooms tab split pane & action buttons.
@@ -680,6 +684,7 @@ impl Dashboard {
             room_participants_offset: 0,
             room_messages_for: None,
             room_messages: Vec::new(),
+            avatar_colors: ColorSupport::from_env(),
             room_msg_scroll: 0,
             room_list_area: Rect::default(),
             room_participants_area: Rect::default(),
@@ -816,6 +821,11 @@ impl Dashboard {
                 self.room_messages = msgs;
             }
         }
+    }
+
+    /// Override how avatar badges are coloured (default: the environment).
+    pub fn set_avatar_colors(&mut self, support: ColorSupport) {
+        self.avatar_colors = support;
     }
 
     /// Label and value of the last successful click-to-copy action, if any.
@@ -1770,15 +1780,20 @@ impl Dashboard {
         } else {
             let end = total.saturating_sub(self.room_msg_scroll);
             let start = end.saturating_sub(height);
+            let support = self.avatar_colors;
+            let operator = self.operator_name();
+            let is_operator = |from: &str| {
+                from.eq_ignore_ascii_case(&operator)
+                    || room.members.iter().any(|x| {
+                        x.role == Some(Role::Operator) && x.agent.eq_ignore_ascii_case(from)
+                    })
+            };
             let lines: Vec<Line> = self.room_messages[start..end]
                 .iter()
                 .map(|m| {
                     let ts = short_clock(&m.created_at);
-                    let sender_color = sender_palette_color(&m.from);
-                    let mut spans = vec![
-                        Span::styled(format!(" {ts} "), secondary()),
-                        Span::styled(format!("{}: ", plain(&m.from)), bold(sender_color)),
-                    ];
+                    let [badge, name] = sender_spans(&m.from, is_operator(&m.from), support, ": ");
+                    let mut spans = vec![Span::styled(format!(" {ts} "), secondary()), badge, name];
                     if m.signed && !m.verified {
                         spans.push(Span::styled("[unverified] ", bold(Color::Red)));
                     } else if !m.signed {
@@ -4260,18 +4275,6 @@ pub fn local_clock(rfc3339: &str, tz: &jiff::tz::TimeZone) -> String {
             .strftime("%H:%M:%S")
             .to_string(),
         Err(_) => rfc3339.get(11..19).unwrap_or(rfc3339).to_string(),
-    }
-}
-
-fn sender_palette_color(name: &str) -> Color {
-    let hash: usize = name.bytes().fold(0usize, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(b as usize)
-    });
-    match hash % 4 {
-        0 => Color::Cyan,
-        1 => Color::Green,
-        2 => Color::Yellow,
-        _ => Color::Magenta,
     }
 }
 

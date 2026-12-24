@@ -15,8 +15,8 @@ use mentischat::dashboard::operator::Operator;
 use mentischat::names::{AgentName, RoomName};
 use mentischat::signed::{register_key_payload, Keypair, SignedOp};
 use mentischat::tui::{
-    execute_room_action, run_guarded, Dashboard, Focus, Info, LogBuffer, MainTab, RoomAction,
-    RoomActionOutcome,
+    execute_room_action, run_guarded, ColorSupport, Dashboard, Focus, Info, LogBuffer, MainTab,
+    RoomAction, RoomActionOutcome,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -1327,6 +1327,9 @@ fn tab_and_backtab_step_through_the_rooms_panes_before_leaving_the_tab() {
 #[test]
 fn rooms_tab_switches_by_click_and_key_and_streams_live_messages() {
     let mut dash = dashboard();
+    // The avatar badges are the one place the view uses more than the terminal
+    // palette (see tests/tui_avatars.rs); without colour it must use none.
+    dash.set_avatar_colors(ColorSupport::None);
     dash.update_rooms(sample_rooms(), None);
     assert_eq!(dash.main_tab(), MainTab::Logs);
 

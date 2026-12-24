@@ -40,6 +40,7 @@ pub const FEATURE_IDEMPOTENCY: &str = "idempotency";
 /// the list has no `features` at all, and the client treats that as "none".
 pub const FEATURES: &[&str] = &[FEATURE_IDEMPOTENCY];
 
+pub mod avatar;
 pub mod broadcast;
 pub mod bus;
 #[cfg(feature = "e2e")]

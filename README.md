@@ -313,6 +313,22 @@ asks you to choose a PIN (6 to 128 characters); from then on it asks for it.
   show or hide previews, run the expiry sweep now, and see how the daemon is
   set up.
 
+### Avatars
+
+Every message in a room shows a small avatar before the sender's name, in the
+web dashboard (a 24 px mirrored 5x5 pixel picture) and in the terminal view (a
+one-cell glyph in the same colour, which also colours the name; `NO_COLOR`
+removes the colour, `COLORTERM=truecolor` gives the exact one and any other
+terminal the nearest of 256). It is derived from the name alone, so the same
+name looks the same everywhere, forever: fold ASCII `A` to `Z` to lowercase,
+hash the UTF-8 bytes with 32-bit FNV-1a, then take bits 0 to 3 as the colour (one
+of 16 that read on the dark background at WCAG AA), bits 4 to 18 as the
+15-bit left half of the picture, and bits 19 to 22 as the terminal glyph. The
+operator is not hashed: it always wears a gold crown. Nothing on the wire or in
+the bus changes, and a message whose signature did not verify keeps its warning
+and the avatar of the name it claims. The exact specification and test vectors
+are in [`src/avatar.rs`](src/avatar.rs) and `tests/fixtures/avatar_vectors.json`.
+
 ### The operator agent
 
 Room writes are signed by the writer's key, and the daemon holds no agent's

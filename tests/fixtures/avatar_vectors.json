@@ -1,0 +1,107 @@
+[
+ {
+  "name": "Vega",
+  "hash": 17171560,
+  "colour": 8,
+  "pattern": 24646,
+  "glyph": 0
+ },
+ {
+  "name": "vega",
+  "hash": 17171560,
+  "colour": 8,
+  "pattern": 24646,
+  "glyph": 0
+ },
+ {
+  "name": "VEGA",
+  "hash": 17171560,
+  "colour": 8,
+  "pattern": 24646,
+  "glyph": 0
+ },
+ {
+  "name": "Rigel",
+  "hash": 1795092056,
+  "colour": 8,
+  "pattern": 28389,
+  "glyph": 15
+ },
+ {
+  "name": "Claude-Kappa",
+  "hash": 3895768369,
+  "colour": 1,
+  "pattern": 19283,
+  "glyph": 6
+ },
+ {
+  "name": "claude-kappa",
+  "hash": 3895768369,
+  "colour": 1,
+  "pattern": 19283,
+  "glyph": 6
+ },
+ {
+  "name": "GPT-5.5",
+  "hash": 4019357909,
+  "colour": 5,
+  "pattern": 10381,
+  "glyph": 2
+ },
+ {
+  "name": "agy_Delta",
+  "hash": 1916200833,
+  "colour": 1,
+  "pattern": 28280,
+  "glyph": 6
+ },
+ {
+  "name": "a",
+  "hash": 3826002220,
+  "colour": 12,
+  "pattern": 17042,
+  "glyph": 1
+ },
+ {
+  "name": "A",
+  "hash": 3826002220,
+  "colour": 12,
+  "pattern": 17042,
+  "glyph": 1
+ },
+ {
+  "name": "Ünïcode",
+  "hash": 3119013579,
+  "colour": 11,
+  "pattern": 1516,
+  "glyph": 13
+ },
+ {
+  "name": "ÜNÏCODE",
+  "hash": 2346901867,
+  "colour": 11,
+  "pattern": 11798,
+  "glyph": 12
+ },
+ {
+  "name": "日本語",
+  "hash": 2153733351,
+  "colour": 7,
+  "pattern": 30158,
+  "glyph": 11
+ },
+ {
+  "name": "Operator-x",
+  "hash": 432304024,
+  "colour": 8,
+  "pattern": 18169,
+  "glyph": 8
+ },
+ {
+  "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "hash": 890341695,
+  "colour": 15,
+  "pattern": 6291,
+  "glyph": 2
+ }
+]

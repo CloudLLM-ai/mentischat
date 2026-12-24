@@ -52,6 +52,7 @@ mod health;
 mod journal;
 mod keyring;
 mod lease;
+mod live;
 mod log;
 mod model;
 mod notify;
@@ -80,6 +81,7 @@ pub use journal::{
 };
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
+pub use live::{LiveAgent, LiveMessage, LiveRoom, LiveView, LIVE_TAP_CAPACITY};
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,

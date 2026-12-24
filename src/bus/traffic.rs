@@ -180,6 +180,9 @@ pub(super) struct Traffic {
     log: AtomicU8,
     /// What the dashboard shows.
     pub feed: Feed,
+    /// What the dashboard's live event stream reads: one relaxed load per
+    /// message while nobody streams.
+    pub tap: super::live::LiveTap,
 }
 
 impl Traffic {
@@ -199,6 +202,7 @@ impl Traffic {
     #[inline]
     pub(super) fn sent(&self, msg: &Arc<Msg>, body: Body) {
         self.log_mode().sent(msg, body);
+        self.tap.offer(msg);
         if self.feed.watched(msg.created_ms) {
             self.feed.push(
                 ActivityKind::Sent,
@@ -362,7 +366,7 @@ fn signed_text(body: &str) -> Option<&str> {
 /// The first line of the trimmed `body`, control characters turned to
 /// spaces, cut to [`PREVIEW_CHARS`] characters, with `…` when anything was
 /// left out.
-fn preview(body: &str) -> String {
+pub(super) fn preview(body: &str) -> String {
     let text = body.trim();
     let first = text.lines().next().unwrap_or("").trim_end();
     let kept: String = first

@@ -39,6 +39,7 @@
 //! dashboard's own origin (`Origin` or `Sec-Fetch-Site`) and API posts must
 //! also carry `X-MentisChat-Dashboard: 1`, which a cross-site form cannot add.
 
+mod events;
 mod limiter;
 pub mod operator;
 pub mod pin;
@@ -561,6 +562,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
         .layer(middleware::from_fn_with_state(
+        .route("/events", events::route(&ctx))
             ctx.clone(),
             require_session_api,
         ));
@@ -908,11 +910,12 @@ fn error(e: &MailboxError) -> Response {
 ///
 /// ```
 /// use mentischat::dashboard::ERROR_CODES;
+/// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
 ///
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 16] = [
+pub const ERROR_CODES: [&str; 17] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -932,12 +935,22 @@ pub const ERROR_CODES: [&str; 16] = [
 ];
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
+    "too_many_streams",
     (status, Json(json!({ "error": code, "message": message }))).into_response()
 }
 
 /// `GET /dashboard/api/overview`: agents, rooms, counts, the operator agent
 /// and the dashboard's own settings.
 async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+/// The `429` for a live event stream past the cap (see `events`).
+fn too_many_streams() -> Response {
+    refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_streams",
+        "the dashboard already has its maximum number of live streams open",
+    )
+}
+
     // An open dashboard is what the activity feed records for.
     ctx.bus.watch_activity();
     match ctx.bus.operator_view().await {

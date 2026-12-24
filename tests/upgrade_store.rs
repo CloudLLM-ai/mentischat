@@ -201,3 +201,73 @@ fn test_a_rollback_and_a_second_upgrade_make_a_second_copy() {
     assert_eq!(std::fs::read(&copies[0]).unwrap(), first_bytes);
     assert!(snapshot_payload(&copies[1]).contains(MAIL));
 }
+
+/// A 0.5 store whose registry binds the operator's name, with the seed that
+/// matches, so the upgrade proceeds.
+fn upgradable_with_registry() -> tempfile::TempDir {
+    let dir = store_like_0_5(false, true);
+    let seed = dir.path().join("operator.key");
+    std::fs::write(
+        &seed,
+        format!("{}\n", mentischat::signed::hex_encode(&[77; 32])),
+    )
+    .unwrap();
+    std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600)).unwrap();
+    dir
+}
+
+/// The upgrade copy of the key registry sits beside the database copy under
+/// the same number, so a rollback restores the bindings the old database was
+/// written with.
+#[test]
+fn test_the_upgrade_copies_the_key_registry_with_the_database() {
+    let dir = upgradable_with_registry();
+    let before = std::fs::read_to_string(dir.path().join(KEY_REGISTRY_FILE)).unwrap();
+    let daemon = Running::start(started(dir.path(), false));
+    assert_eq!(daemon.terminate().code(), Some(0));
+    let copy = dir.path().join("keys.jsonl.pre-0.6.0");
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), before);
+}
+
+/// The rollback the README describes, run after the daemon was killed with
+/// writes still in its write-ahead log: the database, its `-wal` and `-shm`
+/// files move aside together, so the newer log is not applied to the restored
+/// copy, which is the 0.5 store again with its unread mail.
+#[test]
+fn test_a_coordinated_rollback_does_not_apply_the_newer_wal() {
+    let dir = upgradable_with_registry();
+    let mut daemon = Running::start(started(dir.path(), false));
+    // SIGKILL: no clean stop, no checkpoint.
+    daemon.child.kill().unwrap();
+    let _ = daemon.child.wait();
+    let wal = |suffix: &str| {
+        let mut s = db(dir.path()).into_os_string();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    assert!(
+        std::fs::metadata(wal("-wal")).is_ok_and(|m| m.len() > 0),
+        "the killed daemon left an uncheckpointed log"
+    );
+    let copy = backups(dir.path()).remove(0);
+    // The documented steps, with the daemon stopped.
+    for suffix in ["", "-wal", "-shm"] {
+        let from = wal(suffix);
+        if from.exists() {
+            let mut to = from.clone().into_os_string();
+            to.push(".rolled-back");
+            std::fs::rename(&from, to).unwrap();
+        }
+    }
+    std::fs::copy(&copy, db(dir.path())).unwrap();
+    std::fs::copy(
+        dir.path().join("keys.jsonl.pre-0.6.0"),
+        dir.path().join(KEY_REGISTRY_FILE),
+    )
+    .unwrap();
+    assert!(!wal("-wal").exists());
+    assert_eq!(version(&db(dir.path())), 2, "0.5 reads it again");
+    assert!(snapshot_payload(&db(dir.path())).contains(MAIL));
+}

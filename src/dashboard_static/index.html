@@ -348,7 +348,7 @@ function role(r) {
 }
 function roomBadges(r) {
   return (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
-    + (r.encrypted ? '<span class="badge badge-green">encrypted</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>')
+    + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>')
     + (r.paused ? ' <span class="badge badge-yellow">paused</span>' : '');
 }
 // Pause, resume and delete, for an admin of room `r` (admins only: the
@@ -688,7 +688,7 @@ function renderRoom() {
           <dl class="kv">
             <dt>Messages held</dt><dd>${r.messages}</dd>
             <dt>Writes</dt><dd>${r.signed ? 'signed by each member' : 'unsigned'}</dd>
-            <dt>Bodies</dt><dd>${r.encrypted ? 'end-to-end encrypted' : 'readable by the daemon'}</dd>
+            <dt>Bodies</dt><dd>${r.encrypted ? 'declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'readable by the daemon'}</dd>
           </dl>
         </div>
         <button class="btn" data-act="watch" data-name="#${esc(r.room)}">Follow this room's traffic</button>

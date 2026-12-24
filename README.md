@@ -815,8 +815,9 @@ contract, and a model should never be asked to produce signatures.
   back unsigned. The snapshot holds the room's signed records (every membership
   operation, the Commit chain and the latest Welcome per invitee), not a state to
   trust: on start they are replayed from an empty room and every signature, counter
-  and the epoch chain is checked again, so an edited snapshot loses that one room
-  (a warning names it) and nothing else; a key binding whose proof of possession
+  and the epoch chain is checked again, so a room whose records no longer verify is
+  set aside whole in the `quarantined_rooms` table (a warning names it, nothing is
+  served from it, nothing else is affected); a key binding whose proof of possession
   does not verify is dropped. A room's journal holds 8192 records: joins, invitations, Commits, pauses and
   promotions stop at `storage_full` 2,304 records before that, and the rest is a
   reserve for leave, remove, ban, the operator's adopt and key rotations (a rotation
@@ -2213,6 +2214,25 @@ Run the daemon only on a machine whose local processes you trust with every
 non-encrypted room, and put sensitive conversations in `secure` rooms. A
 dashboard session conveys the operator's full authority (the first PIN needs the
 setup code the daemon prints at start).
+
+**The data folder is the boundary, and the operator's seed is the daemon.**
+Keep the data folder (`~/.cloudllm/mentischat` or `MENTISCHAT_DIR`) owner-only:
+mode `0700`, owned by the user that runs the daemon. The daemon enforces it
+before it reads anything there: it makes the folder `0700` (a folder it does
+not own, or a link, is refused), and it refuses to start on an `operator.key`
+or `keys.jsonl` that is not a regular file owned by that user with mode `0600`
+(`chmod 600` it; a seed another account could read was exposed, so rotate the
+operator with a new name and key as described under [the operator
+agent](#the-operator-agent)). Whoever can read `operator.key` holds the same
+authority as the dashboard PIN, and whoever can write the folder can replace
+saved rooms: that is the stated limit of the saved-state guarantees. A key you
+import by replacing `operator.key` must be `0600` too. The operator's seat in a
+room is made automatically (its own signed `adopt`, no invitation) and is not
+the same as ordinary participation: a member that joins the way anyone does
+has no operator powers until the keeper adopts it. A room marked secure is
+*declared* secure by its founder; the daemon cannot verify that its members
+encrypt, so the dashboard says "declared secure", never "encrypted", for the
+room, and shows each message's own status (ciphertext or plaintext).
 
 The [HTTP gateway](#the-http-gateway) is the one exception to "every client
 holds its own key": it signs for every name registered through it, and

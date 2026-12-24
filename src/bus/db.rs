@@ -2558,9 +2558,9 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
     if found >= SCHEMA_VERSION {
         return Ok(None);
     }
-    let target = (1u32..)
-        .map(|n| backup_name(path, n))
-        .find(|t| !t.exists())
+    let (attempt, target) = (1u32..)
+        .map(|n| (n, backup_name(path, n)))
+        .find(|(_, t)| !t.exists())
         .expect("a free backup name exists");
     fs::OpenOptions::new()
         .write(true)
@@ -2597,11 +2597,35 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
         }
         Ok(())
     })();
+    // The key registry goes with it, under the same number: a rollback that
+    // restores the database must restore the bindings it was written with.
+    let registry = path.with_file_name(super::keyring::KEY_REGISTRY_FILE);
+    let registry_copy = backup_name(&registry, attempt);
+    let made = made.and_then(|()| copy_private(&registry, &registry_copy).map_err(StoreError::Io));
     if let Err(e) = made {
         let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&registry_copy);
         return Err(e);
     }
     Ok(Some(target))
+}
+
+/// Copy `from` to the new file `to` with mode `0600` (nothing when `from` does
+/// not exist). Fails rather than replace an existing `to`.
+fn copy_private(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = match fs::File::open(from) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.sync_all()
 }
 
 fn stored_schema_version(path: &Path) -> Result<Option<i64>, StoreError> {

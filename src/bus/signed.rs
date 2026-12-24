@@ -672,6 +672,16 @@ impl SignedState {
         self.pins.len() + self.invitations.len()
     }
 
+    /// Whether `hops` rotation records fit as ordinary changes, and the
+    /// watermark map can take their new keys.
+    pub(super) fn can_rotate(&self, hops: usize) -> bool {
+        !self.secure
+            && self.watermarks.len() + hops <= MAX_WATERMARKS
+            && self.journal.len() + hops + self.exit_load() + self.rotating + ADOPT_TAIL
+                <= MAX_JOURNAL
+            && !self.overflow
+    }
+
     /// Room for one more journal record that adds `extra` exit obligations
     /// (a new seat or invitation) and leaves `tail` slots untouched, or
     /// `storage_full`.
@@ -1264,7 +1274,7 @@ impl Bus {
             });
         }
         let rotating = state.rotation_gate.lock();
-        let held = state.reserve_rotation(folded.as_str(), old)?;
+        let held = state.reserve_rotation(folded.as_str(), old, new_key)?;
         if let Some(ring) = &state.keyring {
             match ring.rotate(&found.name, rotation) {
                 Ok(true) => {}
@@ -1314,6 +1324,19 @@ impl Bus {
             self.persist_room_by_key(room);
         }
         Ok(KeyBinding::new(&found.name, &new_key))
+    }
+
+    /// Reconcile the restored roster and rooms with the key registry and store
+    /// what changed (see [`State::reconcile_keys`]). Runs once, before the
+    /// first request is served.
+    pub(super) fn reconcile_and_store(&self) {
+        let (agents, rooms) = self.state.reconcile_keys();
+        for agent in &agents {
+            self.persist_agent_by_key(agent);
+        }
+        for room in &rooms {
+            self.persist_room_by_key(room);
+        }
     }
 
     /// Apply one signed room operation after verifying its signature under
@@ -2204,7 +2227,12 @@ impl State {
     /// the one that has none. The promise counts against every other record,
     /// so what was checked here is still there when the seats move. Call under
     /// [`rotation_gate`](State::rotation_gate).
-    fn reserve_rotation(&self, name: &str, old: PublicKey) -> Result<Vec<Arc<Room>>, MailErr> {
+    fn reserve_rotation(
+        &self,
+        name: &str,
+        old: PublicKey,
+        new: PublicKey,
+    ) -> Result<Vec<Arc<Room>>, MailErr> {
         let mut held: Vec<Arc<Room>> = Vec::new();
         for (_, room) in self.rooms.entries() {
             let mut st = room.inner.lock();
@@ -2214,7 +2242,25 @@ impl State {
             if signed.pins.get(name) != Some(&old) {
                 continue;
             }
-            if let Err(e) = signed.reserve_slot() {
+            // The new key needs a watermark of its own to sign anything (a
+            // leave included): refuse here, before the registry changes,
+            // rather than strand the member at the cap.
+            let marks =
+                signed.watermarks.len() >= MAX_WATERMARKS && !signed.watermarks.contains_key(&new);
+            let outcome = if signed.secure {
+                Err(MailErr::KeyInUse {
+                    agent: name.to_string(),
+                    room: room.name.to_string(),
+                })
+            } else if marks {
+                Err(MailErr::RoomFull {
+                    room: room.name.to_string(),
+                    members: signed.pins.len() as i64,
+                })
+            } else {
+                signed.reserve_slot()
+            };
+            if let Err(e) = outcome {
                 drop(st);
                 self.release_rotation(&held);
                 return Err(e);
@@ -2255,6 +2301,7 @@ impl State {
         let name = Key::fold(agent);
         let name = name.as_str();
         let mut changed = Vec::new();
+        let mut late: Vec<Arc<Room>> = Vec::new();
         for (room_key, room) in self.rooms.entries() {
             let promised = held.iter().any(|h| Arc::ptr_eq(h, &room));
             let mut st = room.inner.lock();
@@ -2269,11 +2316,132 @@ impl State {
             }
             if promised {
                 signed.pins.insert(name.to_string(), rotation.new);
+                signed.watermarks.entry(rotation.new).or_insert(0);
                 signed.record(&OpRec::rotated(agent, rotation));
             } else {
-                st.drop_unsigned(name);
+                drop(st);
+                late.push(room.clone());
             }
             changed.push(room_key.to_string());
+        }
+        for room in &late {
+            self.evict_member(room, name);
+        }
+        changed
+    }
+
+    /// Take the whole member `name` (folded) out of `room` with the exit record
+    /// a departure gets: its seat, role, entry in the room's member list and
+    /// the agent's link to the room, and reap the room if nobody is left. The
+    /// one way a member is removed without its own signature (it left the
+    /// roster, or a rotation could not seat it), so none of the pieces stays
+    /// behind: a member still listed would keep receiving the room's traffic.
+    pub(super) fn evict_member(&self, room: &Arc<Room>, name: &str) {
+        let emptied = {
+            let mut st = room.inner.lock();
+            st.drop_unsigned(name);
+            st.members.remove(name);
+            st.invited.remove(name);
+            st.members.is_empty()
+        };
+        if let Ok(agent) = self.agent(name, name) {
+            self.reconcile_link(&agent, room);
+        }
+        if emptied {
+            self.reap_room(room);
+        }
+    }
+
+    /// Make the roster and the rooms agree with the key registry, the source
+    /// of truth for which key a name holds, before anyone is served. A crash
+    /// can stop a rotation between its registry append, the agent's save and
+    /// the rooms' saves, leaving the roster, a room's seat, or both, under the
+    /// old key. For each such agent the roster takes the registry's key, and
+    /// each seat pinned to a key the verified lineage proves is the same
+    /// identity moves forward through the rotations (journaled, as live),
+    /// while a seat the lineage cannot vouch for, or one that has no journal
+    /// space, is dropped with an exit record: the old key never keeps a seat,
+    /// a role or the name. Without a registry only the roster can speak: a
+    /// seat under a key the agent is not bound to is dropped. Returns the
+    /// agents and rooms whose state changed, for the caller to store.
+    pub(super) fn reconcile_keys(&self) -> (Vec<String>, Vec<String>) {
+        let mut agents: Vec<String> = Vec::new();
+        for (folded, agent) in self.roster.entries() {
+            let Some(bound) = self.keyring.as_ref().and_then(|r| r.get(folded.as_str())) else {
+                continue;
+            };
+            let mut st = agent.inner.lock();
+            if st.key != Some(bound.key) {
+                st.key = Some(bound.key);
+                st.key_proof = Some(bound.proof);
+                st.key_counter = st.key_counter.max(bound.counter);
+                st.key_packages.clear();
+                st.last_resort = None;
+                agents.push(folded.to_string());
+            }
+        }
+        let mut rooms: Vec<String> = Vec::new();
+        for (room_key, room) in self.rooms.entries() {
+            if self.reconcile_room(&room) {
+                rooms.push(room_key.to_string());
+            }
+        }
+        (agents, rooms)
+    }
+
+    /// [`reconcile_keys`](Self::reconcile_keys) for one room's seats.
+    fn reconcile_room(&self, room: &Arc<Room>) -> bool {
+        let mut evict: Vec<String> = Vec::new();
+        let mut changed = false;
+        {
+            let mut st = room.inner.lock();
+            let Some(signed) = st.signed.as_mut() else {
+                return false;
+            };
+            let seats: Vec<(String, PublicKey)> =
+                signed.pins.iter().map(|(n, k)| (n.clone(), *k)).collect();
+            for (name, pin) in seats {
+                let Some(agent) = self.roster.get(&name) else {
+                    continue;
+                };
+                let held = agent.inner.lock().key;
+                let Some(held) = held.filter(|k| *k != pin) else {
+                    continue;
+                };
+                let links = self
+                    .keyring
+                    .as_ref()
+                    .and_then(|r| r.rotations_since(&name, pin))
+                    .filter(|links| links.last().is_none_or(|l| l.new == held));
+                let spelling = agent.name.to_string();
+                match links {
+                    Some(links) if !links.is_empty() && signed.can_rotate(links.len()) => {
+                        for link in &links {
+                            signed.pins.insert(name.clone(), link.new);
+                            signed.watermarks.entry(link.new).or_insert(0);
+                            signed.record(&OpRec::rotated(&spelling, link));
+                        }
+                        changed = true;
+                    }
+                    _ => evict.push(name),
+                }
+            }
+        }
+        // A room whose every member would go is not deleted by a repair: its
+        // seats stay as they are (the members cannot sign, the room and its
+        // messages are kept) and the daemon says so.
+        if evict.len() >= room.inner.lock().members.len() {
+            if !evict.is_empty() {
+                tracing::warn!(
+                    room = %room.name,
+                    "every seat of this room is under a key its member no longer has; kept as it is"
+                );
+            }
+            return changed;
+        }
+        changed |= !evict.is_empty();
+        for name in &evict {
+            self.evict_member(room, name);
         }
         changed
     }
@@ -2928,10 +3096,14 @@ mod tests {
         let (_dir, bus, alice, bob) = full_den().await;
         let state = bus.open().unwrap();
         let held = state
-            .reserve_rotation("alice", alice.public())
+            .reserve_rotation(
+                "alice",
+                alice.public(),
+                Keypair::from_seed([21; 32]).public(),
+            )
             .expect("the last slot is free");
         let err = state
-            .reserve_rotation("bob", bob.public())
+            .reserve_rotation("bob", bob.public(), Keypair::from_seed([22; 32]).public())
             .expect_err("the slot is promised to alice's rotation");
         assert!(matches!(err, MailErr::StorageFull { .. }));
         // A new record is refused too while the promise stands.
@@ -2945,7 +3117,9 @@ mod tests {
             .reserve_slot()
             .is_err());
         state.release_rotation(&held);
-        let again = state.reserve_rotation("bob", bob.public()).unwrap();
+        let again = state
+            .reserve_rotation("bob", bob.public(), Keypair::from_seed([22; 32]).public())
+            .unwrap();
         state.release_rotation(&again);
     }
 
@@ -2972,5 +3146,161 @@ mod tests {
         assert!(!signed.pins.contains_key("bob"), "bob was dropped");
         assert_eq!(signed.rotating, 0);
         assert!(signed.journal.len() <= MAX_JOURNAL);
+        // The whole member went: not readable by the room, no link back.
+        assert!(
+            !st.members.contains_key("bob"),
+            "bob no longer reads the room"
+        );
+        drop(st);
+        let bob = state.agent("bob", "bob").unwrap();
+        assert!(bob.inner.lock().rooms.is_empty(), "and no reverse link");
+        // The last member out reaps the room.
+        let room = state.rooms.get("den").unwrap();
+        state.evict_member(&room, "alice");
+        assert!(state.rooms.get("den").is_none(), "an empty room is reaped");
+    }
+
+    /// A rotation is refused under the gate if a seat's room turned out to be
+    /// secure, and when the room has no watermark left for the new key; with
+    /// the key already counted it goes through.
+    #[tokio::test]
+    async fn test_reserve_rotation_rechecks_secure_and_budgets_a_watermark() {
+        let (_dir, bus, _alice, bob) = full_den().await;
+        let state = bus.open().unwrap();
+        let new = Keypair::from_seed([22; 32]).public();
+        let room = state.rooms.get("den").unwrap();
+        {
+            let mut st = room.inner.lock();
+            let signed = st.signed.as_mut().unwrap();
+            for i in 0..MAX_WATERMARKS {
+                if signed.watermarks.len() >= MAX_WATERMARKS {
+                    break;
+                }
+                signed.watermarks.insert(
+                    Keypair::from_seed([
+                        (i % 251) as u8 + 1,
+                        (i / 251) as u8,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                    ])
+                    .public(),
+                    1,
+                );
+            }
+            signed.watermarks.remove(&new);
+        }
+        let err = state
+            .reserve_rotation("bob", bob.public(), new)
+            .expect_err("no watermark left for the new key");
+        assert!(matches!(err, MailErr::RoomFull { .. }), "{err:?}");
+        room.inner
+            .lock()
+            .signed
+            .as_mut()
+            .unwrap()
+            .watermarks
+            .insert(new, 0);
+        let held = state.reserve_rotation("bob", bob.public(), new).unwrap();
+        state.release_rotation(&held);
+        room.inner.lock().signed.as_mut().unwrap().secure = true;
+        let err = state
+            .reserve_rotation("bob", bob.public(), new)
+            .expect_err("a secure room cannot rotate");
+        assert!(matches!(err, MailErr::KeyInUse { .. }), "{err:?}");
+    }
+
+    /// A rotation the registry cannot record fails at once and gives its slot
+    /// promises back exactly once: the caller sees `storage_unavailable`, the
+    /// seat stays under the old key, nothing is left promised, and the room
+    /// still takes ordinary records.
+    #[tokio::test]
+    async fn test_a_registry_failure_fails_the_rotation_and_settles_the_promises() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, _) = Bus::new(dir.path())
+            .unwrap()
+            .with_staged_key_registry(&dir.path().join(crate::bus::KEY_REGISTRY_FILE))
+            .unwrap();
+        let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+        for (who, keys) in [("alice", &alice), ("bob", &bob)] {
+            let name = AgentName::parse(who).unwrap();
+            bus.register(&name).await.unwrap();
+            let key = keys.public();
+            bus.register_key(&name, key, &keys.sign(&register_key_payload(who, &key)))
+                .await
+                .unwrap();
+        }
+        let den = RoomName::parse("den").unwrap();
+        let req = |who: &str, keys: &Keypair, counter: u64, op: SignedOp| SignedRequest {
+            agent: AgentName::parse(who).unwrap(),
+            room: den.clone(),
+            counter,
+            signature: keys.sign(&op.payload("den", who, counter)),
+            op,
+        };
+        let create = SignedOp::Create {
+            description: String::new(),
+            public: true,
+        };
+        bus.signed_op(req("alice", &alice, 1, create))
+            .await
+            .unwrap();
+        bus.signed_op(req("bob", &bob, 1, SignedOp::Join))
+            .await
+            .unwrap();
+        // The directory stops taking files: the registry's commit fails and
+        // every later change to it is refused.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = bus.commit_startup();
+        let new = Keypair::from_seed([22; 32]);
+        let sig = bob.sign(&rotate_key_payload("bob", 9, &new.public()));
+        let proof = new.sign(&register_key_payload("bob", &new.public()));
+        let err = bus
+            .rotate_key(
+                &AgentName::parse("bob").unwrap(),
+                new.public(),
+                9,
+                &sig,
+                &proof,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MailErr::StorageUnavailable { .. }), "{err:?}");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = bus.open().unwrap();
+        let room = state.rooms.get("den").unwrap();
+        let st = room.inner.lock();
+        let signed = st.signed.as_ref().unwrap();
+        assert_eq!(signed.rotating, 0, "the promise went back exactly once");
+        assert_eq!(signed.pins.get("bob"), Some(&bob.public()), "still key one");
+        assert!(signed.reserve_slot().is_ok());
     }
 }

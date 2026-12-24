@@ -309,6 +309,21 @@ impl KeyRing {
             .collect()
     }
 
+    /// The verified rotations that lead the folded name `folded` from `key`
+    /// to the key it is bound to now, oldest first: empty when `key` is the
+    /// current key, `None` when `key` is not in the name's lineage (so nothing
+    /// proves it is the same identity).
+    pub fn rotations_since(&self, folded: &str, key: PublicKey) -> Option<Vec<Rotation>> {
+        let inner = self.inner.lock();
+        let (_, bound) = inner.entries.get(folded)?;
+        if bound.key == key {
+            return Some(Vec::new());
+        }
+        let chain = inner.lineage.get(folded)?;
+        let at = chain.links.iter().position(|l| l.old == key)?;
+        Some(chain.links[at..].to_vec())
+    }
+
     /// Record `key` as bound to `name` by `proof`, durably, then in memory,
     /// as one step under the registry's lock, so two binds of one name
     /// cannot both win. `Ok(false)` when the name is already bound to a

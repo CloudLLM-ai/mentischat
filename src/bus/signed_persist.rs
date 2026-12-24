@@ -526,6 +526,9 @@ fn replay_rotated(state: &mut SignedState, record: &OpRec) -> Result<PublicKey, 
         moved = true;
     }
     if moved {
+        // The new key gets its watermark, as live (a seat's key must be able
+        // to sign its next record).
+        state.watermarks.entry(new).or_insert(0);
         Ok(new)
     } else {
         Err("rotate of a key the room does not hold")

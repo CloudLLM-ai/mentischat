@@ -468,14 +468,31 @@ async fn registry_guards_against_stale_snapshot_bind_rotate_and_counter() {
         .unwrap()
         .with_key_registry(&file)
         .unwrap();
-    // Rotating from stale key1 at counter 10 (> registry's 6) must still fail KeyConflict.
+    // The stale snapshot's key1 is gone: the registry is the source of truth,
+    // so the roster took its key2 before anything was served, and a rotation
+    // signed by key1 (counter 10 > the registry's 6) has no authority.
     let stale_rot = key1.sign(&rotate_key_payload("Vega", 10, &key3.public()));
     let proof3 = key3.sign(&register_key_payload("Vega", &key3.public()));
-    assert!(matches!(
-        b.rotate_key(&name("Vega"), key3.public(), 10, &stale_rot, &proof3)
-            .await,
-        Err(MailboxError::KeyConflict { .. })
-    ));
+    let err = b
+        .rotate_key(&name("Vega"), key3.public(), 10, &stale_rot, &proof3)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MailboxError::KeyConflict { .. } | MailboxError::InvalidSignature
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        b.agent_key(&name("Vega"))
+            .await
+            .unwrap()
+            .unwrap()
+            .public_key,
+        key2.public().to_hex(),
+        "the roster holds the registry's key"
+    );
 }
 
 /// Replaying a duplicate `bind` for the same key keeps its counter, and a

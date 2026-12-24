@@ -642,3 +642,186 @@ async fn a_ban_follows_the_successor_key_to_an_alias_through_the_registry_and_a_
         drop(back);
     }
 }
+
+/// A crash can stop a rotation after the registry append and before the
+/// agent's and the rooms' saves. Alice's private rooms `den` and `lab` each seat
+/// Bob (an admin there), and the registry file is the one written after Bob
+/// rotated from key one to key two, while the saved roster and rooms are
+/// whatever the crash left. Returns the post-rotation registry file's bytes,
+/// the snapshots taken before and after the rotation, and Bob under each key.
+async fn rotation_cut_short() -> (Vec<u8>, serde_json::Value, serde_json::Value, Actor, Actor) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    let bus = Bus::new(dir.path())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap()
+        .0;
+    let (alice, mut bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    let old_bob = Actor::new("bob", 2);
+    alice.enroll(&bus).await;
+    bob.enroll(&bus).await;
+    let mut counter = 1;
+    for room in ["den", "lab"] {
+        alice.op(&bus, room, counter, create()).await.unwrap();
+        counter += 1;
+        alice
+            .op(&bus, room, counter, alice.invite(&bob))
+            .await
+            .unwrap();
+        counter += 1;
+        bob.op(&bus, room, 1, SignedOp::Join).await.unwrap();
+        let promote = SignedOp::Promote {
+            target: "bob".into(),
+        };
+        alice.op(&bus, room, counter, promote).await.unwrap();
+        counter += 1;
+    }
+    let before: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    bob.rotate(&bus, Keypair::from_seed([22; 32]), 5)
+        .await
+        .unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    let registry = std::fs::read(&file).unwrap();
+    (registry, before, after, old_bob, bob)
+}
+
+/// Restore `snapshot` with a copy of `registry`, as a daemon start would.
+fn restore_with(registry: &[u8], snapshot: &serde_json::Value) -> (tempfile::TempDir, Bus) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(KEY_REGISTRY_FILE);
+    std::fs::write(&file, registry).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let bus = Bus::from_snapshot_bytes(&serde_json::to_vec(snapshot).unwrap())
+        .unwrap()
+        .with_key_registry(&file)
+        .unwrap()
+        .0;
+    (dir, bus)
+}
+
+/// After the reconciliation Bob's old key has no authority anywhere (it cannot
+/// administer or take its name back) and his new key keeps its seat and role,
+/// in both rooms, and a second restore replays the journal it left.
+async fn assert_old_key_is_dead(bus: &Bus, old: &Actor, new: &Actor, registry: &[u8]) {
+    assert_eq!(bus.quarantined_rooms(), 0);
+    for (n, room_name) in ["den", "lab"].into_iter().enumerate() {
+        let err = old
+            .op(bus, room_name, 50, SignedOp::Pause)
+            .await
+            .unwrap_err();
+        assert!(
+            ["invalid_signature", "not_a_member", "room_not_found"].contains(&err.code()),
+            "the old key administers {room_name}: {}",
+            err.code()
+        );
+        let _ = n;
+    }
+    let reclaimed = reclaim_as(bus, old, 7_000).await;
+    assert!(reclaimed.is_err(), "the old key reclaims the name");
+    for room_name in ["den", "lab"] {
+        new.op(bus, room_name, 60, SignedOp::Pause)
+            .await
+            .unwrap_or_else(|e| panic!("the new key is not an admin of {room_name}: {e:?}"));
+    }
+    let again = restore_with(
+        registry,
+        &serde_json::from_slice(&bus.snapshot_bytes()).unwrap(),
+    );
+    assert_eq!(again.1.quarantined_rooms(), 0, "the journal replays");
+}
+
+async fn reclaim_as(bus: &Bus, who: &Actor, counter: u64) -> Result<(), MailboxError> {
+    let opts = Registration {
+        reclaim: true,
+        proof: Some(KeyProof {
+            counter,
+            signature: who.keys.sign(&reclaim_payload(who.name, counter)),
+        }),
+        ..Registration::default()
+    };
+    bus.register_with(&name(who.name), opts).await.map(drop)
+}
+
+/// Kill point one: after the registry append, before the agent's save. The
+/// roster and both rooms still say key one; the registry says key two.
+#[tokio::test]
+async fn a_crash_after_the_registry_append_leaves_the_old_key_no_authority() {
+    let (registry, before, _after, old, new) = rotation_cut_short().await;
+    let (_dir, bus) = restore_with(&registry, &before);
+    assert_old_key_is_dead(&bus, &old, &new, &registry).await;
+}
+
+/// Kill point two: after the agent's save, before the rooms'. The roster says
+/// key two, the rooms key one: the seats move forward through the verified
+/// rotation instead of being lost.
+#[tokio::test]
+async fn a_crash_after_the_agent_write_moves_the_seats_forward() {
+    let (registry, before, after, old, new) = rotation_cut_short().await;
+    let mut cut = after.clone();
+    cut["rooms"] = before["rooms"].clone();
+    let (_dir, bus) = restore_with(&registry, &cut);
+    assert_old_key_is_dead(&bus, &old, &new, &registry).await;
+}
+
+/// Kill point three: between the rooms' saves: `den` is saved under key two,
+/// `lab` still under key one.
+#[tokio::test]
+async fn a_crash_between_room_writes_settles_every_room() {
+    let (registry, before, after, old, new) = rotation_cut_short().await;
+    let mut cut = after.clone();
+    let mixed: Vec<serde_json::Value> = before["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(after["rooms"].as_array().unwrap())
+        .map(|(b, a)| {
+            if a["name"] == "den" {
+                a.clone()
+            } else {
+                b.clone()
+            }
+        })
+        .collect();
+    cut["rooms"] = serde_json::Value::Array(mixed);
+    let (_dir, bus) = restore_with(&registry, &cut);
+    assert_old_key_is_dead(&bus, &old, &new, &registry).await;
+}
+
+/// A sole seat under a key its member no longer has, and nothing in a registry
+/// to prove the rotation, does not cost the room: the room and its messages
+/// stay through a clean save and a restore, instead of being repaired away.
+#[tokio::test]
+async fn a_split_sole_seat_keeps_the_room_and_its_messages() {
+    let (_d, bus) = fresh_bus("sole-seat");
+    let (alice, solo) = (Actor::new("alice", 1), Actor::new("zed", 4));
+    alice.enroll(&bus).await;
+    solo.enroll(&bus).await;
+    solo.op(&bus, "solo", 1, create()).await.unwrap();
+    solo.say(&bus, "solo", 2, "kept").await.unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    let mut zed = Actor::new("zed", 4);
+    zed.rotate(&bus, Keypair::from_seed([44; 32]), 9)
+        .await
+        .unwrap();
+    let mut cut: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    cut["rooms"] = before["rooms"].clone();
+    let mut restored = Bus::from_snapshot_bytes(&serde_json::to_vec(&cut).unwrap()).unwrap();
+    for round in 0..2 {
+        assert_eq!(restored.quarantined_rooms(), 0, "round {round}");
+        let info = restored
+            .signed_room_info(&name("zed"), &room("solo"))
+            .await
+            .expect("the room survives");
+        assert!(info
+            .members
+            .iter()
+            .any(|m| m.agent.eq_ignore_ascii_case("zed")));
+        let saved = restored.snapshot_bytes();
+        assert!(
+            String::from_utf8_lossy(&saved).contains("kept"),
+            "its messages are kept, round {round}"
+        );
+        restored = Bus::from_snapshot_bytes(&saved).unwrap();
+    }
+}

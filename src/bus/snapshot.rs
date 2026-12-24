@@ -826,26 +826,32 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     if listed && !roster_has_a_member && !ended_on_purpose {
         return set_aside(state, rec, "none of the room's members is on the roster");
     }
+    // A signed room whose journal still seats someone but whose saved members
+    // include none of the seats (an empty or damaged member list) is not a room
+    // that ended: it is kept whole and set aside, never restored empty and
+    // then deleted by the next save. A seat held under a key the agent no
+    // longer has (a rotation a crash cut short) is kept here and put right by
+    // the registry reconciliation, which moves it or drops it with a record.
+    let usable = |pins: &HashMap<String, PublicKey>| {
+        rec.members
+            .iter()
+            .any(|m| pins.contains_key(&m.name.to_ascii_lowercase()))
+    };
+    if replayed
+        .as_ref()
+        .is_some_and(|r| !r.state.pins.is_empty() && !usable(&r.state.pins))
+    {
+        return set_aside(
+            state,
+            rec,
+            "the room's seats are held by nobody that can be restored",
+        );
+    }
     let saved_members = match &replayed {
         Some(r) => rec
             .members
             .into_iter()
-            .filter(|m| {
-                let folded = m.name.to_ascii_lowercase();
-                // A seat whose member's bound key is not the one it holds (a
-                // crash between a key rotation's registry write and the room's
-                // save left it under the old key) cannot sign: it is not
-                // restored, and the trimming below drops it with the same
-                // journaled record a departure gets. The member joins again
-                // under the key it has.
-                r.state.pins.get(&folded).is_some_and(|pin| {
-                    state
-                        .roster
-                        .get(&folded)
-                        .and_then(|a| a.inner.lock().key)
-                        .is_none_or(|bound| bound == *pin)
-                })
-            })
+            .filter(|m| r.state.pins.contains_key(&m.name.to_ascii_lowercase()))
             .collect(),
         None => rec.members,
     };

@@ -805,16 +805,28 @@ impl State {
         };
         loop {
             let want = member();
+            let mut gone = false;
             {
                 let mut st = agent.inner.lock();
                 let linked = st.rooms.iter().any(|r| Arc::ptr_eq(r, room));
-                if want && !linked && !st.removed {
+                if want && st.removed {
+                    // The registration ended after the room took the member
+                    // and before the link was published: the deregistration
+                    // found no link to walk, so the seat is still here. Take
+                    // the member out (and the room if it was the last), or a
+                    // later registration of the same name would find it in
+                    // the room.
+                    gone = true;
+                } else if want && !linked {
                     st.rooms.push(room.clone());
                 } else if !want && linked {
                     st.rooms.retain(|r| !Arc::ptr_eq(r, room));
                 }
             }
-            if member() == want {
+            if gone {
+                self.leave_all_rooms(agent, vec![room.clone()]);
+            }
+            if member() == want && !gone {
                 return;
             }
         }
@@ -1171,5 +1183,25 @@ mod tests {
         found.inner.lock().members.remove(zed.as_str());
         state.reconcile_link(&agent, &found);
         assert!(agent.inner.lock().rooms.is_empty());
+    }
+
+    /// A registration that ended between the room accepting the member and the
+    /// link being published (the deregistration walked an empty list): the
+    /// reconciliation takes the member out of the room, and the room with it
+    /// when it was the last, rather than skip the link and leave the seat for
+    /// a later registration of the name to find.
+    #[tokio::test]
+    async fn test_a_registration_that_ended_before_publication_leaves_no_member() {
+        let (bus, agent, found, _zed) = zed_in_lobby().await;
+        let state = bus.open().unwrap();
+        agent.inner.lock().rooms.clear();
+        agent.inner.lock().removed = true;
+        state.reconcile_link(&agent, &found);
+        assert!(found.inner.lock().members.is_empty(), "no ghost member");
+        assert!(agent.inner.lock().rooms.is_empty());
+        assert!(
+            state.rooms.get("lobby").is_none(),
+            "the empty room is reaped"
+        );
     }
 }

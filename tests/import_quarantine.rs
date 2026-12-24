@@ -278,3 +278,26 @@ async fn test_a_legacy_file_with_no_surviving_entity_is_quarantined() {
     );
     assert!(!dir.path().join("snapshot.json").exists());
 }
+
+/// A signed room whose journal still seats someone but whose saved member list
+/// holds none of the seats is not a room that ended: it is set aside whole in
+/// the quarantine table, and is still there after a close and two more starts
+/// (it used to be restored empty and deleted by the next save).
+#[tokio::test]
+async fn test_a_pinned_room_with_an_empty_member_list_is_quarantined_not_deleted() {
+    let mut snap: Value = serde_json::from_slice(&legacy_snapshot().await).unwrap();
+    for r in snap["rooms"].as_array_mut().unwrap() {
+        r["members"] = json!([]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snapshot.json"), snap.to_string()).unwrap();
+    for _ in 0..3 {
+        open(dir.path()).unwrap().close().await;
+    }
+    let kept = quarantined(dir.path());
+    assert!(
+        kept.iter()
+            .any(|(n, raw)| n == "lobby" && raw.contains("alice")),
+        "the room is kept whole: {kept:?}"
+    );
+}

@@ -595,6 +595,9 @@ pub(super) struct State {
     /// old key, the registry changes and the seats move, all under it, so two
     /// rotations cannot both count the same last slot.
     pub rotation_gate: Mutex<()>,
+    /// Whether the roster and rooms have been reconciled with the key
+    /// registry (once, before the first request is served).
+    pub reconciled: std::sync::atomic::AtomicBool,
     /// New key -> the keys it replaced, for the rotations applied in this
     /// process (the registry keeps the durable lineage): what a ban's reach
     /// over successor keys reads when there is no registry.
@@ -643,6 +646,7 @@ impl State {
             quarantine: Mutex::default(),
             operator_install: Mutex::new(()),
             rotation_gate: Mutex::new(()),
+            reconciled: std::sync::atomic::AtomicBool::new(false),
             rotated_from: Mutex::new(std::collections::HashMap::new()),
             operator_wake: tokio::sync::Notify::new(),
             track_pruned: AtomicBool::new(false),

@@ -42,16 +42,24 @@
 .w3d-label-secure { color: #9fd8ff; border-color: #5aa0d0; }
 .w3d-label-paused { color: #d8b088; border-color: #8a6a40; }
 .w3d-bubble {
-  position: absolute; left: 0; top: 0; max-width: 240px; min-width: 60px; pointer-events: auto; cursor: pointer; text-align: left;
-  font-family: var(--w-font); font-size: 13px; line-height: 1.3; color: #101428; background: #f4f6ff; border: 0; border-radius: 3px;
-  padding: 5px 8px 6px; box-shadow: 0 0 0 2px #040818, 3px 3px 0 2px rgba(4, 8, 24, 0.6);
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  position: absolute; left: 0; top: 0; max-width: 260px; min-width: 60px; pointer-events: auto; cursor: pointer; text-align: left;
+  font-family: var(--w-font); font-size: 13px; color: #101428; background: #f4f6ff; border: 0; border-radius: 3px;
+  padding: 5px 8px 6px; box-shadow: 0 0 0 2px #040818, 3px 3px 0 2px rgba(4, 8, 24, 0.6); display: block;
 }
+/* The whole message, in whole lines: the line box is LINE_PX (bubbles.js) and the view sets
+   max-height to a multiple of it, so the edge falls between two lines; past it, the text scrolls. */
+.w3d-bubble-text {
+  display: block; line-height: 16px; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: hidden; overflow-y: hidden;
+  padding: 0; margin: 0;
+}
+.w3d-scrolls .w3d-bubble-text { overflow-y: auto; scrollbar-width: thin; scrollbar-color: #3a54b4 transparent; }
+.w3d-scrolls .w3d-bubble-name::after { content: " ▾"; color: #3a54b4; }
 .w3d-bubble::after { content: ""; position: absolute; left: 50%; bottom: -7px; width: 10px; height: 8px; background: inherit; clip-path: polygon(0 0, 100% 0, 50% 100%); }
-.w3d-bubble-name { display: block; font-family: var(--w-px-sm); font-size: 10px; color: #3a54b4; margin-bottom: 1px; }
+.w3d-bubble-name { display: block; font-family: var(--w-px-sm); font-size: 10px; line-height: 14px; color: #3a54b4; margin-bottom: 1px; }
 .w3d-bubble-operator { background: #ffe9a0; box-shadow: 0 0 0 2px #6a4a00, 3px 3px 0 2px rgba(4, 8, 24, 0.6); }
 .w3d-bubble-operator .w3d-bubble-name { color: #8a5a00; }
 .w3d-bubble-unverified { background: #ff5a6a; color: #fff; min-width: 40px; text-align: center; font-family: var(--w-px); font-size: 16px; }
+.w3d-bubble-unverified .w3d-bubble-text { line-height: 20px; }
 .w3d-bubble-unverified .w3d-bubble-name { color: #fff; }
 .w3d-bubble-sealed { background: #9fb4d8; }
 .w3d-typing .w3d-bubble-text::after { content: "▌"; opacity: 0.6; }
@@ -125,5 +133,5 @@ html[data-motion="off"] .w3d-toast { transition: none; }
   .w3d-scrub input { width: 90px; }
   .w3d-dialog, .w3d-say { left: 6px; right: 6px; bottom: 6px; padding: 10px; gap: 8px; }
   .w3d-d-text { font-size: 14px; max-height: 6em; }
-  .w3d-bubble { max-width: 170px; font-size: 12px; }
+  .w3d-bubble { max-width: 200px; font-size: 12px; }
 }

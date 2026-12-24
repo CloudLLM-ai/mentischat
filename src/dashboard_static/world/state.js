@@ -128,8 +128,17 @@ function roomMessage(world, data, now, broadcast, replay) {
   // once; a later copy only completes a cut body and brings the checked signature.
   const known = data.id == null ? null : room.log.find(m => String(m.id) === String(data.id) && lower(m.from) === lower(from));
   if (known) {
-    if (body !== undefined && (known.body === undefined || known.partial) && !data.partial) { known.body = body; delete known.partial; }
-    if (!data.partial) known.verified = data.verified !== false;
+    let changed = false;
+    if (body !== undefined && (known.body === undefined || known.partial) && !data.partial) {
+      changed = known.body !== body || !!known.partial;
+      known.body = body;
+      delete known.partial;
+    }
+    if (!data.partial && known.verified !== (data.verified !== false)) { known.verified = data.verified !== false; changed = true; }
+    // An open bubble showing the preview learns the whole text (never for a secure room).
+    if (changed && !replay && !room.secure) {
+      effect(world, { type: 'complete', room: room.key, from, id: known.id, body: known.body ?? null, verified: known.verified, at: now });
+    }
     return;
   }
   const entry = { id: data.id ?? null, from, ts: data.ts ?? null, verified: data.verified !== false, at: now };

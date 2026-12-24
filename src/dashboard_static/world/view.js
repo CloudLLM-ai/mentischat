@@ -10,7 +10,7 @@ import { OrbitCamera } from './camera.js';
 import { WorldScene, linear } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
 import { layoutRooms, standingSpots, tableRadius, seedOf, PLAZA } from './layout.js';
-import { BubbleQueue } from './bubbles.js';
+import { BubbleQueue, LINE_PX, maxBubbleLines } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -36,6 +36,21 @@ export function hasWebGL2() {
 }
 
 /** Show the World in `root`. `api(path, opts)` is the dashboard's JSON fetch. */
+/**
+ * Where a bubble `w`×`h` centred at `x` goes: at `want` (its bottom edge) if that covers no bubble
+ * in `placed` (`{x, y, w, h}`, y the bottom edge), else the free spot just above or below one of
+ * them nearest to `want`, inside [`top`, `bottom`]. With no free spot it stays at `want`.
+ */
+function freeSpot(placed, x, w, h, want, top, bottom) {
+  const covers = y => placed.some(r => x - w / 2 < r.x + r.w / 2 + 4 && r.x - r.w / 2 < x + w / 2 + 4 && y - h < r.y + 10 && r.y - r.h < y + 10);
+  const fits = y => y - h >= top && y <= bottom;
+  const start = Math.min(bottom, Math.max(top + h, want));
+  if (!covers(start)) return start;
+  const spots = placed.flatMap(r => [r.y - r.h - 12, r.y + h + 12]).filter(y => fits(y) && !covers(y));
+  spots.sort((a, b) => Math.abs(a - want) - Math.abs(b - want));
+  return spots[0] ?? start;
+}
+
 export function mount(root, { api, room = null }) {
   const view = new WorldView(root, api);
   view.start(room);
@@ -468,6 +483,7 @@ class WorldView {
     const now = this.time, quick = this.reduced;
     for (const e of fx) {
       if (e.type === 'bubble') { this.noticeBroadcast(e); this.onBubble(e); continue; }
+      if (e.type === 'complete') { if (this.mode === 'hall' && e.room === this.hall) this.onComplete(e); continue; }
       if (this.mode !== 'island') continue;
       if (e.type === 'spark') {
         const i = this.plotIndex.get(e.room);
@@ -525,11 +541,20 @@ class WorldView {
     const operator = lower(e.from) === lower(this.world.operator);
     if (operator) {
       // Our own message coming back: its bubble is already up.
-      const at = this.echoes.findIndex(x => x.room === e.room && x.text === e.body && this.time - x.at < 15);
+      // The stream may carry only a preview (the first line, cut): match on its start.
+      const head = typeof e.body === 'string' ? e.body.replace(/…$/, '').trim() : null;
+      const at = this.echoes.findIndex(x => x.room === e.room && this.time - x.at < 15
+        && (x.text === e.body || (head && x.text.replace(/\s+/g, ' ').startsWith(head.replace(/\s+/g, ' ')))));
       if (at >= 0) { this.echoes.splice(at, 1); return; }
     }
     this.bubbles.push({ ...e, operator }, performance.now());
     if (this.blips.on) this.blips.play(avatarFor(e.from, false).colour, operator ? 'operator' : 'say');
+  }
+
+  /** The room page brought a message whole: its open bubble shows all of it. */
+  onComplete(e) {
+    if (this.scrubAt !== null) return;
+    this.bubbles.complete(e);
   }
 
   // ── The frame ────────────────────────────────────────────────────────────
@@ -689,31 +714,91 @@ class WorldView {
     const s = this.scene;
     const shown = this.bubbles.frame(now, this.reduced);
     const alive = new Set();
+    // A bubble's text shows whole lines only: at most 8, or 40% of the stage, then it scrolls.
+    const maxText = maxBubbleLines(s.size.height) * LINE_PX;
     for (const b of shown) {
       alive.add(b.serial);
       let node = this.bubbleNodes.get(b.serial);
-      if (!node) {
-        node = el('button', { type: 'button', class: `w3d-bubble w3d-bubble-${b.kind}`, tabindex: '-1' },
-          el('span', { class: 'w3d-bubble-name', text: b.from }), el('span', { class: 'w3d-bubble-text' }));
-        node.addEventListener('click', () => this.openDialog(b.id));
-        this.dom.bubbles.append(node);
-        this.bubbleNodes.set(b.serial, node);
-      }
+      if (!node) node = this.makeBubble(b);
       const text = node.lastChild;
+      if (text.style.maxHeight !== `${maxText}px`) text.style.maxHeight = `${maxText}px`;
+      // A long text types on past the visible lines and stays at its first line, to be read from
+      // the start; the ▾ by the name says there is more.
       if (text.textContent !== b.shown) text.textContent = b.shown;
       node.classList.toggle('w3d-typing', b.typing);
+      node.classList.toggle('w3d-scrolls', text.scrollHeight > text.clientHeight + 1);
+      node.style.opacity = String(b.alpha);
+      if (node.matches(':hover') || node.dataset.read) this.bubbles.keep(b.serial, now);
+    }
+    // Newest bubble of each speaker right over the head, older ones stacked above it by their
+    // real heights, all kept inside the stage and below the replay bar; a bubble that would
+    // cover one already placed moves up past it (or below it when there is no room above).
+    const above = new Map();
+    const placed = [];
+    const top = this.bubbleTop();
+    for (let i = shown.length - 1; i >= 0; i--) {
+      const b = shown[i];
+      const node = this.bubbleNodes.get(b.serial);
       const head = (lower(b.from) === lower(this.world.operator) && this.opSprite >= 0)
         ? [this.op.x, 2.4, this.op.z] : this.spritePos(b.from, 2.3) ?? [0, 2.6, this.hallHalf - 1];
       const at = s.project(...head);
       if (!at) { node.hidden = true; continue; }
       node.hidden = false;
-      node.style.opacity = String(b.alpha);
-      // Keep a bubble inside the stage: older ones stack upward but never off the top.
-      const y = Math.max(node.offsetHeight + 6, at.y - b.stack * 46);
-      const x = Math.min(Math.max(at.x, node.offsetWidth / 2 + 4), s.size.width - node.offsetWidth / 2 - 4);
+      const key = lower(b.from);
+      const lift = above.get(key) ?? 0;
+      above.set(key, lift + node.offsetHeight + 12);
+      const w = node.offsetWidth, h = node.offsetHeight;
+      const x = Math.min(Math.max(at.x, w / 2 + 4), s.size.width - w / 2 - 4);
+      const y = freeSpot(placed, x, w, h, Math.max(top + h, at.y - lift), top, s.size.height - 4);
+      placed.push({ x, y, w, h });
       node.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -100%)`;
     }
     for (const [serial, node] of this.bubbleNodes) if (!alive.has(serial)) { node.remove(); this.bubbleNodes.delete(serial); }
+  }
+
+  /** The highest a bubble may reach in the stage: under the replay bar when it shows. */
+  bubbleTop() {
+    const bar = this.dom.scrub;
+    if (!bar || bar.hidden) return 6;
+    const stage = this.dom.bubbles.getBoundingClientRect();
+    const r = bar.getBoundingClientRect();
+    return Math.max(6, Math.round(r.bottom - stage.top) + 8);
+  }
+
+  /** A bubble's node: a button (click opens the conversation at its message) with the name and
+   * a text box that scrolls a whole line per wheel notch. */
+  makeBubble(b) {
+    const text = el('span', { class: 'w3d-bubble-text' });
+    const node = el('button', { type: 'button', class: `w3d-bubble w3d-bubble-${b.kind}`, tabindex: '-1' },
+      el('span', { class: 'w3d-bubble-name', text: b.from }), text);
+    node.addEventListener('click', () => this.openDialog(b.id));
+    node.addEventListener('wheel', e => {
+      if (text.scrollHeight <= text.clientHeight + 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.scrollBubble(node, Math.sign(e.deltaY) || 1);
+    }, { passive: false });
+    this.dom.bubbles.append(node);
+    this.bubbleNodes.set(b.serial, node);
+    return node;
+  }
+
+  /** Scroll a bubble's text by `lines` whole lines; it then stays up while being read. */
+  scrollBubble(node, lines) {
+    const text = node.lastChild;
+    const top = Math.round(text.scrollTop / LINE_PX) + lines;
+    const last = Math.max(0, Math.round((text.scrollHeight - text.clientHeight) / LINE_PX));
+    text.scrollTop = Math.max(0, Math.min(last, top)) * LINE_PX;
+    node.dataset.read = '1';
+  }
+
+  /** PageUp/PageDown in a hall: scroll the bubble under the pointer, else the newest that scrolls. */
+  scrollNewestBubble(lines) {
+    const nodes = [...this.bubbleNodes.values()].filter(n => !n.hidden && n.classList.contains('w3d-scrolls'));
+    const node = nodes.find(n => n.matches(':hover')) ?? nodes.at(-1);
+    if (!node) return false;
+    this.scrollBubble(node, lines);
+    return true;
   }
 
   drawMap() {
@@ -855,6 +940,10 @@ class WorldView {
     if (dialogOpen && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(k)) {
       e.preventDefault();
       this.scrollDialog(k);
+      return;
+    }
+    if (this.mode === 'hall' && (k === 'PageUp' || k === 'PageDown')) {
+      if (this.scrollNewestBubble(k === 'PageUp' ? -3 : 3)) e.preventDefault();
       return;
     }
     switch (k) {

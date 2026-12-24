@@ -107,7 +107,7 @@ export function buildHud(root, handlers) {
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: follow it; a bubble: open the conversation'],
         ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island)'],
-        ['Tab', 'open the conversation window in a hall'], ['Esc', 'close, then back to the island'],
+        ['Tab', 'open the conversation window in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['Esc', 'close, then back to the island'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),

@@ -46,7 +46,10 @@ test('a room message is logged, sparks and bubbles; a repeat is kept once and co
   assert.deepEqual(fx.map(e => e.type), ['spark', 'bubble']);
   assert.equal(fx[1].body, 'first line');
   reduce(w, { type: 'message', data: { kind: 'room', room: 'lobby', from: 'Vega', id: 11, verified: false, body: 'first line\nand the rest' } }, 2100);
-  assert.equal(drainEffects(w).length, 0);
+  // The open bubble learns the whole text and the checked signature: no new spark or bubble.
+  assert.deepEqual(drainEffects(w), [{ type: 'complete', room: 'lobby', from: 'Vega', id: 11, body: 'first line\nand the rest', verified: false, at: 2100 }]);
+  reduce(w, { type: 'message', data: { kind: 'room', room: 'lobby', from: 'Vega', id: 11, verified: false, body: 'first line\nand the rest' } }, 2200);
+  assert.equal(drainEffects(w).length, 0, 'nothing new to tell');
   const log = w.rooms.get('lobby').log;
   assert.equal(log.length, 1);
   assert.equal(log[0].body, 'first line\nand the rest');

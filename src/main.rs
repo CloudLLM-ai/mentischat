@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mentischat::bus::{Bus, Retention, SnapshotError};
+use mentischat::bus::{Bus, Retention};
 use mentischat::config::{plain_mode_enabled, traffic_log, RuntimeConfig};
 use mentischat::listen_addr;
 use mentischat::tui::{self, LogBuffer};
@@ -346,16 +346,13 @@ async fn run_daemon() -> ExitCode {
     // With port 0 the OS picked the port, so report the one actually bound.
     let bound_addr = listener.local_addr().unwrap_or(bind_addr);
 
-    let opened = match Bus::with_retention(&data_dir, retention) {
-        // A snapshot this build cannot read would be wiped at startup
-        // anyway, so replace it. Under MENTISCHAT_PERSIST=1 it is kept and
-        // the daemon refuses to start, naming the file to delete.
-        Err(e @ (SnapshotError::Corrupt(_) | SnapshotError::Version(_))) if !persist => {
-            tracing::warn!(error = %e, "discarding a snapshot this build cannot read");
-            mentischat::bus::remove_snapshot(&data_dir)
-                .and_then(|()| Bus::with_retention(&data_dir, retention))
-        }
-        other => other,
+    // An ephemeral run starts empty without reading the old snapshot (one
+    // this build cannot parse must survive a refused start); what it replaces
+    // is wiped only after the start has succeeded, below.
+    let opened = if persist {
+        Bus::with_retention(&data_dir, retention)
+    } else {
+        Ok(Bus::with_empty_state(&data_dir, retention))
     };
     let bus = match opened {
         Ok(bus) if unsigned => {
@@ -556,10 +553,16 @@ async fn run_daemon() -> ExitCode {
     // restored state, the operator's seat, the clean-stop snapshot consumed)
     // commits now; a failure leaves the original untouched.
     if let Err(e) = bus.commit_startup() {
-        eprintln!(
-            "mentischat: could not finish starting the store {}: {e}; nothing was changed",
-            store_path.display()
-        );
+        match e {
+            mentischat::bus::StoreError::AfterCommit(_) => eprintln!(
+                "mentischat: the start of {} was committed, but {e}; not serving; start again to finish",
+                store_path.display()
+            ),
+            _ => eprintln!(
+                "mentischat: could not finish starting the store {}: {e}; nothing was changed",
+                store_path.display()
+            ),
+        }
         if let Some(local) = local_server {
             local.stop().await;
         }
@@ -567,8 +570,25 @@ async fn run_daemon() -> ExitCode {
     }
     if !persist {
         // The wipe an ephemeral run promises, now that the start succeeded.
-        let _ = mentischat::bus::remove_store_files(&store_path);
-        let _ = mentischat::bus::remove_snapshot(&data_dir);
+        // A file that cannot be removed would bring old mail back at a later
+        // persistent start, so it is reported by name and the daemon stops.
+        let mut left = Vec::new();
+        if let Err(e) = mentischat::bus::remove_store_files(&store_path) {
+            left.push(format!("{} ({e})", store_path.display()));
+        }
+        if let Err(e) = mentischat::bus::remove_snapshot(&data_dir) {
+            left.push(format!("{}/snapshot.json ({e})", data_dir.display()));
+        }
+        if !left.is_empty() {
+            eprintln!(
+                "mentischat: the ephemeral start succeeded, but old files could not be removed: {}; not serving. Remove them and start again",
+                left.join(", ")
+            );
+            if let Some(local) = local_server {
+                local.stop().await;
+            }
+            return ExitCode::FAILURE;
+        }
     }
     let _ = ready_tx.send(true);
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));

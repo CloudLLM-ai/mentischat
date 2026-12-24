@@ -222,6 +222,11 @@ pub enum StoreError {
     /// A stored value the daemon relies on for trust is damaged or missing
     /// (the list of operator keys). Nothing was changed or dropped.
     Corrupt(String),
+    /// The start's transaction committed, but a step after it failed (a
+    /// leftover legacy file could not be removed, or a durability setting
+    /// could not be applied). Nothing was rolled back; the message says what
+    /// is left, and a repeat of the start finishes it.
+    AfterCommit(String),
 }
 
 impl fmt::Display for StoreError {
@@ -252,6 +257,10 @@ impl fmt::Display for StoreError {
                  (mentischat.db.pre-0.6.0 is the one made before the upgrade) or move the file \
                  away to start fresh"
             ),
+            Self::AfterCommit(what) => write!(
+                f,
+                "the start was committed, but a later step failed: {what}"
+            ),
             Self::BackupFailed(why) => write!(
                 f,
                 "could not make a verified copy of the existing database before upgrading it \
@@ -270,6 +279,7 @@ impl std::error::Error for StoreError {
             Self::SchemaTooNew { .. }
             | Self::BackupFailed(_)
             | Self::Corrupt(_)
+            | Self::AfterCommit(_)
             | Self::DevelopmentGrants { .. } => None,
         }
     }
@@ -1351,7 +1361,10 @@ impl Store {
         self.outer
             .store(false, std::sync::atomic::Ordering::Release);
         if let Some(level) = self.pending_sync.lock().take() {
-            conn.pragma_update(None, "synchronous", level)?;
+            conn.pragma_update(None, "synchronous", level)
+                .map_err(|e| {
+                    StoreError::AfterCommit(format!("the journal's durability setting: {e}"))
+                })?;
         }
         Ok(())
     }

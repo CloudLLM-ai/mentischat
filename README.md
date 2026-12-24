@@ -427,7 +427,10 @@ the restored state, quarantine, the operator's seat, the consumed clean-stop
 snapshot and journal rows, the start counter) are one transaction that commits
 when the daemon is ready, and is rolled back by any refusal before that; the key
 registry is compacted, a legacy `snapshot.json` removed and an ephemeral run's
-wipe done only after it. The next start therefore finds everything. Three things
+wipe (which never reads the old snapshot, so a file this build cannot parse is
+kept when the start is refused) done only after it. A step that fails after the
+commit is reported as such, with the file named, and the daemon does not serve
+until a start finishes it. The next start therefore finds everything. Three things
 do happen before readiness, and only add or tighten: the verified upgrade copy
 (a refused start can leave one, and the next attempt makes another numbered
 copy), the data folder's mode being set to `0700`, and a new `operator.key` when

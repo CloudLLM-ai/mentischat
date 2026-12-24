@@ -259,3 +259,55 @@ fn test_an_ephemeral_start_wipes_only_after_it_succeeds() {
         "the wipe happened once it started"
     );
 }
+
+/// An ephemeral start does not even read the old snapshot: one this build
+/// cannot parse (a newer version) is kept byte for byte when the start is
+/// refused afterwards (the remote port is taken).
+#[test]
+fn test_an_ephemeral_refusal_keeps_a_snapshot_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer = br#"{"version":9999,"next_id":1}"#;
+    std::fs::write(dir.path().join("snapshot.json"), newer).unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0")
+        .env(
+            "MENTISCHAT_REMOTE_ADDR",
+            taken.local_addr().unwrap().to_string(),
+        )
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    assert_ne!(exit_code(cmd), Some(0));
+    assert_eq!(
+        std::fs::read(dir.path().join("snapshot.json")).unwrap(),
+        newer
+    );
+}
+
+/// A wipe that fails after the readiness commit is reported precisely (the
+/// start did commit; the named file was not removed) and the daemon does not
+/// serve; once the obstacle is gone, a retry wipes it and starts.
+#[test]
+fn test_a_failed_ephemeral_wipe_is_reported_and_a_retry_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let obstacle = dir.path().join("snapshot.json");
+    std::fs::create_dir(&obstacle).unwrap();
+    std::fs::write(obstacle.join("inside"), "x").unwrap();
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let status = wait_exit(&mut child);
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).unwrap();
+    assert_ne!(status.code(), Some(0));
+    assert!(text.contains("snapshot.json"), "{text}");
+    assert!(!text.contains("nothing was changed"), "{text}");
+    std::fs::remove_dir_all(&obstacle).unwrap();
+    let mut cmd = command(dir.path());
+    cmd.env("MENTISCHAT_PERSIST", "0");
+    let daemon = common::process::Running::start(cmd);
+    assert_eq!(daemon.terminate().code(), Some(0));
+    assert!(!obstacle.exists());
+}

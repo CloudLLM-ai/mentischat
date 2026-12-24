@@ -287,8 +287,25 @@ impl Bus {
     pub fn with_retention(data_dir: &Path, retention: Retention) -> Result<Self, SnapshotError> {
         let restored = snapshot::restore(data_dir)?;
         let legacy_snapshot = restored.is_some();
-        let state = restored.unwrap_or_else(State::new);
-        Ok(Self {
+        Ok(Self::build(
+            data_dir,
+            retention,
+            restored.unwrap_or_else(State::new),
+            legacy_snapshot,
+        ))
+    }
+
+    /// [`with_retention`](Self::with_retention) that reads nothing from
+    /// `data_dir`: the bus starts empty and the legacy `snapshot.json`, if
+    /// there is one, is neither parsed nor removed. An ephemeral run uses it
+    /// so a refused start destroys nothing; the files it replaces are wiped
+    /// by the caller once the start has succeeded.
+    pub fn with_empty_state(data_dir: &Path, retention: Retention) -> Self {
+        Self::build(data_dir, retention, State::new(), false)
+    }
+
+    fn build(data_dir: &Path, retention: Retention, state: State, legacy_snapshot: bool) -> Self {
+        Self {
             state,
             legacy_snapshot,
             retention: RwLock::new(retention),
@@ -305,7 +322,7 @@ impl Bus {
             joined: std::sync::OnceLock::new(),
             welcome: crate::welcome::WelcomeStats::default(),
             startup: parking_lot::Mutex::new(Startup::Done),
-        })
+        }
     }
 
     /// How many welcomes the operator sent and how many names got none
@@ -442,8 +459,12 @@ impl Bus {
             }
         }
         if self.legacy_snapshot && self.store.is_some() {
-            snapshot::remove_snapshot(&self.data_dir)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+            snapshot::remove_snapshot(&self.data_dir).map_err(|e| {
+                StoreError::AfterCommit(format!(
+                    "the imported {} was not removed ({e}); it is imported again, harmlessly, at the next start",
+                    "snapshot.json"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -1073,6 +1094,11 @@ impl Bus {
         if self.state.closed.load(Ordering::Relaxed) {
             Err(MailErr::ShuttingDown)
         } else {
+            // Before the first request: the roster and the rooms agree with
+            // the key registry (a crash can stop a rotation half-way).
+            if !self.state.reconciled.swap(true, Ordering::AcqRel) {
+                self.reconcile_and_store();
+            }
             Ok(&self.state)
         }
     }

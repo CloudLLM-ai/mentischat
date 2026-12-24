@@ -1183,13 +1183,23 @@ impl State {
             .partition(|l| l.msg.id <= up_to && l.expires_ms.is_some() == pulled);
         st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
         st.leased = kept;
+        // One acknowledgement per room, at the highest id acked in it: a
+        // stream ack settles many leases of the same room, and each room
+        // acknowledgement takes that room's lock (the storm's hot lock).
+        let mut per_room: Vec<(&Arc<Room>, u64)> = Vec::new();
         for lease in &acked {
             if let Some(room) = &lease.room {
-                room.acknowledge(agent, lease.msg.id);
-                // Reads of this room held back by these leases may go on.
-                agent.signal.mark_room(&room.name);
-                agent.signal.notify.notify_one();
+                match per_room.iter_mut().find(|(r, _)| Arc::ptr_eq(r, room)) {
+                    Some((_, id)) => *id = (*id).max(lease.msg.id),
+                    None => per_room.push((room, lease.msg.id)),
+                }
             }
+        }
+        for (room, id) in per_room {
+            room.acknowledge(agent, id);
+            // Reads of this room held back by these leases may go on.
+            agent.signal.mark_room(&room.name);
+            agent.signal.notify.notify_one();
         }
         let direct: Vec<Arc<Msg>> = acked
             .iter()

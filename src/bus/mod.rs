@@ -1880,6 +1880,7 @@ impl Bus {
         // cancelled pull handed its wake on); that pull parks again for the
         // time left instead of returning empty early.
         let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
+        let mut disconnects = signal.disconnects();
         loop {
             let retarget = {
                 // Enabled before the inbox is checked: a send between the
@@ -1887,6 +1888,14 @@ impl Bus {
                 let notified = signal.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                // The operator disconnected this agent: end the wait with
+                // what is there now (usually nothing). Checked after the
+                // wake is armed, so a disconnect in between is not missed.
+                if signal.disconnects() != disconnects {
+                    return self
+                        .pull_now(name, who, page, delivery)
+                        .map(|(taken, _)| taken.into_page());
+                }
                 match self.pull_wait(name, &signal, deadline, who, page, delivery)? {
                     Pull::Ready(taken) => return Ok(taken.into_page()),
                     Pull::Retarget(fresh) => Some(fresh),
@@ -1905,6 +1914,8 @@ impl Bus {
                 }
             };
             if let Some(fresh) = retarget {
+                // A new signal counts its own disconnects from zero.
+                disconnects = fresh.disconnects();
                 signal = fresh;
             }
         }

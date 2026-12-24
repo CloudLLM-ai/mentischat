@@ -294,3 +294,29 @@ async fn test_delete_frees_the_name_for_a_new_key() {
     let (status, _) = act(&app, &cookie, "/agents/Orion/deregister").await;
     assert_eq!(status, 200, "the new holder is a normal agent");
 }
+
+/// A long-poll `check_inbox` parked on an agent returns at once when the
+/// operator disconnects that agent, instead of waiting out its timeout.
+#[tokio::test]
+async fn test_disconnect_ends_a_parked_long_poll() {
+    let (_d, bus, app, cookie) = setup().await;
+    party(&bus, &app, &cookie).await;
+    // Drain whatever the party left waiting, so the next pull parks.
+    let orion = common::name("Orion");
+    bus.check_inbox(&orion, 0).await.unwrap();
+    let waiting = {
+        let bus = bus.clone();
+        let orion = orion.clone();
+        tokio::spawn(async move { bus.check_inbox(&orion, 20_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let (status, body) = act(&app, &cookie, "/agents/Orion/disconnect").await;
+    assert_eq!(status, 200, "{body}");
+    let page = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("the parked pull ended")
+        .unwrap();
+    assert!(page.is_ok());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

@@ -606,6 +606,8 @@ impl Bus {
         let presence = agent.signal.presence();
         state.end_streams_of(&agent);
         agent.signal.disconnect_sockets();
+        // Parked long-poll pulls wake, see the disconnect and return.
+        agent.signal.notify.notify_waiters();
         agent.signal.ring();
         tracing::info!(agent = %agent.name, action = "disconnect", "agent disconnected by the operator");
         Ok(Disconnected {

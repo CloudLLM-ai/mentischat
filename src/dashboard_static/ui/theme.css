@@ -399,7 +399,28 @@ a.stat-link { display: block; color: inherit; text-decoration: none; }
 a.stat-link:hover, a.stat-link:focus-visible { border-color: var(--amber); }
 .sort-btn { padding: 0; margin: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
 .sort-btn:hover, .sort-btn:focus-visible { color: var(--amber); }
-.agents-table td.actions { white-space: nowrap; }
+.agents-table td.actions { width: 1%; }
+.agents-sort { display: none; }
+.row-actions .btn { font-size: 0.62rem; padding-left: 8px; padding-right: 8px; }
+.row-actions { display: grid; grid-template-columns: repeat(2, max-content); gap: 5px; justify-content: start; }
+.agents-table td, .agents-table th { padding-left: 6px; padding-right: 6px; }
+.agents-table .fp { font-size: 0.72rem; }
+@media (max-width: 600px) {
+  .agents-sort { display: block; flex: 1 1 100%; }
+  .agents-table, .agents-table tbody, .agents-table tr, .agents-table td { display: block; }
+  .agents-table thead { display: none; }
+  .table-wrap:has(.agents-table) { overflow: visible; border: 0; background: none; box-shadow: none; }
+  .agents-table tr { margin-bottom: 12px; padding: 12px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim); }
+  .agents-table td { padding: 4px 0; border: 0; white-space: normal; }
+  .agents-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .agents-table td[data-label]::before { content: attr(data-label); flex: none; text-align: left; font-family: var(--px-sm); font-size: 0.75rem; color: var(--blue); }
+  .agents-table td.actions { width: auto; padding: 8px 0 4px; order: 5; }
+  .agents-table tr { display: flex; flex-direction: column; }
+  .agents-table td.agent-name { order: -1; padding-bottom: 6px; }
+  .agents-table td.actions { order: 0; }
+  .row-actions { grid-template-columns: 1fr 1fr; }
+  .row-actions .btn { width: 100%; }
+}
 .modal-confirm { max-width: 520px; }
 .modal-text { white-space: normal; font-family: var(--font); font-size: 1.05rem; }
 .modal-text p { margin: 0 0 10px; }

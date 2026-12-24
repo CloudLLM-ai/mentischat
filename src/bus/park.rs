@@ -173,6 +173,12 @@ impl Signal {
         self.kick.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// How many times the operator has disconnected this agent: a parked pull
+    /// that sees it change since it began ends early.
+    pub(super) fn disconnects(&self) -> u64 {
+        *self.kick.borrow()
+    }
+
     /// A receiver that resolves when [`disconnect_sockets`](Self::disconnect_sockets)
     /// is called after this point, for a new notify socket.
     pub(super) fn subscribe_kick(&self) -> watch::Receiver<u64> {

@@ -89,3 +89,11 @@ test('the side menu lists Overview, World, then the rest', () => {
   const order = [...html.matchAll(/<a class="link" href="#[a-z]+" data-view="([a-z]+)"/g)].map(m => m[1]);
   assert.deepEqual(order, ['overview', 'world', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'settings']);
 });
+
+test('the confirm window keeps Tab inside its two buttons and the table has a card layout', () => {
+  assert.match(html, /ev\.key === 'Tab' && !\$\('agent-modal'\)\.hidden/);
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  assert.match(css, /@media \(max-width: 600px\) \{\s*\.agents-sort/);
+  assert.match(css, /\.agents-table thead \{ display: none; \}/);
+  assert.match(html, /<td class="actions"><div class="row-actions">/);
+});

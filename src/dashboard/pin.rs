@@ -11,9 +11,8 @@
 //! every unauthenticated read. Set `MENTISCHAT_DASHBOARD_PIN` to close it.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
 
 use sha2::{Digest, Sha256};
 
@@ -41,7 +40,7 @@ pub enum PinSource {
 
 #[derive(Clone)]
 enum Secret {
-    Plain(String),
+    Env([u8; 32]),
     Hashed { salt: [u8; 16], hash: [u8; 32] },
 }
 
@@ -75,17 +74,23 @@ fn hash(salt: &[u8; 16], pin: &str) -> [u8; 32] {
     out
 }
 
-/// Equal in time independent of where they differ.
-pub(super) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    same(a, b)
+/// Check both bounds in Unicode scalar values, including for fixed PINs.
+pub(crate) fn valid(pin: &str) -> bool {
+    (MIN_PIN_CHARS..=MAX_PIN_CHARS).contains(&pin.chars().count())
 }
 
-fn same(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
-    }
-    diff == 0
+/// Parse the saved verifier using the same rules as the listener.
+pub(crate) fn saved(dir: &Path) -> bool {
+    Pin::load(None, Some(dir)).source() == PinSource::Dashboard
+}
+
+/// Compare fixed-size digests even for unequal input lengths.
+pub(super) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    bool::from(
+        Sha256::digest(a)
+            .as_slice()
+            .ct_eq(Sha256::digest(b).as_slice()),
+    )
 }
 
 /// Why a new PIN was refused.
@@ -106,7 +111,7 @@ impl Pin {
         if let Some(pin) = env {
             return Self {
                 env: true,
-                secret: Some(Secret::Plain(pin)),
+                secret: Some(Secret::Env(Sha256::digest(pin.as_bytes()).into())),
                 file,
             };
         }
@@ -143,8 +148,12 @@ impl Pin {
     pub(super) fn matches(&self, given: &str) -> bool {
         match &self.secret {
             None => false,
-            Some(Secret::Plain(pin)) => same(pin.as_bytes(), given.as_bytes()),
-            Some(Secret::Hashed { salt, hash: h }) => same(h, &hash(salt, given)),
+            Some(Secret::Env(pin)) => {
+                bool::from(pin.ct_eq(Sha256::digest(given.as_bytes()).as_slice())) & valid(given)
+            }
+            Some(Secret::Hashed { salt, hash: h }) => {
+                bool::from(h.ct_eq(&hash(salt, given))) & valid(given)
+            }
         }
     }
 
@@ -154,8 +163,7 @@ impl Pin {
         if self.env {
             return Err(PinRefused::FromEnv);
         }
-        let chars = new.chars().count();
-        if !(MIN_PIN_CHARS..=MAX_PIN_CHARS).contains(&chars) {
+        if !valid(new) {
             return Err(PinRefused::Length);
         }
         let mut salt = [0u8; 16];
@@ -178,16 +186,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("pin.tmp");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)
+    crate::private::write_private_file(path, text.as_bytes())
 }
 
 #[cfg(test)]

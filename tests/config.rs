@@ -243,15 +243,14 @@ async fn validation_rejects_bad_values_and_incoherent_restart_configs() {
     // Drop UNSIGNED=1, enable remote dashboard with short PIN -> refused.
     cfg.set(EnvKey::Unsigned, Some("0".into())).unwrap();
     cfg.set(EnvKey::RemoteDashboard, Some("1".into())).unwrap();
-    cfg.set(EnvKey::DashboardPin, Some("short888".into()))
-        .unwrap();
+    assert!(cfg.set(EnvKey::DashboardPin, Some("short".into())).is_err());
     assert!(matches!(
         cfg.validate_for_restart(),
         Err(ConfigError::InvalidRestartConfig(_))
     ));
 
-    // 12+ char PIN makes the restart config coherent.
-    cfg.set(EnvKey::DashboardPin, Some("long-remote-pin-1234".into()))
+    // A six-character PIN makes the restart config coherent.
+    cfg.set(EnvKey::DashboardPin, Some("654321".into()))
         .unwrap();
     assert!(cfg.validate_for_restart().is_ok());
 
@@ -403,7 +402,7 @@ fn accepted_and_refused(key: &str) -> (&'static str, Option<&'static str>) {
         "MENTISCHAT_DIR" | "MENTISCHAT_TLS_CERT" | "MENTISCHAT_TLS_KEY" => ("/tmp/x", None),
         "MENTISCHAT_UNSIGNED" => ("1", Some("maybe")),
         "MENTISCHAT_OPERATOR" => ("Operator", Some("bad name")),
-        "MENTISCHAT_DASHBOARD_PIN" => ("abcdef123456", None),
+        "MENTISCHAT_DASHBOARD_PIN" => ("abcdef", Some("abcde")),
         "MENTISCHAT_REMOTE_ADDR"
         | "MENTISCHAT_REMOTE_PLAINTEXT"
         | "MENTISCHAT_REMOTE_DASHBOARD" => ("", None),

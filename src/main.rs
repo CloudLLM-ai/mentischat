@@ -73,7 +73,8 @@ listener; loopback is unchanged) with MENTISCHAT_TLS_CERT and MENTISCHAT_TLS_KEY
 serves agent routes only, and every request must be signed by the agent making
 it; agents connect with `mentischat client run --agent NAME --server https://HOST`.
 MENTISCHAT_REMOTE_DASHBOARD=1 also serves the dashboard there, which then needs
-MENTISCHAT_DASHBOARD_PIN of at least 12 characters.
+a PIN saved locally or MENTISCHAT_DASHBOARD_PIN (6 to 128 characters).
+After 96 remote failures, sign in on the local listener to unlock it.
 
 To serve apps that can only call a URL (web and voice sessions), set
 MENTISCHAT_GATEWAY_ADDR=127.0.0.1:PORT with MENTISCHAT_ACCESS_TEAM and

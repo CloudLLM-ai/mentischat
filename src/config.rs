@@ -212,7 +212,7 @@ pub enum EnvKey {
     /// Dashboard operator agent name (`Operator` default).
     #[serde(rename = "MENTISCHAT_OPERATOR")]
     Operator,
-    /// Fixed dashboard PIN (min 6 chars; 12+ with remote dashboard).
+    /// Fixed dashboard PIN (6 to 128 characters).
     #[serde(rename = "MENTISCHAT_DASHBOARD_PIN")]
     DashboardPin,
     /// Remote listener bind address (`HOST:PORT`).
@@ -432,7 +432,7 @@ impl EnvKey {
             Self::Plain => "Use plain log output (1) instead of interactive terminal view (0)",
             Self::Unsigned => "Accept unsigned local writes and rooms (1, dev only)",
             Self::Operator => "Agent name used by the web dashboard to sign room actions",
-            Self::DashboardPin => "Fixed dashboard PIN (6+ chars, or 12+ with remote dashboard)",
+            Self::DashboardPin => "Fixed dashboard PIN (6 to 128 characters)",
             Self::RemoteAddr => "Second listener HOST:PORT for signed remote agents",
             Self::TlsCert => "PEM certificate chain for the remote listener",
             Self::TlsKey => "PEM private key for the remote listener",
@@ -820,6 +820,8 @@ struct ConfigInner {
 /// assert!(cfg.needs_restart());
 /// ```
 pub struct RuntimeConfig {
+    pub(crate) dashboard_auth: std::sync::OnceLock<Arc<crate::dashboard::Auth>>,
+    home: Option<String>,
     inner: RwLock<ConfigInner>,
     use_view: bool,
     persist: Arc<AtomicBool>,
@@ -863,6 +865,8 @@ impl RuntimeConfig {
             .and_then(|v| v.as_deref())
             .is_none_or(|v| v != "0");
         Self {
+            dashboard_auth: Default::default(),
+            home: var("HOME"),
             inner: RwLock::new(ConfigInner {
                 current: boot.clone(),
                 boot,
@@ -1079,11 +1083,14 @@ impl RuntimeConfig {
     /// [`ConfigError::InvalidRestartConfig`] when a combination of settings
     /// would be refused at boot (for example `MENTISCHAT_REMOTE_ADDR` without
     /// TLS or `MENTISCHAT_REMOTE_PLAINTEXT=1`, remote dashboard without a
-    /// 12+ character PIN, or `MENTISCHAT_GATEWAY_ADDR` without both Access
+    /// saved or fixed PIN of 6 to 128 characters, or `MENTISCHAT_GATEWAY_ADDR` without both Access
     /// settings).
     pub fn validate_for_restart(&self) -> Result<(), ConfigError> {
         let snapshot: BTreeMap<EnvKey, Option<String>> = self.inner.read().current.clone();
         let lookup = |name: &str| {
+            if name == "HOME" {
+                return self.home.clone();
+            }
             name.parse::<EnvKey>()
                 .ok()
                 .and_then(|k| snapshot.get(&k).cloned().flatten())

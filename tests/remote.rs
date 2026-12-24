@@ -780,7 +780,7 @@ async fn the_dashboard_is_served_remotely_only_when_asked_for_and_behind_its_pin
     .await;
     assert_eq!(r.status(), 404);
 
-    let on = dashboard_server("a-long-enough-pin");
+    let on = dashboard_server("654321");
     // The page needs no agent signature, and a browser's Origin is fine here.
     let r = raw(
         &on,
@@ -816,7 +816,7 @@ async fn the_dashboard_is_served_remotely_only_when_asked_for_and_behind_its_pin
             .unwrap()
     };
     // A post from another site is refused; a wrong PIN too.
-    let r = raw(&on, login("a-long-enough-pin", "https://evil.example")).await;
+    let r = raw(&on, login("654321", "https://evil.example")).await;
     assert_eq!(r.status(), 403);
     let r = raw(&on, login("wrong-pin-wrong", &format!("https://{HOST}"))).await;
     assert!(
@@ -824,7 +824,7 @@ async fn the_dashboard_is_served_remotely_only_when_asked_for_and_behind_its_pin
         "a wrong PIN logs nobody in"
     );
     // The right PIN from its own page logs in, with a cookie only TLS carries.
-    let r = raw(&on, login("a-long-enough-pin", &format!("https://{HOST}"))).await;
+    let r = raw(&on, login("654321", &format!("https://{HOST}"))).await;
     assert_eq!(r.status(), 303);
     let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
     assert!(
@@ -840,7 +840,7 @@ async fn the_dashboard_is_served_remotely_only_when_asked_for_and_behind_its_pin
 }
 
 #[test]
-fn a_remote_dashboard_needs_a_strong_fixed_pin() {
+fn a_remote_dashboard_needs_a_valid_pin() {
     let base = [
         ("MENTISCHAT_REMOTE_ADDR", "0.0.0.0:443"),
         ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
@@ -851,10 +851,21 @@ fn a_remote_dashboard_needs_a_strong_fixed_pin() {
         "no PIN: a stranger could set it"
     );
     let mut short = base.to_vec();
-    short.push(("MENTISCHAT_DASHBOARD_PIN", "1234"));
+    short.push(("MENTISCHAT_DASHBOARD_PIN", "12345"));
     assert!(remote_config(env(&short)).is_err(), "a short PIN");
     let mut ok = base.to_vec();
-    ok.push(("MENTISCHAT_DASHBOARD_PIN", "twelve-chars!"));
+    ok.push(("MENTISCHAT_DASHBOARD_PIN", "123456"));
+    assert!(remote_config(env(&ok)).unwrap().unwrap().dashboard);
+    let long = "x".repeat(129);
+    ok[3] = ("MENTISCHAT_DASHBOARD_PIN", &long);
+    assert!(remote_config(env(&ok)).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    ok[3] = ("MENTISCHAT_DIR", path);
+    let file = dir.path().join("dashboard.pin");
+    std::fs::write(&file, "corrupt").unwrap();
+    assert!(remote_config(env(&ok)).is_err());
+    std::fs::write(file, format!("v1 {} {}", "ab".repeat(16), "cd".repeat(32))).unwrap();
     assert!(remote_config(env(&ok)).unwrap().unwrap().dashboard);
     let mut bad = base.to_vec();
     bad[2] = ("MENTISCHAT_REMOTE_DASHBOARD", "maybe");

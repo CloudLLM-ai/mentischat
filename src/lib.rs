@@ -271,12 +271,13 @@ pub fn build_remote_router(
     let guard = Arc::new(remote::Guard::new(bus.clone(), dashboard.is_some()));
     let base = app(bus.clone(), addr, mcp::IpFilter::new());
     let base = match dashboard {
-        Some(config) => base.merge(dashboard::router(
+        Some(config) => base.merge(dashboard::listener_router(
             bus,
             dashboard::DashboardConfig {
                 secure_cookies: true,
                 ..config
             },
+            true,
         )),
         None => base,
     };

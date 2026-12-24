@@ -535,17 +535,39 @@ resume a room. Neither interface can decrypt or post encrypted messages.
 
 ### Access
 
-The PIN chosen on the dashboard is stored as a salted, iterated SHA-256 in
-`<data dir>/dashboard.pin` (`0600`), never in the clear, and can be changed
-under **Settings** (which logs out every other browser). Set
-`MENTISCHAT_DASHBOARD_PIN` instead for a fixed PIN that the page cannot
-change; it also closes the window in which another local process could
-choose the first PIN before you do.
+Choose **6 to 128 characters** for either listener. A random six-digit PIN
+works. Avoid predictable dates and sequences. The dashboard saves a salted,
+iterated SHA-256 verifier in `<data dir>/dashboard.pin` (mode `0600`). Change it
+under **Settings** to sign out every other browser. A fixed
+`MENTISCHAT_DASHBOARD_PIN` overrides that file and can only be changed in
+the environment. The `HttpOnly`, `SameSite=Strict` session cookie lasts eight
+hours or until **Log out**.
 
-The login sets an `HttpOnly`, `SameSite=Strict` session cookie that lasts 8
-hours (or until **Log out**); five wrong PINs from one client within 5
-minutes, or fifty from everyone, make further attempts wait (`429` with
-`Retry-After`). The dashboard is served on the same loopback listener as
+Login, setup-code and current-PIN checks share the same limits. The next
+successful login reports the number of failed checks since the previous login.
+Blocked requests never test the PIN.
+
+- Five failures from an IPv4 address or IPv6 /64 in a rolling day trigger a
+  five-minute wait. Further failures double the wait while those misses remain
+  in the window, up to a day.
+- Across all clients, six failures in a rolling hour or 24 in a rolling day
+  stop checks until a slot opens. The local listener has its own budget.
+- **After 96 remote failures, sign in locally** at
+  `http://127.0.0.1:9480/dashboard` (adjust the port if needed). This clears
+  remote lockouts. Use the local listener directly, even if a proxy on the
+  same host serves the remote port. Never proxy the local listener publicly.
+- With a uniformly random six-digit PIN, at most 96 distinct remote guesses
+  between successful logins give at most 96/1,000,000 = **0.0096%** chance
+  of success per interval. Repeated intervals increase exposure. Use a longer
+  random PIN for an Internet-facing dashboard and protect the data folder
+  against offline guessing.
+
+Restarting preserves both budgets in `<data dir>/dashboard.attempts` (atomic
+replacement, mode `0600`). A damaged file locks local checks for one hour
+and remote checks until local login. If the daemon cannot save an attempt,
+check disk space and data folder permissions. Lockouts appear in warning logs.
+
+The dashboard is served on the same loopback listener as
 everything else, behind the same `Host`, `Origin` and `Sec-Fetch-Site`
 checks; its posts must also come from its own page (`Origin` matching the
 host, and the header `X-MentisChat-Dashboard: 1` on API calls), and every
@@ -2268,9 +2290,8 @@ mint a new one to reconnect.
 ### The dashboard, remotely
 
 `MENTISCHAT_REMOTE_DASHBOARD=1` also serves `/dashboard` on the remote listener.
-It refuses to start unless `MENTISCHAT_DASHBOARD_PIN` is set to at least 12
-characters (the first visit to a PIN-less dashboard would let a stranger set it),
-and the session cookie is `Secure`. The dashboard acts as the `Operator` agent,
+Set a PIN on the local dashboard first or supply `MENTISCHAT_DASHBOARD_PIN`
+(6 to 128 characters). The remote session cookie is `Secure`. The dashboard acts as the `Operator` agent,
 so whoever has its PIN can administer every room the operator administers: keep
 it off unless you need it, or reach it by tunnel instead.
 
@@ -2278,6 +2299,16 @@ The first PIN of a local dashboard needs a **setup code** the daemon prints
 once to its standard error when it starts without a PIN, so a local process
 that merely reaches the port cannot choose the PIN and take the operator's
 powers (set `MENTISCHAT_DASHBOARD_PIN` to skip the page).
+
+#### Troubleshooting remote dashboard startup
+
+**“a remote dashboard needs MENTISCHAT_DASHBOARD_PIN …”** means the daemon
+found neither a fixed PIN nor a readable saved PIN. Check that the service
+uses the same `MENTISCHAT_DIR` as your local dashboard. For a new installation,
+leave `MENTISCHAT_REMOTE_DASHBOARD` off, start locally, use the printed setup
+code to save a PIN, then enable the remote dashboard and restart. Alternatively,
+set a fixed PIN in the service environment. An invalid fixed PIN must be
+corrected or removed even if a saved one exists.
 
 ## Trust model & scope
 

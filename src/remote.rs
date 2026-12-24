@@ -27,7 +27,7 @@
 //! - **Browsers are refused** (a request with an `Origin` header): this
 //!   surface is for agents. The one exception is the dashboard, which is not
 //!   served at all unless `MENTISCHAT_REMOTE_DASHBOARD=1`, and then only with
-//!   a `MENTISCHAT_DASHBOARD_PIN` of at least [`MIN_REMOTE_PIN`] characters, a
+//!   a saved or fixed PIN of 6 to 128 characters, a
 //!   `Secure` session cookie and its own login rate limit.
 //!
 //! The WebSocket routes (`/ws`, `/notify`), which a harness opens from a URL
@@ -245,9 +245,8 @@ pub struct RemoteConfig {
     pub dashboard: bool,
 }
 
-/// Shortest dashboard PIN a remote dashboard accepts: on the internet a PIN
-/// is a password.
-pub const MIN_REMOTE_PIN: usize = 12;
+/// Minimum length shared by saved and fixed PINs on either listener.
+pub const MIN_REMOTE_PIN: usize = crate::dashboard::pin::MIN_PIN_CHARS;
 
 /// Why the remote settings were refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +291,17 @@ pub fn remote_config(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<RemoteConfig>, RemoteConfigError> {
     let get = |name: &str| var(name).filter(|v| !v.is_empty());
+    let fixed = get("MENTISCHAT_DASHBOARD_PIN")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if fixed
+        .as_deref()
+        .is_some_and(|p| !crate::dashboard::pin::valid(p))
+    {
+        return Err(RemoteConfigError(
+            "MENTISCHAT_DASHBOARD_PIN must be 6 to 128 characters".into(),
+        ));
+    }
     let Some(addr) = get("MENTISCHAT_REMOTE_ADDR") else {
         // A dashboard asked for on a listener that does not exist would be
         // silently dropped, leaving the operator with nothing on the port they
@@ -348,14 +358,16 @@ pub fn remote_config(
                     ))
                 }
             };
-            if dashboard
-                && !get("MENTISCHAT_DASHBOARD_PIN")
-                    .is_some_and(|p| p.trim().chars().count() >= MIN_REMOTE_PIN)
-            {
-                return Err(RemoteConfigError(format!(
-                    "a remote dashboard needs MENTISCHAT_DASHBOARD_PIN of at least {MIN_REMOTE_PIN} characters: \
-                     the first visit to a PIN-less dashboard would let a stranger set it"
-                )));
+            if dashboard && fixed.is_none() {
+                let dir = get("MENTISCHAT_DIR")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        get("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(".cloudllm/mentischat"))
+                    });
+                if !dir.as_deref().is_some_and(crate::dashboard::pin::saved) {
+                    return Err(RemoteConfigError("a remote dashboard needs MENTISCHAT_DASHBOARD_PIN of at least 6 characters (maximum 128) or a PIN saved on the local dashboard".into()));
+                }
             }
             Ok(Some(RemoteConfig {
                 addr,

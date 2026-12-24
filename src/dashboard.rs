@@ -24,7 +24,9 @@
 //! one set on the dashboard the first time it is opened, which the settings
 //! page can change. Logging in answers with an `HttpOnly`, `SameSite=Strict`
 //! session cookie, kept in memory for [`SESSION_TTL`]. Wrong PINs are rate
-//! limited per client and in total. Changing the PIN ends every other session.
+//! limited per client and in total. Six failures per rolling hour or 24 per
+//! day block the listener. After 96 remote failures only a successful local
+//! login restores remote access. Changing the PIN ends every other session.
 //!
 //! The address the copied agent prompt and a new invite point at is the
 //! configured URL or the listener's bound address, never the request's `Host`
@@ -37,6 +39,7 @@
 //! dashboard's own origin (`Origin` or `Sec-Fetch-Site`) and API posts must
 //! also carry `X-MentisChat-Dashboard: 1`, which a cross-site form cannot add.
 
+mod limiter;
 pub mod operator;
 pub mod pin;
 pub mod ui;
@@ -77,17 +80,14 @@ pub const SESSION_COOKIE: &str = "mentischat_session";
 pub const CSRF_HEADER: &str = "x-mentischat-dashboard";
 /// How long a session lasts.
 pub const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
-/// Wrong PINs one client may try per [`LIMIT_WINDOW`].
+/// Five misses within a rolling day start exponential client backoff.
 pub const PIN_ATTEMPTS_PER_CLIENT: usize = 5;
-/// Wrong PINs everyone together may try per [`LIMIT_WINDOW`]; past it every
-/// PIN attempt waits for the window to pass.
-pub const PIN_ATTEMPTS_TOTAL: usize = 50;
-/// The window of the PIN rate limits.
-pub const LIMIT_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Combined failures allowed in a rolling hour on each listener.
+pub const PIN_ATTEMPTS_TOTAL: usize = 6;
+/// Initial client lockout, doubled for each further miss within a day.
+pub const LIMIT_WINDOW: Duration = Duration::from_secs(300);
 /// Most sessions kept at once; the oldest goes first.
 const MAX_SESSIONS: usize = 64;
-/// Most clients the PIN limiter tracks.
-const MAX_TRACKED_CLIENTS: usize = 4096;
 /// Most activity events one poll returns.
 const MAX_ACTIVITY_PAGE: usize = 500;
 
@@ -215,68 +215,20 @@ impl DashboardConfig {
     }
 }
 
-/// Wrong-PIN bookkeeping.
-#[derive(Debug, Default)]
-struct Limiter {
-    /// Recent failures per client (an IPv4 address, or an IPv6 /64).
-    clients: HashMap<IpAddr, Vec<Instant>>,
-    /// Recent failures from everyone.
-    total: Vec<Instant>,
-}
-
-impl Limiter {
-    fn prune(&mut self, now: Instant) {
-        let fresh = |t: &Instant| now.duration_since(*t) < LIMIT_WINDOW;
-        self.total.retain(fresh);
-        self.clients.retain(|_, times| {
-            times.retain(fresh);
-            !times.is_empty()
-        });
-    }
-
-    /// How long `client` must wait, if it must.
-    fn blocked(&mut self, client: IpAddr, now: Instant) -> Option<Duration> {
-        self.prune(now);
-        let wait = |times: &[Instant], max: usize| {
-            (times.len() >= max)
-                .then(|| {
-                    times
-                        .first()
-                        .map(|t| LIMIT_WINDOW.saturating_sub(now.duration_since(*t)))
-                })
-                .flatten()
-        };
-        let own = self.clients.get(&client).map_or(&[][..], Vec::as_slice);
-        wait(own, PIN_ATTEMPTS_PER_CLIENT).or_else(|| wait(&self.total, PIN_ATTEMPTS_TOTAL))
-    }
-
-    fn failed(&mut self, client: IpAddr, now: Instant) {
-        if self.clients.len() >= MAX_TRACKED_CLIENTS && !self.clients.contains_key(&client) {
-            if let Some(oldest) = self
-                .clients
-                .iter()
-                .min_by_key(|(_, t)| t.last().copied())
-                .map(|(ip, _)| *ip)
-            {
-                self.clients.remove(&oldest);
-            }
-        }
-        self.clients.entry(client).or_default().push(now);
-        self.total.push(now);
-    }
-
-    fn succeeded(&mut self, client: IpAddr) {
-        self.clients.remove(&client);
-    }
+/// Both listeners share the verifier, lockout state and session revocation.
+/// Session tokens themselves only work on the issuing listener.
+pub(crate) struct Auth {
+    pin: RwLock<Pin>,
+    limiter: Mutex<limiter::Limiter>,
+    sessions: [Mutex<HashMap<String, Instant>>; 2],
 }
 
 /// The dashboard's shared state.
 pub struct Dashboard {
     bus: Arc<Bus>,
-    pin: RwLock<Pin>,
+    auth: Arc<Auth>,
+    remote: bool,
     operator: Result<Arc<Operator>, String>,
-    sessions: Mutex<HashMap<String, Instant>>,
-    limiter: Mutex<Limiter>,
     previews: AtomicBool,
     /// `"; Secure"` or `""`, appended to the session cookie.
     cookie_secure: &'static str,
@@ -291,9 +243,9 @@ impl std::fmt::Debug for Dashboard {
     /// Never prints the PIN or session tokens.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dashboard")
-            .field("pin", &self.pin.read().source())
+            .field("pin", &self.auth.pin.read().source())
             .field("operator", &self.operator)
-            .field("sessions", &self.sessions.lock().len())
+            .field("sessions", &self.sessions().lock().len())
             .finish()
     }
 }
@@ -326,7 +278,20 @@ impl Dashboard {
             cfg.attach_bus(bus.clone());
             cfg
         });
-        let setup_secret = if pin.source() == PinSource::Unset {
+        let auth = runtime_config
+            .dashboard_auth
+            .get_or_init(|| {
+                Arc::new(Auth {
+                    pin: RwLock::new(pin),
+                    limiter: Mutex::new(limiter::Limiter::load(
+                        config.dir.as_deref(),
+                        limiter::now(),
+                    )),
+                    sessions: Default::default(),
+                })
+            })
+            .clone();
+        let setup_secret = if auth.pin.read().source() == PinSource::Unset {
             let secret = choose_setup_secret(config.setup_secret.as_deref(), || {
                 crate::invite::random_id()
                     .ok()
@@ -353,10 +318,9 @@ impl Dashboard {
             previews: AtomicBool::new(true),
             bus,
             setup_secret: Mutex::new(setup_secret),
-            pin: RwLock::new(pin),
+            auth,
+            remote: false,
             operator,
-            sessions: Mutex::new(HashMap::new()),
-            limiter: Mutex::new(Limiter::default()),
             cookie_secure: if config.secure_cookies {
                 "; Secure"
             } else {
@@ -383,9 +347,13 @@ impl Dashboard {
         format!("{scheme}://{}{DASHBOARD_PATH}", own_host(headers))
     }
 
+    fn sessions(&self) -> &Mutex<HashMap<String, Instant>> {
+        &self.auth.sessions[usize::from(self.remote)]
+    }
+
     fn new_session(&self) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut sessions = self.sessions.lock();
+        let mut sessions = self.sessions().lock();
         let now = Instant::now();
         sessions.retain(|_, born| now.duration_since(*born) < SESSION_TTL);
         while sessions.len() >= MAX_SESSIONS {
@@ -405,9 +373,9 @@ impl Dashboard {
     /// Whether the request may see the dashboard: a PIN is set and the
     /// request carries a live session.
     fn admitted(&self, headers: &HeaderMap) -> bool {
-        self.pin.read().source() != PinSource::Unset
+        self.auth.pin.read().source() != PinSource::Unset
             && session_token(headers).is_some_and(|token| {
-                self.sessions
+                self.sessions()
                     .lock()
                     .get(&token)
                     .is_some_and(|born| born.elapsed() < SESSION_TTL)
@@ -552,7 +520,17 @@ async fn api_prompt(
 /// The dashboard's routes, to merge into the daemon's router (which adds the
 /// loopback and browser checks).
 pub fn router(bus: Arc<Bus>, config: DashboardConfig) -> Router {
-    let ctx: Ctx = Arc::new(Dashboard::new(bus, config));
+    listener_router(bus, config, false)
+}
+
+pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bool) -> Router {
+    let mut dashboard = Dashboard::new(bus, config);
+    if remote && dashboard.auth.pin.read().source() == PinSource::Unset {
+        tracing::warn!("remote dashboard disabled: no PIN configured");
+        return Router::new();
+    }
+    dashboard.remote = remote;
+    let ctx: Ctx = Arc::new(dashboard);
     let api = Router::new()
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
@@ -672,7 +650,7 @@ async fn require_session_api(
     if ctx.admitted(&headers) {
         return next.run(request).await;
     }
-    let error = if ctx.pin.read().source() == PinSource::Unset {
+    let error = if ctx.auth.pin.read().source() == PinSource::Unset {
         "setup_required"
     } else {
         "login_required"
@@ -688,7 +666,7 @@ async fn require_session_page(
 ) -> Response {
     if ctx.admitted(&headers) {
         next.run(request).await
-    } else if ctx.pin.read().source() == PinSource::Unset {
+    } else if ctx.auth.pin.read().source() == PinSource::Unset {
         Redirect::to("/dashboard/setup").into_response()
     } else {
         Redirect::to("/dashboard/login").into_response()
@@ -700,14 +678,14 @@ async fn index() -> Html<&'static str> {
 }
 
 async fn login_page(State(ctx): State<Ctx>) -> Response {
-    if ctx.pin.read().source() == PinSource::Unset {
+    if ctx.auth.pin.read().source() == PinSource::Unset {
         return Redirect::to("/dashboard/setup").into_response();
     }
     Html(LOGIN_HTML).into_response()
 }
 
 async fn setup_page(State(ctx): State<Ctx>) -> Response {
-    if ctx.pin.read().source() != PinSource::Unset {
+    if ctx.auth.pin.read().source() != PinSource::Unset {
         return Redirect::to("/dashboard/login").into_response();
     }
     Html(SETUP_HTML).into_response()
@@ -737,25 +715,35 @@ struct LoginForm {
     pin: String,
 }
 
-/// Check `given` against the PIN off the async workers: a hashed PIN takes
-/// thousands of SHA-256 rounds.
-async fn pin_matches(ctx: &Ctx, given: String) -> bool {
+/// Serialize admission, comparison and any PIN or session mutation. No
+/// forwarded header or proxy connection on the remote port earns recovery.
+async fn checked<T: Send + 'static>(
+    ctx: &Ctx,
+    peer: SocketAddr,
+    login: bool,
+    verify: impl FnOnce(&Dashboard) -> bool + Send + 'static,
+    accept: impl FnOnce(&Dashboard, u64) -> T + Send + 'static,
+) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let ctx = ctx.clone();
-    tokio::task::spawn_blocking(move || ctx.pin.read().matches(&given))
-        .await
-        .unwrap_or(false)
-}
-
-fn too_many(wait: Duration) -> Response {
-    let secs = wait.as_secs().max(1);
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        [(header::RETRY_AFTER, secs.to_string())],
-        Html(format!(
-            "<!doctype html><title>Too many attempts</title><p>Too many wrong PINs. Try again in {secs} s.</p>"
-        )),
-    )
-        .into_response()
+    let result = tokio::task::spawn_blocking(move || {
+        let local = !ctx.remote && peer.ip().to_canonical().is_loopback();
+        let mut guard = ctx.auth.limiter.lock();
+        match guard.check(local, client_key(peer.ip()), login, || verify(&ctx)) {
+            Ok(Some(count)) => Some(accept(&ctx, count)),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "dashboard locked: cannot save attempt counters");
+                None
+            }
+        }
+    })
+    .await
+    .unwrap_or_default();
+    if result.is_none() {
+        tokio::time::sleep_until(deadline).await;
+    }
+    result
 }
 
 async fn login(
@@ -763,20 +751,24 @@ async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    if ctx.pin.read().source() == PinSource::Unset {
+    if ctx.auth.pin.read().source() == PinSource::Unset {
         return Redirect::to("/dashboard/setup").into_response();
     }
-    let client = client_key(peer.ip());
-    let now = Instant::now();
-    if let Some(wait) = ctx.limiter.lock().blocked(client, now) {
-        return too_many(wait);
-    }
-    if !pin_matches(&ctx, form.pin).await {
-        ctx.limiter.lock().failed(client, now);
-        return Redirect::to("/dashboard/login?error=1").into_response();
-    }
-    ctx.limiter.lock().succeeded(client);
-    session_response(&ctx, DASHBOARD_PATH)
+    checked(
+        &ctx,
+        peer,
+        true,
+        move |ctx| ctx.auth.pin.read().matches(&form.pin),
+        |ctx, count| {
+            if count == 0 {
+                session_response(ctx, DASHBOARD_PATH)
+            } else {
+                session_response(ctx, &format!("{DASHBOARD_PATH}?failedAttempts={count}"))
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|| Redirect::to("/dashboard/login?error=1").into_response())
 }
 
 #[derive(Deserialize)]
@@ -817,37 +809,44 @@ pub fn choose_setup_secret(
 
 /// `POST /dashboard/setup`: set the first PIN (only while there is none) and
 /// log in with it.
-async fn setup(State(ctx): State<Ctx>, Form(form): Form<SetupForm>) -> Response {
-    // Only whoever runs the daemon has the code: a process that merely
-    // reaches the port cannot choose the PIN and take the operator's powers.
-    let admitted = ctx.setup_secret.lock().as_deref().is_some_and(|code| {
-        !code.is_empty()
-            && !form.secret.trim().is_empty()
-            && pin::same_bytes(code.as_bytes(), form.secret.trim().as_bytes())
-    });
-    if !admitted {
-        let unset = ctx.pin.read().source() == PinSource::Unset;
-        return Redirect::to(if unset {
-            "/dashboard/setup?error=secret"
-        } else {
-            "/dashboard/login"
-        })
-        .into_response();
+async fn setup(
+    State(ctx): State<Ctx>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    if ctx.auth.pin.read().source() != PinSource::Unset {
+        return Redirect::to("/dashboard/login").into_response();
     }
-    if form.pin != form.confirm {
-        return Redirect::to("/dashboard/setup?error=mismatch").into_response();
-    }
-    let set = {
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut pin = ctx.pin.write();
+    let set = checked(
+        &ctx,
+        peer,
+        false,
+        move |ctx| {
+            ctx.setup_secret
+                .lock()
+                .as_deref()
+                .is_some_and(|code| pin::same_bytes(code.as_bytes(), form.secret.trim().as_bytes()))
+        },
+        move |ctx, _| {
+            let mut pin = ctx.auth.pin.write();
             if pin.source() != PinSource::Unset {
                 return Err(None);
             }
-            pin.set(&form.pin).map_err(Some)
-        })
-        .await
-        .unwrap_or(Err(Some(PinRefused::Storage)))
+            if !pin::same_bytes(form.pin.as_bytes(), form.confirm.as_bytes()) {
+                return Err(Some("mismatch"));
+            }
+            pin.set(&form.pin).map_err(|e| {
+                Some(if e == PinRefused::Length {
+                    "length"
+                } else {
+                    "storage"
+                })
+            })
+        },
+    )
+    .await;
+    let Some(set) = set else {
+        return Redirect::to("/dashboard/setup?error=secret").into_response();
     };
     match set {
         Ok(()) => {
@@ -856,16 +855,15 @@ async fn setup(State(ctx): State<Ctx>, Form(form): Form<SetupForm>) -> Response 
             session_response(&ctx, DASHBOARD_PATH)
         }
         Err(None) => Redirect::to("/dashboard/login").into_response(),
-        Err(Some(PinRefused::Length)) => {
-            Redirect::to("/dashboard/setup?error=length").into_response()
+        Err(Some(reason)) => {
+            Redirect::to(&format!("/dashboard/setup?error={reason}")).into_response()
         }
-        Err(Some(_)) => Redirect::to("/dashboard/setup?error=storage").into_response(),
     }
 }
 
 async fn logout(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if let Some(token) = session_token(&headers) {
-        ctx.sessions.lock().remove(&token);
+        ctx.sessions().lock().remove(&token);
     }
     let cookie = format!(
         "{SESSION_COOKIE}=; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age=0",
@@ -888,20 +886,18 @@ fn error(e: &MailboxError) -> Response {
 /// Every `error` code the dashboard's own routes answer with, beside the
 /// mailbox codes its API passes through from [`MailboxError`]. A refusal body
 /// is `{"error": code, "message": ...}` (`login_required` and
-/// `setup_required` carry no message, `rate_limited` carries
-/// `retryAfterSecs`).
+/// `setup_required` carry no message).
 ///
 /// | Code | Status | When |
 /// |---|---|---|
 /// | `cross_origin` | 403 | A `POST` not from the dashboard's own page, or an API post without the CSRF header |
 /// | `login_required` | 401 | No valid session |
 /// | `setup_required` | 401 | No session and no PIN set yet |
-/// | `wrong_pin` | 403 | The current PIN given to change it is wrong |
+/// | `wrong_pin` | 403 | The current PIN given to change it is wrong or locked |
 /// | `invalid_pin` | 400 | A new PIN of the wrong length |
 /// | `pin_from_env` | 409 | `MENTISCHAT_DASHBOARD_PIN` sets the PIN |
 /// | `pin_via_pin_form` | 403 | The PIN sent through the environment editor |
 /// | `storage` | 500 | The PIN could not be saved |
-/// | `rate_limited` | 429 | Too many login attempts |
 /// | `local_only` | 403 | Environment, restart or gateway controls from another machine |
 /// | `invalid_config` | 400 | A setting that does not validate |
 /// | `restart_unavailable` | 409 | No way to restart this daemon |
@@ -916,7 +912,7 @@ fn error(e: &MailboxError) -> Response {
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 17] = [
+pub const ERROR_CODES: [&str; 16] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -925,7 +921,6 @@ pub const ERROR_CODES: [&str; 17] = [
     "pin_from_env",
     "pin_via_pin_form",
     "storage",
-    "rate_limited",
     "local_only",
     "invalid_config",
     "restart_unavailable",
@@ -971,7 +966,7 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
             });
             let retention = ctx.bus.retention();
             body["dashboard"] = json!({
-                "pinSource": match ctx.pin.read().source() {
+                "pinSource": match ctx.auth.pin.read().source() {
                     PinSource::Env => "env",
                     PinSource::Dashboard => "dashboard",
                     PinSource::Unset => "unset",
@@ -1208,43 +1203,37 @@ async fn api_pin(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<PinBody>,
 ) -> Response {
-    if ctx.pin.read().source() == PinSource::Env {
+    if ctx.auth.pin.read().source() == PinSource::Env {
         return refuse(
             StatusCode::CONFLICT,
             "pin_from_env",
             "MENTISCHAT_DASHBOARD_PIN sets the PIN; change it there",
         );
     }
-    let client = client_key(peer.ip());
-    let now = Instant::now();
-    if let Some(wait) = ctx.limiter.lock().blocked(client, now) {
-        let secs = wait.as_secs().max(1);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, secs.to_string())],
-            Json(json!({ "error": "rate_limited", "retryAfterSecs": secs })),
-        )
-            .into_response();
-    }
-    if !pin_matches(&ctx, body.current).await {
-        ctx.limiter.lock().failed(client, now);
+    let Some(set) = checked(
+        &ctx,
+        peer,
+        false,
+        move |ctx| ctx.auth.pin.read().matches(&body.current),
+        move |ctx, _| {
+            ctx.auth.pin.write().set(&body.new)?;
+            for sessions in &ctx.auth.sessions {
+                sessions.lock().clear();
+            }
+            Ok(ctx.new_session())
+        },
+    )
+    .await
+    else {
         return refuse(
             StatusCode::FORBIDDEN,
             "wrong_pin",
-            "the current PIN is wrong",
+            "the current PIN is wrong or temporarily locked",
         );
-    }
-    let set = {
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || ctx.pin.write().set(&body.new))
-            .await
-            .unwrap_or(Err(PinRefused::Storage))
     };
     match set {
-        Ok(()) => {
-            ctx.sessions.lock().clear();
+        Ok(token) => {
             tracing::info!("dashboard PIN changed; other sessions ended");
-            let token = ctx.new_session();
             let cookie = format!(
                 "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
                 ctx.cookie_secure,

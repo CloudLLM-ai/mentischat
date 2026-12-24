@@ -131,7 +131,7 @@ fn login_form(pin: &str) -> http::Request<axum::body::Body> {
 }
 
 async fn login(app: &Router) -> String {
-    let r = send(app, login_form("4242")).await;
+    let r = send(app, login_form("424242")).await;
     assert_eq!(r.status, 303);
     assert_eq!(r.location(), "/dashboard");
     r.cookie().expect("a session cookie")
@@ -194,7 +194,7 @@ async fn traffic(bus: &Bus) {
 /// session cookie that is `HttpOnly` and `SameSite=Strict`.
 #[tokio::test]
 async fn the_pin_guards_the_page_and_the_api() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let r = send(&app, get("/dashboard", None)).await;
     assert_eq!((r.status, r.location()), (303, "/dashboard/login"));
     let r = send(&app, get("/dashboard/api/overview", None)).await;
@@ -208,7 +208,7 @@ async fn the_pin_guards_the_page_and_the_api() {
     assert_eq!((r.status, r.location()), (303, "/dashboard/login?error=1"));
     assert!(r.cookie().is_none());
 
-    let r = send(&app, login_form("4242")).await;
+    let r = send(&app, login_form("424242")).await;
     let set = r.headers["set-cookie"].to_str().unwrap().to_string();
     assert!(
         set.contains("HttpOnly") && set.contains("SameSite=Strict"),
@@ -247,8 +247,8 @@ async fn every_dashboard_page_shows_the_logo_instead_of_the_emoji() {
         .collect();
     assert!(paths.len() >= 2, "logo.svg has its paths");
 
-    let (_d, _bus, app) = app_with(Some("4242"));
-    let cookie = send(&app, login_form("4242")).await.cookie().unwrap();
+    let (_d, _bus, app) = app_with(Some("424242"));
+    let cookie = send(&app, login_form("424242")).await.cookie().unwrap();
     let (_d2, _bus2, fresh) = app_with(None);
     let pages = [
         (
@@ -278,7 +278,7 @@ async fn every_dashboard_page_shows_the_logo_instead_of_the_emoji() {
 /// Logging out ends the session on the server, not only in the browser.
 #[tokio::test]
 async fn logout_ends_the_session() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let cookie = login(&app).await;
     let r = send(
         &app,
@@ -296,22 +296,43 @@ async fn logout_ends_the_session() {
     assert_eq!(r.status, 401);
 }
 
-/// After a few wrong PINs a client waits, even with the right PIN, and is
-/// told how long.
-#[tokio::test]
+/// Both lockout and a miss have the same response and minimum delay.
+#[tokio::test(start_paused = true)]
 async fn wrong_pins_are_limited() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (dir, bus, app) = app_with(Some("424242"));
     for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
-        assert_eq!(send(&app, login_form("0000")).await.status, 303);
+        let start = tokio::time::Instant::now();
+        let r = send(&app, login_form("000000")).await;
+        assert_eq!(r.location(), "/dashboard/login?error=1");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(500));
     }
-    let r = send(&app, login_form("4242")).await;
-    assert_eq!(r.status, 429);
-    let wait: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
-    assert!(wait > 0);
+    let again = router_over(&bus, dir.path(), Some("424242"));
+    let start = tokio::time::Instant::now();
+    let r = send(&again, login_form("424242")).await;
+    assert_eq!((r.status, r.location()), (303, "/dashboard/login?error=1"));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+    assert!(r.cookie().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_code_shares_the_login_budget() {
+    let (_d, _bus, app) = app_with(None);
+    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
+        assert_eq!(
+            send(&app, setup_form_with("123456", "123456", "bad"))
+                .await
+                .location(),
+            "/dashboard/setup?error=secret"
+        );
+    }
+    assert_eq!(
+        send(&app, setup_form("123456", "123456")).await.location(),
+        "/dashboard/setup?error=secret"
+    );
 }
 
 /// Wrong PINs sent to the change-PIN route count against the same limit as
-/// wrong logins, and the refusal says how long to wait.
+/// wrong logins, including when the next attempt is a login.
 #[tokio::test]
 async fn wrong_current_pins_on_the_pin_change_route_are_limited() {
     let (_d, _bus, app) = app_with(None);
@@ -334,16 +355,9 @@ async fn wrong_current_pins_on_the_pin_change_route_are_limited() {
     let r = send(&app, change("hunter22")).await;
     assert_eq!(
         (r.status, r.json()["error"].clone()),
-        (429, json!("rate_limited"))
+        (403, json!("wrong_pin"))
     );
-    assert!(
-        r.headers["retry-after"]
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap()
-            > 0
-    );
+    assert!(send(&app, login_form("hunter22")).await.cookie().is_none());
 }
 
 /// Failed logins from an IPv6 client are counted against it alone: an IPv4
@@ -355,7 +369,7 @@ async fn failed_logins_from_an_ipv6_client_do_not_limit_an_ipv4_one() {
     let app = mentischat::build_router_with(
         bus.clone(),
         DashboardConfig {
-            pin: Some("4242".into()),
+            pin: Some("424242".into()),
             dir: Some(dir.path().join("dash")),
             operator: None,
             secure_cookies: false,
@@ -372,9 +386,15 @@ async fn failed_logins_from_an_ipv6_client_do_not_limit_an_ipv4_one() {
     for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
         assert_eq!(login_from("::1", "0000").await.status, 303);
     }
-    assert_eq!(login_from("::1", "4242").await.status, 429);
+    assert_eq!(
+        login_from("::1", "424242").await.location(),
+        "/dashboard/login?error=1"
+    );
     // Another IPv4 client is not affected.
-    assert_eq!(login_from("127.0.0.1", "4242").await.status, 303);
+    assert_eq!(
+        login_from("127.0.0.1", "424242").await.location(),
+        "/dashboard?failedAttempts=5"
+    );
 }
 
 /// Posts must come from the dashboard's own page: the right `Origin` (or
@@ -382,7 +402,7 @@ async fn failed_logins_from_an_ipv6_client_do_not_limit_an_ipv4_one() {
 /// login form posted from another local port is refused.
 #[tokio::test]
 async fn posts_must_come_from_the_dashboard_itself() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let cookie = login(&app).await;
     let on = json!({ "on": false });
     let cases = [
@@ -411,7 +431,7 @@ async fn posts_must_come_from_the_dashboard_itself() {
         .insert("sec-fetch-site", "same-origin".parse().unwrap());
     assert_eq!(send(&app, req).await.status, 200);
 
-    let mut form = login_form("4242");
+    let mut form = login_form("424242");
     form.headers_mut()
         .insert("origin", "http://127.0.0.1:3000".parse().unwrap());
     assert_eq!(send(&app, form).await.status, 403);
@@ -420,7 +440,7 @@ async fn posts_must_come_from_the_dashboard_itself() {
 /// Every dashboard response carries the security headers and is not cached.
 #[tokio::test]
 async fn responses_carry_security_headers() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let cookie = login(&app).await;
     for path in ["/dashboard", "/dashboard/login", "/dashboard/api/overview"] {
         let r = send(&app, get(path, Some(&cookie))).await;
@@ -445,7 +465,7 @@ async fn responses_carry_security_headers() {
 /// sent and read, with the text of signed messages but never of encrypted ones.
 #[tokio::test]
 async fn the_overview_and_activity_show_the_mailbox() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     // The feed records only while the dashboard is open.
     bus.watch_activity();
     traffic(&bus).await;
@@ -617,7 +637,7 @@ async fn the_first_visit_sets_the_pin() {
     let r = send(&again, login_form("override1")).await;
     assert_eq!(r.location(), "/dashboard/login?error=1");
     let r = send(&again, login_form("hunter22")).await;
-    assert_eq!(r.location(), "/dashboard");
+    assert_eq!(r.location(), "/dashboard?failedAttempts=3");
 }
 
 /// The settings page changes a PIN set on the dashboard: the current one is
@@ -663,12 +683,12 @@ async fn the_pin_can_be_changed_on_the_dashboard() {
     );
     assert_eq!(
         send(&app, login_form("fresh-pin")).await.location(),
-        "/dashboard"
+        "/dashboard?failedAttempts=2"
     );
 
-    let fixed = router_over(&bus, dir.path(), Some("4242"));
+    let fixed = router_over(&bus, dir.path(), Some("424242"));
     let cookie = login(&fixed).await;
-    let r = send(&fixed, change(&cookie, "4242", "fresh-pin2")).await;
+    let r = send(&fixed, change(&cookie, "424242", "fresh-pin2")).await;
     assert_eq!(
         (r.status, r.json()["error"].clone()),
         (409, json!("pin_from_env"))
@@ -713,7 +733,7 @@ fn role_in(o: &Value, room: &str, agent: &str) -> Option<String> {
 /// and reads them back verified, and sends and reads signed direct mail.
 #[tokio::test]
 async fn the_operator_runs_rooms_from_the_dashboard() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     let cookie = login(&app).await;
     let overview = || async {
@@ -930,7 +950,7 @@ async fn the_operator_runs_rooms_from_the_dashboard() {
 /// end-to-end encrypted room takes only role changes and leaving.
 #[tokio::test]
 async fn the_operator_obeys_the_room_rules() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     let cookie = login(&app).await;
     let r = act(&app, &cookie, "/rooms/lobby/join", json!({})).await;
@@ -1010,7 +1030,7 @@ async fn the_operator_is_durable() {
     use std::time::Duration;
     let (dir, bus, clock) = common::bus_with_clock("operator-durable", Retention::default());
     let bus_dir = tempfile::tempdir().unwrap();
-    let app = router_over(&bus, bus_dir.path(), Some("4242"));
+    let app = router_over(&bus, bus_dir.path(), Some("424242"));
     let cookie = login(&app).await;
     let r = act(
         &app,
@@ -1027,7 +1047,7 @@ async fn the_operator_is_durable() {
             .clone()
     };
     let before = fp(app.clone(), cookie.clone()).await;
-    let again = router_over(&bus, bus_dir.path(), Some("4242"));
+    let again = router_over(&bus, bus_dir.path(), Some("424242"));
     let cookie2 = login(&again).await;
     assert_eq!(fp(again, cookie2).await, before);
 
@@ -1043,7 +1063,7 @@ async fn the_operator_is_durable() {
 /// The sweep runs now and says what it removed.
 #[tokio::test]
 async fn the_operator_can_sweep_now() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     let cookie = login(&app).await;
     let r = send(
@@ -1092,7 +1112,7 @@ fn the_pin_comes_from_the_environment() {
         })
         .pin
     };
-    assert_eq!(with(Some(" 4242 ")), Some("4242".into()));
+    assert_eq!(with(Some(" 424242 ")), Some("424242".into()));
     assert_eq!(with(Some("  ")), None);
     assert_eq!(with(None), None);
 }
@@ -1154,7 +1174,7 @@ async fn operator_trouble_is_reported() {
 
     // A name that is not an agent name.
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: None,
         operator: Some("not a name!".into()),
         secure_cookies: false,
@@ -1178,7 +1198,7 @@ async fn operator_trouble_is_reported() {
     .await
     .unwrap();
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: None,
         operator: None,
         secure_cookies: false,
@@ -1202,7 +1222,7 @@ async fn bad_room_requests_fail_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     // Permissive, so a plain message can reach the operator.
     let bus = Arc::new(Bus::new(&dir.path().join("bus")).unwrap());
-    let app = router_over(&bus, dir.path(), Some("4242"));
+    let app = router_over(&bus, dir.path(), Some("424242"));
     let cookie = login(&app).await;
     act(
         &app,
@@ -1275,11 +1295,11 @@ async fn bad_room_requests_fail_cleanly() {
 }
 
 /// A PIN that cannot be saved is not set: the form says so and the dashboard
-/// keeps asking. (Here the data "directory" is a file.)
+/// keeps asking. The counter can be written but the PIN path is a directory.
 #[tokio::test]
 async fn a_pin_that_cannot_be_saved_is_not_set() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("dash"), "a file, not a directory").unwrap();
+    std::fs::create_dir_all(dir.path().join("dash/dashboard.pin")).unwrap();
     let bus = Arc::new(Bus::new(&dir.path().join("bus")).unwrap());
     let app = router_over(&bus, dir.path(), None);
     let r = send(&app, setup_form("hunter22", "hunter22")).await;
@@ -1320,7 +1340,7 @@ fn debug_output_keeps_secrets() {
 /// not an admin of, encrypted ones and bad requests are turned away.
 #[tokio::test]
 async fn the_operator_issues_invites_that_agents_redeem() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     let cookie = login(&app).await;
     let r = act(&app, &cookie, "/rooms", json!({ "room": "vault" })).await;
@@ -1429,7 +1449,7 @@ async fn the_operator_issues_invites_that_agents_redeem() {
 /// with none is refused with `key_required`.
 #[tokio::test]
 async fn an_invite_for_an_agent_without_a_key_is_refused() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     let cookie = login(&app).await;
     let r = act(&app, &cookie, "/rooms", json!({ "room": "vault" })).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -1455,7 +1475,7 @@ async fn an_invite_for_an_agent_without_a_key_is_refused() {
 /// no admin of refuses all three.
 #[tokio::test]
 async fn the_operator_pauses_resumes_and_deletes_rooms() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     let cookie = login(&app).await;
     let r = act(
@@ -1565,7 +1585,7 @@ async fn logs_newest_first_dashboard_url_and_env_ui() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         logs: Some(logs),
         config: Some(cfg),
@@ -1628,7 +1648,7 @@ async fn env_and_restart_endpoints_enforce_live_vs_restart_contract() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         config: Some(cfg.clone()),
         ..Default::default()
@@ -1814,7 +1834,7 @@ async fn stats_endpoint_returns_sqlite_telemetry_and_renders_stats_nav() {
             .with_store(&db)
             .unwrap(),
     );
-    let app = router_over(&bus, dir.path(), Some("4242"));
+    let app = router_over(&bus, dir.path(), Some("424242"));
 
     // Unauthenticated request is rejected.
     let unauth = send(&app, get("/dashboard/api/stats", None)).await;
@@ -1886,7 +1906,7 @@ async fn overview_exposes_model_and_harness_metadata() {
     .await
     .unwrap();
 
-    let app = router_over(&bus, dir.path(), Some("4242"));
+    let app = router_over(&bus, dir.path(), Some("424242"));
     let cookie = login(&app).await;
     let r = send(&app, get("/dashboard/api/overview", Some(&cookie))).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -1922,7 +1942,7 @@ async fn remote_sessions_get_no_env_or_restart_and_logs_follow_previews() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         logs: Some(logs),
         config: Some(cfg),
@@ -1987,7 +2007,7 @@ async fn the_env_panel_cannot_set_the_dashboard_pin() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         config: Some(cfg),
         ..Default::default()
@@ -2018,7 +2038,7 @@ async fn the_env_panel_cannot_set_the_dashboard_pin() {
 #[tokio::test]
 async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
     use mentischat::prompt::{agent_prompt, PromptSpec};
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let cookie = login(&app).await;
     for (room, public) in [("lobby", true), ("vault", false)] {
         let r = act(
@@ -2093,7 +2113,7 @@ async fn the_dashboard_writes_the_prompt_for_an_agent_to_join() {
 /// sessions took over carries `takeovers`, and the page has the column.
 #[tokio::test]
 async fn the_overview_says_who_is_listening() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     common::register(&bus, &["Idle"]).await;
     let cookie = login(&app).await;
@@ -2152,7 +2172,7 @@ async fn health_and_overview_report_each_gateway_state() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         config: Some(cfg.clone()),
         ..Default::default()
@@ -2238,7 +2258,7 @@ async fn the_overview_says_what_is_wanted_beside_what_the_gateway_is_doing() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         config: Some(cfg.clone()),
         ..Default::default()
@@ -2330,7 +2350,7 @@ async fn the_gateway_switch_is_local_only_and_needs_a_gateway() {
     let cfg = Arc::new(mentischat::config::RuntimeConfig::from_env(|_| None, false));
     cfg.attach_bus(bus.clone());
     let config = |cfg: &Arc<mentischat::config::RuntimeConfig>| DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         config: Some(cfg.clone()),
         ..Default::default()
@@ -2395,7 +2415,7 @@ async fn the_gateway_switch_is_local_only_and_needs_a_gateway() {
 /// count.
 #[tokio::test]
 async fn mcp_and_the_dashboard_agree_on_presence_and_mcp_hides_last_read() {
-    let (_d, bus, app) = app_with(Some("4242"));
+    let (_d, bus, app) = app_with(Some("424242"));
     traffic(&bus).await;
     common::register(&bus, &["Idle", "Parked"]).await;
     let cookie = login(&app).await;
@@ -2599,7 +2619,7 @@ async fn login_with_host(app: &Router, host: &str) -> String {
         .header("host", host)
         .header("origin", format!("http://{host}"))
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from("pin=4242"))
+        .body(axum::body::Body::from("pin=424242"))
         .unwrap();
     send(app, request).await.cookie().expect("a session cookie")
 }
@@ -2608,7 +2628,7 @@ async fn login_with_host(app: &Router, host: &str) -> String {
 /// dashboard sees it.
 #[tokio::test]
 async fn the_daemons_router_refuses_a_forged_host() {
-    let (_d, _bus, app) = app_with(Some("4242"));
+    let (_d, _bus, app) = app_with(Some("424242"));
     let request = http::Request::builder()
         .uri("/dashboard/login")
         .header("host", "evil.example")
@@ -2628,7 +2648,7 @@ async fn prompt_for_host(config: DashboardConfig, host: &str) -> String {
             .with_signatures_required(),
     );
     let config = DashboardConfig {
-        pin: Some("4242".into()),
+        pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
         ..config
     };
@@ -2733,4 +2753,33 @@ async fn a_blank_setup_code_never_admits_a_blank_form_field() {
             assert!(r.cookie().is_none());
         }
     }
+}
+
+/// A loopback proxy on the remote port never spends the owner's local
+/// allowance. A real local login recovers remote access and reports misses.
+#[tokio::test(start_paused = true)]
+async fn remote_loopback_proxy_is_not_local_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(dir.path()).unwrap());
+    let config = DashboardConfig {
+        pin: Some("424242".into()),
+        dir: Some(dir.path().into()),
+        config: Some(Arc::new(mentischat::config::RuntimeConfig::from_env(
+            |_| None,
+            false,
+        ))),
+        ..Default::default()
+    };
+    let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000)));
+    let local = mentischat::build_router_with(bus.clone(), config.clone()).layer(peer);
+    let remote =
+        mentischat::build_remote_router(bus, HOST.parse().unwrap(), Some(config)).layer(peer);
+    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
+        let r = send(&remote, login_form("wrong")).await;
+        assert_eq!(r.location(), "/dashboard/login?error=1");
+    }
+    assert!(send(&remote, login_form("424242")).await.cookie().is_none());
+    let r = send(&local, login_form("424242")).await;
+    assert_eq!(r.location(), "/dashboard?failedAttempts=5");
+    assert!(send(&remote, login_form("424242")).await.cookie().is_some());
 }

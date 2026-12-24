@@ -1,3 +1,6 @@
+UNRELEASED
+  - fix(security): dashboard PINs accept 6 to 128 characters locally and remotely. Guess limits survive restarts and address changes. After 96 remote misses, sign in locally to unlock the dashboard. POST /dashboard/api/pin now answers a lockout with 403 wrong_pin, the same as an incorrect PIN, replacing 429 rate_limited.
+
 0.6.0 DEC/24/2026
   - perf(bus): settling the leases of a stream ack acknowledges each room once, at its highest id, instead of taking the room's lock for every message; the room storm's daemon CPU per message falls from +26% to about +6% over 0.5.0
   - fix(security): the data-folder checks are harder to race (fourth operator review, medium). The owner is the effective user; secret files are opened then checked on the open handle (`private::open_secret`: a link is refused, a swapped file is detected); temporary files get unique exclusive names (`.<file>.tmp.<pid>.<n>`) and are removed on failure, so a planted fixed name is never reused; a data folder written with a trailing slash is refused (it would resolve through a link); error text escapes the path and the `chmod` hint is shell-quoted. README documents that the parent folders must be trusted (not pinned). Tests: tests/private_dir.rs.

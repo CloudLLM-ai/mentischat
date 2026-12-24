@@ -786,6 +786,13 @@ impl State {
         if gone {
             self.leave_all_rooms(agent, vec![room.clone()]);
         }
+        // Reconcile after publishing the link: a room deleted between the
+        // caller's last look and now has already walked its members and will
+        // not come back for this one, so the link is taken out here and the
+        // retired room's memory is not kept alive by the agent.
+        if room.inner.lock().retired {
+            agent.inner.lock().rooms.retain(|r| !Arc::ptr_eq(r, room));
+        }
     }
 
     /// Make room in `st`, the locked log of one room, for a message of `len`
@@ -1044,4 +1051,46 @@ fn visible_entry(room: &Room, key: &str) -> Option<RoomEntry> {
         joined: member.is_some(),
         unread: member.map_or(0, |m| st.backlog(m).0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::names::{AgentName, RoomName};
+
+    /// A room that was deleted after the caller looked it up but before the
+    /// link was published (the `adopt` and `delete` race, forced here by
+    /// retiring it first): the agent keeps no reference, and the room's
+    /// memory is released once the other owners drop it.
+    #[tokio::test]
+    async fn test_remember_room_does_not_link_a_retired_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::new(dir.path()).unwrap();
+        let who = AgentName::parse("zed").unwrap();
+        bus.register(&who).await.unwrap();
+        let lobby = RoomName::parse("lobby").unwrap();
+        bus.create_room(&who, &lobby, false, None).await.unwrap();
+        let state = bus.open().unwrap();
+        let folded = Key::fold("lobby");
+        let found = state.rooms.get(folded.as_str()).expect("room exists");
+        let agent = state
+            .agent("zed", Key::fold("zed").as_str())
+            .expect("agent exists");
+        // The barrier: delete wins, retiring and unlinking everyone.
+        found.inner.lock().retired = true;
+        agent.inner.lock().rooms.clear();
+        state
+            .rooms
+            .remove_if(folded.as_str(), |r| Arc::ptr_eq(r, &found));
+        // Then the late publication.
+        state.remember_room(&agent, &found);
+        assert!(
+            agent.inner.lock().rooms.is_empty(),
+            "the reverse list holds no retired room"
+        );
+        let weak = Arc::downgrade(&found);
+        drop(found);
+        assert!(weak.upgrade().is_none(), "nothing keeps the room alive");
+    }
 }

@@ -1659,8 +1659,15 @@ impl AgentAction {
 ///   told as for a room kick; end-to-end encrypted rooms are reported under
 ///   `skipped` because their group belongs to the members' clients.
 /// * `deregister` removes it from the roster and discards its waiting mail;
-///   its key binding stays, so only its own key can take the name again.
+///   its key binding stays, so only its own key can take the name again. It
+///   also closes its notify sockets (code 4002) and takes it out of every
+///   room, end-to-end encrypted ones included (unlike `kick-all`, which
+///   leaves those alone: a removed agent cannot keep a membership).
 /// * `delete` does that and unbinds the key, so any key may take the name.
+///   The removal, the unbinding and the end of the name's hold are one step
+///   against a racing reclaim. If the key registry cannot be written the
+///   answer is `503 storage_unavailable` (never `nameFreed: true`), nothing
+///   changed, and the same request can be repeated.
 async fn api_agent_action(
     State(ctx): State<Ctx>,
     Path((agent, action)): Path<(String, String)>,

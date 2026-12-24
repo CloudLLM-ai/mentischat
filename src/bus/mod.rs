@@ -1370,6 +1370,17 @@ impl Bus {
         Ok(outcome)
     }
 
+    /// Make every write to the key registry fail (`true`) or succeed again
+    /// (`false`), to test how callers handle a registry that cannot be
+    /// written. Does nothing without a key registry. Not part of the
+    /// supported API.
+    #[doc(hidden)]
+    pub fn inject_key_registry_fault(&self, on: bool) {
+        if let Some(ring) = &self.state.keyring {
+            ring.inject_fault(on);
+        }
+    }
+
     /// Leave the roster without a proof. See
     /// [`deregister_with`](Self::deregister_with): a name whose registration
     /// bound a key fails `proof_required`.
@@ -1888,6 +1899,8 @@ impl Bus {
                 let notified = signal.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                #[cfg(test)]
+                park::hook_at(self, park::Point::Armed);
                 // The operator disconnected this agent: end the wait with
                 // what is there now (usually nothing). Checked after the
                 // wake is armed, so a disconnect in between is not missed.
@@ -1896,6 +1909,11 @@ impl Bus {
                         .pull_now(name, who, page, delivery)
                         .map(|(taken, _)| taken.into_page());
                 }
+                // Test seam: runs with the wake armed and the disconnect check
+                // done, exactly where a disconnect or a re-registration lands
+                // in the window before the pull parks.
+                #[cfg(test)]
+                park::hook_at(self, park::Point::BeforeWait);
                 match self.pull_wait(name, &signal, deadline, who, page, delivery)? {
                     Pull::Ready(taken) => return Ok(taken.into_page()),
                     Pull::Retarget(fresh) => Some(fresh),

@@ -181,6 +181,10 @@ pub(super) struct KeyRing {
     inner: Mutex<Inner>,
     /// Where the registry lives.
     path: std::path::PathBuf,
+    /// While set, every write fails without touching the file: the fault a
+    /// full or read-only disk would cause, for tests of the callers' error
+    /// handling (see [`KeyRing::inject_fault`]).
+    fault: std::sync::atomic::AtomicBool,
 }
 
 fn fold(name: &str) -> String {
@@ -239,6 +243,7 @@ impl KeyRing {
             Self {
                 inner: Mutex::new(inner),
                 path: path.to_path_buf(),
+                fault: std::sync::atomic::AtomicBool::new(false),
             },
             load,
         ))
@@ -431,6 +436,12 @@ impl KeyRing {
         Ok(true)
     }
 
+    /// Make every later write fail (`true`) or work again (`false`), leaving
+    /// the file and the bindings untouched. For tests.
+    pub fn inject_fault(&self, on: bool) {
+        self.fault.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Delete the binding of the folded name `key`, durably.
     pub fn release(&self, key: &str) -> io::Result<()> {
         let mut inner = self.inner.lock();
@@ -454,6 +465,9 @@ impl KeyRing {
     /// caller changes nothing. A failed append poisons the handle, since it
     /// may have left half a line behind.
     fn append(&self, inner: &mut Inner, record: &Record) -> io::Result<()> {
+        if self.fault.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("injected key registry write fault"));
+        }
         let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
         line.push(b'\n');
         if matches!(inner.sink, Sink::Failed) {

@@ -309,7 +309,14 @@ async fn test_disconnect_ends_a_parked_long_poll() {
         let orion = orion.clone();
         tokio::spawn(async move { bus.check_inbox(&orion, 20_000).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Parked, as the daemon reports it: no sleeping, just look.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while bus.whois(&orion).await.unwrap().presence.pulls != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pull parked");
     let started = std::time::Instant::now();
     let (status, body) = act(&app, &cookie, "/agents/Orion/disconnect").await;
     assert_eq!(status, 200, "{body}");
@@ -319,4 +326,42 @@ async fn test_disconnect_ends_a_parked_long_poll() {
         .unwrap();
     assert!(page.is_ok());
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// Deregister and Delete close the agent's `/notify` sockets (as Disconnect
+/// does) instead of leaving them attached to a name that left the roster.
+#[tokio::test]
+async fn test_deregister_and_delete_close_notify_sockets() {
+    for action in ["deregister", "delete"] {
+        let (_d, bus, app, cookie) = setup().await;
+        party(&bus, &app, &cookie).await;
+        let socket = bus.open_notify(&common::name("Orion")).unwrap();
+        let mut closed = socket.disconnected();
+        let (status, body) = act(&app, &cookie, &format!("/agents/Orion/{action}")).await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(Duration::from_secs(2), closed.changed())
+            .await
+            .unwrap_or_else(|_| panic!("{action}: the notify socket was told to close"))
+            .unwrap();
+    }
+}
+
+/// When the key registry cannot be written, Delete says so (503
+/// `storage_unavailable`, never `nameFreed: true`), the agent stays
+/// registered and bound, and the same call works once the registry does.
+#[tokio::test]
+async fn test_delete_reports_a_failed_key_release_and_can_be_retried() {
+    let (_d, bus, app, cookie) = setup().await;
+    party(&bus, &app, &cookie).await;
+    bus.inject_key_registry_fault(true);
+    let (status, body) = act(&app, &cookie, "/agents/Orion/delete").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable");
+    assert!(body.get("nameFreed").is_none(), "{body}");
+    assert!(has_agent(&overview(&app, &cookie).await, "Orion"));
+    bus.inject_key_registry_fault(false);
+    let (status, body) = act(&app, &cookie, "/agents/Orion/delete").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["nameFreed"], true);
+    assert!(!has_agent(&overview(&app, &cookie).await, "Orion"));
 }

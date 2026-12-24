@@ -283,3 +283,217 @@ impl Drop for ParkGuard {
         }
     }
 }
+
+// Test seam for `Bus::check_inbox`: a hook the current thread installs and
+// the pull runs at a chosen point of its parking sequence, so a test can land
+// a disconnect, a re-registration or a spurious wake in exactly that window
+// with no sleeps.
+#[cfg(test)]
+thread_local! {
+    static HOOK: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test hook and the point it runs at.
+#[cfg(test)]
+type Hook = (Point, Box<dyn FnOnce(&super::Bus)>);
+
+/// Where in the parking sequence a test hook runs.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    /// The wake is armed (`enable()`), the disconnect check has not run.
+    Armed,
+    /// The disconnect check is done; the pull is about to call `pull_wait`.
+    BeforeWait,
+}
+
+/// Run (and clear) this thread's hook if it is for `at`.
+#[cfg(test)]
+pub(super) fn hook_at(bus: &super::Bus, at: Point) {
+    let taken = HOOK.with(|h| {
+        let mut slot = h.borrow_mut();
+        if slot.as_ref().is_some_and(|(p, _)| *p == at) {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, hook)) = taken {
+        hook(bus);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::names::AgentName;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    fn name(s: &str) -> AgentName {
+        AgentName::parse(s).expect("valid test name")
+    }
+
+    fn install(at: Point, hook: impl FnOnce(&Bus) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some((at, Box::new(hook))));
+    }
+
+    fn signal_of(bus: &Bus, who: &str) -> Arc<Signal> {
+        bus.state
+            .agent(who, &who.to_ascii_lowercase())
+            .expect("registered")
+            .signal
+            .clone()
+    }
+
+    async fn bus_with(names: &[&str]) -> (tempfile::TempDir, Arc<Bus>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = Arc::new(Bus::new(&dir.path().join("park")).expect("bus"));
+        for n in names {
+            bus.register(&name(n)).await.expect("register");
+        }
+        (dir, bus)
+    }
+
+    /// Yield (no sleeping) until `signal` has `n` pulls parked.
+    async fn until_parked(signal: &Signal, n: usize) {
+        while signal.parked() != n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A disconnect that lands after the wake is armed but before the pull
+    /// parks ends the pull at once with what is there, instead of leaving it
+    /// to wait out its whole timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnect_between_arming_the_wake_and_parking_ends_the_pull() {
+        let (_d, bus) = bus_with(&["Orion"]).await;
+        let signal = signal_of(&bus, "Orion");
+        install(Point::BeforeWait, move |_| {
+            signal.disconnect_sockets();
+            signal.notify.notify_waiters();
+        });
+        let started = Instant::now();
+        let page = bus.check_inbox(&name("Orion"), 20_000).await.expect("pull");
+        assert!(page.messages.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1), "ended early");
+    }
+
+    /// A disconnect that lands right after the wake is armed, before the
+    /// pull's own disconnect check, is seen by that check (no wake needed).
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnect_right_after_arming_the_wake_is_seen_by_the_check() {
+        let (_d, bus) = bus_with(&["Orion"]).await;
+        let signal = signal_of(&bus, "Orion");
+        install(Point::Armed, move |_| signal.disconnect_sockets());
+        let started = Instant::now();
+        let page = bus.check_inbox(&name("Orion"), 20_000).await.expect("pull");
+        assert!(page.messages.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1), "ended early");
+    }
+
+    /// Replacing the agent's `Signal` (a re-registration) while a pull is
+    /// about to park makes it follow the new signal and keep waiting until
+    /// its deadline: it neither returns early nor waits on the dead signal.
+    #[tokio::test(start_paused = true)]
+    async fn test_retarget_keeps_waiting_until_the_deadline() {
+        let (_d, bus) = bus_with(&["Orion"]).await;
+        install(Point::BeforeWait, replace_orion);
+        let started = Instant::now();
+        let page = bus.check_inbox(&name("Orion"), 5_000).await.expect("pull");
+        assert!(page.messages.is_empty());
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "returned early"
+        );
+    }
+
+    /// After a retarget the pull is parked on the new signal, so mail for the
+    /// new registration wakes it.
+    #[tokio::test(start_paused = true)]
+    async fn test_retarget_pull_wakes_on_the_new_signal() {
+        let (_d, bus) = bus_with(&["Orion", "Vega"]).await;
+        install(Point::BeforeWait, replace_orion);
+        let pull = {
+            let bus = bus.clone();
+            tokio::spawn(async move { bus.check_inbox(&name("Orion"), 20_000).await })
+        };
+        let fresh = loop {
+            tokio::task::yield_now().await;
+            let s = signal_of(&bus, "Orion");
+            if s.parked() == 1 {
+                break s;
+            }
+        };
+        bus.send(&name("Vega"), &name("Orion"), "hello".into())
+            .await
+            .expect("send");
+        let page = pull.await.expect("join").expect("pull");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(fresh.parked(), 0);
+    }
+
+    /// Swap Orion's registration for a fresh one with its own signal.
+    fn replace_orion(bus: &Bus) {
+        let (_gone, _, _) = bus
+            .state
+            .remove_agent("orion", None, 0)
+            .expect("was registered");
+        let agent = crate::bus::state::Agent::new(
+            "Orion".into(),
+            bus.state
+                .next_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crate::bus::state::AgentMeta::default(),
+            0,
+            0,
+        );
+        bus.state.add_agent("orion".into(), Arc::new(agent));
+    }
+
+    /// A wake that finds nothing to deliver (another pull took the mail, or a
+    /// cancelled pull handed its wake on) does not end the pull: it parks
+    /// again for the time left.
+    #[tokio::test(start_paused = true)]
+    async fn test_spurious_wake_keeps_waiting_until_the_deadline() {
+        let (_d, bus) = bus_with(&["Orion"]).await;
+        let signal = signal_of(&bus, "Orion");
+        install(Point::BeforeWait, move |_| signal.notify.notify_one());
+        let started = Instant::now();
+        let page = bus.check_inbox(&name("Orion"), 5_000).await.expect("pull");
+        assert!(page.messages.is_empty());
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "returned early"
+        );
+    }
+
+    /// Disconnecting one agent ends its own pull and leaves another agent's
+    /// parked pull parked; that one still wakes for its own mail.
+    #[tokio::test(start_paused = true)]
+    async fn test_disconnect_of_one_agent_leaves_another_agents_pull_parked() {
+        let (_d, bus) = bus_with(&["Orion", "Vega", "Lyra"]).await;
+        let spawn_pull = |who: &'static str| {
+            let bus = bus.clone();
+            tokio::spawn(async move { bus.check_inbox(&name(who), 20_000).await })
+        };
+        let (orion, vega) = (signal_of(&bus, "Orion"), signal_of(&bus, "Vega"));
+        let (orion_pull, vega_pull) = (spawn_pull("Orion"), spawn_pull("Vega"));
+        until_parked(&orion, 1).await;
+        until_parked(&vega, 1).await;
+        bus.disconnect_agent(&name("Orion"))
+            .await
+            .expect("disconnect");
+        let page = orion_pull.await.expect("join").expect("pull");
+        assert!(page.messages.is_empty());
+        assert_eq!(vega.parked(), 1, "Vega's pull is still parked");
+        assert!(!vega_pull.is_finished());
+        bus.send(&name("Lyra"), &name("Vega"), "hi".into())
+            .await
+            .expect("send");
+        let page = vega_pull.await.expect("join").expect("pull");
+        assert_eq!(page.messages.len(), 1);
+    }
+}

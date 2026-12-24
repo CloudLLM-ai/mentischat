@@ -73,6 +73,27 @@ use super::{
 };
 use crate::errors::TakenReason;
 
+/// What a removal hands back: the agent, how many messages it discarded and
+/// the folded names of the rooms it left.
+pub(super) type Removed = (Arc<Agent>, i64, Vec<String>);
+
+// Test seam for `State::remove_agent_as`, see there.
+#[cfg(test)]
+thread_local! {
+    pub(super) static REMOVAL_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What becomes of a name when its agent is removed from the roster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NameFate {
+    /// Hold the name for its key (and registration time) for a while, and
+    /// leave a bound key bound: only that key can take it back at once.
+    Hold,
+    /// Release the key binding and leave no hold: anyone may take the name.
+    Free,
+}
+
 /// A released name and what its previous holder needs to resume it.
 #[derive(Debug, Clone)]
 pub(super) struct Hold {
@@ -1415,12 +1436,40 @@ impl State {
         key: &str,
         gen: Option<u64>,
         until_ms: u64,
-    ) -> Option<(Arc<Agent>, i64, Vec<String>)> {
+    ) -> Option<Removed> {
+        self.remove_agent_as(key, gen, until_ms, NameFate::Hold)
+            .ok()
+            .flatten()
+    }
+
+    /// [`remove_agent`](Self::remove_agent) with the fate of the name chosen.
+    ///
+    /// With [`NameFate::Free`] the key registry's binding is released first,
+    /// and the removal, the release and the absence of a hold are ONE
+    /// transition under the `holds` lock that `register` and `reclaim` take:
+    /// no registration can slip in between, so the live roster and the
+    /// registry never disagree, and the generation check covers the whole
+    /// thing. When the release fails nothing changes (the agent stays
+    /// registered and the call can be retried) and the I/O error is returned.
+    pub(super) fn remove_agent_as(
+        &self,
+        key: &str,
+        gen: Option<u64>,
+        until_ms: u64,
+        fate: NameFate,
+    ) -> std::io::Result<Option<Removed>> {
         let mut holds = self.holds.lock();
         if gen.is_some_and(|g| self.roster.get(key).is_none_or(|a| a.gen != g)) {
-            return None;
+            return Ok(None);
         }
-        let agent = self.roster.remove(key)?;
+        if fate == NameFate::Free && self.roster.get(key).is_some() {
+            if let Some(ring) = &self.keyring {
+                ring.release(key)?;
+            }
+        }
+        let Some(agent) = self.roster.remove(key) else {
+            return Ok(None);
+        };
         self.names.write().remove(key);
         let rooms;
         let queued = {
@@ -1437,19 +1486,32 @@ impl State {
                 proof,
                 counter: st.key_counter,
             });
-            holds.insert(
-                key.to_string(),
-                Hold {
-                    until_ms,
-                    registered_ms: st.registered_ms,
-                    key: held_key,
-                },
-            );
+            match fate {
+                NameFate::Hold => {
+                    holds.insert(
+                        key.to_string(),
+                        Hold {
+                            until_ms,
+                            registered_ms: st.registered_ms,
+                            key: held_key,
+                        },
+                    );
+                }
+                NameFate::Free => {
+                    holds.remove(key);
+                }
+            }
             let direct = st.leased_direct();
             st.leased.clear();
             st.leased_bytes = 0;
             std::mem::take(&mut st.unread).len() + direct
         };
+        // Test seam: runs inside the transition, with the lock held, where a
+        // racing reclaim must wait.
+        #[cfg(test)]
+        if let Some(hook) = REMOVAL_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         drop(holds);
         let room_keys = rooms
             .iter()
@@ -1460,8 +1522,11 @@ impl State {
         let discarded = self.discard_mail_to(key, agent.gen);
         self.total.0.fetch_sub(discarded, Relaxed);
         agent.signal.notify.notify_waiters();
+        // Notify sockets watch the signal of this registration only: close
+        // them (they would never ring again), as a disconnect does.
+        agent.signal.disconnect_sockets();
         agent.signal.ring();
-        Some((agent, discarded as i64, room_keys))
+        Ok(Some((agent, discarded as i64, room_keys)))
     }
 
     /// Kill every live message addressed to registration `gen` of the folded

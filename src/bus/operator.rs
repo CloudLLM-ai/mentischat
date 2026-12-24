@@ -629,7 +629,19 @@ impl Bus {
     /// # Errors
     ///
     /// `unregistered` when the name is not on the roster; `operator_protected`
-    /// for the daemon's own operator agent; `shutting_down`.
+    /// for the daemon's own operator agent; `shutting_down`;
+    /// `storage_unavailable` when `free_name` is set and the key registry
+    /// could not write the release: nothing changed (the agent is still
+    /// registered and bound) and the call may be repeated.
+    ///
+    /// Removal, key release and hold removal are one step under the lock
+    /// that registration and reclaim take, so a reclaim racing a delete sees
+    /// either the old registration or a free name, never a half-state. The
+    /// agent's `/notify` sockets are closed (code 4002), as by a disconnect.
+    /// It leaves end-to-end encrypted rooms too: unlike kick-all, which
+    /// leaves those rooms alone because their MLS group belongs to the
+    /// members, removing the whole agent cannot keep a membership for a
+    /// name that is gone.
     pub async fn operator_deregister(
         &self,
         name: &crate::names::AgentName,
@@ -649,15 +661,23 @@ impl Bus {
         }
         let now_ms = self.now_ms();
         let until_ms = now_ms.saturating_add(self.retention().name_hold.as_millis() as u64);
+        let fate = if free_name {
+            super::state::NameFate::Free
+        } else {
+            super::state::NameFate::Hold
+        };
+        // Removal, key release and hold removal are one transition under the
+        // lock registration takes; a failed release leaves everything as it
+        // was, so the operator can retry.
         let (agent, discarded, room_keys) = state
-            .remove_agent(&key, Some(agent.gen), until_ms)
+            .remove_agent_as(&key, Some(agent.gen), until_ms, fate)
+            .map_err(|e| {
+                tracing::warn!(error = %e, "the key registry could not release the name");
+                MailErr::StorageUnavailable {
+                    fault: super::StoreFault::Write,
+                }
+            })?
             .ok_or_else(|| state.unregistered(name.as_str()))?;
-        if free_name {
-            if let Some(ring) = &state.keyring {
-                super::persist(ring.release(&key));
-            }
-            state.holds.lock().remove(&key);
-        }
         let agent = agent.name.to_string();
         self.store_removal(&key, &room_keys);
         self.telemetry
@@ -773,5 +793,90 @@ fn decode_operator_message(room: &str, msg: &Msg) -> OperatorRoomMessage {
         signed: envelope.is_some(),
         verified,
         encrypted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bus::state::REMOVAL_HOOK;
+    use crate::bus::{Bus, Registration};
+    use crate::names::AgentName;
+    use crate::signed::{reclaim_payload, register_key_payload, Keypair};
+    use std::sync::{Arc, Barrier};
+
+    /// A reclaim that starts while the operator's Delete is inside its
+    /// membership transition (the hook runs with the registration lock held)
+    /// cannot slip in between the removal and the key release: it waits, and
+    /// then finds a free name. So the fresh registration is neither bound by
+    /// a registry entry the Delete released, nor stripped of its own.
+    #[tokio::test]
+    async fn test_a_reclaim_started_inside_a_delete_waits_for_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (bus, _) = Bus::new(&dir.path().join("mail"))
+            .expect("bus")
+            .with_signatures_required()
+            .with_key_registry(&dir.path().join("keys.jsonl"))
+            .expect("registry");
+        let bus = Arc::new(bus);
+        let orion = AgentName::parse("Orion").expect("name");
+        bus.register(&orion).await.expect("register");
+        let keys = Keypair::from_seed([7; 32]);
+        let key = keys.public();
+        bus.register_key(
+            &orion,
+            key,
+            &keys.sign(&register_key_payload("Orion", &key)),
+        )
+        .await
+        .expect("bind");
+        let proof = crate::bus::KeyProof {
+            counter: 9,
+            signature: keys.sign(&reclaim_payload("Orion", 9)),
+        };
+        let (handle, at_gate) = (tokio::runtime::Handle::current(), Arc::new(Barrier::new(2)));
+        let reclaim = {
+            let (bus, orion, at_gate) = (bus.clone(), orion.clone(), at_gate.clone());
+            move || {
+                std::thread::spawn(move || {
+                    at_gate.wait();
+                    let opts = Registration {
+                        reclaim: true,
+                        proof: Some(proof),
+                        ..Registration::default()
+                    };
+                    handle.block_on(bus.register_with(&orion, opts))
+                })
+            }
+        };
+        let joined = Arc::new(parking_lot::Mutex::new(None));
+        let hook_joined = joined.clone();
+        REMOVAL_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                *hook_joined.lock() = Some(reclaim());
+                at_gate.wait();
+            }));
+        });
+        bus.operator_deregister(&orion, true).await.expect("delete");
+        let outcome = joined
+            .lock()
+            .take()
+            .expect("the hook ran")
+            .join()
+            .expect("reclaim thread");
+        outcome.expect("the free name registers fresh");
+        let live = bus.whois(&orion).await.expect("registered");
+        assert_eq!(live.public_key, None, "a fresh, unbound registration");
+        bus.operator_deregister(&orion, false).await.expect("hold");
+        let err = bus.register(&orion).await.expect_err("held");
+        assert!(
+            matches!(
+                err,
+                crate::errors::MailboxError::NameTaken {
+                    reason: crate::errors::TakenReason::Held { .. },
+                    ..
+                }
+            ),
+            "the registry holds no binding: {err:?}"
+        );
     }
 }

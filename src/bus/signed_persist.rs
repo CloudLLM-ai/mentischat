@@ -452,6 +452,10 @@ pub(super) fn replay(
             state.public = matches!(op, SignedOp::Create { public: true, .. });
             state.secure = matches!(op, SignedOp::CreateSecure { .. });
             state.seat(&name, key);
+            if !state.secure && operators.contains(&key) {
+                // A room an operator key founded is that operator's own.
+                state.mark_adopted(&name, key);
+            }
             state.admins.insert(name);
         } else if index == 0 {
             return Err("first record is not create");

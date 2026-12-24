@@ -79,6 +79,14 @@ fn operator(who: &str, seed: u8) -> (tempfile::TempDir, Operator) {
         format!("{}\n", hex_encode(&[seed; 32])),
     )
     .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.path().join("operator.key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let op = Operator::open(name(who), Some(dir.path())).unwrap();
     (dir, op)
 }

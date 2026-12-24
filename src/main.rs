@@ -335,6 +335,14 @@ async fn run_daemon() -> ExitCode {
         }
     };
 
+    // The data folder is private and ours before anything in it is read (the
+    // snapshot, the key registry, the operator's seed): a folder another account
+    // could traverse, or a link, is no place for the daemon's identity.
+    if let Err(e) = mentischat::private::ensure_private_dir(&data_dir) {
+        eprintln!("mentischat: {e}");
+        return ExitCode::from(2);
+    }
+
     // With port 0 the OS picked the port, so report the one actually bound.
     let bound_addr = listener.local_addr().unwrap_or(bind_addr);
 

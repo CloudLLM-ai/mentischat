@@ -15,8 +15,7 @@
 //! [resident](crate::bus::Bus::keep_resident): the idle sweep never drops it.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

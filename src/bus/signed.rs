@@ -390,6 +390,12 @@ impl SignedState {
         }
     }
 
+    /// Note that `name` (folded) holds its seat as the operator, under `key`:
+    /// by an `adopt`, or by founding the room.
+    pub(super) fn mark_adopted(&mut self, name: &str, key: PublicKey) {
+        self.adopted.insert(name.to_string(), key);
+    }
+
     /// Whether seating `name` (folded) keeps the room within
     /// [`MAX_ROOM_MEMBERS`] pins plus invitations, net of the invitation the
     /// name holds (which seating spends). The one calculation for a join, a
@@ -2130,7 +2136,13 @@ impl State {
         entry: &OpRec,
     ) -> Result<RoomInfo, MailErr> {
         let founder = Key::fold(&agent.name);
-        let signed = SignedState::founded(founder.as_str(), key, (public, secure), counter, entry);
+        let mut signed =
+            SignedState::founded(founder.as_str(), key, (public, secure), counter, entry);
+        // A room the operator founds is its own: the signed `create` seats it,
+        // so it is adopted from the start (a replay reads it the same way).
+        if !secure && self.is_operator(agent, key) {
+            signed.mark_adopted(founder.as_str(), key);
+        }
         let info = self.create_room_with(agent, room, !public, description, Some(signed))?;
         self.wake_operator();
         Ok(info)

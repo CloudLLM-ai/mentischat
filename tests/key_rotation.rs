@@ -197,9 +197,12 @@ async fn bad_rotations_are_refused() {
     assert_eq!(code(err), "stale_counter");
 }
 
-/// An invitation and a ban made under the old key follow the rotation.
+/// An invitation and a ban someone else placed under the old key stay as they
+/// are when the key rotates (only seats move, so a third party's hold cannot
+/// veto or spend the owner's rotation): the ban still binds the name, and the
+/// invitee is invited again under the new key.
 #[tokio::test]
-async fn invitations_and_bans_follow_the_new_key() {
+async fn holds_placed_by_others_stay_under_the_old_key() {
     let (_d, bus) = fresh_bus("rotate-invite");
     let alice = Actor::new("alice", 1);
     let mut carol = Actor::new("carol", 3);
@@ -222,6 +225,10 @@ async fn invitations_and_bans_follow_the_new_key() {
         .rotate(&bus, Keypair::from_seed([33; 32]), 9)
         .await
         .unwrap();
+    alice
+        .op(&bus, "den", 4, alice.invite(&carol))
+        .await
+        .unwrap();
     carol.op(&bus, "den", 1, SignedOp::Join).await.unwrap();
 
     dave.rotate(&bus, Keypair::from_seed([44; 32]), 9)
@@ -231,7 +238,13 @@ async fn invitations_and_bans_follow_the_new_key() {
         .signed_room_info(&name("alice"), &room("den"))
         .await
         .unwrap();
-    assert_eq!(info.banned[0].public_key, Some(dave.keys.public().to_hex()));
+    assert_eq!(info.banned.len(), 1);
+    assert_eq!(info.banned[0].agent.to_lowercase(), "dave");
+    let again = dave.op(&bus, "den", 1, SignedOp::Join).await.unwrap_err();
+    assert!(
+        ["banned", "room_not_found"].contains(&code(again)),
+        "the ban still binds the name"
+    );
 }
 
 /// The key of a member of a room its founder declared end-to-end encrypted is

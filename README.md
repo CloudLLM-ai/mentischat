@@ -840,11 +840,18 @@ contract, and a model should never be asked to produce signatures.
   and the epoch chain is checked again, so a room whose records no longer verify is
   set aside whole in the `quarantined_rooms` table (a warning names it, nothing is
   served from it, nothing else is affected); a key binding whose proof of possession
-  does not verify is dropped. A room's journal holds 8192 records: joins, invitations, Commits, pauses and
-  promotions stop at `storage_full` 2,304 records before that, and the rest is a
-  reserve for leave, remove, ban, the operator's adopt and key rotations (a rotation
-  stops 256 short, so rotation spam cannot spend the slots for the others), so a full
-  room can still be left and moderated and nobody's key rotation is vetoed by it. A
+  does not verify is dropped. A room's journal holds 8192 records, and one rule keeps
+  it from ever trapping anyone: `records + seats + pending invitations <= 8192`.
+  Every record that is not an exit is admitted only while
+  that holds with 32 slots to spare for the operator's adopt, so each seat and
+  invitation always has a slot left for its exit (leave, removal or ban of it, or
+  the daemon's drop when its holder leaves the roster). A ban of a name that holds
+  no seat is an ordinary record, a repeated ban, adopt or invitation changes
+  nothing and is not journaled, and a key rotation moves seats only (an invitation
+  or ban someone else placed under the old key stays, so it cannot veto the owner's
+  rotation). Pruning an invitation is journaled, so a replay frees the same place.
+  A history an older build left over the line can still be left and its admin can
+  delete the room. A
   live room that cannot be serialized keeps the clean stop from replacing the saved
   state (an error names it) instead of being left out or swapped for an older copy. What a snapshot writer can still do is roll a room back (drop a Leave or
   Remove record): each remaining record is genuine and nothing authenticates an

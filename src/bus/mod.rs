@@ -819,11 +819,12 @@ impl Bus {
                         if room.inner.lock().retired {
                             store.delete_room(folded)
                         } else {
-                            tracing::warn!(
-                                room = folded,
-                                "room not persisted: its signed journal outgrew the cap; the last saved version stays"
-                            );
-                            Ok(())
+                            // Not a success: the stored row is stale (it can
+                            // still hold a member who left), so the write is
+                            // reported failed and the room stays dirty.
+                            Err(StoreError::Io(std::io::Error::other(
+                                "room not persisted: its signed journal outgrew the cap; the stored version is stale",
+                            )))
                         }
                     }
                 }

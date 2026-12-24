@@ -306,11 +306,15 @@ The daemon takes no unsigned write unless it runs with `MENTISCHAT_UNSIGNED=1`
 one the key has signed for its name; `proof` is the new key's over the
 `register_key` payload, proving possession. The key registry appends a `rotate`
 record (both signatures re-checked on load; compaction writes the new binding).
-Every signed room that holds the old key for the name, as a member's pin, an
-invitation or a ban, moves to the new key and journals a `rotate_key` record
-(the old key, the new key, the counter and the old key's signature); replay
-verifies it and moves the same holds, without touching the room's counter
-watermarks. KeyPackages made under the old key are dropped. A rotation is
+Every signed room that holds the old key for the name as a member's pin moves
+that seat to the new key and journals a `rotate_key` record (the old key, the new
+key, the counter and the old key's signature); replay verifies it and moves the
+same seat, without touching the room's counter watermarks. An invitation or a ban
+someone else placed under the old key is left alone (an older build moved them,
+and a replay still honours such a record): a ban still binds the name, an invitee
+is invited again, and a third party's hold can never veto or spend the owner's
+rotation. A rotation is refused `storage_full` only by a room whose own journal
+has no ordinary slot left for the seat; leave it, then rotate. KeyPackages made under the old key are dropped. A rotation is
 refused with `key_in_use` while the agent's key is pinned in a room that has
 accepted MLS Commits: the group knows the old key, so the agent leaves first.
 
@@ -491,11 +495,20 @@ the records already closed. KeyPackages are opaque to the daemon and clients
 validate them on use. A key binding whose proof does not verify is dropped.
 
 Compaction: a Welcome that was replaced, consumed or revoked leaves the journal,
-so it holds at most one per invitee; a room's journal holds 8192 records. Ordinary changes (join, invite, Commit,
-pause, promote) stop at `storage_full` 2,304 records short of it; the reserve is
-for leave, remove, ban, adopt and key rotation (rotations stop 256 short of the
-end). Each member can leave and be removed once and bans are capped, so the reserve
-outlasts them. This is reserved headroom, not compaction: a journal is signed
+so it holds at most one per invitee; a room's journal holds 8192 records.
+One invariant bounds it: `records + seats + pending invitations <= 8192`. A record
+that adds nothing to undo (a Commit, pause, promote, a ban of a name holding no
+seat) and a record that adds a seat or invitation (join, invite, redeem) are
+admitted only while the invariant holds afterwards, with 32 slots kept for the
+operator's adopt. An exit (leave, removal or ban of a seat or invitation, the
+daemon's `drop` of a holder that left the roster, pruning of an invitation) uses
+one slot and gives one obligation back, so it always fits. A repeated ban, adopt
+or invitation changes nothing and is refused or not journaled. A key rotation
+moves seats only; an invitation or ban under the old key stays (a ban also binds
+the name), so a third party's hold cannot veto the owner's rotation, and a replay
+still moves what an older build's rotation record says it moved. Histories an
+older build left past the line can still be left, and their admin can delete the
+room. This is reserved headroom, not compaction: a journal is signed
 history replayed record by record, and a rewritten one could not be verified.
 
 Residual risk: nothing authenticates an **omission** to the daemon. Someone who can rewrite the

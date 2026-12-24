@@ -19,7 +19,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::rooms::{not_in_room, Room, RoomSend, RoomState};
-use super::signed_persist::{OpRec, LAST_RESORT, MAX_JOURNAL, RECOVERY_RESERVE};
+use super::signed_persist::{OpRec, ADOPT_TAIL, MAX_JOURNAL};
 use super::state::{Agent, Key, State};
 use super::{
     validate_body, validate_description, Bus, LeaveOutcome, MailErr, Reach, RoomInfo, SendReceipt,
@@ -395,6 +395,12 @@ impl SignedState {
         }
     }
 
+    /// Whether `name` (folded) is seated now under `key` by an adopt (or by
+    /// founding the room as the operator).
+    pub(super) fn is_adopted(&self, name: &str, key: PublicKey) -> bool {
+        self.pins.get(name) == Some(&key) && self.adopted.get(name) == Some(&key)
+    }
+
     /// Note that `name` (folded) holds its seat as the operator, under `key`:
     /// by an `adopt`, or by founding the room.
     pub(super) fn mark_adopted(&mut self, name: &str, key: PublicKey) {
@@ -560,6 +566,12 @@ impl SignedState {
                 if target == signer {
                     return Err(Deny::SelfTarget);
                 }
+                // A ban of what is already banned under the same key changes
+                // nothing, and is not journaled (a replay of an older build's
+                // journal still accepts one).
+                if !self.replaying && self.banned.get(&target) == Some(target_key) {
+                    return Err(Deny::NoTarget);
+                }
                 let pinned = self
                     .pins
                     .get(&target)
@@ -628,40 +640,46 @@ impl SignedState {
         }
     }
 
-    /// Room for one more journal record of an ordinary change, or
+    /// The records this room will still need to get everyone out of it: one
+    /// per seat and per pending invitation (a leave, a removal or ban, or the
+    /// daemon's `drop` when the holder leaves the roster, each at most once).
+    pub(super) fn exit_load(&self) -> usize {
+        self.pins.len() + self.invitations.len()
+    }
+
+    /// Room for one more journal record that adds `extra` exit obligations
+    /// (a new seat or invitation) and leaves `tail` slots untouched, or
     /// `storage_full`.
     ///
-    /// A journaled operation is applied only after this passes, so the live
-    /// room never holds a change its journal cannot record. The journal's
-    /// last [`RECOVERY_RESERVE`] slots are not for ordinary changes (joins,
-    /// invitations, sends of Commits, pauses, promotions): they stay free for
-    /// the operations that get a member or the room out of trouble, see
-    /// [`reserve_recovery`](Self::reserve_recovery). Called under the room's
-    /// lock, just before the change.
-    pub(super) fn reserve_slot(&self) -> Result<(), MailErr> {
-        self.reserve_below(MAX_JOURNAL - RECOVERY_RESERVE)
-    }
-
-    /// Room for one more record of a recovery operation: a leave, a removal or
-    /// ban, an adopt, or a key rotation. These may use the reserve, so nobody
-    /// can make them refusable by filling the room with ordinary records. A
-    /// rotation is allowed only above the last [`LAST_RESORT`] slots, which
-    /// stay for leave, remove, ban and adopt: rotation spam cannot spend them.
-    ///
-    /// The bound is real: each member can leave once and be removed once, bans
-    /// are capped, and ordinary joins stop below the reserve, so the reserve
-    /// outlasts every recovery operation a room can still see.
-    pub(super) fn reserve_recovery(&self, rotation: bool) -> Result<(), MailErr> {
-        let hard = if rotation {
-            MAX_JOURNAL - LAST_RESORT
+    /// The budget is one invariant, `records + exit_load <= MAX_JOURNAL`:
+    /// every record that adds nothing to be undone (an ordinary change, an
+    /// optional ban) and every record that adds an obligation must leave room
+    /// for all the obligations already held, so a record that gets someone out
+    /// (see [`reserve_exit`](Self::reserve_exit)) always fits, however the
+    /// ordinary slots were spent. Called under the room's lock, just before
+    /// the change.
+    pub(super) fn reserve(&self, extra: usize, tail: usize) -> Result<(), MailErr> {
+        let needed = self.journal.len() + 1 + self.exit_load() + extra + tail;
+        if self.overflow || needed > MAX_JOURNAL {
+            Err(MailErr::StorageFull { pending: 0 })
         } else {
-            MAX_JOURNAL
-        };
-        self.reserve_below(hard)
+            Ok(())
+        }
     }
 
-    fn reserve_below(&self, limit: usize) -> Result<(), MailErr> {
-        if self.overflow || self.journal.len() >= limit {
+    /// Room for one more record of an ordinary change: no new obligation, and
+    /// the [`ADOPT_TAIL`] left for the operator.
+    pub(super) fn reserve_slot(&self) -> Result<(), MailErr> {
+        self.reserve(0, ADOPT_TAIL)
+    }
+
+    /// Room for the record of an exit: a leave, a removal or ban of a seat or
+    /// invitee, or a `drop`. It takes one slot and gives back one obligation,
+    /// so the invariant of [`reserve`](Self::reserve) means it always fits;
+    /// only a history that was already over it (a development build's) can be
+    /// refused here, and its admin can delete the room.
+    pub(super) fn reserve_exit(&self) -> Result<(), MailErr> {
+        if self.overflow || self.journal.len() >= MAX_JOURNAL {
             Err(MailErr::StorageFull { pending: 0 })
         } else {
             Ok(())
@@ -1151,9 +1169,9 @@ impl Bus {
     /// possession.
     ///
     /// The key registry records the rotation before it applies. Then every
-    /// signed room that holds the old key for this name, as a member's pin, an
-    /// invitation or a ban, moves to the new key and journals the rotation, so
-    /// a restart replays it. The agent's KeyPackages, made under the old key,
+    /// signed room that seats this name under the old key moves the seat to the
+    /// new key and journals the rotation, so a restart replays it (an
+    /// invitation or ban someone else placed under the old key stays). The agent's KeyPackages, made under the old key,
     /// are dropped.
     ///
     /// # Errors
@@ -2051,9 +2069,22 @@ impl State {
                     members: st.members.len() as i64,
                 });
             }
+            // Seated by an adopt already: a second one changes nothing and is
+            // not journaled, so repeated adopts cannot spend the journal.
+            if st
+                .signed
+                .as_ref()
+                .is_some_and(|s| s.is_adopted(name.as_str(), key))
+            {
+                return Ok(st.info(&found));
+            }
             let member = st.member_for(agent);
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            signed.reserve_recovery(false)?;
+            let extra = usize::from(
+                !signed.pins.contains_key(name.as_str())
+                    && !signed.invitations.contains_key(name.as_str()),
+            );
+            signed.reserve(extra, 0)?;
             signed.check(&found, key, counter)?;
             signed
                 .adopt(name.as_str(), key)
@@ -2103,18 +2134,20 @@ impl State {
             let Some(signed) = st.signed.as_ref() else {
                 continue;
             };
-            let holds = signed.pins.get(name) == Some(&old)
-                || signed.invitations.get(name) == Some(&old)
-                || signed.banned.get(name) == Some(&Some(old));
-            if holds {
-                signed.reserve_recovery(true)?;
+            if signed.pins.get(name) == Some(&old) {
+                signed.reserve_slot()?;
             }
         }
         Ok(())
     }
 
-    /// Move every signed room's hold on `rotation.old` for `agent` (pin,
-    /// invitation, ban) to `rotation.new`, journaling the rotation there.
+    /// Move every signed room's seat held under `rotation.old` for `agent` to
+    /// `rotation.new`, journaling the rotation there. Only seats move: an
+    /// invitation or a ban someone else placed under the old key stays as it
+    /// is (a ban also binds the name, so it still applies; an invitation has
+    /// to be issued again), which keeps a third party's hold from costing the
+    /// owner of the key a journal record in a room it never entered. A replay
+    /// still moves the holds a record of an older build says it moved.
     fn rotate_in_rooms(&self, agent: &str, rotation: &super::keyring::Rotation) -> Vec<String> {
         let name = Key::fold(agent);
         let name = name.as_str();
@@ -2125,20 +2158,9 @@ impl State {
                 continue;
             };
             let mut moved = false;
-            for held in [signed.pins.get_mut(name), signed.invitations.get_mut(name)]
-                .into_iter()
-                .flatten()
-            {
-                if *held == rotation.old {
-                    *held = rotation.new;
-                    moved = true;
-                }
-            }
-            if let Some(banned) = signed.banned.get_mut(name) {
-                if *banned == Some(rotation.old) {
-                    *banned = Some(rotation.new);
-                    moved = true;
-                }
+            if let Some(held) = signed.pins.get_mut(name).filter(|k| **k == rotation.old) {
+                *held = rotation.new;
+                moved = true;
             }
             if moved {
                 signed.record(&OpRec::rotated(agent, rotation));
@@ -2209,8 +2231,20 @@ impl State {
                     members: st.members.len() as i64,
                 });
             }
+            // An invitation that is already pending under this key changes
+            // nothing and is not journaled again.
+            if st
+                .signed
+                .as_ref()
+                .is_some_and(|s| s.invitations.get(invitee_name.as_str()) == Some(&invitee_key))
+            {
+                return Ok(st.info(&found));
+            }
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            signed.reserve_slot()?;
+            signed.reserve(
+                usize::from(!signed.invitations.contains_key(invitee_name.as_str())),
+                ADOPT_TAIL,
+            )?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             signed
@@ -2305,7 +2339,10 @@ impl State {
                 if open {
                     signed.limits.check_join(key, now_ms)?;
                 }
-                signed.reserve_slot()?;
+                signed.reserve(
+                    usize::from(!signed.invitations.contains_key(name.as_str())),
+                    ADOPT_TAIL,
+                )?;
                 signed.bump(&found, key, counter)?;
                 // Only a join that was admitted counts against the limits: a
                 // refusal above leaves no entry for a key never let in.
@@ -2394,7 +2431,10 @@ impl State {
                 });
             }
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            signed.reserve_slot()?;
+            signed.reserve(
+                usize::from(!signed.invitations.contains_key(name.as_str())),
+                ADOPT_TAIL,
+            )?;
             signed.check(&found, key, counter)?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
@@ -2452,7 +2492,7 @@ impl State {
                     room: found.name.to_string(),
                 });
             }
-            signed.reserve_recovery(false)?;
+            signed.reserve_exit()?;
             signed.bump(&found, key, counter)?;
             signed.record(entry);
             st.drop_pin(name.as_str());
@@ -2548,8 +2588,20 @@ impl State {
             let mut st = found.inner.lock();
             st.require_signed_member(&found, agent, room, key)?;
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
-            if matches!(op, SignedOp::Remove { .. } | SignedOp::Ban { .. }) {
-                signed.reserve_recovery(false)?;
+            // A removal or ban that takes a seat or an invitation out is an
+            // exit (it gives back the obligation it spends a slot on); any
+            // other record, an optional ban of a name that holds nothing
+            // included, is an ordinary change.
+            let exits = matches!(op, SignedOp::Remove { .. } | SignedOp::Ban { .. })
+                && op
+                    .target()
+                    .and_then(|t| AgentName::parse(t).ok())
+                    .map(|t| t.folded())
+                    .is_some_and(|t| {
+                        signed.pins.contains_key(&t) || signed.invitations.contains_key(&t)
+                    });
+            if exits {
+                signed.reserve_exit()?;
             } else {
                 signed.reserve_slot()?;
             }

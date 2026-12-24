@@ -12,8 +12,10 @@ use mentischat::errors::MailboxError;
 use mentischat::signed::{register_key_payload, Keypair, SignedOp};
 
 const CAP: u64 = 8192;
-/// Where ordinary changes stop: the last 2,304 slots are the recovery reserve.
-const SOFT: u64 = CAP - 2304;
+/// The record count at which the two-seat fixture room refuses an ordinary
+/// change: a record needs a slot, one per seat for its exit, and the tail kept
+/// for the operator's adopt (`records + 1 + seats + 32 <= CAP`).
+const SOFT: u64 = CAP - 34;
 
 struct Member {
     name: &'static str,
@@ -48,7 +50,46 @@ impl Member {
 /// `records` journal records (a create, one join and Commits), to be imported
 /// into a store: filling a store-backed room would save it whole per Commit.
 /// Returns the folder and the next free counter for alice.
+///
+/// The live rules stop a room [`SOFT`] records in, so a longer history (what an
+/// older build wrote) is made by appending properly signed Commits to the
+/// snapshot's journal itself.
 async fn folder_with_journal(records: u64) -> (tempfile::TempDir, u64) {
+    let live = records.min(SOFT);
+    let (dir, next) = live_folder(live).await;
+    if records <= live {
+        return (dir, next);
+    }
+    let path = dir.path().join("snapshot.json");
+    let mut snap: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let alice = Keypair::from_seed([1; 32]);
+    let signed = &mut snap["rooms"][0]["signed"];
+    let last = next + (records - live) - 1;
+    for (i, counter) in (next..=last).enumerate() {
+        let epoch = live - 2 + i as u64;
+        let op = SignedOp::Send {
+            body: format!("mls/1 commit {epoch} aa"),
+        };
+        let signature = alice.sign(&op.payload("big", "alice", counter));
+        let entry = serde_json::json!({
+            "agent": "alice", "key": alice.public().to_hex(), "counter": counter,
+            "signature": signature.to_hex(), "kind": "send", "description": null,
+            "public": null, "invitee": null, "invitee_key": null, "target": null,
+            "welcome": null, "body": format!("mls/1 commit {epoch} aa"),
+        });
+        signed["journal"].as_array_mut().unwrap().push(entry);
+    }
+    for mark in signed["watermarks"].as_array_mut().unwrap() {
+        if mark[0] == alice.public().to_hex().as_str() {
+            mark[1] = last.into();
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
+    (dir, last + 1)
+}
+
+async fn live_folder(records: u64) -> (tempfile::TempDir, u64) {
     let (_d, filler) = common::fresh_bus("cap-fill");
     let alice = Member::enroll("alice", 1, &filler).await;
     let bob = Member::enroll("bob", 2, &filler).await;
@@ -129,7 +170,7 @@ async fn test_recovery_operations_use_the_reserve_and_survive_close_and_crash() 
 /// never vetoed by a room it holds a pin or an invitation in.
 #[tokio::test]
 async fn test_leave_and_rotation_are_not_refused_by_a_full_room() {
-    let (dir, next) = folder_with_journal(SOFT - 1).await;
+    let (dir, next) = folder_with_journal(SOFT - 2).await;
     let bus = open(dir.path());
     let carol = Member::enroll("carol", 3, &bus).await;
     let invite = SignedOp::Invite {
@@ -222,5 +263,115 @@ async fn test_refused_joins_do_not_consume_the_rate_limit() {
     for attempt in 0..40 {
         let err = carol.op(&bus, 1, SignedOp::Join).await.unwrap_err();
         assert_eq!(err.code(), "storage_full", "attempt {attempt}");
+    }
+}
+
+/// A repeated ban changes nothing, so it is refused and not journaled: a
+/// founder cannot spend the journal by banning the same name again and again
+/// with rising counters.
+#[tokio::test]
+async fn test_a_repeated_ban_is_refused_and_does_not_grow_the_journal() {
+    let (dir, next) = folder_with_journal(100).await;
+    let bus = open(dir.path());
+    Member::enroll("victim", 7, &bus).await;
+    let ban = || SignedOp::Ban {
+        target: "victim".into(),
+        target_key: Some(Keypair::from_seed([7; 32]).public()),
+    };
+    alice().op(&bus, next, ban()).await.unwrap();
+    for n in 1..20 {
+        assert!(
+            alice().op(&bus, next + n, ban()).await.is_err(),
+            "repeat {n}"
+        );
+    }
+    bus.close().await;
+    let back = open(dir.path());
+    assert_eq!(banned(&back).await, Some(1));
+}
+
+/// Past the ordinary limit a ban of a name that holds no seat is an optional
+/// record and is refused `storage_full`, while a ban of a seated member (an
+/// exit) still goes through: unique bans cannot eat the last slots, and the
+/// room can always shed a member.
+#[tokio::test]
+async fn test_a_ban_of_a_stranger_is_ordinary_and_a_ban_of_a_member_is_an_exit() {
+    let (dir, next) = folder_with_journal(SOFT).await;
+    let bus = open(dir.path());
+    Member::enroll("victim", 7, &bus).await;
+    let stranger = SignedOp::Ban {
+        target: "victim".into(),
+        target_key: Some(Keypair::from_seed([7; 32]).public()),
+    };
+    let err = alice().op(&bus, next, stranger).await.unwrap_err();
+    assert_eq!(err.code(), "storage_full");
+    alice().op(&bus, next, ban_bob()).await.unwrap();
+    assert_eq!(banned(&bus).await, Some(1));
+}
+
+/// A history that is already full (an older build's, at the hard cap) can
+/// still be left by its members' own departure being refused cleanly, and its
+/// admin can delete the room: nobody is trapped in it.
+#[tokio::test]
+async fn test_a_room_at_the_hard_cap_can_still_be_deleted_by_its_admin() {
+    let (dir, next) = folder_with_journal(CAP).await;
+    let bus = open(dir.path());
+    let err = alice().op(&bus, next, ban_bob()).await.unwrap_err();
+    assert_eq!(err.code(), "storage_full");
+    alice()
+        .op(&bus, next, SignedOp::DeleteRoom)
+        .await
+        .expect("an admin can delete a full room");
+}
+
+/// A drop that cannot be journaled (the history is at the hard cap) is a
+/// failed write, not a success: the room is reported dirty instead of leaving a
+/// stale stored row with the departed member in it.
+#[tokio::test]
+async fn test_a_drop_at_the_hard_cap_is_reported_as_a_failed_write() {
+    let (dir, _next) = folder_with_journal(CAP).await;
+    let bus = open(dir.path());
+    let before = bus.persistence_health().failed_writes;
+    let bob = Keypair::from_seed([2; 32]);
+    let proof = mentischat::bus::KeyProof {
+        counter: 1_000_000,
+        signature: bob.sign(&mentischat::signed::deregister_payload("bob", 1_000_000)),
+    };
+    bus.deregister_with(&name("bob"), Some(proof))
+        .await
+        .unwrap();
+    let health = bus.persistence_health();
+    assert!(health.failed_writes > before, "{health:?}");
+    assert!(health.dirty_entities >= 1, "{health:?}");
+}
+
+/// Someone else's hold under a key must not veto its owner's rotation: Bob is
+/// banned in a room whose history is at 7,936 records (an older build's), and
+/// still rotates his key. The ban is not moved or journaled (it binds the
+/// name), and both restart paths replay the room.
+#[tokio::test]
+async fn test_a_ban_under_a_key_does_not_veto_its_owners_rotation() {
+    for clean in [true, false] {
+        let (dir, next) = folder_with_journal(CAP - 256).await;
+        let bus = open(dir.path());
+        alice().op(&bus, next, ban_bob()).await.unwrap();
+        let new = Keypair::from_seed([34; 32]);
+        let new_key = new.public();
+        let counter = 1_000_000u64;
+        let old = Keypair::from_seed([2; 32]);
+        let sig = old.sign(&mentischat::signed::rotate_key_payload(
+            "bob", counter, &new_key,
+        ));
+        let proof = new.sign(&register_key_payload("bob", &new_key));
+        bus.rotate_key(&name("bob"), new_key, counter, &sig, &proof)
+            .await
+            .expect("a ban under the old key does not veto the rotation");
+        if clean {
+            bus.close().await;
+        } else {
+            drop(bus);
+        }
+        let back = open(dir.path());
+        assert_eq!(banned(&back).await, Some(1), "clean: {clean}");
     }
 }

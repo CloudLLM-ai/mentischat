@@ -223,6 +223,11 @@ impl Bus {
             name: name.folded(),
             key,
         };
+        // One installer at a time: the check, the durable key, the
+        // publication and the rooms' reconciliation are one step, so two
+        // first callers with different pairs cannot both persist a key, and
+        // a same-pair caller returns only after the rooms know the operator.
+        let _installing = self.state.operator_install.lock();
         if let Some(current) = self.state.operator.get() {
             return if *current == id {
                 Ok(false)

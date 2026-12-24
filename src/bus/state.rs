@@ -587,6 +587,10 @@ pub(super) struct State {
     /// aside: a room that fails verification is never silently lost with the
     /// next save. Drained by the bus when it attaches the store.
     pub quarantine: Mutex<Vec<(super::snapshot::RoomRec, String)>>,
+    /// Serializes the installation of the operator: the check for one, the
+    /// durable write of its key, its publication and the reconciliation of the
+    /// rooms happen under it, so two first installers cannot both persist a key.
+    pub operator_install: Mutex<()>,
     /// Woken when a room may need the operator's `adopt` (a room was created,
     /// or space opened in one that was full).
     pub operator_wake: tokio::sync::Notify,
@@ -628,6 +632,7 @@ impl State {
             operator: std::sync::OnceLock::new(),
             operator_keys: RwLock::default(),
             quarantine: Mutex::default(),
+            operator_install: Mutex::new(()),
             operator_wake: tokio::sync::Notify::new(),
             track_pruned: AtomicBool::new(false),
             pruned: Mutex::default(),

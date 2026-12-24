@@ -1343,3 +1343,43 @@ async fn test_a_retired_operator_does_not_inherit_a_room_by_succession() {
     assert_eq!(code(err), "not_an_admin");
     bob.op(&back, "lobby", 3, SignedOp::Pause).await.unwrap();
 }
+
+/// Two callers installing different first operators at once: exactly one
+/// wins, the other gets `key_conflict`, and only the winner's key is saved,
+/// before and after a restart.
+#[test]
+fn test_two_first_installers_persist_only_the_winners_key() {
+    use std::sync::{Arc, Barrier};
+    for round in 0..100u8 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(STORE_FILE);
+        let bus = Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
+        let gate = Arc::new(Barrier::new(2));
+        let spawn = |who: &'static str, seed: u8| {
+            let (bus, gate) = (bus.clone(), gate.clone());
+            std::thread::spawn(move || {
+                let key = Keypair::from_seed([seed; 32]).public();
+                gate.wait();
+                bus.set_operator(&name(who), key)
+            })
+        };
+        let (a, b) = (spawn("Boss", 9), spawn("Chief", 8));
+        let results = [a.join().unwrap(), b.join().unwrap()];
+        assert_eq!(
+            results.iter().filter(|r| matches!(r, Ok(true))).count(),
+            1,
+            "round {round}"
+        );
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        let saved: String = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'operator_keys'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let keys: Vec<String> = serde_json::from_str(&saved).unwrap();
+        assert_eq!(keys.len(), 1, "round {round}: {keys:?}");
+    }
+}

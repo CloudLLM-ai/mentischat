@@ -390,6 +390,19 @@ impl SignedState {
         }
     }
 
+    /// Whether seating `name` (folded) keeps the room within
+    /// [`MAX_ROOM_MEMBERS`] pins plus invitations, net of the invitation the
+    /// name holds (which seating spends). The one calculation for a join, a
+    /// redeemed token, an adopt and a replay, which checks the same total
+    /// after every record: what the live room admits, a replay accepts.
+    pub(super) fn admits_seat(&self, name: &str) -> bool {
+        if self.pins.contains_key(name) {
+            return true;
+        }
+        let spent = usize::from(self.invitations.contains_key(name));
+        self.pins.len() + self.invitations.len() + 1 - spent <= MAX_ROOM_MEMBERS
+    }
+
     /// Apply an `adopt` by the operator `name` (folded) under `key`: seat it
     /// (net of an invitation it held, which is spent) and lift every ban on
     /// its name or key. It does not store an admin role: the operator is an
@@ -405,12 +418,8 @@ impl SignedState {
         match self.pins.get(name) {
             Some(pinned) if *pinned != key => return Err(AdoptFault::KeyConflict),
             Some(_) => {}
-            None => {
-                let invited = self.invitations.contains_key(name);
-                if !invited && self.pins.len() + self.invitations.len() >= MAX_ROOM_MEMBERS {
-                    return Err(AdoptFault::Full);
-                }
-            }
+            None if !self.admits_seat(name) => return Err(AdoptFault::Full),
+            None => {}
         }
         self.banned.retain(|n, k| n != name && *k != Some(key));
         if !self.pins.contains_key(name) {
@@ -1964,12 +1973,8 @@ impl State {
                 return None
             }
             Some(_) => {}
-            None => {
-                let invited = signed.invitations.contains_key(&op.name);
-                if !invited && signed.pins.len() + signed.invitations.len() >= MAX_ROOM_MEMBERS {
-                    return Some(Unseated::Full);
-                }
-            }
+            None if !signed.admits_seat(&op.name) => return Some(Unseated::Full),
+            None => {}
         }
         if signed.journal.len() >= MAX_JOURNAL {
             return Some(Unseated::Journal);
@@ -2253,7 +2258,11 @@ impl State {
                     Some(pinned) if pinned != key => return Err(MailErr::InvalidSignature),
                     Some(_) => {}
                 }
-                if st.members.len() >= MAX_ROOM_MEMBERS {
+                if !st
+                    .signed
+                    .as_ref()
+                    .is_some_and(|s| s.admits_seat(name.as_str()))
+                {
                     return Err(MailErr::RoomFull {
                         room: found.name.to_string(),
                         members: st.members.len() as i64,
@@ -2340,7 +2349,11 @@ impl State {
                 Err(InviteError::Expired) => return Err(refused("expired")),
                 Err(InviteError::WrongKey) => return Err(refused("not_for_you")),
             }
-            if st.members.len() >= MAX_ROOM_MEMBERS {
+            if !st
+                .signed
+                .as_ref()
+                .is_some_and(|s| s.admits_seat(name.as_str()))
+            {
                 return Err(MailErr::RoomFull {
                     room: found.name.to_string(),
                     members: st.members.len() as i64,

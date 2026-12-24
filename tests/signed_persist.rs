@@ -671,10 +671,11 @@ async fn lowering_a_watermark_cannot_reopen_proven_counters() {
     bob.say(&back, "den", 4, "fresh").await.unwrap();
 }
 
-/// A journal that grows past its cap is not saved (the room ends with the
-/// process) rather than saved in part.
+/// A room whose journal reaches its cap refuses the next journaled change
+/// (`storage_full`) instead of growing past what it can save, and the room it
+/// is survives a clean stop whole.
 #[tokio::test]
-async fn an_overlong_journal_is_not_saved() {
+async fn a_full_journal_refuses_more_and_the_room_is_saved_whole() {
     let (_d, bus) = common::fresh_bus("overflow");
     let alice = Actor::new("alice", 1);
     alice.enroll(&bus).await;
@@ -683,15 +684,23 @@ async fn an_overlong_journal_is_not_saved() {
         public: false,
     };
     alice.op(&bus, "den", 1, create).await.unwrap();
+    let mut refused = 0;
     for i in 0..8200u64 {
-        // Commits journal; each needs the next epoch.
-        alice
+        // Commits journal; each needs the next epoch, which a refusal keeps.
+        let sent = alice
             .say(&bus, "den", 2 + i, &format!("mls/1 commit {i} aa"))
-            .await
-            .unwrap();
+            .await;
+        match sent {
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(code(e), "storage_full");
+                refused += 1;
+            }
+        }
     }
+    assert!(refused > 0, "the cap refused something");
     let back = restart(&bus).await;
-    assert!(den_gone(&back).await);
+    assert!(!den_gone(&back).await, "the room is kept, not dropped");
 }
 
 /// Writes the seeds of the `signed_journal` fuzz target (run by hand:

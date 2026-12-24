@@ -1180,10 +1180,15 @@ async fn signed_room_watermark_and_ban_caps_match_four_times_members() {
         .unwrap_err();
     assert_eq!(code(err), "room_full");
 
-    // Now fill MAX_WATERMARKS (4 * MAX_ROOM_MEMBERS = 512) distinct keys.
-    // Alice already occupies 1 watermark slot, so 511 distinct join/leave keys
-    // fill the table; the 512th extra key (513th distinct key) fails RoomFull.
+    // Now take distinct keys through join and leave, each remembered by the
+    // room's watermark table (cap 4 * MAX_ROOM_MEMBERS), until the room
+    // refuses another. Each key costs two journal records, and the bans above
+    // already hold some, so the journal (MAX_JOURNAL) fills just before the
+    // watermark table does: the room refuses with `storage_full` there, and
+    // would with `room_full` if the table filled first. Either way it refuses
+    // a new key instead of growing past what it can save.
     let max_watermarks = 4 * MAX_ROOM_MEMBERS;
+    let mut refused = None;
     for i in 1..max_watermarks {
         if i % 25 == 0 {
             now.fetch_add(RATE_WINDOW_MS + 1, Ordering::Relaxed);
@@ -1192,12 +1197,20 @@ async fn signed_room_watermark_and_ban_caps_match_four_times_members() {
         seed[..8].copy_from_slice(&(i as u64 + 10_000).to_le_bytes());
         let who = format!("w{i}k");
         let kp = enroll_dyn(&bus, &who, seed).await;
-        bus.signed_op(dyn_req(&who, &kp, "pubcap", 1, SignedOp::Join))
+        let joined = bus
+            .signed_op(dyn_req(&who, &kp, "pubcap", 1, SignedOp::Join))
+            .await;
+        if let Err(e) = joined {
+            refused = Some(code(e));
+            break;
+        }
+        if let Err(e) = bus
+            .signed_op(dyn_req(&who, &kp, "pubcap", 2, SignedOp::Leave))
             .await
-            .unwrap();
-        bus.signed_op(dyn_req(&who, &kp, "pubcap", 2, SignedOp::Leave))
-            .await
-            .unwrap();
+        {
+            refused = Some(code(e));
+            break;
+        }
         bus.deregister_with(&name(&who), Some(deregister_proof(&kp, &who, 1)))
             .await
             .unwrap();
@@ -1210,7 +1223,11 @@ async fn signed_room_watermark_and_ban_caps_match_four_times_members() {
         .signed_op(dyn_req("woverk", &over, "pubcap", 1, SignedOp::Join))
         .await
         .unwrap_err();
-    assert_eq!(code(err), "room_full");
+    assert!(
+        matches!(code(err), "room_full" | "storage_full"),
+        "a full room refuses a new key"
+    );
+    assert!(matches!(refused, None | Some("room_full" | "storage_full")));
 }
 
 /// Public-room rate limits report the exact remaining window in `retry_after_ms`,

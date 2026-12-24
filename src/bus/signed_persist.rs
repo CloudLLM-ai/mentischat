@@ -40,10 +40,10 @@ use crate::signed::{
 const DROPPED: &str = "drop";
 /// The `kind` of [`OpRec::rotated`].
 const ROTATED: &str = "rotate_key";
-/// The `kind` of [`OpRec::operator`].
-const OPERATOR: &str = "operator";
-/// The `kind` of [`OpRec::operator_revoked`].
-const OPERATOR_REVOKED: &str = "operator_revoked";
+/// Kinds a development build wrote as unsigned grants to the operator. They
+/// are ignored when read and never grant anything: the operator's place in a
+/// room is its own signed `adopt`.
+const OBSOLETE_KINDS: [&str; 2] = ["operator", "operator_revoked"];
 
 /// Most journal records a signed room keeps; past it the room is not saved.
 pub(super) const MAX_JOURNAL: usize = 8192;
@@ -64,14 +64,16 @@ pub(super) struct OpRec {
     pub signature: String,
     /// The operation: `create`, `invite`, `join`, `leave`, `remove`,
     /// `promote`, `demote`, `ban`, `unban`, `pause`, `resume`, `welcome` or `send` (a Commit); or
-    /// one of the daemon's own unsigned records: `drop` (`target` left the
-    /// roster), `operator` (`agent` under `key` is the operator, seated and
-    /// made admin) or `operator_revoked` (the grant to `target` was taken back).
+    /// `adopt` (the operator's seat), or the daemon's own unsigned record
+    /// `drop` (`target` left the roster).
     pub kind: String,
     pub description: Option<String>,
     /// `create`: set, and true, for a public room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
+    /// `create`: set, and true, for an end-to-end encrypted room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
     pub invitee: Option<String>,
     pub invitee_key: Option<String>,
     pub target: Option<String>,
@@ -107,6 +109,7 @@ impl OpRec {
             kind: op.kind().as_str().to_string(),
             description: None,
             public: None,
+            secure: None,
             invitee: None,
             invitee_key: None,
             target: None,
@@ -131,8 +134,13 @@ impl OpRec {
                 rec.invitee = Some(invitee.clone());
                 rec.invitee_key = Some(invitee_key.to_hex());
             }
+            SignedOp::CreateSecure { description } => {
+                rec.description = Some(description.clone());
+                rec.secure = Some(true);
+            }
             SignedOp::Join
             | SignedOp::Leave
+            | SignedOp::Adopt
             | SignedOp::Pause
             | SignedOp::Resume
             | SignedOp::DeleteRoom => {}
@@ -168,6 +176,7 @@ impl OpRec {
             kind: DROPPED.to_string(),
             description: None,
             public: None,
+            secure: None,
             invitee: None,
             invitee_key: None,
             target: Some(name.to_string()),
@@ -177,38 +186,6 @@ impl OpRec {
             token: None,
             invite_id: None,
         }
-    }
-
-    /// The daemon's record that the operator `name` (folded) under `key` was
-    /// given its authority in the room: seated if it was not a member, and
-    /// made admin. Unsigned, like [`dropped`](Self::dropped): the daemon, not
-    /// a member, decides it. A replay applies it as written; when the daemon
-    /// starts, any such grant to a name or key that is not the operator it
-    /// has now is revoked (see [`OpRec::operator_revoked`]) before a request
-    /// is served, so a record forged into a saved room outlives nothing.
-    pub(super) fn operator(name: &str, key: &PublicKey) -> Self {
-        Self {
-            agent: name.to_string(),
-            key: key.to_hex(),
-            kind: OPERATOR.to_string(),
-            ..Self::dropped("")
-        }
-        .without_target()
-    }
-
-    /// The daemon's record that the authority granted to `name` (folded) was
-    /// taken back: the operator was renamed or replaced. The member stays; it
-    /// is just not admin because of the grant any more.
-    pub(super) fn operator_revoked(name: &str) -> Self {
-        Self {
-            kind: OPERATOR_REVOKED.to_string(),
-            ..Self::dropped(name)
-        }
-    }
-
-    fn without_target(mut self) -> Self {
-        self.target = None;
-        self
     }
 
     /// The record that the member, invitee or banned name `agent` replaced
@@ -225,6 +202,7 @@ impl OpRec {
             kind: ROTATED.to_string(),
             description: None,
             public: None,
+            secure: None,
             invitee: None,
             invitee_key: None,
             target: None,
@@ -255,6 +233,9 @@ impl OpRec {
         let allowed = |field: bool, set: bool| field || !set;
         allowed(kind == OpKind::Create, self.description.is_some())
             && allowed(kind == OpKind::Create, self.public.is_some())
+            && allowed(kind == OpKind::Create, self.secure.is_some())
+            && self.secure != Some(false)
+            && !(self.secure == Some(true) && self.public.is_some())
             && allowed(kind == OpKind::Invite, self.invitee.is_some())
             && allowed(kind == OpKind::Invite, self.invitee_key.is_some())
             && allowed(targeted, self.target.is_some())
@@ -278,10 +259,14 @@ impl OpRec {
             return None;
         }
         let op = match kind {
+            OpKind::Create if self.secure == Some(true) => SignedOp::CreateSecure {
+                description: text(&self.description)?,
+            },
             OpKind::Create => SignedOp::Create {
                 description: text(&self.description)?,
                 public: self.public == Some(true),
             },
+            OpKind::Adopt => SignedOp::Adopt,
             OpKind::Invite => SignedOp::Invite {
                 invitee: text(&self.invitee)?,
                 invitee_key: self.invitee_key.as_deref()?.parse().ok()?,
@@ -400,6 +385,7 @@ pub(super) fn replay(
     room: &str,
     rec: &SignedRec,
     retained: &[(&str, &str)],
+    operators: &[PublicKey],
 ) -> Result<Replayed, &'static str> {
     if rec.journal.len() > MAX_JOURNAL {
         return Err("journal too long");
@@ -408,14 +394,19 @@ pub(super) fn replay(
     let mut description = None;
     let mut seen_keys: HashSet<PublicKey> = HashSet::new();
     for (index, record) in rec.journal.iter().enumerate() {
-        if [DROPPED, ROTATED, OPERATOR, OPERATOR_REVOKED].contains(&record.kind.as_str()) {
+        if OBSOLETE_KINDS.contains(&record.kind.as_str()) {
+            // An unsigned grant from a development build: it grants nothing.
+            if index == 0 {
+                return Err("first record is not create");
+            }
+            continue;
+        }
+        if [DROPPED, ROTATED].contains(&record.kind.as_str()) {
             if index == 0 {
                 return Err("first record is not create");
             }
             match record.kind.as_str() {
                 DROPPED => replay_dropped(&mut state, record)?,
-                OPERATOR => replay_operator(&mut state, record)?,
-                OPERATOR_REVOKED => replay_operator_revoked(&mut state, record)?,
                 _ => {
                     let new = replay_rotated(&mut state, record)?;
                     seen_keys.insert(new);
@@ -440,23 +431,22 @@ pub(super) fn replay(
             return Err("counter does not increase");
         }
         let name = agent.folded();
-        if let SignedOp::Create {
-            description: d,
-            public,
-        } = &op
+        if let SignedOp::Create { description: d, .. } | SignedOp::CreateSecure { description: d } =
+            &op
         {
             if index != 0 {
                 return Err("create is not first");
             }
             description = Some(validate_description(d.clone()).map_err(|_| "bad description")?)
                 .filter(|d| !d.is_empty());
-            state.public = *public;
+            state.public = matches!(op, SignedOp::Create { public: true, .. });
+            state.secure = matches!(op, SignedOp::CreateSecure { .. });
             state.seat(&name, key);
             state.admins.insert(name);
         } else if index == 0 {
             return Err("first record is not create");
         } else {
-            apply(&mut state, room, &name, &op, key)?;
+            apply(&mut state, room, &name, &op, key, operators)?;
         }
         state.watermarks.insert(key, record.counter);
         seen_keys.insert(key);
@@ -530,54 +520,6 @@ fn replay_rotated(state: &mut SignedState, record: &OpRec) -> Result<PublicKey, 
     }
 }
 
-/// An [`OpRec::operator`] record: a name and the key it holds, nothing else.
-/// The member, if it is one, must hold that key.
-fn replay_operator(state: &mut SignedState, record: &OpRec) -> Result<(), &'static str> {
-    let clean = record.counter == 0
-        && record.signature.is_empty()
-        && record.description.is_none()
-        && record.public.is_none()
-        && record.invitee.is_none()
-        && record.invitee_key.is_none()
-        && record.target.is_none()
-        && record.target_key.is_none()
-        && record.welcome.is_none()
-        && record.body.is_none()
-        && record.token.is_none()
-        && record.invite_id.is_none();
-    let (Ok(agent), Ok(key)) = (
-        AgentName::parse(&record.agent),
-        record.key.parse::<PublicKey>(),
-    ) else {
-        return Err("malformed operator record");
-    };
-    if !clean {
-        return Err("malformed operator record");
-    }
-    let name = agent.folded();
-    if state.pins.get(&name).is_some_and(|pinned| *pinned != key) {
-        return Err("operator record for a member under another key");
-    }
-    state.grant(&name, key);
-    Ok(())
-}
-
-/// An [`OpRec::operator_revoked`] record: it names a grant to take back.
-fn replay_operator_revoked(state: &mut SignedState, record: &OpRec) -> Result<(), &'static str> {
-    let name = record
-        .target
-        .as_deref()
-        .and_then(|t| AgentName::parse(t).ok())
-        .map(|t| t.folded())
-        .filter(|_| record.agent.is_empty() && record.key.is_empty() && record.counter == 0)
-        .ok_or("malformed operator record")?;
-    if !state.granted.contains_key(&name) {
-        return Err("revoke of a grant the room does not hold");
-    }
-    state.revoke(&name);
-    Ok(())
-}
-
 /// A [`OpRec::dropped`] record: it carries a member name and nothing else, and
 /// takes that member out.
 fn replay_dropped(state: &mut SignedState, record: &OpRec) -> Result<(), &'static str> {
@@ -613,10 +555,17 @@ fn apply(
     name: &str,
     op: &SignedOp,
     key: PublicKey,
+    operators: &[PublicKey],
 ) -> Result<(), &'static str> {
     let pinned = state.pins.get(name) == Some(&key);
     match op {
-        SignedOp::Create { .. } => Err("second create"),
+        SignedOp::Create { .. } | SignedOp::CreateSecure { .. } => Err("second create"),
+        SignedOp::Adopt => {
+            if !operators.contains(&key) {
+                return Err("adopt by a key that was never the operator");
+            }
+            state.adopt(name, key).map_err(|_| "adopt not allowed")
+        }
         SignedOp::Invite {
             invitee,
             invitee_key,
@@ -709,10 +658,6 @@ fn apply(
             let epoch = mls_commit_epoch(body);
             if !pinned || epoch != Some(state.epoch) || body.len() > MAX_BODY_BYTES {
                 return Err("commit out of chain");
-            }
-            if state.epoch == 0 {
-                // The room turns end-to-end encrypted: no operator authority.
-                state.strip_grants();
             }
             state.epoch += 1;
             Ok(())
@@ -817,6 +762,21 @@ struct RecordInput {
 /// assert!(verify_signed_record("den", b"not json").is_err());
 /// ```
 pub fn verify_signed_record(room: &str, json: &[u8]) -> Result<RecordSummary, &'static str> {
+    verify_signed_record_with(room, json, &[])
+}
+
+/// [`verify_signed_record`] for a daemon that has had operators: an `adopt`
+/// record verifies only when its key is one of `operators`, the keys that have
+/// ever been the operator.
+///
+/// # Errors
+///
+/// As [`verify_signed_record`].
+pub fn verify_signed_record_with(
+    room: &str,
+    json: &[u8],
+    operators: &[PublicKey],
+) -> Result<RecordSummary, &'static str> {
     let input: RecordInput = serde_json::from_slice(json).map_err(|_| "not a signed record")?;
     let rec = SignedRec {
         journal: input.journal,
@@ -827,7 +787,7 @@ pub fn verify_signed_record(room: &str, json: &[u8]) -> Result<RecordSummary, &'
         .iter()
         .map(|(f, b)| (f.as_str(), b.as_str()))
         .collect();
-    let replayed = replay(&room.to_ascii_lowercase(), &rec, &retained)?;
+    let replayed = replay(&room.to_ascii_lowercase(), &rec, &retained, operators)?;
     let state = replayed.state;
     let mut members: Vec<String> = state.pins.keys().cloned().collect();
     members.sort_unstable();

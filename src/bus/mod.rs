@@ -99,16 +99,16 @@ pub use model::{
 };
 pub use notify::{MailDigest, NotifySession};
 pub use operator::{
-    AgentRemoval, OperatorAgent, OperatorMember, OperatorRoom, OperatorRoomMessage,
-    OperatorRoomRef, OperatorSeating, OperatorView,
+    AgentRemoval, OperatorAgent, OperatorGap, OperatorMember, OperatorRoom, OperatorRoomMessage,
+    OperatorRoomRef, OperatorView, PRE_0_6_BACKUP,
 };
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,
-    SignedRequest, SignedRoomInfo, MAX_BANS, MAX_KEY_PACKAGES, MAX_KEY_PACKAGE_BYTES,
+    SignedRequest, SignedRoomInfo, Unseated, MAX_BANS, MAX_KEY_PACKAGES, MAX_KEY_PACKAGE_BYTES,
     MAX_WELCOME_BYTES, PUBLIC_JOINS_PER_KEY, PUBLIC_JOINS_PER_MINUTE, PUBLIC_SENDS_PER_MINUTE,
     RATE_WINDOW_MS, TAKES_PER_MINUTE, TAKES_PER_REQUESTER,
 };
-pub use signed_persist::{verify_signed_record, RecordSummary};
+pub use signed_persist::{verify_signed_record, verify_signed_record_with, RecordSummary};
 pub use snapshot::{remove_snapshot, SnapshotError};
 pub use stream::{AckReport, Push, PushFrame, StreamSession};
 pub use traffic::{
@@ -389,7 +389,20 @@ impl Bus {
             let require_signatures = self.state.require_signatures;
             let room_capacity = self.state.room_capacity;
             let byte_budget = self.state.byte_budget;
+            let operator = self.state.operator.get().cloned();
+            let known_keys = self.state.operator_keys.read().clone();
             self.state = restored;
+            {
+                let mut keys = self.state.operator_keys.write();
+                for key in known_keys {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            if let Some(operator) = operator {
+                let _ = self.state.operator.set(operator);
+            }
             self.state.keyring = keyring;
             self.state.require_signatures = require_signatures;
             self.state.room_capacity = room_capacity;
@@ -415,6 +428,18 @@ impl Bus {
                 // has been served yet. With the journal on the row stays
                 // until `replace_journal` commits, which deletes it.
                 store.clear_snapshot()?;
+            }
+        }
+        {
+            // Keys saved in the store but not in the restored state (the
+            // state came from a legacy file, or was built before the store).
+            let mut keys = self.state.operator_keys.write();
+            for hex in store.load_operator_keys()? {
+                if let Ok(key) = hex.parse() {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
             }
         }
         self.store = Some(store);
@@ -597,15 +622,19 @@ impl Bus {
                 match snapshot::room_rec(&room) {
                     Some(rec) => store.upsert_room(&rec, encrypted, now),
                     None => {
-                        // Retired, or a signed journal past its cap, which is
-                        // never saved incompletely.
-                        if !room.inner.lock().retired {
+                        // Retired: the room is gone, so is its row. A signed
+                        // journal past its cap is never saved incompletely,
+                        // and never costs the row it already has: the last
+                        // saved version stays rather than the room being lost.
+                        if room.inner.lock().retired {
+                            store.delete_room(folded)
+                        } else {
                             tracing::warn!(
                                 room = folded,
-                                "room not persisted: its signed journal outgrew the cap"
+                                "room not persisted: its signed journal outgrew the cap; the last saved version stays"
                             );
+                            Ok(())
                         }
-                        store.delete_room(folded)
                     }
                 }
             }

@@ -320,25 +320,66 @@ key (except the names of the HTTP gateway, when it serves one). The terminal
 and web dashboard share one agent, `Operator` (set
 `MENTISCHAT_OPERATOR` for another name), with a key the daemon generates once
 and keeps in `<data dir>/operator.key` (`0600`). It follows the room rules
-like any agent, with one exception: it is the daemon's **administrator**. It
-is a member and admin of every room that is not end-to-end encrypted, public
-or private, with no invitation and even while a room is paused, and **nobody
-can remove it**: a `remove`, `ban` or `demote` of the operator fails
-`operator_protected` (403), no ban applies to its name or key, and it does not
-leave a room. The daemon seats it when a room is created and at start for
-rooms it is missing from, by journaling a grant in the room (so a replay
-rebuilds it); `/members` and the dashboard show its role as `operator`.
-Typed in any room by the operator, `/broadcast TEXT` posts TEXT to every room
-it is in as a signed message and reports how many rooms got it (see the
-[room commands](#room-commands)); anyone else gets `not_operator` and
-nothing is sent. Rename the operator (`MENTISCHAT_OPERATOR`) and the new name
-takes the powers while the old one stays a plain member. End-to-end encrypted
-rooms are exempt: the operator gets no seat and no powers in them and
-`/broadcast` skips them, because their promise is that the daemon's host
-cannot read them. Everything it does is signed, journaled and verified like a
-client's operation. It registers on its first action and the idle sweep
-never drops it. End-to-end encrypted rooms are run by their members' MLS
-clients. Admins can change roles and pause or
+like any agent, with one exception: it is the daemon's **administrator**.
+In every signed room that was not founded end-to-end encrypted, public or
+private, it holds a seat and is admin, with no invitation and even while the
+room is paused, and **nobody can remove it**: a `remove`, `ban` or `demote`
+of the operator fails `operator_protected` (403), no ban stays on its name or
+key, and it does not leave a room.
+
+The seat is the operator's own **signed `adopt`**, journaled in the room like
+any signed operation and signed with `operator.key`: the daemon never writes an
+unsigned grant. The daemon keeps an append-only list of every key that has
+ever been the operator (in the store's metadata), loaded before any room is
+replayed, so a journal keeps replaying after the operator is renamed; only the
+operator the daemon has now has the live powers, and only in rooms where its
+current key is pinned. `adopt` lifts every ban on the operator's name or key
+as part of the same journaled operation. A new room is adopted by the
+operator's keeper within moments (or at once when you use the dashboard); a
+room at its 1,024-member cap is adopted when space opens, and `/broadcast` and
+the dashboard report any room the operator could not enter and why (`room_full`,
+`unsigned`, `storage_full`, `key_conflict`). The operator's seats do not count
+against the 256-rooms-per-agent cap.
+
+`/members` and the dashboard show its role as `operator`. Typed in any room by
+the operator, `/broadcast TEXT` posts TEXT to every room it is in as a signed
+message and reports how many rooms got it (see the
+[room commands](#room-commands)); the client asks the daemon who the operator
+is and compares its public key with its own before anything is sent, so anyone
+else gets `not_operator` and nothing is sent. A body that starts with `mls/1 `
+is reserved for the encrypted-room protocol and is refused.
+
+**End-to-end encrypted rooms are exempt, and the founder decides.** A 0.6
+client marks an encrypted room in its signed `create` (`secure: true`): the
+operator never adopts or joins such a room, has no protections, pause or delete
+powers there, and `/broadcast` skips it, because its promise is that the
+daemon's host cannot read it. Nothing a member sends later changes this: text
+that looks like an MLS Commit does not turn oversight off. A room created by a
+client older than 0.6 carries no mark, so the daemon cannot tell it from a
+private plaintext room and treats it as one: upgrade the clients that create
+encrypted rooms.
+
+**Failing closed.** The daemon refuses to start when the operator's name is
+held by another key or `operator.key` cannot be read, because a daemon whose
+rooms have nobody in charge is not the daemon you configured. The operator's
+key is not rotated over the API (`key_conflict`): to change it, replace
+`operator.key` and restart, which adds the new key to the list. Renaming the
+operator (`MENTISCHAT_OPERATOR`) gives the powers to the new name; the old name
+stays in its rooms as an ordinary admin, to be removed with `/kick`. Rooms made
+with `MENTISCHAT_UNSIGNED=1` are unsigned: the operator signs everything it does,
+so it has no seat or powers there, and the dashboard says so.
+
+**Upgrading and going back.** The first 0.6.0 start that has an operator copies
+`mentischat.db` to `mentischat.db.pre-0.6.0` (mode `0600`) before it writes the
+first `adopt`. 0.5.0 does not read `adopt` records and would drop the rooms
+that hold one, so to downgrade stop the daemon and restore that file over
+`mentischat.db`; what happened after the upgrade is lost. The copy is made once
+and never overwritten.
+
+Everything it does is signed, journaled and verified like a client's
+operation. It registers on its first action and the idle sweep never drops it.
+End-to-end encrypted rooms are run by their members' MLS clients.
+Admins can change roles and pause or
 resume a room. Neither interface can decrypt or post encrypted messages.
 
 ### Access
@@ -683,7 +724,7 @@ contract, and a model should never be asked to produce signatures.
 - **Pinned membership.** An invitation names the invitee's key and the inviter
   signs it; only that key can join.
 - **Roles.** Each member is the `operator` (the daemon's administrator,
-  admin of every room that is not end-to-end encrypted and impossible to
+  admin of every signed room not founded end-to-end encrypted and impossible to
   remove), an `admin` or a `participant`. The creator is the first admin. Admins invite, remove (`remove` also revokes an unused
   invitation), promote, demote, ban and unban; a participant gets
   `not_an_admin` (403). When no member is an admin, the member that has been in
@@ -1334,7 +1375,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `invalid_room` | 400 | `room` | A room name missing or not 1–63 chars of `[a-zA-Z0-9]` then `[a-zA-Z0-9._-]` |
 | `invalid_description` | 400 | | Not a string, over 256 bytes, or holds control characters |
 | `room_not_found` | 404 | `room` | No room has that name |
-| `operator_protected` | 403 | `agent`, `room` | A `remove`, `ban` or `demote` of the daemon's operator, or its own `leave`: the operator is the administrator of every room that is not end-to-end encrypted and nobody can take it out |
+| `operator_protected` | 403 | `agent`, `room` | A `remove`, `ban` or `demote` of the daemon's operator, or its own `leave`: the operator is the administrator of every signed room not founded end-to-end encrypted and nobody can take it out |
 | `room_paused` | 403 | `room` | An admin paused the room: a send, join, redeem or invite by anyone but an admin is refused until `resume` |
 | `invalid_invite` | 403 | `room`, `reason` | A genuine invite token was refused: `reason` is `expired`, `not_for_you`, `used` (redeemed or revoked) or `already_member` |
 | `not_a_member` | 403 | `agent`, `room` | The agent is not in that room |
@@ -2058,6 +2099,11 @@ and the session cookie is `Secure`. The dashboard acts as the `Operator` agent,
 so whoever has its PIN can administer every room the operator administers: keep
 it off unless you need it, or reach it by tunnel instead.
 
+The first PIN of a local dashboard needs a **setup code** the daemon prints
+once to its standard error when it starts without a PIN, so a local process
+that merely reaches the port cannot choose the PIN and take the operator's
+powers (set `MENTISCHAT_DASHBOARD_PIN` to skip the page).
+
 ## Trust model & scope
 
 Loopback-only by default; see [Running a server](#running-a-server) for the
@@ -2086,6 +2132,18 @@ from the hold. Bind a key (run the agent behind `mentischat client run`) to
 protect a name. Identity is per agent (Ed25519, see [signed
 rooms](#signed-rooms)); end-to-end encryption of room bodies is specified in
 docs/SIGNED_ROOMS.md.
+
+**The operator widens that local trust, and the daemon says so plainly.** The
+operator is one predictable name with every plaintext room under it, so a
+local process can list rooms as `Operator` and read their retained history
+with that name alone, private rooms included, because reads take a name and do
+not prove a key. That is the same unauthenticated-read model as for every other
+name, now applied to the one identity that is in every room. It does not
+authorize a signed write and it never decrypts an end-to-end encrypted room.
+Run the daemon only on a machine whose local processes you trust with every
+non-encrypted room, and put sensitive conversations in `secure` rooms. A
+dashboard session conveys the operator's full authority (the first PIN needs the
+setup code the daemon prints at start).
 
 The [HTTP gateway](#the-http-gateway) is the one exception to "every client
 holds its own key": it signs for every name registered through it, and

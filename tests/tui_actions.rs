@@ -96,35 +96,56 @@ async fn participants_can_chat_but_only_admins_can_pause_and_resume() {
     assert_eq!(log[4].text.as_deref(), Some("back"));
 }
 
-/// An encrypted room may be paused, but receives neither a plaintext post nor a notice.
+/// An encrypted room (marked by its founder's signed `create`) may be paused
+/// by its admin, but receives neither a plaintext post nor a notice.
 #[tokio::test]
 async fn encrypted_rooms_never_receive_plaintext_from_the_operator() {
     let (_dir, bus, admin) = setup().await;
     admin
         .act(
             &bus,
-            &room("lab"),
-            SignedOp::Send {
-                body: "mls/1 commit 0 abcd".into(),
+            &room("crypt"),
+            SignedOp::CreateSecure {
+                description: String::new(),
             },
         )
         .await
         .unwrap();
-    assert!(execute_room_action(&bus, &admin, message("plaintext"))
+    let crypt = |text: &str| RoomAction::SendMessage {
+        room: "crypt".into(),
+        text: text.into(),
+    };
+    assert!(execute_room_action(&bus, &admin, crypt("plaintext"))
         .await
         .unwrap_err()
         .contains("encrypted"));
-    execute_room_action(&bus, &admin, pause()).await.unwrap();
-    assert!(bus.operator_view().await.unwrap().rooms[0].paused);
-    execute_room_action(&bus, &admin, RoomAction::ResumeRoom { room: "lab".into() })
+    let pause = RoomAction::PauseRoom {
+        room: "crypt".into(),
+        reason: "  backup  ".into(),
+    };
+    execute_room_action(&bus, &admin, pause).await.unwrap();
+    assert!(bus
+        .operator_view()
         .await
-        .unwrap();
+        .unwrap()
+        .rooms
+        .iter()
+        .any(|r| r.room == "crypt" && r.paused));
+    execute_room_action(
+        &bus,
+        &admin,
+        RoomAction::ResumeRoom {
+            room: "crypt".into(),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        bus.operator_room_messages(&room("lab"), 10)
+        bus.operator_room_messages(&room("crypt"), 10)
             .await
             .unwrap()
             .len(),
-        1
+        0
     );
 }
 

@@ -120,6 +120,12 @@ pub struct DashboardConfig {
     /// Shared operator signing identity (so the TUI and web dashboard share
     /// one counter when both act as the operator).
     pub operator_handle: Option<Arc<Operator>>,
+    /// The code the first-time PIN setup asks for, while no PIN is set. `None`
+    /// makes the dashboard generate one and print it once, to the daemon's
+    /// standard error, so only whoever runs the daemon can set the first PIN
+    /// (and so take the operator's powers). A configured one is for tests and
+    /// for provisioning from a script.
+    pub setup_secret: Option<String>,
 }
 
 impl std::fmt::Debug for DashboardConfig {
@@ -157,6 +163,7 @@ impl DashboardConfig {
             config: None,
             url: None,
             operator_handle: None,
+            setup_secret: None,
         }
     }
 
@@ -275,6 +282,8 @@ pub struct Dashboard {
     logs: LogBuffer,
     config: Arc<RuntimeConfig>,
     url: Option<String>,
+    /// The code first-time setup asks for; `Some` only while no PIN is set.
+    setup_secret: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Dashboard {
@@ -316,9 +325,25 @@ impl Dashboard {
             cfg.attach_bus(bus.clone());
             cfg
         });
+        let setup_secret = if pin.source() == PinSource::Unset {
+            Some(config.setup_secret.clone().unwrap_or_else(|| {
+                let code = crate::invite::random_id()
+                    .map(|id| crate::signed::hex_encode(&id))
+                    .unwrap_or_default();
+                // Stderr, never the log buffer the dashboard serves: the
+                // code is for whoever runs the daemon.
+                eprintln!(
+                    "mentischat: dashboard first-time setup code: {code} (the dashboard asks for it when you set its PIN, because the PIN gives its holder the operator's powers over every room)"
+                );
+                code
+            }))
+        } else {
+            None
+        };
         Self {
             previews: AtomicBool::new(true),
             bus,
+            setup_secret: Mutex::new(setup_secret),
             pin: RwLock::new(pin),
             operator,
             sessions: Mutex::new(HashMap::new()),
@@ -743,11 +768,30 @@ async fn login(
 struct SetupForm {
     pin: String,
     confirm: String,
+    /// The first-time setup code the daemon printed.
+    #[serde(default)]
+    secret: String,
 }
 
 /// `POST /dashboard/setup`: set the first PIN (only while there is none) and
 /// log in with it.
 async fn setup(State(ctx): State<Ctx>, Form(form): Form<SetupForm>) -> Response {
+    // Only whoever runs the daemon has the code: a process that merely
+    // reaches the port cannot choose the PIN and take the operator's powers.
+    let admitted = ctx
+        .setup_secret
+        .lock()
+        .as_deref()
+        .is_some_and(|code| pin::same_bytes(code.as_bytes(), form.secret.trim().as_bytes()));
+    if !admitted {
+        let unset = ctx.pin.read().source() == PinSource::Unset;
+        return Redirect::to(if unset {
+            "/dashboard/setup?error=secret"
+        } else {
+            "/dashboard/login"
+        })
+        .into_response();
+    }
     if form.pin != form.confirm {
         return Redirect::to("/dashboard/setup?error=mismatch").into_response();
     }
@@ -765,6 +809,7 @@ async fn setup(State(ctx): State<Ctx>, Form(form): Form<SetupForm>) -> Response 
     };
     match set {
         Ok(()) => {
+            *ctx.setup_secret.lock() = None;
             tracing::info!("dashboard PIN set");
             session_response(&ctx, DASHBOARD_PATH)
         }
@@ -829,7 +874,7 @@ fn error(e: &MailboxError) -> Response {
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 16] = [
+pub const ERROR_CODES: [&str; 17] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -845,6 +890,7 @@ pub const ERROR_CODES: [&str; 16] = [
     "gateway_not_configured",
     "gateway_shutting_down",
     "secure_room",
+    "unsigned_room",
     "operator_unavailable",
 ];
 
@@ -1387,6 +1433,13 @@ async fn api_room_action(
         }
         Err(e) => return error(&e),
     };
+    if matches!(ctx.bus.room_signed(&room), Ok(Some(false))) {
+        return refuse(
+            StatusCode::CONFLICT,
+            "unsigned_room",
+            "this room was made without signatures: the operator signs everything it does, so it has no seat or powers here",
+        );
+    }
     if encrypted
         && !matches!(
             action.as_str(),

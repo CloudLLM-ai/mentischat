@@ -20,7 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::bus::{Bus, KeyProof, Registration, SignedOutcome, SignedRequest};
+use crate::bus::{Bus, KeyProof, Registration, SignedOutcome, SignedRequest, Unseated};
 use crate::errors::MailboxError;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::names::{AgentName, Provider, RoomName};
@@ -33,6 +33,9 @@ use crate::signed::{
 pub const DEFAULT_OPERATOR: &str = "Operator";
 /// The provider the operator registers with: the stored form of "MentisChat".
 pub const OPERATOR_PROVIDER: &str = "mentischat";
+/// How long the operator's keeper waits for a wake-up before it looks for
+/// rooms that need an `adopt` anyway (space that opened in a full room).
+pub const KEEPER_PERIOD: Duration = Duration::from_secs(30);
 /// The seed file under the data directory.
 pub const OPERATOR_KEY_FILE: &str = "operator.key";
 
@@ -133,13 +136,73 @@ impl Operator {
     async fn ensure(&self, bus: &Bus, counter: &mut u64) -> Result<(), MailboxError> {
         let renewed = self.ensure_registered(bus, counter).await?;
         // The bus learns who its operator is the first time the operator is
-        // confirmed on the roster under its key, and seats it in every room
-        // then; a registration that was redone took it out of its rooms, so
-        // that seats it again.
-        if bus.set_operator(&self.name, self.keys.public()) || renewed {
-            bus.seat_operator();
+        // confirmed on the roster under its key, and the operator then
+        // signs its own `adopt` for every room that needs one; a
+        // registration that was redone took it out of its rooms, so that
+        // adopts again. The operator is never seated by the daemon itself.
+        // A name held by another key (or an operator the bus already has
+        // under another key) fails here and leaves nobody with its powers.
+        match bus.set_operator(&self.name, self.keys.public()) {
+            Ok(first) => {
+                if first || renewed {
+                    self.adopt_all(bus, counter).await;
+                }
+            }
+            // The bus already has another operator: this is an ordinary agent
+            // (a second identity in an embedding or a test). The daemon itself
+            // checks that its own operator won (see `Bus::is_operator`).
+            Err(_) if !bus.is_operator(&self.name) => {}
+            Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    /// Sign and apply the operator's `adopt` for every room that needs it and
+    /// can take it now. A room that refuses is left for the next round (it is
+    /// reported by [`Bus::operator_coverage`]). Returns how many were seated.
+    async fn adopt_all(&self, bus: &Bus, counter: &mut u64) -> usize {
+        let mut seated = 0;
+        for name in bus.operator_pending() {
+            let Ok(room) = RoomName::parse(&name) else {
+                continue;
+            };
+            match self.submit(bus, &room, SignedOp::Adopt, counter).await {
+                Ok(_) => seated += 1,
+                Err(e) => tracing::debug!(room = %name, error = %e, "operator adopt refused"),
+            }
+        }
+        seated
+    }
+
+    /// Seat the operator in every room that needs it and can take it now:
+    /// one signed `adopt` per room, signed by the operator's own key. The
+    /// keeper ([`spawn_keeper`](Self::spawn_keeper)) does this as rooms appear;
+    /// call it to do it at once. Returns how many rooms it seated.
+    ///
+    /// # Errors
+    ///
+    /// As [`present`](Self::present).
+    pub async fn adopt_pending(&self, bus: &Bus) -> Result<usize, MailboxError> {
+        let mut counter = self.last_counter.lock().await;
+        self.ensure(bus, &mut counter).await?;
+        Ok(self.adopt_all(bus, &mut counter).await)
+    }
+
+    /// Start the task that keeps the operator seated: it adopts every room
+    /// that needs it, then waits for a new room (or for space to open in a
+    /// full one) and, at the latest, [`KEEPER_PERIOD`], and does it again.
+    /// Dropping the returned handle does not stop it; abort it to.
+    pub fn spawn_keeper(
+        self: &std::sync::Arc<Self>,
+        bus: std::sync::Arc<Bus>,
+    ) -> tokio::task::JoinHandle<()> {
+        let operator = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = operator.adopt_pending(&bus).await;
+                let _ = tokio::time::timeout(KEEPER_PERIOD, bus.operator_wake()).await;
+            }
+        })
     }
 
     /// [`ensure`](Self::ensure)'s registration half. True when the operator
@@ -223,6 +286,30 @@ impl Operator {
     ) -> Result<SignedOutcome, MailboxError> {
         let mut counter = self.last_counter.lock().await;
         self.ensure(bus, &mut counter).await?;
+        if !matches!(op, SignedOp::Adopt) {
+            self.adopt_if_needed(bus, room, &mut counter).await;
+        }
+        self.submit(bus, room, op, &mut counter).await
+    }
+
+    /// A room made since the operator last looked: take its seat first, so an
+    /// action in it works at once. A no-op for an agent that is not the
+    /// daemon's operator, and for a room that does not need it.
+    async fn adopt_if_needed(&self, bus: &Bus, room: &RoomName, counter: &mut u64) {
+        if bus.is_operator(&self.name) && bus.operator_needs_adopt(room) {
+            let _ = self.submit(bus, room, SignedOp::Adopt, counter).await;
+        }
+    }
+
+    /// Sign `op` for `room` with a fresh counter and apply it, retrying once
+    /// with a higher counter if the room has seen a higher one.
+    async fn submit(
+        &self,
+        bus: &Bus,
+        room: &RoomName,
+        op: SignedOp,
+        counter: &mut u64,
+    ) -> Result<SignedOutcome, MailboxError> {
         for attempt in 0..2 {
             *counter = micros_now().max(*counter + 1);
             let request = SignedRequest {
@@ -299,6 +386,7 @@ impl Operator {
     ) -> Result<SignedInvite, MailboxError> {
         let mut counter = self.last_counter.lock().await;
         self.ensure(bus, &mut counter).await?;
+        self.adopt_if_needed(bus, room, &mut counter).await;
         let info = match bus.signed_room_info(&self.name, room).await {
             Ok(info) => info,
             // `signed_room_info` hides private rooms from non-members behind
@@ -352,14 +440,23 @@ impl Operator {
         bus: &Bus,
         text: &str,
     ) -> Result<crate::broadcast::Report, MailboxError> {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || crate::broadcast::is_reserved(text) {
             return Err(MailboxError::InvalidBody);
         }
-        self.present(bus).await?;
+        // Seat the operator wherever a room has space for it now, so a room
+        // that was full when it was created is not left out for good.
+        self.adopt_pending(bus).await?;
         let mut report = crate::broadcast::Report::default();
         for entry in bus.operator_rooms(&self.name) {
             if entry.encrypted {
                 report.skipped_secure.push(entry.room);
+                continue;
+            }
+            if !entry.signed {
+                report.unseated.push(crate::broadcast::Failure {
+                    room: entry.room,
+                    code: Unseated::Unsigned.code().into(),
+                });
                 continue;
             }
             let Ok(room) = RoomName::parse(&entry.room) else {
@@ -377,6 +474,17 @@ impl Operator {
                 }),
             }
         }
+        for gap in bus.operator_coverage() {
+            match gap.reason {
+                Unseated::Secure => report.skipped_secure.push(gap.room),
+                reason => report.unseated.push(crate::broadcast::Failure {
+                    room: gap.room,
+                    code: reason.code().into(),
+                }),
+            }
+        }
+        report.skipped_secure.sort_unstable();
+        report.skipped_secure.dedup();
         Ok(report)
     }
 

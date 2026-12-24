@@ -46,6 +46,24 @@ pub fn parse(input: &str) -> Option<&str> {
         .then(|| rest[verb_len..].trim())
 }
 
+/// Whether `text` is one of the control bodies the encrypted-room protocol
+/// reserves (`mls/1 ...`): a broadcast refuses it with `invalid_body` before
+/// anything is sent, because a daemon-side message in that form could be taken
+/// for a protocol message by a client.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::broadcast::is_reserved;
+///
+/// assert!(is_reserved("mls/1 commit 0 aa"));
+/// assert!(is_reserved("  mls/1 welcome"));
+/// assert!(!is_reserved("maintenance at noon"));
+/// ```
+pub fn is_reserved(text: &str) -> bool {
+    text.trim_start().starts_with("mls/1 ")
+}
+
 /// A room a broadcast could not reach, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failure {
@@ -65,6 +83,10 @@ pub struct Report {
     pub skipped_secure: Vec<String>,
     /// The rooms that refused it.
     pub failed: Vec<Failure>,
+    /// The rooms the operator has no seat in and that are not end-to-end
+    /// encrypted, with the reason (`room_full`, `unsigned`, `storage_full`,
+    /// `key_conflict`, `not_seated`). Each got nothing.
+    pub unseated: Vec<Failure>,
 }
 
 impl Report {
@@ -80,6 +102,7 @@ impl Report {
     ///     sent: vec!["a".into(), "b".into()],
     ///     skipped_secure: vec!["vault".into()],
     ///     failed: vec![],
+    ///     unseated: vec![],
     /// };
     /// assert_eq!(
     ///     report.summary(),
@@ -111,6 +134,14 @@ impl Report {
                 .map(|f| format!("#{} ({})", f.room, f.code))
                 .collect();
             line.push_str(&format!("; failed: {}", names.join(", ")));
+        }
+        if !self.unseated.is_empty() {
+            let names: Vec<String> = self
+                .unseated
+                .iter()
+                .map(|f| format!("#{} ({})", f.room, f.code))
+                .collect();
+            line.push_str(&format!("; not reached: {}", names.join(", ")));
         }
         line
     }

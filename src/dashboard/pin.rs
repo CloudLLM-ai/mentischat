@@ -76,6 +76,10 @@ fn hash(salt: &[u8; 16], pin: &str) -> [u8; 32] {
 }
 
 /// Equal in time independent of where they differ.
+pub(super) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    same(a, b)
+}
+
 fn same(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {

@@ -525,11 +525,15 @@ impl State {
                 rooms: self.rooms.len() as i64,
             });
         }
-        if agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT {
+        if self.at_room_cap(&agent.inner.lock()) {
             return Err(MailErr::TooManyRooms {
                 agent: agent.name.to_string(),
                 rooms: MAX_ROOMS_PER_AGENT as i64,
             });
+        }
+        let mut signed = signed;
+        if let Some(signed) = signed.as_mut() {
+            signed.operator = self.operator.get().cloned();
         }
         let state = RoomState {
             signed,
@@ -570,9 +574,6 @@ impl State {
             self.public_names.write().insert(key);
         }
         self.remember_room(agent, &made);
-        // The operator is in every room that is not end-to-end encrypted,
-        // from the moment the room exists.
-        self.seat_operator(&made);
         let info = made.inner.lock().info(&made);
         Ok(info)
     }
@@ -606,7 +607,7 @@ impl State {
                         members: st.members.len() as i64,
                     });
                 }
-                if agent_st.rooms.len() >= MAX_ROOMS_PER_AGENT {
+                if self.at_room_cap(&agent_st) {
                     return Err(MailErr::TooManyRooms {
                         agent: agent.name.to_string(),
                         rooms: MAX_ROOMS_PER_AGENT as i64,

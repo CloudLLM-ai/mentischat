@@ -311,22 +311,23 @@ fn not_operator() -> ClientError {
     }
 }
 
-/// Whether `info`, a room's `/members` answer, lists `agent` as the operator.
-fn is_operator_in(info: &Value, agent: &str) -> bool {
-    info["members"].as_array().into_iter().flatten().any(|m| {
-        m["role"] == "operator"
-            && m["agent"]
-                .as_str()
-                .is_some_and(|a| a.eq_ignore_ascii_case(agent))
-    })
-}
-
-/// `/broadcast`: refuse unless this agent is the operator in `room` (nothing
-/// is sent), then post `text` to every signed room it is in that is not
-/// end-to-end encrypted. A room whose group this client holds, or whose
-/// epoch is above 0, is skipped and listed.
-async fn broadcast(client: &mut Client, room: &str, text: &str) -> Result<Value, ClientError> {
-    if !is_operator_in(&client.room(room).await?, client.agent()) {
+/// `/broadcast`: refuse unless the daemon says this agent is the operator and
+/// holds the very key this client signs with (nothing is sent otherwise),
+/// then post `text` to every signed room it is in that was not founded
+/// end-to-end encrypted. The check is the daemon's `whois` for this name
+/// against the local key, so it does not depend on which room the command was
+/// typed in or on this agent's role there.
+async fn broadcast(client: &mut Client, _room: &str, text: &str) -> Result<Value, ClientError> {
+    if crate::broadcast::is_reserved(text) {
+        return Err(ClientError::Daemon {
+            status: 400,
+            code: "invalid_body".into(),
+            body: json!({ "error": "invalid_body" }),
+        });
+    }
+    let who = client.whois(client.agent()).await?;
+    let local = client.public_key().to_hex();
+    if who["operator"] != true || who["publicKey"].as_str() != Some(local.as_str()) {
         return Err(not_operator());
     }
     let mut report = crate::broadcast::Report::default();
@@ -358,13 +359,24 @@ async fn broadcast(client: &mut Client, room: &str, text: &str) -> Result<Value,
         }
     }
     for name in rooms {
-        let encrypted = client.is_secure(&name)
-            || client
-                .room(&name)
-                .await
-                .map(|i| i["epoch"].as_u64().unwrap_or(0) > 0)
-                .unwrap_or(true);
-        if encrypted {
+        // Whether the room is encrypted is the founder's signed word, from the
+        // room's own record. A failed lookup is reported as itself, never
+        // taken for "encrypted".
+        let secure = if client.is_secure(&name) {
+            true
+        } else {
+            match client.room(&name).await {
+                Ok(info) => info["secure"] == true,
+                Err(e) => {
+                    report.failed.push(crate::broadcast::Failure {
+                        room: name,
+                        code: e.daemon_code().unwrap_or("error").to_string(),
+                    });
+                    continue;
+                }
+            }
+        };
+        if secure {
             report.skipped_secure.push(name);
             continue;
         }

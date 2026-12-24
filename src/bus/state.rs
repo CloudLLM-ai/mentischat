@@ -579,6 +579,13 @@ pub(super) struct State {
     /// the administrator of every room that is not end-to-end encrypted.
     /// Set after a restore, never replayed.
     pub operator: std::sync::OnceLock<super::signed::OperatorId>,
+    /// Every key that has ever been the daemon's operator, oldest first,
+    /// append-only. Loaded before any room is replayed, so the signed `adopt`
+    /// of a past operator still replays; saved in the store's metadata.
+    pub operator_keys: RwLock<Vec<crate::signed::PublicKey>>,
+    /// Woken when a room may need the operator's `adopt` (a room was created,
+    /// or space opened in one that was full).
+    pub operator_wake: tokio::sync::Notify,
     /// Whether [`prune_oldest_read`](Self::prune_oldest_read) records what it
     /// deletes in `pruned` (set when the mail journal is on).
     pub track_pruned: AtomicBool,
@@ -615,6 +622,8 @@ impl State {
             require_signatures: false,
             residents: RwLock::default(),
             operator: std::sync::OnceLock::new(),
+            operator_keys: RwLock::default(),
+            operator_wake: tokio::sync::Notify::new(),
             track_pruned: AtomicBool::new(false),
             pruned: Mutex::default(),
         }

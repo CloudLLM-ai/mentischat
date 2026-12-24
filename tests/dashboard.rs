@@ -21,6 +21,9 @@ use tower::ServiceExt;
 const HOST: &str = "127.0.0.1:9480";
 const ORIGIN: &str = "http://127.0.0.1:9480";
 
+/// The first-time setup code the tests' dashboards ask for.
+const SETUP_CODE: &str = "test-setup-code";
+
 fn app_with(pin: Option<&str>) -> (tempfile::TempDir, Arc<Bus>, Router) {
     let dir = tempfile::tempdir().unwrap();
     let bus = Arc::new(
@@ -40,6 +43,7 @@ fn router_over(bus: &Arc<Bus>, dir: &std::path::Path, pin: Option<&str>) -> Rout
         dir: Some(dir.join("dash")),
         operator: None,
         secure_cookies: false,
+        setup_secret: Some(SETUP_CODE.to_string()),
         ..Default::default()
     };
     mentischat::build_router_with(bus.clone(), config)
@@ -528,6 +532,10 @@ async fn the_overview_and_activity_show_the_mailbox() {
 }
 
 fn setup_form(pin: &str, confirm: &str) -> http::Request<axum::body::Body> {
+    setup_form_with(pin, confirm, SETUP_CODE)
+}
+
+fn setup_form_with(pin: &str, confirm: &str, secret: &str) -> http::Request<axum::body::Body> {
     http::Request::builder()
         .method("POST")
         .uri("/dashboard/setup")
@@ -535,7 +543,7 @@ fn setup_form(pin: &str, confirm: &str) -> http::Request<axum::body::Body> {
         .header("origin", ORIGIN)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(axum::body::Body::from(format!(
-            "pin={pin}&confirm={confirm}"
+            "pin={pin}&confirm={confirm}&secret={secret}"
         )))
         .unwrap()
 }
@@ -565,6 +573,16 @@ async fn the_first_visit_sets_the_pin() {
     let r = send(&app, login_form("anything")).await;
     assert_eq!(r.location(), "/dashboard/setup", "no PIN, no login");
 
+    // Reaching the port is not enough: the first PIN needs the code the
+    // daemon printed for whoever runs it (the PIN carries the operator's
+    // powers over every room).
+    let r = send(&app, setup_form_with("hunter22", "hunter22", "guess")).await;
+    assert_eq!(r.location(), "/dashboard/setup?error=secret");
+    assert!(r.cookie().is_none());
+    let r = send(&app, setup_form_with("hunter22", "hunter22", "")).await;
+    assert_eq!(r.location(), "/dashboard/setup?error=secret");
+    let r = send(&app, get("/dashboard", None)).await;
+    assert_eq!(r.location(), "/dashboard/setup", "still no PIN");
     let r = send(&app, setup_form("hunter22", "hunter23")).await;
     assert_eq!(r.location(), "/dashboard/setup?error=mismatch");
     let r = send(&app, setup_form("12345", "12345")).await;
@@ -948,16 +966,17 @@ async fn the_operator_obeys_the_room_rules() {
     let r = act(&app, &cookie, "/rooms", json!({ "room": "lobby" })).await;
     assert_eq!(r.status, 409, "{}", r.body);
 
-    // Vega makes the lobby end-to-end encrypted with a Commit.
+    // Vega founds an end-to-end encrypted room: its signed `create` says so.
     let vega = Keypair::from_seed([1; 32]);
-    let body = "mls/1 commit 0 abcd";
-    let commit = SignedOp::Send { body: body.into() };
+    let create = SignedOp::CreateSecure {
+        description: String::new(),
+    };
     bus.signed_op(SignedRequest {
         agent: common::name("Vega"),
-        room: common::room("lobby"),
+        room: common::room("crypt"),
         counter: 50,
-        signature: vega.sign(&commit.payload("lobby", "Vega", 50)),
-        op: commit,
+        signature: vega.sign(&create.payload("crypt", "Vega", 50)),
+        op: create,
     })
     .await
     .unwrap();
@@ -965,19 +984,19 @@ async fn the_operator_obeys_the_room_rules() {
         ("send", json!({ "text": "hi" })),
         ("invite", json!({ "agent": "Orion" })),
     ] {
-        let r = act(&app, &cookie, &format!("/rooms/lobby/{action}"), body).await;
+        let r = act(&app, &cookie, &format!("/rooms/crypt/{action}"), body).await;
         assert_eq!(
             (r.status, r.json()["error"].clone()),
             (409, json!("secure_room")),
             "{action}"
         );
     }
-    // The first Commit took the operator's seat back: end-to-end encrypted
-    // rooms are exempt, so there is nothing to leave.
-    let r = act(&app, &cookie, "/rooms/lobby/leave", json!({})).await;
+    // Encrypted rooms are exempt: the operator never took a seat, so there is
+    // nothing to leave.
+    let r = act(&app, &cookie, "/rooms/crypt/leave", json!({})).await;
     assert_eq!(
         (r.status, r.json()["error"].clone()),
-        (403, json!("not_a_member")),
+        (404, json!("room_not_found")),
         "{}",
         r.body
     );

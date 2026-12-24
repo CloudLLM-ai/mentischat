@@ -107,6 +107,10 @@ pub(super) struct Snapshot {
     /// snapshot from before rooms.
     #[serde(default)]
     pub(super) rooms: Vec<RoomRec>,
+    /// Every key that has ever been the daemon's operator, hex, oldest first.
+    /// Read before the rooms are replayed.
+    #[serde(default)]
+    pub(super) operator_keys: Vec<String>,
 }
 
 impl Snapshot {
@@ -307,6 +311,12 @@ pub(super) fn capture(state: &State) -> Snapshot {
             .iter()
             .filter_map(|room| room_rec(room))
             .collect(),
+        operator_keys: state
+            .operator_keys
+            .read()
+            .iter()
+            .map(|k| k.to_hex())
+            .collect(),
     }
 }
 
@@ -397,6 +407,12 @@ pub(super) fn rebuild(snapshot: Snapshot) -> State {
     let state = State::new();
     let mut restore = Restore::default();
     state.sent_by_gone.store(snapshot.messages_sent, Relaxed);
+    // Before any room is replayed: a past operator's `adopt` must verify.
+    *state.operator_keys.write() = snapshot
+        .operator_keys
+        .iter()
+        .filter_map(|k| k.parse().ok())
+        .collect();
     restore.skipped += restore_agents(&state, snapshot.agents);
     restore_holds(&state, snapshot.holds);
     let mut messages = snapshot.messages;
@@ -755,7 +771,8 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
                 .iter()
                 .map(|m| (m.from.as_str(), m.body.as_str()))
                 .collect();
-            match replay(&key, saved, &retained) {
+            let operators = state.operator_keys.read().clone();
+            match replay(&key, saved, &retained, &operators) {
                 Ok(replayed) => Some(replayed),
                 Err(why) => {
                     tracing::warn!(room = %rec.name, why, "a signed room failed verification and was dropped");
@@ -926,9 +943,16 @@ fn restore_members(
             continue;
         };
         let key = Key::fold(&agent.name).as_str().to_string();
+        // The operator's seats come from its own signed `adopt`, not from a
+        // request of its own, so they do not count against the agent cap.
+        let operator = agent
+            .inner
+            .lock()
+            .key
+            .is_some_and(|k| state.operator_keys.read().contains(&k));
         if st.members.contains_key(&key)
             || st.members.len() >= MAX_ROOM_MEMBERS
-            || agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT
+            || (!operator && agent.inner.lock().rooms.len() >= MAX_ROOMS_PER_AGENT)
         {
             *skipped += 1;
             continue;

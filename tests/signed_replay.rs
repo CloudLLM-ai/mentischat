@@ -49,8 +49,13 @@ impl Actor {
                 record["invitee"] = json!(invitee);
                 record["invitee_key"] = json!(invitee_key.to_hex());
             }
+            SignedOp::CreateSecure { description } => {
+                record["description"] = json!(description);
+                record["secure"] = json!(true);
+            }
             SignedOp::Join
             | SignedOp::Leave
+            | SignedOp::Adopt
             | SignedOp::Pause
             | SignedOp::Resume
             | SignedOp::DeleteRoom => {}
@@ -508,8 +513,13 @@ fn dyn_rec(who: &str, keys: &Keypair, counter: u64, op: &SignedOp) -> Value {
             record["invitee"] = json!(invitee);
             record["invitee_key"] = json!(invitee_key.to_hex());
         }
+        SignedOp::CreateSecure { description } => {
+            record["description"] = json!(description);
+            record["secure"] = json!(true);
+        }
         SignedOp::Join
         | SignedOp::Leave
+        | SignedOp::Adopt
         | SignedOp::Pause
         | SignedOp::Resume
         | SignedOp::DeleteRoom => {}

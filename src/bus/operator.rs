@@ -11,10 +11,14 @@ use serde::Serialize;
 
 use super::clock::rfc3339_ms;
 use super::log::Msg;
-use super::signed::{Ban, OperatorId, Role, Seating};
+use super::signed::{Ban, OperatorId, Role};
 use super::state::Key;
 use super::{roster_row, Bus, MailErr, Stats, MAX_OVERVIEW_AGENTS};
 use crate::signed::Envelope;
+
+/// The copy of the database made before the first 0.6 write: restore it to
+/// go back to 0.5, which does not read the operator's signed `adopt` records.
+pub const PRE_0_6_BACKUP: &str = "mentischat.db.pre-0.6.0";
 
 /// One agent as the operator sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,19 +136,9 @@ pub struct OperatorView {
     pub read: i64,
     /// Whether every write must be signed.
     pub signatures_required: bool,
-}
-
-/// What [`Bus::seat_operator`] did across the rooms.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OperatorSeating {
-    /// Rooms that exist.
-    pub rooms: usize,
-    /// Rooms the operator was seated in, or made admin of, just now.
-    pub changed: usize,
-    /// End-to-end encrypted rooms, where the operator has no automatic place.
-    pub secure: usize,
-    /// Rooms at their member cap, which the operator could not be added to.
-    pub full: usize,
+    /// The rooms the operator is not in and why (full, unsigned, a journal at
+    /// its cap, ...), encrypted ones left out: what `/broadcast` cannot reach.
+    pub unseated: Vec<OperatorGap>,
 }
 
 /// A room the operator is in, as [`Bus::operator_rooms`] lists it.
@@ -152,24 +146,46 @@ pub struct OperatorSeating {
 pub struct OperatorRoomRef {
     /// The room's name.
     pub room: String,
-    /// It is end-to-end encrypted: the operator cannot post to it for the
-    /// daemon, because that would need the members' group keys.
+    /// It was founded end-to-end encrypted: the operator never posts to it
+    /// for the daemon, because that would need the members' group keys.
     pub encrypted: bool,
+    /// It is a signed room. An unsigned room cannot take the operator's
+    /// signed messages and gives it no protected seat.
+    pub signed: bool,
+}
+
+/// A room the operator is not in, and why, as [`Bus::operator_coverage`]
+/// lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorGap {
+    /// The room's name.
+    pub room: String,
+    /// Why the operator has no seat there.
+    pub reason: super::signed::Unseated,
 }
 
 impl Bus {
     /// Tell the bus who its operator is: the daemon's own agent, `name`,
-    /// whose bound key is `key`. From then on the room rules treat it as the
-    /// administrator of every room that is not end-to-end encrypted: it
-    /// cannot be removed, banned or demoted (`operator_protected`), no ban
-    /// applies to its name or key, and it may join any such room without an
-    /// invitation. It is not yet *in* those rooms: call
-    /// [`seat_operator`](Self::seat_operator) once the agent is on the roster,
-    /// which the dashboard's operator does by itself.
+    /// whose bound key is `key`. From then on the room rules treat that pair
+    /// as the administrator of every signed room that is not end-to-end
+    /// encrypted, once it is seated there by its own signed `adopt`: it cannot
+    /// be removed, banned or demoted (`operator_protected`).
     ///
-    /// Set once per bus, after the saved state is restored; a replay never
-    /// knows the operator, so a journal replays the same whoever it is now.
-    /// Returns false when an operator was already set (the first one stays).
+    /// The key is added to the append-only list of every key that has ever
+    /// been the operator, saved in the store before it is used, so a room's
+    /// journal keeps replaying after the operator changes. The first time a
+    /// store gains that list (the first 0.6 start on a 0.5 database) the
+    /// database is copied to `mentischat.db.pre-0.6.0` next to it, mode
+    /// `0600`, before anything new is written.
+    ///
+    /// Returns whether the operator was newly set; calling again with the same
+    /// pair returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// `key_conflict` when an operator is already set and is not this name and
+    /// key (an operator is set once per run); `storage_unavailable` when the
+    /// key list or the backup cannot be written.
     ///
     /// # Examples
     ///
@@ -182,21 +198,68 @@ impl Bus {
     /// let bus = Bus::new(&dir).unwrap();
     /// let key = Keypair::from_seed([7; 32]).public();
     /// let name = AgentName::parse("Operator").unwrap();
-    /// assert!(bus.set_operator(&name, key));
-    /// assert!(!bus.set_operator(&name, key), "the first operator stays");
+    /// assert!(bus.set_operator(&name, key).unwrap());
+    /// assert!(!bus.set_operator(&name, key).unwrap(), "the same pair is a no-op");
+    /// let other = Keypair::from_seed([8; 32]).public();
+    /// assert!(bus.set_operator(&name, other).is_err());
     /// ```
     pub fn set_operator(
         &self,
         name: &crate::names::AgentName,
         key: crate::signed::PublicKey,
-    ) -> bool {
-        self.state
-            .operator
-            .set(OperatorId {
-                name: name.folded(),
-                key,
-            })
-            .is_ok()
+    ) -> Result<bool, MailErr> {
+        let id = OperatorId {
+            name: name.folded(),
+            key,
+        };
+        if let Some(current) = self.state.operator.get() {
+            return if *current == id {
+                Ok(false)
+            } else {
+                Err(MailErr::KeyConflict {
+                    agent: name.to_string(),
+                })
+            };
+        }
+        self.record_operator_key(key)?;
+        let set = self.state.operator.set(id.clone()).is_ok();
+        if set {
+            // The rooms that exist know who the live operator is; a room
+            // created from here on is told as it is made.
+            for (_, room) in self.state.rooms.entries() {
+                if let Some(signed) = room.inner.lock().signed.as_mut() {
+                    signed.operator = Some(id.clone());
+                }
+            }
+            self.state.wake_operator();
+        }
+        Ok(set)
+    }
+
+    /// Add `key` to the saved list of operator keys (and to the live one),
+    /// after the one-time backup. Durable before it returns.
+    fn record_operator_key(&self, key: crate::signed::PublicKey) -> Result<(), MailErr> {
+        let fault = || MailErr::StorageUnavailable {
+            fault: super::StoreFault::Write,
+        };
+        let mut keys = self.state.operator_keys.write();
+        if keys.contains(&key) {
+            return Ok(());
+        }
+        if let Some(store) = &self.store {
+            if keys.is_empty() && store.load_operator_keys().map_err(|_| fault())?.is_empty() {
+                if let Some(path) = store.path() {
+                    store
+                        .backup_to(&path.with_file_name(PRE_0_6_BACKUP))
+                        .map_err(|_| fault())?;
+                }
+            }
+            let mut saved: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
+            saved.push(key.to_hex());
+            store.save_operator_keys(&saved).map_err(|_| fault())?;
+        }
+        keys.push(key);
+        Ok(())
     }
 
     /// Whether `name` is the operator this bus was told about.
@@ -207,34 +270,63 @@ impl Bus {
             .is_some_and(|op| op.name == name.folded())
     }
 
-    /// Bring every room in line with the operator: seat it in each room that
-    /// is not end-to-end encrypted (a member, admin by grant, journaled in
-    /// signed rooms), take back authority granted to any other name or key
-    /// (the operator was renamed), and lift bans that name it. Idempotent;
-    /// the daemon runs it at start, and a new room does the same for itself
-    /// when it is created. A no-op until [`set_operator`](Self::set_operator)
-    /// and while the operator's name is not on the roster under its key.
-    pub fn seat_operator(&self) -> OperatorSeating {
-        let state = &self.state;
-        let mut report = OperatorSeating::default();
-        for (key, room) in state.rooms.entries() {
-            let (changed, seating) = state.adopt_operator_in(&room);
-            report.rooms += 1;
-            match seating {
-                Seating::Secure => report.secure += 1,
-                Seating::Full => report.full += 1,
-                _ => {}
-            }
-            if changed {
-                report.changed += 1;
-                self.persist_room_by_key(&key);
-            }
-        }
-        report
+    /// The rooms that need the operator's `adopt` and can take it now: signed,
+    /// not end-to-end encrypted, without the operator seated as admin, with
+    /// space and journal room for it. Sorted by name. The operator's keeper
+    /// signs one `adopt` for each.
+    pub fn operator_pending(&self) -> Vec<String> {
+        self.operator_gaps()
+            .into_iter()
+            .filter(|g| g.reason == super::signed::Unseated::Pending)
+            .map(|g| g.room)
+            .collect()
+    }
+
+    /// Whether the operator still has to adopt `room`, and could now. O(1):
+    /// what an action in one room checks before it acts.
+    pub fn operator_needs_adopt(&self, room: &crate::names::RoomName) -> bool {
+        self.state
+            .rooms
+            .get(room.folded().as_str())
+            .is_some_and(|r| self.state.operator_gap(&r) == Some(super::signed::Unseated::Pending))
+    }
+
+    /// Every room the operator is not in and why, sorted by name: the data
+    /// behind `/broadcast`'s report and the dashboard's "unseated" line.
+    pub fn operator_coverage(&self) -> Vec<OperatorGap> {
+        self.operator_gaps()
+    }
+
+    fn operator_gaps(&self) -> Vec<OperatorGap> {
+        let mut gaps: Vec<OperatorGap> = self
+            .state
+            .rooms
+            .entries()
+            .into_iter()
+            .filter_map(|(_, room)| {
+                if room.inner.lock().retired {
+                    return None;
+                }
+                let reason = self.state.operator_gap(&room)?;
+                Some(OperatorGap {
+                    room: room.name.to_string(),
+                    reason,
+                })
+            })
+            .collect();
+        gaps.sort_unstable_by_key(|g| g.room.to_ascii_lowercase());
+        gaps
+    }
+
+    /// Resolves when a room may need the operator's `adopt`: a room was
+    /// created, or something happened that can open space in a full one.
+    /// One waiter; the keeper in [`Operator::spawn_keeper`](crate::dashboard::operator::Operator::spawn_keeper).
+    pub async fn operator_wake(&self) {
+        self.state.operator_wake.notified().await;
     }
 
     /// The rooms `name` is a member of, sorted by name, with whether each is
-    /// end-to-end encrypted. Read-only.
+    /// end-to-end encrypted and whether it is signed. Read-only.
     pub fn operator_rooms(&self, name: &crate::names::AgentName) -> Vec<OperatorRoomRef> {
         let folded = name.folded();
         let mut rooms: Vec<OperatorRoomRef> = self
@@ -246,7 +338,8 @@ impl Bus {
                 let st = room.inner.lock();
                 (!st.retired && st.members.contains_key(&folded)).then(|| OperatorRoomRef {
                     room: room.name.to_string(),
-                    encrypted: st.signed.as_ref().is_some_and(|s| s.epoch > 0),
+                    encrypted: st.signed.as_ref().is_some_and(|s| s.secure),
+                    signed: st.signed.is_some(),
                 })
             })
             .collect();
@@ -349,6 +442,11 @@ impl Bus {
             unread,
             read,
             signatures_required: state.require_signatures,
+            unseated: self
+                .operator_gaps()
+                .into_iter()
+                .filter(|g| g.reason != super::signed::Unseated::Secure)
+                .collect(),
         })
     }
 }
@@ -428,8 +526,9 @@ impl Bus {
         self.state.residents.write().insert(name.folded());
     }
 
-    /// Whether `room` exists and, if it does, whether it is end-to-end
-    /// encrypted (it has carried an MLS Commit). Read-only.
+    /// Whether `room` exists and, if it does, whether it was founded
+    /// end-to-end encrypted (its founder's signed `create` says so; no message
+    /// changes it). Read-only.
     ///
     /// # Errors
     ///
@@ -438,7 +537,22 @@ impl Bus {
         let state = self.open()?;
         Ok(state.rooms.get(room.folded().as_str()).and_then(|r| {
             let st = r.inner.lock();
-            (!st.retired).then(|| st.signed.as_ref().is_some_and(|s| s.epoch > 0))
+            (!st.retired).then(|| st.signed.as_ref().is_some_and(|s| s.secure))
+        }))
+    }
+
+    /// Whether `room` is a signed room (`Some(true)`), an unsigned one
+    /// (`Some(false)`), or does not exist (`None`). The operator acts only in
+    /// signed rooms: it signs everything it does. Read-only.
+    ///
+    /// # Errors
+    ///
+    /// `shutting_down` once the bus is closed.
+    pub fn room_signed(&self, room: &crate::names::RoomName) -> Result<Option<bool>, MailErr> {
+        let state = self.open()?;
+        Ok(state.rooms.get(room.folded().as_str()).and_then(|r| {
+            let st = r.inner.lock();
+            (!st.retired).then(|| st.signed.is_some())
         }))
     }
 

@@ -456,22 +456,33 @@ async fn run_daemon() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The operator is the daemon's administrator, so the daemon does not run
+    // without it: an unreadable seed, or a name another key holds, is a
+    // startup error, not a daemon whose rooms have nobody in charge.
     let operator_handle =
         match mentischat::dashboard::operator::Operator::open(operator.clone(), Some(&data_dir)) {
-            Ok(op) => Some(Arc::new(op)),
+            Ok(op) => Arc::new(op),
             Err(e) => {
-                tracing::error!(error = %e, "the operator agent is unavailable");
-                None
+                eprintln!("mentischat: the operator's key file cannot be used: {e}");
+                return ExitCode::from(2);
             }
         };
     // Claim the operator's name before the first request is served: agents
     // are told to answer it first, so no client may take it before the
-    // daemon does. A name another key already holds stays theirs, and the
-    // operator's actions fail until it is freed.
+    // daemon does.
+    if let Err(e) = operator_handle.present(&bus).await {
+        eprintln!(
+            "mentischat: could not claim the operator's name {operator} ({e}); another key holds it. Choose another with MENTISCHAT_OPERATOR, or free the name."
+        );
+        return ExitCode::from(2);
+    }
+    if !bus.is_operator(&operator) {
+        eprintln!("mentischat: the operator {operator} did not take its place; refusing to start");
+        return ExitCode::from(2);
+    }
+    let operator_handle = Some(operator_handle);
     if let Some(op) = &operator_handle {
-        if let Err(e) = op.present(&bus).await {
-            tracing::error!(error = %e, operator = %operator, "could not claim the operator's name");
-        }
+        op.spawn_keeper(bus.clone());
     }
     // MENTISCHAT_WELCOME=0 turns the operator's message to new names off.
     let welcomer = match &operator_handle {

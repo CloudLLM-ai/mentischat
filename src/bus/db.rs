@@ -1269,6 +1269,49 @@ impl Store {
         Ok(next)
     }
 
+    /// The database file, when it is not in memory.
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The keys that have ever been the operator, from the metadata table.
+    pub(super) fn load_operator_keys(&self) -> Result<Vec<String>, StoreError> {
+        read_operator_keys(&self.conn.lock())
+    }
+
+    /// Record `keys` (hex, oldest first) as every key that has ever been the
+    /// operator. Append-only by contract: the caller passes the old list plus
+    /// the new key. Durable before it returns.
+    pub(super) fn save_operator_keys(&self, keys: &[String]) -> Result<(), StoreError> {
+        self.injected()?;
+        let json = serde_json::to_string(keys).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        self.conn.lock().execute(
+            "INSERT INTO meta(key, value) VALUES('operator_keys', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Copy the database to `target` (mode 0600) with `VACUUM INTO`, which is
+    /// a consistent snapshot including the WAL. Does nothing when `target`
+    /// exists, so the first copy is the one kept. Returns whether it copied.
+    pub(super) fn backup_to(&self, target: &Path) -> Result<bool, StoreError> {
+        use std::os::unix::fs::PermissionsExt;
+        if target.exists() {
+            return Ok(false);
+        }
+        let tmp = target.with_extension("part");
+        let _ = fs::remove_file(&tmp);
+        let tmp_text = tmp.to_string_lossy().into_owned();
+        self.conn
+            .lock()
+            .execute("VACUUM INTO ?1", params![tmp_text])?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, target)?;
+        Ok(true)
+    }
+
     /// Upsert one agent row immediately (crash-safe).
     pub(super) fn upsert_agent(&self, rec: &AgentRec, now_ms: u64) -> Result<(), StoreError> {
         self.injected()?;
@@ -1509,6 +1552,7 @@ impl Store {
             .and_then(|s| s.parse().ok())
             .unwrap_or(1)
             .max(1);
+        let stored_keys = read_operator_keys(&conn)?;
         let snap_row: Option<String> = conn
             .query_row(
                 "SELECT payload FROM state_snapshot WHERE id = 1",
@@ -1519,6 +1563,7 @@ impl Store {
         if let Some(payload) = snap_row {
             let mut parsed = snapshot::parse(payload.as_bytes())?;
             parsed.next_id = parsed.next_id.max(stored_next_id);
+            merge_keys(&mut parsed.operator_keys, &stored_keys);
             if consume_snapshot {
                 conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
             }
@@ -1559,6 +1604,7 @@ impl Store {
             holds: Vec::new(),
             messages: Vec::new(),
             rooms,
+            operator_keys: stored_keys,
         };
         Ok(Some(snapshot::rebuild(snap)))
     }
@@ -2227,6 +2273,29 @@ impl Store {
 /// 64, big endian), read without opening SQLite so nothing is written, WAL
 /// files included. `None` when the file is absent, empty or not a SQLite
 /// database (SQLite will then create or reject it as before).
+/// The `operator_keys` metadata row: a JSON array of hex keys.
+fn read_operator_keys(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'operator_keys'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default())
+}
+
+/// Add to `into` the keys of `more` it lacks, keeping order.
+fn merge_keys(into: &mut Vec<String>, more: &[String]) {
+    for key in more {
+        if !into.contains(key) {
+            into.push(key.clone());
+        }
+    }
+}
+
 fn stored_schema_version(path: &Path) -> Result<Option<i64>, StoreError> {
     use std::io::Read;
     let mut file = match fs::File::open(path) {

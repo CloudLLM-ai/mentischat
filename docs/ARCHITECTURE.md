@@ -52,25 +52,37 @@ flowchart LR
 A room member is an `operator`, an `admin` or a `participant`. The operator is
 the daemon's own agent (`Operator`, or `MENTISCHAT_OPERATOR`; its key is
 `operator.key`). The bus is told who it is once, after the saved state is
-restored (`Bus::set_operator`); from then on:
+restored (`Bus::set_operator`), which appends its key to the store's list of
+every key that has ever been the operator (`meta.operator_keys`, written before
+use, loaded before any room replays, kept across `attach_store`). From then on:
 
-- it is seated in, and admin of, every room that is not end-to-end encrypted,
-  public or private, with no invitation, even while a room is paused. The seat
-  is an unsigned `operator` record in the room's journal, written when the room
-  is created and, at start, for rooms that lack it, so the journal stays the
-  single source of truth;
+- the operator signs its own seat: one `adopt` per signed room that was not
+  founded end-to-end encrypted, public or private, with no invitation, even
+  while the room is paused. The seat is a signed record in the room's journal,
+  made by `dashboard::operator::Operator` (the bus never signs); a keeper task
+  adopts new rooms as they appear and rooms that were full when space opens.
+  `adopt` also lifts every ban on the operator's name or key, as part of the
+  same journaled operation, so a replay rebuilds exactly that;
 - nobody can remove, ban or demote it, and it does not leave:
-  `operator_protected` (403). No ban applies to its name or key;
+  `operator_protected` (403). The protections apply to the *current* operator
+  (name and key as the daemon has them), only when that pair is pinned in the
+  room and the room is not `secure`;
 - `/broadcast TEXT` from any room posts TEXT to every room it is in, each as a
   message the operator's key signs. The daemon never writes an unsigned message
-  into a signed room;
-- end-to-end encrypted rooms are exempt: no seat, no powers, skipped by
-  `/broadcast`. The first MLS Commit takes a seat the grant gave back.
+  into a signed room. Text beginning `mls/1 ` is refused;
+- end-to-end encrypted rooms are exempt: a 0.6 client marks them in the signed
+  `create` (`secure`), the operator never adopts or joins them, and
+  `/broadcast` skips them. Nothing a member sends changes a room's mode. A room
+  from a pre-0.6 client has no mark and is handled as a plaintext private room.
 
-A replay never needs the operator's identity: it applies the journal as
-written, so an older journal in which an admin removed the operator still
-replays, and the start-up seating then puts it back. Rename the operator and
-the new name takes the powers; the start-up pass revokes the old name's grants.
+A replay accepts an `adopt` only from a key on the operator-keys list, so a
+forged one fails and a past operator's still replays. Unsigned `operator` and
+`operator_revoked` records, which a development build wrote, are ignored on
+read and grant nothing. A journal at its record cap takes no `adopt` (the room
+is reported unseated); a room that outgrows the cap keeps its last saved row.
+The first 0.6 start copies the database to `mentischat.db.pre-0.6.0` (0600)
+before it writes the first `adopt`: that file is how to go back to 0.5, which
+does not read `adopt` and would drop rooms that hold one.
 
 ## Deployment
 

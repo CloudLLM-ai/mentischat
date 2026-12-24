@@ -391,6 +391,8 @@ pub enum OpKind {
     Redeem,
     /// An admin cancels an invite token before it is used.
     RevokeInvite,
+    /// The operator takes its place in a room.
+    Adopt,
 }
 
 /// An `op` name that is not one of the known operations.
@@ -431,6 +433,7 @@ impl OpKind {
             Self::Direct => "direct",
             Self::Redeem => "redeem",
             Self::RevokeInvite => "revoke_invite",
+            Self::Adopt => "adopt",
         }
     }
 }
@@ -468,6 +471,7 @@ impl FromStr for OpKind {
             "direct" => Self::Direct,
             "redeem" => Self::Redeem,
             "revoke_invite" => Self::RevokeInvite,
+            "adopt" => Self::Adopt,
             _ => return Err(UnknownOp),
         })
     }
@@ -485,6 +489,22 @@ pub enum SignedOp {
         /// A private room is unlisted and takes only the invited.
         public: bool,
     },
+    /// Create an end-to-end encrypted (MLS) room: a private signed room whose
+    /// founder declares, in this signed op, that its bodies are encrypted.
+    /// The daemon's operator never adopts, joins or administers such a room.
+    /// Signed as a private `create` with one more byte, 2, after the
+    /// description.
+    CreateSecure {
+        /// The room's description, empty when none.
+        description: String,
+    },
+    /// The daemon's operator takes its place in a room without an invitation
+    /// and despite a pause or a ban on its name or key. Valid only from the
+    /// operator's key: the daemon accepts it live from the current operator
+    /// and a replay from any key that has ever been the operator. It is
+    /// refused in an end-to-end encrypted room, and it lifts every ban on the
+    /// operator's name or key.
+    Adopt,
     /// Invite `invitee`, whose key must be `invitee_key`.
     Invite {
         /// The invited name.
@@ -557,11 +577,16 @@ pub enum SignedOp {
     },
 }
 
+/// The byte a `create` of an end-to-end encrypted room signs after its
+/// description, where a public one signs 1.
+pub const SECURE_CREATE_MARK: u8 = 2;
+
 impl SignedOp {
     /// Which operation this is.
     pub fn kind(&self) -> OpKind {
         match self {
-            Self::Create { .. } => OpKind::Create,
+            Self::Create { .. } | Self::CreateSecure { .. } => OpKind::Create,
+            Self::Adopt => OpKind::Adopt,
             Self::Invite { .. } => OpKind::Invite,
             Self::Join => OpKind::Join,
             Self::Leave => OpKind::Leave,
@@ -611,6 +636,10 @@ impl SignedOp {
                     out.push(1);
                 }
             }
+            Self::CreateSecure { description } => {
+                put(&mut out, description.as_bytes());
+                out.push(SECURE_CREATE_MARK);
+            }
             Self::Invite {
                 invitee,
                 invitee_key,
@@ -618,7 +647,12 @@ impl SignedOp {
                 put(&mut out, invitee.to_ascii_lowercase().as_bytes());
                 out.extend_from_slice(invitee_key.as_bytes());
             }
-            Self::Join | Self::Leave | Self::Pause | Self::Resume | Self::DeleteRoom => {}
+            Self::Join
+            | Self::Leave
+            | Self::Adopt
+            | Self::Pause
+            | Self::Resume
+            | Self::DeleteRoom => {}
             Self::Remove { target }
             | Self::Promote { target }
             | Self::Demote { target }
@@ -655,6 +689,8 @@ impl SignedOp {
             | Self::Welcome { target, .. } => Some(target),
             Self::Invite { invitee, .. } => Some(invitee),
             Self::Create { .. }
+            | Self::CreateSecure { .. }
+            | Self::Adopt
             | Self::Join
             | Self::Leave
             | Self::Send { .. }
@@ -671,9 +707,16 @@ impl SignedOp {
     // output bytes (`Redeem` tokens exceed 100 bytes, so `- 4` never underflows).
     fn fields_len(&self) -> usize {
         match self {
-            Self::Create { description, .. } => description.len() + 1,
+            Self::Create { description, .. } | Self::CreateSecure { description } => {
+                description.len() + 1
+            }
             Self::Invite { invitee, .. } => invitee.len() + 36,
-            Self::Join | Self::Leave | Self::Pause | Self::Resume | Self::DeleteRoom => 0,
+            Self::Join
+            | Self::Leave
+            | Self::Adopt
+            | Self::Pause
+            | Self::Resume
+            | Self::DeleteRoom => 0,
             Self::Remove { target }
             | Self::Promote { target }
             | Self::Demote { target }

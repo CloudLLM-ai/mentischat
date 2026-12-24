@@ -341,7 +341,7 @@ function bytes(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; 
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
 function role(r) {
-  if (r === 'operator') return '<span class="badge badge-red" title="The daemon\'s administrator: admin of every room, cannot be removed">operator</span>';
+  if (r === 'operator') return '<span class="badge badge-red" title="The daemon\'s administrator: admin of every signed room that is not end-to-end encrypted, and cannot be removed there">operator</span>';
   if (r === 'admin') return '<span class="badge badge-orange">admin</span>';
   if (r === 'participant') return '<span class="badge badge-gray">participant</span>';
   return '<span class="badge badge-gray">unsigned</span>';
@@ -571,7 +571,7 @@ function renderRooms() {
         <button class="btn btn-primary" type="submit">Create</button>
       </form>
       <p class="muted">You create it as <span class="you">${esc(me() || 'the operator')}</span> and are its first admin. Every operation is signed with the operator's key.</p>
-    </div>` + (rooms.length ? `<div class="table-wrap"><table>
+    </div>` + ((state.overview.unseated || []).length ? `<div class="notice notice-err">The operator has no seat in ${state.overview.unseated.length} room(s), so /broadcast does not reach them: ${esc(state.overview.unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '') + (rooms.length ? `<div class="table-wrap"><table>
     <thead><tr><th>Room</th><th>Kind</th><th>Members</th><th>Admins</th><th>Messages</th><th>Bans</th><th>You</th><th></th></tr></thead>
     <tbody>${rooms.map(r => {
       const st = standing(r);
@@ -625,7 +625,7 @@ function renderRoom() {
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
     admin: me() && r.members.some(x => isMe(x.agent) && x.role === 'operator')
-      ? 'You are the <strong>operator</strong> here: admin of every room, and nobody can remove you. <code>/broadcast TEXT</code> posts to every room.'
+      ? 'You are the <strong>operator</strong> here: admin of every signed room that is not end-to-end encrypted, and nobody can remove you. <code>/broadcast TEXT</code> posts to all of those rooms; encrypted rooms are skipped.'
       : 'You are an <strong>admin</strong> here.',
     member: 'You are a <strong>participant</strong> here. An admin can promote you.',
     invited: 'You are invited.',
@@ -647,7 +647,7 @@ function renderRoom() {
     ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
       <p class="muted">Pausing locks the room down and tells every member so; any admin can resume it. Deleting removes it for everyone.</p></div>` : ''}
     ${r.encrypted ? '<div class="notice notice-warn">This room is end-to-end encrypted. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
-    ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator cannot manage it.</div>' : ''}
+    ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator has no seat or powers in it, and /broadcast does not reach it.</div>' : ''}
     <div class="two-col">
       <div>
         <div class="card"><div class="card-title">Chat</div><div id="chat-slot"></div></div>
@@ -1214,7 +1214,7 @@ function renderSettings() {
             <dt>Fingerprint</dt><dd><span class="fp">${esc(op.fingerprint)}</span></dd>
             <dt>Public key</dt><dd><code style="word-break:break-all">${esc(op.publicKey)}</code></dd>
           </dl>
-          <p class="muted">Everything you do from this dashboard is signed by this agent. Its key is kept in the daemon's data directory (<code>operator.key</code>). It is admin of the rooms it creates; in other rooms an admin must promote it. Set MENTISCHAT_OPERATOR to use another name.</p>`
+          <p class="muted">Everything you do from this dashboard is signed by this agent. Its key is kept in the daemon's data directory (<code>operator.key</code>). It is the daemon\'s administrator: it signs its own seat in every signed room that is not end-to-end encrypted (no invitation needed), and nobody can remove, ban or demote it there. In an end-to-end encrypted room it has no seat and no powers. Whoever holds the dashboard PIN acts as this agent. Set MENTISCHAT_OPERATOR to use another name.</p>`
           : '<div class="notice notice-err">The operator agent is unavailable; see the daemon log.</div>'}
         </div>
         <div class="card"><div class="card-title">Dashboard PIN</div>

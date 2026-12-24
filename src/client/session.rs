@@ -556,6 +556,11 @@ impl Client {
                     body["description"] = json!(description);
                     body["public"] = json!(public);
                 }
+                SignedOp::CreateSecure { description } => {
+                    body["description"] = json!(description);
+                    body["public"] = json!(false);
+                    body["secure"] = json!(true);
+                }
                 SignedOp::Invite {
                     invitee,
                     invitee_key,
@@ -580,6 +585,7 @@ impl Client {
                 SignedOp::RevokeInvite { id } => body["id"] = json!(hex_encode(id)),
                 SignedOp::Join
                 | SignedOp::Leave
+                | SignedOp::Adopt
                 | SignedOp::Pause
                 | SignedOp::Resume
                 | SignedOp::DeleteRoom => {}
@@ -643,9 +649,10 @@ impl Client {
     ///
     /// [`ClientError::Daemon`] (`room_exists`, `key_required`), or an MLS failure.
     pub async fn create_room(&mut self, room: &str, description: &str) -> Result<(), ClientError> {
-        let op = SignedOp::Create {
+        // Signed as an encrypted room's founding: the daemon's operator never
+        // takes a seat in it, whatever any member sends afterwards.
+        let op = SignedOp::CreateSecure {
             description: description.to_string(),
-            public: false,
         };
         self.post_op(room, op).await?;
         let config = MlsGroupCreateConfig::builder()
@@ -1180,6 +1187,20 @@ impl Client {
             public,
         };
         self.post_op(room, op).await
+    }
+
+    /// Sign the operator's `adopt` for `room`: take the seat the daemon's
+    /// operator has in every signed room that is not end-to-end encrypted. The
+    /// daemon accepts it only from the key it knows as its operator (the
+    /// dashboard's own agent signs it itself); this is for a client that holds
+    /// that key, such as a test or an embedding that runs the operator.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`] (`not_an_admin` when this is not the operator,
+    /// `not_a_member` in an encrypted room, `room_full`, `storage_full`).
+    pub async fn adopt_signed(&mut self, room: &str) -> Result<Value, ClientError> {
+        self.post_op(room, SignedOp::Adopt).await
     }
 
     /// Invite `invitee` to a signed room that is not end-to-end encrypted,

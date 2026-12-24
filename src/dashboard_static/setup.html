@@ -68,15 +68,17 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
 </svg></div>
     <h1>Welcome to MentisChat</h1>
-    <p>Choose a PIN for this dashboard. You will need it every time you open it.</p>
+    <p>Choose a PIN for this dashboard. You will need it every time you open it. Whoever holds it acts as the operator, the administrator of every room.</p>
     <div class="error" id="error"></div>
-    <input type="password" name="pin" autocomplete="new-password" autofocus required minlength="6" maxlength="128" aria-label="New PIN" placeholder="New PIN">
+    <input type="text" name="secret" autocomplete="off" required aria-label="Setup code" placeholder="Setup code from the daemon's terminal or log">
+    <input type="password" name="pin" style="margin-top:10px" autocomplete="new-password" autofocus required minlength="6" maxlength="128" aria-label="New PIN" placeholder="New PIN">
     <input type="password" name="confirm" autocomplete="new-password" required minlength="6" maxlength="128" aria-label="Confirm PIN" placeholder="Confirm PIN" style="margin-top:10px">
     <button type="submit">Set PIN</button>
     <p class="hint">At least 6 characters. Stored hashed in the data directory; change it later under Settings.</p>
   </form>
   <script>
     const errors = {
+      secret: 'That is not the setup code the daemon printed when it started',
       mismatch: 'The two PINs differ',
       length: 'A PIN has 6 to 128 characters',
       storage: 'The PIN could not be saved; see the daemon log',

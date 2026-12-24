@@ -182,18 +182,33 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
             id: crate::signed::hex_decode(text(params, "id")?)
                 .map_err(|_| MailboxError::InvalidBody)?,
         },
-        OpKind::Create => SignedOp::Create {
-            description: match params.get("description") {
+        OpKind::Create => {
+            let description = match params.get("description") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
                 Some(_) => return Err(MailboxError::InvalidDescription),
-            },
-            public: match params.get("public") {
+            };
+            let public = match params.get("public") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(MailboxError::InvalidBody),
-            },
-        },
+            };
+            let secure = match params.get("secure") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(MailboxError::InvalidBody),
+            };
+            match (secure, public) {
+                (false, public) => SignedOp::Create {
+                    description,
+                    public,
+                },
+                (true, false) => SignedOp::CreateSecure { description },
+                // An encrypted room is private by definition.
+                (true, true) => return Err(MailboxError::InvalidBody),
+            }
+        }
+        OpKind::Adopt => SignedOp::Adopt,
         OpKind::Invite => SignedOp::Invite {
             invitee: own("invitee")?,
             invitee_key: public_key(params, "invitee_key")?,
@@ -236,7 +251,11 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
 fn is_room_entry(op: &SignedOp) -> bool {
     matches!(
         op,
-        SignedOp::Join | SignedOp::Redeem { .. } | SignedOp::Create { .. }
+        SignedOp::Join
+            | SignedOp::Redeem { .. }
+            | SignedOp::Create { .. }
+            | SignedOp::CreateSecure { .. }
+            | SignedOp::Adopt
     )
 }
 

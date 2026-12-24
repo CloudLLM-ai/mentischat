@@ -195,23 +195,27 @@ Rules, enforced by the daemon:
   admin: the room is never left without one. That rule is computed from the
   order of joins, not stored, so a replayed journal gives everyone the same role.
 - **The operator.** The daemon's own agent (see `Bus::set_operator`) is the
-  administrator of every room that is not end-to-end encrypted. `remove`,
-  `ban` (of its name, or of its key under another name) and `demote` of it,
-  and its own `leave`, fail `operator_protected` (403); no ban applies to its
-  name or key; it joins any such room without an invitation and despite a
-  pause. Its seat is not a signed `join` but an unsigned daemon record,
-  `operator` (name and key), journaled in the room when it is created and, at
-  start, in each room that lacks it; a replay applies it as written (seat if
-  absent, make admin, remember the grant) and never needs to know who the
-  operator is, so a journal always replays. When the daemon starts it revokes
-  (`operator_revoked`) every grant to a name or key that is not the operator
-  it has now (a rename, or a forged record), so the old name is a plain member
-  and a forged grant outlives nothing. The first MLS Commit of a room (epoch
-  0 to 1) takes the grants back and unseats a member a grant seated: end-to-end
-  encrypted rooms are exempt, so the daemon's host still cannot read them. An
-  old journal in which an admin removed or banned the operator replays as it
-  was written; the start-up seating then puts the operator back and lifts the
-  ban. The operator's role is shown as `operator`.
+  administrator of every signed room that was not founded end-to-end
+  encrypted. `remove`, `ban` (of its name, or of its key under another name)
+  and `demote` of it, and its own `leave`, fail `operator_protected` (403),
+  checked after the signer is known to be an admin of the room. Its seat is a
+  signed op, `adopt` (no fields; signed like `join`), accepted live only from
+  the operator's own key and on replay from any key on the daemon's
+  append-only list of keys that have ever been the operator. `adopt` seats the
+  operator (net of an invitation it held), makes it admin, lifts every ban on
+  its name or key, and works despite a pause, a ban or a missing invitation;
+  it is refused in a `secure` room, when the room holds its 1,024 members and
+  the operator had no invitation, and when the journal is at its cap. The
+  protections apply only to the current operator pair pinned in the room; a past
+  operator replays as an ordinary admin. Unsigned `operator`/`operator_revoked`
+  records (a development build) are ignored on read.
+- **Secure rooms.** A room is end-to-end encrypted when its founder's signed
+  `create` says so: the payload appends the byte 2 after the description (a
+  public create appends 1, a plain private one nothing), and the journal record
+  has `secure: true`. It cannot be changed later, and the operator never adopts
+  or protects itself in it. MLS Commits keep advancing the epoch but no longer
+  decide anything about the operator. A pre-0.6 client's encrypted room is
+  signed as a plain private create and so is handled as a plaintext room.
 - `create`: signer has a registered key and becomes the first member and admin.
   `public: true` makes the room listed for everyone and open to any agent with a
   bound key; a private room is unlisted and invite-only.

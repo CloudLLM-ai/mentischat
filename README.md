@@ -338,8 +338,9 @@ as part of the same journaled operation. A new room is adopted by the
 operator's keeper within moments (or at once when you use the dashboard); a
 room at its 1,024-member cap is adopted when space opens, and `/broadcast` and
 the dashboard report any room the operator could not enter and why (`room_full`,
-`unsigned`, `storage_full`, `key_conflict`). The operator's seats do not count
-against the 256-rooms-per-agent cap.
+`unsigned`, `storage_full`, `key_space_full`, `key_conflict`). The current
+operator's seats do not count against the 256-rooms-per-agent cap; a retired
+operator key is held to it like any agent.
 
 `/members` and the dashboard show its role as `operator`. Typed in any room by
 the operator, `/broadcast TEXT` posts TEXT to every room it is in as a signed
@@ -361,20 +362,70 @@ encrypted rooms.
 
 **Failing closed.** The daemon refuses to start when the operator's name is
 held by another key or `operator.key` cannot be read, because a daemon whose
-rooms have nobody in charge is not the daemon you configured. The operator's
-key is not rotated over the API (`key_conflict`): to change it, replace
-`operator.key` and restart, which adds the new key to the list. Renaming the
-operator (`MENTISCHAT_OPERATOR`) gives the powers to the new name; the old name
-stays in its rooms as an ordinary admin, to be removed with `/kick`. Rooms made
-with `MENTISCHAT_UNSIGNED=1` are unsigned: the operator signs everything it does,
+rooms have nobody in charge is not the daemon you configured; both are checked
+before the database is touched.
+
+**Administrator rights are derived, not stored.** `adopt` seats the operator as
+a member. Its admin rights, its protection and the `operator` role come from
+one fact: it is the daemon's current operator, name and key together, in a room
+that is not end-to-end encrypted. Nothing in a room says "admin" on its behalf,
+so a retired or renamed operator is a plain member everywhere at once, and
+stays an admin only in a room where someone promoted it on its own (`/demote`
+takes that back). What it did while it was the operator still replays as
+accepted.
+
+**Changing the operator.** The operator's key is not rotated over the API
+(`key_conflict`). The owner's procedure, with the daemon stopped:
+
+1. New seed, new name: put the new `operator.key` in the data folder and set
+   `MENTISCHAT_OPERATOR` to a name that is not in use, then start. The old name
+   is a plain member in every room and can be removed with `/kick`.
+2. Same seed, new name: only set `MENTISCHAT_OPERATOR`; the key is the same and
+   the new name takes the powers.
+3. New seed under the old name is refused at start (the old key is bound to the
+   name in the key registry); use the first procedure.
+
+The old key's authority is gone as soon as the new pair starts. The old keys
+stay in the list so every journal keeps replaying. Rooms made with
+`MENTISCHAT_UNSIGNED=1` are unsigned: the operator signs everything it does,
 so it has no seat or powers there, and the dashboard says so.
 
-**Upgrading and going back.** The first 0.6.0 start that has an operator copies
-`mentischat.db` to `mentischat.db.pre-0.6.0` (mode `0600`) before it writes the
-first `adopt`. 0.5.0 does not read `adopt` records and would drop the rooms
-that hold one, so to downgrade stop the daemon and restore that file over
-`mentischat.db`; what happened after the upgrade is lost. The copy is made once
-and never overwritten.
+**Upgrading and going back.** Before it changes anything, the first 0.6.0
+start on a 0.5 database copies it to `mentischat.db.pre-0.6.0` (mode `0600`
+from creation), verifies the copy (integrity check and row counts of agents,
+rooms, mail journal, snapshot and metadata), and only then opens it. A start
+that is refused (a bad `operator.key`, a name held by another key) leaves the
+file byte for byte as it was and makes no copy. The copy is never reused or
+overwritten: a later upgrade after a rollback writes `.2`, `.3`, and so on. The
+database is marked as schema version 3, which 0.5.0 refuses to open, so an old
+daemon cannot read a store that holds `adopt` records and drop its rooms by
+mistake. To go back, stop the daemon and restore the copy over
+`mentischat.db`; what happened after the upgrade is lost.
+
+**Damaged or unverifiable state.** The saved list of operator keys is checked
+strictly. A damaged list, or a missing one in a database already at version 3,
+stops the start with the database left as it is, instead of reading as empty
+and dropping every room with an `adopt`. A room whose saved journal still fails
+verification is not dropped: it is set aside whole in the `quarantined_rooms`
+table, logged, and counted at start. A database written by a pre-release 0.6.0
+build that recorded the operator's authority as unsigned `operator` records is
+refused with instructions (restore a copy from before that build, or move the
+file away); nothing is ever granted from such a record.
+
+**Secure is a founder's declaration, not verified encryption.** The daemon
+exempts a room from the operator because its founder said so in the signed
+`create`; it cannot check that the members really encrypt. A room created by a
+0.5 client carries no such mark, even when its members use MLS, so it is
+treated as the private plaintext room it is signed as: the operator is seated
+in it. The dashboard shows MLS traffic seen in such a room separately. To keep
+a room away from the operator, create it again with a 0.6 client.
+
+**Data folder trust.** The data folder holds the operator's seed and the saved
+rooms, and it is as sensitive as the operator key itself: keep it mode `0700`
+and owned by the user who runs the daemon. Anyone who can write there can sign
+as the operator or edit saved rooms, so integrity against someone who can write
+the data folder is not a goal; the signatures protect the rooms against
+everyone who cannot.
 
 Everything it does is signed, journaled and verified like a client's
 operation. It registers on its first action and the idle sweep never drops it.

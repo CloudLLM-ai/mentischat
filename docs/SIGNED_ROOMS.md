@@ -207,8 +207,10 @@ Rules, enforced by the daemon:
   it is refused in a `secure` room, when the room holds its 1,024 members and
   the operator had no invitation, and when the journal is at its cap. The
   protections apply only to the current operator pair pinned in the room; a past
-  operator replays as an ordinary admin. Unsigned `operator`/`operator_revoked`
-  records (a development build) are ignored on read.
+  operator replays as a plain member (admin rights are derived from being the
+  current operator, never stored). A store holding unsigned
+  `operator`/`operator_revoked` records (a development build) is refused at
+  start, untouched, with recovery instructions.
 - **Secure rooms.** A room is end-to-end encrypted when its founder's signed
   `create` says so: the payload appends the byte 2 after the description (a
   public create appends 1, a plain private one nothing), and the journal record

@@ -45,6 +45,7 @@ pub mod operator;
 pub mod pin;
 mod remote_url;
 pub mod ui;
+pub mod world;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -602,6 +603,8 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         ));
     let page = Router::new()
         .route("/", get(index))
+        // The 3D World view's scripts, behind the PIN like the page (see `world`).
+        .route("/assets/world/{*path}", get(world::serve))
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             require_session_page,

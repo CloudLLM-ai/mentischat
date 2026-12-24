@@ -1,0 +1,5 @@
+{
+  "//": "Only for node --test (tests/world_*.mjs): these files are ES modules. Not served.",
+  "type": "module",
+  "private": true
+}

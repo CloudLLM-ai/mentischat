@@ -344,7 +344,8 @@ many, and it cannot list the ones that are missing. When a room's journal has no
 slot left even for the adopt (the 32 slots kept for it are used) the adopt is
 refused `storage_full`: the operator holds no seat and has no powers there until
 space opens, the dashboard says so, `/broadcast` skips the room, and the room's
-admin can still delete it. The current
+admin can still delete it. Rooms the operator creates itself (from the dashboard)
+seat it through the create, and it holds an ordinary founder's powers there. The current
 operator's seats do not count against the 256-rooms-per-agent cap; a retired
 operator key, or the former name of a renamed operator, is held to it like any
 agent (the exemption is the current name and key together). A restore never
@@ -358,7 +359,8 @@ accepted an invitation, under its own signature. And a seat alone gives the
 operator nothing extra: the protections, the admin role and the pause and delete
 powers exist only in a room whose journal holds the operator's **signed
 `adopt`** with its current key. A seat without one (for example a restored room
-that has not been adopted yet) is an ordinary membership.
+that has not been adopted yet) is an ordinary membership; likewise it can sit in
+an end-to-end encrypted room only as a voluntary, ordinary member.
 
 `/members` and the dashboard show its role as `operator`. Typed in any room by
 the operator, `/broadcast TEXT` posts TEXT to every room it is in as a signed
@@ -370,7 +372,8 @@ is reserved for the encrypted-room protocol and is refused.
 
 **End-to-end encrypted rooms are exempt, and the founder decides.** A 0.6
 client marks an encrypted room in its signed `create` (`secure: true`): the
-operator never adopts or joins such a room, has no protections, pause or delete
+operator never adopts such a room (it can only be there as an ordinary
+voluntary member), has no protections, pause or delete
 powers there, and `/broadcast` skips it, because its promise is that the
 daemon's host cannot read it. Nothing a member sends later changes this: text
 that looks like an MLS Commit does not turn oversight off. A room created by a
@@ -447,11 +450,17 @@ then do all of this together, because they belong to one moment in time: move
 a leftover `-wal` from the newer database would be applied to the restored
 copy), copy the chosen `mentischat.db.pre-0.6.0[.N]` over `mentischat.db`, and
 copy the `keys.jsonl.pre-0.6.0[.N]` with the same number over `keys.jsonl`.
-Which number: each upgrade makes the next free one, so the highest is the copy
-from the latest upgrade, and the `.N` copies after a rollback are copies of
-the 0.5 database you went back to. The copy pair is always a free one: a
-leftover database copy or registry copy from an earlier attempt is never
-overwritten, and the log line names the pair used. Keep `operator.key`: the
+Which number: use the pair the start's log line names (`backup=` and, when
+there was a registry, `registry_backup=`). The next free number is used, which
+can fill a gap left by a copy you deleted, so the highest number is not always
+the latest; a leftover database copy or registry copy is never overwritten, and
+the `.N` copies after a rollback are copies of the 0.5 database you went back
+to. A start refused after the copy was made leaves that pair behind (it holds a
+whole database: delete it when you no longer want it). Restore the client key
+files that go with the restored registry too: a client that rotated its key
+since the upgrade holds a key the restored registry does not know, and cannot
+register over the restored binding (`name_taken`, reason `bound`) until its old
+key file is back. Keep `operator.key`: the
 0.5 daemon reads it too, and removing it would give the next 0.6 start a new
 operator key. **Before upgrading, back up `operator.key` and your client
 credentials** (each client's key file, and the dashboard's PIN and setup files in
@@ -2291,10 +2300,11 @@ Keep the data folder (`~/.cloudllm/mentischat` or `MENTISCHAT_DIR`) owner-only:
 mode `0700`, owned by the user that runs the daemon. The daemon enforces it
 before it reads anything there: it makes the folder `0700` (a folder it does
 not own, a link, or a path written with a trailing slash is refused; the owner
-is the effective user, and the files are opened without following links and
-checked on the open file), and it refuses to start on an `operator.key`
+is the effective user; a secret file that is a link is refused, and the check is
+repeated on the open file, which closes the swap window but is not the kernel's
+no-follow open, so keep the folder's parents trusted), and it refuses to start on an `operator.key`
 or `keys.jsonl` that is not a regular file owned by that user with mode `0600`
-(`chmod 600` it; a seed another account could read was exposed, so rotate the
+(no access for group or other, so a `0640` file is refused too; `chmod 600` it; a seed another account could read was exposed, so rotate the
 operator with a new name and key as described under [the operator
 agent](#the-operator-agent)). Whoever can read `operator.key` holds the same
 authority as the dashboard PIN, and whoever can write the folder can replace

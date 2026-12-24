@@ -1283,11 +1283,18 @@ impl Store {
         // The very first thing that touches an existing older store: a
         // verified copy of it as it is, before the clean-stop snapshot is
         // consumed, the journal replaced or the schema marked newer.
-        if let Some(copy) = backup_before_upgrade(path)? {
-            tracing::info!(
-                backup = %copy.display(),
-                "copied the existing database (and its key registry, under the same number) before upgrading it; restore these with the previous release to go back"
-            );
+        if let Some((copy, registry_copy)) = backup_before_upgrade(path)? {
+            match registry_copy {
+                Some(keys) => tracing::info!(
+                    backup = %copy.display(),
+                    registry_backup = %keys.display(),
+                    "copied the existing database and its key registry before upgrading; to go back restore exactly this pair with the previous release"
+                ),
+                None => tracing::info!(
+                    backup = %copy.display(),
+                    "copied the existing database before upgrading (no key registry to copy); to go back restore this file with the previous release"
+                ),
+            }
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2729,7 +2736,7 @@ fn backup_name(path: &Path, attempt: u32) -> PathBuf {
 /// is verified: SQLite's integrity check passes and each table holds as many
 /// rows as the original. A copy that fails either is removed and the upgrade
 /// does not proceed.
-fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
+fn backup_before_upgrade(path: &Path) -> Result<Option<(PathBuf, Option<PathBuf>)>, StoreError> {
     use std::os::unix::fs::OpenOptionsExt;
     let Some(found) = stored_schema_version(path)? else {
         return Ok(None);
@@ -2799,7 +2806,8 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
         }
         return Err(e);
     }
-    Ok(Some(target))
+    let registry_written = created.contains(&registry_copy).then_some(registry_copy);
+    Ok(Some((target, registry_written)))
 }
 
 /// An import must not replace durable state with a capture that left a live

@@ -295,3 +295,29 @@ fn test_a_registry_copy_alone_does_not_collide_with_the_next_pair() {
     );
     assert!(!dir.path().join("mentischat.db.pre-0.6.0").exists());
 }
+
+/// The log line names the pair that was actually written: with no registry
+/// there is no registry copy, and the line says so instead of promising one.
+#[test]
+fn test_the_upgrade_log_names_the_files_it_wrote() {
+    let dir = store_like_0_5(false, false);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cmd = started(dir.path(), false);
+    cmd.env(
+        "MENTISCHAT_REMOTE_ADDR",
+        taken.local_addr().unwrap().to_string(),
+    )
+    .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("mentischat.db.pre-0.6.0"), "{text}");
+    assert!(text.contains("no key registry to copy"), "{text}");
+    assert!(!text.contains("keys.jsonl.pre-0.6.0"), "{text}");
+}

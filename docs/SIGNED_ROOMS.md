@@ -215,7 +215,10 @@ Rules, enforced by the daemon:
   `create` says so: the payload appends the byte 2 after the description (a
   public create appends 1, a plain private one nothing), and the journal record
   has `secure: true`. It cannot be changed later, and the operator never adopts
-  or protects itself in it. MLS Commits keep advancing the epoch but no longer
+  or protects itself in it (the operator can still be there as an ordinary,
+  voluntary member, with no powers). The guard is the founder's declaration: a
+  room not declared secure is treated as plaintext whatever its members later
+  run. MLS Commits keep advancing the epoch but no longer
   decide anything about the operator. A pre-0.6 client's encrypted room is
   signed as a plain private create and so is handled as a plaintext room.
 - `create`: signer has a registered key and becomes the first member and admin.
@@ -237,7 +240,7 @@ Rules, enforced by the daemon:
   for the target, or bound to it on the roster (`key_conflict` otherwise); a name
   not on the roster can be banned ahead of time. A banned name or key cannot be
   invited (`banned`) or join (`banned`, or `room_not_found` from a private room
-  it was not invited to). A room keeps at most 1024 bans.
+  it was not invited to). A room keeps at most 4096 bans (`MAX_BANS`, four per member slot).
 - Refused for a participant: `not_an_admin` (403).
 - **Public-room rate limits** (live state, not saved or replayed): a
   participant's key sends at most 60 messages a minute, a key joins at most 3
@@ -514,9 +517,13 @@ one slot and gives one obligation back, so it always fits. A repeated ban, adopt
 or invitation changes nothing and is refused or not journaled. A key rotation
 moves seats only; an invitation or ban under the old key stays (a ban also binds
 the name), so a third party's hold cannot veto the owner's rotation, and a replay
-still moves what an older build's rotation record says it moved. Histories an
-older build left past the line can still be left, and their admin can delete the
-room. This is reserved headroom, not compaction: a journal is signed
+still moves what an older build's rotation record says it moved. A history an
+older build left past the line (0.5 could save exactly 8192 records) has no slot
+for an exit it owes: its admin can still delete the room, but a departure may not
+be journaled. The daemon then moves the room's stale stored copy whole into the
+quarantine (so a restart cannot seat the departed member again) and reports the
+room as not persisted; an import or restore that owes such a room a `drop` it
+cannot hold sets the room aside whole instead of restoring or losing it. This is reserved headroom, not compaction: a journal is signed
 history replayed record by record, and a rewritten one could not be verified.
 
 Residual risk: nothing authenticates an **omission** to the daemon. Someone who can rewrite the

@@ -412,8 +412,23 @@ to serve, so the next start finds all of it. The copy is never reused or
 overwritten: a later upgrade after a rollback writes `.2`, `.3`, and so on. The
 database is marked as schema version 3, which 0.5.0 refuses to open, so an old
 daemon cannot read a store that holds `adopt` records and drop its rooms by
-mistake. To go back, stop the daemon and restore the copy over
-`mentischat.db`; what happened after the upgrade is lost.
+mistake. The key registry is copied with it
+(`keys.jsonl.pre-0.6.0`, the same number).
+
+To go back, stop the daemon first (a running one holds the database open),
+then do all of this together, because they belong to one moment in time: move
+`mentischat.db`, `mentischat.db-wal` and `mentischat.db-shm` aside (all three:
+a leftover `-wal` from the newer database would be applied to the restored
+copy), copy the chosen `mentischat.db.pre-0.6.0[.N]` over `mentischat.db`, and
+copy the `keys.jsonl.pre-0.6.0[.N]` with the same number over `keys.jsonl`.
+Which number: each upgrade makes the next free one, so the highest is the copy
+from the latest upgrade, and the `.N` copies after a rollback are copies of
+the 0.5 database you went back to. Keep `operator.key`: 0.5 does not read it, and
+removing it would give the next 0.6 start a new operator key. Everything
+written after the upgrade is lost: rooms, mail, and key changes (a client that
+rotated its key since then holds a key the restored registry does not know, and
+must register again). `tests/upgrade_store.rs` runs these steps on a store
+killed with an unflushed log.
 
 **Damaged or unverifiable state.** The saved list of operator keys is checked
 strictly. A damaged list, or a missing one in a database already at version 3,

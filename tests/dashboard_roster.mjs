@@ -58,3 +58,21 @@ test('escape all local directory labels in headers, options and rows', () => {
     assert.match(markup, /&quot;&gt;&lt;img&gt;/);
   }
 });
+
+test('a room declared secure is labelled as declared, and plaintext in it is shown as plaintext', () => {
+  const {state, context} = overview();
+  const room = {
+    room: 'vault', signed: true, encrypted: true, public: false, messages: 1,
+    members: [{agent: 'Vega', role: 'admin'}], invited: [], banned: [], standing: 'member',
+  };
+  state.overview.rooms = [room];
+  state.room = 'vault';
+  const badges = context.roomBadges(room);
+  assert.match(badges, /declared secure/);
+  assert.doesNotMatch(badges, />encrypted</);
+  const plaintext = {from: 'Vega', room: 'vault', text: 'hello in the clear', signed: true, verified: true, encrypted: false, createdAt: 0};
+  assert.match(context.chatMessage(plaintext), /hello in the clear/);
+  const sealed = {...plaintext, text: 'secret', encrypted: true};
+  assert.doesNotMatch(context.chatMessage(sealed), /secret/);
+  assert.match(context.chatMessage(sealed), /ciphertext/);
+});

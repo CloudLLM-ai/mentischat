@@ -269,3 +269,32 @@ fn every_css_variable_in_use_is_defined() {
         }
     }
 }
+#[test]
+fn every_page_shares_the_theme_and_the_display_switches() {
+    for (name, html) in [("index", INDEX), ("login", LOGIN), ("setup", SETUP)] {
+        let head_end = html.find("</head>").expect(name);
+        let css = html.find("/dashboard/assets/ui/theme.css").expect(name);
+        let js = html
+            .find("<script src=\"/dashboard/assets/ui/retro.js\"></script>")
+            .expect(name);
+        assert!(
+            css < head_end && js < head_end,
+            "{name} would flash unstyled"
+        );
+        assert!(!html.contains("<style"), "{name} has its own styles");
+        for switch in ["data-display=\"crt\"", "data-display=\"motion\""] {
+            assert!(html.contains(switch), "{name} lacks {switch}");
+        }
+    }
+    for key in ["mentis-crt", "mentis-motion", "prefers-reduced-motion"] {
+        assert!(RETRO.contains(key), "retro.js lacks {key}");
+    }
+    assert!(THEME.contains("prefers-reduced-motion: reduce"));
+    assert!(THEME.contains("html[data-crt=\"off\"] body::after { display: none; }"));
+    assert!(
+        THEME.contains("pointer-events: none"),
+        "the CRT never eats clicks"
+    );
+    assert!(LOGIN.contains(r#"name="pin""#) && LOGIN.contains(r#"action="/dashboard/login""#));
+    assert!(SETUP.contains(r#"name="secret""#) && SETUP.contains(r#"action="/dashboard/setup""#));
+}

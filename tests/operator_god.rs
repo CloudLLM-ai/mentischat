@@ -1452,3 +1452,52 @@ async fn test_demoting_a_retired_operator_does_not_make_it_an_heir() {
         assert_eq!(code(err), "not_an_admin", "round {round}");
     }
 }
+
+/// The old implicit-grant history (an adopt, then the founder's demotion of
+/// that seat) suppresses the operator's historical rights on replay. When the
+/// same operator returns, live authority agrees with the replay: it has none
+/// until a new adopt, which clears the suppression, so the pause it then signs
+/// replays on a second restore instead of failing the room.
+#[tokio::test]
+async fn test_a_returning_operator_with_a_demoted_history_is_reactivated_by_a_new_adopt() {
+    let (_d, first) = common::fresh_bus("god-legacy-return");
+    let (alice, _bob) = lobbies(&first).await;
+    let (_k, op) = operator("Boss", 9);
+    op.present(&first).await.unwrap();
+    let bus = restart(&first).await;
+    let promote = SignedOp::Promote {
+        target: "Boss".into(),
+    };
+    alice.op(&bus, "lobby", 40, promote).await.unwrap();
+    let demote = SignedOp::Demote {
+        target: "Boss".into(),
+    };
+    alice.op(&bus, "lobby", 41, demote).await.unwrap();
+    let mut snap: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    for room in snap["rooms"].as_array_mut().unwrap() {
+        if let Some(journal) = room["signed"]["journal"].as_array_mut() {
+            journal.retain(|r| r["kind"] != "promote");
+        }
+    }
+    let back = Bus::from_snapshot_bytes(&serde_json::to_vec(&snap).unwrap()).unwrap();
+    assert_eq!(back.quarantined_rooms(), 0);
+    // The same operator pair returns.
+    op.present(&back).await.unwrap();
+    assert_eq!(
+        role_of(&back, "alice", "lobby", "Boss").await,
+        Some(Role::Operator),
+        "reactivated by a new adopt"
+    );
+    op.act(&back, &room("lobby"), SignedOp::Pause)
+        .await
+        .unwrap();
+    let again = restart(&back).await;
+    assert_eq!(again.quarantined_rooms(), 0, "the pause replays");
+    let info = again
+        .signed_room_info(&name("alice"), &room("lobby"))
+        .await
+        .unwrap();
+    assert!(info.paused);
+    let third = restart(&again).await;
+    assert_eq!(third.quarantined_rooms(), 0, "and a second restore");
+}

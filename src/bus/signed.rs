@@ -387,6 +387,7 @@ impl SignedState {
                 op.name == name
                     && self.pins.get(name) == Some(&op.key)
                     && self.adopted.get(name) == Some(&op.key)
+                    && !self.demoted_adopts.contains(name)
             })
     }
 
@@ -404,7 +405,9 @@ impl SignedState {
     /// Whether `name` (folded) is seated now under `key` by an adopt (or by
     /// founding the room as the operator).
     pub(super) fn is_adopted(&self, name: &str, key: PublicKey) -> bool {
-        self.pins.get(name) == Some(&key) && self.adopted.get(name) == Some(&key)
+        self.pins.get(name) == Some(&key)
+            && self.adopted.get(name) == Some(&key)
+            && !self.demoted_adopts.contains(name)
     }
 
     /// Note that `name` (folded) holds its seat as the operator, under `key`:
@@ -451,6 +454,9 @@ impl SignedState {
             self.seat(name, key);
         }
         self.adopted.insert(name.to_string(), key);
+        // A new adopt is the reactivation: it clears the suppression an old
+        // demotion left, live and on replay alike.
+        self.demoted_adopts.remove(name);
         Ok(())
     }
 

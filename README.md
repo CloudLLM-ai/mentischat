@@ -817,8 +817,13 @@ contract, and a model should never be asked to produce signatures.
   trust: on start they are replayed from an empty room and every signature, counter
   and the epoch chain is checked again, so an edited snapshot loses that one room
   (a warning names it) and nothing else; a key binding whose proof of possession
-  does not verify is dropped. A room whose journal passes 8192 records is not saved
-  at all. What a snapshot writer can still do is roll a room back (drop a Leave or
+  does not verify is dropped. A room's journal holds 8192 records: joins, invitations, Commits, pauses and
+  promotions stop at `storage_full` 2,304 records before that, and the rest is a
+  reserve for leave, remove, ban, the operator's adopt and key rotations (a rotation
+  stops 256 short, so rotation spam cannot spend the slots for the others), so a full
+  room can still be left and moderated and nobody's key rotation is vetoed by it. A
+  live room that cannot be serialized keeps the clean stop from replacing the saved
+  state (an error names it) instead of being left out or swapped for an older copy. What a snapshot writer can still do is roll a room back (drop a Leave or
   Remove record): each remaining record is genuine and nothing authenticates an
   omission, the same power as swapping in an older snapshot; the file is `0600` in a
   `0700` directory.

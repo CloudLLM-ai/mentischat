@@ -491,8 +491,12 @@ the records already closed. KeyPackages are opaque to the daemon and clients
 validate them on use. A key binding whose proof does not verify is dropped.
 
 Compaction: a Welcome that was replaced, consumed or revoked leaves the journal,
-so it holds at most one per invitee; a room whose journal passes 8192 records is
-not saved at all (it ends with the process) rather than saved in part.
+so it holds at most one per invitee; a room's journal holds 8192 records. Ordinary changes (join, invite, Commit,
+pause, promote) stop at `storage_full` 2,304 records short of it; the reserve is
+for leave, remove, ban, adopt and key rotation (rotations stop 256 short of the
+end). Each member can leave and be removed once and bans are capped, so the reserve
+outlasts them. This is reserved headroom, not compaction: a journal is signed
+history replayed record by record, and a rewritten one could not be verified.
 
 Residual risk: nothing authenticates an **omission** to the daemon. Someone who can rewrite the
 snapshot can drop a `leave` or `remove` record (resurrecting a member) or

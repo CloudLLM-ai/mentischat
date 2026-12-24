@@ -2546,7 +2546,7 @@ impl State {
             st.members.remove(name.as_str());
             st.members.is_empty()
         };
-        agent.inner.lock().rooms.retain(|r| !Arc::ptr_eq(r, &found));
+        self.reconcile_link(agent, &found);
         if emptied {
             self.reap_room(&found);
         }
@@ -2667,9 +2667,11 @@ impl State {
         };
         if let Some(target) = evicted {
             if let Ok(gone) = self.agent(&target, &target) {
-                let mut gone = gone.inner.lock();
-                gone.rooms.retain(|r| !Arc::ptr_eq(r, &found));
-                gone.invited_to.remove(Key::fold(&found.name).as_str());
+                gone.inner
+                    .lock()
+                    .invited_to
+                    .remove(Key::fold(&found.name).as_str());
+                self.reconcile_link(&gone, &found);
             }
         }
         Ok(info)

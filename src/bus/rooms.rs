@@ -685,7 +685,7 @@ impl State {
             st.members.remove(Key::fold(&agent.name).as_str());
             st.members.is_empty()
         };
-        agent.inner.lock().rooms.retain(|r| !Arc::ptr_eq(r, &found));
+        self.reconcile_link(agent, &found);
         if emptied {
             self.reap_room(&found);
         }
@@ -777,21 +777,46 @@ impl State {
                 true
             } else {
                 st.invited_to.remove(Key::fold(&room.name).as_str());
-                if !st.rooms.iter().any(|r| Arc::ptr_eq(r, room)) {
-                    st.rooms.push(room.clone());
-                }
                 false
             }
         };
         if gone {
             self.leave_all_rooms(agent, vec![room.clone()]);
         }
-        // Reconcile after publishing the link: a room deleted between the
-        // caller's last look and now has already walked its members and will
-        // not come back for this one, so the link is taken out here and the
-        // retired room's memory is not kept alive by the agent.
-        if room.inner.lock().retired {
-            agent.inner.lock().rooms.retain(|r| !Arc::ptr_eq(r, room));
+        self.reconcile_link(agent, room);
+    }
+
+    /// Make the agent's link to `room` agree with the room's membership, in
+    /// both directions, however the publication and the cleanups interleave.
+    ///
+    /// The link is published by a join after the room accepted the member and
+    /// removed by a leave, a removal or a delete after the room dropped it, and
+    /// each runs after its room-side change with no lock shared. So a leave
+    /// before the publication would leave a link for a room the agent is not
+    /// in, and a cleanup delayed past a rejoin would erase the link the rejoin
+    /// published. Here the room is asked who is in it, the link is set to
+    /// match, and the room is asked again: if membership changed meanwhile the
+    /// link is set again, until the two agree. The locks are never nested.
+    pub(super) fn reconcile_link(&self, agent: &Arc<Agent>, room: &Arc<Room>) {
+        let folded = Key::fold(&agent.name);
+        let member = || {
+            let st = room.inner.lock();
+            !st.retired && st.members.contains_key(folded.as_str())
+        };
+        loop {
+            let want = member();
+            {
+                let mut st = agent.inner.lock();
+                let linked = st.rooms.iter().any(|r| Arc::ptr_eq(r, room));
+                if want && !linked && !st.removed {
+                    st.rooms.push(room.clone());
+                } else if !want && linked {
+                    st.rooms.retain(|r| !Arc::ptr_eq(r, room));
+                }
+            }
+            if member() == want {
+                return;
+            }
         }
     }
 
@@ -1092,5 +1117,59 @@ mod tests {
         let weak = Arc::downgrade(&found);
         drop(found);
         assert!(weak.upgrade().is_none(), "nothing keeps the room alive");
+    }
+
+    /// A bus with `zed` in the room `lobby`, and the pieces to poke at.
+    async fn zed_in_lobby() -> (Bus, Arc<Agent>, Arc<Room>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::new(dir.path()).unwrap();
+        std::mem::forget(dir);
+        let who = AgentName::parse("zed").unwrap();
+        bus.register(&who).await.unwrap();
+        let lobby = RoomName::parse("lobby").unwrap();
+        bus.create_room(&who, &lobby, false, None).await.unwrap();
+        let state = bus.open().unwrap();
+        let folded = Key::fold("lobby").as_str().to_string();
+        let found = state.rooms.get(folded.as_str()).expect("room exists");
+        let agent = state
+            .agent("zed", Key::fold("zed").as_str())
+            .expect("agent exists");
+        (bus, agent, found, Key::fold("zed").as_str().to_string())
+    }
+
+    /// A leave that ran before the join published its link: the agent is no
+    /// longer a member when the late publication arrives, so no link is kept
+    /// for a room it is not in.
+    #[tokio::test]
+    async fn test_a_leave_before_publication_leaves_no_link() {
+        let (bus, agent, found, zed) = zed_in_lobby().await;
+        let state = bus.open().unwrap();
+        // The barrier: the leave wins, removing the member and the link.
+        found.inner.lock().members.remove(zed.as_str());
+        agent.inner.lock().rooms.clear();
+        // Then the late publication.
+        state.remember_room(&agent, &found);
+        assert!(
+            agent.inner.lock().rooms.is_empty(),
+            "no link to a room left"
+        );
+    }
+
+    /// A cleanup delayed past a rejoin: the eviction removed its link after
+    /// the agent had joined again, so the reconciliation puts the link back
+    /// (and still removes one for a room the agent is really out of).
+    #[tokio::test]
+    async fn test_a_cleanup_delayed_past_a_rejoin_keeps_the_link() {
+        let (bus, agent, found, zed) = zed_in_lobby().await;
+        let state = bus.open().unwrap();
+        // The rejoin has made zed a member again, and the late cleanup then
+        // erased the link the rejoin published.
+        agent.inner.lock().rooms.clear();
+        state.reconcile_link(&agent, &found);
+        assert_eq!(agent.inner.lock().rooms.len(), 1, "the rejoin's link stays");
+        // Really out: the same reconciliation takes it away.
+        found.inner.lock().members.remove(zed.as_str());
+        state.reconcile_link(&agent, &found);
+        assert!(agent.inner.lock().rooms.is_empty());
     }
 }

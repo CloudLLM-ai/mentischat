@@ -177,13 +177,27 @@ async function copyPrompt(room, token) {
 // The text may contain a single-use invite. Discard it on close or Escape.
 $('prompt-dialog').addEventListener('close', () => { $('prompt-text').value = ''; });
 
-function toast(text, ok = true) {
+// A toast fades after 2.5 s (6 s for an error). A held one (`hold`: a long result, such as Kick
+// all's list of skipped rooms) stays until it is clicked or Escape is pressed, or the next
+// toast replaces it.
+function toast(text, ok = true, hold = false) {
   const t = $('toast');
   t.textContent = (ok ? '✓ ' : '✗ ') + text;
   t.className = ok ? 'ok' : 'err';
+  t.title = hold ? 'Click or press Escape to dismiss' : '';
+  t.style.cursor = hold ? 'pointer' : '';
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = ''; }, ok ? 2500 : 6000);
+  toastTimer = hold ? null : setTimeout(() => { t.className = ''; }, ok ? 2500 : 6000);
 }
+function dismissToast() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  const t = $('toast');
+  t.className = '';
+  t.title = '';
+  t.style.cursor = '';
+}
+$('toast').addEventListener('click', dismissToast);
 
 function ago(secs) {
   if (secs < 60) return secs + 's ago';
@@ -545,7 +559,7 @@ function agentDone(r) {
 async function agentAction(action, name) {
   try {
     const r = await post('/agents/' + enc(name) + '/' + action);
-    toast(agentDone(r));
+    toast(agentDone(r), true, MentisAgents.holdsResult(r));
     await refreshOverview(true);
   } catch (e) { toast(e.message, false); }
 }
@@ -1537,6 +1551,7 @@ setInterval(() => {
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
   if (ev.key === 'Escape' && !$('agent-modal').hidden) closeAgentModal();
+  else if (ev.key === 'Escape' && $('toast').title) dismissToast();
   if (ev.key === 'Tab' && !$('agent-modal').hidden) {
     // Keep the focus inside the confirm window: its two buttons, in a ring.
     const stops = [$('agent-modal-cancel'), $('agent-modal-ok')];

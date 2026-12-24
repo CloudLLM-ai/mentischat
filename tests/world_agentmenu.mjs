@@ -60,6 +60,10 @@ test('destructive actions ask first, in the card, naming the agent and what cann
   const del = confirmCopy('delete', { name: 'Rigel', queued: 0 });
   assert.equal(del.title, 'Delete Rigel and free its name?');
   assert.ok(del.body.join(' ').includes('anyone may take the name Rigel'));
+  // Unlike Kick all, removing an agent takes it out of encrypted rooms too: it cannot keep a membership.
+  for (const c of [dereg, del]) {
+    assert.ok(c.body.join(' ').includes('It also leaves every room it is in, end-to-end encrypted rooms included (Kick all skips those)'), c.title);
+  }
   assert.equal(confirmCopy('kick', { name: 'Rigel' }, lobby).title, 'Kick Rigel from #Lobby?');
   assert.equal(confirmCopy('ban', { name: 'Rigel' }, lobby).title, 'Ban Rigel from #Lobby?');
   const kick = confirmCopy('kick-all', { name: 'Rigel', rooms: 3, encrypted: ['vault'] });

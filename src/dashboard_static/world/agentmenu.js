@@ -25,6 +25,9 @@ const SKIP_REASONS = {
   room_not_found: 'the room is gone',
   operator_protected: 'protected',
 };
+/** Deregister and Delete take the agent out of every room, encrypted ones too (the daemon's
+ * removal drops each membership; a removed agent cannot keep one), unlike Kick all. */
+const LEAVES_ROOMS = 'It also leaves every room it is in, end-to-end encrypted rooms included (Kick all skips those): a removed agent cannot keep a membership.';
 const skipReason = code => SKIP_REASONS[code] ?? String(code ?? 'unknown');
 
 /** Every action: its label and whether it asks before it runs. `scope` says where it goes:
@@ -98,13 +101,13 @@ export function confirmCopy(id, info, room = null) {
     case 'deregister':
       return {
         title: `Deregister ${who}?`,
-        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, 'Its key stays bound, so the name stays reserved for that key: the real agent can reclaim it, nobody else can take it.'],
+        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, LEAVES_ROOMS, 'Its key stays bound, so the name stays reserved for that key: the real agent can reclaim it, nobody else can take it.'],
         button: 'Deregister',
       };
     case 'delete':
       return {
         title: `Delete ${who} and free its name?`,
-        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, `Its key binding is removed too, so anyone may take the name ${who} afterwards.`],
+        body: [`${who} leaves the roster. ${mail} This cannot be undone.`, LEAVES_ROOMS, `Its key binding is removed too, so anyone may take the name ${who} afterwards.`],
         button: 'Delete and free the name',
       };
     default:

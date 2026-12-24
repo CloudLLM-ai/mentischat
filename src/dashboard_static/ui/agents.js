@@ -85,6 +85,9 @@
     room_not_found: 'the room is gone',
     operator_protected: 'protected',
   };
+  // Deregister and Delete take the agent out of every room, encrypted ones too (the daemon's
+  // removal drops each membership; a removed agent cannot keep one), unlike Kick all.
+  const LEAVES_ROOMS = 'It also leaves every room it is in, end-to-end encrypted rooms included (Kick all skips those): a removed agent cannot keep a membership.';
   const skipReason = code => SKIP_REASONS[code] || String(code || 'unknown');
 
   // What a destructive action says before it is confirmed: a title, the
@@ -117,6 +120,7 @@
         title: `Deregister ${who}?`,
         paragraphs: [
           `${who} leaves the roster and its ${mail(queued)} discarded. This cannot be undone.`,
+          LEAVES_ROOMS,
           'Its key stays bound, so the name stays reserved for that key: the real agent can reclaim it, and nobody else can take it.',
         ],
         button: 'Deregister',
@@ -127,6 +131,7 @@
         title: `Delete ${who} and free its name?`,
         paragraphs: [
           `${who} leaves the roster and its ${mail(queued)} discarded. This cannot be undone.`,
+          LEAVES_ROOMS,
           `Its key binding is removed too, so anyone may take the name ${who} afterwards.`,
         ],
         button: 'Delete and free the name',
@@ -145,5 +150,11 @@
     return text;
   }
 
-  return { COLUMNS, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult };
+  // Whether the result of an action stays up until dismissed: a Kick all that skipped rooms
+  // lists them, which takes longer to read than a toast's 2.5 s.
+  function holdsResult(r) {
+    return r.action === 'kick-all' && Array.isArray(r.skipped) && r.skipped.length > 0;
+  }
+
+  return { COLUMNS, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult };
 });

@@ -67,6 +67,10 @@ test('each destructive confirmation names the agent and what cannot be undone', 
   const del = A.confirmCopy('delete', { name: 'Solo', queued: 1 });
   assert.match(del.paragraphs.join(' '), /its 1 waiting message is discarded/);
   assert.match(del.paragraphs.join(' '), /anyone may take the name Solo/);
+  // Unlike Kick all, removing an agent takes it out of encrypted rooms too: it cannot keep a membership.
+  for (const c of [dereg, del]) {
+    assert.match(c.paragraphs.join(' '), /It also leaves every room it is in, end-to-end encrypted rooms included \(Kick all skips those\)/);
+  }
   assert.equal(A.confirmCopy('disconnect', orion), null);
 });
 
@@ -130,4 +134,54 @@ test('the confirm window keeps Tab inside its two buttons and the table has a ca
   assert.match(css, /@media \(max-width: 600px\) \{\s*\.agents-sort/);
   assert.match(css, /\.agents-table thead \{ display: none; \}/);
   assert.match(html, /<td class="actions"><div class="row-actions">/);
+});
+
+// The page's toast(), run against a stand-in element and clock: short toasts fade as before,
+// a held one stays until it is clicked or Escape is pressed (or the next toast replaces it).
+function pageToast() {
+  const src = html.match(/\nfunction toast\([\s\S]*?\n}\n/)[0] + html.match(/\nfunction dismissToast\([\s\S]*?\n}\n/)[0];
+  const el = { className: '', textContent: '', title: '', style: {} };
+  const timers = new Map(); let next = 1;
+  const env = {
+    $: () => el,
+    setTimeout: (f, ms) => { timers.set(next, { f, ms }); return next++; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const make = new Function('$', 'setTimeout', 'clearTimeout', `let toastTimer = null;${src}; return { toast, dismissToast };`);
+  return { el, timers, ...make(env.$, env.setTimeout, env.clearTimeout) };
+}
+
+test('a short toast fades after 2.5 s (6 s for an error), as before', () => {
+  const t = pageToast();
+  t.toast('invite copied');
+  assert.equal(t.el.className, 'ok');
+  assert.deepEqual([...t.timers.values()].map(x => x.ms), [2500]);
+  [...t.timers.values()][0].f();
+  assert.equal(t.el.className, '');
+  t.toast('nope', false);
+  assert.deepEqual([...t.timers.values()].map(x => x.ms), [6000]);
+});
+
+test('a held toast stays until dismissed, and the next toast replaces it', () => {
+  const t = pageToast();
+  t.toast('Orion kicked from 1 room: #lobby. Skipped #vault (end-to-end encrypted)', true, true);
+  assert.match(t.el.className, /\bok\b/);
+  assert.equal(t.timers.size, 0, 'no timer: it stays up');
+  assert.match(t.el.title, /Click or press Escape/);
+  t.dismissToast();
+  assert.equal(t.el.className, '');
+  t.toast('held', true, true);
+  t.toast('short');
+  assert.equal(t.el.className, 'ok');
+  assert.equal(t.el.title, '');
+  assert.equal(t.timers.size, 1);
+});
+
+test('the page dismisses a held toast on click or Escape, and holds Kick all results that skipped rooms', () => {
+  assert.match(html, /\$\('toast'\)\.addEventListener\('click', dismissToast\)/);
+  assert.match(html, /ev\.key === 'Escape'[^\n]*dismissToast\(\)/);
+  assert.match(html, /toast\(agentDone\(r\), true, MentisAgents\.holdsResult\(r\)\)/);
+  assert.equal(A.holdsResult({ action: 'kick-all', kicked: ['a'], skipped: [{ room: 'v', reason: 'secure_room' }] }), true);
+  assert.equal(A.holdsResult({ action: 'kick-all', kicked: ['a'], skipped: [] }), false);
+  assert.equal(A.holdsResult({ action: 'deregister', discarded: 0 }), false);
 });

@@ -423,7 +423,14 @@ verification is not dropped: it is set aside whole in the `quarantined_rooms`
 table, logged, and counted at start. A database written by a pre-release 0.6.0
 build that recorded the operator's authority as unsigned `operator` records is
 refused with instructions (restore a copy from before that build, or move the
-file away); nothing is ever granted from such a record.
+file away); nothing is ever granted from such a record, and a legacy
+`snapshot.json` is checked for them too, before anything is opened or removed.
+Importing a legacy `snapshot.json` merges the operator keys the database
+already holds before its rooms are replayed, sets aside (quarantine) every room
+that still fails, in the database and before the file is deleted, and a row of
+the live tables that does not parse after a crash is set aside as the raw text it
+is instead of being skipped and overwritten by the next save. Setting aside
+repeats harmlessly: the same record is kept once.
 
 **Secure is a founder's declaration, not verified encryption.** The daemon
 exempts a room from the operator because its founder said so in the signed

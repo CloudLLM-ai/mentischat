@@ -337,6 +337,7 @@ impl Bus {
     ///
     /// [`StoreError`] when the database cannot be opened, initialized or read.
     pub fn with_store(mut self, path: &Path) -> Result<Self, StoreError> {
+        self.preflight_legacy_snapshot()?;
         let store = db::Store::open(path)?;
         self.attach_store(store, true, false)?;
         Ok(self)
@@ -379,6 +380,7 @@ impl Bus {
         path: &Path,
         journal: Option<JournalConfig>,
     ) -> Result<Self, StoreError> {
+        self.preflight_legacy_snapshot()?;
         let store = db::Store::open(path)?;
         self.attach_store(store, false, true)?;
         match journal {
@@ -440,6 +442,7 @@ impl Bus {
         path: &Path,
         config: JournalConfig,
     ) -> Result<Self, StoreError> {
+        self.preflight_legacy_snapshot()?;
         let store = db::Store::open(path)?;
         self.attach_store(store, false, false)?;
         self.with_journal(config)
@@ -475,6 +478,82 @@ impl Bus {
     /// `consume_snapshot` false keeps the clean-shutdown snapshot row until
     /// [`with_journal`](Self::with_journal) replaces it.
     ///
+    /// Refuse a legacy `snapshot.json` that holds an obsolete unsigned grant,
+    /// before the store is opened, copied or changed.
+    fn preflight_legacy_snapshot(&self) -> Result<(), StoreError> {
+        if !self.legacy_snapshot {
+            return Ok(());
+        }
+        match std::fs::read(snapshot::path(&self.data_dir)) {
+            Ok(bytes) => db::refuse_development_grants_in_snapshot(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// Take over `restored` as the state, keeping the builder settings
+    /// (key registry, signature policy, limits, operator and its keys) that
+    /// were applied to the state it replaces.
+    fn adopt_restored(&mut self, restored: State) {
+        let keyring = self.state.keyring.take();
+        let require_signatures = self.state.require_signatures;
+        let room_capacity = self.state.room_capacity;
+        let byte_budget = self.state.byte_budget;
+        let operator = self.state.operator.get().cloned();
+        let known_keys = self.state.operator_keys.read().clone();
+        self.state = restored;
+        {
+            let mut keys = self.state.operator_keys.write();
+            for key in known_keys {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        if let Some(operator) = operator {
+            let _ = self.state.operator.set(operator);
+        }
+        self.state.keyring = keyring;
+        self.state.require_signatures = require_signatures;
+        self.state.room_capacity = room_capacity;
+        self.state.byte_budget = byte_budget;
+    }
+
+    /// The legacy file was replayed before any store was attached, with only
+    /// its own list of operator keys. Keys the store already holds (a room's
+    /// `adopt` may be signed by one of them) are merged first and the file is
+    /// replayed again, so a room is not quarantined for a key that is
+    /// known. A no-op when the store adds nothing.
+    fn replay_legacy_with_stored_keys(&mut self, store: &db::Store) -> Result<(), StoreError> {
+        let stored = store.load_operator_keys()?;
+        let known = self.state.operator_keys.read().clone();
+        let new_keys = stored
+            .iter()
+            .any(|hex| hex.parse().is_ok_and(|key| !known.contains(&key)));
+        if !new_keys {
+            return Ok(());
+        }
+        let bytes = std::fs::read(snapshot::path(&self.data_dir))?;
+        let mut parsed = snapshot::parse(&bytes)
+            .map_err(|e| StoreError::Corrupt(format!("the legacy snapshot: {e}")))?;
+        for hex in stored {
+            if !parsed.operator_keys.contains(&hex) {
+                parsed.operator_keys.push(hex);
+            }
+        }
+        self.adopt_restored(snapshot::rebuild(parsed));
+        Ok(())
+    }
+
+    /// Write every room the replay could not verify to the store's
+    /// quarantine, whole.
+    fn quarantine_failed_rooms(&self, store: &db::Store, now: u64) -> Result<(), StoreError> {
+        for (rec, why) in std::mem::take(&mut *self.state.quarantine.lock()) {
+            store.quarantine_room(&rec, &why, now)?;
+        }
+        Ok(())
+    }
+
     /// `staged` also leaves the start counter and every other consuming step to
     /// [`commit_startup`](Self::commit_startup).
     fn attach_store(
@@ -491,36 +570,19 @@ impl Bus {
         // Read before `restore_state`, which consumes the snapshot row.
         self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;
         if has_legacy_state {
+            if self.legacy_snapshot {
+                self.replay_legacy_with_stored_keys(&store)?;
+            }
+            // Set aside, durably, before the sync below replaces the live
+            // tables and before the file is removed: what the replay could
+            // not verify must not exist only in the file about to go.
+            self.quarantine_failed_rooms(&store, now)?;
             store.sync_live_entities(&self.state, now)?;
-        } else if let Some(restored) = store.restore_state(consume_snapshot)? {
-            // Preserve builder settings already applied to `self.state`.
-            let keyring = self.state.keyring.take();
-            let require_signatures = self.state.require_signatures;
-            let room_capacity = self.state.room_capacity;
-            let byte_budget = self.state.byte_budget;
-            let operator = self.state.operator.get().cloned();
-            let known_keys = self.state.operator_keys.read().clone();
-            self.state = restored;
-            {
-                let mut keys = self.state.operator_keys.write();
-                for key in known_keys {
-                    if !keys.contains(&key) {
-                        keys.push(key);
-                    }
-                }
-            }
-            if let Some(operator) = operator {
-                let _ = self.state.operator.set(operator);
-            }
-            self.state.keyring = keyring;
-            self.state.require_signatures = require_signatures;
-            self.state.room_capacity = room_capacity;
-            self.state.byte_budget = byte_budget;
+        } else if let Some(restored) = store.restore_state(consume_snapshot, now)? {
+            self.adopt_restored(restored);
             // Rooms that failed verification are set aside whole before
             // anything can save over them.
-            for (rec, why) in std::mem::take(&mut *self.state.quarantine.lock()) {
-                store.quarantine_room(&rec, &why, now)?;
-            }
+            self.quarantine_failed_rooms(&store, now)?;
         }
         if self.legacy_snapshot {
             // Write the whole legacy state (unread mail included) into the

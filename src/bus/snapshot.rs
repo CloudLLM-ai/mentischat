@@ -89,7 +89,7 @@ pub fn remove_snapshot(data_dir: &Path) -> Result<(), SnapshotError> {
     }
 }
 
-fn path(data_dir: &Path) -> PathBuf {
+pub(super) fn path(data_dir: &Path) -> PathBuf {
     data_dir.join(SNAPSHOT_FILE)
 }
 

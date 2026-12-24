@@ -1,0 +1,206 @@
+//! Importing state (a legacy `snapshot.json`, or the live tables after a
+//! crash) must never be the step that loses the only copy of a room: what
+//! cannot be restored is set aside in `quarantined_rooms` before anything is
+//! deleted, the keys of every source are merged before a room is replayed,
+//! and an obsolete grant in `snapshot.json` is refused like one in the
+//! database. (Third review of the operator feature.)
+
+mod common;
+
+use common::{name, register, room};
+use mentischat::bus::SignedRequest;
+use mentischat::bus::{Bus, Role, StoreError, STORE_FILE};
+use mentischat::dashboard::operator::Operator;
+use mentischat::signed::{hex_encode, register_key_payload, Keypair, SignedOp};
+use serde_json::{json, Value};
+
+fn open(dir: &std::path::Path) -> Result<Bus, StoreError> {
+    Bus::new(dir).unwrap().with_store(&dir.join(STORE_FILE))
+}
+
+fn operator() -> (tempfile::TempDir, Operator) {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("operator.key");
+    std::fs::write(&seed, format!("{}\n", hex_encode(&[9; 32]))).unwrap();
+    std::fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let op = Operator::open(name("Boss"), Some(dir.path())).unwrap();
+    (dir, op)
+}
+
+/// A legacy snapshot with alice's room `lobby` and the operator seated in it.
+async fn legacy_snapshot() -> Vec<u8> {
+    let (_d, bus) = common::fresh_bus("import-q");
+    register(&bus, &["alice", "bob"]).await;
+    let alice = Keypair::from_seed([1; 32]);
+    let key = alice.public();
+    let sig = alice.sign(&register_key_payload("alice", &key));
+    bus.register_key(&name("alice"), key, &sig).await.unwrap();
+    let create = SignedOp::Create {
+        description: String::new(),
+        public: true,
+    };
+    let signature = alice.sign(&create.payload("lobby", "alice", 1));
+    bus.signed_op(SignedRequest {
+        agent: name("alice"),
+        room: room("lobby"),
+        counter: 1,
+        op: create,
+        signature,
+    })
+    .await
+    .unwrap();
+    let (_k, op) = operator();
+    op.present(&bus).await.unwrap();
+    op.adopt_pending(&bus).await.unwrap();
+    bus.snapshot_bytes()
+}
+
+/// The same snapshot with its list of operator keys emptied, as an import
+/// whose room cannot verify on its own.
+fn without_keys(bytes: &[u8]) -> Vec<u8> {
+    let mut snap: Value = serde_json::from_slice(bytes).unwrap();
+    snap["operator_keys"] = json!([]);
+    snap.to_string().into_bytes()
+}
+
+fn quarantined(dir: &std::path::Path) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(dir.join(STORE_FILE)).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name, record_json FROM quarantined_rooms ORDER BY id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows
+}
+
+async fn boss_is_seated(bus: &Bus) -> bool {
+    bus.signed_room_info(&name("alice"), &room("lobby"))
+        .await
+        .map(|info| {
+            info.members.iter().any(|m| {
+                m.agent == "Boss"
+                    && matches!(m.role, Role::Operator | Role::Admin | Role::Participant)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// A legacy snapshot whose room cannot be verified keeps that room in the
+/// quarantine table when the file is imported and removed: the file was the
+/// only copy.
+#[tokio::test]
+async fn test_a_legacy_import_quarantines_a_room_that_fails_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("snapshot.json"),
+        without_keys(&legacy_snapshot().await),
+    )
+    .unwrap();
+    let bus = open(dir.path()).unwrap();
+    assert_eq!(bus.quarantined_rooms(), 1);
+    bus.close().await;
+    let kept = quarantined(dir.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].1.contains("lobby"));
+    assert!(!dir.path().join("snapshot.json").exists());
+}
+
+/// Operator keys only the database knows are merged before the snapshot's
+/// rooms are replayed, so a room whose `adopt` needs one verifies.
+#[tokio::test]
+async fn test_a_legacy_import_uses_the_keys_the_database_already_holds() {
+    let bytes = legacy_snapshot().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
+    open(dir.path()).unwrap().close().await;
+    // A later start finds an old file whose key list lacks the key; the
+    // database (kept) has it.
+    let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
+    for table in ["rooms", "agents", "state_snapshot"] {
+        conn.execute(&format!("DELETE FROM {table}"), []).unwrap();
+    }
+    drop(conn);
+    std::fs::write(dir.path().join("snapshot.json"), without_keys(&bytes)).unwrap();
+    let bus = open(dir.path()).unwrap();
+    assert_eq!(bus.quarantined_rooms(), 0);
+    assert!(boss_is_seated(&bus).await);
+}
+
+/// A repeat of the same failed import does not pile up duplicate rows.
+#[tokio::test]
+async fn test_quarantine_is_idempotent_across_repeated_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = without_keys(&legacy_snapshot().await);
+    std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
+    open(dir.path()).unwrap();
+    // The crash left the file and the row; the same import runs again.
+    std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
+    open(dir.path()).unwrap();
+    assert_eq!(quarantined(dir.path()).len(), 1);
+}
+
+/// An obsolete unsigned grant in `snapshot.json` is refused like one in the
+/// database: nothing is opened, copied or removed.
+#[tokio::test]
+async fn test_a_legacy_snapshot_with_an_unsigned_grant_is_refused_untouched() {
+    let mut snap: Value = serde_json::from_slice(&legacy_snapshot().await).unwrap();
+    snap["rooms"][0]["signed"]["journal"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({"agent": "boss", "key": Keypair::from_seed([9; 32]).public().to_hex(),
+                     "counter": 0, "signature": "", "kind": "operator"}),
+        );
+    let bytes = snap.to_string().into_bytes();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
+    let err = open(dir.path()).err().expect("refused");
+    assert!(
+        matches!(&err, StoreError::DevelopmentGrants { rooms } if rooms == &["lobby"]),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("snapshot.json")).unwrap(),
+        bytes
+    );
+    assert!(!dir.path().join(STORE_FILE).exists(), "no database made");
+}
+
+/// After a crash the live tables are the authority; a row that does not parse
+/// is set aside as raw text, and is still there after the next clean stop
+/// (which saves only what was restored).
+#[tokio::test]
+async fn test_a_malformed_crash_row_is_quarantined_as_raw_text() {
+    let dir = tempfile::tempdir().unwrap();
+    open(dir.path()).unwrap().close().await;
+    let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
+    conn.execute("DELETE FROM state_snapshot", []).unwrap();
+    conn.execute(
+        "INSERT INTO agents(name_folded, name, record_json, updated_ms) VALUES('zed','Zed','{broken agent',1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rooms(name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
+         VALUES('lab','lab',0,1,0,'','{broken room',1,1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    open(dir.path()).unwrap().close().await;
+    open(dir.path()).unwrap().close().await;
+    let kept = quarantined(dir.path());
+    assert!(
+        kept.iter()
+            .any(|(n, raw)| n == "lab" && raw == "{broken room"),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter().any(|(_, raw)| raw == "{broken agent"),
+        "{kept:?}"
+    );
+    assert_eq!(kept.len(), 2, "no duplicates: {kept:?}");
+}

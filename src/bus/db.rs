@@ -1367,10 +1367,24 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+        self.quarantine_raw(&rec.name, reason, &json, now_ms)
+    }
+
+    /// Set aside `raw` (a record exactly as it was found, which may not parse
+    /// at all) under `name`. Idempotent: the same name and text is kept once,
+    /// so a start that is repeated after a refusal does not pile up copies.
+    pub(super) fn quarantine_raw(
+        &self,
+        name: &str,
+        reason: &str,
+        raw: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
         self.conn.lock().execute(
             "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
-             VALUES(?1, ?2, ?3, ?4)",
-            params![rec.name, reason, json, now_ms as i64],
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (SELECT 1 FROM quarantined_rooms WHERE name = ?1 AND record_json = ?3)",
+            params![name, reason, raw, now_ms as i64],
         )?;
         Ok(())
     }
@@ -1633,6 +1647,7 @@ impl Store {
     pub(super) fn restore_state(
         &self,
         consume_snapshot: bool,
+        now_ms: u64,
     ) -> Result<Option<State>, StoreError> {
         let conn = self.conn.lock();
         let stored_next_id: u64 = conn
@@ -1670,27 +1685,42 @@ impl Store {
         }
 
         // Crash-recovery path: rebuild from live `agents` and `rooms` tables.
+        let mut unreadable: Vec<(String, String, String)> = Vec::new();
         let mut agents = Vec::new();
         {
-            let mut stmt = conn.prepare("SELECT record_json FROM agents ORDER BY name_folded")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut stmt =
+                conn.prepare("SELECT name, record_json FROM agents ORDER BY name_folded")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
             for row in rows {
-                let raw = row?;
-                if let Ok(rec) = serde_json::from_str::<AgentRec>(&raw) {
-                    agents.push(rec);
+                let (name, raw) = row?;
+                match serde_json::from_str::<AgentRec>(&raw) {
+                    Ok(rec) => agents.push(rec),
+                    Err(e) => unreadable.push((format!("agent:{name}"), e.to_string(), raw)),
                 }
             }
         }
         let mut rooms = Vec::new();
         {
-            let mut stmt = conn.prepare("SELECT record_json FROM rooms ORDER BY name_folded")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut stmt =
+                conn.prepare("SELECT name, record_json FROM rooms ORDER BY name_folded")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
             for row in rows {
-                let raw = row?;
-                if let Ok(rec) = serde_json::from_str::<RoomRec>(&raw) {
-                    rooms.push(rec);
+                let (name, raw) = row?;
+                match serde_json::from_str::<RoomRec>(&raw) {
+                    Ok(rec) => rooms.push(rec),
+                    Err(e) => unreadable.push((name, e.to_string(), raw)),
                 }
             }
+        }
+        // A row that does not parse is set aside as the raw text it is, before
+        // anything can save over the tables: it is not silently skipped.
+        drop(conn);
+        for (name, why, raw) in &unreadable {
+            self.quarantine_raw(name, &format!("unreadable record: {why}"), raw, now_ms)?;
         }
         if agents.is_empty() && rooms.is_empty() {
             return Ok(None);
@@ -2450,24 +2480,8 @@ fn refuse_development_grants(path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let has_grant = |room: &serde_json::Value| {
-        room.pointer("/signed/journal")
-            .and_then(|j| j.as_array())
-            .is_some_and(|journal| {
-                journal.iter().any(|r| {
-                    matches!(
-                        r.get("kind").and_then(|k| k.as_str()),
-                        Some("operator" | "operator_revoked")
-                    )
-                })
-            })
-    };
-    let name_of = |room: &serde_json::Value| {
-        room.get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("?")
-            .to_string()
-    };
+    let has_grant = room_has_unsigned_grant;
+    let name_of = room_label;
     let mut rooms: Vec<String> = Vec::new();
     let tolerant = |e: rusqlite::Error| match e {
         rusqlite::Error::SqliteFailure(_, Some(m)) if m.contains("no such table") => None,
@@ -2516,6 +2530,57 @@ fn refuse_development_grants(path: &Path) -> Result<(), StoreError> {
             }
         }
     }
+    rooms.sort();
+    rooms.dedup();
+    if rooms.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::DevelopmentGrants { rooms })
+    }
+}
+
+/// Whether the room record `room` (JSON) has an unsigned `operator` or
+/// `operator_revoked` record in its signed journal.
+fn room_has_unsigned_grant(room: &serde_json::Value) -> bool {
+    room.pointer("/signed/journal")
+        .and_then(|j| j.as_array())
+        .is_some_and(|journal| {
+            journal.iter().any(|r| {
+                matches!(
+                    r.get("kind").and_then(|k| k.as_str()),
+                    Some("operator" | "operator_revoked")
+                )
+            })
+        })
+}
+
+/// The name of the room record `room` (JSON), `?` when it has none.
+fn room_label(room: &serde_json::Value) -> String {
+    room.get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("?")
+        .to_string()
+}
+
+/// [`refuse_development_grants`] for a legacy `snapshot.json` (`bytes`), which
+/// is an import source like the database's own rows and is checked the same
+/// way before anything is opened, copied or removed.
+///
+/// # Errors
+///
+/// [`StoreError::DevelopmentGrants`] naming the rooms.
+pub(super) fn refuse_development_grants_in_snapshot(bytes: &[u8]) -> Result<(), StoreError> {
+    let Ok(snap) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(());
+    };
+    let mut rooms: Vec<String> = snap
+        .get("rooms")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|room| room_has_unsigned_grant(room))
+        .map(room_label)
+        .collect();
     rooms.sort();
     rooms.dedup();
     if rooms.is_empty() {

@@ -1410,9 +1410,14 @@ fn test_two_first_installers_persist_only_the_winners_key() {
 #[tokio::test]
 async fn test_demoting_a_retired_operator_does_not_make_it_an_heir() {
     let (_d, first) = common::fresh_bus("god-demote-heir");
-    let (alice, bob) = lobbies(&first).await;
+    let (alice, bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    alice.enroll(&first).await;
+    bob.enroll(&first).await;
+    alice.op(&first, "lobby", 1, create(true)).await.unwrap();
+    // Boss is seated before Bob joins: the longest-seated member after Alice.
     let (_k, old_op) = operator("Boss", 9);
     old_op.present(&first).await.unwrap();
+    bob.op(&first, "lobby", 1, SignedOp::Join).await.unwrap();
     let second = restart(&first).await;
     let (_k2, new_op) = operator("Chief", 8);
     new_op.present(&second).await.unwrap();

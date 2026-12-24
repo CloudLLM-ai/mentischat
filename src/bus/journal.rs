@@ -514,7 +514,21 @@ impl Bus {
     /// # Errors
     ///
     /// [`StoreError`] when no store is attached or SQLite fails.
-    pub fn with_journal(mut self, config: JournalConfig) -> Result<Self, StoreError> {
+    pub fn with_journal(self, config: JournalConfig) -> Result<Self, StoreError> {
+        self.with_journal_inner(config, true)
+    }
+
+    /// [`with_journal`](Self::with_journal) without the final rewrite, which
+    /// [`commit_startup`](Self::commit_startup) runs.
+    pub(super) fn with_journal_staged(self, config: JournalConfig) -> Result<Self, StoreError> {
+        self.with_journal_inner(config, false)
+    }
+
+    fn with_journal_inner(
+        mut self,
+        config: JournalConfig,
+        rewrite: bool,
+    ) -> Result<Self, StoreError> {
         let Some(store) = &self.store else {
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -535,13 +549,15 @@ impl Bus {
                 st.direct_counter = st.direct_counter.max(counter);
             }
         }
-        let next_id = self.state.next_id.0.load(Relaxed);
-        store.replace_journal(
-            &snapshot::direct_mail(&self.state),
-            &[],
-            self.now_ms(),
-            next_id,
-        )?;
+        if rewrite {
+            let next_id = self.state.next_id.0.load(Relaxed);
+            store.replace_journal(
+                &snapshot::direct_mail(&self.state),
+                &[],
+                self.now_ms(),
+                next_id,
+            )?;
+        }
         self.restored_from_snapshot = false;
         self.journal = Some(journal);
         Ok(self)

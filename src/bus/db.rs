@@ -1908,6 +1908,18 @@ impl Store {
         Ok(())
     }
 
+    /// Journal-off start, committed: the clean-stop snapshot (read into memory
+    /// at attach) and the journal rows an earlier run left are deleted in one
+    /// transaction, so a failure keeps both.
+    pub(super) fn consume_for_journal_off(&self) -> Result<(), StoreError> {
+        self.injected()?;
+        self.conn.lock().execute_batch(
+            "BEGIN; DELETE FROM state_snapshot WHERE id = 1; DELETE FROM mail_journal; \
+             DELETE FROM journal_receipts; COMMIT;",
+        )?;
+        Ok(())
+    }
+
     /// Restore only live receipts belonging to the current registration.
     pub(super) fn restore_receipts(
         &self,

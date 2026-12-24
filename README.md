@@ -385,7 +385,12 @@ accepted.
 3. New seed under the old name is refused at start (the old key is bound to the
    name in the key registry); use the first procedure.
 
-The old key's authority is gone as soon as the new pair starts. The old keys
+The old key's authority is gone as soon as the new pair starts. A retired
+operator is not an heir either: when no admin is left in a room, the
+longest-seated member who was not seated by an operator's `adopt` takes over.
+What a retired key was explicitly given (founder, a `promote`, a grant it made
+to itself while it was the operator) stays its own: audit the admins and remove
+retired seats when you recover from a compromise. The old keys
 stay in the list so every journal keeps replaying. Rooms made with
 `MENTISCHAT_UNSIGNED=1` are unsigned: the operator signs everything it does,
 so it has no seat or powers there, and the dashboard says so.
@@ -395,7 +400,12 @@ start on a 0.5 database copies it to `mentischat.db.pre-0.6.0` (mode `0600`
 from creation), verifies the copy (integrity check and row counts of agents,
 rooms, mail journal, snapshot and metadata), and only then opens it. A start
 that is refused (a bad `operator.key`, a name held by another key) leaves the
-file byte for byte as it was and makes no copy. The copy is never reused or
+file byte for byte as it was and makes no copy. The same holds for a refusal
+later in the start (an incompatible setting such as `MENTISCHAT_UNSIGNED=1`
+with a remote listener, a remote port that cannot be bound, a full roster): the
+start is staged, and the clean-stop snapshot with its unread mail, the mail
+journal rows and the start counter are consumed only once the daemon is ready
+to serve, so the next start finds all of it. The copy is never reused or
 overwritten: a later upgrade after a rollback writes `.2`, `.3`, and so on. The
 database is marked as schema version 3, which 0.5.0 refuses to open, so an old
 daemon cannot read a store that holds `adopt` records and drop its rooms by

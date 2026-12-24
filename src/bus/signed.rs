@@ -364,14 +364,19 @@ impl SignedState {
 
     /// Whether `name` (folded) is the daemon's current operator in this room:
     /// the pair the daemon knows, pinned here, in a room that is not
-    /// end-to-end encrypted. Only then do its live powers and protections
-    /// apply; a past operator key that replays is an ordinary member.
+    /// end-to-end encrypted, **and** seated by its own signed `adopt` under
+    /// that key. Only then do its live powers and protections apply; a past
+    /// operator key that replays is an ordinary member, and so is a plain pin
+    /// without an adoption (a member that joined the way anyone does, as the
+    /// 0.5 operator did): the keeper adopts it, and until then it has no extra
+    /// authority a replay could not reproduce.
     pub(super) fn is_live_operator(&self, name: &str) -> bool {
         !self.secure
-            && self
-                .operator
-                .as_ref()
-                .is_some_and(|op| op.name == name && self.pins.get(name) == Some(&op.key))
+            && self.operator.as_ref().is_some_and(|op| {
+                op.name == name
+                    && self.pins.get(name) == Some(&op.key)
+                    && self.adopted.get(name) == Some(&op.key)
+            })
     }
 
     /// The role of the member `name` (folded).
@@ -459,9 +464,14 @@ impl SignedState {
         if self.admins.iter().any(|a| self.pins.contains_key(a)) {
             return self.admins.contains(name);
         }
+        // Succession: with no admin left, the longest-seated member. An
+        // automatic seat (the operator's own adopt) is not an heir: a retired
+        // operator must not inherit a room by having been seated early.
         self.seats
             .iter()
-            .filter(|(n, _)| self.pins.contains_key(n.as_str()))
+            .filter(|(n, _)| {
+                self.pins.contains_key(n.as_str()) && !self.adopted.contains_key(n.as_str())
+            })
             .min_by_key(|(n, seat)| (**seat, n.as_str()))
             .is_some_and(|(n, _)| n == name)
     }
@@ -508,7 +518,11 @@ impl SignedState {
                 self.admins.insert(target.clone());
             }
             SignedOp::Demote { .. } => {
-                if !self.admins.remove(&target) {
+                // Journals written before admin rights were derived stored an
+                // operator's adopt as an admin grant: a replay lets a demotion
+                // of such a seat stand, as it was accepted then.
+                let legacy = self.replaying && self.adopted.remove(&target).is_some();
+                if !self.admins.remove(&target) && !legacy {
                     return Err(Deny::NoTarget);
                 }
             }
@@ -546,7 +560,7 @@ impl SignedState {
         let Some(operator) = self.operator.as_ref().filter(|_| !self.secure) else {
             return false;
         };
-        if self.pins.get(&operator.name) != Some(&operator.key) {
+        if !self.is_live_operator(&operator.name) {
             return false;
         }
         match op {

@@ -1090,6 +1090,7 @@ impl Bus {
             legacy_snapshot: false,
             joined: std::sync::OnceLock::new(),
             welcome: crate::welcome::WelcomeStats::default(),
+            startup: parking_lot::Mutex::new(super::Startup::Done),
         })
     }
 

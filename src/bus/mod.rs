@@ -238,6 +238,23 @@ pub struct Bus {
     joined: std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentName>>,
     /// Counts of welcomes sent and skipped, see [`welcome_stats`](Self::welcome_stats).
     welcome: crate::welcome::WelcomeStats,
+    /// What a staged start (see [`with_staged_store`](Self::with_staged_store))
+    /// still has to consume once the daemon is ready.
+    startup: parking_lot::Mutex<Startup>,
+}
+
+/// The consuming steps of a staged start that [`Bus::commit_startup`] has not
+/// run yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    /// Nothing is pending (an unstaged start, or the commit already ran).
+    Done,
+    /// Journal on: the journal rewrite, which also deletes the clean-stop
+    /// snapshot, is pending.
+    ReplaceJournal,
+    /// Journal off: deleting the clean-stop snapshot and the journal rows is
+    /// pending.
+    JournalOff,
 }
 
 impl Bus {
@@ -285,6 +302,7 @@ impl Bus {
             restored_from_snapshot: false,
             joined: std::sync::OnceLock::new(),
             welcome: crate::welcome::WelcomeStats::default(),
+            startup: parking_lot::Mutex::new(Startup::Done),
         })
     }
 
@@ -320,8 +338,89 @@ impl Bus {
     /// [`StoreError`] when the database cannot be opened, initialized or read.
     pub fn with_store(mut self, path: &Path) -> Result<Self, StoreError> {
         let store = db::Store::open(path)?;
-        self.attach_store(store, true)?;
+        self.attach_store(store, true, false)?;
         Ok(self)
+    }
+
+    /// The daemon's way to attach the store: everything is opened, validated
+    /// and read, but nothing that cannot be undone is done. The clean-stop
+    /// snapshot (and with it the unread direct mail), the mail journal rows
+    /// and the start counter are left exactly as they were until
+    /// [`commit_startup`](Self::commit_startup), which the daemon calls once
+    /// it is ready to serve. A later refusal (an incompatible setting, a
+    /// listener that cannot be bound, a full roster) therefore loses nothing,
+    /// and the next start finds the original. `journal` is the mail journal's
+    /// configuration, or `None` to run with the journal off.
+    ///
+    /// A bus dropped before the commit has changed nothing in the store but
+    /// additive records (rooms and keys the start itself had to write).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] as for [`with_store`](Self::with_store).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = std::env::temp_dir().join("mentischat_staged_doc");
+    /// std::fs::create_dir_all(&dir)?;
+    /// let bus = mentischat::bus::Bus::new(&dir)?
+    ///     .with_staged_store(&dir.join("mentischat.db"), None)?;
+    /// // ... bind listeners, claim names: a refusal here consumes nothing ...
+    /// bus.commit_startup()?;
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok(())
+    /// # }
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(example()).unwrap();
+    /// ```
+    pub fn with_staged_store(
+        mut self,
+        path: &Path,
+        journal: Option<JournalConfig>,
+    ) -> Result<Self, StoreError> {
+        let store = db::Store::open(path)?;
+        self.attach_store(store, false, true)?;
+        match journal {
+            Some(config) => {
+                self = self.with_journal_staged(config)?;
+                *self.startup.lock() = Startup::ReplaceJournal;
+            }
+            None => *self.startup.lock() = Startup::JournalOff,
+        }
+        Ok(self)
+    }
+
+    /// Run the consuming steps a staged start held back: count the start,
+    /// then rewrite the journal from memory (journal on) or delete the
+    /// clean-stop snapshot and the journal rows (journal off), in one
+    /// transaction. Call it when the daemon is ready; calling it again, or on
+    /// a bus that was not staged, does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when SQLite fails; nothing was consumed then and the
+    /// call may be repeated.
+    pub fn commit_startup(&self) -> Result<(), StoreError> {
+        let mut pending = self.startup.lock();
+        let Some(store) = &self.store else {
+            *pending = Startup::Done;
+            return Ok(());
+        };
+        let now = self.now_ms();
+        match *pending {
+            Startup::Done => return Ok(()),
+            Startup::ReplaceJournal => store.replace_journal(
+                &snapshot::direct_mail(&self.state),
+                &[],
+                now,
+                self.state.next_id.0.load(Ordering::Relaxed),
+            )?,
+            Startup::JournalOff => store.consume_for_journal_off()?,
+        }
+        *pending = Startup::Done;
+        let _ = store.record_daemon_start(now)?;
+        Ok(())
     }
 
     /// [`with_store`](Self::with_store) followed by
@@ -342,7 +441,7 @@ impl Bus {
         config: JournalConfig,
     ) -> Result<Self, StoreError> {
         let store = db::Store::open(path)?;
-        self.attach_store(store, false)?;
+        self.attach_store(store, false, false)?;
         self.with_journal(config)
     }
 
@@ -369,15 +468,25 @@ impl Bus {
     /// [`StoreError`] when SQLite initialization fails.
     pub fn with_memory_store(mut self) -> Result<Self, StoreError> {
         let store = db::Store::open_in_memory()?;
-        self.attach_store(store, true)?;
+        self.attach_store(store, true, false)?;
         Ok(self)
     }
 
     /// `consume_snapshot` false keeps the clean-shutdown snapshot row until
     /// [`with_journal`](Self::with_journal) replaces it.
-    fn attach_store(&mut self, store: db::Store, consume_snapshot: bool) -> Result<(), StoreError> {
+    ///
+    /// `staged` also leaves the start counter and every other consuming step to
+    /// [`commit_startup`](Self::commit_startup).
+    fn attach_store(
+        &mut self,
+        store: db::Store,
+        consume_snapshot: bool,
+        staged: bool,
+    ) -> Result<(), StoreError> {
         let now = self.now_ms();
-        let _ = store.record_daemon_start(now)?;
+        if !staged {
+            let _ = store.record_daemon_start(now)?;
+        }
         let has_legacy_state = self.state.roster.len() > 0 || self.state.rooms.len() > 0;
         // Read before `restore_state`, which consumes the snapshot row.
         self.restored_from_snapshot = has_legacy_state || store.has_clean_snapshot()?;

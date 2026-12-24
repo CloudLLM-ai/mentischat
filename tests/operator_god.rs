@@ -1230,3 +1230,116 @@ async fn test_a_broadcast_reports_each_room_once_with_stable_codes() {
     assert!(report.failed.is_empty() && report.unseated.is_empty());
     assert_eq!(Unseated::Watermarks.code(), "key_space_full");
 }
+
+/// A 0.5 operator that joined a room the way anyone does holds a plain pin: it
+/// has no extra authority until its own signed `adopt` is journaled, because a
+/// replay could not reproduce authority nobody signed. It is reported as
+/// pending, the keeper adopts it, and then a pause by the operator replays on
+/// a clean stop and after a crash instead of quarantining the room.
+#[tokio::test]
+async fn test_a_plain_member_operator_needs_an_adopt_before_it_has_authority() {
+    for clean in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(STORE_FILE);
+        let bus = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+        let alice = Actor::new("alice", 1);
+        let boss = Actor::new("Boss", 9);
+        alice.enroll(&bus).await;
+        boss.enroll(&bus).await;
+        alice.op(&bus, "lobby", 1, create(true)).await.unwrap();
+        boss.op(&bus, "lobby", 1, SignedOp::Join).await.unwrap();
+        let (_k, op) = operator("Boss", 9);
+        bus.set_operator(&name("Boss"), op.public_key()).unwrap();
+        assert_eq!(
+            role_of(&bus, "alice", "lobby", "Boss").await,
+            Some(Role::Participant),
+            "a plain pin is not the operator"
+        );
+        assert_eq!(bus.operator_coverage()[0].reason, Unseated::Pending);
+        let err = boss
+            .op(&bus, "lobby", 2, SignedOp::Pause)
+            .await
+            .unwrap_err();
+        assert_eq!(code(err), "not_an_admin");
+        op.adopt_pending(&bus).await.unwrap();
+        assert!(bus.operator_coverage().is_empty(), "adopted");
+        assert_eq!(
+            role_of(&bus, "alice", "lobby", "Boss").await,
+            Some(Role::Operator)
+        );
+        op.act(&bus, &room("lobby"), SignedOp::Pause).await.unwrap();
+        if clean {
+            bus.close().await;
+        } else {
+            drop(bus);
+        }
+        let back = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+        let info = back
+            .signed_room_info(&name("alice"), &room("lobby"))
+            .await
+            .expect("the room replays, it is not quarantined");
+        assert!(info.paused, "clean: {clean}");
+        assert_eq!(back.quarantined_rooms(), 0);
+    }
+}
+
+/// A journal written when `adopt` stored an admin grant (9c398f11): the
+/// operator's adopt, a later demotion of that seat by the founder, replays.
+/// The grant is no longer stored, but what was accepted still is.
+#[tokio::test]
+async fn test_an_old_adopt_stored_as_admin_then_demoted_still_replays() {
+    let (_d, first) = common::fresh_bus("god-legacy-demote");
+    let (alice, _bob) = lobbies(&first).await;
+    let (_k, op) = operator("Boss", 9);
+    op.present(&first).await.unwrap();
+    // Boss is a retired operator in the next incarnation, so the founder can
+    // promote and demote it like any member.
+    let bus = restart(&first).await;
+    let promote = SignedOp::Promote {
+        target: "Boss".into(),
+    };
+    alice.op(&bus, "lobby", 40, promote).await.unwrap();
+    let demote = SignedOp::Demote {
+        target: "Boss".into(),
+    };
+    alice.op(&bus, "lobby", 41, demote).await.unwrap();
+    // The old daemon never journaled the promotion (the adopt was the grant):
+    // take it out, leaving the adopt followed by the demotion.
+    let mut snap: serde_json::Value = serde_json::from_slice(&bus.snapshot_bytes()).unwrap();
+    for room in snap["rooms"].as_array_mut().unwrap() {
+        if let Some(journal) = room["signed"]["journal"].as_array_mut() {
+            journal.retain(|r| r["kind"] != "promote");
+        }
+    }
+    let back = Bus::from_snapshot_bytes(&serde_json::to_vec(&snap).unwrap()).unwrap();
+    assert_eq!(back.quarantined_rooms(), 0, "the history verifies");
+    assert!(back
+        .signed_room_info(&name("alice"), &room("lobby"))
+        .await
+        .is_ok());
+}
+
+/// A retired operator seated early is not the heir of a room: when the founder
+/// leaves, succession does not fall to an automatic seat.
+#[tokio::test]
+async fn test_a_retired_operator_does_not_inherit_a_room_by_succession() {
+    let (_d, bus) = common::fresh_bus("god-succession");
+    let (alice, bob) = lobbies(&bus).await;
+    let (_k, old_op) = operator("Boss", 9);
+    old_op.present(&bus).await.unwrap();
+    alice.op(&bus, "lobby", 50, SignedOp::Leave).await.unwrap();
+    let back = restart(&bus).await;
+    let (_k2, new_op) = operator("Chief", 8);
+    new_op.present(&back).await.unwrap();
+    // Bob, a plain member, is the heir; the retired Boss is not.
+    assert_eq!(
+        role_of(&back, "bob", "lobby", "Boss").await,
+        Some(Role::Participant)
+    );
+    let err = old_op
+        .act(&back, &room("lobby"), SignedOp::Pause)
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "not_an_admin");
+    bob.op(&back, "lobby", 3, SignedOp::Pause).await.unwrap();
+}

@@ -271,6 +271,21 @@ async fn run_daemon() -> ExitCode {
         None => None,
     };
 
+    let unsigned = match mentischat::config::unsigned_flag(|var| std::env::var(var).ok()) {
+        Ok(unsigned) => unsigned,
+        Err(e) => {
+            eprintln!("mentischat: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Incompatible settings are refused here, before the store is opened.
+    if remote.is_some() && unsigned {
+        eprintln!(
+            "mentischat: MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1"
+        );
+        return ExitCode::from(2);
+    }
+
     // The gateway's settings fail fast too; a gateway port that cannot be
     // bound does not (the supervisor retries it).
     #[cfg(feature = "e2e")]
@@ -333,13 +348,6 @@ async fn run_daemon() -> ExitCode {
                 .and_then(|()| Bus::with_retention(&data_dir, retention))
         }
         other => other,
-    };
-    let unsigned = match mentischat::config::unsigned_flag(|var| std::env::var(var).ok()) {
-        Ok(unsigned) => unsigned,
-        Err(e) => {
-            eprintln!("mentischat: {e}");
-            return ExitCode::from(2);
-        }
     };
     let bus = match opened {
         Ok(bus) if unsigned => {
@@ -422,16 +430,12 @@ async fn run_daemon() -> ExitCode {
     // deletes what an earlier persisted run left and keeps its statistics in
     // an in-memory database.
     let store_path = data_dir.join(mentischat::bus::STORE_FILE);
+    // Staged: the store is opened and read, but the clean-stop snapshot, the
+    // mail journal and the start counter are consumed only by
+    // `commit_startup`, once the daemon is ready, so every refusal on the way
+    // leaves the original for the next start.
     let attached = if persist {
-        match journal {
-            // One call: the clean-stop snapshot is kept until the journal
-            // rewrite commits, so a failure here loses no mail.
-            Some(config) => bus.with_journaled_store(&store_path, config),
-            // Journal off: rows an earlier run left are stale, so wipe them.
-            None => bus
-                .with_store(&store_path)
-                .and_then(mentischat::bus::Bus::with_journal_off),
-        }
+        bus.with_staged_store(&store_path, journal)
     } else {
         mentischat::bus::remove_store_files(&store_path)
             .map_err(mentischat::bus::StoreError::Io)
@@ -476,9 +480,6 @@ async fn run_daemon() -> ExitCode {
     runtime_config.attach_bus(bus.clone());
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
     let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
-    let journal_flusher = bus
-        .journal_flush_interval()
-        .map(|every| tokio::spawn(flush_journal_forever(bus.clone(), every)));
 
     let quit = Arc::new(Notify::new());
     runtime_config.attach_daemon(quit.clone(), bound_addr);
@@ -538,12 +539,6 @@ async fn run_daemon() -> ExitCode {
     // would kill it outright, with no save and the socket left behind.
     let stop_signals = StopSignals::install();
     let remote_server = match remote {
-        Some(_) if unsigned => {
-            eprintln!(
-                "mentischat: MENTISCHAT_REMOTE_ADDR needs signatures: drop MENTISCHAT_UNSIGNED=1"
-            );
-            return ExitCode::from(2);
-        }
         Some(config) => match serve_remote(&bus, config, remote_tls, &dashboard_config).await {
             Ok(task) => Some(task),
             Err(code) => return code,
@@ -554,6 +549,19 @@ async fn run_daemon() -> ExitCode {
         Ok(local) => local,
         Err(code) => return code,
     };
+    // Ready: nothing can refuse the start from here, so what the start held
+    // back (the clean-stop snapshot, the journal rows) is consumed now.
+    if let Err(e) = bus.commit_startup() {
+        eprintln!(
+            "mentischat: could not finish starting the store {}: {e}; nothing was consumed",
+            store_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let journal_flusher = bus
+        .journal_flush_interval()
+        .map(|every| tokio::spawn(flush_journal_forever(bus.clone(), every)));
+
     #[cfg(feature = "e2e")]
     let gateway_server: GatewayServer = gateway.map(|(config, dir)| {
         mentischat::client::gateway::supervisor::serve(

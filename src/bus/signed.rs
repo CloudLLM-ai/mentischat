@@ -2274,10 +2274,14 @@ impl State {
                 let open = signed.public && pinned.is_none();
                 if open {
                     signed.limits.check_join(key, now_ms)?;
-                    signed.limits.note_join(key, now_ms);
                 }
                 signed.reserve_slot()?;
                 signed.bump(&found, key, counter)?;
+                // Only a join that was admitted counts against the limits: a
+                // refusal above leaves no entry for a key never let in.
+                if open {
+                    signed.limits.note_join(key, now_ms);
+                }
                 signed.record(entry);
                 signed.forget_welcomes(name.as_str());
                 signed.invitations.remove(name.as_str());

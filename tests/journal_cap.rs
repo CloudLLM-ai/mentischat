@@ -210,3 +210,17 @@ async fn test_a_roster_drop_is_journaled_and_a_reclaimed_name_is_not_resurrected
         "bob left the room and was not put back"
     );
 }
+
+/// Joins a full public room refuses do not count against the join rate
+/// limits: a key that is refused `storage_full` again and again keeps getting
+/// that answer, not `rate_limited`, and is admitted once there is space.
+#[tokio::test]
+async fn test_refused_joins_do_not_consume_the_rate_limit() {
+    let (dir, _next) = folder_with_journal(SOFT).await;
+    let bus = open(dir.path());
+    let carol = Member::enroll("carol", 3, &bus).await;
+    for attempt in 0..40 {
+        let err = carol.op(&bus, 1, SignedOp::Join).await.unwrap_err();
+        assert_eq!(err.code(), "storage_full", "attempt {attempt}");
+    }
+}

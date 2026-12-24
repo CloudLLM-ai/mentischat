@@ -624,18 +624,19 @@ async fn test_a_secure_room_never_gets_the_operator() {
     assert_eq!(role_of(&back, "alice", "safe", "Boss").await, None);
 }
 
-/// Review #8: a room whose journal is at its cap is not adopted, is reported,
-/// and its durable row is never deleted, not even when a later Commit
-/// overflows the journal.
+/// Review #8: a room whose journal is at its ordinary limit still takes the
+/// operator's `adopt` (it is a recovery operation, kept a reserve), still
+/// takes the operator's plain messages (they are not journaled), and its
+/// durable row is never deleted.
 #[tokio::test]
-async fn test_a_room_at_its_journal_cap_keeps_its_row_and_is_reported() {
+async fn test_a_room_at_its_journal_limit_is_adopted_and_still_takes_plain_messages() {
     // Fill the journal without a store (each Commit would otherwise save the
-    // whole room): the create plus 8191 Commits make the 8192-record cap.
+    // whole room): the create plus Commits up to the ordinary limit.
     let (_d, filler) = common::fresh_bus("god-journal-fill");
     let alice = Actor::new("alice", 1);
     alice.enroll(&filler).await;
     alice.op(&filler, "big", 1, create(false)).await.unwrap();
-    for epoch in 0..8191u64 {
+    for epoch in 0..(8192 - 2304 - 1) as u64 {
         let body = format!("mls/1 commit {epoch} aa");
         alice
             .op(&filler, "big", 2 + epoch, SignedOp::Send { body })
@@ -648,26 +649,16 @@ async fn test_a_room_at_its_journal_cap_keeps_its_row_and_is_reported() {
     let bus = std::sync::Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
     let (_k, op) = operator("Boss", 9);
     op.present(&bus).await.unwrap();
-    assert_eq!(op.adopt_pending(&bus).await.unwrap(), 0);
-    let gaps = bus.operator_coverage();
-    assert_eq!(gaps.len(), 1);
-    assert_eq!(gaps[0].reason, Unseated::Journal);
+    assert!(
+        bus.operator_coverage().is_empty(),
+        "adopted from the reserve"
+    );
     let report = op.broadcast(&bus, "hello").await.unwrap();
-    assert_eq!(report.unseated[0].code, "storage_full");
-    // One more Commit is refused instead of overflowing the journal (see
-    // tests/journal_cap.rs for the close and crash cases).
-    let err = alice
-        .op(
-            &bus,
-            "big",
-            9000,
-            SignedOp::Send {
-                body: "mls/1 commit 8191 aa".into(),
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(code(err), "storage_full");
+    assert_eq!(
+        report.sent,
+        ["big"],
+        "a plain message takes no journal slot"
+    );
     drop(bus);
     let back = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
     assert!(

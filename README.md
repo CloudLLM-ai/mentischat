@@ -885,8 +885,15 @@ contract, and a model should never be asked to produce signatures.
   nothing and is not journaled, and a key rotation moves seats only (an invitation
   or ban someone else placed under the old key stays, so it cannot veto the owner's
   rotation). Pruning an invitation is journaled, so a replay frees the same place.
-  A history an older build left over the line can still be left and its admin can
-  delete the room. A
+  A history an older build left over the line (0.5 could save exactly 8192 records,
+  with no reserve) is handled without ever restoring a seat that left: its admin
+  can still delete the room, but a departure that no longer fits in the journal
+  cannot be recorded, so the daemon moves the room's stale stored copy whole into
+  `quarantined_rooms` (one transaction) and reports the room as not persisted; and
+  an import or restore that owes such a room a `drop` it cannot hold sets the room
+  aside whole, before the source file is removed, instead of restoring it with the
+  seat or losing it. An import never replaces the stored state with a capture that
+  left a live room out. A
   live room that cannot be serialized keeps the clean stop from replacing the saved
   state (an error names it) instead of being left out or swapped for an older copy. What a snapshot writer can still do is roll a room back (drop a Leave or
   Remove record): each remaining record is genuine and nothing authenticates an

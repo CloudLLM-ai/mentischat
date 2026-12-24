@@ -24,7 +24,7 @@ use super::clock::Clock;
 use super::journal::MailRec;
 use super::log::{json_len, Msg, Target};
 use super::rooms::{Member, Room, RoomState};
-use super::signed_persist::{replay, Replayed, SignedRec};
+use super::signed_persist::{replay, Replayed, SignedRec, MAX_JOURNAL};
 use super::state::{convo_key, Agent, AgentMeta, HeldKey, Hold, Key, State};
 use super::{
     Bus, Retention, MAX_PENDING_PER_AGENT, MAX_ROOMS, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
@@ -813,6 +813,16 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
             }
         }
     };
+    // A signed room the restore must add records to (a `drop` for each seat or
+    // invitation whose holder is gone) can overflow its journal if it is an
+    // old, full one. The whole record is kept for the quarantine before it is
+    // consumed below; a long journal is the only case that can overflow.
+    let spare = (rec
+        .signed
+        .as_ref()
+        .is_some_and(|s| s.journal.len() + 1 >= MAX_JOURNAL / 2))
+    .then(|| serde_json::to_string(&rec).ok())
+    .flatten();
     // A room that lists members of whom none is on the roster is a damaged
     // roster, not a room that ended: a room that ends on purpose is deleted
     // (its row goes), and a signed room whose journal left no seat at all
@@ -878,6 +888,17 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         trimmed = changed;
         (description, public)
     });
+    if st.signed.as_ref().is_some_and(|s| s.overflow) {
+        // The trimming the restore owes this room does not fit in its
+        // journal: it is set aside whole rather than restored with seats
+        // that left, or lost.
+        state.release_bytes(reserved);
+        let raw = spare.and_then(|json| serde_json::from_str::<RoomRec>(&json).ok());
+        return match raw {
+            Some(rec) => set_aside(state, rec, "the room's journal has no space for the records the restore must add (a seat or invitation whose holder left)"),
+            None => skipped + 1,
+        };
+    }
     if signed.is_none() {
         restore_invites(&mut st, rec.invited);
     }

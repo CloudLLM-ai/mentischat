@@ -1455,6 +1455,40 @@ impl Store {
         Ok(())
     }
 
+    /// Move the stored row of the room `name_folded` into the quarantine and
+    /// delete it, in one transaction (nothing when there is no row). For a
+    /// live room that can no longer be saved: its stored copy is stale.
+    pub(super) fn quarantine_stored_room(
+        &self,
+        name_folded: &str,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.savepoint()?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT name, record_json FROM rooms WHERE name_folded = ?1",
+                params![name_folded],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((name, json)) = stored {
+            tx.execute(
+                "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (SELECT 1 FROM quarantined_rooms WHERE name = ?1 AND record_json = ?3)",
+                params![name, reason, json, now_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM rooms WHERE name_folded = ?1",
+                params![name_folded],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// How many rooms are set aside.
     pub(super) fn quarantined_rooms(&self) -> Result<u64, StoreError> {
         Ok(self
@@ -1576,7 +1610,8 @@ impl Store {
     /// Sync all live agents and rooms currently in `state` into the crash-safe
     /// tables (e.g. after migrating a legacy `snapshot.json`).
     pub(super) fn sync_live_entities(&self, state: &State, now_ms: u64) -> Result<(), StoreError> {
-        let snap = snapshot::capture(state);
+        let (snap, unsaved) = snapshot::capture_checked(state);
+        refuse_unsaved(&unsaved)?;
         self.sync_snapshot_entities(&snap, now_ms)
     }
 
@@ -2765,6 +2800,18 @@ fn backup_before_upgrade(path: &Path) -> Result<Option<PathBuf>, StoreError> {
         return Err(e);
     }
     Ok(Some(target))
+}
+
+/// An import must not replace durable state with a capture that left a live
+/// room out: refuse, leaving the source as it was.
+pub(super) fn refuse_unsaved(unsaved: &[String]) -> Result<(), StoreError> {
+    if unsaved.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt(format!(
+        "rooms that cannot be saved ({}); the import was refused and its source left as it was",
+        unsaved.join(", ")
+    )))
 }
 
 /// Copy `from` to the new file `to` with mode `0600` (nothing when `from` does

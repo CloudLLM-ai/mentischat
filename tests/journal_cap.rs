@@ -375,3 +375,86 @@ async fn test_a_ban_under_a_key_does_not_veto_its_owners_rotation() {
         assert_eq!(banned(&back).await, Some(1), "clean: {clean}");
     }
 }
+
+/// How many rooms the quarantine holds, and whether `big` still seats bob.
+async fn bobs_seat(bus: &Bus) -> bool {
+    bus.signed_room_info(&name("alice"), &room("big"))
+        .await
+        .map(|i| i.members.iter().any(|m| m.agent == "bob"))
+        .unwrap_or(false)
+}
+
+/// A member of an old, full room leaves (the departure cannot be journaled),
+/// then registers again under the same name and key, and the daemon is killed
+/// or stopped. The stale stored room must not give the departed seat back:
+/// the room is set aside whole in the quarantine instead of being restored
+/// with bob in it.
+#[tokio::test]
+async fn test_a_departure_from_a_full_legacy_room_is_not_undone_by_a_restart() {
+    for clean in [true, false] {
+        let (dir, _next) = folder_with_journal(CAP).await;
+        // Released names are not held, so bob can come straight back.
+        let bus = mentischat::bus::Bus::with_retention(
+            dir.path(),
+            mentischat::bus::Retention {
+                name_hold: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_store(&dir.path().join(STORE_FILE))
+        .unwrap();
+        let bob = Keypair::from_seed([2; 32]);
+        let proof = mentischat::bus::KeyProof {
+            counter: 1_000_000,
+            signature: bob.sign(&mentischat::signed::deregister_payload("bob", 1_000_000)),
+        };
+        bus.deregister_with(&name("bob"), Some(proof))
+            .await
+            .unwrap();
+        // The same name and key come back before the restart.
+        Member::enroll("bob", 2, &bus).await;
+        if clean {
+            bus.close().await;
+        } else {
+            drop(bus);
+        }
+        let back = open(dir.path());
+        assert!(!bobs_seat(&back).await, "clean: {clean}");
+        assert_eq!(back.quarantined_rooms(), 1, "clean: {clean}");
+        back.close().await;
+        let again = open(dir.path());
+        assert!(!bobs_seat(&again).await, "second start, clean: {clean}");
+    }
+}
+
+/// An import whose restore must trim a seat of a full room (a journal with no
+/// slot for the `drop`) keeps that room: it goes to the quarantine before the
+/// source file is removed, instead of vanishing from both the tables and the
+/// file.
+#[tokio::test]
+async fn test_a_full_legacy_room_that_needs_a_trim_is_quarantined_by_the_import() {
+    let (dir, _next) = folder_with_journal(CAP).await;
+    let path = dir.path().join("snapshot.json");
+    let mut snap: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // bob is gone from the roster; alice survives.
+    snap["agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["name"] != "Bob");
+    std::fs::write(&path, serde_json::to_vec(&snap).unwrap()).unwrap();
+    let bus = open(dir.path());
+    assert_eq!(bus.quarantined_rooms(), 1, "the room is kept, not lost");
+    bus.close().await;
+    assert!(!path.exists());
+    let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM quarantined_rooms WHERE name = 'big'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+}

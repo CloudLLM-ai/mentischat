@@ -665,11 +665,9 @@ impl Bus {
         if self.legacy_snapshot {
             // Write the whole legacy state (unread mail included) into the
             // store before the file goes: a crash after this keeps it all.
-            store.save_full_snapshot(
-                &snapshot::capture(&self.state),
-                &self.uncommitted_receipts(),
-                now,
-            )?;
+            let (captured, unsaved) = snapshot::capture_checked(&self.state);
+            db::refuse_unsaved(&unsaved)?;
+            store.save_full_snapshot(&captured, &self.uncommitted_receipts(), now)?;
             if !staged {
                 snapshot::remove_snapshot(&self.data_dir)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
@@ -897,12 +895,23 @@ impl Bus {
                         if room.inner.lock().retired {
                             store.delete_room(folded)
                         } else {
-                            // Not a success: the stored row is stale (it can
-                            // still hold a member who left), so the write is
+                            // Not a success, and the stored row is stale (it can
+                            // still hold a member who left, and would give the
+                            // seat back after a restart): it is moved whole to
+                            // the quarantine, in one transaction, so nothing is
+                            // lost and nothing stale is restored. The write is
                             // reported failed and the room stays dirty.
-                            Err(StoreError::Io(std::io::Error::other(
-                                "room not persisted: its signed journal outgrew the cap; the stored version is stale",
-                            )))
+                            store
+                                .quarantine_stored_room(
+                                    folded,
+                                    "the room's journal outgrew its cap: the stored copy no longer matches the live room",
+                                    now,
+                                )
+                                .and_then(|()| {
+                                    Err(StoreError::Io(std::io::Error::other(
+                                        "room not persisted: its signed journal outgrew the cap; the stale stored copy was set aside",
+                                    )))
+                                })
                         }
                     }
                 }

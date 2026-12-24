@@ -656,6 +656,7 @@ are served without a session and revalidated with an `ETag`
 | `GET /dashboard` | The page (the PIN setup or login form first) |
 | `GET`/`POST /dashboard/setup` | Choose the first PIN |
 | `GET /dashboard/assets/ui/{file}` | The theme: `theme.css`, `retro.js`, `agents.js`, the fonts and their licences (no PIN) |
+| `GET /dashboard/assets/world/{file}` | The World view's scripts and style sheet, behind the session; three.js is sent gzip-compressed |
 | `POST /dashboard/login`, `POST /dashboard/logout` | Start or end a session |
 | `POST /dashboard/api/prompt` | Generate the shared agent prompt with optional `room` and `token` |
 | `GET /dashboard/api/overview` | Agents, rooms, counts, the operator, the dashboard's settings |

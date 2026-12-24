@@ -111,6 +111,10 @@ pub(super) struct Snapshot {
     /// Read before the rooms are replayed.
     #[serde(default)]
     pub(super) operator_keys: Vec<String>,
+    /// Rooms set aside whole because their journal outgrew its cap (a bus
+    /// with no store keeps them here). Their names stay reserved.
+    #[serde(default)]
+    pub(super) set_aside: Vec<serde_json::Value>,
 }
 
 impl Snapshot {
@@ -344,6 +348,7 @@ pub(super) fn capture_checked(state: &State) -> (Snapshot, Vec<String>) {
             .iter()
             .map(|k| k.to_hex())
             .collect(),
+        set_aside: state.set_aside.lock().clone(),
     };
     (snapshot, unsaved)
 }
@@ -454,6 +459,15 @@ pub(super) fn rebuild(snapshot: Snapshot) -> State {
         .iter()
         .filter_map(|k| k.parse().ok())
         .collect();
+    for rec in snapshot.set_aside {
+        if let Some(name) = rec.get("name").and_then(|n| n.as_str()) {
+            state
+                .quarantined_names
+                .lock()
+                .insert(Key::fold(name).as_str().to_string());
+        }
+        state.set_aside.lock().push(rec);
+    }
     restore.skipped += restore_agents(&state, snapshot.agents);
     restore_holds(&state, snapshot.holds);
     let mut messages = snapshot.messages;
@@ -1303,5 +1317,99 @@ mod tests {
             .await
             .is_err());
         assert_eq!(back.quarantined_rooms(), 1);
+    }
+
+    /// Opens a second connection to the store and installs a trigger that
+    /// makes every insert into the quarantine fail, as a full disk would.
+    fn break_quarantine(dir: &std::path::Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(dir.join(crate::bus::STORE_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_quarantine BEFORE INSERT ON quarantined_rooms
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn quarantine_rows(dir: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(dir.join(crate::bus::STORE_FILE))
+            .unwrap()
+            .query_row("SELECT count(*) FROM quarantined_rooms", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A quarantine write that fails every time fails the stop, with no unread
+    /// mail at all: the room stays live and dirty, the durable row and the old
+    /// state are kept, and nothing is archived.
+    #[tokio::test]
+    async fn test_a_quarantine_that_never_commits_fails_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), true).await;
+        let _trigger = break_quarantine(dir.path());
+        force_overflow(&bus);
+        let state = bus.open().unwrap();
+        let err = bus
+            .close_checked(std::time::Duration::ZERO)
+            .await
+            .expect_err("a room that could not be set aside fails the stop");
+        assert_eq!((err.unsaved_unread, err.unsaved_rooms), (0, 1));
+        assert_eq!(quarantine_rows(dir.path()), 0);
+        let live: i64 = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE))
+            .unwrap()
+            .query_row("SELECT count(*) FROM rooms", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live, 1, "the durable row is kept");
+        assert!(state.rooms.get("den").is_some(), "still live");
+        assert!(bus.persistence_health().dirty_entities > 0);
+    }
+
+    /// A transient failure is retried within the shutdown budget: the room is
+    /// archived whole and the stop succeeds.
+    #[tokio::test]
+    async fn test_a_transient_quarantine_failure_is_retried_at_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), true).await;
+        let trigger = break_quarantine(dir.path());
+        force_overflow(&bus);
+        let healer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            trigger.execute_batch("DROP TRIGGER no_quarantine").unwrap();
+        });
+        bus.close_checked(std::time::Duration::from_secs(20))
+            .await
+            .expect("the retry commits once the failure clears");
+        healer.join().unwrap();
+        assert_eq!(quarantine_rows(dir.path()), 1);
+        assert_eq!(bus.persistence_health().dirty_entities, 0);
+        let body: String = rusqlite::Connection::open(dir.path().join(crate::bus::STORE_FILE))
+            .unwrap()
+            .query_row("SELECT record_json FROM quarantined_rooms", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(body.contains("\"den\""), "the whole room is archived");
+    }
+
+    /// A room set aside takes back the reverse link of every pending invitee
+    /// too (a bounded set that a dead name would otherwise occupy).
+    #[tokio::test]
+    async fn test_retiring_a_room_clears_its_pending_invitees_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = bus_with_den(dir.path(), true).await;
+        let carol = AgentName::parse("carol").unwrap();
+        bus.register(&carol).await.unwrap();
+        let state = bus.open().unwrap();
+        let room = state.rooms.get("den").expect("den exists");
+        room.inner.lock().invited.insert("carol".into());
+        state
+            .agent("carol", "carol")
+            .unwrap()
+            .inner
+            .lock()
+            .invited_to
+            .insert("den".into());
+        state.retire_unsavable(&room);
+        let carol = state.agent("carol", "carol").unwrap();
+        assert!(!carol.inner.lock().invited_to.contains("den"));
     }
 }

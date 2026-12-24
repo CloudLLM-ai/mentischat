@@ -608,6 +608,19 @@ impl Bus {
         for (rec, why) in std::mem::take(&mut *self.state.quarantine.lock()) {
             store.quarantine_room(&rec, &why, now)?;
         }
+        // Rooms a file snapshot kept aside for being unsavable move to the
+        // store, with their reserved names, before the file goes.
+        for rec in self.state.set_aside.lock().iter() {
+            let name = rec.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            store.quarantine_raw(
+                name,
+                "the room's journal outgrew its cap: it can no longer be saved, so it is set aside whole",
+                &rec.to_string(),
+                now,
+            )?;
+            store.reserve_room_name(Key::fold(name).as_str())?;
+        }
+        self.state.set_aside.lock().clear();
         Ok(())
     }
 
@@ -710,6 +723,12 @@ impl Bus {
                 store.save_operator_keys(&all)?;
             }
         }
+        // Names set aside for being unsavable stay reserved across restarts:
+        // loaded before anything is served.
+        self.state
+            .quarantined_names
+            .lock()
+            .extend(store.reserved_room_names()?);
         // The operator set before the store attached must be known to every
         // room the restore brought in (a restored room starts without one).
         self.install_operator_in_rooms();
@@ -2623,36 +2642,36 @@ impl Bus {
         // Leases go back before the snapshot is taken, so what streams had in
         // flight is in it as unread mail.
         self.state.release_all_streams();
-        let (mut snapshot, mut unsaved_rooms) = snapshot::capture_checked(&self.state);
+        let (mut snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
+        let started = Instant::now();
         // Rooms that can no longer be saved are set aside whole and taken out
-        // of the live set, so the rest of the state is saved as usual. If one
-        // cannot be set aside, it stays and the replacement is refused below.
-        if let Some(store) = &self.store {
-            if !unsaved_rooms.is_empty() {
-                let _ordered = store.persist_gate();
-                let now = self.now_ms();
-                for name in std::mem::take(&mut unsaved_rooms) {
-                    let kept = self.state.rooms.get(Key::fold(&name).as_str());
-                    let outcome = kept
-                        .as_ref()
-                        .map(|room| self.quarantine_overflowed(store, room, now));
-                    if !matches!(outcome, Some(Ok(()))) {
-                        tracing::error!(room = %name, "could not set a room aside");
-                        unsaved_rooms.push(name);
-                    }
-                }
-                (snapshot, _) = snapshot::capture_checked(&self.state);
+        // of the live set, so the rest of the state is saved as usual. A
+        // write that fails is retried within the shutdown budget; a room
+        // that never gets set aside fails the stop, whatever mail there is.
+        let mut stuck = unsaved_rooms;
+        while !stuck.is_empty() {
+            stuck = self.set_aside_rooms(stuck);
+            if stuck.is_empty() || started.elapsed() >= retry_for {
+                break;
             }
+            tokio::time::sleep(SAVE_RETRY_EVERY).await;
+        }
+        if !stuck.is_empty() || self.store.is_some() || !self.state.set_aside.lock().is_empty() {
+            let (again, more) = snapshot::capture_checked(&self.state);
+            snapshot = again;
+            stuck.extend(more);
+            stuck.sort_unstable();
+            stuck.dedup();
         }
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
         let journaled = self.journal.is_some() && self.flush_journal().is_ok();
-        if !unsaved_rooms.is_empty() {
+        if !stuck.is_empty() {
             // A live room that cannot be serialized must not be left out of a
             // replacement of the durable state, nor swapped for an older copy
             // that may still hold a member who left: keep what is durable.
             tracing::error!(
-                rooms = ?unsaved_rooms,
+                rooms = ?stuck,
                 "rooms that cannot be saved: the shutdown snapshot was not written, the previous durable state is kept"
             );
             let unsaved_unread = if journaled {
@@ -2660,11 +2679,10 @@ impl Bus {
             } else {
                 snapshot.unread_direct()
             };
-            return if unsaved_unread == 0 {
-                Ok(())
-            } else {
-                Err(CloseError { unsaved_unread })
-            };
+            return Err(CloseError {
+                unsaved_unread,
+                unsaved_rooms: stuck.len(),
+            });
         }
         let Some(store) = &self.store else {
             if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
@@ -2676,7 +2694,6 @@ impl Bus {
             tracing::warn!(error = %e, "could not flush telemetry on close");
         }
         let receipts = self.uncommitted_receipts();
-        let started = Instant::now();
         store.set_busy_timeout(SAVE_RETRY_EVERY);
         let saved = loop {
             match store.save_full_snapshot(&snapshot, &receipts, self.now_ms()) {
@@ -2697,7 +2714,40 @@ impl Bus {
             return Ok(());
         }
         tracing::error!(unsaved_unread, "unread messages were not saved at shutdown");
-        Err(CloseError { unsaved_unread })
+        Err(CloseError {
+            unsaved_unread,
+            unsaved_rooms: 0,
+        })
+    }
+
+    /// One attempt to set each of the named live rooms aside (see
+    /// [`quarantine_overflowed`](Self::quarantine_overflowed)); the names of
+    /// those that could not be. Without a store the record goes into the
+    /// file snapshot's own list, which cannot fail.
+    fn set_aside_rooms(&self, names: Vec<String>) -> Vec<String> {
+        let now = self.now_ms();
+        names
+            .into_iter()
+            .filter(|name| {
+                let folded = Key::fold(name);
+                let Some(room) = self.state.rooms.get(folded.as_str()) else {
+                    return false;
+                };
+                let Some(store) = &self.store else {
+                    let rec = snapshot::room_rec_unchecked(&room);
+                    if let Ok(json) = serde_json::to_value(&rec) {
+                        self.state.set_aside.lock().push(json);
+                    }
+                    self.state.retire_unsavable(&room);
+                    return false;
+                };
+                let _ordered = store.persist_gate();
+                let done = self.quarantine_overflowed(store, &room, now);
+                let failed = done.is_err();
+                let _ = self.settle(&health::room_entity(folded.as_str()), done, "room");
+                failed
+            })
+            .collect()
     }
 }
 
@@ -2711,14 +2761,18 @@ pub const SAVE_RETRY_EVERY: Duration = Duration::from_millis(200);
 pub struct CloseError {
     /// Unread direct messages held only in memory when the stop failed.
     pub unsaved_unread: usize,
+    /// Live rooms that could not be set aside (see the daemon's quarantine)
+    /// and so kept the whole replacement of the durable state from being
+    /// written. Zero when the stop failed for another reason.
+    pub unsaved_rooms: usize,
 }
 
 impl fmt::Display for CloseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "shutdown could not save the mailbox: {} unread message(s) lost",
-            self.unsaved_unread
+            "shutdown could not save the mailbox: {} unread message(s) lost, {} room(s) not set aside",
+            self.unsaved_unread, self.unsaved_rooms
         )
     }
 }

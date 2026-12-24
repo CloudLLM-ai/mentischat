@@ -2340,7 +2340,12 @@ impl State {
     /// lose their link to it, and requests for it answer `storage_full`.
     pub(super) fn retire_unsavable(&self, room: &Arc<Room>) {
         let key = Key::fold(&room.name);
-        let members: Vec<Arc<Agent>> = {
+        // The name is reserved first: a creation that finds the room retired
+        // must already find the name taken.
+        self.quarantined_names
+            .lock()
+            .insert(key.as_str().to_string());
+        let (members, invitees): (Vec<Arc<Agent>>, Vec<Arc<Agent>>) = {
             let mut st = room.inner.lock();
             if st.retired {
                 return;
@@ -2351,15 +2356,19 @@ impl State {
             for name in &names {
                 st.members.remove(name);
             }
+            let invited: Vec<String> = st.invited.iter().cloned().collect();
             st.invited.clear();
-            names.iter().filter_map(|n| self.agent(n, n).ok()).collect()
+            (
+                names.iter().filter_map(|n| self.agent(n, n).ok()).collect(),
+                invited
+                    .iter()
+                    .filter_map(|n| self.agent(n, n).ok())
+                    .collect(),
+            )
         };
-        self.quarantined_names
-            .lock()
-            .insert(key.as_str().to_string());
         self.rooms.remove_if(key.as_str(), |r| Arc::ptr_eq(r, room));
         self.public_names.write().remove(key.as_str());
-        for member in members {
+        for member in members.iter().chain(invitees.iter()) {
             let mut gone = member.inner.lock();
             gone.rooms.retain(|r| !Arc::ptr_eq(r, room));
             gone.invited_to.remove(key.as_str());

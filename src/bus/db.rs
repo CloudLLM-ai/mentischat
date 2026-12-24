@@ -78,6 +78,13 @@ CREATE TABLE IF NOT EXISTS quarantined_rooms (
     saved_ms     INTEGER NOT NULL
 );
 
+-- Names of rooms set aside because their journal outgrew its cap (written in
+-- the transaction that archives them): never handed to a new room, so a name
+-- cannot fork into a second history.
+CREATE TABLE IF NOT EXISTS reserved_room_names (
+    name_folded TEXT PRIMARY KEY
+);
+
 -- Opt-in durable direct mail (#44), keyed by the bus's stable message id.
 -- `read_ms` is the acknowledgement: 0 until the recipient read it.
 CREATE TABLE IF NOT EXISTS mail_journal (
@@ -1476,6 +1483,10 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.savepoint()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO reserved_room_names(name_folded) VALUES (?1)",
+            params![name_folded],
+        )?;
         if let Some((name, json)) = live {
             tx.execute(
                 "INSERT INTO quarantined_rooms(name, reason, record_json, saved_ms)
@@ -1505,6 +1516,25 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Reserve `name_folded` (see the `reserved_room_names` table).
+    pub(super) fn reserve_room_name(&self, name_folded: &str) -> Result<(), StoreError> {
+        self.conn.lock().execute(
+            "INSERT OR IGNORE INTO reserved_room_names(name_folded) VALUES (?1)",
+            params![name_folded],
+        )?;
+        Ok(())
+    }
+
+    /// Every reserved room name, folded.
+    pub(super) fn reserved_room_names(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT name_folded FROM reserved_room_names")?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names)
     }
 
     /// How many rooms are set aside.
@@ -1852,6 +1882,7 @@ impl Store {
             messages: Vec::new(),
             rooms,
             operator_keys: stored_keys,
+            set_aside: Vec::new(),
         };
         Ok(Some(snapshot::rebuild(snap)))
     }

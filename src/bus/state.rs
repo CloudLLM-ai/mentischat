@@ -604,6 +604,10 @@ pub(super) struct State {
     /// longer be saved; a request for one says `storage_full`, not that it
     /// never existed.
     pub quarantined_names: Mutex<std::collections::HashSet<String>>,
+    /// Rooms set aside because they can no longer be saved, as the records a
+    /// file snapshot keeps (a bus with no store has nowhere else to put
+    /// them). Drained into the store's quarantine when one is attached.
+    pub set_aside: Mutex<Vec<serde_json::Value>>,
     /// Whether the roster and rooms have been reconciled with the key
     /// registry (once, before the first request is served).
     pub reconciled: std::sync::atomic::AtomicBool,
@@ -657,6 +661,7 @@ impl State {
             operator_install: Mutex::new(()),
             rotation_gate: Mutex::new(()),
             quarantined_names: Mutex::new(std::collections::HashSet::new()),
+            set_aside: Mutex::default(),
             reconciled: std::sync::atomic::AtomicBool::new(false),
             rotated_from: Mutex::new(std::collections::HashMap::new()),
             operator_wake: tokio::sync::Notify::new(),

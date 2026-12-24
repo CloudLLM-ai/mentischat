@@ -80,6 +80,13 @@ Does **not** protect against:
   history already at the cap) is set aside whole in the quarantine, with every
   message it accepted, and taken out of the live set at once: it admits nothing
   more (`storage_full`), and the rest of the state saves normally.
+  Its name is reserved durably (in the store, or in the file snapshot of a bus
+  with none), in any case: creating, joining or sending to it answers
+  `storage_full` now and after every restart, so it cannot fork into a second
+  history. The daemon has no command to release the name; an operator who wants
+  it back removes the row from `reserved_room_names` by hand. A stop that
+  cannot set such a room aside (the store keeps refusing the write) fails with
+  `CloseError::unsaved_rooms` set and keeps the previous durable state.
 
 ## Identity and key compatibility with MentisDB
 

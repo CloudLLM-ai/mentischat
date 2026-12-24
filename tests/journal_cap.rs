@@ -33,10 +33,20 @@ impl Member {
     }
 
     async fn op(&self, bus: &Bus, counter: u64, op: SignedOp) -> Result<(), MailboxError> {
-        let signature = self.keys.sign(&op.payload("big", self.name, counter));
+        self.op_in(bus, "big", counter, op).await
+    }
+
+    async fn op_in(
+        &self,
+        bus: &Bus,
+        room_: &str,
+        counter: u64,
+        op: SignedOp,
+    ) -> Result<(), MailboxError> {
+        let signature = self.keys.sign(&op.payload(room_, self.name, counter));
         bus.signed_op(mentischat::bus::SignedRequest {
             agent: name(self.name),
-            room: room("big"),
+            room: room(room_),
             counter,
             op,
             signature,
@@ -542,4 +552,129 @@ async fn test_an_overflowed_room_is_set_aside_without_costing_the_rest_of_the_st
         assert!(kept[0].contains("before-departure"), "its history is whole");
         assert!(!kept[0].contains("after-departure"));
     }
+}
+
+async fn bob_leaves(bus: &Bus) {
+    let bob = Keypair::from_seed([2; 32]);
+    let proof = mentischat::bus::KeyProof {
+        counter: 1_000_000,
+        signature: bob.sign(&mentischat::signed::deregister_payload("bob", 1_000_000)),
+    };
+    bus.deregister_with(&name("bob"), Some(proof))
+        .await
+        .unwrap();
+}
+
+/// Every way of reaching the reserved name `big` (in mixed case) answers
+/// `storage_full`, and no live room by that name exists.
+async fn assert_name_reserved(bus: &Bus, carol: &Member, label: &str) {
+    for spelling in ["big", "Big", "BIG"] {
+        let plain = bus
+            .create_room(&name("carol"), &room(spelling), false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(plain.code(), "storage_full", "{label}: plain {spelling}");
+        let signed = carol
+            .op_in(
+                bus,
+                spelling,
+                1,
+                SignedOp::Create {
+                    description: String::new(),
+                    public: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(signed.code(), "storage_full", "{label}: signed {spelling}");
+        let secure = carol
+            .op_in(
+                bus,
+                spelling,
+                1,
+                SignedOp::CreateSecure {
+                    description: String::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(secure.code(), "storage_full", "{label}: secure {spelling}");
+        let join = bus
+            .join_room(&name("carol"), &room(spelling))
+            .await
+            .unwrap_err();
+        assert_eq!(join.code(), "storage_full", "{label}: join {spelling}");
+        let send = bus
+            .send_room(&name("carol"), &room(spelling), "hello".into())
+            .await
+            .unwrap_err();
+        assert_eq!(send.code(), "storage_full", "{label}: send {spelling}");
+    }
+    assert!(banned(bus).await.is_none(), "{label}: no live replacement");
+}
+
+/// The name of a room set aside for being unsavable stays reserved: no kind of
+/// creation, join or send gets a second history under it, in any case, right
+/// after the departure and after each reopen. One archive, no live room.
+#[tokio::test]
+async fn test_a_set_aside_name_cannot_fork_into_a_second_room() {
+    let (dir, _next) = folder_with_journal(CAP).await;
+    let bus = open(dir.path());
+    let carol = Member::enroll("carol", 3, &bus).await;
+    bob_leaves(&bus).await;
+    assert_name_reserved(&bus, &carol, "immediately").await;
+    bus.close_checked(std::time::Duration::ZERO).await.unwrap();
+    for round in 0..2 {
+        let back = open(dir.path());
+        // carol is in the saved roster already, with her key.
+        let carol = Member {
+            name: "carol",
+            keys: Keypair::from_seed([3; 32]),
+        };
+        assert_name_reserved(&back, &carol, &format!("reopen {round}")).await;
+        assert_eq!(quarantined_big(dir.path()).len(), 1, "one archive");
+        back.close_checked(std::time::Duration::ZERO).await.unwrap();
+    }
+}
+
+/// With no store, the stop still saves the unrelated mail and holds: the room
+/// goes into the file snapshot's own set-aside list, its name stays reserved
+/// after a restart, and nothing is lost.
+#[tokio::test]
+async fn test_a_file_only_bus_saves_the_rest_when_a_room_is_set_aside() {
+    let (dir, next) = folder_with_journal(CAP).await;
+    let bus = mentischat::bus::Bus::new(dir.path()).unwrap();
+    common::register(&bus, &["carol", "dave"]).await;
+    bus.send(&name("carol"), &name("dave"), "unread-direct".into())
+        .await
+        .unwrap();
+    alice()
+        .op(
+            &bus,
+            next,
+            SignedOp::Send {
+                body: "before-departure".into(),
+            },
+        )
+        .await
+        .unwrap();
+    bob_leaves(&bus).await;
+    bus.close_checked(std::time::Duration::ZERO)
+        .await
+        .expect("the rest of the state is saved");
+    let back = mentischat::bus::Bus::new(dir.path()).unwrap();
+    let page = back.check_inbox(&name("dave"), 0).await.unwrap();
+    assert_eq!(page.messages.len(), 1, "the unread mail survived");
+    assert!(
+        back.register(&name("bob")).await.is_err(),
+        "the hold survived"
+    );
+    let err = back
+        .create_room(&name("carol"), &room("Big"), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "storage_full");
+    assert!(banned(&back).await.is_none());
+    let saved = String::from_utf8_lossy(&back.snapshot_bytes()).to_string();
+    assert!(saved.contains("before-departure"), "the room is kept whole");
 }

@@ -559,6 +559,14 @@ impl State {
                 .insert(Key::fold(&agent.name).as_str().to_string(), member);
         }
         let key = room.folded();
+        // Held across the check and the insert (retired-entry retry
+        // included): a name set aside for being unsavable is reserved, and
+        // `retire_unsavable` reserves it before the old room leaves the map,
+        // so no creation can slip between the two.
+        let reserved = self.quarantined_names.lock();
+        if reserved.contains(&key) {
+            return Err(MailErr::StorageFull { pending: 0 });
+        }
         loop {
             match self.rooms.try_insert(&key, made.clone()) {
                 Ok(()) => break,
@@ -576,6 +584,7 @@ impl State {
                 },
             }
         }
+        drop(reserved);
         if !private {
             self.public_names.write().insert(key);
         }

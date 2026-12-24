@@ -21,7 +21,7 @@ use crate::prompt::PromptSpec;
 /// # Examples
 ///
 /// ```text
-/// assert!(valid_host("3.238.39.65:9481"));
+/// assert!(valid_host("203.0.113.10:9481"));
 /// assert!(valid_host("chat.example.com"));
 /// assert!(valid_host("[2001:db8::1]:9481"));
 /// assert!(!valid_host("evil.example/path"));
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn test_valid_host_accepts_names_addresses_and_ports() {
         for ok in [
-            "3.238.39.65:9481",
+            "203.0.113.10:9481",
             "chat.example.com",
             "chat.example.com:443",
             "localhost",

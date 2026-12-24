@@ -210,7 +210,7 @@ fn clipboard_and_mcp_give_the_same_wake_and_recovery_steps() {
 #[test]
 fn test_a_self_signed_server_prompt_carries_its_certificate_and_ca_file() {
     let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    let url = "https://3.238.39.65:9481";
+    let url = "https://203.0.113.10:9481";
     let p = agent_prompt(&PromptSpec::register(url).with_ca(pem));
     assert!(p.contains("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"));
     let ca = "--ca-file ~/.mentischat/server-cert.pem";

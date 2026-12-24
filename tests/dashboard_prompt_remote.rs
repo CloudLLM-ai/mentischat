@@ -125,15 +125,18 @@ async fn test_local_prompt_names_the_local_address() {
 async fn test_remote_prompt_names_the_address_the_browser_used() {
     let d = tempfile::tempdir().unwrap();
     let app = remote(d.path(), None);
-    let host = "3.238.39.65:9481";
+    let host = "203.0.113.10:9481";
     let cookie = login(&app, host, "https").await;
     let (status, text) = prompt(&app, host, "https", &cookie, json!({})).await;
     assert_eq!(status, 200, "{text}");
     assert!(
-        text.contains("The server is at https://3.238.39.65:9481."),
+        text.contains("The server is at https://203.0.113.10:9481."),
         "{text}"
     );
-    assert!(text.contains("--server https://3.238.39.65:9481"), "{text}");
+    assert!(
+        text.contains("--server https://203.0.113.10:9481"),
+        "{text}"
+    );
     assert!(!text.contains("127.0.0.1"), "{text}");
     assert!(
         !text.contains("BEGIN CERTIFICATE"),
@@ -147,7 +150,7 @@ async fn test_remote_prompt_names_the_address_the_browser_used() {
 async fn test_remote_prompt_refuses_a_malformed_host() {
     let d = tempfile::tempdir().unwrap();
     let app = remote(d.path(), None);
-    let cookie = login(&app, "3.238.39.65:9481", "https").await;
+    let cookie = login(&app, "203.0.113.10:9481", "https").await;
     for host in [
         "evil.example/path",
         "a b",
@@ -167,15 +170,18 @@ async fn test_remote_prompt_refuses_a_malformed_host() {
 #[tokio::test]
 async fn test_remote_prompt_carries_a_self_signed_certificate() {
     let d = tempfile::tempdir().unwrap();
-    let made = rcgen::generate_simple_self_signed(vec!["3.238.39.65".to_string()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec!["203.0.113.10".to_string()]).unwrap();
     let path = d.path().join("cert.pem");
     std::fs::write(&path, made.cert.pem()).unwrap();
     let app = remote(d.path(), Some(path));
-    let host = "3.238.39.65:9481";
+    let host = "203.0.113.10:9481";
     let cookie = login(&app, host, "https").await;
     let (status, text) = prompt(&app, host, "https", &cookie, json!({})).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("-----BEGIN CERTIFICATE-----"), "{text}");
     assert!(text.contains("--ca-file"), "{text}");
-    assert!(text.contains("--server https://3.238.39.65:9481"), "{text}");
+    assert!(
+        text.contains("--server https://203.0.113.10:9481"),
+        "{text}"
+    );
 }

@@ -691,7 +691,15 @@ rooms are reported as skipped: their members' clients run the group);
 **Deregister** removes it from the roster and discards its waiting mail, and
 its key binding stays, so the name stays reserved for that key and only the
 real agent can reclaim it; **Delete** does that and unbinds the key, so any key
-may take the name afterwards. The three that cannot be undone ask first, naming
+may take the name afterwards. Deregister and Delete also close the agent's
+`/notify` sockets (code 4002) and take it out of every room it is in,
+end-to-end encrypted rooms included (unlike Kick all, which leaves those alone,
+a removed agent cannot keep a membership in a group). Delete removes the agent,
+unbinds the key and ends the name's hold as one step, so the real agent
+reclaiming the name at the same moment cannot end up registered with its key
+released; if the key registry cannot be written, Delete answers
+`503 storage_unavailable` (never `nameFreed: true`), changes nothing, and can
+be repeated. The three that cannot be undone ask first, naming
 the agent and how many waiting messages go. Each action is logged at INFO with
 the agent and the action.
 
@@ -1794,8 +1802,13 @@ How a session gets its name:
    From then on it signs as that name, and readers see `verified: true`. If
    the daemon refuses the name, a key made for it is removed. If the key
    cannot be bound (the server went away between the two calls), `register`
-   fails `key_binding_failed`, a name this call created is taken back off the
-   roster, and no key is kept: there is never a name nothing can sign for.
+   fails `key_binding_failed` and a name this call created is taken back off
+   the roster; the key made for it is deleted only once the server refused
+   the binding or confirmed the name gone. If the outcome is unknown (the
+   rollback failed too) or the key is bound but publishing its KeyPackages
+   failed (`key_enrollment_incomplete`), the key is kept, because it may be the
+   only one for a registered name: call `register` with the same name again
+   and the client reclaims it with that key and finishes enrolling.
 3. **One session per name.** Another session of the same harness asking for a
    name in use gets `name_in_use` and picks another. Another harness asking for
    it gets `name_taken`: the name is bound to a key only this harness's folder

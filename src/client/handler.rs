@@ -492,14 +492,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
         return refused(result);
     }
     if let Some(unbound) = unbound_registration(&result) {
-        // The name is on the roster but this session's key is not bound to
-        // it: nothing could sign for it. Take back what this call created
-        // (a name that existed before is left alone), and fail.
-        if unbound["created"] == true {
-            let _ = client.deregister().await;
-        }
-        drop(client);
-        return refused(unbound_failure(&unbound));
+        return unbound_outcome(client, unbound, fresh, &folder).await;
     }
     let claim = Some(Claim {
         _lock: lock,
@@ -524,25 +517,64 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
     (Some(Session::Bound(Box::new(bound))), result)
 }
 
+/// What to do after `register` succeeded but enrollment did not finish.
+///
+/// Key material is only deleted when it is certainly useless: the daemon
+/// refused the binding (nothing was bound), or this call created the name and
+/// the server confirmed taking it back. When the key may be bound (a failed
+/// KeyPackage publish, an unknown binding outcome, a failed rollback) the key
+/// and the name stay, so the next `register` for the name reclaims it with
+/// the kept key and completes enrollment.
+async fn unbound_outcome(
+    mut client: Client,
+    unbound: Value,
+    fresh: bool,
+    folder: &std::path::Path,
+) -> (Option<Session>, Value) {
+    let stage = unbound["secureStage"].as_str().unwrap_or("bind_unknown");
+    let gone = match stage {
+        "key_packages" => false,
+        _ => {
+            let rolled_back = unbound["created"] == true && client.deregister().await.is_ok();
+            stage == "bind_refused" || rolled_back
+        }
+    };
+    drop(client);
+    if fresh && gone {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    (None, unbound_failure(&unbound, stage, gone))
+}
+
 /// The body of a successful `register` result whose key binding failed
 /// (`secure` false with a `secureError`), if it is one.
 fn unbound_registration(result: &Value) -> Option<Value> {
     result_json(result).filter(|b| b["secure"] == false && b.get("secureError").is_some())
 }
 
-/// The `register` failure for a name whose key could not be bound: a harness
-/// session has no other way to act, so a keyless name is no registration.
-fn unbound_failure(body: &Value) -> Value {
+/// The `register` failure for a name whose enrollment did not finish. A
+/// harness session cannot act without a bound key, so it is no registration;
+/// `gone` says whether the name and key were taken back (try again at once)
+/// or kept (register again with the same name to reclaim and finish).
+fn unbound_failure(body: &Value, stage: &str, gone: bool) -> Value {
     let name = body["agent"].as_str().unwrap_or("the name");
+    let why = body["secureError"].as_str().unwrap_or("unknown error");
+    let (error, message) = match (stage, gone) {
+        ("key_packages", _) => (
+            "key_enrollment_incomplete",
+            format!("{name} is bound to this session's key but publishing its KeyPackages failed ({why}); the key is kept, call register again with {name} to finish"),
+        ),
+        (_, true) => (
+            "key_binding_failed",
+            format!("{name} could not be bound to this session's key ({why}); nothing was kept, try again"),
+        ),
+        (_, false) => (
+            "key_binding_failed",
+            format!("{name} could not be confirmed bound to this session's key ({why}); the key is kept so the name is not lost, call register again with {name} to reclaim it"),
+        ),
+    };
     tool_result(
-        &json!({
-            "error": "key_binding_failed",
-            "message": format!(
-                "{name} could not be bound to this session's key ({}); nothing was kept, try again",
-                body["secureError"].as_str().unwrap_or("unknown error")
-            ),
-            "agent": name,
-        }),
+        &json!({ "error": error, "message": message, "agent": name }),
         true,
     )
 }
@@ -1130,16 +1162,38 @@ async fn register(
     if result["isError"] == true {
         return result;
     }
-    let secure = match client.enroll().await {
-        Ok(()) => json!({ "secure": true }),
+    let describe = |e: &ClientError| {
+        e.daemon_code()
+            .map_or_else(|| e.to_string(), str::to_string)
+    };
+    let secure = match client.bind_key().await {
         Err(e) => {
-            json!({ "secure": false, "secureError": e.daemon_code().map_or_else(|| e.to_string(), str::to_string) })
+            // A 4xx refusal means nothing was bound; a transport failure or a
+            // 5xx (the server may have applied it before failing) leaves the
+            // outcome unknown.
+            let refused = matches!(
+                &e,
+                ClientError::Daemon { status, .. } if (400..500).contains(status)
+            );
+            let stage = if refused {
+                "bind_refused"
+            } else {
+                "bind_unknown"
+            };
+            json!({ "secure": false, "secureError": describe(&e), "secureStage": stage })
         }
+        Ok(()) => match client.publish_stock().await {
+            Ok(()) => json!({ "secure": true }),
+            Err(e) => {
+                json!({ "secure": false, "secureError": describe(&e), "secureStage": "key_packages" })
+            }
+        },
     };
     if let Some(mut body) = result_json(&result) {
         body["secure"] = secure["secure"].clone();
         if let Some(err) = secure.get("secureError") {
             body["secureError"] = err.clone();
+            body["secureStage"] = secure["secureStage"].clone();
         }
         crate::welcome::localize_listen_step(&mut body, &base_url, harness);
         result = tool_result(&body, false);

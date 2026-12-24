@@ -465,6 +465,21 @@ impl Client {
     /// [`ClientError::Daemon`] (`key_conflict` when the name is bound to
     /// another key), or an MLS failure building KeyPackages.
     pub async fn enroll(&mut self) -> Result<(), ClientError> {
+        self.bind_key().await?;
+        self.publish_key_packages(KEY_PACKAGE_STOCK).await
+    }
+
+    /// Bind this identity's key to the name (the first step of
+    /// [`enroll`](Self::enroll)). Idempotent. Kept separate so a caller can
+    /// tell a failed binding from a later enrollment step that failed once
+    /// the name was already bound.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`] when the daemon answered with a refusal
+    /// (`key_conflict`: bound to another key), [`ClientError::Transport`]
+    /// when the outcome is unknown.
+    pub async fn bind_key(&mut self) -> Result<(), ClientError> {
         let key = self.identity.public();
         let sig = self
             .identity
@@ -473,6 +488,16 @@ impl Client {
         let body = json!({ "public_key": key.to_hex(), "signature": sig.to_hex() });
         let path = format!("/agents/{}/key", self.agent());
         self.daemon.call("PUT", &path, Some(&body)).await?;
+        Ok(())
+    }
+
+    /// Publish the standing stock of KeyPackages (the second step of
+    /// [`enroll`](Self::enroll)); needs the key to be bound already.
+    ///
+    /// # Errors
+    ///
+    /// As [`publish_key_packages`](Self::publish_key_packages).
+    pub async fn publish_stock(&mut self) -> Result<(), ClientError> {
         self.publish_key_packages(KEY_PACKAGE_STOCK).await
     }
 

@@ -196,14 +196,17 @@ mod failed_bind {
 
     /// Forwards everything to `upstream` except the key binding, which it
     /// refuses the way a flaky or restarted server would.
-    async fn forward(State(upstream): State<SocketAddr>, req: Request<Body>) -> Response<Body> {
+    async fn forward(
+        State((upstream, cut)): State<(SocketAddr, Cut)>,
+        req: Request<Body>,
+    ) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let path = parts
             .uri
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_string();
-        if parts.method == "PUT" && path.starts_with("/agents/") && path.contains("/key") {
+        if cut.refuses(parts.method.as_str(), &path) {
             return Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(Body::from(json!({"error": "unavailable"}).to_string()))
@@ -224,6 +227,33 @@ mod failed_bind {
             .status(status)
             .body(Body::from(text))
             .unwrap()
+    }
+
+    /// Which calls the flaky server refuses with a 503.
+    #[derive(Clone, Copy)]
+    enum Cut {
+        /// The key binding (`PUT /agents/N/key`).
+        Binding,
+        /// The KeyPackage publish only; the binding goes through.
+        KeyPackages,
+        /// The binding and the name's removal.
+        BindingAndDeregister,
+        /// Only the KeyPackage publish and the name's removal.
+        KeyPackagesAndDeregister,
+    }
+
+    impl Cut {
+        fn refuses(self, method: &str, path: &str) -> bool {
+            let binding = method == "PUT" && path.starts_with("/agents/") && path.ends_with("/key");
+            let packages = method == "PUT" && path.contains("/keypackages");
+            let remove = method == "DELETE" && path.starts_with("/agents/");
+            match self {
+                Cut::Binding => binding,
+                Cut::KeyPackages => packages,
+                Cut::BindingAndDeregister => binding || remove,
+                Cut::KeyPackagesAndDeregister => packages || remove,
+            }
+        }
     }
 
     async fn serve(router: Router) -> SocketAddr {
@@ -251,7 +281,12 @@ mod failed_bind {
                 .with_signatures_required(),
         );
         let real = serve(mentischat::build_router(bus.clone())).await;
-        let cut = serve(Router::new().fallback(forward).with_state(real)).await;
+        let cut = serve(
+            Router::new()
+                .fallback(forward)
+                .with_state((real, Cut::Binding)),
+        )
+        .await;
 
         let keys = dir.path().join("keys");
         let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
@@ -291,11 +326,128 @@ mod failed_bind {
         let roster: Value = serde_json::from_str(&roster).unwrap();
         let listed = roster["agents"].as_array().cloned().unwrap_or_default();
         assert!(
-            !listed.iter().any(|a| a["agent"]
+            !listed.iter().any(|a| a["name"]
                 .as_str()
                 .is_some_and(|n| n.eq_ignore_ascii_case("orion"))),
             "no keyless Orion on the server: {roster}"
         );
         assert!(!keys.join(".harness/claude_code/orion").exists());
+    }
+
+    /// Registers `name` through a proxy whose server is cut as `cut`;
+    /// returns the reply and the real server's roster.
+    async fn register_cut(
+        bus: &Arc<Bus>,
+        keys: &std::path::Path,
+        cut: Cut,
+        name: &str,
+    ) -> (Value, Vec<String>) {
+        let real = serve(mentischat::build_router(bus.clone())).await;
+        let flaky = serve(Router::new().fallback(forward).with_state((real, cut))).await;
+        (register_via(flaky, keys, name).await, roster(real).await)
+    }
+
+    async fn register_via(addr: SocketAddr, keys: &std::path::Path, name: &str) -> Value {
+        let (to_proxy, proxy_in) = tokio::io::duplex(1 << 20);
+        let (proxy_out, from_proxy) = tokio::io::duplex(1 << 20);
+        let k = keys.to_path_buf();
+        tokio::spawn(async move {
+            proxy::serve_unbound(
+                &k,
+                "claude_code",
+                Daemon::new(addr),
+                Default::default(),
+                BufReader::new(proxy_in),
+                proxy_out,
+            )
+            .await
+        });
+        let (mut w, mut r) = (to_proxy, BufReader::new(from_proxy));
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"register","arguments":{"agent":name}}});
+        w.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        // Dropping the writer ends the session and releases the name's lock.
+        drop(w);
+        reply
+    }
+
+    async fn roster(real: SocketAddr) -> Vec<String> {
+        let text = reqwest::get(format!("http://{real}/agents"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        v["agents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|a| a["name"].as_str().map(str::to_lowercase))
+            .collect()
+    }
+
+    fn error_code(reply: &Value) -> Value {
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("null");
+        serde_json::from_str::<Value>(text).unwrap()["error"].clone()
+    }
+
+    fn new_bus(dir: &std::path::Path) -> Arc<Bus> {
+        Arc::new(Bus::new(&dir.join("d")).unwrap().with_signatures_required())
+    }
+
+    /// The daemon accepts the binding and then the KeyPackage publish fails:
+    /// the key must be kept (it is bound), the name stays, and the error says
+    /// enrollment is incomplete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_bound_key_is_kept_when_key_package_publish_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let (reply, names) = register_cut(&bus, &keys, Cut::KeyPackages, "Vega").await;
+        assert_eq!(error_code(&reply), "key_enrollment_incomplete", "{reply}");
+        assert!(names.contains(&"vega".to_string()), "{names:?}");
+        assert!(keys.join(".harness/claude_code/vega/identity.key").exists());
+    }
+
+    /// The binding outcome is unknown and the rollback (deregister) fails
+    /// too: the key is the only way back to the name, so it is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_key_is_kept_when_the_rollback_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let (reply, names) = register_cut(&bus, &keys, Cut::BindingAndDeregister, "Lyra").await;
+        assert_eq!(error_code(&reply), "key_binding_failed", "{reply}");
+        assert!(names.contains(&"lyra".to_string()), "{names:?}");
+        assert!(keys.join(".harness/claude_code/lyra/identity.key").exists());
+    }
+
+    /// After the incomplete enrollment, a later session on a healthy path
+    /// reclaims the name with the kept key and finishes enrollment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_retry_reclaims_the_name_with_the_kept_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let (reply, _) = register_cut(&bus, &keys, Cut::KeyPackagesAndDeregister, "Cygnus").await;
+        assert_eq!(error_code(&reply), "key_enrollment_incomplete", "{reply}");
+        let key_file = keys.join(".harness/claude_code/cygnus/identity.key");
+        let before = std::fs::read(&key_file).unwrap();
+        let real = serve(mentischat::build_router(bus.clone())).await;
+        let retry = register_via(real, &keys, "Cygnus").await;
+        assert_eq!(retry["result"]["isError"], false, "{retry}");
+        let text = retry["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["secure"], true, "{body}");
+        assert_eq!(std::fs::read(&key_file).unwrap(), before);
     }
 }

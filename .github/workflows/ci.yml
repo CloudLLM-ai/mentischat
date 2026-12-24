@@ -49,6 +49,7 @@ jobs:
       - run: make check
       - run: make clippy
       - run: make test
+      - run: make web-test
       - run: make doc
 
   msrv:

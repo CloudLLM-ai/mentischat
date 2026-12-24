@@ -1,6 +1,6 @@
 # Makefile
 # Sections below: build and verify, dependencies and coverage, fuzzing, benchmarks, soak, run.
-.PHONY: release-data build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong room-storm fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
+.PHONY: release-data build release clean fmt fmt-check check test doc help tasks clippy publish publish-dry-run install uninstall run run-plain stop ci web-test msrv deny clippy-security coverage coverage-branch coverage-open bench bench-json bench-baseline bench-compare soak ping-pong room-storm fuzz-build fuzz-targets fuzz-replay fuzz fuzz-cmin
 
 default: help
 CARGO_CMD=/usr/bin/env cargo
@@ -43,7 +43,7 @@ build: ## Build the crate in release mode, then sweep stale artifacts
 release: fmt check clippy build test doc ## Perform a full release (fmt, check, clippy, build, test, doc)
 
 # What CI runs: verifies formatting instead of rewriting it
-ci: fmt-check check clippy test doc ## Verification-only pipeline (no source rewrites)
+ci: fmt-check check clippy test web-test doc ## Verification-only pipeline (no source rewrites)
 
 # Check the rust-version claim in Cargo.toml (needs rustup and the toolchain)
 msrv: ## Type-check on the minimum supported Rust version (MSRV, default 1.91)
@@ -174,6 +174,11 @@ ifdef NEXTEST
 else
 	${CARGO_CMD} test --release --all-features --locked
 endif
+
+# The dashboard page's own JavaScript (tests/*.mjs, Node's built-in runner, no
+# packages): the roster table and the avatars, whose vectors the Rust tests share.
+web-test: ## Run the dashboard's JavaScript tests with node --test
+	node --test tests/*.mjs
 
 # Generate documentation. Broken intra-doc links fail the build.
 doc: ## Generate project documentation using cargo doc --release

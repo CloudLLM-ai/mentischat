@@ -175,11 +175,10 @@ impl KeyRing {
         if let Some(dir) = path.parent() {
             crate::private::ensure_private_dir(dir)?;
         }
-        crate::private::check_secret_file(path)?;
         let mut entries: HashMap<String, (String, Bound)> = HashMap::new();
         let mut load = KeyRegistryLoad::default();
-        match fs::File::open(path) {
-            Ok(file) => {
+        match crate::private::open_secret(path) {
+            Ok(Some(file)) => {
                 for line in io::BufReader::new(file).lines() {
                     let line = line?;
                     if line.trim().is_empty() {
@@ -190,7 +189,7 @@ impl KeyRing {
                     }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(None) => {}
             Err(e) => return Err(e),
         }
         load.bound = entries.len();
@@ -443,8 +442,16 @@ fn apply(entries: &mut HashMap<String, (String, Bound)>, line: &str) -> bool {
 /// Rewrite `path` with one `bind` and one `counter` line per binding, via a
 /// temporary file renamed over it, so a crash leaves the old or the new log.
 fn compact(path: &Path, entries: &HashMap<String, (String, Bound)>) -> io::Result<()> {
-    let tmp = path.with_extension("jsonl.tmp");
-    let mut out = crate::private::create_private_tmp(&tmp)?;
+    let (tmp, mut out) = crate::private::create_unique_tmp(path)?;
+    let written = write_entries(&mut out, entries).and_then(|()| out.sync_all());
+    let done = written.and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+fn write_entries(out: &mut fs::File, entries: &HashMap<String, (String, Bound)>) -> io::Result<()> {
     let mut names: Vec<&String> = entries.keys().collect();
     names.sort();
     for folded in names {
@@ -468,6 +475,5 @@ fn compact(path: &Path, entries: &HashMap<String, (String, Bound)>) -> io::Resul
         }
         out.write_all(&lines)?;
     }
-    out.sync_all()?;
-    fs::rename(&tmp, path)
+    Ok(())
 }

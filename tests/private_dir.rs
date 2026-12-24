@@ -149,3 +149,79 @@ fn test_a_readable_key_registry_is_refused() {
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("chmod 600"), "{err}");
 }
+
+/// A data folder named with a trailing slash would make the link check follow
+/// the link (the kernel resolves `link/`), so it is refused outright.
+#[test]
+fn test_a_data_folder_with_a_trailing_slash_is_refused() {
+    let base = tempfile::tempdir().unwrap();
+    let real = base.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = base.path().join("link");
+    symlink(&real, &link).unwrap();
+    let with_slash = format!("{}/", link.display());
+    let err = mentischat::private::ensure_private_dir(Path::new(&with_slash)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("trailing slash"), "{err}");
+}
+
+/// The fix text names the file in a form that survives a space in the path
+/// (single-quoted for the shell), and the path itself is shown escaped.
+#[test]
+fn test_error_text_quotes_a_path_with_a_space() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("my data");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    let file = dir.join("seed");
+    std::fs::write(&file, "x").unwrap();
+    chmod(&file, 0o644);
+    let err = mentischat::private::check_secret_file(&file).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("chmod 600 '"), "{text}");
+    assert!(text.contains("my data"), "{text}");
+}
+
+/// A secret opened through `open_secret` is the file that was checked: a link
+/// is refused, a permissive file is refused, a private one opens.
+#[test]
+fn test_open_secret_refuses_a_link_and_a_permissive_file() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("d");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    let real = dir.join("real");
+    std::fs::write(&real, "hello").unwrap();
+    chmod(&real, 0o600);
+    let link = dir.join("link");
+    symlink(&real, &link).unwrap();
+    assert!(mentischat::private::open_secret(&link).is_err());
+    chmod(&real, 0o640);
+    assert!(mentischat::private::open_secret(&real).is_err());
+    chmod(&real, 0o600);
+    let mut text = String::new();
+    mentischat::private::open_secret(&real)
+        .unwrap()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "hello");
+    assert!(mentischat::private::open_secret(&dir.join("missing"))
+        .unwrap()
+        .is_none());
+}
+
+/// Two writes of the same file never share a temporary name, so a stale or
+/// planted `<file>.tmp` is neither reused nor written through.
+#[test]
+fn test_write_private_file_ignores_a_planted_fixed_name() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("d");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    let target = dir.join("seed");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "untouched").unwrap();
+    symlink(&victim, dir.join("seed.tmp")).unwrap();
+    mentischat::private::write_private_file(&target, b"secret").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    assert_eq!(mode(&target), 0o600);
+}

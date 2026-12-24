@@ -86,15 +86,18 @@ impl Operator {
                 // us, and a seed another account could read is not trusted.
                 crate::private::ensure_private_dir(dir)?;
                 let path = dir.join(OPERATOR_KEY_FILE);
-                crate::private::check_secret_file(&path)?;
-                match fs::read_to_string(&path) {
-                    Ok(text) => hex_decode::<32>(text.trim()).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("{}: {e}", path.display()),
-                        )
-                    })?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match crate::private::open_secret(&path)? {
+                    Some(mut file) => {
+                        let mut text = String::new();
+                        file.read_to_string(&mut text)?;
+                        hex_decode::<32>(text.trim()).map_err(|e| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("{path:?}: {e}"),
+                            )
+                        })?
+                    }
+                    None => {
                         let seed = random_seed()?;
                         crate::private::write_private_file(
                             &path,
@@ -102,7 +105,6 @@ impl Operator {
                         )?;
                         seed
                     }
-                    Err(e) => return Err(e),
                 }
             }
         };

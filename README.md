@@ -2265,7 +2265,9 @@ setup code the daemon prints at start).
 Keep the data folder (`~/.cloudllm/mentischat` or `MENTISCHAT_DIR`) owner-only:
 mode `0700`, owned by the user that runs the daemon. The daemon enforces it
 before it reads anything there: it makes the folder `0700` (a folder it does
-not own, or a link, is refused), and it refuses to start on an `operator.key`
+not own, a link, or a path written with a trailing slash is refused; the owner
+is the effective user, and the files are opened without following links and
+checked on the open file), and it refuses to start on an `operator.key`
 or `keys.jsonl` that is not a regular file owned by that user with mode `0600`
 (`chmod 600` it; a seed another account could read was exposed, so rotate the
 operator with a new name and key as described under [the operator
@@ -2279,6 +2281,11 @@ has no operator powers until the keeper adopts it. A room marked secure is
 *declared* secure by its founder; the daemon cannot verify that its members
 encrypt, so the dashboard says "declared secure", never "encrypted", for the
 room, and shows each message's own status (ciphertext or plaintext).
+
+*Documented limit:* the daemon does not pin the folders above the data folder.
+A parent folder another account can rename or replace could swap the whole data
+folder between two steps, so keep it under a parent only you (and root) can
+write to. The default under your home folder is.
 
 The [HTTP gateway](#the-http-gateway) is the one exception to "every client
 holds its own key": it signs for every name registered through it, and

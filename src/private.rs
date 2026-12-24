@@ -12,7 +12,18 @@
 //! a leftover one that may be permissive or a link.
 //!
 //! The daemon's own user id is learnt without `unsafe` or a platform call, by
-//! asking the kernel who owns a file it just created.
+//! asking the kernel who owns a file it just created: that is the effective
+//! user id, which is the one that matters for what the process can read and
+//! write.
+//!
+//! # Limits
+//!
+//! The checks cover the data folder and the files in it. They do not pin the
+//! folders *above* it: a parent another account can rename or replace can
+//! swap the whole data folder for another one between two steps. Keep the
+//! data folder under a parent only you (and root) can write to; the default,
+//! under your home folder, is. Files are opened and then checked on the open
+//! handle (`open_secret`), so a link swapped in after the check is not read.
 
 use std::fs;
 use std::io::{self, Write};
@@ -40,10 +51,17 @@ fn own_uid_in(dir: &Path) -> io::Result<u32> {
 }
 
 fn unsafe_path(path: &Path, why: &str, fix: &str) -> io::Error {
+    // `{:?}` escapes control characters, so a path cannot rewrite the line.
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!("{}: {why}; {fix}", path.display()),
+        format!("{path:?}: {why}; {fix}"),
     )
+}
+
+/// `path` single-quoted for a POSIX shell, for a command the error text
+/// suggests the user paste.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
 /// Make `dir` the private folder the daemon keeps its secrets in: created
@@ -72,6 +90,15 @@ fn unsafe_path(path: &Path, why: &str, fix: &str) -> io::Error {
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
+    }
+    // `link/` resolves through the link, which would defeat the link check.
+    let text = dir.as_os_str().as_encoded_bytes();
+    if text.len() > 1 && text.ends_with(b"/") {
+        return Err(unsafe_path(
+            dir,
+            "the data folder is written with a trailing slash",
+            "remove the trailing slash from MENTISCHAT_DIR",
+        ));
     }
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -141,6 +168,11 @@ pub fn check_secret_file(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    check_secret_meta(path, &meta)
+}
+
+/// The file checks of [`check_secret_file`] on metadata already read.
+fn check_secret_meta(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     if !meta.file_type().is_file() {
         return Err(unsafe_path(
             path,
@@ -166,10 +198,63 @@ pub fn check_secret_file(path: &Path) -> io::Result<()> {
                 "its mode is {:o}, so other accounts could read or change it",
                 meta.permissions().mode() & 0o777
             ),
-            &format!("run `chmod 600 {}` and start again", path.display()),
+            &format!("run `chmod 600 {}` and start again", shell_quote(path)),
         ));
     }
     Ok(())
+}
+
+/// Open the secret file at `path` for reading and check the file that was
+/// opened, not the name: `Ok(None)` when it is missing; an error when it is a
+/// link (not followed), not a regular file, owned by another user, or open to
+/// group or other. The check runs on the open handle, so the file cannot be
+/// swapped for a link between the check and the read.
+///
+/// # Errors
+///
+/// As [`check_secret_file`].
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Read;
+/// use std::os::unix::fs::PermissionsExt;
+/// let dir = std::env::temp_dir().join(format!("mentischat_open_doc_{}", std::process::id()));
+/// mentischat::private::ensure_private_dir(&dir).unwrap();
+/// let file = dir.join("seed");
+/// std::fs::write(&file, "x").unwrap();
+/// std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+/// let mut text = String::new();
+/// mentischat::private::open_secret(&file).unwrap().unwrap().read_to_string(&mut text).unwrap();
+/// assert_eq!(text, "x");
+/// assert!(mentischat::private::open_secret(&dir.join("absent")).unwrap().is_none());
+/// std::fs::remove_dir_all(&dir).unwrap();
+/// ```
+pub fn open_secret(path: &Path) -> io::Result<Option<fs::File>> {
+    // Refuse a link before opening (std cannot ask the kernel not to follow
+    // one without a platform constant), then check the handle's own identity
+    // against what the name was a moment ago.
+    let named = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    check_secret_meta(path, &named)?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(unsafe_path(
+            path,
+            "the file changed while it was being opened",
+            "stop whatever is replacing it and start again",
+        ));
+    }
+    check_secret_meta(path, &opened)?;
+    Ok(Some(file))
 }
 
 /// Create `tmp` as a new file with mode `0600` that nothing else has open: a
@@ -215,11 +300,44 @@ pub fn create_private_tmp(tmp: &Path) -> io::Result<fs::File> {
 ///
 /// The I/O error from any step; `path` is unchanged then.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = Path::new(&tmp_name);
-    let mut file = create_private_tmp(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(tmp, path)
+    let (tmp, mut file) = create_unique_tmp(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let done = written.and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// A new, exclusively created `0600` temporary file beside `path`, under a
+/// name no other process or earlier attempt shares (`.<file>.tmp.<pid>.<n>`),
+/// so nothing planted under a predictable name is reused or written through.
+/// Returns its path and the open file.
+///
+/// # Errors
+///
+/// The I/O error from creating it; a name that already exists is skipped.
+pub fn create_unique_tmp(path: &Path) -> io::Result<(std::path::PathBuf, fs::File)> {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut last = io::Error::other("no temporary name was free");
+    for attempt in 0u32..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{nanos}.{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
 }

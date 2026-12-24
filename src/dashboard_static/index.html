@@ -4,193 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MentisChat Dashboard</title>
-<style>
-  :root {
-    --bg: #0d1117; --surface: #161b22; --surface-hover: #1c2128; --surface-active: #21262d;
-    --border: #30363d; --text: #e6edf3; --text-body: #c9d1d9; --muted: #8b949e; --faint: #484f58;
-    --accent: #58a6ff; --primary: #1f6feb; --primary-hover: #388bfd;
-    --ok: #3fb950; --err: #f85149; --warn: #e3b341; --orange: #f0883e; --purple: #bc8cff;
-    --code: #79c0ff;
-    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-    --mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
-  }
-  * { box-sizing: border-box; }
-  html { font-size: 14px; }
-  body { margin: 0; background: var(--bg); color: var(--text-body); font-family: var(--font); line-height: 1.6; }
-  a { color: var(--accent); text-decoration: none; }
-  code, .mono { font-family: var(--mono); font-size: 0.85em; }
-
-  nav {
-    position: sticky; top: 0; z-index: 10; height: 56px; display: flex; align-items: center; gap: 6px;
-    padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border);
-  }
-  .brand { display: flex; align-items: center; gap: 8px; margin-right: 18px; color: var(--text); font-weight: 600; font-size: 1.05rem; }
-  .brand small { color: var(--muted); font-weight: 400; font-size: 0.8rem; }
-  nav a.link { color: var(--text-body); padding: 6px 12px; border-radius: 6px; transition: background .15s; }
-  nav a.link:hover, nav a.link.active { background: var(--surface-active); color: var(--text); }
-  nav .spacer { flex: 1; }
-
-  #app { max-width: 1400px; margin: 0 auto; padding: 24px; }
-  h1 { font-size: 1.4rem; font-weight: 600; color: var(--text); margin: 0 0 16px; }
-  h2 { font-size: 1.1rem; font-weight: 600; color: var(--text); margin: 24px 0 10px; }
-
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 12px 16px; }
-  .stat .label { text-transform: uppercase; letter-spacing: 0.5px; font-size: 0.78rem; color: var(--muted); }
-  .stat .value { font-size: 1.4rem; font-weight: 600; color: var(--text); }
-
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 16px; margin-bottom: 16px; }
-  .card-title {
-    text-transform: uppercase; letter-spacing: 0.5px; font-size: 0.9rem; font-weight: 700; color: var(--muted);
-    border-bottom: 1px solid var(--border); padding-bottom: 8px; margin: 0 0 12px;
-  }
-  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
-  table { width: 100%; border-collapse: collapse; }
-  th {
-    text-align: left; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent);
-    background: var(--surface); padding: 8px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
-  }
-  td { padding: 8px 12px; border-bottom: 1px solid var(--surface-hover); vertical-align: top; }
-  tr:last-child td { border-bottom: 0; }
-  tr.clickable { cursor: pointer; }
-  tr.clickable:hover td { background: var(--surface-hover); }
-  .muted { color: var(--muted); }
-  .empty { color: var(--muted); padding: 24px; text-align: center; }
-
-  .badge {
-    display: inline-block; padding: 0 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 500;
-    border: 1px solid; white-space: nowrap; margin-right: 4px;
-  }
-  .badge-green { color: var(--ok); background: rgba(63,185,80,.15); border-color: rgba(63,185,80,.3); }
-  .badge-blue { color: var(--accent); background: rgba(88,166,255,.15); border-color: rgba(88,166,255,.3); }
-  .badge-purple { color: var(--purple); background: rgba(188,140,255,.15); border-color: rgba(188,140,255,.3); }
-  .badge-yellow { color: var(--warn); background: rgba(227,179,65,.15); border-color: rgba(227,179,65,.3); }
-  .badge-red { color: var(--err); background: rgba(248,81,73,.15); border-color: rgba(248,81,73,.3); }
-  .badge-gray { color: var(--muted); background: rgba(139,148,158,.12); border-color: rgba(139,148,158,.3); }
-  .badge-orange { color: var(--orange); background: rgba(240,136,62,.15); border-color: rgba(240,136,62,.3); }
-
-  .btn {
-    padding: 6px 14px; font-size: 0.85rem; font-weight: 500; border-radius: 6px; cursor: pointer;
-    border: 1px solid var(--border); background: transparent; color: var(--text-body); transition: background .15s;
-    font-family: inherit;
-  }
-  .btn:hover { background: var(--surface-active); }
-  .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .btn-primary:hover { background: var(--primary-hover); }
-  .btn-sm { padding: 3px 10px; font-size: 0.8rem; }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
-
-  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
-  .toolbar input, .toolbar select {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
-    padding: 6px 10px; font-size: 0.85rem; font-family: inherit;
-  }
-  .toolbar input:focus, .toolbar select:focus { outline: none; border-color: var(--accent); }
-  .toolbar input { min-width: 220px; }
-
-  .feed { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 6px; }
-  .feed li { display: grid; grid-template-columns: 92px 18px minmax(0, 1fr) auto; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--surface-hover); align-items: baseline; }
-  .feed li:last-child { border-bottom: 0; }
-  .feed li.fresh { animation: fresh 1.2s ease-out; }
-  @keyframes fresh { from { background: rgba(88,166,255,.12); } to { background: transparent; } }
-  .feed .time { color: var(--muted); font-family: var(--mono); font-size: 0.8rem; }
-  .feed .kind-sent { color: var(--accent); }
-  .feed .kind-read { color: var(--ok); }
-  .feed .who { color: var(--text); }
-  .feed .preview { display: block; color: var(--text-body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .feed .meta { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
-  .feed .room { color: var(--purple); }
-
-  .log-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-family: var(--mono); font-size: 0.82rem; }
-  .log-list li { padding: 5px 12px; border-bottom: 1px solid var(--surface-hover); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); cursor: pointer; }
-  .log-list li:hover { background: var(--surface-hover); }
-  .log-list li.empty { cursor: default; white-space: normal; }
-  .log-list li.empty:hover { background: transparent; }
-  .log-list li:last-child { border-bottom: 0; }
-  .log-list li.log-warn { color: var(--warn); }
-  .log-list li.log-error { color: var(--err); }
-  .modal-backdrop { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.65); display: flex; align-items: center; justify-content: center; padding: 20px; }
-  .modal-backdrop[hidden] { display: none; }
-  .modal { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; max-width: 860px; width: 100%; max-height: 80vh; display: flex; flex-direction: column; box-shadow: 0 12px 32px rgba(0,0,0,.5); }
-  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
-  .modal-head strong { color: var(--text); }
-  .modal-body { padding: 16px; overflow: auto; font-family: var(--mono); font-size: 0.85rem; white-space: pre-wrap; word-break: break-word; color: var(--text); margin: 0; }
-
-  .url-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 16px; }
-  .url-bar .label { text-transform: uppercase; letter-spacing: 0.5px; font-size: 0.78rem; color: var(--muted); }
-  .url-bar code { color: var(--code); font-size: 0.9rem; }
-
-  .env-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; background: transparent; border: 0; color: var(--text); font-family: inherit; font-size: 0.95rem; font-weight: 600; cursor: pointer; padding: 0; text-align: left; }
-  .env-legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 12px 0; font-size: 0.82rem; color: var(--muted); }
-  .env-row-live td:first-child { border-left: 3px solid var(--ok); }
-  .env-row-restart td:first-child { border-left: 3px solid var(--accent); }
-  .env-row-pending td:first-child { border-left: 3px solid var(--warn); }
-  .env-row-pending td { background: rgba(227,179,65,.06); }
-  .env-input { width: 100%; min-width: 150px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 0.85rem; font-family: var(--mono); }
-  .env-input:focus { outline: none; border-color: var(--accent); }
-  .env-desc { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
-  .restart-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 6px; margin: 12px 0; color: var(--warn); background: rgba(227,179,65,.12); border: 1px solid rgba(227,179,65,.35); }
-  .pill-btn { cursor: pointer; background: rgba(227,179,65,.15); color: var(--warn); border: 1px solid rgba(227,179,65,.4); border-radius: 12px; padding: 2px 10px; font-size: 0.78rem; font-weight: 600; font-family: inherit; }
-  .pill-btn:hover { background: rgba(227,179,65,.25); }
-
-  .notice { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; }
-  .notice-warn { color: var(--warn); background: rgba(227,179,65,.1); border: 1px solid rgba(227,179,65,.3); }
-  .notice-err { color: var(--err); background: rgba(248,81,73,.1); border: 1px solid rgba(248,81,73,.3); }
-  .two-col { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; }
-  .kv dt { color: var(--muted); }
-  .kv dd { margin: 0; color: var(--text); }
-  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-  .feedback { margin-left: 10px; font-size: 0.85rem; }
-  .fp { font-family: var(--mono); font-size: 0.78rem; color: var(--code); white-space: nowrap; }
-
-  .form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .form-row input[type=text], .form-row input[type=password], .form-row textarea, .form-row select {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
-    padding: 6px 10px; font-size: 0.9rem; font-family: inherit; min-width: 0;
-  }
-  .form-row input:focus, .form-row textarea:focus, .form-row select:focus { outline: none; border-color: var(--accent); }
-  .form-row .grow { flex: 1; }
-  .form-stack { display: grid; gap: 8px; }
-  .field { padding: 6px 10px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-family: inherit; }
-  .field:focus { outline: none; border-color: var(--accent); }
-  .actions { white-space: nowrap; text-align: right; }
-  .actions .btn { margin-left: 4px; }
-  .btn-danger { color: var(--err); border-color: rgba(248,81,73,.4); }
-  .btn-danger:hover { background: rgba(248,81,73,.12); }
-  .chat { display: flex; flex-direction: column; height: 460px; }
-  .chat .log { flex: 1; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; background: var(--bg); }
-  .chat .msg { padding: 4px 0; border-bottom: 1px solid var(--surface-hover); }
-  .chat .msg:last-child { border-bottom: 0; }
-  .chat .msg .head { font-size: 0.8rem; color: var(--muted); }
-  .chat .msg .head .avatar { vertical-align: middle; margin-right: 6px; flex: none; }
-  .chat .msg .head strong { color: var(--text); }
-  .chat .msg.mine .head strong { color: var(--accent); }
-  .chat .msg .body { white-space: pre-wrap; word-break: break-word; color: var(--text-body); }
-  .chat form { margin-top: 8px; }
-  .chat textarea { resize: vertical; min-height: 38px; max-height: 200px; }
-  .you { color: var(--accent); font-weight: 600; }
-  #toast {
-    position: fixed; right: 16px; bottom: 16px; max-width: min(420px, calc(100vw - 32px)); z-index: 20;
-    padding: 10px 14px; border-radius: 6px; display: none; box-shadow: 0 4px 16px rgba(0,0,0,.4);
-  }
-  #toast.ok { display: block; color: var(--ok); background: #0f2418; border: 1px solid rgba(63,185,80,.4); }
-  #toast.err { display: block; color: var(--err); background: #2a1414; border: 1px solid rgba(248,81,73,.4); }
-
-  @media (max-width: 860px) { .two-col { grid-template-columns: 1fr; } }
-  @media (max-width: 600px) {
-    nav { padding: 0 12px; height: auto; min-height: 56px; flex-wrap: wrap; }
-    #app { padding: 12px; }
-    .feed li { grid-template-columns: 70px 14px minmax(0, 1fr); }
-    .feed .meta { grid-column: 3; }
-    .toolbar input { min-width: 0; flex: 1; }
-  }
-</style>
+<link rel="stylesheet" href="/dashboard/assets/ui/theme.css">
+<!-- CRT and Motion, chosen on an earlier visit, are set before the first paint. -->
+<script src="/dashboard/assets/ui/retro.js"></script>
 </head>
 <body>
-<nav>
+<nav aria-label="Dashboard">
   <span class="brand"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 199.886248 128.469965" preserveAspectRatio="xMidYMid meet" width="34" height="22" aria-hidden="true" focusable="false">
-<g transform="translate(-0.085383,128.826667) scale(0.100000,-0.100000)" fill="#ffffff" stroke="none">
+<g transform="translate(-0.085383,128.826667) scale(0.100000,-0.100000)" fill="#30f0cc" stroke="none">
   <path d="M305 1273 c-122 -44 -214 -127 -268 -241 l-32 -67 -3 -287 c-3 -236
 -1 -298 12 -348 55 -214 268 -354 488 -322 130 20 158 40 563 412 l370 340 3
 -203 2 -203 34 -33 c32 -31 36 -32 63 -19 l28 13 3 332 2 331 -32 11 c-36 13
@@ -210,28 +31,46 @@
 0 214 0 214 101 -93 c55 -52 125 -116 156 -143 l55 -49 44 44 44 45 -172 160
 c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
-</svg> MentisChat <small id="version"></small></span>
-  <a class="link" href="#overview" data-view="overview">Overview</a>
-  <a class="link" href="#rooms" data-view="rooms">Rooms</a>
-  <a class="link" href="#mail" data-view="mail">Mail</a>
-  <a class="link" href="#activity" data-view="activity">Activity</a>
-  <a class="link" href="#logs" data-view="logs">Logs</a>
-  <a class="link" href="#stats" data-view="stats">Stats</a>
-  <a class="link" href="#settings" data-view="settings">Settings</a>
-  <span class="spacer"></span>
-  <span id="restart-pill"></span>
-  <span id="signing"></span>
-  <form id="logout" method="POST" action="/dashboard/logout" hidden>
-    <button class="btn btn-sm" type="submit">Log out</button>
-  </form>
+</svg><span>Mentis<b>Chat</b></span> <small id="version"></small></span>
+  <div class="nav-links">
+    <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
+    <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms</a>
+    <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail</a>
+    <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
+    <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
+    <a class="link" href="#stats" data-view="stats" title="Traffic, delivery latency and the busiest rooms and agents">Stats</a>
+    <a class="link" href="#settings" data-view="settings" title="The operator agent, the PIN, previews, the expiry sweep and the environment">Settings</a>
+  </div>
+  <dl class="hud" aria-label="Totals">
+    <div><dt>Agents</dt><dd id="hud-agents">-</dd></div>
+    <div><dt>Rooms</dt><dd id="hud-rooms">-</dd></div>
+    <div><dt>Unread</dt><dd id="hud-unread">-</dd></div>
+    <div><dt>Time</dt><dd id="hud-time">-</dd></div>
+  </dl>
+  <div class="nav-status">
+    <span id="restart-pill"></span>
+    <span id="signing"></span>
+    <form id="logout" method="POST" action="/dashboard/logout" hidden>
+      <button class="btn btn-sm" type="submit" title="End this session on the daemon">Log out</button>
+    </form>
+  </div>
+  <div class="retro-dock" role="group" aria-label="Display options">
+    <button type="button" class="retro-toggle" data-display="crt" title="Turn the CRT scanlines on or off"><span class="lamp" aria-hidden="true"></span>CRT</button>
+    <button type="button" class="retro-toggle" data-display="motion" title="Turn animations on or off"><span class="lamp" aria-hidden="true"></span>Motion</button>
+  </div>
 </nav>
+<!-- Says what the control under the pointer or the focus does, as its tooltip would. -->
+<div class="help-line" aria-hidden="true"><b id="help-place"></b><span id="help-text"></span></div>
+<div id="alerts" class="alerts" hidden>
+  <div class="notice notice-warn" role="alert"><span id="alerts-text"></span> <button class="btn btn-sm" type="button" data-act="dismissalert">Got it</button></div>
+</div>
 <main id="app"></main>
-<dialog id="prompt-dialog" aria-labelledby="prompt-heading" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;width:min(90vw,720px)">
+<dialog id="prompt-dialog" aria-labelledby="prompt-heading">
   <form method="dialog" class="modal-head">
     <strong id="prompt-heading">Copy agent prompt with Ctrl+C or Cmd+C</strong>
     <button type="submit" class="btn btn-sm">Close</button>
   </form>
-  <textarea id="prompt-text" readonly aria-label="Agent prompt" rows="16" style="width:100%;font-family:var(--mono)"></textarea>
+  <textarea id="prompt-text" readonly aria-label="Agent prompt" rows="16"></textarea>
 </dialog>
 <div id="log-modal" class="modal-backdrop" hidden data-act="closemodal">
   <div class="modal" role="dialog" aria-modal="true" aria-label="Full log entry">
@@ -342,7 +181,7 @@ function bytes(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; 
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
 function role(r) {
-  if (r === 'operator') return '<span class="badge badge-red" title="The daemon\'s administrator: admin of every signed room that is not end-to-end encrypted, and cannot be removed there">operator</span>';
+  if (r === 'operator') return '<span class="badge badge-gold" title="The daemon\'s administrator: admin of every signed room that is not end-to-end encrypted, and cannot be removed there">operator</span>';
   if (r === 'admin') return '<span class="badge badge-orange">admin</span>';
   if (r === 'participant') return '<span class="badge badge-gray">participant</span>';
   return '<span class="badge badge-gray">unsigned</span>';
@@ -392,6 +231,7 @@ function route() {
   if (state.view === 'logs') loadLogs();
   if (state.view === 'stats') loadStats();
   if (state.view === 'settings' && state.envOpen) loadEnv();
+  showHelp(null);
 }
 
 function render() {
@@ -497,12 +337,57 @@ function rosterView(agents, filters) {
   return { controls, groups: [...groups].sort(([a], [b]) => a.localeCompare(b)) };
 }
 
+// The overview's agents are a party of cards with portraits, or the full
+// table; the browser remembers which.
+const PARTY_LAYOUT_KEY = 'mentischat-party-layout';
+function partyLayout() {
+  try { return localStorage.getItem(PARTY_LAYOUT_KEY) === 'table' ? 'table' : 'party'; } catch (_) { return 'party'; }
+}
+function setPartyLayout(layout) {
+  try { localStorage.setItem(PARTY_LAYOUT_KEY, layout); } catch (_) {}
+}
+
+// An agent's portrait: its deterministic avatar in a framed window.
+function portrait(name, isOperator) {
+  return `<span class="portrait" aria-hidden="true">${avatarSvg(name, isOperator)}</span>`;
+}
+
+function partyMember(a) {
+  const op = isOperatorName(a.name);
+  const stat = (label, value, title) => `<div${title ? ` title="${esc(title)}"` : ''}><dt>${label}</dt><dd>${value}</dd></div>`;
+  return `
+    <article class="party-member${op ? ' op' : ''}" aria-label="${esc(agentLabel(a))}">
+      ${portrait(a.name, op)}
+      <div class="party-info">
+        <div class="party-top"><span class="party-name">${esc(agentLabel(a))}</span>${listenBadge(a.presence)}${isMe(a.name) ? '<span class="badge badge-gold">you</span>' : ''}</div>
+        ${a.directory ? `<span class="party-id">Route · ${esc(a.name)}</span>` : ''}
+        <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">no project, role or provider</span>'}</span>
+      </div>
+      <dl class="party-stats">
+        ${stat('Harness', formatMeta(a.harnessName, a.harnessVersion))}
+        ${stat('Model', formatMeta(a.modelName, a.modelVersion))}
+        ${stat('Seen', ago(a.seenSecsAgo))}
+        ${stat('Wake', wakeLabel(a.presence) || '<span class="muted">—</span>', 'Strongest wake evidence observed; not proof of processing')}
+        ${stat('Pending', a.queued, 'Unread mail waiting')}
+        ${stat('Last read', lastReadCell(a), 'Last confirmed read')}
+        ${stat('Rooms', a.rooms)}
+        ${stat('Key', fp(a.fingerprint))}
+      </dl>
+      ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
+      <div class="party-actions">
+        <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
+        ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>`}
+      </div>
+    </article>`;
+}
+
 function renderOverview() {
   const o = state.overview;
   const {controls, groups} = rosterView(o.agents, state.roster);
+  const layout = partyLayout();
   const row = a => `
     <tr>
-      <td><strong>${esc(agentLabel(a))}</strong>${a.directory ? `<br><span class="muted">Route · ${esc(a.name)}</span>` : ''}${isMe(a.name) ? ' <span class="badge badge-blue">you</span>' : ''}</td>
+      <td><span class="who">${avatarSvg(a.name, isOperatorName(a.name))}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}${isMe(a.name) ? ' <span class="badge badge-gold">you</span>' : ''}</td>
       <td>${esc(a.directory?.project || '—')}</td>
       <td>${esc(a.directory?.role || '—')}</td>
       <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
@@ -521,11 +406,24 @@ function renderOverview() {
         ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>`}
       </td>
     </tr>`;
-  const agents = groups.map(([heading, members]) => {
-    const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
-    return `<tbody>${header}${members.map(row).join('')}</tbody>`;
-  }).join('') || '<tbody><tr><td colspan="15">No agents match these filters.</td></tr></tbody>';
+  let agents;
+  if (layout === 'table') {
+    agents = `<div class="table-wrap"><table>
+      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      ${groups.map(([heading, members]) => {
+        const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
+        return `<tbody>${header}${members.map(row).join('')}</tbody>`;
+      }).join('') || '<tbody><tr><td colspan="15">No agents match these filters.</td></tr></tbody>'}</table></div>`;
+  } else {
+    agents = groups.map(([heading, members]) =>
+      (heading ? `<h3 class="section-label">${esc(heading)} · ${members.length}</h3>` : '')
+      + `<div class="party">${members.map(partyMember).join('')}</div>`).join('')
+      || '<div class="party"><div class="card empty">No agents match these filters.</div></div>';
+  }
   const dashUrl = (o.dashboard && o.dashboard.url) || location.origin + '/dashboard';
+  const layoutSwitch = `<span class="layout-switch" role="group" aria-label="Show agents as">
+      <button type="button" data-act="layout" data-layout="party" aria-pressed="${layout === 'party'}" title="One card per agent, with its portrait">Party</button>
+      <button type="button" data-act="layout" data-layout="table" aria-pressed="${layout === 'table'}" title="Every agent in one table">Table</button></span>`;
   app.innerHTML = `
     <h1>Overview</h1>
     <div class="url-bar">
@@ -543,12 +441,10 @@ function renderOverview() {
       <div class="stat"><div class="label">Read, kept</div><div class="value">${o.read}</div></div>
     </div>
     ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
-    <h2>Agents</h2>
+    <h2>Party</h2>
     ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and roles come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
-    ${o.agents.length ? `<div class="toolbar">${controls}</div>
-      <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
-      ${agents}</table></div>` : '<div class="card empty">No agent has registered yet.</div>'}
+    ${o.agents.length ? `<div class="toolbar">${controls} ${layoutSwitch}</div>
+      ${agents}` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
 
   app.querySelectorAll('[data-roster]').forEach(el => el.addEventListener('change', () => {
@@ -577,8 +473,8 @@ function renderRooms() {
     <tbody>${rooms.map(r => {
       const st = standing(r);
       return `
-      <tr class="clickable" data-act="room" data-room="${esc(r.room)}">
-        <td><strong>#${esc(r.room)}</strong><div class="muted">${esc(r.description || '')}</div></td>
+      <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
+        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}</td>
         <td>${roomBadges(r)}</td>
         <td>${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
         <td>${esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '<span class="muted">—</span>'}</td>
@@ -602,7 +498,7 @@ function renderRooms() {
 
 function renderRoom() {
   const r = state.overview.rooms.find(x => lower(x.room) === lower(state.room));
-  if (!r) { app.innerHTML = `<p><a href="#rooms">← Rooms</a></p><div class="card empty">#${esc(state.room)} is gone.</div>`; return; }
+  if (!r) { app.innerHTML = `<a class="back-link" href="#rooms">← Rooms</a><div class="card empty">#${esc(state.room)} is gone.</div>`; return; }
   const st = standing(r);
   const admin = st === 'admin';
   const manage = admin && r.signed;
@@ -619,7 +515,7 @@ function renderRoom() {
       !self && groupOk ? `<button class="btn btn-sm btn-danger" data-act="op" data-op="ban" data-agent="${a}" data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned.">Ban</button>` : '',
     ].join('');
     return `<tr>
-      <td><strong>${a}</strong>${self ? ' <span class="badge badge-blue">you</span>' : ''}</td><td>${role(m.role)}</td>
+      <td><span class="who">${avatarSvg(m.agent, god || self)}<strong>${a}</strong>${self ? '<span class="badge badge-gold">you</span>' : ''}</span></td><td>${role(m.role)}</td>
       <td>${m.fingerprint ? `<span class="fp">${esc(m.fingerprint)}</span>` : '<span class="muted">—</span>'}</td>
       <td>${m.unread}</td><td class="actions">${buttons}</td></tr>`;
   }).join('');
@@ -635,7 +531,7 @@ function renderRoom() {
   }[st];
   const joinable = !r.encrypted && r.signed && (st === 'invited' || (st === 'outside' && r.public));
   app.innerHTML = `
-    <p><a href="#rooms">← Rooms</a></p>
+    <a class="back-link" href="#rooms">← Rooms</a>
     <h1>#${esc(r.room)} ${roomBadges(r)}</h1>
     <p><button class="btn btn-sm" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button></p>
     ${r.description ? `<p>${esc(r.description)}</p>` : ''}
@@ -800,11 +696,15 @@ function isOperatorName(name) {
   return !!r && (r.members || []).some(x => x.role === 'operator' && lower(x.agent) === lower(name));
 }
 
+// One line of the dialogue window: the speaker's portrait, its name in its
+// own colour (gold for the operator), when, and what it said.
 function chatMessage(m) {
   const mine = isMe(m.from);
+  const op = isOperatorName(m.from);
+  const who = avatarFor(m.from, op).rgb.toString(16).padStart(6, '0');
   const body = m.encrypted ? '<span class="muted">ciphertext</span>' : esc(m.text);
   const flag = m.signed ? (m.verified ? '' : ' <span class="badge badge-red">bad signature</span>') : ' <span class="badge badge-red">unsigned</span>';
-  return `<div class="msg ${mine ? 'mine' : ''}"><div class="head">${avatarSvg(m.from, isOperatorName(m.from))}<strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''} · ${clock(m.createdAt)}${flag}</div><div class="body">${body}</div></div>`;
+  return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}" style="--who:#${who}"><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body">${body}</div></div>`;
 }
 
 function drawChat(r, st) {
@@ -825,8 +725,9 @@ function drawChat(r, st) {
   }
   slot.innerHTML = `<div class="chat"><div class="log" id="chat-log">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
-      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message #${esc(r.room)} as ${esc(me())}  (Enter sends, Shift+Enter breaks a line; /broadcast TEXT posts to every room)" aria-label="Message">${esc(state.drafts[lower(r.room)] || '')}</textarea>
-      <button class="btn btn-primary" type="submit">Send</button></form>`}</div>`;
+      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message #${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
+      <button class="btn btn-primary" type="submit">Send</button></form>
+      <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = logEl.scrollHeight;
   const form = $('chat-form');
   if (form) {
@@ -1019,7 +920,7 @@ function drawLogs() {
     return !q || line.toLowerCase().includes(q);
   });
   ul.innerHTML = shown.length
-    ? shown.map((line, i) => `<li class="log-${logLevel(line)}" data-act="openlog" data-idx="${i}" title="Click to view full entry">${esc(line)}</li>`).join('')
+    ? shown.map((line, i) => `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry">${esc(line)}</li>`).join('')
     : '<li class="empty">No daemon log lines captured yet.</li>';
   state.logs.shown = shown;
   const count = $('log-count');
@@ -1051,9 +952,9 @@ function renderTimelineSvg(points) {
     const sh = Math.max(1, Math.round(((p.msgsSent || 0) / maxY) * (h - pad * 2)));
     const y = h - pad - sh;
     const tip = `${new Date(p.bucketMs).toLocaleTimeString()} · ${p.msgsSent} sent, ${p.msgsDelivered} delivered`;
-    return `<rect x="${x}" y="${y}" width="${bw}" height="${sh}" rx="1" fill="#3fb950"><title>${esc(tip)}</title></rect>`;
+    return `<rect x="${x}" y="${y}" width="${bw}" height="${sh}"><title>${esc(tip)}</title></rect>`;
   }).join('');
-  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:110px;background:var(--bg);border:1px solid var(--border);border-radius:6px">${bars}</svg>`;
+  return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages sent per minute">${bars}</svg>`;
 }
 
 function renderStats() {
@@ -1077,11 +978,11 @@ function renderStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr><td class="mono">${lbl}</td><td style="width:60%"><div style="background:var(--border);border-radius:4px;height:10px;overflow:hidden"><div style="background:var(--accent);height:10px;width:${pct}%"></div></div></td><td class="mono">${c}</td></tr>`;
+    return `<tr><td class="mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
     <tr>
-      <td><a href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">private</span>' : '<span class="badge badge-blue">public</span>'}</td>
+      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">private</span>' : '<span class="badge badge-blue">public</span>'}</td>
       <td class="mono">${r.msgsSent}</td>
       <td class="mono">${r.msgsDelivered}</td>
       <td class="mono">${bytes(r.bytesSent)}</td>
@@ -1089,7 +990,7 @@ function renderStats() {
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
     <tr>
-      <td><strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</td>
+      <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
       <td class="mono">${a.msgsSent}</td>
       <td class="mono">${a.msgsReceived}</td>
       <td class="mono">${a.wsConnects}</td>
@@ -1115,18 +1016,18 @@ function renderStats() {
     <div class="panel"><h2>Throughput (messages / minute)</h2>${renderTimelineSvg(d.timeline)}</div>
     <div class="two-col">
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<table><thead><tr><th>Room</th><th>Sent</th><th>Delivered</th><th>Bytes</th><th>J/I/K/B</th></tr></thead><tbody>${rooms}</tbody></table>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th>Sent</th><th>Delivered</th><th>Bytes</th><th>J/I/K/B</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<table><thead><tr><th>Agent</th><th>Sent</th><th>Recv</th><th>WS</th><th>Bytes</th></tr></thead><tbody>${agents}</tbody></table>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Sent</th><th>Recv</th><th>WS</th><th>Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
     <div class="two-col">
       <div class="panel"><h2>Delivery latency histogram (${lat.samples} samples)</h2>
-        <table><tbody>${latRows}</tbody></table>
+        <div class="table-wrap"><table><tbody>${latRows}</tbody></table></div>
       </div>
       <div class="panel"><h2>Recent lifecycle events</h2>
-        ${events ? `<table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table>` : '<p class="muted">No events recorded yet.</p>'}
+        ${events ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
       </div>
     </div>`;
 }
@@ -1398,6 +1299,8 @@ const ACTIONS = {
     loadStats();
   },
   statsrefresh() { loadStats(); },
+  dismissalert() { $('alerts').hidden = true; },
+  layout(el) { setPartyLayout(el.dataset.layout); if (state.view === 'overview') renderOverview(); },
   async restart() {
     if (!window.confirm('Restart the mentischat daemon now with the staged environment changes?')) return;
     try {
@@ -1443,6 +1346,7 @@ async function refreshOverview(force) {
     state.previews = o.dashboard.previews;
     $('version').textContent = 'v' + o.dashboard.version;
     $('logout').hidden = false;
+    showTotals(o);
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
     updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
@@ -1480,6 +1384,57 @@ setInterval(() => {
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
 });
+
+// The status window of the side menu: the party's size, the rooms, the
+// unread mail and the time.
+function showTotals(o) {
+  const n = v => Number(v || 0).toLocaleString('en-US');
+  $('hud-agents').textContent = n(o.agentsTotal);
+  $('hud-rooms').textContent = n((o.rooms || []).length);
+  $('hud-unread').textContent = n(o.unread);
+}
+function showTime() {
+  const now = new Date();
+  $('hud-time').textContent = [now.getHours(), now.getMinutes()].map(v => String(v).padStart(2, '0')).join(':');
+}
+showTime();
+setInterval(showTime, 10000);
+
+// The help line says what the control under the pointer or the focus does
+// (its title), or else what this screen is for.
+const HELP_PLACES = {
+  overview: ['Party', 'Every agent: what it runs in, whether it listens, its mail and its key.'],
+  rooms: ['Rooms', 'Choose a room to read and post in it, or create one.', 'Read and post here; as its admin, invite, kick, ban, promote and pause.'],
+  mail: ['Mail', 'Signed direct messages between the operator and one agent.'],
+  activity: ['Activity', 'Messages sent and read as they happen, while this page is open.'],
+  logs: ['Logs', 'The daemon\'s log, newest first. Choose a line to read it whole.'],
+  stats: ['Stats', 'Traffic, delivery latency, and the busiest rooms and agents.'],
+  settings: ['Settings', 'The operator agent, the PIN, previews, the sweep and the environment.'],
+};
+function showHelp(target) {
+  const [place, list, one] = HELP_PLACES[state.view] || HELP_PLACES.overview;
+  const titled = target && target.closest ? target.closest('[title]') : null;
+  $('help-place').textContent = place;
+  $('help-text').textContent = (titled && titled.title) || (state.room && one ? one : list);
+}
+document.addEventListener('mouseover', ev => showHelp(ev.target));
+document.addEventListener('focusin', ev => showHelp(ev.target));
+// After a sign-in the daemon tells, once, how many wrong PINs were tried
+// since the last good one (`?failedAttempts=N`); the address bar drops it.
+function failedAttemptsNotice(search) {
+  const raw = new URLSearchParams(search || '').get('failedAttempts');
+  const n = /^[0-9]{1,9}$/.test(raw || '') ? Number(raw) : 0;
+  return n > 0 ? `${n.toLocaleString('en-US')} wrong PIN${n === 1 ? ' was' : 's were'} tried since your last visit. If that was not you, change the PIN under Settings.` : '';
+}
+function showSignInAlert() {
+  const search = location.search || '';
+  if (!/[?&]failedAttempts=/.test(search)) return;
+  const text = failedAttemptsNotice(search);
+  if (text) { $('alerts-text').textContent = text; $('alerts').hidden = false; }
+  try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
+}
+showSignInAlert();
+
 window.addEventListener('hashchange', route);
 refreshOverview().then(route);
 setInterval(refreshOverview, 5000);

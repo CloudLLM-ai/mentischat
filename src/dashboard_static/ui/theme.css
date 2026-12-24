@@ -111,6 +111,7 @@ kbd { padding: 0 5px; font-size: 0.85em; color: var(--text); background: var(--p
 }
 .card, .panel { padding: 18px 20px; margin-bottom: 20px; min-width: 0; }
 .card.empty { padding: 28px; }
+.card p.muted { margin: 10px 0 0; }
 .card-title, .panel h2 {
   font-family: var(--px-sm); font-size: 1rem; font-weight: 700; color: var(--text); text-shadow: 2px 2px 0 var(--ink);
   margin: 0 0 14px; padding-bottom: 10px; border-bottom: 2px dashed var(--edge-mid);
@@ -150,6 +151,8 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
 .lamp { width: 8px; height: 8px; background: var(--ink); box-shadow: inset 0 0 0 1px var(--edge-mid); }
 [aria-pressed="true"] > .lamp { background: var(--green); box-shadow: 0 0 6px var(--green); }
 
+.alerts { max-width: 1480px; margin: 18px auto 0; padding: 0 24px; }
+.alerts .notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0; font-weight: 700; }
 #app { padding: 22px 24px 48px; max-width: 1480px; margin: 0 auto; min-width: 0; }
 .help-line { display: none; }
 
@@ -217,6 +220,8 @@ thead:has(+ tbody > tr.clickable) th:first-child { padding-left: 30px; }
 tr.clickable:hover, tr.clickable:focus-visible { background: rgba(143, 176, 255, 0.16); }
 tr.clickable:focus-visible { outline-offset: -3px; }
 .empty { padding: 24px; text-align: center; color: var(--text-2); }
+.who { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.who .avatar { flex: none; }
 .fp { font-family: var(--mono); font-size: 0.82rem; color: var(--brand-hi); white-space: nowrap; }
 /* Save files: a memory card in front of each room. */
 .save-file { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
@@ -275,6 +280,8 @@ tr.clickable:focus-visible { outline-offset: -3px; }
 .btn-sm { min-height: 30px; padding: 4px 11px; font-size: 0.8rem; }
 .actions { white-space: nowrap; text-align: right; }
 .actions .btn { margin: 3px 0 3px 6px; }
+.card > .actions { text-align: left; }
+.card > .actions .btn { margin: 0 6px 0 0; }
 @media (max-width: 1240px) { td.actions { white-space: normal; } }
 
 /* ── Forms ────────────────────────────────────────────────────────────── */
@@ -317,7 +324,7 @@ select option { background: var(--panel); }
 .chat .log { flex: 1; overflow-y: auto; padding: 6px 12px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
 .chat .msg { --who: var(--text); display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 12px; padding: 10px 0; border-bottom: 2px dashed var(--line); }
 .chat .msg:last-child { border-bottom: 0; }
-.chat .msg .portrait { width: 44px; height: 44px; padding: 2px; }
+.chat .msg .portrait { grid-row: span 2; width: 44px; height: 44px; padding: 2px; }
 .chat .msg .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 0.85rem; color: var(--text-3); }
 .chat .msg .head strong { font-family: var(--px-sm); font-size: 0.95rem; font-weight: 700; color: var(--who, var(--text)); }
 .chat .msg.op .head strong { color: var(--gold); }
@@ -392,7 +399,8 @@ dialog textarea { display: block; width: calc(100% - 32px); margin: 16px; font-f
 .title-stack .window { width: 100%; padding: 24px 22px; display: grid; gap: 16px; text-align: left; }
 .title-stack form { display: grid; gap: 14px; }
 .title-stack label { display: grid; gap: 6px; font-family: var(--px-sm); font-size: 0.93rem; color: var(--blue); }
-.title-stack input { padding: 11px 12px; font-size: 1.15rem; }
+.title-stack input { padding: 11px 12px; font-family: var(--font); font-size: 1.15rem; }
+.title-stack input::placeholder { font-size: 0.95rem; }
 .title-stack input[type="password"] { letter-spacing: 0.25em; text-align: center; }
 .title-stack .btn { min-height: 54px; font-family: var(--px); font-size: 0.87rem; font-weight: 400; }
 .title-stack .hint { margin: 0; font-size: 0.95rem; color: var(--text-2); }

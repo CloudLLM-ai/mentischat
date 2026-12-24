@@ -1,0 +1,113 @@
+// Run with node --test tests/dashboard_theme.mjs. The themed page's own code
+// (src/dashboard_static/index.html) against in-memory data: the party of
+// agents with portraits, the dialogue window, the rooms as save files, the
+// party/table switch and the one-time notice of wrong PINs after a sign-in.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
+const script = html.split('<script>')[1].split('</script>')[0];
+
+function page(storage = new Map()) {
+  const app = { addEventListener() {}, querySelectorAll() { return []; } };
+  const context = vm.createContext({
+    document: {getElementById: () => app, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {},
+    fetch: () => new Promise(() => {}), URLSearchParams,
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  state.overview = {
+    dashboard: {operator: {name: 'Operator'}}, rooms: [], agentsTotal: 2, messagesSent: 0, unread: 0, read: 0,
+    signaturesRequired: true,
+    agents: [
+      {name: 'Vega', provider: 'openai', fingerprint: 'aa bb cc', seenSecsAgo: 5, queued: 2, rooms: 1, description: '<b>bold</b>'},
+      {name: 'Operator', fingerprint: 'dd ee', seenSecsAgo: 1, queued: 0, rooms: 3},
+    ],
+  };
+  return { app, context, state, storage };
+}
+
+test('the overview shows the agents as a party, each with its portrait', () => {
+  const { app, context } = page();
+  context.renderOverview();
+  const cards = app.innerHTML.split('<article class="party-member').slice(1);
+  assert.equal(cards.length, 2);
+  const vega = cards.find(c => c.includes('Vega'));
+  assert.match(vega, /<span class="portrait" aria-hidden="true"><svg class="avatar"/);
+  assert.match(vega, /data-act="message" data-name="Vega"/);
+  assert.match(vega, /&lt;b&gt;bold&lt;\/b&gt;/, 'the description is escaped');
+  const op = cards.find(c => c.includes('Operator'));
+  assert.match(op, /^ op"/, 'the operator stands out');
+  assert.match(op, /fill="#ffd24a"/, 'and wears the gold crown');
+  assert.doesNotMatch(op, /data-act="message"/, 'nobody messages itself');
+});
+
+test('the party or the table, remembered by the browser', () => {
+  const { app, context, storage } = page();
+  context.renderOverview();
+  assert.match(app.innerHTML, /data-layout="party" aria-pressed="true"/);
+  assert.doesNotMatch(app.innerHTML, /<th>Listening<\/th>/);
+  vm.runInContext('ACTIONS', context).layout({ dataset: { layout: 'table' } });
+  assert.equal(storage.get('mentischat-party-layout'), 'table');
+  assert.match(app.innerHTML, /<th>Listening<\/th>/);
+  assert.match(app.innerHTML, /data-layout="table" aria-pressed="true"/);
+  assert.match(app.innerHTML, /<span class="who"><svg class="avatar"/, 'the table keeps the portraits');
+  storage.set('mentischat-party-layout', 'nonsense');
+  context.renderOverview();
+  assert.match(app.innerHTML, /<article class="party-member/);
+});
+
+test('a message is a line of a dialogue window: portrait, speaker in its colour, text', () => {
+  const { context } = page();
+  const msg = from => ({from, room: 'lobby', text: 'hi <there>', signed: true, verified: true, encrypted: false, createdAt: 0});
+  const vega = context.chatMessage(msg('Vega'));
+  const colour = context.avatarFor('Vega', false).rgb.toString(16).padStart(6, '0');
+  assert.match(vega, new RegExp(`^<div class="msg" style="--who:#${colour}"><span class="portrait" aria-hidden="true"><svg`));
+  assert.match(vega, /<div class="body">hi &lt;there&gt;<\/div>/);
+  const op = context.chatMessage(msg('Operator'));
+  assert.match(op, /^<div class="msg mine op" style="--who:#ffd24a">/);
+  const forged = context.chatMessage({...msg('Vega'), verified: false});
+  assert.match(forged, /bad signature/);
+});
+
+test('rooms are save files that the keyboard can open', () => {
+  const { app, context, state } = page();
+  state.overview.rooms = [
+    {room: 'lobby', public: true, signed: true, members: [], invited: [], banned: [], messages: 1, description: 'x'},
+    {room: 'vault', public: false, signed: true, encrypted: true, members: [], invited: [], banned: [], messages: 0},
+  ];
+  context.renderRooms();
+  assert.match(app.innerHTML, /<tr class="clickable" tabindex="0" data-act="room" data-room="lobby"/);
+  assert.match(app.innerHTML, /<span class="save-file">#lobby<\/span>/);
+  assert.match(app.innerHTML, /<span class="save-file private">#vault<\/span>/);
+  assert.match(app.innerHTML, /declared secure/, 'the declared-secure label stays');
+});
+
+test('wrong PINs since the last visit are told once, in words', () => {
+  const { context } = page();
+  assert.equal(context.failedAttemptsNotice('?failedAttempts=1'), '1 wrong PIN was tried since your last visit. If that was not you, change the PIN under Settings.');
+  assert.match(context.failedAttemptsNotice('?x=1&failedAttempts=1234'), /^1,234 wrong PINs were tried/);
+  for (const bad of ['', '?failedAttempts=0', '?failedAttempts=-3', '?failedAttempts=2e3', '?failedAttempts=<b>', '?failedAttempts=99999999999']) {
+    assert.equal(context.failedAttemptsNotice(bad), '', bad);
+  }
+});
+
+test('the notice is shown and the parameter leaves the address bar', () => {
+  const els = {};
+  const el = id => (els[id] ||= { id, hidden: true, textContent: '', addEventListener() {}, querySelectorAll() { return []; } });
+  let replaced = null;
+  const context = vm.createContext({
+    document: {getElementById: el, addEventListener() {}},
+    window: {addEventListener() {}}, setInterval() {}, fetch: () => new Promise(() => {}), URLSearchParams,
+    location: { search: '?failedAttempts=3', pathname: '/dashboard', hash: '#rooms' },
+    history: { replaceState: (_s, _t, url) => { replaced = url; } },
+  });
+  vm.runInContext(script, context);
+  assert.equal(els.alerts.hidden, false);
+  assert.match(els['alerts-text'].textContent, /^3 wrong PINs were tried/);
+  assert.equal(replaced, '/dashboard#rooms');
+});

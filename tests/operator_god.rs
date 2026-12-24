@@ -1170,3 +1170,40 @@ async fn test_a_deleted_room_is_not_adopted_and_leaves_no_reference() {
         .await
         .is_err());
 }
+
+/// The operator set before the store attaches reaches every restored room:
+/// protections and the `operator` role hold in rooms the restore brought in,
+/// not only in rooms made afterwards.
+#[tokio::test]
+async fn test_the_operator_is_installed_in_rooms_restored_after_it_was_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(STORE_FILE);
+    let first = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+    let alice = Actor::new("alice", 1);
+    alice.enroll(&first).await;
+    alice.op(&first, "lobby", 1, create(true)).await.unwrap();
+    let (_k, op) = operator("Boss", 9);
+    op.present(&first).await.unwrap();
+    first.close().await;
+
+    let again = Bus::new(dir.path()).unwrap();
+    let boss = name("Boss");
+    again.set_operator(&boss, op.public_key()).unwrap();
+    let again = again.with_store(&db).unwrap();
+    assert_eq!(
+        role_of(&again, "alice", "lobby", "Boss").await,
+        Some(Role::Operator)
+    );
+    let err = alice
+        .op(
+            &again,
+            "lobby",
+            9,
+            SignedOp::Remove {
+                target: "Boss".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "operator_protected");
+}

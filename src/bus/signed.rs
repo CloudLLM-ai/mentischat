@@ -1883,10 +1883,24 @@ impl State {
         self.operator_keys.read().contains(key)
     }
 
+    /// Make `room`'s signed state know the live operator, when there is one
+    /// and the room does not yet. Idempotent.
+    pub(super) fn install_operator(&self, room: &Arc<Room>) {
+        let Some(op) = self.operator.get() else {
+            return;
+        };
+        if let Some(signed) = room.inner.lock().signed.as_mut() {
+            if signed.operator.as_ref() != Some(op) {
+                signed.operator = Some(op.clone());
+            }
+        }
+    }
+
     /// Why the operator is not in `found`, or `None` when it is seated with
     /// its authority. Reads the live operator; `None` without one.
     pub(super) fn operator_gap(&self, found: &Arc<Room>) -> Option<Unseated> {
         let op = self.operator.get()?;
+        self.install_operator(found);
         let st = found.inner.lock();
         let Some(signed) = st.signed.as_ref() else {
             return Some(Unseated::Unsigned);

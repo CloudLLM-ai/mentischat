@@ -235,16 +235,20 @@ impl Bus {
         self.record_operator_key(key)?;
         let set = self.state.operator.set(id.clone()).is_ok();
         if set {
-            // The rooms that exist know who the live operator is; a room
-            // created from here on is told as it is made.
-            for (_, room) in self.state.rooms.entries() {
-                if let Some(signed) = room.inner.lock().signed.as_mut() {
-                    signed.operator = Some(id.clone());
-                }
-            }
+            self.install_operator_in_rooms();
             self.state.wake_operator();
         }
         Ok(set)
+    }
+
+    /// Tell every room that exists who the live operator is. Safe to repeat
+    /// and to race with room creation: the keeper's pass
+    /// ([`State::operator_gap`]) installs it in any room that still lacks it,
+    /// so a room that was being made while this ran is not missed.
+    pub(super) fn install_operator_in_rooms(&self) {
+        for (_, room) in self.state.rooms.entries() {
+            self.state.install_operator(&room);
+        }
     }
 
     /// Add `key` to the saved list of operator keys (and to the live one),

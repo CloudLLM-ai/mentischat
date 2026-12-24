@@ -461,6 +461,9 @@ impl Bus {
                 store.save_operator_keys(&all)?;
             }
         }
+        // The operator set before the store attached must be known to every
+        // room the restore brought in (a restored room starts without one).
+        self.install_operator_in_rooms();
         self.store = Some(store);
         self.telemetry
             .record_event("daemon_started", None, None, None, now);

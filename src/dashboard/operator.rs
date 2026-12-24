@@ -483,8 +483,23 @@ impl Operator {
                 }),
             }
         }
+        // A room is reported once: a room that took the message or failed is
+        // not also "not reached" because of a gap seen a moment later.
+        let reported: std::collections::HashSet<String> = report
+            .sent
+            .iter()
+            .cloned()
+            .chain(report.failed.iter().map(|f| f.room.clone()))
+            .collect();
+        report.unseated.retain(|f| !reported.contains(&f.room));
         report.skipped_secure.sort_unstable();
         report.skipped_secure.dedup();
+        report.sent.sort_unstable();
+        report.sent.dedup();
+        for list in [&mut report.failed, &mut report.unseated] {
+            list.sort_unstable_by(|a, b| (&a.room, &a.code).cmp(&(&b.room, &b.code)));
+            list.dedup();
+        }
         Ok(report)
     }
 

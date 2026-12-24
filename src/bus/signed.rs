@@ -1844,6 +1844,9 @@ pub enum Unseated {
     KeyConflict,
     /// The room's journal is at its cap and cannot take one more record.
     Journal,
+    /// The room already remembers as many signing keys as it may and has
+    /// none for the operator, so no signed record of its could be accepted.
+    Watermarks,
     /// Not yet: the operator has not signed its `adopt` for this room.
     Pending,
 }
@@ -1857,6 +1860,7 @@ impl Unseated {
             Self::Full => "room_full",
             Self::KeyConflict => "key_conflict",
             Self::Journal => "storage_full",
+            Self::Watermarks => "key_space_full",
             Self::Pending => "not_seated",
         }
     }
@@ -1930,6 +1934,9 @@ impl State {
         }
         if signed.journal.len() >= MAX_JOURNAL {
             return Some(Unseated::Journal);
+        }
+        if signed.watermarks.len() >= MAX_WATERMARKS && !signed.watermarks.contains_key(&op.key) {
+            return Some(Unseated::Watermarks);
         }
         Some(Unseated::Pending)
     }

@@ -1221,3 +1221,21 @@ async fn test_the_operator_is_installed_in_rooms_restored_after_it_was_set() {
         .unwrap_err();
     assert_eq!(code(err), "operator_protected");
 }
+
+/// A broadcast reports every room once: sent rooms sorted, no room both sent
+/// and "not reached", and the reason codes are stable (including the one for
+/// a room that cannot remember another signing key).
+#[tokio::test]
+async fn test_a_broadcast_reports_each_room_once_with_stable_codes() {
+    let (_d, bus) = common::fresh_bus("god-report");
+    let (alice, _bob) = lobbies(&bus).await;
+    alice.op(&bus, "zeta", 3, create(false)).await.unwrap();
+    alice.op(&bus, "arch", 4, secure()).await.unwrap();
+    let (_k, op) = operator("Boss", 9);
+    op.present(&bus).await.unwrap();
+    let report = op.broadcast(&bus, "maintenance").await.unwrap();
+    assert_eq!(report.sent, ["lobby", "vault", "zeta"]);
+    assert_eq!(report.skipped_secure, ["arch"]);
+    assert!(report.failed.is_empty() && report.unseated.is_empty());
+    assert_eq!(Unseated::Watermarks.code(), "key_space_full");
+}

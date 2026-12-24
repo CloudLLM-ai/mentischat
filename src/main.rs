@@ -382,7 +382,7 @@ async fn run_daemon() -> ExitCode {
         takeover_cooldown_ms: timing.takeover_cooldown.millis,
         ..Default::default()
     });
-    let bus = match bus.with_key_registry(&registry) {
+    let bus = match bus.with_staged_key_registry(&registry) {
         Ok((bus, load)) => {
             if load.bound > 0 || load.dropped > 0 {
                 tracing::info!(
@@ -445,9 +445,9 @@ async fn run_daemon() -> ExitCode {
     let attached = if persist {
         bus.with_staged_store(&store_path, journal)
     } else {
-        mentischat::bus::remove_store_files(&store_path)
-            .map_err(mentischat::bus::StoreError::Io)
-            .and_then(|()| bus.with_memory_store())
+        // The files an earlier persisted run left are removed only once the
+        // start can no longer be refused (below).
+        bus.with_staged_memory_store()
     };
     let bus = match attached {
         Ok(bus) => {
@@ -472,7 +472,7 @@ async fn run_daemon() -> ExitCode {
     // Clearing at startup also covers a previous run that crashed or was
     // killed before its shutdown wipe.
     if !persist {
-        match bus.clear().await {
+        match bus.clear_memory().await {
             Ok((0, 0)) => {}
             Ok((messages, agents)) => tracing::info!(
                 messages,
@@ -486,8 +486,6 @@ async fn run_daemon() -> ExitCode {
         }
     }
     runtime_config.attach_bus(bus.clone());
-    let sweeper = tokio::spawn(sweep_forever(bus.clone()));
-    let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
 
     let quit = Arc::new(Notify::new());
     runtime_config.attach_daemon(quit.clone(), bound_addr);
@@ -513,6 +511,68 @@ async fn run_daemon() -> ExitCode {
         return ExitCode::from(2);
     }
     let operator_handle = Some(operator_handle);
+    let dashboard = match &operator_handle {
+        Some(op) => dashboard.with_operator(op.clone()),
+        None => dashboard,
+    };
+    if dashboard.pin.is_none() && !data_dir.join(mentischat::dashboard::pin::PIN_FILE).exists() {
+        tracing::info!(
+            "dashboard at http://{bound_addr}/dashboard: open it to set its PIN (or set MENTISCHAT_DASHBOARD_PIN)"
+        );
+    } else {
+        tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
+    }
+    let dashboard_config = dashboard.clone();
+    let app = mentischat::build_router_with(bus.clone(), dashboard);
+    // Before anything says the daemon is serving: an unregistered SIGTERM
+    // would kill it outright, with no save and the socket left behind.
+    let stop_signals = StopSignals::install();
+    // Every listener is bound now, and none serves until `ready` is sent,
+    // after the readiness commit: a request that arrives earlier waits.
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+    let remote_server = match remote {
+        Some(config) => match serve_remote(
+            &bus,
+            config,
+            remote_tls,
+            &dashboard_config,
+            ready_rx.clone(),
+        )
+        .await
+        {
+            Ok(task) => Some(task),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+    let local_server = match serve_local(&app, bound_addr.port(), &data_dir, persist, ready_rx) {
+        Ok(local) => local,
+        Err(code) => return code,
+    };
+    #[cfg(feature = "test-hooks")]
+    hold_for_test_gate().await;
+    // Readiness: every check has passed and every listener is bound. The one
+    // transaction holding everything the start wrote (the store upgrade, the
+    // restored state, the operator's seat, the clean-stop snapshot consumed)
+    // commits now; a failure leaves the original untouched.
+    if let Err(e) = bus.commit_startup() {
+        eprintln!(
+            "mentischat: could not finish starting the store {}: {e}; nothing was changed",
+            store_path.display()
+        );
+        if let Some(local) = local_server {
+            local.stop().await;
+        }
+        return ExitCode::FAILURE;
+    }
+    if !persist {
+        // The wipe an ephemeral run promises, now that the start succeeded.
+        let _ = mentischat::bus::remove_store_files(&store_path);
+        let _ = mentischat::bus::remove_snapshot(&data_dir);
+    }
+    let _ = ready_tx.send(true);
+    let sweeper = tokio::spawn(sweep_forever(bus.clone()));
+    let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
     if let Some(op) = &operator_handle {
         op.spawn_keeper(bus.clone());
     }
@@ -530,42 +590,6 @@ async fn run_daemon() -> ExitCode {
             }),
         _ => None,
     };
-    let dashboard = match &operator_handle {
-        Some(op) => dashboard.with_operator(op.clone()),
-        None => dashboard,
-    };
-    if dashboard.pin.is_none() && !data_dir.join(mentischat::dashboard::pin::PIN_FILE).exists() {
-        tracing::info!(
-            "dashboard at http://{bound_addr}/dashboard: open it to set its PIN (or set MENTISCHAT_DASHBOARD_PIN)"
-        );
-    } else {
-        tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
-    }
-    let dashboard_config = dashboard.clone();
-    let app = mentischat::build_router_with(bus.clone(), dashboard);
-    // Before anything says the daemon is serving: an unregistered SIGTERM
-    // would kill it outright, with no save and the socket left behind.
-    let stop_signals = StopSignals::install();
-    let remote_server = match remote {
-        Some(config) => match serve_remote(&bus, config, remote_tls, &dashboard_config).await {
-            Ok(task) => Some(task),
-            Err(code) => return code,
-        },
-        None => None,
-    };
-    let local_server = match serve_local(&app, bound_addr.port(), &data_dir, persist) {
-        Ok(local) => local,
-        Err(code) => return code,
-    };
-    // Ready: nothing can refuse the start from here, so what the start held
-    // back (the clean-stop snapshot, the journal rows) is consumed now.
-    if let Err(e) = bus.commit_startup() {
-        eprintln!(
-            "mentischat: could not finish starting the store {}: {e}; nothing was consumed",
-            store_path.display()
-        );
-        return ExitCode::FAILURE;
-    }
     let journal_flusher = bus
         .journal_flush_interval()
         .map(|every| tokio::spawn(flush_journal_forever(bus.clone(), every)));
@@ -802,6 +826,7 @@ async fn serve_remote(
     config: mentischat::remote::RemoteConfig,
     tls: Option<tokio_rustls::TlsAcceptor>,
     dashboard: &mentischat::dashboard::DashboardConfig,
+    mut ready: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, ExitCode> {
     let listener = tokio::net::TcpListener::bind(config.addr)
         .await
@@ -830,12 +855,18 @@ async fn serve_remote(
             let listener = mentischat::remote::TlsListener::new(listener, acceptor)
                 .tap_io(keep as fn(&mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>));
             tokio::spawn(async move {
+                if ready.wait_for(|r| *r).await.is_err() {
+                    return;
+                }
                 if let Err(e) = axum::serve(listener, app).await {
                     tracing::error!(error = %e, "remote listener stopped");
                 }
             })
         }
         None => tokio::spawn(async move {
+            if ready.wait_for(|r| *r).await.is_err() {
+                return;
+            }
             let listener = mentischat::low_latency_listener(listener);
             if let Err(e) = axum::serve(listener, app).await {
                 tracing::error!(error = %e, "remote listener stopped");
@@ -875,6 +906,7 @@ fn serve_local(
     port: u16,
     data_dir: &std::path::Path,
     persist: bool,
+    mut ready: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Option<LocalServer>, ExitCode> {
     use mentischat::local::{self, LocalListener, LocalTransport};
 
@@ -926,6 +958,9 @@ fn serve_local(
         .layer(axum::Extension(LocalTransport { ring }))
         .into_make_service_with_connect_info::<SocketAddr>();
     let task = tokio::spawn(async move {
+        if ready.wait_for(|r| *r).await.is_err() {
+            return;
+        }
         if let Err(e) = axum::serve(listener.into_serve(), app).await {
             tracing::error!(error = %e, "local socket server stopped");
         }
@@ -1125,4 +1160,21 @@ async fn shutdown_signal(
 #[cfg(all(test, feature = "e2e"))]
 pub async fn journey_daemon() -> ExitCode {
     run_daemon().await
+}
+
+/// Test hook (feature `test-hooks`): when `MENTISCHAT_TEST_READY_GATE` names a
+/// path, announce that the daemon is at the readiness point by creating
+/// `<path>.waiting`, and wait until `<path>` exists.
+#[cfg(feature = "test-hooks")]
+async fn hold_for_test_gate() {
+    let Some(gate) = std::env::var_os("MENTISCHAT_TEST_READY_GATE") else {
+        return;
+    };
+    let gate = PathBuf::from(gate);
+    let mut waiting = gate.clone().into_os_string();
+    waiting.push(".waiting");
+    let _ = std::fs::write(waiting, "");
+    while !gate.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }

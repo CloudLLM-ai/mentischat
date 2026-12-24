@@ -255,6 +255,8 @@ enum Startup {
     /// Journal off: deleting the clean-stop snapshot and the journal rows is
     /// pending.
     JournalOff,
+    /// Consumed inside the open transaction; only its commit is pending.
+    CommitOuter,
 }
 
 impl Bus {
@@ -381,7 +383,7 @@ impl Bus {
         journal: Option<JournalConfig>,
     ) -> Result<Self, StoreError> {
         self.preflight_legacy_snapshot()?;
-        let store = db::Store::open(path)?;
+        let store = db::Store::open_staged(path)?;
         self.attach_store(store, false, true)?;
         match journal {
             Some(config) => {
@@ -405,25 +407,44 @@ impl Bus {
     /// call may be repeated.
     pub fn commit_startup(&self) -> Result<(), StoreError> {
         let mut pending = self.startup.lock();
-        let Some(store) = &self.store else {
-            *pending = Startup::Done;
-            return Ok(());
-        };
-        let now = self.now_ms();
-        match *pending {
-            Startup::Done => return Ok(()),
-            // One transaction each: the consumption and the start counters
-            // commit together or not at all, and `Done` is set only after.
-            Startup::ReplaceJournal => store.replace_journal(
-                &snapshot::direct_mail(&self.state),
-                &[],
-                now,
-                self.state.next_id.0.load(Ordering::Relaxed),
-                Some(now),
-            )?,
-            Startup::JournalOff => store.consume_for_journal_off(now)?,
+        if let Some(store) = &self.store {
+            let now = self.now_ms();
+            match *pending {
+                Startup::ReplaceJournal => {
+                    // One savepoint each: the consumption and the start
+                    // counters succeed together or not at all.
+                    store.replace_journal(
+                        &snapshot::direct_mail(&self.state),
+                        &[],
+                        now,
+                        self.state.next_id.0.load(Ordering::Relaxed),
+                        Some(now),
+                    )?;
+                    *pending = Startup::CommitOuter;
+                }
+                Startup::JournalOff => {
+                    store.consume_for_journal_off(now)?;
+                    *pending = Startup::CommitOuter;
+                }
+                Startup::CommitOuter | Startup::Done => {}
+            }
+            // The readiness point: everything the start wrote commits here,
+            // or none of it does.
+            store.commit_outer()?;
         }
         *pending = Startup::Done;
+        // Past the readiness point: the registry is written (compacted), and
+        // a legacy file whose content now lives in the store goes. Neither
+        // can undo the start, and both are safe to repeat.
+        if let Some(ring) = &self.state.keyring {
+            if let Err(e) = ring.commit_staged() {
+                tracing::warn!(error = %e, "could not write the key registry; bindings stay in memory");
+            }
+        }
+        if self.legacy_snapshot && self.store.is_some() {
+            snapshot::remove_snapshot(&self.data_dir)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+        }
         Ok(())
     }
 
@@ -474,6 +495,19 @@ impl Bus {
     pub fn with_memory_store(mut self) -> Result<Self, StoreError> {
         let store = db::Store::open_in_memory()?;
         self.attach_store(store, true, false)?;
+        Ok(self)
+    }
+
+    /// The ephemeral run's counterpart of [`with_staged_store`](Self::with_staged_store):
+    /// an in-memory store, and a legacy `snapshot.json` left in place until
+    /// [`commit_startup`](Self::commit_startup).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when SQLite initialization fails.
+    pub fn with_staged_memory_store(mut self) -> Result<Self, StoreError> {
+        let store = db::Store::open_in_memory()?;
+        self.attach_store(store, true, true)?;
         Ok(self)
     }
 
@@ -594,9 +628,11 @@ impl Bus {
                 &self.uncommitted_receipts(),
                 now,
             )?;
-            snapshot::remove_snapshot(&self.data_dir)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
-            self.legacy_snapshot = false;
+            if !staged {
+                snapshot::remove_snapshot(&self.data_dir)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+                self.legacy_snapshot = false;
+            }
             if consume_snapshot {
                 // The import is the live tables now (agents, rooms) and the
                 // file is gone. Leaving the snapshot row would let a crash
@@ -856,6 +892,23 @@ impl Bus {
     /// The registry cannot be created, read or compacted.
     pub fn with_key_registry(mut self, path: &Path) -> std::io::Result<(Self, KeyRegistryLoad)> {
         let (ring, load) = keyring::KeyRing::open(path)?;
+        self.state.keyring = Some(ring);
+        Ok((self, load))
+    }
+
+    /// [`with_key_registry`](Self::with_key_registry) that writes nothing yet:
+    /// the registry is read, bindings made before [`commit_startup`](Self::commit_startup)
+    /// stay in memory, and the commit compacts and creates the file. The
+    /// daemon uses it so a refused start leaves the registry as it was.
+    ///
+    /// # Errors
+    ///
+    /// The registry cannot be read.
+    pub fn with_staged_key_registry(
+        mut self,
+        path: &Path,
+    ) -> std::io::Result<(Self, KeyRegistryLoad)> {
+        let (ring, load) = keyring::KeyRing::open_staged(path)?;
         self.state.keyring = Some(ring);
         Ok((self, load))
     }
@@ -2399,6 +2452,15 @@ impl Bus {
     /// startup, which also clears whatever a persisted run left. Parked pulls
     /// fail `unregistered`. Returns `(messages, agents)` removed.
     pub async fn clear(&self) -> Result<(i64, i64), MailErr> {
+        let cleared = self.clear_memory().await?;
+        let _ = snapshot::remove_snapshot(&self.data_dir);
+        Ok(cleared)
+    }
+
+    /// [`clear`](Self::clear) without deleting `snapshot.json`: what an
+    /// ephemeral start does before it is sure to start (the daemon removes the
+    /// file after the readiness commit).
+    pub async fn clear_memory(&self) -> Result<(i64, i64), MailErr> {
         let cleared = self.open()?.clear();
         if let Some(journal) = &self.journal {
             journal.discard_pending();
@@ -2408,7 +2470,6 @@ impl Bus {
                 tracing::warn!(error = %e, "could not clear sqlite runtime state");
             }
         }
-        let _ = snapshot::remove_snapshot(&self.data_dir);
         Ok(cleared)
     }
 

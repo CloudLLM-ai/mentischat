@@ -186,7 +186,8 @@ fn test_a_full_roster_refuses_the_operator_and_keeps_the_mail() {
     });
     for _ in 0..2 {
         assert_eq!(exit_code(started(dir.path(), false)), Some(2));
-        assert!(fingerprint(dir.path()).0.contains(MAIL));
+        let file = std::fs::read_to_string(dir.path().join("snapshot.json")).unwrap();
+        assert!(file.contains(MAIL), "the legacy file is kept whole");
         assert_eq!(
             query::<String>(
                 dir.path(),
@@ -213,14 +214,17 @@ fn test_a_failing_last_metadata_write_rolls_the_whole_commit_back() {
                 .unwrap()
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
+        // The fault is in the database before the start opens it (the start's
+        // transaction holds the write lock once it has).
+        let conn = rusqlite::Connection::open(db(dir.path())).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER stop_start BEFORE INSERT ON meta WHEN NEW.key = 'last_started_ms' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        drop(conn);
         rt.block_on(async {
             let bus = hold(dir.path());
-            let conn = rusqlite::Connection::open(db(dir.path())).unwrap();
-            conn.execute_batch(
-                "CREATE TRIGGER stop_start BEFORE INSERT ON meta WHEN NEW.key = 'last_started_ms' \
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-            )
-            .unwrap();
             assert!(bus.commit_startup().is_err());
             assert_eq!(fingerprint(dir.path()), before, "journal {journal}");
             // A reopened store still has the mail and the held name.
@@ -232,8 +236,12 @@ fn test_a_failing_last_metadata_write_rolls_the_whole_commit_back() {
                 again.register(&name("carol")).await.is_err(),
                 "carol's name is still held"
             );
-            // The same bus retries once the fault is gone.
-            conn.execute_batch("DROP TRIGGER stop_start").unwrap();
+            // Once the fault is gone, a start commits.
+            drop(again);
+            rusqlite::Connection::open(db(dir.path()))
+                .unwrap()
+                .execute_batch("DROP TRIGGER stop_start")
+                .unwrap();
             let retry = hold(dir.path());
             retry.commit_startup().unwrap();
             assert_ne!(fingerprint(dir.path()).2, before.2);

@@ -1194,6 +1194,11 @@ pub struct Store {
     /// write can fail. Lets a test act in the window between a send being
     /// visible and its commit.
     before_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Whether the start's outer transaction is still open (see
+    /// [`Store::open_staged`]).
+    outer: std::sync::atomic::AtomicBool,
+    /// A `synchronous` level asked for while the outer transaction was open.
+    pending_sync: Mutex<Option<&'static str>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -1242,6 +1247,20 @@ impl Store {
     /// [`StoreError::Io`] or [`StoreError::Sqlite`] when the directory or
     /// database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with(path, false)
+    }
+
+    /// [`open`](Self::open) for the daemon's staged start: the schema upgrade
+    /// and every later write of the start run in one transaction that stays
+    /// open until [`commit_outer`](Self::commit_outer), and that is rolled back
+    /// if the store is dropped first, so a refused start changes nothing in the
+    /// database. (The verified upgrade copy, and the file and folder modes,
+    /// are the only things done before.)
+    pub(super) fn open_staged(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: &Path, staged: bool) -> Result<Self, StoreError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Before anything can write: not a pragma, not the WAL, not even a
         // permission change.
@@ -1285,7 +1304,7 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        init_connection(&conn, true, opened_version < SCHEMA_VERSION)?;
+        init_connection(&conn, true, opened_version < SCHEMA_VERSION, staged)?;
         restrict_sidecar_perms(path);
         Ok(Self {
             opened_version,
@@ -1294,6 +1313,8 @@ impl Store {
             fault: Mutex::new(None),
             before_write: Mutex::new(None),
             path: Some(path.to_path_buf()),
+            outer: std::sync::atomic::AtomicBool::new(staged),
+            pending_sync: Mutex::new(None),
         })
     }
 
@@ -1304,7 +1325,7 @@ impl Store {
     /// [`StoreError::Sqlite`] if initialization fails.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        init_connection(&conn, false, true)?;
+        init_connection(&conn, false, true, false)?;
         Ok(Self {
             opened_version: 0,
             conn: Mutex::new(conn),
@@ -1312,13 +1333,33 @@ impl Store {
             fault: Mutex::new(None),
             before_write: Mutex::new(None),
             path: None,
+            outer: std::sync::atomic::AtomicBool::new(false),
+            pending_sync: Mutex::new(None),
         })
+    }
+
+    /// Commit the start's outer transaction, if the store was opened staged:
+    /// the readiness point. Nothing is changed when it fails, and the call may
+    /// be repeated; a store that was not staged does nothing.
+    pub(super) fn commit_outer(&self) -> Result<(), StoreError> {
+        if !self.outer.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.injected()?;
+        let conn = self.conn.lock();
+        conn.execute_batch("COMMIT")?;
+        self.outer
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(level) = self.pending_sync.lock().take() {
+            conn.pragma_update(None, "synchronous", level)?;
+        }
+        Ok(())
     }
 
     /// Increment and return the recorded daemon start counter.
     pub(super) fn record_daemon_start(&self, now_ms: u64) -> Result<u64, StoreError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         let next = daemon_start_tx(&tx, now_ms)?;
         tx.commit()?;
         Ok(next)
@@ -1435,7 +1476,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.injected()?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         Self::write_room(&tx, rec, encrypted, now_ms)?;
         tx.commit()?;
         mark_committed(std::slice::from_ref(rec));
@@ -1499,7 +1540,7 @@ impl Store {
 
     fn sync_snapshot_entities(&self, snap: &Snapshot, now_ms: u64) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         write_operator_keys(&tx, &snap.operator_keys)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
@@ -1553,7 +1594,7 @@ impl Store {
         let payload =
             serde_json::to_string(snap).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         tx.execute(
             "INSERT INTO state_snapshot(id, version, payload, saved_ms)
              VALUES(1, ?1, ?2, ?3)
@@ -1726,7 +1767,7 @@ impl Store {
     /// statistics tables.
     pub(super) fn clear_runtime_state(&self) -> Result<(), StoreError> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         tx.execute("DELETE FROM state_snapshot", [])?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
@@ -1751,6 +1792,12 @@ impl Store {
 
     /// Set the journal's commit durability (`PRAGMA synchronous`).
     pub(super) fn set_sync(&self, sync: super::journal::JournalSync) -> Result<(), StoreError> {
+        if self.outer.load(std::sync::atomic::Ordering::Acquire) {
+            // A pragma cannot change inside the start's transaction: applied
+            // when it commits.
+            *self.pending_sync.lock() = Some(sync.pragma());
+            return Ok(());
+        }
         let conn = self.conn.lock();
         conn.pragma_update(None, "synchronous", sync.pragma())?;
         Ok(())
@@ -1771,7 +1818,7 @@ impl Store {
         use super::journal::{MailRec, Op};
         self.injected()?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         {
             let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
             let mut delete = tx.prepare("DELETE FROM mail_journal WHERE id = ?1")?;
@@ -1840,7 +1887,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.injected()?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         tx.execute("DELETE FROM mail_journal", [])?;
         {
             let mut upsert = tx.prepare(UPSERT_MAIL_SQL)?;
@@ -1916,7 +1963,7 @@ impl Store {
     pub(super) fn consume_for_journal_off(&self, started_ms: u64) -> Result<(), StoreError> {
         self.injected()?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         tx.execute_batch(
             "DELETE FROM state_snapshot WHERE id = 1; DELETE FROM mail_journal; \
              DELETE FROM journal_receipts;",
@@ -2013,7 +2060,7 @@ impl Store {
         // the counts were taken.
         self.injected()?;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.savepoint()?;
         if next_id > 1 {
             upsert_next_id_tx(&tx, next_id)?;
         }
@@ -2439,7 +2486,7 @@ fn read_operator_keys(conn: &Connection) -> Result<Option<Vec<String>>, StoreErr
 
 /// Write the operator-key row inside `tx`: the keys already stored, then any
 /// of `keys` it lacks (append-only: a key is never removed).
-fn write_operator_keys(tx: &rusqlite::Transaction<'_>, keys: &[String]) -> Result<(), StoreError> {
+fn write_operator_keys(tx: &rusqlite::Connection, keys: &[String]) -> Result<(), StoreError> {
     let mut all = read_operator_keys(tx)?.unwrap_or_default();
     merge_keys(&mut all, keys);
     let json = serde_json::to_string(&all).map_err(|e| StoreError::Io(io::Error::other(e)))?;
@@ -2721,6 +2768,7 @@ fn init_connection(
     conn: &Connection,
     file_backed: bool,
     upgrading: bool,
+    staged: bool,
 ) -> Result<(), StoreError> {
     if file_backed {
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -2730,14 +2778,23 @@ fn init_connection(
     conn.pragma_update(None, "busy_timeout", 5000i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
+    if staged {
+        // Everything the start writes, the schema upgrade included, is one
+        // transaction that `Store::commit_outer` commits at readiness and
+        // that a refused start rolls back by dropping the connection.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+    }
     conn.execute_batch(SCHEMA_SQL)?;
     if upgrading {
-        conn.execute_batch(&format!(
-            "BEGIN;
-             INSERT OR IGNORE INTO meta(key, value) VALUES('operator_keys', '[]');
-             PRAGMA user_version = {SCHEMA_VERSION};
-             COMMIT;"
-        ))?;
+        let steps = format!(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('operator_keys', '[]');
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        );
+        if staged {
+            conn.execute_batch(&steps)?;
+        } else {
+            conn.execute_batch(&format!("BEGIN; {steps} COMMIT;"))?;
+        }
     }
     Ok(())
 }
@@ -2756,11 +2813,7 @@ fn counter_key(folded: &str) -> String {
 /// it is a signed envelope. Kept in `meta`, not on the mail row, so it
 /// survives the row being read, pruned or compacted: the counter must never
 /// go backwards across a crash or a replayed envelope is accepted again.
-fn note_counter_tx(
-    tx: &rusqlite::Transaction<'_>,
-    from: &str,
-    body: &str,
-) -> Result<(), StoreError> {
+fn note_counter_tx(tx: &rusqlite::Connection, from: &str, body: &str) -> Result<(), StoreError> {
     let Ok(env) = crate::signed::Envelope::parse(body) else {
         return Ok(());
     };
@@ -2779,7 +2832,7 @@ fn note_counter_tx(
 
 /// Count a daemon start and record when, inside `tx`: the last fallible
 /// write of the readiness commit, so a failure rolls the whole commit back.
-fn daemon_start_tx(tx: &rusqlite::Transaction<'_>, now_ms: u64) -> Result<u64, StoreError> {
+fn daemon_start_tx(tx: &rusqlite::Connection, now_ms: u64) -> Result<u64, StoreError> {
     let prev: u64 = tx
         .query_row(
             "SELECT value FROM meta WHERE key = 'daemon_starts'",
@@ -2865,7 +2918,7 @@ fn room_rec_is_encrypted(room: &RoomRec) -> bool {
 }
 
 /// Advance the persisted `next_id` watermark monotonically inside a transaction.
-fn upsert_next_id_tx(tx: &rusqlite::Transaction<'_>, next_id: u64) -> Result<(), StoreError> {
+fn upsert_next_id_tx(tx: &rusqlite::Connection, next_id: u64) -> Result<(), StoreError> {
     let prev: u64 = tx
         .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |row| {
             row.get::<_, String>(0)

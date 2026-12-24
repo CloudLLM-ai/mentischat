@@ -137,7 +137,12 @@ impl Rotation {
 pub(super) struct KeyRing {
     /// Folded name -> (name as registered, binding).
     entries: Mutex<HashMap<String, (String, Bound)>>,
-    file: Mutex<fs::File>,
+    /// The append handle; `None` while the registry is staged (opened with
+    /// [`KeyRing::open_staged`]), when bindings live in memory until
+    /// [`KeyRing::commit_staged`] writes them.
+    file: Mutex<Option<fs::File>>,
+    /// Where the registry lives.
+    path: std::path::PathBuf,
 }
 
 fn fold(name: &str) -> String {
@@ -153,6 +158,20 @@ impl KeyRing {
     ///
     /// Any filesystem error creating, reading or rewriting the file.
     pub fn open(path: &Path) -> io::Result<(Self, KeyRegistryLoad)> {
+        let (ring, load) = Self::open_staged(path)?;
+        ring.commit_staged()?;
+        Ok((ring, load))
+    }
+
+    /// Read the registry at `path` without writing anything: a binding made
+    /// now lives in memory, and the file is created or compacted by
+    /// [`commit_staged`](Self::commit_staged). The daemon stages the registry
+    /// so a refused start leaves the file as it was.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open), for what is read.
+    pub fn open_staged(path: &Path) -> io::Result<(Self, KeyRegistryLoad)> {
         if let Some(dir) = path.parent() {
             crate::private::ensure_private_dir(dir)?;
         }
@@ -175,20 +194,38 @@ impl KeyRing {
             Err(e) => return Err(e),
         }
         load.bound = entries.len();
-        compact(path, &entries)?;
-        let file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok((
             Self {
                 entries: Mutex::new(entries),
-                file: Mutex::new(file),
+                file: Mutex::new(None),
+                path: path.to_path_buf(),
             },
             load,
         ))
+    }
+
+    /// Write the registry: compact it to what is bound now (which includes
+    /// every binding made while it was staged) and open it for appending.
+    /// Later bindings are appended and synced as before. Does nothing when
+    /// the registry is already open for appending.
+    ///
+    /// # Errors
+    ///
+    /// Any filesystem error compacting or opening the file.
+    pub fn commit_staged(&self) -> io::Result<()> {
+        let mut file = self.file.lock();
+        if file.is_some() {
+            return Ok(());
+        }
+        compact(&self.path, &self.entries.lock())?;
+        let opened = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&self.path)?;
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        *file = Some(opened);
+        Ok(())
     }
 
     /// The binding for the folded name `key`, if any.
@@ -309,7 +346,11 @@ impl KeyRing {
     fn append(&self, record: &Record) -> io::Result<()> {
         let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
         line.push(b'\n');
-        let mut file = self.file.lock();
+        // Staged: the binding is in memory and `commit_staged` writes it.
+        let mut guard = self.file.lock();
+        let Some(file) = guard.as_mut() else {
+            return Ok(());
+        };
         file.write_all(&line)?;
         file.sync_data()
     }

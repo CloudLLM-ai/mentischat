@@ -406,9 +406,17 @@ that is refused (a bad `operator.key`, a name held by another key) leaves the
 file byte for byte as it was and makes no copy. The same holds for a refusal
 later in the start (an incompatible setting such as `MENTISCHAT_UNSIGNED=1`
 with a remote listener, a remote port that cannot be bound, a full roster): the
-start is staged, and the clean-stop snapshot with its unread mail, the mail
-journal rows and the start counter are consumed only once the daemon is ready
-to serve, so the next start finds all of it. The copy is never reused or
+start is staged. Every listener is bound first but serves nothing (a request
+that arrives early waits); the database changes of the start (the schema upgrade,
+the restored state, quarantine, the operator's seat, the consumed clean-stop
+snapshot and journal rows, the start counter) are one transaction that commits
+when the daemon is ready, and is rolled back by any refusal before that; the key
+registry is compacted, a legacy `snapshot.json` removed and an ephemeral run's
+wipe done only after it. The next start therefore finds everything. Three things
+do happen before readiness, and only add or tighten: the verified upgrade copy
+(a refused start can leave one, and the next attempt makes another numbered
+copy), the data folder's mode being set to `0700`, and a new `operator.key` when
+there was none. The copy is never reused or
 overwritten: a later upgrade after a rollback writes `.2`, `.3`, and so on. The
 database is marked as schema version 3, which 0.5.0 refuses to open, so an old
 daemon cannot read a store that holds `adopt` records and drop its rooms by

@@ -546,8 +546,6 @@ async fn run_daemon() -> ExitCode {
         Ok(local) => local,
         Err(code) => return code,
     };
-    #[cfg(feature = "test-hooks")]
-    hold_for_test_gate().await;
     // Readiness: every check has passed and every listener is bound. The one
     // transaction holding everything the start wrote (the store upgrade, the
     // restored state, the operator's seat, the clean-stop snapshot consumed)
@@ -859,8 +857,7 @@ async fn serve_remote(
         bus.clone(),
         addr,
         config.dashboard.then(|| dashboard.clone()),
-    )
-    .into_make_service_with_connect_info::<SocketAddr>();
+    );
     tracing::info!(
         addr = %addr,
         tls = tls.is_some(),
@@ -874,6 +871,7 @@ async fn serve_remote(
             // `tap_io` is what gives a custom listener its connect info.
             let listener = mentischat::remote::TlsListener::new(listener, acceptor)
                 .tap_io(keep as fn(&mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>));
+            let app = app.into_make_service_with_connect_info::<SocketAddr>();
             tokio::spawn(async move {
                 if ready.wait_for(|r| *r).await.is_err() {
                     return;
@@ -884,11 +882,7 @@ async fn serve_remote(
             })
         }
         None => tokio::spawn(async move {
-            if ready.wait_for(|r| *r).await.is_err() {
-                return;
-            }
-            let listener = mentischat::low_latency_listener(listener);
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = mentischat::ready::serve_tcp_when_ready(listener, app, ready).await {
                 tracing::error!(error = %e, "remote listener stopped");
             }
         }),
@@ -1180,21 +1174,4 @@ async fn shutdown_signal(
 #[cfg(all(test, feature = "e2e"))]
 pub async fn journey_daemon() -> ExitCode {
     run_daemon().await
-}
-
-/// Test hook (feature `test-hooks`): when `MENTISCHAT_TEST_READY_GATE` names a
-/// path, announce that the daemon is at the readiness point by creating
-/// `<path>.waiting`, and wait until `<path>` exists.
-#[cfg(feature = "test-hooks")]
-async fn hold_for_test_gate() {
-    let Some(gate) = std::env::var_os("MENTISCHAT_TEST_READY_GATE") else {
-        return;
-    };
-    let gate = PathBuf::from(gate);
-    let mut waiting = gate.clone().into_os_string();
-    waiting.push(".waiting");
-    let _ = std::fs::write(waiting, "");
-    while !gate.exists() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
 }

@@ -19,9 +19,6 @@ exclude = ["/target", "/.github", "/launchd", "/systemd", "/fuzz"]
 # The client component of end-to-end encrypted rooms (`mentischat client`).
 # Off, the crate is the daemon alone and pulls none of the OpenMLS stack.
 default = ["e2e"]
-# Test-only hooks in the daemon binary (a gate before the readiness commit).
-# Off in every shipped build; the test suites run with all features.
-test-hooks = []
 e2e = [
   "dep:jsonwebtoken",
   "dep:openmls",

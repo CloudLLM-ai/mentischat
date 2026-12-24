@@ -57,6 +57,7 @@ pub mod notify;
 pub mod private;
 pub mod prompt;
 pub mod provider;
+pub mod ready;
 pub mod remote;
 pub mod rest;
 pub mod ring;

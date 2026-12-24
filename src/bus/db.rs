@@ -1207,6 +1207,8 @@ pub struct Store {
     /// Whether the start's outer transaction is still open (see
     /// [`Store::open_staged`]).
     outer: std::sync::atomic::AtomicBool,
+    /// A checkpoint was asked for while the start's transaction was open.
+    checkpoint_due: std::sync::atomic::AtomicBool,
     /// A `synchronous` level asked for while the outer transaction was open.
     pending_sync: Mutex<Option<&'static str>>,
 }
@@ -1325,6 +1327,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             outer: std::sync::atomic::AtomicBool::new(staged),
             pending_sync: Mutex::new(None),
+            checkpoint_due: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1345,7 +1348,25 @@ impl Store {
             path: None,
             outer: std::sync::atomic::AtomicBool::new(false),
             pending_sync: Mutex::new(None),
+            checkpoint_due: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Fold the write-ahead log back into the database and fix the sidecar
+    /// modes. A checkpoint cannot run inside the start's transaction, so then
+    /// it waits for [`commit_outer`](Self::commit_outer). A failure is logged,
+    /// not hidden: the data is committed either way, and the log is folded in
+    /// at a later checkpoint.
+    fn checkpoint(&self, conn: &Connection, path: &Path) {
+        if self.outer.load(std::sync::atomic::Ordering::Acquire) {
+            self.checkpoint_due
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            tracing::warn!(error = %e, "could not checkpoint the write-ahead log");
+        }
+        restrict_sidecar_perms(path);
     }
 
     /// Commit the start's outer transaction, if the store was opened staged:
@@ -1360,6 +1381,14 @@ impl Store {
         conn.execute_batch("COMMIT")?;
         self.outer
             .store(false, std::sync::atomic::Ordering::Release);
+        if self
+            .checkpoint_due
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(path) = &self.path {
+                self.checkpoint(&conn, path);
+            }
+        }
         if let Some(level) = self.pending_sync.lock().take() {
             conn.pragma_update(None, "synchronous", level)
                 .map_err(|e| {
@@ -1666,8 +1695,7 @@ impl Store {
         }
         tx.commit()?;
         if let Some(path) = &self.path {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            restrict_sidecar_perms(path);
+            self.checkpoint(&conn, path);
         }
         Ok(())
     }
@@ -1787,8 +1815,7 @@ impl Store {
         tx.execute("DELETE FROM mail_journal", [])?;
         tx.commit()?;
         if let Some(path) = &self.path {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            restrict_sidecar_perms(path);
+            self.checkpoint(&conn, path);
         }
         Ok(())
     }

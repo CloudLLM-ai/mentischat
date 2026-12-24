@@ -7,14 +7,13 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::process::{command, free_port, wait_exit};
+use common::process::{command, wait_exit};
 use common::{name, register, room};
 use mentischat::bus::{Bus, JournalConfig, KEY_REGISTRY_FILE, STORE_FILE};
 use mentischat::signed::{hex_encode, register_key_payload, Keypair};
@@ -158,55 +157,49 @@ fn test_a_late_bind_failure_keeps_the_legacy_snapshot_file() {
     assert_eq!(rows, 0, "nothing of the import was committed");
 }
 
-/// Held at the readiness point, the daemon has bound its port but answers no
-/// request; once released it answers, and the commit has happened by then.
-#[cfg(feature = "test-hooks")]
+/// Nothing is read from a bound listener before readiness: a request sent
+/// early gets no answer, and is answered once the signal comes. This drives
+/// the library's own serving gate (the one the daemon uses for its remote
+/// listener); the released binary has no switch for it.
+#[tokio::test]
+async fn test_a_request_before_readiness_is_not_served() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (go, ready) = tokio::sync::watch::channel(false);
+    let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+    let server = tokio::spawn(mentischat::ready::serve_tcp_when_ready(
+        listener, app, ready,
+    ));
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut early = [0u8; 16];
+    let waited = tokio::time::timeout(Duration::from_millis(300), client.read(&mut early)).await;
+    assert!(waited.is_err(), "nothing is served before readiness");
+    go.send(true).unwrap();
+    let mut text = String::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut text))
+        .await
+        .expect("served after readiness")
+        .unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    server.abort();
+}
+
+/// The released binary has no readiness gate under any feature set: the old
+/// test variable is ignored, so the daemon starts and serves at once.
 #[test]
-fn test_a_request_before_readiness_is_not_served() {
-    let dir = store_like_0_5();
+fn test_the_binary_ignores_the_old_test_gate_variable() {
+    let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("ready.gate");
-    let waiting = dir.path().join("ready.gate.waiting");
-    let port = free_port();
     let mut cmd = command(dir.path());
-    cmd.env("MENTISCHAT_JOURNAL", "1")
-        .env("MENTISCHAT_LISTEN_PORT", port.to_string())
-        .env("MENTISCHAT_TEST_READY_GATE", &gate);
-    let mut child = cmd
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    while !waiting.exists() {
-        let status = child.try_wait().unwrap();
-        assert!(status.is_none(), "the daemon exited: {status:?}");
-        std::thread::yield_now();
-    }
-    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    client
-        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    let mut buf = [0u8; 64];
-    let early = client.read(&mut buf);
-    assert!(
-        early.is_err(),
-        "nothing is answered before readiness: {early:?}"
-    );
-    assert_eq!(version(&db(dir.path())), 2, "nothing is committed yet");
-    std::fs::write(&gate, "").unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let mut reply = String::new();
-    let _ = client.read_to_string(&mut reply);
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    assert!(version(&db(dir.path())) >= 3);
-    let _ = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
-    wait_exit(&mut child);
+    cmd.env("MENTISCHAT_TEST_READY_GATE", &gate);
+    let daemon = common::process::Running::start(cmd);
+    assert_eq!(daemon.terminate().code(), Some(0));
+    assert!(!dir.path().join("ready.gate.waiting").exists());
 }
 
 /// The registry is compacted only at readiness: a damaged line survives a

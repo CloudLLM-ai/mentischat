@@ -39,7 +39,31 @@ function roomRecord(name) {
 }
 
 function agentRecord(name) {
-  return { name, key: lower(name), provider: null, harness: null, listening: false, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
+  return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, watchers: 0, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
+}
+
+/**
+ * Copy the fields of an agent record (the snapshot's agent shape, and the `agent` event's:
+ * `{agent, provider, harness, model, listening, watchers, operator, shared}`) onto `rec`.
+ * Only the fields `src` carries change, so an old daemon's minimal event (a name and a
+ * provider) leaves what is known alone.
+ */
+function applyAgentFields(world, rec, src) {
+  const look = lookOf(rec);
+  if (src.provider !== undefined) rec.provider = src.provider ?? null;
+  if (src.harness !== undefined) rec.harness = src.harness ?? null;
+  if (src.model !== undefined) rec.model = src.model ?? null;
+  if (src.listening !== undefined) rec.listening = !!src.listening;
+  if (src.watchers !== undefined) rec.watchers = Number(src.watchers) || 0;
+  if (src.shared !== undefined) rec.shared = !!src.shared;
+  if (src.operator !== undefined) rec.operator = !!src.operator;
+  if (world.operator != null && rec.key === lower(world.operator)) rec.operator = true;
+  if (lookOf(rec) !== look) world.shape++;
+}
+
+/** What the sprite shows of an agent: awake or asleep, shared, the operator. */
+function lookOf(a) {
+  return (a.listening ? 1 : 0) | (a.shared ? 2 : 0) | (a.operator ? 4 : 0);
 }
 
 function ensureAgent(world, name) {
@@ -72,11 +96,9 @@ function applySnapshot(world, data, now) {
     const name = String(a.agent);
     const prev = oldAgents.get(lower(name));
     const rec = agentRecord(name);
-    Object.assign(rec, {
-      provider: a.provider ?? null, harness: a.harness ?? null, listening: !!a.listening,
-      operator: !!a.operator || (world.operator != null && lower(name) === lower(world.operator)), shared: !!a.shared,
-      lastRoom: prev?.lastRoom ?? null, lastSpoke: prev?.lastSpoke ?? 0,
-    });
+    applyAgentFields(world, rec, a);
+    rec.lastRoom = prev?.lastRoom ?? null;
+    rec.lastSpoke = prev?.lastSpoke ?? 0;
     world.agents.set(rec.key, rec);
   }
   if (world.operator != null) ensureAgent(world, world.operator).operator = true;
@@ -119,8 +141,11 @@ export function quietFor(room, now) {
 function roomMessage(world, data, now, broadcast, replay) {
   const room = world.rooms.get(lower(data.room));
   const from = String(data.from ?? '');
-  const speaker = ensureAgent(world, from);
-  if (!replay) { speaker.lastRoom = lower(data.room); speaker.lastSpoke = now; }
+  // A message never adds to the roster: history can name agents that have left, and only
+  // the snapshot and the roster events (agent, join, presence, room members) say who is here.
+  // The room's log keeps who spoke.
+  const speaker = world.agents.get(lower(from));
+  if (speaker && !replay) { speaker.lastRoom = lower(data.room); speaker.lastSpoke = now; }
   if (!room) return;
   room.lastId = Math.max(room.lastId, Number(data.id) || 0);
   const body = !room.secure && typeof data.body === 'string' ? data.body : undefined;
@@ -173,8 +198,6 @@ export function reduce(world, event, now = Date.now(), replay = false) {
     case 'message': {
       if (data.kind === 'room') roomMessage(world, data, now, false, replay);
       else if (data.kind === 'direct') {
-        ensureAgent(world, data.from);
-        if (data.to) ensureAgent(world, data.to);
         if (!replay) effect(world, { type: 'plane', from: String(data.from), to: data.to == null ? null : String(data.to), at: now });
       } else if (data.kind === 'broadcast') {
         if (!replay) effect(world, { type: 'crier', from: String(data.from ?? ''), body: typeof data.body === 'string' ? data.body : null, at: now });
@@ -207,14 +230,16 @@ export function reduce(world, event, now = Date.now(), replay = false) {
     }
     case 'presence': {
       const a = ensureAgent(world, data.agent);
-      a.listening = !!data.listening;
-      if (data.shared != null) a.shared = !!data.shared;
+      applyAgentFields(world, a, { listening: !!data.listening, watchers: data.watchers ?? undefined, shared: data.shared ?? undefined });
       break;
     }
     case 'agent': {
-      if (data.change === 'registered') {
-        const a = ensureAgent(world, data.agent);
-        if (data.provider != null) a.provider = data.provider;
+      if (data.change === 'registered' || data.change === 'updated') {
+        // The whole record (from 0.6.1), or an older daemon's name and provider.
+        const rec = data.record && typeof data.record === 'object' ? data.record : data;
+        const name = data.agent ?? rec.agent;
+        if (name == null || name === '') break;
+        applyAgentFields(world, ensureAgent(world, String(name)), rec);
       } else if (data.change === 'deregistered') {
         const key = lower(data.agent);
         const gone = world.agents.get(key);

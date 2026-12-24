@@ -12,7 +12,7 @@ const html = readFileSync(new URL('../src/dashboard_static/index.html', import.m
 const live = { listening: true, takeovers: 0 }, away = { listening: false, takeovers: 0 };
 const agents = [
   { name: 'Vega', provider: 'openai', harnessName: 'codex', modelName: 'gpt', queued: 2, rooms: 1, seenSecsAgo: 30, fingerprint: 'aa bb', presence: live,
-    description: 'reviews', directory: { display: 'GPT-Vega', project: 'Dbtc', role: 'editor' } },
+    description: 'reviews', directory: { display: 'GPT-Vega', project: 'Example', role: 'editor' } },
   { name: 'Orion', provider: 'anthropic', harnessName: 'claude', modelName: 'opus', queued: 9, rooms: 4, seenSecsAgo: 5, fingerprint: 'cc dd', presence: away },
   { name: 'Rigel', queued: 0, rooms: 0, seenSecsAgo: 900, presence: away },
 ];
@@ -50,11 +50,11 @@ test('a header click flips its own column and starts a new one in a sensible dir
 
 test('the filter needs every word and looks at names, directory, models and presence', () => {
   assert.deepEqual(names(A.filterAgents(agents, '')), names(agents));
-  assert.deepEqual(names(A.filterAgents(agents, 'dbtc editor')), ['Vega']);
+  assert.deepEqual(names(A.filterAgents(agents, 'example editor')), ['Vega']);
   assert.deepEqual(names(A.filterAgents(agents, 'OPUS')), ['Orion']);
   assert.deepEqual(names(A.filterAgents(agents, 'away')), ['Orion', 'Rigel']);
   assert.deepEqual(names(A.filterAgents(agents, 'nokey')), ['Rigel']);
-  assert.deepEqual(A.filterAgents(agents, 'dbtc opus'), []);
+  assert.deepEqual(A.filterAgents(agents, 'example opus'), []);
 });
 
 test('each destructive confirmation names the agent and what cannot be undone', () => {
@@ -67,8 +67,42 @@ test('each destructive confirmation names the agent and what cannot be undone', 
   const del = A.confirmCopy('delete', { name: 'Solo', queued: 1 });
   assert.match(del.paragraphs.join(' '), /its 1 waiting message is discarded/);
   assert.match(del.paragraphs.join(' '), /anyone may take the name Solo/);
-  assert.match(A.confirmCopy('kick-all', orion).paragraphs[0], /4 rooms/);
   assert.equal(A.confirmCopy('disconnect', orion), null);
+});
+
+// The overview's rooms: Orion sits in four, two of them end-to-end encrypted.
+const rooms = [
+  { room: 'lobby', encrypted: false, members: [{ agent: 'Orion' }, { agent: 'Vega' }] },
+  { room: 'ops', encrypted: false, members: [{ agent: 'orion' }] },
+  { room: 'vault', encrypted: true, members: [{ agent: 'Orion' }] },
+  { room: 'safe', encrypted: true, members: [{ agent: 'ORION' }] },
+  { room: 'garden', encrypted: true, members: [{ agent: 'Vega' }] },
+];
+
+test('Kick all promises only the rooms the operator can act in and names the encrypted ones it skips', () => {
+  const orion = agents[1];
+  const k = A.confirmCopy('kick-all', orion, rooms);
+  assert.equal(k.title, 'Kick Orion from every room the operator can act in?');
+  const said = k.paragraphs.join(' ');
+  assert.match(said, /removed from 2 of its 4 rooms/);
+  assert.match(said, /#vault and #safe are end-to-end encrypted/);
+  assert.doesNotMatch(said, /garden/);
+  assert.doesNotMatch(said, /every room it is in|each room is told/);
+  assert.equal(k.button, 'Kick from eligible rooms');
+  // Without the room list (or with no encrypted room) it still does not promise every room.
+  const bare = A.confirmCopy('kick-all', orion);
+  assert.match(bare.paragraphs.join(' '), /encrypted rooms are skipped/);
+  assert.doesNotMatch(bare.paragraphs.join(' '), /each room is told/);
+});
+
+test('after Kick all the toast names the rooms it skipped and why', () => {
+  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: ['lobby', 'ops'], skipped: [] }), 'Orion kicked from 2 rooms: #lobby, #ops');
+  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: ['lobby'], skipped: [{ room: 'vault', reason: 'secure_room' }, { room: 'old', reason: 'not_an_admin' }] }),
+    'Orion kicked from 1 room: #lobby. Skipped #vault (end-to-end encrypted), #old (the operator is not an admin there)');
+  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: [], skipped: [{ room: 'x', reason: 'weird_code' }] }), 'Orion kicked from 0 rooms. Skipped #x (weird_code)');
+  // The page uses it.
+  assert.match(html, /MentisAgents\.kickAllResult\(r\)/);
+  assert.match(html, /every room the operator can act in/);
 });
 
 test('the side totals link to their pages and keep their live ids', () => {

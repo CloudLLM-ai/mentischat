@@ -1204,7 +1204,9 @@ class WorldView {
         btn('Close', 'close', () => this.closeCard()));
       body.push(menu);
     } else if (c.view === 'confirm') {
-      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size }, room);
+      // Kick all names the end-to-end encrypted rooms it will leave alone, from the World's rooms.
+      const encrypted = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k)).filter(r => r?.secure).map(r => r.name);
+      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted }, room);
       body.push(el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
         el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
     } else if (c.view === 'whisper') {

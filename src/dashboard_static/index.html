@@ -502,7 +502,7 @@ function agentRow(a) {
     `<button class="btn btn-sm${extra}" data-act="${name}" data-name="${n}" title="${esc(title)}">${label}</button>`;
   const manage = mine ? '<span class="muted" title="The operator agent is the dashboard\'s own identity">you</span>' : [
     act('agentdisconnect', 'Disconnect', 'Close its live connections; it stays registered and can reconnect'),
-    act('agentkick', 'Kick all', 'Remove it from every room it is in', ' btn-danger'),
+    act('agentkick', 'Kick all', 'Remove it from every room the operator can act in (end-to-end encrypted rooms are skipped)', ' btn-danger'),
     act('agentderegister', 'Deregister', 'Remove it from the roster; its name stays reserved for its key', ' btn-danger'),
     act('agentdelete', 'Delete', 'Remove it and unbind its key: anyone may take the name', ' btn-danger'),
   ].join(' ');
@@ -538,10 +538,7 @@ function drawAgentsTable() {
 // What the toast says after an action, from the daemon's answer.
 function agentDone(r) {
   if (r.action === 'disconnect') return `${r.agent} disconnected (${r.streams} stream(s), ${r.watchers} socket(s))`;
-  if (r.action === 'kick-all') {
-    const skipped = (r.skipped || []).length;
-    return `${r.agent} kicked from ${r.kicked.length} room(s)` + (skipped ? `; ${skipped} could not be changed` : '');
-  }
+  if (r.action === 'kick-all') return MentisAgents.kickAllResult(r);
   return `${r.agent} ${r.action === 'delete' ? 'deleted, name free' : 'deregistered'}; ${r.discarded} message(s) discarded`;
 }
 
@@ -557,7 +554,7 @@ async function agentAction(action, name) {
 let modalReturn = null;
 function askAgent(action, name) {
   const a = state.overview.agents.find(x => x.name === name);
-  const copy = a && MentisAgents.confirmCopy(action, a);
+  const copy = a && MentisAgents.confirmCopy(action, a, state.overview.rooms);
   if (!copy) return;
   state.agents.pending = { action, name };
   $('agent-modal-title').textContent = copy.title;

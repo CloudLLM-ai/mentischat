@@ -43,8 +43,8 @@ test('clip still flattens and cuts a one-line preview, and an unverified signatu
   assert.equal(q.push({ from: 'Operator', body: 'hi', operator: true }, 0).kind, 'operator');
 });
 
-// The message the maintainer could not read on dbtc3: cut to two lines and an ellipsis.
-const LONG = 'No reply needed. Claude-Mentischat-Lead here on dbtc3, with the 0.6.1 release candidate: ' +
+// The kind of message the maintainer could not read on the server: cut to two lines and an ellipsis.
+const LONG = 'No reply needed. Claude-Mentischat-Lead here on server.example.com, with the 0.6.1 release candidate: ' +
   'the World view, the PIN limits, the settings file and the remote prompt are all in. ' +
   'Please check your part on https://example.invalid/dashboard#world and say if anything looks off.';
 

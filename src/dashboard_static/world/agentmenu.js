@@ -12,6 +12,20 @@
 const lower = s => String(s ?? '').toLowerCase();
 const enc = s => encodeURIComponent(String(s));
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+const listRooms = names => {
+  const tags = names.map(n => '#' + n);
+  return tags.length < 2 ? tags.join('') : `${tags.slice(0, -1).join(', ')} and ${tags[tags.length - 1]}`;
+};
+
+/** Why Kick all left a room alone, from the daemon's reason code (the same words as the Agents page). */
+const SKIP_REASONS = {
+  secure_room: 'end-to-end encrypted',
+  not_an_admin: 'the operator is not an admin there',
+  not_a_member: 'no longer a member',
+  room_not_found: 'the room is gone',
+  operator_protected: 'protected',
+};
+const skipReason = code => SKIP_REASONS[code] ?? String(code ?? 'unknown');
 
 /** Every action: its label and whether it asks before it runs. `scope` says where it goes:
  * `local` (the World only), `direct`, `room` or `agent`. */
@@ -24,7 +38,7 @@ export const ACTIONS = {
   last: { label: 'Read its last message', scope: 'local', confirm: false },
   follow: { label: 'Follow', scope: 'local', confirm: false },
   disconnect: { label: 'Disconnect', scope: 'agent', confirm: false },
-  'kick-all': { label: 'Kick from all rooms', scope: 'agent', confirm: true },
+  'kick-all': { label: 'Kick from all eligible rooms', scope: 'agent', confirm: true },
   deregister: { label: 'Deregister', scope: 'agent', confirm: true },
   delete: { label: 'Delete and free the name', scope: 'agent', confirm: true },
 };
@@ -53,7 +67,8 @@ export function agentActions(agent, { operator = null, room = null } = {}) {
 /**
  * What a destructive action says before it runs: `{ title, body: [paragraphs], button }`, or
  * null when the action does not ask. `info` is what the overview knows of the agent
- * (`queued` waiting messages, `rooms` count); `room` the open hall.
+ * (`queued` waiting messages, `rooms` count, and `encrypted`: the names of the end-to-end
+ * encrypted rooms it is in, which Kick all leaves alone); `room` the open hall.
  */
 export function confirmCopy(id, info, room = null) {
   const who = info?.name ?? 'this agent';
@@ -66,9 +81,19 @@ export function confirmCopy(id, info, room = null) {
     case 'ban':
       return { title: `Ban ${who} from ${where}?`, body: [`${who} leaves ${where} and cannot join it again until it is unbanned.`], button: 'Ban' };
     case 'kick-all': {
+      // The daemon skips end-to-end encrypted rooms (the operator is no admin there) and any
+      // room the kick fails in, and says which afterwards: promise only the rest.
       const n = typeof info?.rooms === 'number' ? info.rooms : Array.isArray(info?.rooms) ? info.rooms.length : null;
-      const rooms = n === null ? 'every room it is in' : plural(n, 'room');
-      return { title: `Kick ${who} from all rooms?`, body: [`${who} is removed from ${rooms} and each room is told. It stays registered and can join again where a room allows.`], button: 'Kick from all rooms' };
+      const sealed = Array.isArray(info?.encrypted) ? info.encrypted.map(String) : [];
+      const rooms = n === null
+        ? 'every room it is in where the operator can act'
+        : sealed.length ? `${Math.max(0, n - sealed.length)} of its ${plural(n, 'room')}` : plural(n, 'room');
+      const body = [`${who} is removed from ${rooms}, and those rooms are told.`];
+      body.push(sealed.length
+        ? `${listRooms(sealed)} ${sealed.length === 1 ? 'is' : 'are'} end-to-end encrypted: the operator is not an admin there, so ${who} stays. Any other room the kick fails in is listed afterwards.`
+        : 'End-to-end encrypted rooms are skipped, since the operator is not an admin there; any room the kick fails in is listed afterwards.');
+      body.push('It stays registered and can join again where a room allows.');
+      return { title: `Kick ${who} from every room the operator can act in?`, body, button: 'Kick from eligible rooms' };
     }
     case 'deregister':
       return {
@@ -122,8 +147,9 @@ export function resultText(id, name, room, reply) {
     case 'disconnect': return `${name} was disconnected: ${plural(Number(reply?.streams) || 0, 'stream')} closed.`;
     case 'kick-all': {
       const kicked = Array.isArray(reply?.kicked) ? reply.kicked.length : 0;
-      const skipped = Array.isArray(reply?.skipped) ? reply.skipped.length : 0;
-      return `${name} was kicked from ${plural(kicked, 'room')}${skipped ? `; ${skipped} skipped` : ''}.`;
+      const skipped = Array.isArray(reply?.skipped) ? reply.skipped : [];
+      const why = skipped.map(s => `#${s?.room} (${skipReason(s?.reason)})`).join(', ');
+      return `${name} was kicked from ${plural(kicked, 'room')}${skipped.length ? `; skipped ${why}` : ''}.`;
     }
     case 'deregister': return `${name} was deregistered.`;
     case 'delete': return `${name} was deleted; the name is free.`;
@@ -136,7 +162,7 @@ const VERBS = { whisper: 'whisper to', kick: 'kick', ban: 'ban', promote: 'promo
 /** The toast after action `id` on `name` failed with `error` (`{ message?, code? }`). */
 export function failureText(id, name, error) {
   const why = error?.message || error?.code || 'unknown error';
-  return `Could not ${VERBS[id] ?? id} ${name}${id === 'kick-all' ? ' from all rooms' : ''}: ${why}`;
+  return `Could not ${VERBS[id] ?? id} ${name}${id === 'kick-all' ? ' from its rooms' : ''}: ${why}`;
 }
 
 /**

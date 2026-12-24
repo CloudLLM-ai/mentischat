@@ -270,3 +270,67 @@ test('an agent that leaves a room or the roster leaves an effect, so its sprite 
   reduce(w, { type: 'agent', data: { agent: 'Vega', change: 'deregistered' } }, 2300);
   assert.equal(drainEffects(w).length, 0);
 });
+
+test('replaying history never brings a departed speaker back to the roster', () => {
+  const w = fresh();
+  reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'deregistered' } }, 2000);
+  drainEffects(w);
+  const shape = w.shape;
+  // The room's history, as the hall loads it: Rigel and someone who left long ago spoke.
+  reduce(w, { type: 'message', data: { kind: 'room', room: 'lobby', from: 'Rigel', id: 3, body: 'old words' } }, 2100, true);
+  reduce(w, { type: 'message', data: { kind: 'room', room: 'lobby', from: 'Ghost', id: 4, body: 'older words' } }, 2100, true);
+  assert.equal(w.agents.has('rigel'), false, 'Rigel stays gone');
+  assert.equal(w.agents.has('ghost'), false);
+  assert.equal(w.shape, shape, 'the roster did not change');
+  assert.deepEqual(w.rooms.get('lobby').log.map(m => m.from), ['Rigel', 'Ghost'], 'the history keeps who spoke');
+  // Live messages and direct mail do not create roster entries either: only the snapshot and
+  // roster events (register, join, presence) do.
+  reduce(w, { type: 'message', data: { kind: 'room', room: 'lobby', from: 'Stranger', id: 12, body: 'hi' } }, 2200);
+  reduce(w, { type: 'message', data: { kind: 'direct', from: 'Stranger', to: 'Nobody', id: 13 } }, 2200);
+  assert.equal(w.agents.has('stranger'), false);
+  assert.equal(w.agents.has('nobody'), false);
+});
+
+test('a registration event carries the whole agent record; old minimal events still work', () => {
+  const w = fresh();
+  // The full record, the same shape as the snapshot's agents: a new agent already listening.
+  reduce(w, { type: 'agent', data: { agent: 'Nova', change: 'registered', provider: 'openai', harness: 'codex', model: 'gpt-6', listening: true, shared: false, watchers: 1, operator: false } }, 2000);
+  let a = w.agents.get('nova');
+  assert.equal(a.listening, true, 'not drawn asleep');
+  assert.equal(a.harness, 'codex');
+  assert.equal(a.model, 'gpt-6');
+  assert.equal(a.watchers, 1);
+  // An update changes only what it carries.
+  reduce(w, { type: 'agent', data: { agent: 'nova', change: 'updated', shared: true } }, 2100);
+  a = w.agents.get('nova');
+  assert.equal(a.shared, true);
+  assert.equal(a.listening, true, 'kept');
+  assert.equal(a.harness, 'codex', 'kept');
+  reduce(w, { type: 'agent', data: { agent: 'Nova', change: 'updated', listening: false, harness: 'claude_code' } }, 2200);
+  assert.equal(w.agents.get('nova').listening, false);
+  assert.equal(w.agents.get('nova').harness, 'claude_code');
+  // The old minimal event: a name and a provider, nothing else is reset.
+  reduce(w, { type: 'agent', data: { agent: 'Vega', change: 'registered', provider: 'anthropic' } }, 2300);
+  assert.equal(w.agents.get('vega').listening, true, 'a known listening agent stays awake');
+  reduce(w, { type: 'agent', data: { agent: 'Old', change: 'registered', provider: 'xai' } }, 2300);
+  assert.equal(w.agents.get('old').provider, 'xai');
+  assert.equal(w.agents.get('old').listening, false);
+  // The snapshot keeps the same fields.
+  const s = reduce(createWorld(), { type: 'snapshot', data: { operator: 'Operator', rooms: [], agents: [{ agent: 'Nova', harness: 'codex', model: 'gpt-6', listening: true, watchers: 2, shared: false }] } }, 1);
+  assert.equal(s.agents.get('nova').model, 'gpt-6');
+  assert.equal(s.agents.get('nova').watchers, 2);
+});
+
+test('a change of listening, shared or operator redraws the agent; other fields do not', () => {
+  const w = fresh();
+  let shape = w.shape;
+  reduce(w, { type: 'presence', data: { agent: 'Rigel', listening: true } }, 2000);
+  assert.notEqual(w.shape, shape, 'Rigel wakes up on screen');
+  shape = w.shape;
+  reduce(w, { type: 'presence', data: { agent: 'Rigel', listening: true, watchers: 2 } }, 2001);
+  assert.equal(w.shape, shape, 'the same look: no rebuild');
+  reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'updated', model: 'gpt-6', watchers: 3 } }, 2002);
+  assert.equal(w.shape, shape);
+  reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'updated', shared: false } }, 2003);
+  assert.notEqual(w.shape, shape, 'no longer shared');
+});

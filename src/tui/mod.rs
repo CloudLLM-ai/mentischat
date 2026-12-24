@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::{
     crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind},
-    layout::{Alignment, Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
@@ -27,8 +27,8 @@ use ratatui::{
 };
 
 use crate::bus::{
-    OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport, StatsWindow,
-    WakeEvidence,
+    AgentOverview, OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport,
+    StatsWindow, WakeEvidence,
 };
 use crate::config::{ApplyMode, EnvEntry, EnvKey, RuntimeConfig, ValueKind};
 use crate::gateway_link::GatewayState;
@@ -124,9 +124,47 @@ fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Con
     weights.iter().copied().map(Constraint::Fill).collect()
 }
 
-/// Whether an agent can hear mail: `shared` (yellow) for a name two sessions have fought
-/// over, `live` (green) for an agent with something open to hear mail, `away`
-/// (dim) for one whose mail waits until it next looks.
+/// The STATUS word: `shared` outranks everything; otherwise the strongest wake
+/// evidence observed (a `/notify` watcher, a parked pull or only a stream),
+/// else `live` or `away`.
+fn status_label(p: &Presence) -> &'static str {
+    if p.shared() {
+        "shared"
+    } else {
+        match p.wake {
+            WakeEvidence::Watcher => "watcher",
+            WakeEvidence::Pull => "pull",
+            WakeEvidence::Stream => "stream",
+            WakeEvidence::None if p.listening => "live",
+            WakeEvidence::None => "away",
+        }
+    }
+}
+
+/// Color for [`status_label`]: yellow when the name is shared, green when
+/// something is listening or parked, cyan for a stream alone, dim when away.
+fn status_style(p: &Presence) -> Style {
+    if p.shared() {
+        Style::new().fg(Color::Yellow)
+    } else {
+        match p.wake {
+            WakeEvidence::Watcher | WakeEvidence::Pull => Style::new().fg(Color::Green),
+            WakeEvidence::Stream => Style::new().fg(Color::Cyan),
+            WakeEvidence::None if p.listening => Style::new().fg(Color::Green),
+            WakeEvidence::None => secondary(),
+        }
+    }
+}
+
+/// The STATUS cell. Evidence about open connections, never proof the agent
+/// processed anything.
+fn status_cell(p: &Presence) -> Span<'static> {
+    Span::styled(status_label(p), status_style(p))
+}
+
+/// Whether an agent can hear mail, for a room member: `shared` (yellow) when
+/// two sessions have fought over the name, `live` (green) when something is
+/// open, `away` (dim) otherwise. Wake evidence stays in the agents table.
 fn listening_cell(p: &Presence) -> Span<'static> {
     if p.shared() {
         Span::styled("shared", Style::new().fg(Color::Yellow))
@@ -134,20 +172,6 @@ fn listening_cell(p: &Presence) -> Span<'static> {
         Span::styled("live", Style::new().fg(Color::Green))
     } else {
         Span::styled("away", secondary())
-    }
-}
-
-/// The STATUS cell: `shared` outranks everything; otherwise the strongest wake
-/// evidence observed (a `/notify` watcher, a parked pull or only a stream),
-/// else `live` or `away`. Evidence about open connections, never proof the
-/// agent processed anything.
-fn status_cell(p: &Presence) -> Span<'static> {
-    match p.wake {
-        _ if p.shared() => listening_cell(p),
-        WakeEvidence::Watcher => Span::styled("watcher", Style::new().fg(Color::Green)),
-        WakeEvidence::Pull => Span::styled("pull", Style::new().fg(Color::Green)),
-        WakeEvidence::Stream => Span::styled("stream", Style::new().fg(Color::Cyan)),
-        WakeEvidence::None => listening_cell(p),
     }
 }
 
@@ -474,11 +498,135 @@ pub struct Dashboard {
     /// Most recent copy highlight and center-bottom toast notification.
     copy_feedback: Option<CopyFeedback>,
     table: TableState,
+    /// Column chosen by a header click. `None` keeps the historical roster order.
+    agent_sort: Option<agents::AgentSort>,
+    /// Header cells from the last agents-table draw, in column order.
+    agent_header_hits: Vec<(agents::AgentColumn, Rect)>,
     config: Arc<RuntimeConfig>,
     show_env: bool,
     env_table: TableState,
     env_edit: Option<EnvEditor>,
     env_status: Option<(bool, String)>,
+}
+
+/// One agents-table column: its sort key, header title, and width caps.
+struct AgentCol {
+    kind: agents::AgentColumn,
+    title: &'static str,
+    /// Widest the column may be on a wide terminal, before the sort arrow.
+    full: usize,
+    /// Widest the column may be on a narrow terminal, before the sort arrow.
+    compact: usize,
+    /// `DESCRIPTION` takes the leftover width.
+    fill: bool,
+}
+
+impl AgentCol {
+    fn limit(&self, wide: bool) -> usize {
+        if wide {
+            self.full
+        } else {
+            self.compact
+        }
+    }
+}
+
+fn agent_col(
+    kind: agents::AgentColumn,
+    title: &'static str,
+    full: usize,
+    compact: usize,
+) -> AgentCol {
+    AgentCol {
+        kind,
+        title,
+        full,
+        compact,
+        fill: false,
+    }
+}
+
+/// Columns in draw order. READ is present only when the terminal is wide.
+fn agent_columns(wide: bool) -> Vec<AgentCol> {
+    let mut columns = vec![
+        agent_col(agents::AgentColumn::Seen, "LAST SEEN", 10, 9),
+        agent_col(agents::AgentColumn::Name, "NAME", 18, 13),
+        agent_col(agents::AgentColumn::Queued, "QUEUED", 7, 6),
+        agent_col(agents::AgentColumn::Status, "STATUS", 8, 8),
+        agent_col(agents::AgentColumn::Model, "MODEL", 24, 10),
+        agent_col(agents::AgentColumn::Provider, "PROVIDER", 15, 12),
+        agent_col(agents::AgentColumn::Harness, "HARNESS", 22, 12),
+        AgentCol {
+            kind: agents::AgentColumn::Description,
+            title: "DESCRIPTION",
+            full: 0,
+            compact: 0,
+            fill: true,
+        },
+    ];
+    if wide {
+        columns.insert(3, agent_col(agents::AgentColumn::Read, "READ", 9, 9));
+    }
+    columns
+}
+
+fn agent_row(agent: &AgentOverview, wide: bool) -> Vec<Span<'static>> {
+    let queued = if agent.queued > 0 {
+        Span::styled(agent.queued.to_string(), Style::new().fg(Color::Yellow))
+    } else {
+        Span::styled("0", secondary())
+    };
+    let or_dash = |text: Option<&str>| {
+        text.map_or_else(|| Span::styled("—", secondary()), |t| Span::raw(plain(t)))
+    };
+    let harness = format_name_version(&agent.harness_name, &agent.harness_version);
+    let model = format_name_version(&agent.model_name, &agent.model_version);
+    // READ only where there is room.
+    let mut cells = vec![
+        Span::raw(ago(agent.seen_secs_ago)),
+        Span::raw(plain(&agent.name)),
+        queued,
+    ];
+    if wide {
+        cells.push(read_cell(agent.last_read_secs_ago));
+    }
+    cells.extend([
+        status_cell(&agent.presence),
+        or_dash(model.as_deref()),
+        or_dash(agent.provider.as_deref()),
+        or_dash(harness.as_deref()),
+        or_dash(agent.description.as_deref()),
+    ]);
+    cells
+}
+
+/// Header-cell rectangles in the same geometry [`Table`] uses: a selection
+/// column of `selection_width`, then `widths` laid out with [`Flex::Start`]
+/// and `spacing` gaps. The header is the first row of `inner`.
+fn agent_header_hits(
+    inner: Rect,
+    columns: &[AgentCol],
+    widths: &[Constraint],
+    spacing: u16,
+    selection_width: u16,
+) -> Vec<(agents::AgentColumn, Rect)> {
+    let [_selection, columns_area] =
+        Layout::horizontal([Constraint::Length(selection_width), Constraint::Fill(0)])
+            .areas(Rect::new(0, 0, inner.width, 1));
+    let rects = Layout::horizontal(widths)
+        .flex(Flex::Start)
+        .spacing(spacing)
+        .split(columns_area);
+    columns
+        .iter()
+        .zip(rects.iter())
+        .map(|(col, cell)| {
+            (
+                col.kind,
+                Rect::new(inner.x.saturating_add(cell.x), inner.y, cell.width, 1),
+            )
+        })
+        .collect()
 }
 
 impl Dashboard {
@@ -566,6 +714,8 @@ impl Dashboard {
             clipboard: None,
             copy_feedback: None,
             table: TableState::default(),
+            agent_sort: None,
+            agent_header_hits: Vec::new(),
             config,
             show_env: false,
             env_table,
@@ -2040,6 +2190,7 @@ impl Dashboard {
             let color = if *ok { Color::Green } else { Color::Red };
             block = block.title(Line::styled(format!(" {} ", plain(text)), bold(color)));
         }
+        self.agent_header_hits.clear();
         if count == 0 {
             let msg =
                 Paragraph::new(Span::styled("no agents registered yet", secondary())).block(block);
@@ -2047,72 +2198,63 @@ impl Dashboard {
             return;
         }
         // One row of the inner area is the header.
-        let visible = block.inner(area).height.saturating_sub(1) as usize;
+        let inner = block.inner(area);
+        let visible = inner.height.saturating_sub(1) as usize;
         let wide = area.width >= 135;
-        let rows = self.overview.agents.iter().map(|a| {
-            let queued = if a.queued > 0 {
-                Span::styled(a.queued.to_string(), Style::new().fg(Color::Yellow))
-            } else {
-                Span::styled("0", secondary())
-            };
-            let or_dash = |text: Option<&str>| {
-                text.map_or_else(|| Span::styled("—", secondary()), |t| Span::raw(plain(t)))
-            };
-            let harness = format_name_version(&a.harness_name, &a.harness_version);
-            let model = format_name_version(&a.model_name, &a.model_version);
-            // READ only where there is room.
-            let mut cells = vec![
-                Span::raw(ago(a.seen_secs_ago)),
-                Span::raw(plain(&a.name)),
-                queued,
-            ];
-            if wide {
-                cells.push(read_cell(a.last_read_secs_ago));
-            }
-            cells.extend([
-                status_cell(&a.presence),
-                or_dash(model.as_deref()),
-                or_dash(a.provider.as_deref()),
-                or_dash(harness.as_deref()),
-                or_dash(a.description.as_deref()),
-            ]);
-            cells
-        });
-        let rows: Vec<Vec<Span>> = rows.collect();
-        // Each column's widest allowed size, wide and narrow.
-        let mut columns = vec![
-            ("LAST SEEN", 10, 9),
-            ("NAME", 18, 13),
-            ("QUEUED", 7, 6),
-            ("STATUS", 8, 8),
-            ("MODEL", 24, 10),
-            ("PROVIDER", 15, 12),
-            ("HARNESS", 22, 12),
-        ];
-        if wide {
-            columns.insert(3, ("READ", 9, 9));
-        }
-        // A column is as wide as its longest entry, so the gap after the
-        // longest one is the same everywhere.
-        let mut widths: Vec<Constraint> = columns
+        let columns = agent_columns(wide);
+        let rows: Vec<Vec<Span>> = self
+            .overview
+            .agents
             .iter()
+            .map(|agent| agent_row(agent, wide))
+            .collect();
+        let labels: Vec<String> = columns
+            .iter()
+            .map(|col| self.agent_header_label(col.kind, col.title))
+            .collect();
+        // A column is as wide as its longest entry, so the gap after the
+        // longest one is the same everywhere. The active header keeps room
+        // for its arrow.
+        let spacing = if wide { 3 } else { 1 };
+        let widths: Vec<Constraint> = columns
+            .iter()
+            .zip(labels.iter())
             .enumerate()
-            .map(|(i, &(name, full, compact))| {
-                let longest = rows.iter().map(|r| r[i].width()).max().unwrap_or(0);
-                let limit = if wide { full } else { compact };
-                Constraint::Length(longest.max(name.len()).min(limit) as u16)
+            .map(|(i, (col, label))| {
+                if col.fill {
+                    return Constraint::Fill(1);
+                }
+                let label_width = Line::from(label.as_str()).width();
+                let longest = rows
+                    .iter()
+                    .map(|row| row.get(i).map(Span::width).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                let cap = col.limit(wide).max(label_width);
+                Constraint::Length(longest.max(label_width).min(cap) as u16)
             })
             .collect();
-        let mut names: Vec<&str> = columns.iter().map(|c| c.0).collect();
-        names.push("DESCRIPTION");
-        widths.push(Constraint::Fill(1));
+        if inner.width > 0 && inner.height > 0 {
+            let symbol = if self.focus == Focus::Agents {
+                MARKER
+            } else {
+                NO_MARKER
+            };
+            self.agent_header_hits = agent_header_hits(
+                inner,
+                &columns,
+                &widths,
+                spacing,
+                Line::from(symbol).width() as u16,
+            );
+        }
         let rows = rows
             .into_iter()
             .map(|cells| Row::new(cells.into_iter().map(Cell::from)));
-        let header = Row::new(names).style(bold(Color::Yellow));
+        let header = Row::new(labels).style(bold(Color::Yellow));
         let table = Table::new(rows, widths)
             .header(header)
-            .column_spacing(if wide { 3 } else { 1 })
+            .column_spacing(spacing)
             .block(block)
             .highlight_spacing(HighlightSpacing::Always);
         let table = if self.focus == Focus::Agents {
@@ -3439,7 +3581,9 @@ impl Dashboard {
     /// tile, environment variable names/values, or an open log entry /
     /// `[Copy]`) auto-selects and copies them to the clipboard;
     /// clicking a visible log row opens its full popup; clicking `[×]` or
-    /// outside the popup closes it; scroll wheel scrolls the popup or pane.
+    /// outside the popup closes it; a left click on an agent-table column
+    /// header sorts by that column (again to reverse); scroll wheel scrolls
+    /// the popup or pane.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
         if self.removal.is_some() {
             if kind == MouseEventKind::Down(MouseButton::Left) {
@@ -3631,6 +3775,8 @@ impl Dashboard {
                             scroll: 0,
                         });
                     }
+                } else if let Some(kind) = self.agent_header_at(column, row) {
+                    self.click_agent_header(kind);
                 } else if self.show_env
                     && rect_contains(self.env_table_area, column, row)
                     && row > self.env_table_area.y

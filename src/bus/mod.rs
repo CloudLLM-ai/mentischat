@@ -611,6 +611,20 @@ impl Bus {
         Ok(())
     }
 
+    /// Write the rooms the restore changed (see `State::restore_dirty`).
+    fn save_restored_rooms(&self, store: &db::Store, now: u64) -> Result<(), StoreError> {
+        for key in std::mem::take(&mut *self.state.restore_dirty.lock()) {
+            let Some(room) = self.state.rooms.get(&key) else {
+                continue;
+            };
+            let encrypted = room.inner.lock().signed.as_ref().is_some_and(|s| s.secure);
+            if let Some(rec) = snapshot::room_rec(&room) {
+                store.upsert_room(&rec, encrypted, now)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `staged` also leaves the start counter and every other consuming step to
     /// [`commit_startup`](Self::commit_startup).
     fn attach_store(
@@ -644,6 +658,9 @@ impl Bus {
             // Rooms that failed verification are set aside whole before
             // anything can save over them.
             self.quarantine_failed_rooms(&store, now)?;
+            // Rooms the restore trimmed are saved as trimmed, in the start's
+            // own transaction.
+            self.save_restored_rooms(&store, now)?;
         }
         if self.legacy_snapshot {
             // Write the whole legacy state (unread mail included) into the
@@ -2462,7 +2479,11 @@ impl Bus {
         if !out.is_empty() {
             state.compact_convos();
         }
-        state.prune_invites();
+        // A pruned invitation is journaled in the room; the saved copy is
+        // stale until it is written, and nothing else may write it soon.
+        for key in state.prune_invites() {
+            self.persist_room_by_key(&key);
+        }
         Ok(out)
     }
 

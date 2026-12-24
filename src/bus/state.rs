@@ -587,6 +587,11 @@ pub(super) struct State {
     /// aside: a room that fails verification is never silently lost with the
     /// next save. Drained by the bus when it attaches the store.
     pub quarantine: Mutex<Vec<(super::snapshot::RoomRec, String)>>,
+    /// Folded names of restored rooms the restore itself changed (it journals
+    /// a `drop` for a seat or invitation whose holder left the roster). The
+    /// store saves them as part of the start, so a crash before the next
+    /// operation on the room cannot bring the stale state back.
+    pub restore_dirty: Mutex<Vec<String>>,
     /// Serializes the installation of the operator: the check for one, the
     /// durable write of its key, its publication and the reconciliation of the
     /// rooms happen under it, so two first installers cannot both persist a key.
@@ -644,6 +649,7 @@ impl State {
             operator: std::sync::OnceLock::new(),
             operator_keys: RwLock::default(),
             quarantine: Mutex::default(),
+            restore_dirty: Mutex::default(),
             operator_install: Mutex::new(()),
             rotation_gate: Mutex::new(()),
             reconciled: std::sync::atomic::AtomicBool::new(false),

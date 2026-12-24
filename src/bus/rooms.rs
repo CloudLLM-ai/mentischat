@@ -729,8 +729,11 @@ impl State {
 
     /// Forget invitations to agents that have left the roster. The sweep calls
     /// this, so churn of invited names cannot grow a room without bound.
-    pub(super) fn prune_invites(&self) {
-        for (_, room) in self.rooms.entries() {
+    /// Returns the folded names of the rooms it changed, for the caller to
+    /// save.
+    pub(super) fn prune_invites(&self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (key, room) in self.rooms.entries() {
             let invited: Vec<String> = room.inner.lock().invited.iter().cloned().collect();
             if invited.is_empty() {
                 continue;
@@ -747,8 +750,10 @@ impl State {
                     st.invited.remove(name);
                     st.drop_invitation(name);
                 }
+                changed.push(key.to_string());
             }
         }
+        changed
     }
 
     /// Delete `room` if it has no members: retire it, give its bytes back and

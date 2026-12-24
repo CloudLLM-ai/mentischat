@@ -871,9 +871,12 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         state.release_bytes(reserved);
         return skipped + 1;
     }
+    let mut trimmed = false;
     let signed = replayed.map(|r| {
         let public = r.public;
-        (seat_signed(state, &mut st, r), public)
+        let (description, changed) = seat_signed(state, &mut st, r);
+        trimmed = changed;
+        (description, public)
     });
     if signed.is_none() {
         restore_invites(&mut st, rec.invited);
@@ -901,6 +904,9 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         agent.inner.lock().rooms.push(room.clone());
     }
     note_invitations(state, &key, &invited);
+    if trimmed {
+        state.restore_dirty.lock().push(key.clone());
+    }
     if state.rooms.try_insert(&key, room).is_ok() {
         if !private {
             state.public_names.write().insert(key);
@@ -916,13 +922,15 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
 /// here: only members that were seated keep their pinned key (the rest left
 /// the roster, as `leave_all_rooms` would have had them leave, and with them
 /// their roles), only invitees still on the roster keep their invitation and
-/// Welcome. Returns the room's description.
-fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> Option<String> {
+/// Welcome. Returns the room's description, and whether the trimming added
+/// records to the journal (the stored room is then out of date).
+fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> (Option<String>, bool) {
     let Replayed {
         state: mut signed,
         description,
         ..
     } = replayed;
+    let journaled = signed.journal.len();
     let gone: Vec<String> = signed
         .pins
         .keys()
@@ -957,8 +965,9 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> Option<
         .welcomes
         .retain(|name, _| pins.contains_key(name) || invitations.contains_key(name));
     st.invited = signed.invitations.keys().cloned().collect();
+    let trimmed = signed.journal.len() != journaled;
     st.signed = Some(signed);
-    description
+    (description, trimmed)
 }
 
 /// A room's retained messages: the newest [`State::room_capacity`] of the

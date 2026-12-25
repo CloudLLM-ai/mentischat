@@ -181,3 +181,73 @@ fn restart_validation_sees_cleared_settings_as_the_child_does() {
         "the child gets it removed, and .env is not re-applied"
     );
 }
+
+/// Only a setting that was set at boot and is unset now counts as cleared: a
+/// key added to `.env` after boot (never in the process) is not listed, so a
+/// restart still applies it.
+#[test]
+fn only_keys_set_at_boot_and_cleared_since_are_marked_cleared() {
+    use mentischat::config::{EnvKey, RuntimeConfig};
+    let cfg = RuntimeConfig::from_env(
+        |k| (k == "MENTISCHAT_REMOTE_ADDR").then(|| "127.0.0.1:9481".to_string()),
+        false,
+    );
+    assert!(cfg.restart_cleared_keys().is_empty(), "nothing cleared yet");
+    cfg.set(EnvKey::RemoteAddr, None)
+        .expect("clearing is allowed");
+    assert_eq!(cfg.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
+}
+
+/// The restart marker is honoured only when the parent process supplies it:
+/// one written in `.env` cannot unset a process setting.
+#[test]
+fn cleared_keys_marker_in_settings_file_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    settings(
+        &root.path().join("data"),
+        "MENTISCHAT_CLEARED_KEYS=MENTISCHAT_LISTEN_PORT\n",
+        0o600,
+    );
+    let out = command(root.path())
+        .env("MENTISCHAT_LISTEN_PORT", "invalid")
+        .arg("check-config")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "the process value still applies"
+    );
+}
+
+/// The marker only clears the dashboard's settings: a name that is not one of
+/// them (here `HOME`-like and unknown variables) is left alone.
+#[test]
+fn cleared_keys_marker_leaves_other_variables_alone() {
+    let root = tempfile::tempdir().unwrap();
+    settings(&root.path().join("data"), "", 0o600);
+    let out = command(root.path())
+        .env("MENTISCHAT_LISTEN_PORT", "invalid")
+        .env("MENTISCHAT_CLEARED_KEYS", "MENTISCHAT_DIR,MENTISCHAT_NOPE")
+        .arg("check-config")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "LISTEN_PORT stays: it is not listed"
+    );
+    let out = command(root.path())
+        .env("MENTISCHAT_LISTEN_PORT", "invalid")
+        .env(
+            "MENTISCHAT_CLEARED_KEYS",
+            "MENTISCHAT_DIR,MENTISCHAT_LISTEN_PORT",
+        )
+        .arg("check-config")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "a listed setting is dropped, MENTISCHAT_DIR is kept"
+    );
+}

@@ -1090,7 +1090,9 @@ impl RuntimeConfig {
     /// `restart_env_overrides` sets or removes every [`EnvKey`], and a removed
     /// one is dropped again after the daemon reloads `.env` (see
     /// `MENTISCHAT_CLEARED_KEYS` in the binary), so a cleared key is validated
-    /// as unset.
+    /// as unset. A key added to `.env` since boot (and not set in this
+    /// process) is not seen here: the restarted daemon will load it, and its
+    /// own startup checks refuse it if it is invalid.
     pub fn validate_for_restart(&self) -> Result<(), ConfigError> {
         let snapshot: BTreeMap<EnvKey, Option<String>> = self.inner.read().current.clone();
         let lookup = |name: &str| {
@@ -1216,6 +1218,28 @@ impl RuntimeConfig {
                 };
                 (key.as_str(), effective)
             })
+            .collect()
+    }
+
+    /// The settings the operator cleared since boot, for the restarted
+    /// daemon to drop after it reloads `.env` (see the binary's
+    /// `MENTISCHAT_CLEARED_KEYS`): those that were set when this daemon
+    /// started and are unset now. A key that was never set at boot is not
+    /// listed, so one added to `.env` since still applies on restart.
+    pub fn restart_cleared_keys(&self) -> Vec<&'static str> {
+        let overrides = self.restart_env_overrides();
+        let inner = self.inner.read();
+        overrides
+            .into_iter()
+            .filter(|(key, value)| {
+                value.is_none()
+                    && *key != "MENTISCHAT_DIR"
+                    && key
+                        .parse::<EnvKey>()
+                        .ok()
+                        .is_some_and(|k| inner.boot.get(&k).is_some_and(Option::is_some))
+            })
+            .map(|(key, _)| key)
             .collect()
     }
 }

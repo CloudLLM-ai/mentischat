@@ -43,7 +43,12 @@ pub(super) fn load(dir: &Path) -> Result<Option<PathBuf>, String> {
         if value.contains('\0') {
             return Err(invalid());
         }
-        if key != "MENTISCHAT_DIR" && std::env::var_os(&key).is_none() {
+        // The restart marker comes from the parent process only: a settings
+        // file cannot unset the process settings that win over it.
+        if key != "MENTISCHAT_DIR"
+            && key != "MENTISCHAT_CLEARED_KEYS"
+            && std::env::var_os(&key).is_none()
+        {
             std::env::set_var(key, value);
         }
         start.set(0);

@@ -104,6 +104,7 @@ fn main() -> ExitCode {
                 eprintln!("mentischat: HOME is not set; cannot locate data dir");
                 return ExitCode::FAILURE;
             };
+            let cleared = take_cleared_keys();
             let loaded = match settings::load(&dir) {
                 Ok(path) => path,
                 Err(e) => {
@@ -111,7 +112,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            forget_cleared_keys();
+            forget_cleared_keys(cleared.as_deref());
             if command.is_none() {
                 return run(run_daemon(dir, loaded));
             }
@@ -831,8 +832,7 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
-    let overrides = config.restart_env_overrides();
-    for (key, value) in &overrides {
+    for (key, value) in config.restart_env_overrides() {
         match value {
             Some(v) => {
                 cmd.env(key, v);
@@ -842,7 +842,7 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
             }
         }
     }
-    if let Some(cleared) = cleared_keys_marker(&overrides) {
+    if let Some(cleared) = cleared_keys_marker(&config.restart_cleared_keys()) {
         cmd.env(CLEARED_KEYS, cleared);
     }
     let err = cmd.exec();
@@ -854,36 +854,53 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
 /// the operator cleared (see [`cleared_keys_marker`]).
 const CLEARED_KEYS: &str = "MENTISCHAT_CLEARED_KEYS";
 
-/// The value of [`CLEARED_KEYS`] for a restart: the settings that are unset
-/// in `overrides`, comma separated, or `None` when there are none.
+/// The value of [`CLEARED_KEYS`] for a restart: the settings the operator
+/// cleared (see `RuntimeConfig::restart_cleared_keys`), comma separated, or
+/// `None` when there are none.
 ///
 /// Removing such a key from the child's environment is not enough: the child
 /// reloads the data directory's `.env`, which would put the value back and
 /// make "clear this setting" in the dashboard do nothing. Passing an empty
 /// value instead would change what `var_os` checks see, so the child is told
 /// by name and drops the keys right after it has loaded `.env`
-/// ([`forget_cleared_keys`]). `MENTISCHAT_DIR` is never listed: `.env` cannot
-/// set it.
-fn cleared_keys_marker(overrides: &[(&'static str, Option<String>)]) -> Option<String> {
-    let keys: Vec<&str> = overrides
+/// ([`forget_cleared_keys`]). Only keys that were set at boot are listed, so
+/// a key added to `.env` since still applies. `MENTISCHAT_DIR` is never
+/// listed: `.env` cannot set it.
+fn cleared_keys_marker(keys: &[&str]) -> Option<String> {
+    let keys: Vec<&str> = keys
         .iter()
-        .filter(|(key, value)| value.is_none() && *key != "MENTISCHAT_DIR")
-        .map(|(key, _)| *key)
+        .copied()
+        .filter(|key| *key != "MENTISCHAT_DIR")
         .collect();
     (!keys.is_empty()).then(|| keys.join(","))
 }
 
-/// Remove from the environment every setting named in [`CLEARED_KEYS`], and
-/// the marker itself. Call it right after `.env` is loaded, before anything
-/// reads the settings and before any thread starts. Only `MENTISCHAT_*`
-/// names other than `MENTISCHAT_DIR` are honoured.
-fn forget_cleared_keys() {
-    let Some(list) = std::env::var_os(CLEARED_KEYS) else {
-        return;
-    };
+/// Take [`CLEARED_KEYS`] out of the process environment and return it. Call
+/// it before `.env` is loaded, so that only the parent process can supply it:
+/// a settings file cannot (the loader skips that name), since the process
+/// settings win over the file.
+fn take_cleared_keys() -> Option<String> {
+    let list = std::env::var_os(CLEARED_KEYS)?;
     std::env::remove_var(CLEARED_KEYS);
-    for key in list.to_string_lossy().split(',') {
-        if key.starts_with("MENTISCHAT_") && key != "MENTISCHAT_DIR" && key != CLEARED_KEYS {
+    Some(list.to_string_lossy().into_owned())
+}
+
+/// Whether `key` may be named in [`CLEARED_KEYS`]: one of the settings the
+/// dashboard can change (an `EnvKey`), never `MENTISCHAT_DIR`, which `.env`
+/// cannot set, and never the marker itself.
+fn is_clearable(key: &str) -> bool {
+    key != "MENTISCHAT_DIR"
+        && key != CLEARED_KEYS
+        && key.parse::<mentischat::config::EnvKey>().is_ok()
+}
+
+/// Remove from the environment every setting named in `list` (from
+/// [`take_cleared_keys`]). Call it right after `.env` is loaded, before
+/// anything reads the settings and before any thread starts. Only
+/// names that pass [`is_clearable`] are honoured.
+fn forget_cleared_keys(list: Option<&str>) {
+    for key in list.unwrap_or_default().split(',') {
+        if is_clearable(key) {
             std::env::remove_var(key);
         }
     }
@@ -1252,21 +1269,38 @@ pub async fn journey_daemon() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::cleared_keys_marker;
+    use super::{cleared_keys_marker, is_clearable};
 
-    /// Only unset keys are listed, in order, and `MENTISCHAT_DIR` never is.
+    /// The listed keys are joined in order, `MENTISCHAT_DIR` never is, and
+    /// an empty list gives no marker.
     #[test]
-    fn test_cleared_keys_marker_lists_only_unset_keys() {
-        let overrides = [
-            ("MENTISCHAT_PERSIST", Some("1".to_string())),
-            ("MENTISCHAT_REMOTE_ADDR", None),
-            ("MENTISCHAT_DIR", None),
-            ("MENTISCHAT_GATEWAY_ADDR", None),
+    fn test_cleared_keys_marker_joins_keys() {
+        let keys = [
+            "MENTISCHAT_REMOTE_ADDR",
+            "MENTISCHAT_DIR",
+            "MENTISCHAT_GATEWAY_ADDR",
         ];
         assert_eq!(
-            cleared_keys_marker(&overrides).as_deref(),
+            cleared_keys_marker(&keys).as_deref(),
             Some("MENTISCHAT_REMOTE_ADDR,MENTISCHAT_GATEWAY_ADDR")
         );
-        assert_eq!(cleared_keys_marker(&overrides[..1]), None);
+        assert_eq!(cleared_keys_marker(&[]), None);
+    }
+
+    /// Only the dashboard's settings may be cleared by the marker: not
+    /// `MENTISCHAT_DIR`, the marker, other variables or unknown names.
+    #[test]
+    fn test_only_settings_are_clearable() {
+        assert!(is_clearable("MENTISCHAT_REMOTE_ADDR"));
+        for key in [
+            "MENTISCHAT_DIR",
+            "MENTISCHAT_CLEARED_KEYS",
+            "HOME",
+            "PATH",
+            "MENTISCHAT_NOPE",
+            "",
+        ] {
+            assert!(!is_clearable(key), "{key}");
+        }
     }
 }

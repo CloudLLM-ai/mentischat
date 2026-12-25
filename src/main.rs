@@ -228,11 +228,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         tracing::info!("settings loaded from {}", path.display());
     }
 
-    let runtime_config = Arc::new(RuntimeConfig::from_env(
-        |var| std::env::var(var).ok(),
-        use_view,
-    ));
-    runtime_config.inherit_cleared(INHERITED_CLEARED.get().map_or(&[], Vec::as_slice));
+    let runtime_config = Arc::new(build_runtime_config(use_view));
 
     let observe = std::env::var("MENTISCHAT_OBSERVE").ok();
     let traffic = match traffic_log(use_view, observe.as_deref()) {
@@ -911,6 +907,15 @@ fn forget_cleared_keys(list: Option<&str>) {
     let _ = INHERITED_CLEARED.set(forgotten);
 }
 
+/// The daemon's runtime configuration from the process environment, told which
+/// settings a restart before this one cleared ([`INHERITED_CLEARED`]), so that
+/// its own next restart passes the clearing on.
+fn build_runtime_config(use_view: bool) -> RuntimeConfig {
+    let config = RuntimeConfig::from_env(|var| std::env::var(var).ok(), use_view);
+    config.inherit_cleared(INHERITED_CLEARED.get().map_or(&[], Vec::as_slice));
+    config
+}
+
 /// The settings [`forget_cleared_keys`] dropped at startup. The runtime
 /// configuration carries them forward (`RuntimeConfig::inherit_cleared`):
 /// they are no longer in this process's environment, so without this the
@@ -1280,7 +1285,7 @@ pub async fn journey_daemon() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{cleared_keys_marker, is_clearable};
+    use super::{build_runtime_config, cleared_keys_marker, forget_cleared_keys, is_clearable};
 
     /// The listed keys are joined in order, `MENTISCHAT_DIR` never is, and
     /// an empty list gives no marker.
@@ -1313,5 +1318,19 @@ mod tests {
         ] {
             assert!(!is_clearable(key), "{key}");
         }
+    }
+
+    /// The hand-off from startup to the runtime configuration: keys the
+    /// marker named are dropped from the environment, and the configuration
+    /// built afterwards still lists them as cleared for its own next restart.
+    /// (The only test that sets the process-wide inherited list.)
+    #[test]
+    fn test_startup_hands_cleared_keys_to_the_runtime_config() {
+        std::env::set_var("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:9481");
+        forget_cleared_keys(Some("MENTISCHAT_REMOTE_ADDR,HOME,MENTISCHAT_DIR"));
+        assert!(std::env::var_os("MENTISCHAT_REMOTE_ADDR").is_none());
+        assert!(std::env::var_os("HOME").is_some(), "not a setting: kept");
+        let config = build_runtime_config(false);
+        assert_eq!(config.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
     }
 }

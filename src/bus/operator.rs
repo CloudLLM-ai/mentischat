@@ -1147,4 +1147,60 @@ mod tests {
             .await
             .expect("counter 1 is still above the untouched counter");
     }
+
+    /// A KeyPackage publish that spends a higher counter between the
+    /// removal's check and its commit is not overwritten by the older one:
+    /// the hold keeps the highest counter, so a proof the publish already
+    /// spent cannot be replayed against the hold.
+    #[tokio::test]
+    async fn test_a_publish_during_a_deregister_keeps_the_highest_counter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = keyed_bus(dir.path());
+        let orion = AgentName::parse("Orion").expect("name");
+        bus.register(&orion).await.expect("register");
+        let keys = Keypair::from_seed([9; 32]);
+        let key = keys.public();
+        bus.register_key(
+            &orion,
+            key,
+            &keys.sign(&register_key_payload("Orion", &key)),
+        )
+        .await
+        .expect("bind");
+        let packages = vec![vec![1u8, 2, 3]];
+        let sig = keys.sign(&crate::signed::key_packages_payload(
+            "Orion", 9, &packages, None,
+        ));
+        let (b, o) = (bus.clone(), orion.clone());
+        let handle = tokio::runtime::Handle::current();
+        crate::bus::state::RELEASED_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    handle.block_on(b.publish_key_packages(&o, 9, packages, None, &sig))
+                })
+                .join()
+                .expect("publish thread")
+                .expect("published");
+            }));
+        });
+        bus.deregister_with(&orion, Some(dereg_proof(&keys, 5)))
+            .await
+            .expect("deregistered");
+        let reclaim = |counter: u64| Registration {
+            reclaim: true,
+            proof: Some(crate::bus::KeyProof {
+                counter,
+                signature: keys.sign(&reclaim_payload("Orion", counter)),
+            }),
+            ..Registration::default()
+        };
+        let replay = bus.register_with(&orion, reclaim(7)).await;
+        assert_eq!(
+            replay.expect_err("9 was already spent").code(),
+            "stale_counter"
+        );
+        bus.register_with(&orion, reclaim(10))
+            .await
+            .expect("a higher counter works");
+    }
 }

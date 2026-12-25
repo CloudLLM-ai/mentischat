@@ -85,6 +85,8 @@ pub(super) type BindHook = Box<dyn FnOnce(&State)>;
 // Test seam: where `register_key` is about to commit its binding.
 #[cfg(test)]
 thread_local! {
+    pub(super) static RELEASED_HOOK: std::cell::RefCell<Option<DeregHook>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static DEREG_HOOK: std::cell::RefCell<Option<DeregHook>> =
         const { std::cell::RefCell::new(None) };
     pub(super) static BIND_HOOK: std::cell::RefCell<Option<BindHook>> =
@@ -1539,6 +1541,11 @@ impl State {
                     ring.release(key).map_err(RemoveFail::Io)?;
                 }
             }
+            // Test seam: between the release and the commit of the counter.
+            #[cfg(test)]
+            if let Some(hook) = RELEASED_HOOK.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
         }
         let Some(agent) = self.roster.remove(key) else {
             return Ok(None);
@@ -1553,8 +1560,10 @@ impl State {
             agent.indexed.store(false, Relaxed);
             self.readers.remove(key);
             rooms = std::mem::take(&mut st.rooms);
+            // Never lower the counter: a KeyPackage publish may have spent a
+            // higher one since the check, and the hold records this value.
             if let Some(counter) = guard.counter {
-                st.key_counter = counter;
+                st.key_counter = st.key_counter.max(counter);
             }
             self.sent_by_gone.fetch_add(st.sent, Relaxed);
             let held_key = st.key.zip(st.key_proof).map(|(bound, proof)| HeldKey {

@@ -1411,6 +1411,11 @@ impl Bus {
     /// registration was replaced while the call ran); `proof_required` for a
     /// key-bound name without a proof; `invalid_signature` or
     /// `stale_counter` for a proof that does not verify or reuses a counter;
+    /// `key_conflict` when the registration's key changed under the call
+    /// more than [`MAX_DEREGISTER_DECISIONS`] times in a row (a key being
+    /// bound or rotated again and again: nothing was changed, and the call
+    /// can simply be repeated); `storage_unavailable` when the key registry
+    /// cannot write the release (nothing changed, counter included);
     /// `shutting_down`.
     pub async fn deregister_with(
         &self,

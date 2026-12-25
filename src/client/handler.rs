@@ -532,18 +532,20 @@ async fn unbound_outcome(
     folder: &std::path::Path,
 ) -> (Option<Session>, Value) {
     let stage = unbound["secureStage"].as_str().unwrap_or("bind_unknown");
-    let gone = match stage {
-        "key_packages" => false,
-        _ => {
-            let rolled_back = unbound["created"] == true && client.deregister().await.is_ok();
-            stage == "bind_refused" || rolled_back
-        }
-    };
+    // Only a 2xx deregister counts as the name gone: any error, timeout or
+    // ambiguous reply leaves the name possibly registered to this key.
+    let name_removed =
+        stage != "key_packages" && unbound["created"] == true && client.deregister().await.is_ok();
+    let discard = fresh && stage != "key_packages" && (stage == "bind_refused" || name_removed);
     drop(client);
-    if fresh && gone {
+    if discard {
         let _ = std::fs::remove_dir_all(folder);
     }
-    (None, unbound_failure(&unbound, stage, gone))
+    let left = Left {
+        key_kept: !discard,
+        name_removed,
+    };
+    (None, unbound_failure(&unbound, stage, left))
 }
 
 /// The body of a successful `register` result whose key binding failed
@@ -552,29 +554,55 @@ fn unbound_registration(result: &Value) -> Option<Value> {
     result_json(result).filter(|b| b["secure"] == false && b.get("secureError").is_some())
 }
 
+/// What `register` left behind when enrollment did not finish.
+#[derive(Clone, Copy)]
+struct Left {
+    /// The key folder was kept (it may be the only key for a registered name).
+    key_kept: bool,
+    /// The server confirmed the name is off the roster (a successful
+    /// deregister), which is not the same as the key being deleted.
+    name_removed: bool,
+}
+
 /// The `register` failure for a name whose enrollment did not finish. A
-/// harness session cannot act without a bound key, so it is no registration;
-/// `gone` says whether the name and key were taken back (try again at once)
-/// or kept (register again with the same name to reclaim and finish).
-fn unbound_failure(body: &Value, stage: &str, gone: bool) -> Value {
+/// harness session cannot act without a bound key, so it is no registration.
+/// The reply carries `secureStage` (`bind_refused`, `bind_unknown` or
+/// `key_packages`), `keyKept` and `nameRemoved`, so a caller can tell key
+/// retention from a confirmed deregister; the message never promises that a
+/// retry succeeds when the daemon may still hold a registration.
+fn unbound_failure(body: &Value, stage: &str, left: Left) -> Value {
     let name = body["agent"].as_str().unwrap_or("the name");
     let why = body["secureError"].as_str().unwrap_or("unknown error");
-    let (error, message) = match (stage, gone) {
-        ("key_packages", _) => (
-            "key_enrollment_incomplete",
-            format!("{name} is bound to this session's key but publishing its KeyPackages failed ({why}); the key is kept, call register again with {name} to finish"),
+    let error = if stage == "key_packages" {
+        "key_enrollment_incomplete"
+    } else {
+        "key_binding_failed"
+    };
+    let what = if stage == "key_packages" {
+        format!(
+            "{name} is bound to this session's key but publishing its KeyPackages failed ({why})"
+        )
+    } else {
+        format!("{name} could not be bound to this session's key ({why})")
+    };
+    let next = match (left.key_kept, left.name_removed) {
+        (_, true) => "the name was taken back off the roster; try again".to_string(),
+        (true, false) => format!(
+            "the key is kept and the server may still list {name}: call register with {name} again to reclaim it and finish enrolling; if that keeps failing, ask the operator to Delete {name} in the dashboard, or wait for the idle sweep"
         ),
-        (_, true) => (
-            "key_binding_failed",
-            format!("{name} could not be bound to this session's key ({why}); nothing was kept, try again"),
-        ),
-        (_, false) => (
-            "key_binding_failed",
-            format!("{name} could not be confirmed bound to this session's key ({why}); the key is kept so the name is not lost, call register again with {name} to reclaim it"),
+        (false, false) => format!(
+            "this session's key was discarded because the server refused to bind it, but the server may still list {name} with no key: pick another name, or ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
         ),
     };
     tool_result(
-        &json!({ "error": error, "message": message, "agent": name }),
+        &json!({
+            "error": error,
+            "message": format!("{what}; {next}"),
+            "agent": name,
+            "secureStage": stage,
+            "keyKept": left.key_kept,
+            "nameRemoved": left.name_removed,
+        }),
         true,
     )
 }

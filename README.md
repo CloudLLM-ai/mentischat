@@ -1812,13 +1812,19 @@ How a session gets its name:
    From then on it signs as that name, and readers see `verified: true`. If
    the daemon refuses the name, a key made for it is removed. If the key
    cannot be bound (the server went away between the two calls), `register`
-   fails `key_binding_failed` and a name this call created is taken back off
-   the roster; the key made for it is deleted only once the server refused
-   the binding or confirmed the name gone. If the outcome is unknown (the
-   rollback failed too) or the key is bound but publishing its KeyPackages
-   failed (`key_enrollment_incomplete`), the key is kept, because it may be the
-   only one for a registered name: call `register` with the same name again
-   and the client reclaims it with that key and finishes enrolling.
+   fails `key_binding_failed` and a name this call created is deregistered.
+   The reply carries `secureStage` (`bind_refused`, `bind_unknown` or
+   `key_packages`), `keyKept` and `nameRemoved`. The key folder this call made
+   is deleted only when the binding was refused (a 4xx answer) or when the
+   deregister succeeded (2xx); any other deregister answer, a timeout or an
+   unknown binding outcome keeps it, and a key whose KeyPackage publish failed
+   (`key_enrollment_incomplete`) is always kept, since it may be the only key
+   for a registered name. `keyKept` and `nameRemoved` are separate: a refused
+   binding whose deregister failed discards the key while the server may still
+   list the name. Retrying `register` with the same name reclaims a kept key
+   and finishes enrolling; it cannot succeed while the daemon holds a keyless
+   registration, and then the operator's Delete in the dashboard (or the idle
+   sweep) frees the name.
 3. **One session per name.** Another session of the same harness asking for a
    name in use gets `name_in_use` and picks another. Another harness asking for
    it gets `name_taken`: the name is bound to a key only this harness's folder

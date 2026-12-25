@@ -316,6 +316,9 @@ mod failed_bind {
             reply["result"]["isError"], true,
             "register must fail: {reply}"
         );
+        let body = error_body(&reply);
+        assert_eq!(body["nameRemoved"], true, "{body}");
+        assert_eq!(body["keyKept"], false, "{body}");
 
         let roster = reqwest::get(format!("http://{real}/agents"))
             .await
@@ -393,6 +396,13 @@ mod failed_bind {
             .collect()
     }
 
+    fn error_body(reply: &Value) -> Value {
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("null");
+        serde_json::from_str(text).unwrap()
+    }
+
     fn error_code(reply: &Value) -> Value {
         let text = reply["result"]["content"][0]["text"]
             .as_str()
@@ -414,6 +424,9 @@ mod failed_bind {
         let keys = dir.path().join("keys");
         let (reply, names) = register_cut(&bus, &keys, Cut::KeyPackages, "Vega").await;
         assert_eq!(error_code(&reply), "key_enrollment_incomplete", "{reply}");
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "key_packages", "{body}");
+        assert_eq!(body["keyKept"], true, "{body}");
         assert!(names.contains(&"vega".to_string()), "{names:?}");
         assert!(keys.join(".harness/claude_code/vega/identity.key").exists());
     }
@@ -427,6 +440,10 @@ mod failed_bind {
         let keys = dir.path().join("keys");
         let (reply, names) = register_cut(&bus, &keys, Cut::BindingAndDeregister, "Lyra").await;
         assert_eq!(error_code(&reply), "key_binding_failed", "{reply}");
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "bind_unknown", "{body}");
+        assert_eq!(body["keyKept"], true, "{body}");
+        assert_eq!(body["nameRemoved"], false, "{body}");
         assert!(names.contains(&"lyra".to_string()), "{names:?}");
         assert!(keys.join(".harness/claude_code/lyra/identity.key").exists());
     }

@@ -73,6 +73,11 @@ use super::{
 };
 use crate::errors::TakenReason;
 
+/// A test hook run by `deregister_with` after it decided and before it
+/// removes the agent.
+#[cfg(test)]
+pub(super) type DeregHook = Box<dyn FnOnce()>;
+
 /// A test hook run where `register_key` commits.
 #[cfg(test)]
 pub(super) type BindHook = Box<dyn FnOnce(&State)>;
@@ -80,8 +85,33 @@ pub(super) type BindHook = Box<dyn FnOnce(&State)>;
 // Test seam: where `register_key` is about to commit its binding.
 #[cfg(test)]
 thread_local! {
+    pub(super) static DEREG_HOOK: std::cell::RefCell<Option<DeregHook>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static BIND_HOOK: std::cell::RefCell<Option<BindHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// What a removal checks under the lock before it changes anything.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RemoveGuard {
+    /// The key the caller's decision was made for (`Some(None)`: keyless).
+    /// The removal fails [`RemoveFail::Changed`] when the registration's key
+    /// is another by then.
+    pub key: Option<Option<crate::signed::PublicKey>>,
+    /// The proof counter to spend: it must be above the registration's, and
+    /// is committed only once the removal is certain to go ahead.
+    pub counter: Option<u64>,
+}
+
+/// Why a removal did not happen (other than the registration being gone).
+#[derive(Debug)]
+pub(super) enum RemoveFail {
+    /// The key registry could not release the binding.
+    Io(std::io::Error),
+    /// The registration's key changed since the caller decided.
+    Changed,
+    /// The counter is not above the registration's (carries its counter).
+    Stale(u64),
 }
 
 /// What a removal hands back: the agent, how many messages it discarded and
@@ -1453,9 +1483,16 @@ impl State {
         until_ms: u64,
         before_reuse: impl FnOnce(),
     ) -> Option<Removed> {
-        self.remove_agent_as(key, gen, until_ms, NameFate::Hold, before_reuse)
-            .ok()
-            .flatten()
+        self.remove_agent_as(
+            key,
+            gen,
+            until_ms,
+            NameFate::Hold,
+            RemoveGuard::default(),
+            before_reuse,
+        )
+        .ok()
+        .flatten()
     }
 
     /// [`remove_agent`](Self::remove_agent) with the fate of the name chosen.
@@ -1479,15 +1516,28 @@ impl State {
         gen: Option<u64>,
         until_ms: u64,
         fate: NameFate,
+        guard: RemoveGuard,
         before_reuse: impl FnOnce(),
-    ) -> std::io::Result<Option<Removed>> {
+    ) -> Result<Option<Removed>, RemoveFail> {
         let mut holds = self.holds.lock();
         if gen.is_some_and(|g| self.roster.get(key).is_none_or(|a| a.gen != g)) {
             return Ok(None);
         }
-        if fate != NameFate::Hold && self.roster.get(key).is_some() {
-            if let Some(ring) = &self.keyring {
-                ring.release(key)?;
+        if let Some(current) = self.roster.get(key) {
+            // Check, then (after the release) commit, all under `holds`: a
+            // failure below never touches the agent.
+            let st = current.inner.lock();
+            if guard.key.is_some_and(|expected| st.key != expected) {
+                return Err(RemoveFail::Changed);
+            }
+            if guard.counter.is_some_and(|c| c <= st.key_counter) {
+                return Err(RemoveFail::Stale(st.key_counter));
+            }
+            drop(st);
+            if fate != NameFate::Hold {
+                if let Some(ring) = &self.keyring {
+                    ring.release(key).map_err(RemoveFail::Io)?;
+                }
             }
         }
         let Some(agent) = self.roster.remove(key) else {
@@ -1503,6 +1553,9 @@ impl State {
             agent.indexed.store(false, Relaxed);
             self.readers.remove(key);
             rooms = std::mem::take(&mut st.rooms);
+            if let Some(counter) = guard.counter {
+                st.key_counter = counter;
+            }
             self.sent_by_gone.fetch_add(st.sent, Relaxed);
             let held_key = st.key.zip(st.key_proof).map(|(bound, proof)| HeldKey {
                 key: bound,

@@ -122,7 +122,9 @@ use delivery::{history_page, history_rows};
 use log::{json_len, Msg};
 use ownership::{ownership, Ownership};
 use park::{ParkGuard, Signal};
-use state::{Agent, AgentMeta, Key, NameFate, Page, PullAck, Pulled, State};
+use state::{
+    Agent, AgentMeta, Key, NameFate, Page, PullAck, Pulled, RemoveFail, RemoveGuard, State,
+};
 
 type MailErr = crate::errors::MailboxError;
 
@@ -260,6 +262,10 @@ enum Startup {
     /// Consumed inside the open transaction; only its commit is pending.
     CommitOuter,
 }
+
+/// How many times a deregistration re-makes its keyless-or-proven decision
+/// because the registration's key changed under it, before giving up.
+const MAX_DEREGISTER_DECISIONS: usize = 8;
 
 impl Bus {
     /// An empty mailbox with the default [`Retention`], restored from the
@@ -1413,80 +1419,89 @@ impl Bus {
     ) -> Result<DiscardOutcome, MailErr> {
         let state = self.open()?;
         let key = name.folded();
-        let agent = state
-            .roster
-            .get(&key)
-            .ok_or_else(|| state.unregistered(name.as_str()))?;
-        let bound = {
-            let st = agent.inner.lock();
-            st.key.map(|k| (k, st.key_counter))
-        };
-        let mut fate = NameFate::Hold;
-        let mut previous_counter = None;
-        match ownership(name, bound, proof, deregister_payload)? {
-            Ownership::Keyless => {}
-            Ownership::Unproven => {
-                return Err(MailErr::ProofRequired {
-                    agent: agent.name.to_string(),
-                })
-            }
-            Ownership::Proven(counter) => {
-                let mut st = agent.inner.lock();
-                if counter <= st.key_counter {
-                    return Err(MailErr::StaleCounter {
-                        room: String::new(),
-                        last: st.key_counter,
-                    });
+        // The decision (keyless, or proven by the bound key) is re-made when
+        // the registration's key changed before the removal could commit it:
+        // the removal checks it under `holds`.
+        for _ in 0..MAX_DEREGISTER_DECISIONS {
+            let agent = state
+                .roster
+                .get(&key)
+                .ok_or_else(|| state.unregistered(name.as_str()))?;
+            let (bound_key, bound) = {
+                let st = agent.inner.lock();
+                (st.key, st.key.map(|k| (k, st.key_counter)))
+            };
+            let (fate, guard) = match ownership(name, bound, proof, deregister_payload)? {
+                Ownership::Keyless => (
+                    NameFate::Hold,
+                    RemoveGuard {
+                        key: Some(None),
+                        counter: None,
+                    },
+                ),
+                Ownership::Unproven => {
+                    return Err(MailErr::ProofRequired {
+                        agent: agent.name.to_string(),
+                    })
                 }
-                previous_counter = Some((st.key_counter, counter));
-                st.key_counter = counter;
                 // A signed deregister is the one thing that frees a bound
-                // name: the removal releases the key under the same lock.
-                fate = NameFate::HoldReleased;
+                // name: the removal releases the key under the same lock and
+                // spends the counter there, only once the release succeeded.
+                Ownership::Proven(counter) => (
+                    NameFate::HoldReleased,
+                    RemoveGuard {
+                        key: Some(bound_key),
+                        counter: Some(counter),
+                    },
+                ),
+            };
+            let until_ms = self.now_ms() + self.retention().name_hold.as_millis() as u64;
+            #[cfg(test)]
+            if let Some(hook) = state::DEREG_HOOK.with(|h| h.borrow_mut().take()) {
+                hook();
             }
-        }
-        let until_ms = self.now_ms() + self.retention().name_hold.as_millis() as u64;
-        // Only the registration that was checked: one that replaced it since
-        // has not been proven.
-        let removed = state.remove_agent_as(&key, Some(agent.gen), until_ms, fate, || {
-            self.journal_forget_to(&key)
-        });
-        let removed = match removed {
-            Ok(removed) => removed,
-            Err(e) => {
-                // The registry could not release the binding: nothing
-                // changed, so the proof's counter is not spent and the same
-                // signed request can be repeated.
-                if let Some((before, spent)) = previous_counter {
-                    let mut st = agent.inner.lock();
-                    if st.key_counter == spent {
-                        st.key_counter = before;
-                    }
-                }
-                tracing::error!(error = %e, "the key registry cannot release the binding; the deregistration is refused");
-                return Err(MailErr::StorageUnavailable {
-                    fault: StoreFault::Write,
+            // Only the registration that was checked: one that replaced it
+            // since has not been proven.
+            let removed =
+                state.remove_agent_as(&key, Some(agent.gen), until_ms, fate, guard, || {
+                    self.journal_forget_to(&key)
                 });
-            }
-        };
-        match removed {
-            Some((agent, discarded, room_keys)) => {
-                let agent_name = agent.name.to_string();
-                self.store_removal(&key, &room_keys);
-                self.telemetry.record_event(
-                    "agent_deregistered",
-                    Some(&agent_name),
-                    None,
-                    None,
-                    self.now_ms(),
-                );
-                Ok(DiscardOutcome {
-                    agent: agent_name,
-                    discarded,
-                })
-            }
-            None => Err(state.unregistered(name.as_str())),
+            return match removed {
+                Ok(Some((agent, discarded, room_keys))) => {
+                    let agent_name = agent.name.to_string();
+                    self.store_removal(&key, &room_keys);
+                    self.telemetry.record_event(
+                        "agent_deregistered",
+                        Some(&agent_name),
+                        None,
+                        None,
+                        self.now_ms(),
+                    );
+                    Ok(DiscardOutcome {
+                        agent: agent_name,
+                        discarded,
+                    })
+                }
+                Ok(None) => Err(state.unregistered(name.as_str())),
+                Err(RemoveFail::Changed) => continue,
+                Err(RemoveFail::Stale(last)) => Err(MailErr::StaleCounter {
+                    room: String::new(),
+                    last,
+                }),
+                Err(RemoveFail::Io(e)) => {
+                    // The registry could not release the binding: nothing
+                    // changed (the counter included), so the same signed
+                    // request can be repeated.
+                    tracing::error!(error = %e, "the key registry cannot release the binding; the deregistration is refused");
+                    Err(MailErr::StorageUnavailable {
+                        fault: StoreFault::Write,
+                    })
+                }
+            };
         }
+        Err(MailErr::KeyConflict {
+            agent: name.to_string(),
+        })
     }
 
     /// Bring the store and the journal up to date after the agent `key` left

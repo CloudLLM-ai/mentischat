@@ -672,11 +672,16 @@ impl Bus {
         // lock registration takes; a failed release leaves everything as it
         // was, so the operator can retry.
         let (agent, discarded, room_keys) = state
-            .remove_agent_as(&key, Some(agent.gen), until_ms, fate, || {
-                self.journal_forget_to(&key)
-            })
+            .remove_agent_as(
+                &key,
+                Some(agent.gen),
+                until_ms,
+                fate,
+                super::state::RemoveGuard::default(),
+                || self.journal_forget_to(&key),
+            )
             .map_err(|e| {
-                tracing::warn!(error = %e, "the key registry could not release the name");
+                tracing::warn!(error = ?e, "the key registry could not release the name");
                 MailErr::StorageUnavailable {
                     fault: super::StoreFault::Write,
                 }
@@ -905,7 +910,14 @@ mod tests {
         crate::bus::state::BIND_HOOK.with(|h| {
             *h.borrow_mut() = Some(Box::new(|state| {
                 state
-                    .remove_agent_as("orion", None, 0, crate::bus::state::NameFate::Free, || {})
+                    .remove_agent_as(
+                        "orion",
+                        None,
+                        0,
+                        crate::bus::state::NameFate::Free,
+                        crate::bus::state::RemoveGuard::default(),
+                        || {},
+                    )
                     .expect("delete")
                     .expect("was registered");
             }));
@@ -1008,5 +1020,131 @@ mod tests {
         let page = reopened.check_inbox(&orion, 0).await.expect("pull");
         let bodies: Vec<_> = page.messages.iter().map(|m| m.body.as_str()).collect();
         assert_eq!(bodies, ["fresh"], "the new registration's mail survived");
+    }
+
+    fn dereg_proof(keys: &Keypair, counter: u64) -> crate::bus::KeyProof {
+        crate::bus::KeyProof {
+            counter,
+            signature: keys.sign(&crate::signed::deregister_payload("Orion", counter)),
+        }
+    }
+
+    fn set_fault(bus: &Bus, on: bool) {
+        bus.state
+            .keyring
+            .as_ref()
+            .expect("registry")
+            .inject_fault(on);
+    }
+
+    /// A key binding that lands after a keyless deregistration was decided
+    /// but before the removal (same registration) is not left reserved with
+    /// the agent gone: the decision is made again under the lock, finds a
+    /// bound name and asks for the proof. The agent stays, and the reopened
+    /// registry agrees.
+    #[tokio::test]
+    async fn test_a_bind_between_the_decision_and_the_removal_is_not_orphaned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = keyed_bus(dir.path());
+        let orion = AgentName::parse("Orion").expect("name");
+        bus.register(&orion).await.expect("register");
+        let keys = Keypair::from_seed([9; 32]);
+        let key = keys.public();
+        let sig = keys.sign(&register_key_payload("Orion", &key));
+        let (b, o) = (bus.clone(), orion.clone());
+        let handle = tokio::runtime::Handle::current();
+        crate::bus::state::DEREG_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || handle.block_on(b.register_key(&o, key, &sig)))
+                    .join()
+                    .expect("bind thread")
+                    .expect("bound");
+            }));
+        });
+        let outcome = bus.deregister_with(&orion, None).await;
+        let live = bus.whois(&orion).await;
+        let removed = outcome.is_ok();
+        assert_eq!(live.is_err(), removed, "the roster follows the outcome");
+        if let Err(e) = outcome {
+            assert_eq!(e.code(), "proof_required", "{e:?}");
+            assert!(live.expect("still registered").public_key.is_some());
+        }
+        drop(bus);
+        let reopened = keyed_bus(dir.path());
+        let reserved = matches!(
+            reopened.register(&orion).await,
+            Err(crate::errors::MailboxError::NameTaken { .. })
+        );
+        assert_eq!(
+            reserved, !removed,
+            "the registry reserves the name exactly when the agent is still bound"
+        );
+    }
+
+    /// Two overlapping signed deregistrations that both fail on the registry
+    /// leave the proof counter where it was: a failure never touches it.
+    #[tokio::test]
+    async fn test_overlapping_failed_deregisters_leave_the_counter_alone() {
+        use std::sync::Barrier;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = keyed_bus(dir.path());
+        let orion = AgentName::parse("Orion").expect("name");
+        bus.register(&orion).await.expect("register");
+        let keys = Keypair::from_seed([9; 32]);
+        let key = keys.public();
+        bus.register_key(
+            &orion,
+            key,
+            &keys.sign(&register_key_payload("Orion", &key)),
+        )
+        .await
+        .expect("bind");
+        set_fault(&bus, true);
+        let (reached, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let handle = tokio::runtime::Handle::current();
+        let (b, o, pb) = (bus.clone(), orion.clone(), dereg_proof(&keys, 10));
+        let (hook_reached, hook_release) = (reached.clone(), release.clone());
+        let second = Arc::new(parking_lot::Mutex::new(None));
+        let stored = second.clone();
+        crate::bus::state::DEREG_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // The second request decides inside the first one's window
+                // and finishes (failing) after the first has failed.
+                *stored.lock() = Some(std::thread::spawn(move || {
+                    crate::bus::state::DEREG_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            hook_reached.wait();
+                            hook_release.wait();
+                        }));
+                    });
+                    handle.block_on(b.deregister_with(&o, Some(pb)))
+                }));
+                reached.wait();
+            }));
+        });
+        let first = bus
+            .deregister_with(&orion, Some(dereg_proof(&keys, 5)))
+            .await;
+        assert_eq!(first.unwrap_err().code(), "storage_unavailable");
+        release.wait();
+        let second = second
+            .lock()
+            .take()
+            .expect("started")
+            .join()
+            .expect("thread");
+        assert_eq!(second.unwrap_err().code(), "storage_unavailable");
+        set_fault(&bus, false);
+        let reclaim = Registration {
+            reclaim: true,
+            proof: Some(crate::bus::KeyProof {
+                counter: 1,
+                signature: keys.sign(&reclaim_payload("Orion", 1)),
+            }),
+            ..Registration::default()
+        };
+        bus.register_with(&orion, reclaim)
+            .await
+            .expect("counter 1 is still above the untouched counter");
     }
 }

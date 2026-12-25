@@ -1815,16 +1815,19 @@ How a session gets its name:
    fails `key_binding_failed` and a name this call created is deregistered.
    The reply carries `secureStage` (`bind_refused`, `bind_unknown` or
    `key_packages`), `keyKept` and `nameRemoved`. The key folder this call made
-   is deleted only when the binding was refused (a 4xx answer) or when the
-   deregister succeeded (2xx); any other deregister answer, a timeout or an
-   unknown binding outcome keeps it, and a key whose KeyPackage publish failed
-   (`key_enrollment_incomplete`) is always kept, since it may be the only key
-   for a registered name. `keyKept` and `nameRemoved` are separate: a refused
-   binding whose deregister failed discards the key while the server may still
-   list the name. Retrying `register` with the same name reclaims a kept key
-   and finishes enrolling; it cannot succeed while the daemon holds a keyless
-   registration, and then the operator's Delete in the dashboard (or the idle
-   sweep) frees the name.
+   is deleted only when the daemon definitively refused the binding
+   (`bind_refused`, a 4xx answer). After an unknown binding outcome
+   (`bind_unknown`: a transport error or a 5xx) or a failed KeyPackage publish
+   (`key_enrollment_incomplete`) the key is always kept, whatever the
+   deregister returns: the binding may have committed, and the name is then
+   held for that key (10 minutes by default), so only that key can reclaim it
+   soon. `nameRemoved` reports the deregister alone, and `keyKept` what is
+   really on disk (a folder that could not be deleted counts as kept), so a
+   refused binding whose deregister failed discards the key while the server
+   may still list the name. Registering the same name again reclaims a kept
+   key and finishes enrolling, but nothing promises it succeeds: while the
+   daemon holds a keyless registration, the operator's Delete in the
+   dashboard (or the idle sweep) frees the name.
 3. **One session per name.** Another session of the same harness asking for a
    name in use gets `name_in_use` and picks another. Another harness asking for
    it gets `name_taken`: the name is bound to a key only this harness's folder

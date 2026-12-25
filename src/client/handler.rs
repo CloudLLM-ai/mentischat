@@ -519,12 +519,14 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
 
 /// What to do after `register` succeeded but enrollment did not finish.
 ///
-/// Key material is only deleted when it is certainly useless: the daemon
-/// refused the binding (nothing was bound), or this call created the name and
-/// the server confirmed taking it back. When the key may be bound (a failed
-/// KeyPackage publish, an unknown binding outcome, a failed rollback) the key
-/// and the name stay, so the next `register` for the name reclaims it with
-/// the kept key and completes enrollment.
+/// The fresh key folder is deleted only when the daemon definitively refused
+/// the binding (`bind_refused`, a 4xx): then nothing is bound to the key. After
+/// any other outcome (`bind_unknown`, `key_packages`) the key is always kept,
+/// whatever the deregister returns: the binding may have committed, and the
+/// name is then held for that key (the daemon's name hold), so only that key
+/// can reclaim it soon. `nameRemoved` reports the deregister outcome only (a
+/// 2xx); `keyKept` reports what is really on disk, so a folder that could not
+/// be deleted is reported as kept.
 async fn unbound_outcome(
     mut client: Client,
     unbound: Value,
@@ -532,17 +534,24 @@ async fn unbound_outcome(
     folder: &std::path::Path,
 ) -> (Option<Session>, Value) {
     let stage = unbound["secureStage"].as_str().unwrap_or("bind_unknown");
-    // Only a 2xx deregister counts as the name gone: any error, timeout or
-    // ambiguous reply leaves the name possibly registered to this key.
     let name_removed =
         stage != "key_packages" && unbound["created"] == true && client.deregister().await.is_ok();
-    let discard = fresh && stage != "key_packages" && (stage == "bind_refused" || name_removed);
     drop(client);
-    if discard {
-        let _ = std::fs::remove_dir_all(folder);
-    }
+    let key_kept = if fresh && stage == "bind_refused" {
+        match std::fs::remove_dir_all(folder) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not delete the key folder of a refused binding");
+                // A partial deletion may have taken the key and left the
+                // folder: only the key file itself says what is kept.
+                folder.join("identity.key").exists()
+            }
+        }
+    } else {
+        true
+    };
     let left = Left {
-        key_kept: !discard,
+        key_kept,
         name_removed,
     };
     (None, unbound_failure(&unbound, stage, left))
@@ -585,13 +594,20 @@ fn unbound_failure(body: &Value, stage: &str, left: Left) -> Value {
     } else {
         format!("{name} could not be bound to this session's key ({why})")
     };
-    let next = match (left.key_kept, left.name_removed) {
-        (_, true) => "the name was taken back off the roster; try again".to_string(),
-        (true, false) => format!(
-            "the key is kept and the server may still list {name}: call register with {name} again to reclaim it and finish enrolling; if that keeps failing, ask the operator to Delete {name} in the dashboard, or wait for the idle sweep"
+    let next = match (left.key_kept, left.name_removed, stage) {
+        (true, true, "bind_refused") => "the server refused the binding and the name was taken back, but the key folder could not be deleted, so the key is kept; try again".to_string(),
+        (true, true, _) => format!(
+            "the name was taken back, but {name} may stay held for this session's key for up to the daemon's name hold (10 minutes by default); the key is kept, and a register of {name} again reclaims it from this session, while another key cannot take it meanwhile"
         ),
-        (false, false) => format!(
-            "this session's key was discarded because the server refused to bind it, but the server may still list {name} with no key: pick another name, or ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
+        (true, false, "bind_refused") => format!(
+            "the server refused the binding but the key folder could not be deleted, so the key is kept, and the server may still list {name}: ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
+        ),
+        (true, false, _) => format!(
+            "the key is kept and the server may still list {name}: call register with {name} again to try to reclaim it and finish enrolling; if that keeps failing, ask the operator to Delete {name} in the dashboard, or wait for the idle sweep"
+        ),
+        (false, true, _) => "the server refused the key and the name was taken back".to_string(),
+        (false, false, _) => format!(
+            "the server refused to bind this session's key and it was discarded, but the server may still list {name} with no key: pick another name, or ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
         ),
     };
     tool_result(

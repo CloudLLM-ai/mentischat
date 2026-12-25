@@ -207,8 +207,22 @@ mod failed_bind {
             .map_or("/", |p| p.as_str())
             .to_string();
         if cut.refuses(parts.method.as_str(), &path) {
+            if matches!(cut, Cut::BindingRefusedReadOnly) {
+                // The key folder stops accepting changes, so the
+                // client's cleanup cannot delete what it made.
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(dir) = READ_ONLY_DIR.lock().unwrap().as_ref() {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+            let refused = matches!(cut, Cut::BindingRefused | Cut::BindingRefusedReadOnly);
+            let status = if refused {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             return Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .status(status)
                 .body(Body::from(json!({"error": "unavailable"}).to_string()))
                 .unwrap();
         }
@@ -252,6 +266,11 @@ mod failed_bind {
     enum Cut {
         /// The key binding (`PUT /agents/N/key`).
         Binding,
+        /// The key binding, refused with a 4xx: definitely not bound.
+        BindingRefused,
+        /// As `BindingRefused`, and the key folder itself becomes read-only
+        /// so the client cannot delete the folder it made.
+        BindingRefusedReadOnly,
         /// The KeyPackage publish only; the binding goes through.
         KeyPackages,
         /// The binding and the name's removal.
@@ -264,6 +283,10 @@ mod failed_bind {
         #[cfg(feature = "test-faults")]
         BindingLostThenRegistryFault,
     }
+
+    /// The directory made read-only by `Cut::BindingRefusedReadOnly`.
+    static READ_ONLY_DIR: std::sync::Mutex<Option<std::path::PathBuf>> =
+        std::sync::Mutex::new(None);
 
     /// The bus whose key registry breaks when the removal arrives.
     #[cfg(feature = "test-faults")]
@@ -285,7 +308,7 @@ mod failed_bind {
             let packages = method == "PUT" && path.contains("/keypackages");
             let remove = method == "DELETE" && path.starts_with("/agents/");
             match self {
-                Cut::Binding => binding,
+                Cut::Binding | Cut::BindingRefused | Cut::BindingRefusedReadOnly => binding,
                 Cut::KeyPackages => packages,
                 Cut::BindingAndDeregister => binding || remove,
                 Cut::KeyPackagesAndDeregister => packages || remove,
@@ -323,7 +346,7 @@ mod failed_bind {
         let cut = serve(
             Router::new()
                 .fallback(forward)
-                .with_state((real, Cut::Binding)),
+                .with_state((real, Cut::BindingRefused)),
         )
         .await;
 
@@ -374,6 +397,52 @@ mod failed_bind {
             "no keyless Orion on the server: {roster}"
         );
         assert!(!keys.join(".harness/claude_code/orion").exists());
+    }
+
+    /// The server answers a 5xx to the binding (the outcome is unknown) and
+    /// then takes the name back with a successful deregister: the key still
+    /// stays, because the binding may have committed and then only this key
+    /// can reclaim the held name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_an_unknown_bind_outcome_keeps_the_key_even_after_a_good_deregister() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let (reply, names) = register_cut(&bus, &keys, Cut::Binding, "Sirius").await;
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "bind_unknown", "{body}");
+        assert_eq!(body["nameRemoved"], true, "{body}");
+        assert_eq!(body["keyKept"], true, "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("hold") && !message.contains("nothing was kept"),
+            "{message}"
+        );
+        assert!(!names.contains(&"sirius".to_string()), "{names:?}");
+        assert!(keys
+            .join(".harness/claude_code/sirius/identity.key")
+            .exists());
+    }
+
+    /// A refused binding whose key folder cannot be deleted reports the key
+    /// as kept: the reply never claims a deletion that did not happen.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_keykept_reflects_a_failed_folder_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let parent = keys.join(".harness/claude_code/rigel");
+        *READ_ONLY_DIR.lock().unwrap() = Some(parent.clone());
+        let (reply, _) = register_cut(&bus, &keys, Cut::BindingRefusedReadOnly, "Rigel").await;
+        *READ_ONLY_DIR.lock().unwrap() = None;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "bind_refused", "{body}");
+        let exists = parent.join("identity.key").exists();
+        assert_eq!(body["keyKept"], exists, "{body}");
+        assert!(exists, "the read-only parent kept the folder");
     }
 
     /// Registers `name` through a proxy whose server is cut as `cut`;

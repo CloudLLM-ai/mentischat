@@ -122,7 +122,7 @@ use delivery::{history_page, history_rows};
 use log::{json_len, Msg};
 use ownership::{ownership, Ownership};
 use park::{ParkGuard, Signal};
-use state::{Agent, AgentMeta, Key, Page, PullAck, Pulled, State};
+use state::{Agent, AgentMeta, Key, NameFate, Page, PullAck, Pulled, State};
 
 type MailErr = crate::errors::MailboxError;
 
@@ -1372,8 +1372,9 @@ impl Bus {
 
     /// Make every write to the key registry fail (`true`) or succeed again
     /// (`false`), to test how callers handle a registry that cannot be
-    /// written. Does nothing without a key registry. Not part of the
-    /// supported API.
+    /// written. Does nothing without a key registry. Only built with the
+    /// non-default `test-faults` feature, which only the test suite enables.
+    #[cfg(feature = "test-faults")]
     #[doc(hidden)]
     pub fn inject_key_registry_fault(&self, on: bool) {
         if let Some(ring) = &self.state.keyring {
@@ -1420,6 +1421,8 @@ impl Bus {
             let st = agent.inner.lock();
             st.key.map(|k| (k, st.key_counter))
         };
+        let mut fate = NameFate::Hold;
+        let mut previous_counter = None;
         match ownership(name, bound, proof, deregister_payload)? {
             Ownership::Keyless => {}
             Ownership::Unproven => {
@@ -1435,18 +1438,38 @@ impl Bus {
                         last: st.key_counter,
                     });
                 }
+                previous_counter = Some((st.key_counter, counter));
                 st.key_counter = counter;
-                drop(st);
-                // A signed deregister is the one thing that frees a bound name.
-                if let Some(ring) = &state.keyring {
-                    persist(ring.release(&key));
-                }
+                // A signed deregister is the one thing that frees a bound
+                // name: the removal releases the key under the same lock.
+                fate = NameFate::HoldReleased;
             }
         }
         let until_ms = self.now_ms() + self.retention().name_hold.as_millis() as u64;
         // Only the registration that was checked: one that replaced it since
         // has not been proven.
-        match state.remove_agent(&key, Some(agent.gen), until_ms) {
+        let removed = state.remove_agent_as(&key, Some(agent.gen), until_ms, fate, || {
+            self.journal_forget_to(&key)
+        });
+        let removed = match removed {
+            Ok(removed) => removed,
+            Err(e) => {
+                // The registry could not release the binding: nothing
+                // changed, so the proof's counter is not spent and the same
+                // signed request can be repeated.
+                if let Some((before, spent)) = previous_counter {
+                    let mut st = agent.inner.lock();
+                    if st.key_counter == spent {
+                        st.key_counter = before;
+                    }
+                }
+                tracing::error!(error = %e, "the key registry cannot release the binding; the deregistration is refused");
+                return Err(MailErr::StorageUnavailable {
+                    fault: StoreFault::Write,
+                });
+            }
+        };
+        match removed {
             Some((agent, discarded, room_keys)) => {
                 let agent_name = agent.name.to_string();
                 self.store_removal(&key, &room_keys);
@@ -1468,8 +1491,10 @@ impl Bus {
 
     /// Bring the store and the journal up to date after the agent `key` left
     /// the roster and the rooms in `room_keys`.
+    ///
+    /// The journal's cleanup for the old registration is not here: it runs
+    /// inside the removal, before the name can be registered again.
     fn store_removal(&self, key: &str, room_keys: &[String]) {
-        self.journal_forget_to(key);
         self.persist_agent_by_key(key);
         for room in room_keys {
             self.persist_room_by_key(room);
@@ -2551,7 +2576,9 @@ impl Bus {
             ..SweepOutcome::default()
         };
         for key in stale {
-            if let Some((agent, discarded, room_keys)) = state.remove_agent(&key, None, until_ms) {
+            if let Some((agent, discarded, room_keys)) =
+                state.remove_agent(&key, None, until_ms, || self.journal_forget_to(&key))
+            {
                 out.discarded += discarded;
                 out.dropped_agents.push(agent.name.to_string());
                 self.store_removal(&key, &room_keys);

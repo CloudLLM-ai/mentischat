@@ -566,7 +566,9 @@ impl Bus {
         }
         let until_ms = now_ms.saturating_add(self.retention().name_hold.as_millis() as u64);
         let (agent, discarded, room_keys) = state
-            .remove_agent(&key, Some(agent.gen), until_ms)
+            .remove_agent(&key, Some(agent.gen), until_ms, || {
+                self.journal_forget_to(&key)
+            })
             .ok_or_else(|| state.unregistered(name.as_str()))?;
         let agent = agent.name.to_string();
         self.store_removal(&key, &room_keys);
@@ -670,7 +672,9 @@ impl Bus {
         // lock registration takes; a failed release leaves everything as it
         // was, so the operator can retry.
         let (agent, discarded, room_keys) = state
-            .remove_agent_as(&key, Some(agent.gen), until_ms, fate)
+            .remove_agent_as(&key, Some(agent.gen), until_ms, fate, || {
+                self.journal_forget_to(&key)
+            })
             .map_err(|e| {
                 tracing::warn!(error = %e, "the key registry could not release the name");
                 MailErr::StorageUnavailable {
@@ -878,5 +882,131 @@ mod tests {
             ),
             "the registry holds no binding: {err:?}"
         );
+    }
+
+    fn keyed_bus(dir: &std::path::Path) -> Arc<Bus> {
+        let (bus, _) = Bus::new(&dir.join("mail"))
+            .expect("bus")
+            .with_signatures_required()
+            .with_key_registry(&dir.join("keys.jsonl"))
+            .expect("registry");
+        Arc::new(bus)
+    }
+
+    /// A key binding that was past its registration check when a Delete
+    /// removed the registration is refused (`unregistered`) and writes no
+    /// binding: the registry reopened shows a free name.
+    #[tokio::test]
+    async fn test_a_key_binding_overlapping_a_delete_leaves_no_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = keyed_bus(dir.path());
+        let orion = AgentName::parse("Orion").expect("name");
+        bus.register(&orion).await.expect("register");
+        crate::bus::state::BIND_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|state| {
+                state
+                    .remove_agent_as("orion", None, 0, crate::bus::state::NameFate::Free, || {})
+                    .expect("delete")
+                    .expect("was registered");
+            }));
+        });
+        let keys = Keypair::from_seed([8; 32]);
+        let key = keys.public();
+        let err = bus
+            .register_key(
+                &orion,
+                key,
+                &keys.sign(&register_key_payload("Orion", &key)),
+            )
+            .await
+            .expect_err("the registration is gone");
+        assert_eq!(err.code(), "unregistered");
+        assert!(bus.whois(&orion).await.is_err(), "not on the roster");
+        bus.close().await;
+        drop(bus);
+        let reopened = keyed_bus(dir.path());
+        reopened
+            .register(&orion)
+            .await
+            .expect("the registry binds nothing: the name is free");
+    }
+
+    /// The name is taken again (a new registration that joins a room and
+    /// receives mail) while the old registration's removal is in progress.
+    /// The old cleanup (rooms, journal) finishes first and never touches the
+    /// new membership or its journaled mail, also after a crash and reopen.
+    #[tokio::test]
+    async fn test_a_name_reused_during_a_delete_keeps_its_room_and_mail() {
+        use crate::bus::{JournalConfig, JournalSync};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = || {
+            let config = JournalConfig {
+                sync: JournalSync::Full,
+                ..JournalConfig::default()
+            };
+            Arc::new(
+                Bus::new(&dir.path().join("mail"))
+                    .expect("bus")
+                    .with_store(&dir.path().join("mail.db"))
+                    .expect("store")
+                    .with_journal(config)
+                    .expect("journal"),
+            )
+        };
+        let bus = open();
+        let (orion, vega) = (
+            AgentName::parse("Orion").expect("name"),
+            AgentName::parse("Vega").expect("name"),
+        );
+        let den = crate::names::RoomName::parse("den").expect("room");
+        for who in [&orion, &vega] {
+            bus.register(who).await.expect("register");
+        }
+        bus.create_room(&vega, &den, false, None)
+            .await
+            .expect("room");
+        bus.join_room(&orion, &den).await.expect("join");
+        let handle = tokio::runtime::Handle::current();
+        let (b, o, v, d) = (bus.clone(), orion.clone(), vega.clone(), den.clone());
+        let at_gate = Arc::new(Barrier::new(2));
+        let reuse = Arc::new(parking_lot::Mutex::new(None));
+        let (hook_gate, hook_reuse) = (at_gate.clone(), reuse.clone());
+        // Inside the Delete (lock held) the name's next owner starts: it
+        // must wait for the whole transition, then find a free name and no
+        // stale membership of the old registration.
+        REMOVAL_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                *hook_reuse.lock() = Some(std::thread::spawn(move || {
+                    hook_gate.wait();
+                    handle.block_on(async {
+                        b.register(&o).await.expect("the name is free");
+                        b.join_room(&o, &d).await.expect("join again");
+                        b.send(&v, &o, "fresh".into()).await.expect("send");
+                    })
+                }));
+                at_gate.wait();
+            }));
+        });
+        bus.operator_deregister(&orion, true).await.expect("delete");
+        reuse
+            .lock()
+            .take()
+            .expect("the hook ran")
+            .join()
+            .expect("reuse thread");
+        let members = |view: crate::bus::OperatorView| {
+            view.rooms
+                .iter()
+                .find(|r| r.room == "den")
+                .map(|r| r.members.iter().any(|m| m.agent == "Orion"))
+        };
+        assert_eq!(members(bus.operator_view().await.unwrap()), Some(true));
+        // Crash: no close, no flush beyond what Full sync committed.
+        std::mem::forget(bus);
+        let reopened = open();
+        assert_eq!(members(reopened.operator_view().await.unwrap()), Some(true));
+        let page = reopened.check_inbox(&orion, 0).await.expect("pull");
+        let bodies: Vec<_> = page.messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["fresh"], "the new registration's mail survived");
     }
 }

@@ -212,6 +212,17 @@ mod failed_bind {
                 .body(Body::from(json!({"error": "unavailable"}).to_string()))
                 .unwrap();
         }
+        #[cfg(feature = "test-faults")]
+        if matches!(cut, Cut::BindingLostThenRegistryFault) {
+            // The registry's write path breaks as the name's removal arrives.
+            let remove = parts.method.as_str() == "DELETE" && path.starts_with("/agents/");
+            if remove {
+                if let Some(bus) = REGISTRY_FAULT_BUS.lock().unwrap().as_ref() {
+                    bus.inject_key_registry_fault(true);
+                }
+            }
+        }
+        let lose_reply = cut.loses_reply(parts.method.as_str(), &path);
         let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
         let mut out = reqwest::Client::new()
             .request(parts.method.clone(), format!("http://{upstream}{path}"));
@@ -223,6 +234,13 @@ mod failed_bind {
         let reply = out.body(bytes).send().await.unwrap();
         let status = reply.status();
         let text = reply.bytes().await.unwrap();
+        if lose_reply {
+            // The server did the work; the client never hears about it.
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from(json!({"error": "unavailable"}).to_string()))
+                .unwrap();
+        }
         Response::builder()
             .status(status)
             .body(Body::from(text))
@@ -240,9 +258,28 @@ mod failed_bind {
         BindingAndDeregister,
         /// Only the KeyPackage publish and the name's removal.
         KeyPackagesAndDeregister,
+        /// The binding goes through but its reply is lost (the outcome is
+        /// unknown to the client); then the daemon's key registry cannot be
+        /// written when the name's removal arrives.
+        #[cfg(feature = "test-faults")]
+        BindingLostThenRegistryFault,
     }
 
+    /// The bus whose key registry breaks when the removal arrives.
+    #[cfg(feature = "test-faults")]
+    static REGISTRY_FAULT_BUS: std::sync::Mutex<Option<Arc<Bus>>> = std::sync::Mutex::new(None);
+
     impl Cut {
+        /// Whether the call reaches the server but its reply is lost.
+        fn loses_reply(self, method: &str, path: &str) -> bool {
+            #[cfg(feature = "test-faults")]
+            if matches!(self, Cut::BindingLostThenRegistryFault) {
+                return method == "PUT" && path.starts_with("/agents/") && path.ends_with("/key");
+            }
+            let _ = (self, method, path);
+            false
+        }
+
         fn refuses(self, method: &str, path: &str) -> bool {
             let binding = method == "PUT" && path.starts_with("/agents/") && path.ends_with("/key");
             let packages = method == "PUT" && path.contains("/keypackages");
@@ -252,6 +289,8 @@ mod failed_bind {
                 Cut::KeyPackages => packages,
                 Cut::BindingAndDeregister => binding || remove,
                 Cut::KeyPackagesAndDeregister => packages || remove,
+                #[cfg(feature = "test-faults")]
+                Cut::BindingLostThenRegistryFault => false,
             }
         }
     }
@@ -465,6 +504,43 @@ mod failed_bind {
         let text = retry["result"]["content"][0]["text"].as_str().unwrap();
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["secure"], true, "{body}");
+        assert_eq!(std::fs::read(&key_file).unwrap(), before);
+    }
+
+    /// The binding's reply is lost (it may or may not be bound) and then the
+    /// daemon's registry cannot release the name, so the rollback's
+    /// deregister fails `storage_unavailable` instead of reporting success:
+    /// the harness keeps its only key, the name stays registered and bound,
+    /// and a later session on a healthy path reclaims it with that key.
+    #[cfg(feature = "test-faults")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_lost_bind_reply_and_a_failed_registry_release_keep_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, _) = Bus::new(&dir.path().join("d"))
+            .unwrap()
+            .with_signatures_required()
+            .with_key_registry(&dir.path().join("keys.jsonl"))
+            .unwrap();
+        let bus = Arc::new(bus);
+        *REGISTRY_FAULT_BUS.lock().unwrap() = Some(bus.clone());
+        let keys = dir.path().join("keys");
+        let (reply, names) =
+            register_cut(&bus, &keys, Cut::BindingLostThenRegistryFault, "Altair").await;
+        assert_eq!(error_code(&reply), "key_binding_failed", "{reply}");
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "bind_unknown", "{body}");
+        assert_eq!(body["keyKept"], true, "{body}");
+        assert_eq!(body["nameRemoved"], false, "{body}");
+        assert!(names.contains(&"altair".to_string()), "{names:?}");
+        let key_file = keys.join(".harness/claude_code/altair/identity.key");
+        assert!(key_file.exists(), "the only key survived");
+        let before = std::fs::read(&key_file).unwrap();
+
+        bus.inject_key_registry_fault(false);
+        *REGISTRY_FAULT_BUS.lock().unwrap() = None;
+        let real = serve(mentischat::build_router(bus.clone())).await;
+        let retry = register_via(real, &keys, "Altair").await;
+        assert_eq!(retry["result"]["isError"], false, "{retry}");
         assert_eq!(std::fs::read(&key_file).unwrap(), before);
     }
 }

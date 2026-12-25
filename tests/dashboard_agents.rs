@@ -349,6 +349,7 @@ async fn test_deregister_and_delete_close_notify_sockets() {
 /// When the key registry cannot be written, Delete says so (503
 /// `storage_unavailable`, never `nameFreed: true`), the agent stays
 /// registered and bound, and the same call works once the registry does.
+#[cfg(feature = "test-faults")]
 #[tokio::test]
 async fn test_delete_reports_a_failed_key_release_and_can_be_retried() {
     let (_d, bus, app, cookie) = setup().await;

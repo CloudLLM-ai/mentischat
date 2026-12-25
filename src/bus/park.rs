@@ -439,7 +439,7 @@ mod tests {
     fn replace_orion(bus: &Bus) {
         let (_gone, _, _) = bus
             .state
-            .remove_agent("orion", None, 0)
+            .remove_agent("orion", None, 0, || {})
             .expect("was registered");
         let agent = crate::bus::state::Agent::new(
             "Orion".into(),

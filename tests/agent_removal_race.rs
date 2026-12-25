@@ -169,22 +169,3 @@ async fn test_delete_then_reclaim_and_reclaim_then_delete_both_agree() {
     assert!(bus.whois(&orion).await.is_err());
     assert!(bus.register(&orion).await.is_ok(), "the name is free");
 }
-
-/// A key registry that cannot be written fails Delete with
-/// `storage_unavailable`: the agent stays registered and bound, nothing is
-/// held, and the same Delete succeeds once the registry works again.
-#[tokio::test]
-async fn test_delete_fails_when_the_key_release_cannot_be_written_and_can_be_retried() {
-    let dir = tempfile::tempdir().unwrap();
-    let bus = open(dir.path());
-    let orion = common::name("Orion");
-    orion_bound(&bus, 6).await;
-    bus.inject_key_registry_fault(true);
-    let err = bus.operator_deregister(&orion, true).await.unwrap_err();
-    assert_eq!(err.code(), "storage_unavailable");
-    let still = bus.whois(&orion).await.expect("still registered");
-    assert!(still.public_key.is_some(), "still bound");
-    bus.inject_key_registry_fault(false);
-    bus.operator_deregister(&orion, true).await.expect("retry");
-    assert!(bus.register(&orion).await.is_ok(), "the name is free now");
-}

@@ -1133,8 +1133,21 @@ impl Bus {
         if found.inner.lock().key.is_some_and(|bound| bound != key) {
             return Err(conflict());
         }
-        // The registry decides first, atomically, and durably (outside the
-        // agent's lock: it fsyncs); then the binding applies in memory.
+        // The registry decides first, atomically, and durably, then the
+        // binding applies in memory: both under `holds`, the lock that
+        // register, reclaim and every removal take, with the registration
+        // checked again there. A Delete that removed this registration while
+        // the request was in flight then wins (`unregistered`), and no
+        // binding is written for a registration that is gone.
+        let folded = agent.folded();
+        #[cfg(test)]
+        if let Some(hook) = super::state::BIND_HOOK.with(|h| h.borrow_mut().take()) {
+            hook(state);
+        }
+        let holds = state.holds.lock();
+        if state.roster.get(&folded).is_none_or(|a| a.gen != found.gen) {
+            return Err(state.unregistered(agent.as_str()));
+        }
         if let Some(ring) = &state.keyring {
             match ring.bind(&found.name, key, *signature) {
                 Ok(true) => {}
@@ -1149,10 +1162,6 @@ impl Bus {
         }
         let binding = {
             let mut st = found.inner.lock();
-            // Equivalent mutant (sequential): line 818 already checks `bound != key`
-            // before keyring I/O and the keyring serializes concurrent binds, so
-            // this re-check only guards a concurrent first-bind TOCTOU window
-            // on an in-memory bus without a keyring.
             match st.key {
                 Some(bound) if bound != key => return Err(conflict()),
                 _ => {
@@ -1162,6 +1171,7 @@ impl Bus {
                 }
             }
         };
+        drop(holds);
         self.persist_agent_by_key(&agent.folded());
         Ok(binding)
     }

@@ -73,6 +73,17 @@ use super::{
 };
 use crate::errors::TakenReason;
 
+/// A test hook run where `register_key` commits.
+#[cfg(test)]
+pub(super) type BindHook = Box<dyn FnOnce(&State)>;
+
+// Test seam: where `register_key` is about to commit its binding.
+#[cfg(test)]
+thread_local! {
+    pub(super) static BIND_HOOK: std::cell::RefCell<Option<BindHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a removal hands back: the agent, how many messages it discarded and
 /// the folded names of the rooms it left.
 pub(super) type Removed = (Arc<Agent>, i64, Vec<String>);
@@ -92,6 +103,10 @@ pub(super) enum NameFate {
     Hold,
     /// Release the key binding and leave no hold: anyone may take the name.
     Free,
+    /// Release the key binding and hold the name (with the key and its
+    /// counter) for the agent that just proved the key by signing its own
+    /// deregistration: it may take the name back at once, nobody else can.
+    HoldReleased,
 }
 
 /// A released name and what its previous holder needs to resume it.
@@ -1436,8 +1451,9 @@ impl State {
         key: &str,
         gen: Option<u64>,
         until_ms: u64,
+        before_reuse: impl FnOnce(),
     ) -> Option<Removed> {
-        self.remove_agent_as(key, gen, until_ms, NameFate::Hold)
+        self.remove_agent_as(key, gen, until_ms, NameFate::Hold, before_reuse)
             .ok()
             .flatten()
     }
@@ -1451,18 +1467,25 @@ impl State {
     /// registry never disagree, and the generation check covers the whole
     /// thing. When the release fails nothing changes (the agent stays
     /// registered and the call can be retried) and the I/O error is returned.
+    ///
+    /// `before_reuse` runs once the agent is off the roster, still under the
+    /// lock, so what it cleans up for the old registration (the journal's
+    /// rows) is queued before any registration of the same name can exist.
+    /// The room memberships are removed under the lock too, matched by
+    /// registration rather than by name.
     pub(super) fn remove_agent_as(
         &self,
         key: &str,
         gen: Option<u64>,
         until_ms: u64,
         fate: NameFate,
+        before_reuse: impl FnOnce(),
     ) -> std::io::Result<Option<Removed>> {
         let mut holds = self.holds.lock();
         if gen.is_some_and(|g| self.roster.get(key).is_none_or(|a| a.gen != g)) {
             return Ok(None);
         }
-        if fate == NameFate::Free && self.roster.get(key).is_some() {
+        if fate != NameFate::Hold && self.roster.get(key).is_some() {
             if let Some(ring) = &self.keyring {
                 ring.release(key)?;
             }
@@ -1487,7 +1510,7 @@ impl State {
                 counter: st.key_counter,
             });
             match fate {
-                NameFate::Hold => {
+                NameFate::Hold | NameFate::HoldReleased => {
                     holds.insert(
                         key.to_string(),
                         Hold {
@@ -1512,12 +1535,16 @@ impl State {
         if let Some(hook) = REMOVAL_HOOK.with(|h| h.borrow_mut().take()) {
             hook();
         }
-        drop(holds);
+        before_reuse();
+        // The old registration leaves its rooms before the name is reusable:
+        // a new registration that joins the same room finds no stale
+        // membership of the old one to be mistaken for its own.
         let room_keys = rooms
             .iter()
             .map(|r| Key::fold(&r.name).as_str().to_string())
             .collect();
         self.leave_all_rooms(&agent, rooms);
+        drop(holds);
         self.unread.0.fetch_sub(queued, Relaxed);
         let discarded = self.discard_mail_to(key, agent.gen);
         self.total.0.fetch_sub(discarded, Relaxed);

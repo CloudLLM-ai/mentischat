@@ -183,7 +183,8 @@ pub(super) struct KeyRing {
     path: std::path::PathBuf,
     /// While set, every write fails without touching the file: the fault a
     /// full or read-only disk would cause, for tests of the callers' error
-    /// handling (see [`KeyRing::inject_fault`]).
+    /// handling (see [`KeyRing::inject_fault`]). Built only for tests.
+    #[cfg(any(test, feature = "test-faults"))]
     fault: std::sync::atomic::AtomicBool,
 }
 
@@ -243,6 +244,7 @@ impl KeyRing {
             Self {
                 inner: Mutex::new(inner),
                 path: path.to_path_buf(),
+                #[cfg(any(test, feature = "test-faults"))]
                 fault: std::sync::atomic::AtomicBool::new(false),
             },
             load,
@@ -438,6 +440,7 @@ impl KeyRing {
 
     /// Make every later write fail (`true`) or work again (`false`), leaving
     /// the file and the bindings untouched. For tests.
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn inject_fault(&self, on: bool) {
         self.fault.store(on, std::sync::atomic::Ordering::Relaxed);
     }
@@ -465,6 +468,7 @@ impl KeyRing {
     /// caller changes nothing. A failed append poisons the handle, since it
     /// may have left half a line behind.
     fn append(&self, inner: &mut Inner, record: &Record) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-faults"))]
         if self.fault.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::other("injected key registry write fault"));
         }

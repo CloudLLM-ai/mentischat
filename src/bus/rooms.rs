@@ -709,13 +709,24 @@ impl State {
 
     /// Take a departing agent out of every room it is in. `rooms` is the list
     /// the agent held, taken under its lock; none is held here.
+    ///
+    /// Only this registration's membership goes: a member under the same name
+    /// that belongs to a newer registration (the name was freed and taken
+    /// again before this ran) is left alone, matched by its signal.
     pub(super) fn leave_all_rooms(&self, agent: &Agent, rooms: Vec<Arc<Room>>) {
         let key = Key::fold(&agent.name);
         for room in rooms {
             let emptied = {
                 let mut st = room.inner.lock();
-                st.drop_unsigned(key.as_str());
-                st.members.remove(key.as_str()).is_some() && st.members.is_empty()
+                let ours = st
+                    .members
+                    .get(key.as_str())
+                    .is_some_and(|m| Arc::ptr_eq(&m.signal, &agent.signal));
+                if ours {
+                    st.drop_unsigned(key.as_str());
+                    st.members.remove(key.as_str());
+                }
+                ours && st.members.is_empty()
             };
             if emptied {
                 self.reap_room(&room);

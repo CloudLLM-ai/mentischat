@@ -19,6 +19,9 @@ exclude = ["/target", "/.github", "/launchd", "/systemd", "/fuzz"]
 # The client component of end-to-end encrypted rooms (`mentischat client`).
 # Off, the crate is the daemon alone and pulls none of the OpenMLS stack.
 default = ["e2e"]
+# Fault injection for the test suite (`Bus::inject_key_registry_fault`). Never
+# enable it in a build that serves requests.
+test-faults = []
 e2e = [
   "dep:jsonwebtoken",
   "dep:openmls",

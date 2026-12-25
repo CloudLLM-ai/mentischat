@@ -112,7 +112,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            forget_cleared_keys(cleared.as_deref());
+            let _ = INHERITED_CLEARED.set(forget_cleared_keys(cleared.as_deref()));
             if command.is_none() {
                 return run(run_daemon(dir, loaded));
             }
@@ -892,10 +892,10 @@ fn is_clearable(key: &str) -> bool {
 }
 
 /// Remove from the environment every setting named in `list` (from
-/// [`take_cleared_keys`]). Call it right after `.env` is loaded, before
+/// [`take_cleared_keys`]) and return the ones removed. Call it right after `.env` is loaded, before
 /// anything reads the settings and before any thread starts. Only
 /// names that pass [`is_clearable`] are honoured.
-fn forget_cleared_keys(list: Option<&str>) {
+fn forget_cleared_keys(list: Option<&str>) -> Vec<EnvKey> {
     let mut forgotten = Vec::new();
     for key in list.unwrap_or_default().split(',') {
         if let Some(k) = key.parse::<EnvKey>().ok().filter(|_| is_clearable(key)) {
@@ -903,16 +903,26 @@ fn forget_cleared_keys(list: Option<&str>) {
             forgotten.push(k);
         }
     }
-    // Only this process's startup sets it, once, before any thread runs.
-    let _ = INHERITED_CLEARED.set(forgotten);
+    forgotten
 }
 
 /// The daemon's runtime configuration from the process environment, told which
 /// settings a restart before this one cleared ([`INHERITED_CLEARED`]), so that
 /// its own next restart passes the clearing on.
 fn build_runtime_config(use_view: bool) -> RuntimeConfig {
-    let config = RuntimeConfig::from_env(|var| std::env::var(var).ok(), use_view);
-    config.inherit_cleared(INHERITED_CLEARED.get().map_or(&[], Vec::as_slice));
+    let inherited = INHERITED_CLEARED.get().map_or(&[][..], Vec::as_slice);
+    runtime_config_with(|var| std::env::var(var).ok(), use_view, inherited)
+}
+
+/// [`build_runtime_config`] over any source of settings and any inherited
+/// list, so the hand-off can be tested without the process environment.
+fn runtime_config_with(
+    var: impl Fn(&str) -> Option<String>,
+    use_view: bool,
+    inherited: &[EnvKey],
+) -> RuntimeConfig {
+    let config = RuntimeConfig::from_env(var, use_view);
+    config.inherit_cleared(inherited);
     config
 }
 
@@ -1285,7 +1295,8 @@ pub async fn journey_daemon() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_runtime_config, cleared_keys_marker, forget_cleared_keys, is_clearable};
+    use super::{cleared_keys_marker, forget_cleared_keys, is_clearable, runtime_config_with};
+    use mentischat::config::EnvKey;
 
     /// The listed keys are joined in order, `MENTISCHAT_DIR` never is, and
     /// an empty list gives no marker.
@@ -1320,17 +1331,20 @@ mod tests {
         }
     }
 
-    /// The hand-off from startup to the runtime configuration: keys the
-    /// marker named are dropped from the environment, and the configuration
-    /// built afterwards still lists them as cleared for its own next restart.
-    /// (The only test that sets the process-wide inherited list.)
+    /// The hand-off from startup to the runtime configuration: the keys the
+    /// marker named are dropped from the environment and returned, and a
+    /// configuration built with them still lists them as cleared for its own
+    /// next restart. Without the list it lists nothing.
     #[test]
     fn test_startup_hands_cleared_keys_to_the_runtime_config() {
         std::env::set_var("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:9481");
-        forget_cleared_keys(Some("MENTISCHAT_REMOTE_ADDR,HOME,MENTISCHAT_DIR"));
+        let forgotten = forget_cleared_keys(Some("MENTISCHAT_REMOTE_ADDR,HOME,MENTISCHAT_DIR"));
         assert!(std::env::var_os("MENTISCHAT_REMOTE_ADDR").is_none());
         assert!(std::env::var_os("HOME").is_some(), "not a setting: kept");
-        let config = build_runtime_config(false);
-        assert_eq!(config.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
+        assert_eq!(forgotten, [EnvKey::RemoteAddr]);
+        let with = runtime_config_with(|_| None, false, &forgotten);
+        assert_eq!(with.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
+        let without = runtime_config_with(|_| None, false, &[]);
+        assert!(without.restart_cleared_keys().is_empty());
     }
 }

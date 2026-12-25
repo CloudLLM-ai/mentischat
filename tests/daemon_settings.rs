@@ -251,3 +251,29 @@ fn cleared_keys_marker_leaves_other_variables_alone() {
         "a listed setting is dropped, MENTISCHAT_DIR is kept"
     );
 }
+
+/// A cleared setting stays cleared across two restarts in a row. The first
+/// restarted daemon drops the key after loading `.env`, so its boot
+/// environment no longer has it; it must still pass the clearing on, or the
+/// next restart lets `.env` bring the key back. Setting the key again ends
+/// the clearing, and clearing it a second time starts it again.
+#[test]
+fn a_cleared_setting_stays_cleared_across_two_restarts() {
+    use mentischat::config::{EnvKey, RuntimeConfig};
+    // The first restarted daemon: the key is not in its environment.
+    let child = RuntimeConfig::from_env(|_| None, false);
+    assert!(
+        child.restart_cleared_keys().is_empty(),
+        "it knows nothing yet"
+    );
+    child.inherit_cleared(&[EnvKey::RemoteAddr]);
+    assert_eq!(child.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
+    // Setting it again ends the clearing ...
+    child
+        .set(EnvKey::RemoteAddr, Some("127.0.0.1:9481".into()))
+        .unwrap();
+    assert!(child.restart_cleared_keys().is_empty());
+    // ... and clearing it once more starts it again.
+    child.set(EnvKey::RemoteAddr, None).unwrap();
+    assert_eq!(child.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
+}

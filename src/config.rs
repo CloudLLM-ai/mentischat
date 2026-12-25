@@ -802,6 +802,9 @@ struct ConfigInner {
     bus: Option<Arc<Bus>>,
     quit: Option<Arc<Notify>>,
     bound_addr: Option<SocketAddr>,
+    /// Settings this process was told the operator cleared before an earlier
+    /// restart (see [`RuntimeConfig::inherit_cleared`]).
+    inherited_cleared: Vec<EnvKey>,
 }
 
 /// Shared, thread-safe view and controller for all daemon `MENTISCHAT_*`
@@ -873,6 +876,7 @@ impl RuntimeConfig {
                 bus: None,
                 quit: None,
                 bound_addr: None,
+                inherited_cleared: Vec::new(),
             }),
             use_view,
             persist: Arc::new(AtomicBool::new(persist)),
@@ -1221,11 +1225,22 @@ impl RuntimeConfig {
             .collect()
     }
 
-    /// The settings the operator cleared since boot, for the restarted
-    /// daemon to drop after it reloads `.env` (see the binary's
-    /// `MENTISCHAT_CLEARED_KEYS`): those that were set when this daemon
-    /// started and are unset now. A key that was never set at boot is not
-    /// listed, so one added to `.env` since still applies on restart.
+    /// Record the settings this process was told the operator cleared before
+    /// the restart that started it (the binary reads them from
+    /// `MENTISCHAT_CLEARED_KEYS` and drops them after loading `.env`, so this
+    /// process's boot settings no longer show them). Call it once at startup.
+    pub fn inherit_cleared(&self, keys: &[EnvKey]) {
+        self.inner.write().inherited_cleared = keys.to_vec();
+    }
+
+    /// The settings the operator cleared, for the restarted daemon to drop
+    /// after it reloads `.env` (see the binary's `MENTISCHAT_CLEARED_KEYS`):
+    /// those that were set when this daemon started and are unset now, and
+    /// those it was told were cleared ([`inherit_cleared`](Self::inherit_cleared))
+    /// and nobody has set since. Carrying the second kind forward keeps a
+    /// cleared key cleared across any number of restarts. A key that was
+    /// never set at boot nor inherited is not listed, so one added to `.env`
+    /// since still applies on restart.
     pub fn restart_cleared_keys(&self) -> Vec<&'static str> {
         let overrides = self.restart_env_overrides();
         let inner = self.inner.read();
@@ -1234,10 +1249,10 @@ impl RuntimeConfig {
             .filter(|(key, value)| {
                 value.is_none()
                     && *key != "MENTISCHAT_DIR"
-                    && key
-                        .parse::<EnvKey>()
-                        .ok()
-                        .is_some_and(|k| inner.boot.get(&k).is_some_and(Option::is_some))
+                    && key.parse::<EnvKey>().ok().is_some_and(|k| {
+                        inner.boot.get(&k).is_some_and(Option::is_some)
+                            || inner.inherited_cleared.contains(&k)
+                    })
             })
             .map(|(key, _)| key)
             .collect()

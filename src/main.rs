@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mentischat::bus::{Bus, Retention};
-use mentischat::config::{plain_mode_enabled, traffic_log, RuntimeConfig};
+use mentischat::config::{plain_mode_enabled, traffic_log, EnvKey, RuntimeConfig};
 use mentischat::listen_addr;
 use mentischat::tui::{self, LogBuffer};
 use tokio::sync::Notify;
@@ -232,6 +232,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         |var| std::env::var(var).ok(),
         use_view,
     ));
+    runtime_config.inherit_cleared(INHERITED_CLEARED.get().map_or(&[], Vec::as_slice));
 
     let observe = std::env::var("MENTISCHAT_OBSERVE").ok();
     let traffic = match traffic_log(use_view, observe.as_deref()) {
@@ -899,12 +900,22 @@ fn is_clearable(key: &str) -> bool {
 /// anything reads the settings and before any thread starts. Only
 /// names that pass [`is_clearable`] are honoured.
 fn forget_cleared_keys(list: Option<&str>) {
+    let mut forgotten = Vec::new();
     for key in list.unwrap_or_default().split(',') {
-        if is_clearable(key) {
+        if let Some(k) = key.parse::<EnvKey>().ok().filter(|_| is_clearable(key)) {
             std::env::remove_var(key);
+            forgotten.push(k);
         }
     }
+    // Only this process's startup sets it, once, before any thread runs.
+    let _ = INHERITED_CLEARED.set(forgotten);
 }
+
+/// The settings [`forget_cleared_keys`] dropped at startup. The runtime
+/// configuration carries them forward (`RuntimeConfig::inherit_cleared`):
+/// they are no longer in this process's environment, so without this the
+/// next restart would let `.env` bring them back.
+static INHERITED_CLEARED: std::sync::OnceLock<Vec<EnvKey>> = std::sync::OnceLock::new();
 
 /// `addr` as a local client reaches it: loopback for a wildcard bind
 /// (`0.0.0.0` or `::`), which is no address to connect to.

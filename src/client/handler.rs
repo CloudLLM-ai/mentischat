@@ -479,7 +479,7 @@ pub(super) async fn bind(home: &Unbound, args: &Value) -> (Option<Session>, Valu
     };
     let harness = Some(home.harness.as_str());
     let mut result = register(&mut client, daemon.clone(), args, harness).await;
-    if still_registered(&result) && !wants_reclaim(args) {
+    if (still_registered(&result) || held(&result)) && !wants_reclaim(args) {
         let mut reclaim = args.clone();
         reclaim["reclaim"] = json!(true);
         let taken_back = register(&mut client, daemon.clone(), &reclaim, harness).await;
@@ -600,14 +600,14 @@ fn unbound_failure(body: &Value, stage: &str, left: Left) -> Value {
             "the name was taken back, but {name} may stay held for this session's key for up to the daemon's name hold (10 minutes by default); the key is kept, and a register of {name} again reclaims it from this session, while another key cannot take it meanwhile"
         ),
         (true, false, "bind_refused") => format!(
-            "the server refused the binding but the key folder could not be deleted, so the key is kept, and the server may still list {name}: ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
+            "the server refused the binding but the key folder could not be deleted, so the key is kept, and a failed rollback may have left the server listing {name}: ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
         ),
         (true, false, _) => format!(
             "the key is kept and the server may still list {name}: call register with {name} again to try to reclaim it and finish enrolling; if that keeps failing, ask the operator to Delete {name} in the dashboard, or wait for the idle sweep"
         ),
         (false, true, _) => "the server refused the key and the name was taken back".to_string(),
         (false, false, _) => format!(
-            "the server refused to bind this session's key and it was discarded, but the server may still list {name} with no key: pick another name, or ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
+            "the server refused to bind this session's key and it was discarded, but a failed rollback may have left the server listing {name} with no key: pick another name, or ask the operator to Delete {name} in the dashboard or wait for the idle sweep"
         ),
     };
     tool_result(
@@ -1164,6 +1164,15 @@ fn result_json(result: &Value) -> Option<Value> {
 fn still_registered(result: &Value) -> bool {
     result_json(result)
         .is_some_and(|body| body["error"] == "name_taken" && body["reason"] == "registered")
+}
+
+/// Whether a failed register says the name is held after a deregister
+/// (`name_taken`, reason `held`). The hold is for the key that was bound, so
+/// a signed reclaim from the harness holding that key can take it back; any
+/// other key is refused and the original error is reported.
+fn held(result: &Value) -> bool {
+    result_json(result)
+        .is_some_and(|body| body["error"] == "name_taken" && body["reason"] == "held")
 }
 
 /// Whether a failed register says the name is reserved (`name_taken`, reason

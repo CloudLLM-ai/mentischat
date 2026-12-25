@@ -1815,17 +1815,19 @@ How a session gets its name:
    fails `key_binding_failed` and a name this call created is deregistered.
    The reply carries `secureStage` (`bind_refused`, `bind_unknown` or
    `key_packages`), `keyKept` and `nameRemoved`. The key folder this call made
-   is deleted only when the daemon definitively refused the binding
-   (`bind_refused`, a 4xx answer). After an unknown binding outcome
+   is deleted (the client attempts it, and `keyKept` reports the result)
+   only when the daemon definitively refused the binding (`bind_refused`, a
+   4xx answer). After an unknown binding outcome
    (`bind_unknown`: a transport error or a 5xx) or a failed KeyPackage publish
    (`key_enrollment_incomplete`) the key is always kept, whatever the
    deregister returns: the binding may have committed, and the name is then
    held for that key (10 minutes by default), so only that key can reclaim it
    soon. `nameRemoved` reports the deregister alone, and `keyKept` what is
    really on disk (a folder that could not be deleted counts as kept), so a
-   refused binding whose deregister failed discards the key while the server
-   may still list the name. Registering the same name again reclaims a kept
-   key and finishes enrolling, but nothing promises it succeeds: while the
+   refused binding whose deregister failed discards the key while a failed
+   rollback may have left the server listing the name. Registering the same name again reclaims a kept
+   key (a name held for it too, by a signed reclaim the client sends itself)
+   and finishes enrolling, but nothing promises it succeeds: while the
    daemon holds a keyless registration, the operator's Delete in the
    dashboard (or the idle sweep) frees the name.
 3. **One session per name.** Another session of the same harness asking for a

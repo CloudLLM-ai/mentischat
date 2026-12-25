@@ -271,6 +271,8 @@ mod failed_bind {
         /// As `BindingRefused`, and the key folder itself becomes read-only
         /// so the client cannot delete the folder it made.
         BindingRefusedReadOnly,
+        /// The binding commits but its reply is lost; the removal works.
+        BindingLost,
         /// The KeyPackage publish only; the binding goes through.
         KeyPackages,
         /// The binding and the name's removal.
@@ -295,6 +297,9 @@ mod failed_bind {
     impl Cut {
         /// Whether the call reaches the server but its reply is lost.
         fn loses_reply(self, method: &str, path: &str) -> bool {
+            if matches!(self, Cut::BindingLost) {
+                return method == "PUT" && path.starts_with("/agents/") && path.ends_with("/key");
+            }
             #[cfg(feature = "test-faults")]
             if matches!(self, Cut::BindingLostThenRegistryFault) {
                 return method == "PUT" && path.starts_with("/agents/") && path.ends_with("/key");
@@ -309,6 +314,7 @@ mod failed_bind {
             let remove = method == "DELETE" && path.starts_with("/agents/");
             match self {
                 Cut::Binding | Cut::BindingRefused | Cut::BindingRefusedReadOnly => binding,
+                Cut::BindingLost => false,
                 Cut::KeyPackages => packages,
                 Cut::BindingAndDeregister => binding || remove,
                 Cut::KeyPackagesAndDeregister => packages || remove,
@@ -422,6 +428,24 @@ mod failed_bind {
         assert!(keys
             .join(".harness/claude_code/sirius/identity.key")
             .exists());
+    }
+
+    /// The binding commits but its reply is lost, and the rollback succeeds:
+    /// the name is held for the kept key, and an immediate retry reclaims it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_retry_after_a_lost_bind_reply_reclaims_the_held_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = new_bus(dir.path());
+        let keys = dir.path().join("keys");
+        let (reply, names) = register_cut(&bus, &keys, Cut::BindingLost, "Deneb").await;
+        let body = error_body(&reply);
+        assert_eq!(body["secureStage"], "bind_unknown", "{body}");
+        assert_eq!(body["nameRemoved"], true, "{body}");
+        assert_eq!(body["keyKept"], true, "{body}");
+        assert!(!names.contains(&"deneb".to_string()), "{names:?}");
+        let real = serve(mentischat::build_router(bus.clone())).await;
+        let retry = register_via(real, &keys, "Deneb").await;
+        assert_eq!(retry["result"]["isError"], false, "{retry}");
     }
 
     /// A refused binding whose key folder cannot be deleted reports the key

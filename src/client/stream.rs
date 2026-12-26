@@ -874,9 +874,19 @@ impl ClientStream {
     fn absorb(&mut self, queued: Queued) {
         match queued.event {
             StreamEvent::Messages(msgs) => {
-                let share = queued.bytes.div_ceil(msgs.len().max(1));
+                let count = msgs.len();
+                if count == 0 {
+                    self.release(queued.msgs, queued.bytes);
+                    return;
+                }
+                // The shares must sum to the frame charge, even across pages.
+                let share = queued.bytes / count;
+                let extra = queued.bytes % count;
                 self.pending
-                    .extend(msgs.into_iter().map(|msg| Held { msg, bytes: share }));
+                    .extend(msgs.into_iter().enumerate().map(|(i, msg)| Held {
+                        msg,
+                        bytes: share + usize::from(i < extra),
+                    }));
             }
             StreamEvent::Skipped(n) => self.skipped = self.skipped.saturating_add(n),
             StreamEvent::Closed(_) => {}
@@ -1269,7 +1279,10 @@ fn admit(
     bytes: usize,
 ) -> bool {
     let held_msgs = link.queued_msgs.fetch_add(msgs, Ordering::AcqRel) + msgs;
-    let held_bytes = link.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+    let held_bytes = link
+        .queued_bytes
+        .fetch_add(bytes, Ordering::AcqRel)
+        .saturating_add(bytes);
     let fits = held_msgs <= MAX_QUEUED_MESSAGES && held_bytes <= MAX_QUEUED_BYTES;
     let newest = match &event {
         StreamEvent::Messages(list) => list.last().map(|m| {
@@ -2034,5 +2047,48 @@ mod seen_tests {
         assert!(!seen.contains(&reused));
         seen.acknowledged(1);
         assert!(!seen.contains(&old));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn coalesced_push_returns_exact_byte_charge() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let ws =
+            WebSocketStream::from_raw_socket(Transport::Unix(client), Role::Client, None).await;
+        let mut stream = ClientStream::from_socket(ws, "Alice");
+        let (tx, rx) = mpsc::channel(4);
+        stream.incoming = rx;
+        for (n, bytes) in [(3, 301), (200, 20_001), (1, 80)] {
+            let messages = vec![json!({"id": "1"}); n];
+            assert!(admit(
+                &stream.link,
+                &tx,
+                StreamEvent::Messages(messages),
+                n,
+                bytes
+            ));
+            let first = stream.pull(1, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(first.messages.len(), 1);
+            if n > 1 {
+                let rest = stream.pull(n, Duration::from_secs(1)).await.unwrap();
+                assert_eq!(rest.messages.len(), n - 1);
+            }
+            assert_eq!(stream.link.queued_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(stream.link.queued_msgs.load(Ordering::Acquire), 0);
+        }
+        assert!(admit(
+            &stream.link,
+            &tx,
+            StreamEvent::Messages(vec![]),
+            0,
+            17
+        ));
+        stream.drain_ready();
+        assert_eq!(stream.link.queued_bytes.load(Ordering::Acquire), 0);
     }
 }

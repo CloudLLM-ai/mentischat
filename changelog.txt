@@ -33,6 +33,7 @@
   - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.
   - feat(dashboard): every page opens with its title, one line and its actions; a skip link and the current page marked for screen readers; the help line shows at the foot of the window, only for the control under the pointer or the focus.
   - feat(dashboard): one size scale: buttons, fields and menu links at least 40 px high (44 px on a phone), and no button, label or table text under 13 px.
+  - feat(dashboard): the Overview shows what needs you (an agent away with unread mail, a name two sessions use, paused rooms) and one card with the dashboard's address, the gateway and whether writes are signed.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

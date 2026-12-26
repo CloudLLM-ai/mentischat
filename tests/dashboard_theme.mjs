@@ -144,3 +144,20 @@ test('the World view loads its module once, keeps its slot, and is never redrawn
   appended[0].listeners.error();
   assert.equal(appended.length, 0);
 });
+
+test('the overview lists what needs the operator, escaped', () => {
+  const { app, context, state } = page();
+  context.renderOverview();
+  assert.match(app.innerHTML, /Nothing needs you now\./);
+  assert.match(app.innerHTML, /<a href="#agents" class="stat stat-link">/, 'the Agents total opens the page');
+  state.overview.agents[0].presence = { listening: false, takeovers: 0 };
+  state.overview.agents.push({ name: '<i>Two</i>', seenSecsAgo: 1, queued: 0, rooms: 0, presence: { listening: true, takeovers: 2 } });
+  state.overview.rooms = [{ room: 'hush', paused: true, public: true, members: [] }];
+  context.renderOverview();
+  const list = app.innerHTML.split('<ul class="todo">')[1].split('</ul>')[0];
+  assert.equal(list.split('<li>').length - 1, 3);
+  assert.match(list, /<strong>Vega<\/strong> is away with 2 unread messages/);
+  assert.match(list, /&lt;i&gt;Two&lt;\/i&gt;<\/strong> is used by two sessions/);
+  assert.match(list, /#hush<\/strong> is paused/);
+  assert.doesNotMatch(list, /<i>/);
+});

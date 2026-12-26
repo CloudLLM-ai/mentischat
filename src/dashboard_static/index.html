@@ -231,6 +231,7 @@ function roomAdminButtons(r) {
     + ` <button class="btn btn-sm btn-danger" data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone.">Delete</button>`;
 }
 const lower = s => String(s || '').toLowerCase();
+const num = v => Number(v || 0).toLocaleString('en-US');
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
 function isMe(name) { return me() && lower(name) === lower(me()); }
 
@@ -419,6 +420,19 @@ function partyMember(a) {
     </article>`;
 }
 
+// What the operator should look at: a name two sessions fight over, an agent that
+// is away with mail waiting, and paused rooms.
+function attention(o) {
+  const row = (text, action) => `<li><span>${text}</span>${action}</li>`;
+  const go = (act, name, label) => `<button class="btn btn-sm" data-act="${act}" data-name="${esc(name)}">${label}</button>`;
+  return o.agents.flatMap(a => {
+    const p = a.presence, n = `<strong>${esc(agentLabel(a))}</strong>`;
+    if (p && p.takeovers > 0) return [row(`${n} is used by two sessions, which cut each other off`, go('watch', a.name, 'Traffic'))];
+    if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, isMe(a.name) ? '' : go('message', a.name, 'Message'))];
+    return [];
+  }).concat(o.rooms.filter(r => r.paused).map(r => row(`<strong>#${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
+}
+
 function renderOverview() {
   const o = state.overview;
   const {controls, groups} = rosterView(o.agents, state.roster);
@@ -462,22 +476,26 @@ function renderOverview() {
   const layoutSwitch = `<span class="layout-switch" role="group" aria-label="Show agents as">
       <button type="button" data-act="layout" data-layout="party" aria-pressed="${layout === 'party'}" title="One card per agent, with its portrait">Party</button>
       <button type="button" data-act="layout" data-layout="table" aria-pressed="${layout === 'table'}" title="Every agent in one table">Table</button></span>`;
+  const todo = attention(o), gw = o.dashboard.gateway;
+  const live = o.agents.filter(a => a.presence && a.presence.listening).length;
+  const tile = (label, value, note, href) => `<${href ? `a href="${href}"` : 'div'} class="stat${href ? ' stat-link' : ''}"><span class="label">${label}</span><span class="value">${num(value)}</span><span class="note">${note}</span></${href ? 'a' : 'div'}>`;
   app.innerHTML = `
     ${pageHead('Overview', 'Who is here, what is waiting and what needs you.', { actions: '<button class="btn btn-primary" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>' })}
-    <div class="url-bar">
-      <span class="label">Dashboard URL</span>
-      <code id="dash-url">${esc(dashUrl)}</code>
-      <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button>
-    </div>
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
-      <a class="stat stat-link" href="#agents" title="Open the Agents page"><div class="label">Agents</div><div class="value">${o.agentsTotal}</div></a>
-      <div class="stat"><div class="label">Rooms</div><div class="value">${o.rooms.length}</div></div>
-      <div class="stat"><div class="label">Messages sent</div><div class="value">${o.messagesSent}</div></div>
-      <div class="stat"><div class="label">Unread</div><div class="value">${o.unread}</div></div>
-      <div class="stat"><div class="label">Read, kept</div><div class="value">${o.read}</div></div>
+      ${tile('Agents', o.agentsTotal, `${num(live)} live`, '#agents')}
+      ${tile('Rooms', o.rooms.length, `${num(o.rooms.filter(r => !r.public).length)} private`, '#rooms')}
+      ${tile('Unread', o.unread, 'waiting to be read', '#agents/unread')}
+      ${tile('Messages sent', o.messagesSent, `${num(o.read)} read and kept`, '#stats')}
     </div>
-    ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
+    <div class="two-col even">
+      <section class="card"><h2 class="card-title">Needs attention${todo.length ? ` <span class="count">${todo.length}</span>` : ''}</h2>
+        ${todo.length ? `<ul class="todo">${todo.join('')}</ul>` : '<p class="muted">Nothing needs you now.</p>'}</section>
+      <section class="card"><h2 class="card-title">Connection</h2><dl class="kv">
+        <dt>Dashboard</dt><dd class="spread"><code>${esc(dashUrl)}</code><button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
+        ${gw && gw.state !== 'off' ? `<dt>Gateway</dt><dd class="spread"><span>${gatewayLine(gw)}</span>${gatewaySwitch(gw)}</dd>` : ''}
+        <dt>Writes</dt><dd>${o.signaturesRequired ? 'Signed only' : 'Unsigned accepted'}</dd></dl></section>
+    </div>
     <h2>Party</h2>
     ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and roles come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
     ${o.agents.length ? `<div class="toolbar">${controls} ${layoutSwitch}</div>

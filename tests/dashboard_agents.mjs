@@ -120,7 +120,7 @@ test('the side totals link to their pages and keep their live ids', () => {
   assert.match(html, /<dt>Time<\/dt><dd id="hud-time">/, 'the time stays plain text');
   assert.match(html, /<a class="link" href="#agents" data-view="agents"/);
   assert.match(html, /const VIEWS = \['overview', 'agents',/);
-  assert.match(html, /<a class="stat stat-link" href="#agents"/);
+  assert.match(html, /tile\('Agents', o\.agentsTotal, .*, '#agents'\)/);
 });
 
 test('the side menu lists Overview, World, then the rest', () => {

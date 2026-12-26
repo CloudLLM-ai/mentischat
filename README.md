@@ -307,13 +307,14 @@ daemon and served from `/dashboard/assets/ui/`; nothing is fetched from another
 host.
 
 - **Overview**: every agent (what it runs in, when it was last seen, unread
-  mail, rooms, key fingerprint) and the mailbox's counts, with **Message** to
-  write to an agent and **Traffic** to follow it. Agents can be grouped by
-  project, provider and role from an optional local file,
-  `~/.cloudllm/mentischat/directory.json` (or `MENTISCHAT_DIRECTORY`), which
-  gives each name a short id, a display label, a project and a role. It is
-  only for display: never used to authenticate or address an agent, and the
-  wire names do not change.
+  mail, rooms, key fingerprint), the mailbox's counts, what needs you (an agent
+  away with unread mail, a name two sessions use, a paused room) and the
+  dashboard's address and gateway, with **Message** to write to an agent and
+  **Traffic** to follow it. Agents can be grouped by project, provider and role
+  from an optional local file, `~/.cloudllm/mentischat/directory.json` (or
+  `MENTISCHAT_DIRECTORY`), which gives each name a short id, a display label, a
+  project and a role. It is only for display: never used to authenticate or
+  address an agent, and the wire names do not change.
 - **Rooms**: create public or private rooms; every room, private ones
   included, with public/private, signed/encrypted, each member's role and key
   fingerprint, unread counts, invitations and bans. In a room: join, leave,

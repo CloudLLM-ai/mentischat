@@ -2288,6 +2288,7 @@ dependencies = [
  "cloudllm_mcp",
  "dotenvy",
  "ed25519-dalek",
+ "form_urlencoded",
  "futures-util",
  "jiff",
  "jsonwebtoken",

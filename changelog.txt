@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - fix(remote): decode query identities consistently with handlers and reject repeated identity or authentication fields. Tests: remote::tests::query_identity_is_unique_after_form_decoding and signed_query_preserves_raw_target_and_rejects_duplicate_fields.
   - fix(bus): release pending invitation slots on room retirement and look up agents after dropping the room lock. Tests: retired_room_releases_pending_invite_slots.
   - fix(dashboard): advertise the HTTPS server in remote invites just as in agent prompts. Tests: tests/dashboard_prompt_remote.rs.
   - fix(dashboard): send a fresh snapshot immediately after the shared live tap falls behind. Tests: tap_lag_publishes_snapshot_and_rebases.

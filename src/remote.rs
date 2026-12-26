@@ -186,38 +186,54 @@ fn parse_header(value: &str) -> Option<Credentials> {
     })
 }
 
-/// Credentials carried in the query (`mc_*`), and the target without them,
-/// which is what was signed.
-fn parse_query(path: &str, query: &str) -> Option<(Credentials, String)> {
-    let (mut ts, mut nonce, mut sig, mut agent) = (None, None, None, None);
-    let mut kept = Vec::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        match pair.split_once('=') {
-            Some(("mc_ts", v)) => ts = v.parse::<u64>().ok(),
-            Some(("mc_nonce", v)) => nonce = hex_decode::<16>(v).ok(),
-            Some(("mc_sig", v)) => sig = v.parse::<Signature>().ok(),
-            other => {
-                if let Some(("agent", v)) = other {
-                    agent = Some(v.to_string());
+/// Decode identity and credentials exactly once, with the same form rules as
+/// Axum. Keep the original spelling of every signed field for verification.
+#[derive(Default)]
+struct AuthQuery<'a> {
+    agent: Option<String>,
+    ts: Option<String>,
+    nonce: Option<String>,
+    sig: Option<String>,
+    kept: Vec<&'a str>,
+}
+
+impl<'a> AuthQuery<'a> {
+    fn parse(query: &'a str) -> Option<Self> {
+        let mut fields = Self::default();
+        for raw in query.split('&') {
+            let Some((key, value)) = form_urlencoded::parse(raw.as_bytes()).next() else {
+                fields.kept.push(raw);
+                continue;
+            };
+            let slot = match key.as_ref() {
+                "agent" => {
+                    fields.kept.push(raw);
+                    &mut fields.agent
                 }
-                kept.push(pair);
+                "mc_ts" => &mut fields.ts,
+                "mc_nonce" => &mut fields.nonce,
+                "mc_sig" => &mut fields.sig,
+                _ => {
+                    fields.kept.push(raw);
+                    continue;
+                }
+            };
+            if slot.replace(value.into_owned()).is_some() {
+                return None;
             }
         }
+        Some(fields)
     }
-    let target = if kept.is_empty() {
-        path.to_string()
-    } else {
-        format!("{path}?{}", kept.join("&"))
-    };
-    Some((
-        Credentials {
-            agent: agent?,
-            ts_ms: ts?,
-            nonce: nonce?,
-            sig: sig?,
-        },
-        target,
-    ))
+
+    fn credentials(self, path: &str) -> Option<(Credentials, String)> {
+        let credentials = Credentials {
+            agent: self.agent?,
+            ts_ms: self.ts?.parse().ok()?,
+            nonce: hex_decode::<16>(&self.nonce?).ok()?,
+            sig: self.sig?.parse().ok()?,
+        };
+        Some((credentials, format!("{path}?{}", self.kept.join("&"))))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -462,13 +478,6 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn query_param(query: &str, name: &str) -> Option<String> {
-    query
-        .split('&')
-        .find_map(|p| p.split_once('=').filter(|(k, _)| *k == name))
-        .map(|(_, v)| percent_decode(v.replace('+', " ").as_str()))
-}
-
 /// What an MCP request body needs.
 enum McpNeed {
     /// Nothing is signed: initialize, listings, and `register`; `true` when a
@@ -702,14 +711,18 @@ pub async fn guard(
 
     // Who must have signed, decided from the request itself.
     let path = parts.uri.path().to_string();
-    let query = parts.uri.query().unwrap_or_default().to_string();
+    let query = if matches!(access, Access::QueryAgent) {
+        AuthQuery::parse(parts.uri.query().unwrap_or_default())
+    } else {
+        None
+    };
     let must_be: Vec<String> = match access {
         Access::Anyone => Vec::new(),
         Access::PathAgent => match path_agent(&path) {
             Some(a) => vec![a],
             None => return StatusCode::NOT_FOUND.into_response(),
         },
-        Access::QueryAgent => match query_param(&query, "agent") {
+        Access::QueryAgent => match query.as_ref().and_then(|q| q.agent.clone()) {
             Some(a) => vec![a],
             None => return deny(StatusCode::FORBIDDEN, "forbidden", "agent is required"),
         },
@@ -753,10 +766,12 @@ pub async fn guard(
                 .path_and_query()
                 .map_or_else(|| path.clone(), |p| p.as_str().to_string()),
         ),
-        None if matches!(path.as_str(), "/ws" | "/notify") => match parse_query(&path, &query) {
-            Some(found) => found,
-            None => return fail(&guard, ip, now, "missing credentials"),
-        },
+        None if matches!(path.as_str(), "/ws" | "/notify") => {
+            match query.and_then(|q| q.credentials(&path)) {
+                Some(found) => found,
+                None => return fail(&guard, ip, now, "missing credentials"),
+            }
+        }
         None => return fail(&guard, ip, now, "missing credentials"),
     };
 
@@ -907,6 +922,39 @@ impl axum::serve::Listener for TlsListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_identity_is_unique_after_form_decoding() {
+        for suffix in [
+            "agent=one",
+            "%61gent=one",
+            "agent",
+            "mc_ts=2&mc_ts=2",
+            "mc_nonce=a&mc_%6Eonce=a",
+            "mc_sig&mc_sig=",
+        ] {
+            let query = format!("agent=one&{suffix}");
+            assert!(AuthQuery::parse(&query).is_none(), "{suffix}");
+        }
+        assert_eq!(
+            AuthQuery::parse("%61gent=one%32").unwrap().agent.as_deref(),
+            Some("one2")
+        );
+    }
+
+    #[test]
+    fn signed_query_preserves_raw_target_and_rejects_duplicate_fields() {
+        let keys = Keypair::from_seed([7; 32]);
+        let target = "/notify?%61gent=one%32&tag=a+b";
+        let signed = signed_query(&keys, "example.com", target, (1, [0; 16]));
+        let (path, query) = signed.split_once('?').unwrap();
+        let (credentials, original) = AuthQuery::parse(query).unwrap().credentials(path).unwrap();
+        assert_eq!(credentials.agent, "one2");
+        assert_eq!(original, target);
+        for suffix in ["mc_ts=1", "mc_nonce", "mc_sig", "agent=one2"] {
+            assert!(AuthQuery::parse(&format!("{query}&{suffix}")).is_none());
+        }
+    }
 
     #[test]
     fn limiter_retains_current_window_on_gc_and_computes_exact_retry_secs() {

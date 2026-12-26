@@ -45,6 +45,7 @@ ed25519-dalek = { version = "2.2", default-features = false, features = ["std", 
 # (and, on Windows, its bundled zone data) safely in a multithreaded process,
 # which the `time` crate's local offset does not.
 jiff = "1.1"
+form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # MLS (RFC 9420) for end-to-end encrypted rooms. Client only (feature `e2e`).
 # 0.9 / 0.6: the 0.8 / 0.5 stack locked hpke-rs 0.6, whose optional libcrux

@@ -84,6 +84,11 @@ export class Feed {
     this.stopped = false;
     this.mode = null;
     this.failures = 0;
+    this.polling = false;
+    this.pollGen = 0;
+    this.overviewTimer = null;
+    this.activityTimer = null;
+    this.retryTimer = null;
     this.room = null;
     this.roomGen = 0;
     this.roomTimer = null;
@@ -98,6 +103,7 @@ export class Feed {
 
   stop() {
     this.stopped = true;
+    this.stopPolling();
     this.roomGen++;
     this.clearRoomTimer();
     this.closeStream();
@@ -110,6 +116,7 @@ export class Feed {
   }
 
   later(fn, ms) {
+    if (this.stopped) return null;
     const t = setTimeout(() => { this.timers.delete(t); if (!this.stopped) fn(); }, ms);
     this.timers.add(t);
     return t;
@@ -128,9 +135,28 @@ export class Feed {
     }
   }
 
+  clearPollTimers() {
+    if (this.overviewTimer !== null) { this.cancel(this.overviewTimer); this.overviewTimer = null; }
+    if (this.activityTimer !== null) { this.cancel(this.activityTimer); this.activityTimer = null; }
+    if (this.retryTimer !== null) { this.cancel(this.retryTimer); this.retryTimer = null; }
+  }
+
+  scheduleStreamRetry(gen) {
+    this.cancel(this.retryTimer);
+    this.retryTimer = this.later(() => {
+      this.retryTimer = null;
+      if (!this.stopped && this.polling && this.pollGen === gen && !this.source) {
+        this.openStream();
+      }
+    }, STREAM_RETRY_MS);
+  }
+
   // ── Live stream ─────────────────────────────────────────────────────────
 
   openStream() {
+    if (this.stopped) return;
+    this.cancel(this.retryTimer);
+    this.retryTimer = null;
     let opened = false;
     let source;
     try {
@@ -140,9 +166,16 @@ export class Feed {
       return;
     }
     this.source = source;
-    source.onopen = () => { opened = true; this.failures = 0; this.stopPolling(); this.setMode('live'); };
+    source.onopen = () => {
+      if (this.stopped || this.source !== source) return;
+      opened = true;
+      this.failures = 0;
+      this.stopPolling();
+      this.setMode('live');
+    };
     for (const name of EVENT_NAMES) {
       source.addEventListener(name, ev => {
+        if (this.stopped || this.source !== source) return;
         let data = {};
         try { data = JSON.parse(ev.data || '{}'); } catch { return; }
         if (name === 'snapshot') this.noteSecure(data.rooms || []);
@@ -153,6 +186,7 @@ export class Feed {
       });
     }
     source.onerror = () => {
+      if (this.stopped || this.source !== source) return;
       // EventSource retries by itself while it was open; a stream that never opened, or a
       // closed one, falls back to polling and tries the stream again later.
       if (opened && source.readyState !== 2) return;
@@ -160,13 +194,23 @@ export class Feed {
       this.failures++;
       if (this.failures >= STREAM_RETRIES) {
         this.startPolling();
-        this.later(() => { if (this.mode === 'polling') this.openStream(); }, STREAM_RETRY_MS);
-      } else this.later(() => this.openStream(), 1500);
+        this.scheduleStreamRetry(this.pollGen);
+      } else {
+        this.retryTimer = this.later(() => {
+          this.retryTimer = null;
+          if (!this.stopped && !this.source) this.openStream();
+        }, 1500);
+      }
     };
   }
 
   closeStream() {
-    if (this.source) { this.source.onerror = null; this.source.close(); this.source = null; }
+    if (this.source) {
+      this.source.onopen = null;
+      this.source.onerror = null;
+      this.source.close();
+      this.source = null;
+    }
   }
 
   noteSecure(rooms) {
@@ -178,35 +222,51 @@ export class Feed {
   startPolling() {
     if (this.polling || this.stopped) return;
     this.polling = true;
+    const gen = ++this.pollGen;
+    this.clearPollTimers();
     this.setMode('polling');
-    this.pollOverview();
-    this.pollActivity();
+    this.pollOverview(gen);
+    this.pollActivity(gen);
   }
 
   stopPolling() {
     this.polling = false;
+    this.pollGen++;
+    this.clearPollTimers();
   }
 
-  async pollOverview() {
-    if (!this.polling) return;
+  pollActive(gen) {
+    return !this.stopped && this.polling && this.pollGen === gen;
+  }
+
+  async pollOverview(gen = this.pollGen) {
+    if (!this.pollActive(gen)) return;
     try {
       const snap = overviewToSnapshot(await this.api('/overview'));
+      if (!this.pollActive(gen)) return;
       this.noteSecure(snap.rooms);
       this.onEvent({ type: 'snapshot', data: snap }, false);
       if (this.mode === 'offline') this.setMode('polling');
     } catch {
+      if (!this.pollActive(gen)) return;
       this.setMode('offline');
     }
-    if (this.polling) this.later(() => this.pollOverview(), globalThis.document?.hidden ? OVERVIEW_MS * 4 : OVERVIEW_MS);
+    if (this.pollActive(gen)) {
+      this.cancel(this.overviewTimer);
+      this.overviewTimer = this.later(() => {
+        this.overviewTimer = null;
+        this.pollOverview(gen);
+      }, globalThis.document?.hidden ? OVERVIEW_MS * 4 : OVERVIEW_MS);
+    }
   }
 
-  async pollActivity() {
-    if (!this.polling) return;
+  async pollActivity(gen = this.pollGen) {
+    if (!this.pollActive(gen)) return;
     try {
-      for (let pageCount = 0; pageCount < 8 && this.polling; pageCount++) {
+      for (let pageCount = 0; pageCount < 8 && this.pollActive(gen); pageCount++) {
         const after = this.latest ?? 0;
         const page = await this.api('/activity?after=' + after);
-        if (!this.polling) return;
+        if (!this.pollActive(gen)) return;
         const latest = Number(page?.latest) || 0;
         // The first page is history from before the World opened, and a lower
         // `latest` means the daemon restarted: advance to the head with no sparks.
@@ -232,7 +292,13 @@ export class Feed {
         }
       }
     } catch { /* the overview poll reports it */ }
-    if (this.polling) this.later(() => this.pollActivity(), globalThis.document?.hidden ? ACTIVITY_MS * 4 : ACTIVITY_MS);
+    if (this.pollActive(gen)) {
+      this.cancel(this.activityTimer);
+      this.activityTimer = this.later(() => {
+        this.activityTimer = null;
+        this.pollActivity(gen);
+      }, globalThis.document?.hidden ? ACTIVITY_MS * 4 : ACTIVITY_MS);
+    }
   }
 
   /**

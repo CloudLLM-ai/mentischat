@@ -132,8 +132,9 @@ test('Dashboard index.html pollActivity drains multi-page bursts without skippin
 
 function deferred() {
   let resolve;
-  const promise = new Promise(r => { resolve = r; });
-  return { promise, resolve };
+  let reject;
+  const promise = new Promise((r, j) => { resolve = r; reject = j; });
+  return { promise, resolve, reject };
 }
 
 test('focusRoom keeps polling B when A resolves late and never duplicates loops on rapid switches', async () => {
@@ -236,4 +237,176 @@ test('focusRoom keeps polling B when A resolves late and never duplicates loops 
   assert.equal(activeTimers().length, 1, 'still exactly one active poll timer for B');
 
   feed.stop();
+});
+
+test('fallback polling invalidates in-flight overview/activity on live recovery and stop, and retries SSE across offline', async () => {
+  const scheduled = [];
+  let nextId = 1;
+  const makeFeed = (api, EventSourceImpl) => {
+    const events = [];
+    const modes = [];
+    const feed = new Feed({
+      api,
+      onEvent: (e, replay) => events.push({ e, replay }),
+      onMode: m => modes.push(m),
+      EventSourceImpl,
+    });
+    feed.later = (fn, ms) => {
+      if (feed.stopped) return null;
+      const entry = { id: nextId++, fn, ms, cleared: false, fired: false };
+      scheduled.push(entry);
+      return entry;
+    };
+    feed.cancel = entry => {
+      if (entry) entry.cleared = true;
+    };
+    return { feed, events, modes };
+  };
+  const activeTimers = () => scheduled.filter(t => !t.cleared && !t.fired);
+
+  // 1 & 2: Pending /overview (both resolve and reject) must be ignored after SSE recovers to live.
+  {
+    scheduled.length = 0;
+    const sources = [];
+    class FakeES {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        this.closed = false;
+        this.readyState = 0;
+        sources.push(this);
+      }
+      addEventListener(name, fn) { this.listeners.set(name, fn); }
+      close() { this.closed = true; this.readyState = 2; }
+    }
+    const overviews = [];
+    const api = path => {
+      if (path === '/overview') {
+        const d = deferred();
+        overviews.push(d);
+        return d.promise;
+      }
+      return Promise.resolve({ events: [], latest: 0 });
+    };
+    const { feed, events, modes } = makeFeed(api, FakeES);
+    feed.startPolling();
+    assert.equal(overviews.length, 1);
+
+    // SSE opens and transitions feed to live while /overview is still pending.
+    feed.openStream();
+    sources[0].onopen();
+    sources[0].listeners.get('snapshot')({
+      data: JSON.stringify({ rooms: [{ room: 'fresh', members: [], admins: [], secure: false }], agents: [], operator: null }),
+    });
+    assert.equal(feed.mode, 'live');
+
+    // Resolving the stale /overview must NOT overwrite the live snapshot or schedule a poll timer.
+    overviews[0].resolve({
+      rooms: [{ room: 'stale', members: [], admins: [], private: false, secure: false, paused: false, lastId: 0 }],
+      agents: [],
+      operator: null,
+    });
+    await new Promise(r => setImmediate(r));
+    assert.deepEqual(
+      events.map(({ e }) => e.data.rooms.map(r => r.room)),
+      [['fresh']],
+      'stale overview resolve must not emit a snapshot after live recovery',
+    );
+    assert.equal(activeTimers().length, 0, 'no polling timers scheduled after live recovery');
+
+    // Now test stale /overview rejection after live recovery.
+    feed.closeStream();
+    feed.startPolling();
+    assert.equal(overviews.length, 2);
+    feed.openStream();
+    sources[1].onopen();
+    assert.equal(feed.mode, 'live');
+    overviews[1].reject(new Error('network blip'));
+    await new Promise(r => setImmediate(r));
+    assert.equal(feed.mode, 'live', 'stale overview rejection must not flip live feed to offline');
+    assert.equal(modes[modes.length - 1], 'live');
+    assert.equal(activeTimers().length, 0, 'stale overview rejection must not schedule a poll timer');
+    feed.stop();
+  }
+
+  // 3: In-flight /activity and /overview after stop() must not emit events, fetch more pages, or schedule timers.
+  {
+    scheduled.length = 0;
+    const actDeferred = deferred();
+    const ovDeferred = deferred();
+    let activityCalls = 0;
+    const api = path => {
+      if (path === '/overview') return ovDeferred.promise;
+      if (path.startsWith('/activity')) {
+        activityCalls++;
+        return actDeferred.promise;
+      }
+      throw new Error(`unexpected path: ${path}`);
+    };
+    const { feed, events, modes } = makeFeed(api, undefined);
+    feed.latest = 0; // baseline already established so activity would emit & paginate
+    feed.startPolling();
+    assert.equal(activityCalls, 1);
+
+    feed.stop();
+    // Resolve both in-flight calls after stop() — activity has 500 of 600 events (would loop page 2).
+    actDeferred.resolve({ events: makeEvents(1, 500), latest: 600, previews: true });
+    ovDeferred.resolve({ rooms: [], agents: [], operator: null });
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+
+    assert.equal(events.length, 0, 'stopped feed must emit no events from late responses');
+    assert.equal(activityCalls, 1, 'stopped feed must not fetch a second activity page');
+    assert.equal(activeTimers().length, 0, 'stopped feed must schedule no new timers');
+    assert.deepEqual(modes, ['polling']);
+  }
+
+  // 4: SSE retry timer must still attempt openStream() even if fallback mode became offline.
+  {
+    scheduled.length = 0;
+    const sources = [];
+    class FakeES {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        this.closed = false;
+        this.readyState = 0;
+        sources.push(this);
+      }
+      addEventListener(name, fn) { this.listeners.set(name, fn); }
+      close() { this.closed = true; this.readyState = 2; }
+    }
+    const api = path => {
+      if (path === '/overview') return Promise.reject(new Error('temporarily unreachable'));
+      return Promise.resolve({ events: [], latest: 0 });
+    };
+    const { feed } = makeFeed(api, FakeES);
+    feed.start();
+    assert.equal(sources.length, 1);
+    // First failure -> quick 1500ms retry
+    sources[0].onerror();
+    const quickRetry = activeTimers().find(t => t.ms === 1500);
+    assert.ok(quickRetry, 'first failure schedules quick retry');
+    quickRetry.fired = true;
+    quickRetry.fn();
+    assert.equal(sources.length, 2);
+
+    // Second failure -> enters fallback polling and schedules STREAM_RETRY_MS retry
+    sources[1].onerror();
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.equal(feed.mode, 'offline', 'failed overview sets mode to offline');
+
+    const streamRetry = activeTimers().find(t => t.ms === 60_000);
+    assert.ok(streamRetry, 'fallback must schedule a 60s SSE retry timer');
+    streamRetry.fired = true;
+    streamRetry.fn();
+    assert.equal(sources.length, 3, 'SSE retry must openStream even while mode is offline');
+
+    // When the retried stream opens, mode returns to live and polling stops.
+    sources[2].onopen();
+    assert.equal(feed.mode, 'live');
+    assert.equal(feed.polling, false);
+    feed.stop();
+  }
 });

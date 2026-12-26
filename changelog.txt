@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - fix(dashboard): scope World fallback overview/activity polling to a generation, cancel polling on stop and live recovery, and keep retrying SSE across offline intervals. Tests: tests/world_feed.mjs.
   - fix(gateway): preserve skipped, malformed and warnings across waiting pulls, send_message wait replies, and parked inbox pages, moving message arrays without cloning. Tests: park_undelivered_preserves_skipped_and_warnings_across_send_and_join, park_undelivered_and_waiting_pull_preserve_malformed_and_warning_only_pages, test_join_pages_moves_messages_sums_skipped_saturatingly_and_preserves_warnings, test_attach_wait_page_forwards_malformed_skipped_and_warnings.
   - perf(dashboard): skip membership scans on unchanged rooms, diff changed rooms in linear time, and sort live_view room members outside the room lock. Tests: test_member_delta_is_linear_and_preserves_order_and_case.
   - fix(bus): flush and sync file snapshots before rename and honor close_checked retry/unread error contract on file-backed buses. Tests: test_save_propagates_final_buffered_write_error_without_promotion, test_file_close_checked_reports_unsaved_unread_and_retries.

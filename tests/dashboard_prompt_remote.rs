@@ -185,3 +185,28 @@ async fn test_remote_prompt_carries_a_self_signed_certificate() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn remote_invite_names_the_https_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = remote(dir.path(), None);
+    let host = "chat.example.com:9481";
+    let cookie = login(&app, host, "https").await;
+    let request = |path: &str, body: Value| {
+        http::Request::post(path)
+            .header("host", host)
+            .header("origin", format!("https://{host}"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .header("x-mentischat-dashboard", "1")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let create = request("/dashboard/api/rooms", json!({"room":"vault"}));
+    assert_eq!(call(&app, create).await.0, 200);
+    let invite = request("/dashboard/api/rooms/vault/invites", json!({}));
+    let (status, _, body) = call(&app, invite).await;
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["server"], format!("https://{host}"));
+}

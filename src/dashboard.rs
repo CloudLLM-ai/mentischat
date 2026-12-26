@@ -353,6 +353,17 @@ impl Dashboard {
             .then(|| format!("https://{host}{DASHBOARD_PATH}"))
     }
 
+    /// CLI and WebSocket paths start at the daemon, not the dashboard page.
+    fn agent_server(&self, headers: &HeaderMap) -> Option<String> {
+        let page = if self.remote {
+            self.remote_page_url(headers)?
+        } else {
+            self.advertised_url(headers)
+        };
+        let page = page.trim_end_matches('/');
+        Some(page.strip_suffix(DASHBOARD_PATH).unwrap_or(page).to_owned())
+    }
+
     fn advertised_url(&self, headers: &HeaderMap) -> String {
         if let Some(url) = self.remote_page_url(headers) {
             return url;
@@ -509,14 +520,10 @@ async fn api_prompt(
     headers: HeaderMap,
     Json(body): Json<PromptBody>,
 ) -> Response {
-    // The advertised URL opens the page. CLI and WebSocket paths start at
-    // the daemon, just as they do in the terminal's Info.url.
-    if ctx.remote && ctx.remote_page_url(&headers).is_none() {
+    let Some(url) = ctx.agent_server(&headers) else {
         return invalid_host();
-    }
-    let page = ctx.advertised_url(&headers);
-    let page = page.trim_end_matches('/');
-    let url = page.strip_suffix(DASHBOARD_PATH).unwrap_or(page);
+    };
+    let url = url.as_str();
     // A self-signed remote certificate is part of the prompt: the agent
     // cannot connect without it.
     let ca = ctx
@@ -1413,6 +1420,9 @@ async fn api_create_invite(
     headers: HeaderMap,
     Json(body): Json<InviteBody>,
 ) -> Response {
+    let Some(server) = ctx.agent_server(&headers) else {
+        return invalid_host();
+    };
     let op = match ctx.operator() {
         Ok(op) => op,
         Err(r) => return *r,
@@ -1465,20 +1475,17 @@ async fn api_create_invite(
         Err(e) => return error(&e),
     };
     match op.issue_invite(&ctx.bus, &room, audience, ttl).await {
-        Ok(token) => {
-            let host = own_host(&headers);
-            Json(json!({
-                "room": token.invite.room,
-                "token": token.to_token(),
-                "id": hex_encode(&token.invite.id),
-                "issuer": token.invite.issuer,
-                "for": body.agent,
-                "publicKey": token.invite.audience.map(|k| k.to_hex()),
-                "expiresAtMs": token.invite.expires_ms,
-                "server": format!("http://{host}"),
-            }))
-            .into_response()
-        }
+        Ok(token) => Json(json!({
+            "room": token.invite.room,
+            "token": token.to_token(),
+            "id": hex_encode(&token.invite.id),
+            "issuer": token.invite.issuer,
+            "for": body.agent,
+            "publicKey": token.invite.audience.map(|k| k.to_hex()),
+            "expiresAtMs": token.invite.expires_ms,
+            "server": server,
+        }))
+        .into_response(),
         Err(e) => error(&e),
     }
 }

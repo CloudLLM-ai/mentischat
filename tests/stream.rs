@@ -525,3 +525,48 @@ async fn dropping_a_stream_wakes_a_parked_pull_for_room_mail_only_when_restored(
     assert_eq!(page.messages[0].id, receipt.id);
     assert_eq!(page.messages[0].body, "room-returned");
 }
+
+#[tokio::test]
+async fn ring_push_falls_back_when_its_own_writes_evict_records() {
+    use mentischat::ring::{RingWriter, MIN_CAPACITY};
+    for cached in [false, true] {
+        let (dir, bus) = fresh_bus("ring_wrap");
+        pair(&bus).await;
+        let ring = RingWriter::create(&dir.path().join("ring"), MIN_CAPACITY, 1).unwrap();
+        let (a, b) = (name("a"), name("b"));
+        let send = || bus.send(&a, &b, "x".repeat(12 * 1024));
+        let count = if cached {
+            send().await.unwrap();
+            let stream = open(&bus, "b");
+            let first = bus
+                .stream_push_frame_via(&stream, Some(&ring))
+                .unwrap()
+                .unwrap();
+            assert!(first.json.contains("messages_ref"));
+            drop(stream);
+            // Leave the cached first record live, but less than one record free.
+            for i in 0..4 {
+                ring.append(&[(100 + i, &vec![0; 12 * 1024])]).unwrap();
+            }
+            assert!(ring.is_live(0));
+            2
+        } else {
+            6
+        };
+        for _ in usize::from(cached)..count {
+            send().await.unwrap();
+        }
+        let stream = open(&bus, "b");
+        let before = ring.written();
+        let frame = bus
+            .stream_push_frame_via(&stream, Some(&ring))
+            .unwrap()
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+        assert_eq!(page["type"], "messages", "cached={cached}");
+        assert_eq!(page["messages"].as_array().unwrap().len(), count);
+        if !cached {
+            assert_eq!(ring.written(), before);
+        }
+    }
+}

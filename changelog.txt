@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - fix(stream): deliver inline if a push would overwrite its own shared ring records. Tests: ring_push_falls_back_when_its_own_writes_evict_records.
   - fix(config): serialize live updates so bus retention and traffic settings match the dashboard after concurrent edits. Tests: test_concurrent_live_sets_apply_in_config_order.
   - fix(dashboard): scope World fallback overview/activity polling to a generation, cancel polling on stop and live recovery, and keep retrying SSE across offline intervals. Tests: tests/world_feed.mjs.
   - fix(gateway): preserve skipped, malformed and warnings across waiting pulls, send_message wait replies, and parked inbox pages, moving message arrays without cloning. Tests: park_undelivered_preserves_skipped_and_warnings_across_send_and_join, park_undelivered_and_waiting_pull_preserve_malformed_and_warning_only_pages, test_join_pages_moves_messages_sums_skipped_saturatingly_and_preserves_warnings, test_attach_wait_page_forwards_malformed_skipped_and_warnings.

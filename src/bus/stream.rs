@@ -624,6 +624,15 @@ fn inline_frame(messages: &[Arc<Msg>]) -> String {
 fn ring_frame(ring: &crate::ring::RingWriter, messages: &[Arc<Msg>]) -> Option<String> {
     use std::fmt::Write as _;
     let wires: Vec<_> = messages.iter().map(|m| m.wire_json()).collect();
+    // All records must coexist, including alignment and record headers.
+    // Avoid spending the entire ring on a push that cannot fit.
+    let required: u64 = wires
+        .iter()
+        .map(|wire| crate::ring::record_size(wire.len() as u64))
+        .sum();
+    if required > ring.capacity() {
+        return None;
+    }
     let mut refs: Vec<Option<crate::ring::RingRef>> = messages
         .iter()
         .zip(&wires)
@@ -663,6 +672,13 @@ fn ring_frame(ring: &crate::ring::RingWriter, messages: &[Arc<Msg>]) -> Option<S
                 }
                 *slot = Some(r);
             }
+        }
+    }
+    // The append can evict cached entries, or even its own first entry
+    // when wrapping wastes the tail. Check once against the final position.
+    if let Some(oldest) = refs.iter().flatten().map(|r| r.pos).min() {
+        if !ring.is_live(oldest) {
+            return None;
         }
     }
     let mut json = String::with_capacity(refs.len() * 40 + 40);

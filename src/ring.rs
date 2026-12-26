@@ -203,7 +203,7 @@ pub const fn max_payload(capacity: u64) -> usize {
 }
 
 /// Bytes a record of `len` payload bytes takes in the data area.
-const fn record_size(len: u64) -> u64 {
+pub(crate) const fn record_size(len: u64) -> u64 {
     (RECORD_HEADER_LEN + len + 7) & !7
 }
 

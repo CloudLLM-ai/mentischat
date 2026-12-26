@@ -466,6 +466,22 @@ fn snapshot_json(view: &LiveView, rate: &Rate, operator: Option<&str>, sec: u64)
     json!({ "rooms": rooms, "agents": agents, "operator": operator })
 }
 
+/// Members added (`new \ old`) and removed (`old \ new`), preserving each
+/// slice's order and exact string casing.
+fn member_delta<'a, T: Eq + std::hash::Hash>(
+    old: &'a [T],
+    new: &'a [T],
+) -> (Vec<&'a T>, Vec<&'a T>) {
+    if old == new {
+        return (Vec::new(), Vec::new());
+    }
+    let old_set: HashSet<&T> = old.iter().collect();
+    let new_set: HashSet<&T> = new.iter().collect();
+    let joined = new.iter().filter(|m| !old_set.contains(m)).collect();
+    let left = old.iter().filter(|m| !new_set.contains(m)).collect();
+    (joined, left)
+}
+
 /// What changed between two looks at the roster, in the order the events are
 /// sent: registrations, new rooms, joins, leaves, member lists, presence and
 /// agent updates, pauses, then deleted rooms and deregistrations.
@@ -492,13 +508,17 @@ fn diff(old: &LiveView, new: &LiveView, operator: Option<&str>) -> Vec<(&'static
             ));
             continue;
         };
-        for m in r.members.iter().filter(|m| !was.members.contains(m)) {
-            out.push(("join", json!({ "room": r.name, "agent": m })));
+        let members_changed = was.members != r.members;
+        if members_changed {
+            let (joined, left) = member_delta(&was.members, &r.members);
+            for m in joined {
+                out.push(("join", json!({ "room": r.name, "agent": m })));
+            }
+            for m in left {
+                out.push(("leave", json!({ "room": r.name, "agent": m })));
+            }
         }
-        for m in was.members.iter().filter(|m| !r.members.contains(m)) {
-            out.push(("leave", json!({ "room": r.name, "agent": m })));
-        }
-        if was.members != r.members || was.admins != r.admins {
+        if members_changed || was.admins != r.admins {
             out.push((
                 "room",
                 json!({ "room": r.name, "change": "members", "members": r.members, "admins": r.admins }),
@@ -817,5 +837,104 @@ mod tests {
         rate.prune(200);
         assert_eq!(rate.per_minute("lobby", 200), 0);
         assert!(rate.rooms.is_empty());
+    }
+
+    #[test]
+    fn test_member_delta_is_linear_and_preserves_order_and_case() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+
+        struct Counted<'a> {
+            name: String,
+            cmps: &'a Cell<usize>,
+        }
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmps.set(self.cmps.get() + 1);
+                self.name == other.name
+            }
+        }
+        impl Eq for Counted<'_> {}
+        impl Hash for Counted<'_> {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.name.hash(state);
+            }
+        }
+
+        let cmps = Cell::new(0);
+        let mk = |names: &[String]| -> Vec<Counted<'_>> {
+            names
+                .iter()
+                .map(|n| Counted {
+                    name: n.clone(),
+                    cmps: &cmps,
+                })
+                .collect()
+        };
+
+        let base_names: Vec<String> = (0..1024).map(|i| format!("Agent-{i:04}")).collect();
+        let old_c = mk(&base_names);
+        let same_c = mk(&base_names);
+        cmps.set(0);
+        let (j_same, l_same) = member_delta(&old_c, &same_c);
+        let stable_cmps = cmps.get();
+        assert!(j_same.is_empty() && l_same.is_empty());
+        assert!(
+            stable_cmps <= 1024,
+            "stable 1024-seat room took {stable_cmps} comparisons (expected <= 1024)"
+        );
+
+        let mut next_names = base_names.clone();
+        next_names[512] = "Agent-9999".into();
+        next_names[5] = "agent-0005".into(); // case change
+        let next_c = mk(&next_names);
+        cmps.set(0);
+        let (j_chg, l_chg) = member_delta(&old_c, &next_c);
+        let changed_cmps = cmps.get();
+        assert!(
+            changed_cmps <= 8 * 1024,
+            "single replacement + case change took {changed_cmps} comparisons (expected linear)"
+        );
+        let joined_names: Vec<&str> = j_chg.iter().map(|c| c.name.as_str()).collect();
+        let left_names: Vec<&str> = l_chg.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(joined_names, vec!["agent-0005", "Agent-9999"]);
+        assert_eq!(left_names, vec!["Agent-0005", "Agent-0512"]);
+
+        // Full `diff` preserves ordered join, leave, and members events.
+        let old_view = LiveView {
+            rooms: vec![crate::bus::LiveRoom {
+                name: "hall".into(),
+                members: base_names,
+                admins: vec![],
+                private: false,
+                secure: false,
+                paused: false,
+                last_id: 0,
+            }],
+            ..Default::default()
+        };
+        let new_view = LiveView {
+            rooms: vec![crate::bus::LiveRoom {
+                name: "hall".into(),
+                members: next_names,
+                admins: vec![],
+                private: false,
+                secure: false,
+                paused: false,
+                last_id: 0,
+            }],
+            ..Default::default()
+        };
+        let events = diff(&old_view, &new_view, None);
+        assert_eq!(
+            names(&events),
+            vec!["join", "join", "leave", "leave", "room"]
+        );
+        assert_eq!(events[0].1["agent"], "agent-0005");
+        assert_eq!(events[1].1["agent"], "Agent-9999");
+        assert_eq!(events[2].1["agent"], "Agent-0005");
+        assert_eq!(events[3].1["agent"], "Agent-0512");
+        assert_eq!(events[4].1["change"], "members");
+        assert_eq!(events[4].1["members"].as_array().unwrap().len(), 1024);
     }
 }

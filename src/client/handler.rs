@@ -971,19 +971,22 @@ async fn send_message_tool(
         if let Ok(page) =
             pull_from_stream(bound, policy, 8, Duration::from_millis(wait_ms), &[]).await
         {
-            if let Some(obj) = receipt.as_object_mut() {
-                obj.insert("messages".into(), page["messages"].clone());
-                obj.insert("remaining".into(), page["remaining"].clone());
-                if let Some(skipped) = page.get("skipped") {
-                    obj.insert("skipped".into(), skipped.clone());
-                }
-                if let Some(warnings) = page.get("warnings") {
-                    obj.insert("warnings".into(), warnings.clone());
-                }
-            }
+            attach_wait_page(&mut receipt, page);
         }
     }
     tool_result(&receipt, false)
+}
+
+fn attach_wait_page(receipt: &mut Value, mut page: Value) {
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("messages".into(), page["messages"].take());
+        obj.insert("remaining".into(), page["remaining"].take());
+        for field in ["skipped", "malformed", "warnings"] {
+            if let Some(val) = page.get_mut(field).map(Value::take) {
+                obj.insert(field.into(), val);
+            }
+        }
+    }
 }
 
 /// Refuse an explicit `idempotency_key` when the daemon does not list
@@ -1781,14 +1784,38 @@ fn with_warning(result: Value, warning: &str) -> Value {
     tool_result(&page, is_error)
 }
 
-/// Two `check_inbox` pages as one: `earlier`'s messages first, `later`'s
-/// counters and extras otherwise.
-fn join_pages(earlier: Value, later: Value) -> Value {
-    let mut page = later;
-    let mut messages = earlier["messages"].as_array().cloned().unwrap_or_default();
-    messages.extend(page["messages"].as_array().cloned().unwrap_or_default());
-    page["messages"] = json!(messages);
-    page
+/// Two `check_inbox` pages as one: `earlier`'s messages and warnings first,
+/// saturating sums for one-time counters (`skipped`, `malformed`), and
+/// `later`'s `remaining` and extras otherwise.
+fn join_pages(mut earlier: Value, mut later: Value) -> Value {
+    let mut messages = take_array(&mut earlier, "messages");
+    messages.extend(take_array(&mut later, "messages"));
+    later["messages"] = Value::Array(messages);
+
+    for counter in ["skipped", "malformed"] {
+        let total = earlier
+            .get(counter)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(later.get(counter).and_then(Value::as_u64).unwrap_or(0));
+        if total > 0 {
+            later[counter] = json!(total);
+        }
+    }
+
+    let mut warnings = take_array(&mut earlier, "warnings");
+    warnings.extend(take_array(&mut later, "warnings"));
+    if !warnings.is_empty() {
+        later["warnings"] = Value::Array(warnings);
+    }
+    later
+}
+
+fn take_array(object: &mut Value, key: &str) -> Vec<Value> {
+    match object.get_mut(key).map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
 }
 
 /// HTTP fallback for `check_inbox` (foreign agent, invalid parameters, or
@@ -1981,5 +2008,65 @@ mod session_args_tests {
             session_args(Some(&mine), &args)["session"],
             json!(mine.as_str())
         );
+    }
+
+    #[test]
+    fn test_join_pages_moves_messages_sums_skipped_saturatingly_and_preserves_warnings() {
+        let earlier = json!({
+            "agent": "Vega",
+            "messages": [{"id": "1", "body": "first-message-payload"}],
+            "remaining": 9,
+            "skipped": 3,
+            "malformed": 1,
+            "warnings": ["w1"],
+        });
+        let later = json!({
+            "agent": "Vega",
+            "messages": [{"id": "2", "body": "second-message-payload"}],
+            "remaining": 2,
+            "skipped": 2,
+            "warnings": ["w2"],
+        });
+        let ptr_earlier = earlier["messages"][0]["body"].as_str().unwrap().as_ptr();
+        let ptr_later = later["messages"][0]["body"].as_str().unwrap().as_ptr();
+        let joined = join_pages(earlier, later);
+        assert_eq!(
+            joined["messages"][0]["body"].as_str().unwrap().as_ptr(),
+            ptr_earlier,
+            "earlier messages moved without cloning"
+        );
+        assert_eq!(
+            joined["messages"][1]["body"].as_str().unwrap().as_ptr(),
+            ptr_later,
+            "later messages moved without cloning"
+        );
+        assert_eq!(joined["skipped"], 5);
+        assert_eq!(joined["malformed"], 1);
+        assert_eq!(joined["remaining"], 2);
+        assert_eq!(joined["warnings"], json!(["w1", "w2"]));
+
+        // Saturating addition on skipped overflow.
+        let saturated = join_pages(
+            json!({"messages": [], "remaining": 0, "skipped": u64::MAX}),
+            json!({"messages": [], "remaining": 0, "skipped": 2}),
+        );
+        assert_eq!(saturated["skipped"], u64::MAX);
+    }
+
+    #[test]
+    fn test_attach_wait_page_forwards_malformed_skipped_and_warnings() {
+        let mut receipt = json!({ "id": "7", "from": "Vega" });
+        let page = json!({
+            "agent": "Vega",
+            "messages": [],
+            "remaining": 0,
+            "skipped": 1,
+            "malformed": 2,
+            "warnings": ["bad frame"],
+        });
+        attach_wait_page(&mut receipt, page);
+        assert_eq!(receipt["skipped"], 1);
+        assert_eq!(receipt["malformed"], 2);
+        assert_eq!(receipt["warnings"], json!(["bad frame"]));
     }
 }

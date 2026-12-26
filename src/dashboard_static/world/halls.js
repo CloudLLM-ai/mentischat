@@ -1,0 +1,206 @@
+// A room's hall, seen from a corner above: four walls with what stands against them, a table
+// with a chair and an open laptop for each agent, furnished by the type of the room's building.
+// Pure data as geometry in art units (geo.js), no DOM and no three.js.
+import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
+
+/** The smallest hall reaches this far from its middle, and a wall stands this high. */
+const HALF = 104, WALL = 66;
+const WOOD = 0x9a6a42, DARK_WOOD = 0x6b4a30, INK = 0x1a2148, BLUE = 0x4a74d0, GREEN = 0x3f9a78, SCREEN = 0x5ad0f0;
+const BOOKS = [0xc8443c, GREEN, BLUE, 0xe0a030, 0x8a5ac8];
+const EDGE = [0, 0, 0, 0.3];
+const PLANKS = 0xb07e50, FLAGSTONES = 0xc4cbe0;
+
+/** Each type's wallpaper, floor, and the four pieces that furnish it. */
+export const INTERIORS = {
+  tower: { paper: 0x3a5ab0, floor: PLANKS, fit: ['desk', 'board', 'rack', 'plant'] },
+  institute: { paper: 0x4a86a8, floor: FLAGSTONES, fit: ['bench', 'board', 'bench', 'plant'] },
+  studio: { paper: 0xc8804a, floor: PLANKS, fit: ['easel', 'couch', 'easel', 'plant'] },
+  bank: { paper: 0x7a68a8, floor: FLAGSTONES, fit: ['safe', 'cabinet', 'column', 'plant'] },
+  library: { paper: 0x5a7a5a, floor: PLANKS, fit: ['shelf', 'shelf', 'desk', 'shelf'] },
+  workshop: { paper: 0x9a6250, floor: PLANKS, fit: ['crate', 'rack', 'desk', 'crate'] },
+  townhall: { paper: 0xb09058, floor: FLAGSTONES, fit: ['flag', 'board', 'column', 'plant'] },
+  broadcast: { paper: 0x46709a, floor: PLANKS, fit: ['rack', 'desk', 'board', 'rack'] },
+  theatre: { paper: 0x8a3a7a, floor: PLANKS, fit: ['machine', 'couch', 'machine', 'machine'] },
+  station: { paper: 0x5a688c, floor: PLANKS, fit: ['locker', 'board', 'desk', 'plant'] },
+  apartments: { paper: 0x5a9080, floor: PLANKS, fit: ['kitchen', 'couch', 'shelf', 'plant'] },
+};
+
+// Furniture stands against a wall: x along it, z out from it.
+const PIECES = {
+  shelf(g, x) {
+    g.box(x - 17, 0, 0, 34, 48, 9, DARK_WOOD);
+    for (let r = 0; r < 4; r++) {
+      g.box(x - 15, 3 + r * 11, 8, 30, 9, 1.4, 0x3a2618);
+      let at = x - 14.5, k = r * 7 + Math.abs(x | 0);
+      while (at < x + 12) {
+        const w = 2 + (k % 3);
+        g.box(at, 3 + r * 11, 8.4, w, 6 + (k % 3), 2.4, BOOKS[k % 5]);
+        at += w + 0.4;
+        k = (k * 3 + 1) & 63;
+      }
+    }
+  },
+  desk(g, x) {
+    g.box(x - 17, 12, 1, 34, 2.4, 16, WOOD).box(x - 16, 0, 2, 3, 12, 14, DARK_WOOD).box(x + 13, 0, 2, 3, 12, 14, DARK_WOOD)
+      .box(x - 9, 17, 4, 18, 12, 2, INK).box(x - 8, 18, 6, 16, 10, 0.6, SCREEN, glow(0.5)).box(x - 2, 14, 4, 4, 3, 2, INK).box(x - 7, 14.4, 11, 14, 1, 4, SILVER);
+  },
+  plant(g, x) {
+    g.lathe(x, 0, 9, [[0, 5, 0xc8704a], [8, 6.4, 0xc8704a]], 8)
+      .lathe(x, 8, 9, [[0, 3, 0x3f9a5a], [6, 9, 0x4fae5a], [16, 8, 0x5cb85a], [26, 0, 0x6fc06a]], 7);
+  },
+  board(g, x) {
+    g.box(x - 20, 18, 0, 40, 26, 1.6, SILVER).box(x - 18.5, 19.5, 1.6, 37, 23, 0.6, 0xf8f9ff, glow(0.1));
+    [[26, CORAL], [18, BLUE], [30, GREEN], [12, GOLD]].forEach(([w, c], r) => g.box(x - 15, 37 - r * 5, 2.2, w, 2, 0.5, c));
+  },
+  bench(g, x) {
+    g.box(x - 19, 0, 1, 38, 14, 14, 0xe4eaf6).box(x - 20, 14, 0, 40, 2, 16, 0x4a5a80);
+    for (const [d, c] of [[-12, TEAL], [0, CORAL], [11, GOLD]]) g.lathe(x + d, 16, 8, [[0, 3.6, c, glow(0.5)], [5, 3.6, c, glow(0.5)], [5, 1.4, 0xd5ecff], [10, 1.4, 0xd5ecff]], 8);
+  },
+  easel(g, x) {
+    g.box(x - 11, 0, 6, 1.6, 40, 1.6, WOOD).box(x + 9.4, 0, 6, 1.6, 40, 1.6, WOOD).box(x - 13, 13, 7, 26, 22, 1.6, 0xf8f4e6)
+      .box(x - 10, 16, 8.6, 9, 9, 0.5, CORAL).box(x + 1, 20, 8.6, 8, 11, 0.5, BLUE).box(x - 8, 27, 8.6, 7, 5, 0.5, GOLD);
+  },
+  couch(g, x) {
+    g.box(x - 19, 0, 2, 38, 7, 16, 0x4a4aa8).box(x - 19, 7, 1, 38, 11, 5, 0x5a5ac0).box(x - 21, 0, 2, 4, 12, 16, 0x5a5ac0)
+      .box(x + 17, 0, 2, 4, 12, 16, 0x5a5ac0).box(x - 12, 7, 7, 9, 7, 3, GOLD).box(x + 4, 7, 7, 9, 7, 3, TEAL);
+  },
+  safe(g, x) {
+    g.box(x - 13, 0, 0, 26, 32, 17, 0x66748c, [KIND.vault], [KIND.vault]).box(x - 10, 4, 17, 20, 24, 1, 0x7e8ca6).box(x - 3, 13, 18, 6, 6, 1.6, GOLD, glow(0.3));
+  },
+  cabinet(g, x) {
+    for (let r = 0; r < 3; r++) g.box(x - 12, r * 10, 0, 24, 9.4, 14, 0x8a96b8).box(x - 4, r * 10 + 5, 14, 8, 1.4, 1, 0x2c3566);
+  },
+  rack(g, x) {
+    g.box(x - 11, 0, 0, 22, 50, 15, 0x1c2550);
+    for (let r = 0; r < 7; r++) {
+      g.box(x - 9, 3 + r * 6.5, 15, 18, 5, 0.8, 0x2e3a74).box(x - 7, 5 + r * 6.5, 15.8, 2, 2, 0.5, r % 3 ? TEAL : GOLD, glow(0.9))
+        .box(x - 3, 5 + r * 6.5, 15.8, r % 2 ? 8 : 5, 1.4, 0.5, SCREEN, glow(0.5));
+    }
+  },
+  crate(g, x) {
+    g.box(x - 12, 0, 2, 17, 15, 15, 0xb0793c).box(x - 12.5, 6, 1.5, 18, 2.4, 16, 0x7a5028).box(x + 6, 0, 5, 11, 11, 11, 0xc08a4a).box(x - 9, 15, 4, 11, 10, 11, 0xc08a4a);
+  },
+  column(g, x) {
+    g.box(x - 7, 0, 0, 14, 4, 14, STONE).lathe(x, 4, 7, [[0, 5.4, WHITE], [50, 4.6, WHITE]], 9).box(x - 7, 54, 0, 14, 5, 14, STONE);
+  },
+  machine(g, x) {
+    g.box(x - 10, 0, 0, 20, 44, 14, BOOKS[Math.abs(x | 0) % 5]).box(x - 10, 14, 14, 20, 3, 6, INK).box(x - 7, 22, 14, 14, 12, 0.8, TEAL, glow(0.8))
+      .box(x - 9, 38, 14, 18, 5, 1.4, GOLD, glow(0.7)).box(x - 4, 17, 16, 1.6, 4, 1.6, SILVER).box(x + 2, 17, 16, 2.4, 1.4, 2.4, CORAL, glow(0.6));
+  },
+  locker(g, x) {
+    for (const d of [-13, -4, 5]) {
+      g.box(x + d, 0, 0, 8.6, 42, 12, 0x5a78b0).box(x + d + 2, 34, 12, 4.6, 1, 0.5, 0x24305a).box(x + d + 2, 31, 12, 4.6, 1, 0.5, 0x24305a).box(x + d + 6, 20, 12, 1, 4, 0.8, SILVER);
+    }
+  },
+  kitchen(g, x) {
+    g.box(x - 20, 0, 0, 40, 14, 14, 0xf0ead8).box(x - 20.5, 14, 0, 41, 2, 15, 0x8a5a34).box(x - 8, 3, 14, 13, 9, 0.7, INK)
+      .box(x + 9, 16, 4, 7, 8, 7, 0xc8443c).box(x - 16, 16, 5, 5, 4, 5, WHITE).box(x - 20, 36, 0, 40, 12, 8, 0xe0d6b8);
+  },
+  flag(g, x) {
+    g.box(x - 1, 0, 6, 2, 54, 2, GOLD).box(x + 1, 34, 6.5, 18, 18, 1, 0x22368f).box(x + 5, 40, 7.5, 10, 6, 0.5, TEAL, glow(0.4));
+  },
+};
+
+/** The table's radius for `seats` agents, in art units. */
+const tableOf = seats => 20 + seats * 4.5;
+
+/** How a hall of `seats` agents measures, in tiles: `half` from the middle to its walls,
+ * `table` the table's radius, `chair` how far from the middle its agents sit and `height` their
+ * seat's. */
+export function hallSize(seats) {
+  const table = tableOf(seats);
+  return { half: Math.max(HALF, table + 44) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE };
+}
+
+/** The way seat `i` of `seats` lies from the middle of the table: an angle from the x axis. */
+export const seatAngle = (i, seats) => Math.PI / 2 + (i / Math.max(1, seats)) * Math.PI * 2;
+
+/** The floor, rug, table, mat before the door, and at each seat a chair and a laptop. */
+function furnishings(look, half, colors) {
+  const g = new Geo(), seats = colors.length, table = tableOf(seats), { paper, floor } = look;
+  g.box(-half - 5, -9, -half - 5, half * 2 + 10, 9, half * 2 + 10, 0x2c3566, EDGE, [KIND.roof, 0, 0, 0.2], floor);
+  g.lathe(0, 0, 0, [[0, table + 34, paper, EDGE], [0.7, table + 34, paper, EDGE], [0.7, table + 30, 0xe8dcc0, EDGE],
+    [0.9, table + 30, 0xe8dcc0, EDGE], [0.9, table + 27, paper, EDGE], [1.1, table + 27, paper, EDGE]], 24);
+  g.lathe(0, 0, 0, [[0, 9, 0x5a3a22], [10, 7, 0x5a3a22], [10, table, 0x7a5030], [13, table + 1, 0xa87448], [13.2, table - 2, 0xb8824f]], 20);
+  g.box(-14, 0, half - 16, 28, 0.8, 20, TEAL, [0, 0, 0, 0.2]);
+  colors.forEach((color, i) => {
+    const a = seatAngle(i, seats), x = Math.cos(a), z = Math.sin(a), turn = Math.atan2(-x, -z);
+    g.add(new Geo().box(-6, 0, -5, 12, 6, 10, DARK_WOOD).box(-6, 6, -7, 12, 13, 2.4, 0x7a5636)
+      .place(turn, x * (table + 14), z * (table + 14)));
+    const laptop = new Geo().box(-5, 13.2, -3, 10, 0.8, 6, 0x2a3464).box(-5, 14, -3.4, 10, 6.4, 1, color).box(8, 13.2, -1, 3, 3.4, 3, WHITE);
+    g.add(laptop.place(turn, x * (table - 7), z * (table - 7)));
+  });
+  return g;
+}
+
+/** The sign over the back wall: the Mentis mark on a dark screen. `mark` is `{ runs, width,
+ * height }`, runs `[x, y, length]` of lit cells. */
+function sign(g, mark, z) {
+  g.box(-34, 20, z + 5, 68, 36, 2, 0x101a50).box(-32, 22, z + 7, 64, 32, 0.6, 0x16246c, glow(0.12));
+  const cell = 51 / mark.width;
+  for (const [x, y, n] of mark.runs) g.box((x - mark.width / 2) * cell, 24.5 + (mark.height - y) * cell * 0.77, z + 7.6, n * cell, cell * 0.77, 0.8, TEAL, glow(0.8));
+}
+
+function window_(g, x, z, paused) {
+  g.box(x - 15, 26, z + 5, 30, 28, 1, WHITE);
+  if (paused) {
+    for (let q = 0; q < 4; q++) g.box(x - 15, 28 + q * 6.6, z + 6, 30, 5, 1, q % 2 ? 0xa87440 : 0x8a5a30);
+  } else {
+    g.box(x - 13, 28, z + 6, 26, 24, 0.4, 0x8ed0f0, glow(0.45)).box(x - 1, 28, z + 6.2, 2, 24, 0.8, WHITE).box(x - 13, 39, z + 6.2, 26, 2, 0.8, WHITE);
+  }
+}
+
+/** A members-only room hangs a padlock beside the sign. */
+function padlock(g, z) {
+  g.box(-52, 34, z + 5, 11, 9, 2.4, 0xffc83c, glow(0.45)).ring(-46.5, 43, z + 6.2, 3.8, 2, SILVER, glow(0.12), 0, 9)
+    .box(-47.5, 36.5, z + 7.4, 2, 4, 0.6, 0x2a1a00);
+}
+
+/** What stands against a wall is drawn in front of it: move pieces to the wall's face. */
+function against(g, name, x, z) {
+  const piece = new Geo();
+  PIECES[name](piece, x);
+  g.add(piece.place(0, 0, z + 5));
+}
+
+/** Wall `w` (0 the back, 1 the left, 2 the front with the door, 3 the right) with all on it,
+ * drawn along x at the back and then turned to its side. */
+function wall(w, look, half, room, mark) {
+  const g = new Geo(), z = -5, { paper, fit } = look, front = w === 2;
+  if (front) {
+    g.box(-half, 0, z, half - 16, WALL, 5, paper, EDGE).box(16, 0, z, half - 16, WALL, 5, paper, EDGE).box(-16, 40, z, 32, WALL - 40, 5, paper, EDGE)
+      .box(-18, 0, z - 0.6, 3, 42, 6.2, DARK_WOOD).box(15, 0, z - 0.6, 3, 42, 6.2, DARK_WOOD).box(-18, 40, z - 0.6, 36, 3, 6.2, DARK_WOOD);
+  } else {
+    g.box(-half, 0, z, half * 2, WALL, 5, paper, EDGE).box(-half, 0, 0, half * 2, 4, 1.2, 0x5a3a22);
+  }
+  g.box(-half - 5, WALL, z - 1, half * 2 + 10, 3, 7, WHITE, EDGE);
+  const far = half - HALF;
+  if (w === 0) {
+    sign(g, mark, z);
+    if (room.private) padlock(g, z);
+    against(g, fit[0], -72 - far, z);
+    against(g, fit[1], 72 + far, z);
+  } else {
+    for (const x of front ? [-60, 60] : [-44, 44]) window_(g, x, z, room.paused);
+    if (front) {
+      against(g, 'plant', -88 - far, z);
+      against(g, 'plant', 88 + far, z);
+    } else {
+      against(g, fit[2], (w === 1 ? -80 : 80) + (w === 1 ? -far : far), z);
+      against(g, fit[w === 1 ? 0 : 1], 0, z);
+      against(g, fit[3], (w === 1 ? 82 : -82) + (w === 1 ? far : -far), z);
+    }
+  }
+  const angle = (w * Math.PI) / 2;
+  return { geo: g.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) };
+}
+
+/**
+ * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, `room` is
+ * `{ private, paused }`. Returns `{ fixed, walls }`; `walls` lists `{ geo, x, z }` with the way
+ * each wall faces from the middle of the room.
+ */
+export function hallFor(type, colors, room, mark) {
+  const look = INTERIORS[type], half = hallSize(colors.length).half * TILE;
+  return { fixed: furnishings(look, half, colors), walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
+}

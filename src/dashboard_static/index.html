@@ -1393,7 +1393,7 @@ function renderSettings() {
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
             <dt>Read mail kept</dt><dd>${span(d.retention.readTtlSecs)}</dd>
             <dt>Idle agents kept</dt><dd>${span(d.retention.agentTtlSecs)}</dd>
-            <dt>HTTP gateway</dt><dd>${gatewayLine(d.gateway)}${gatewaySwitch(d.gateway)}</dd>
+            <dt>HTTP gateway</dt><dd class="spread"><span>${gatewayLine(d.gateway)}</span>${gatewaySwitch(d.gateway)}</dd>
           </dl>
         </div>
       </div>

@@ -35,6 +35,7 @@
   - feat(dashboard): one size scale: buttons, fields and menu links at least 40 px high (44 px on a phone), and no button, label or table text under 13 px.
   - feat(dashboard): the Overview shows what needs you (an agent away with unread mail, a name two sessions use, paused rooms) and one card with the dashboard's address, the gateway and whether writes are signed.
   - feat(dashboard): agents read at a glance: Live or Away in words and shape, with a separate "was shared" mark,, simpler cards with Details, and on the Agents page a Message button and a Manage menu that says what each action does. The overview's cards and table say Agents, Cards and Unread. Needs attention reports a name two sessions use only while the daemon's takeover count rises.
+  - feat(dashboard): Rooms opens its New room form from a button, its table says who can join and your role, and pause and delete are in a Manage menu. One room shows the chat and its members first, each member's actions in a menu, with invite token, banned and details folded away.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

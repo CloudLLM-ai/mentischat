@@ -115,6 +115,22 @@ kbd { padding: 0 5px; font-size: var(--small); color: var(--text); background: v
 .card, .panel { padding: 18px 20px; margin-bottom: 20px; min-width: 0; }
 .card.empty { padding: 28px; }
 .card p.muted { margin: 10px 0 0; }
+.fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.fields label { display: grid; gap: 5px; font-size: 0.95rem; color: var(--text-2); }
+.fields .grow { flex: 1 1 180px; }
+.people { list-style: none; margin-bottom: 14px; }
+.people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; border-bottom: 1px solid var(--line); }
+.people small { display: block; font-size: var(--small); color: var(--text-2); }
+.people .who { white-space: normal; }
+/* A room: the chat first, its people beside it, rare settings folded. */
+.room-cols { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start; }
+@media (max-width: 1100px) { .room-cols { grid-template-columns: minmax(0, 1fr); } }
+.fold { padding: 6px 20px; }
+.fold summary { min-height: var(--tap); display: flex; align-items: center; cursor: pointer; font-family: var(--px-sm); font-weight: 700; color: var(--text); }
+.fold summary .count { margin-left: 8px; }
+.fold summary::after { content: ""; width: 8px; height: 8px; margin-left: auto; border: solid var(--amber); border-width: 0 2px 2px 0; transform: rotate(45deg) translate(-2px, -2px); }
+.fold[open] { padding-bottom: 18px; }
+.fold[open] summary::after { transform: rotate(-135deg) translate(-2px, -2px); }
 .card-title, .panel h2 {
   font-family: var(--px-sm); font-size: 1rem; font-weight: 700; color: var(--text); text-shadow: 2px 2px 0 var(--ink);
   margin: 0 0 14px; padding-bottom: 10px; border-bottom: 2px dashed var(--edge-mid);
@@ -266,6 +282,7 @@ tr.clickable:focus-visible { outline-offset: -3px; }
 .save-file { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
 .save-file::before { content: ""; flex: none; width: 12px; height: 16px; background: linear-gradient(var(--amber) 0 0) 2px 11px / 8px 3px no-repeat, var(--brand); clip-path: polygon(0 0, 66% 0, 100% 25%, 100% 100%, 0 100%); }
 .save-file.private::before { background: linear-gradient(var(--amber) 0 0) 2px 11px / 8px 3px no-repeat, var(--violet); }
+tr.clickable:hover .save-file { text-decoration: underline; }
 .save-desc { margin-top: 2px; padding-left: 22px; font-size: var(--small); color: var(--text-3); }
 
 /* ── Party: the agents, each with its portrait ────────────────────────── */
@@ -386,7 +403,7 @@ select option { background: var(--panel); }
 #toast.err { display: block; color: #ffd9df; background: #4a1028; border-color: var(--coral); }
 
 /* ── Chat: a dialogue window ──────────────────────────────────────────── */
-.chat { display: flex; flex-direction: column; height: min(560px, 70vh); min-height: 300px; }
+.chat { display: flex; flex-direction: column; height: calc(100vh - 230px); min-height: 420px; }
 .chat .log { flex: 1; overflow-y: auto; padding: 6px 12px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
 .chat .msg { --who: var(--text); display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 12px; padding: 10px 0; border-bottom: 2px dashed var(--line); }
 .chat .msg:last-child { border-bottom: 0; }
@@ -398,7 +415,10 @@ select option { background: var(--panel); }
 .chat .msg .body { grid-column: 2; font-size: 1.02rem; line-height: 1.55; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .chat .msg .badge { margin: 0; }
 .chat form { margin-top: 10px; }
+/* The send button stays level with the foot of the field. */
+.chat .form-row { align-items: flex-end; }
 .chat textarea { max-height: 200px; }
+.chat-card { padding: 14px; }
 .chat .hint { margin: 6px 0 0; font-size: var(--small); color: var(--text-2); }
 .chat .hint code { color: var(--amber); }
 
@@ -469,7 +489,9 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 .agents-sort, .under-name { display: none; }
 /* Narrower than this the whole table does not fit: the buttons stay in sight. */
 @media (min-width: 601px) and (max-width: 1439px) {
-  .agents-table .wide { display: none; }
+  .agents-table .wide, .rooms-table .wide { display: none; }
+  .rooms-table .under-name { display: block; }
+  .rooms-table td:first-child { min-width: 200px; }
   .agents-table .under-name { display: block; font-size: var(--small); color: var(--text-2); }
   .agents-table .row-actions { flex-direction: column; align-items: stretch; gap: 6px; }
   .agents-table .row-actions .menu > summary { width: 100%; }
@@ -480,10 +502,20 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 .arrow { display: inline-block; margin-left: 7px; border: 5px solid transparent; }
 .arrow.asc { border-bottom-color: var(--amber); transform: translateY(-3px); }
 .arrow.desc { border-top-color: var(--amber); transform: translateY(3px); }
+.agents-table th { padding-top: 2px; padding-bottom: 2px; }
 .agents-table td, .agents-table th { padding-left: 6px; padding-right: 6px; }
 .agents-table .fp { font-size: var(--small); }
 @media (max-width: 600px) {
   .agents-sort { display: block; flex: 1 1 100%; }
+  .rooms-table, .rooms-table tbody, .rooms-table tr, .rooms-table td { display: block; }
+  .rooms-table thead { display: none; }
+  .rooms-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }
+  .rooms-table td { padding: 4px 0; border: 0; }
+  .rooms-table tr.clickable > td:first-child { padding-left: 30px; }
+  .rooms-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .rooms-table td[data-label]::before { content: attr(data-label); flex: none; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
+  .rooms-table td.actions { width: auto; }
+  .chat { height: 62vh; }
   .agents-table, .agents-table tbody, .agents-table tr, .agents-table td { display: block; }
   .agents-table thead { display: none; }
   .table-wrap:has(.agents-table) { overflow: visible; border: 0; background: none; box-shadow: none; }

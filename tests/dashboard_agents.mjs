@@ -199,4 +199,3 @@ test('a name counts as shared only while its takeover count is seen to rise', ()
   assert.equal(seen.get('Vega').until, 0, 'a fallen count starts over');
   assert.equal(A.noteTakeovers(seen, at(0, 'Orion'), 7 * minute).has('Vega'), false, 'an agent that left is forgotten');
 });
-

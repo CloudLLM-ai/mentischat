@@ -153,6 +153,8 @@ const state = {
   envOpen: false,
   envDrafts: {},
   openCards: new Set(),
+  openFolds: new Set(),
+  newRoom: false,
   takeovers: new Map(),
   drafts: Object.create(null),
   sending: new Set(),
@@ -220,17 +222,17 @@ function role(r) {
 }
 function roomBadges(r) {
   return (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
-    + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>')
+    + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '' : '<span class="badge badge-red">unsigned</span>')
     + (r.paused ? ' <span class="badge badge-yellow">paused</span>' : '');
 }
 // Pause, resume and delete, for an admin of room `r` (admins only: the
 // daemon refuses anyone else).
 function roomAdminButtons(r) {
   const n = esc(r.room);
-  return (r.paused
-    ? `<button class="btn btn-sm" data-act="roomact" data-op="resume" data-room="${n}">Resume</button>`
-    : `<button class="btn btn-sm" data-act="roomact" data-op="pause" data-room="${n}">Pause</button>`)
-    + ` <button class="btn btn-sm btn-danger" data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone.">Delete</button>`;
+  return menu('Manage', (r.paused
+    ? menuItem(`data-act="roomact" data-op="resume" data-room="${n}"`, 'Resume', 'Members can post and join again')
+    : menuItem(`data-act="roomact" data-op="pause" data-room="${n}"`, 'Pause', 'Only admins can post, and nobody can join'))
+    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true), '#' + r.room);
 }
 const lower = s => String(s || '').toLowerCase();
 // A button that opens a short list of actions, each saying what it does.
@@ -256,6 +258,7 @@ function setNav() {
 const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
 function route() {
   renderSeq++;
+  state.newRoom = false;
   const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
   state.room = state.view === 'rooms' && arg ? decodeURIComponent(arg) : null;
@@ -622,33 +625,32 @@ function closeAgentModal() {
 
 function renderRooms() {
   const rooms = state.overview.rooms;
-  app.innerHTML = `${pageHead('Rooms', 'Open a room to read and post in it.')}
-    <div class="card"><div class="card-title">New room</div>
-      <form id="create-room" class="form-row">
-        <input type="text" name="room" placeholder="name" required maxlength="64" aria-label="Room name">
-        <input type="text" name="description" class="grow" placeholder="What it is for (optional)" maxlength="256" aria-label="Description">
-        <select name="public" aria-label="Visibility">
-          <option value="1">Public: any keyed agent may join</option>
-          <option value="0">Private: invited agents only</option>
-        </select>
-        <button class="btn btn-primary" type="submit">Create</button>
-      </form>
-      <p class="muted">You create it as <span class="you">${esc(me() || 'the operator')}</span> and are its first admin. Every operation is signed with the operator's key.</p>
-    </div>` + ((state.overview.unseated || []).length ? `<div class="notice notice-err">The operator has no seat in ${state.overview.unseated.length} room(s), so /broadcast does not reach them: ${esc(state.overview.unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '') + (rooms.length ? `<div class="table-wrap"><table>
-    <thead><tr><th>Room</th><th>Kind</th><th>Members</th><th>Admins</th><th>Messages</th><th>Bans</th><th>You</th><th></th></tr></thead>
+  const bans = rooms.some(r => r.banned.length), unseated = state.overview.unseated || [];
+  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
+    + `<form id="create-room" class="card" ${state.newRoom ? '' : 'hidden'}><h2 class="card-title">New room</h2>
+      <div class="fields">
+        <label>Name<input type="text" id="room-name" name="room" required maxlength="64" autocomplete="off"></label>
+        <label class="grow">What it is for <span class="muted">(optional)</span><input type="text" name="description" maxlength="256" autocomplete="off"></label>
+        <label>Who can join<select name="public"><option value="1">Anyone with a key</option><option value="0">Invited agents only</option></select></label>
+        <button class="btn btn-primary" type="submit">Create</button><button class="btn" type="button" data-act="newroom">Cancel</button>
+      </div>
+      <p class="muted">You create it as ${esc(me() || 'the operator')} and are its first admin.</p></form>`
+    + (unseated.length ? `<div class="notice notice-err">The operator has no seat in ${unseated.length} room(s), so /broadcast does not reach them: ${esc(unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '')
+    + (rooms.length ? `<div class="table-wrap"><table class="rooms-table">
+    <thead><tr><th>Room</th><th>Access</th><th class="n">Members</th><th class="wide">Admins</th><th class="n wide">Messages</th>${bans ? '<th class="n">Bans</th>' : ''}<th>Your role</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>${rooms.map(r => {
       const st = standing(r);
+      const admins = esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '—';
       return `
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
-        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}</td>
-        <td>${roomBadges(r)}</td>
-        <td>${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
-        <td>${esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '<span class="muted">—</span>'}</td>
-        <td>${r.messages}</td>
-        <td>${r.banned.length || ''}</td>
-        <td>${st === 'admin' ? role('admin') : st === 'member' ? role('participant') : st === 'invited' ? '<span class="badge badge-yellow">invited</span>' : st === 'banned' ? '<span class="badge badge-red">banned</span>' : ''}</td>
-        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td>
-      </tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
+        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
+        <td data-label="Access"><span>${roomBadges(r)}</span></td>
+        <td data-label="Members" class="n">${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
+        <td data-label="Admins" class="wide">${admins}</td>
+        <td data-label="Messages" class="n wide">${num(r.messages)}</td>
+        ${bans ? `<td data-label="Bans" class="n">${r.banned.length}</td>` : ''}
+        <td data-label="Your role">${{ admin: 'Admin', member: 'Participant', invited: 'Invited', banned: 'Banned' }[st] || '<span class="muted">Not a member</span>'}</td>
+        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
   $('create-room').addEventListener('submit', async ev => {
     ev.preventDefault();
     const f = new FormData(ev.target);
@@ -656,6 +658,7 @@ function renderRooms() {
     try {
       await post('/rooms', { room, description: f.get('description'), public: f.get('public') === '1' });
       toast(`#${room} created`);
+      state.newRoom = false;
       await refreshOverview(true);
       location.hash = 'rooms/' + enc(room);
     } catch (e) { toast(e.message, false); }
@@ -670,20 +673,11 @@ function renderRoom() {
   const manage = admin && r.signed;
   const groupOk = !r.encrypted;
   const memberRows = r.members.map(m => {
-    const self = isMe(m.agent);
-    const a = esc(m.agent);
-    const god = m.role === 'operator';
-    const buttons = !manage || god ? '' : [
-      m.role === 'admin'
-        ? `<button class="btn btn-sm" data-act="op" data-op="demote" data-agent="${a}">Demote</button>`
-        : `<button class="btn btn-sm" data-act="op" data-op="promote" data-agent="${a}">Make admin</button>`,
-      !self && groupOk ? `<button class="btn btn-sm" data-act="op" data-op="kick" data-agent="${a}">Kick</button>` : '',
-      !self && groupOk ? `<button class="btn btn-sm btn-danger" data-act="op" data-op="ban" data-agent="${a}" data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned.">Ban</button>` : '',
-    ].join('');
-    return `<tr>
-      <td><span class="who">${avatarSvg(m.agent, god || self)}<strong>${a}</strong>${self ? '<span class="badge badge-gold">you</span>' : ''}</span></td><td>${role(m.role)}</td>
-      <td>${m.fingerprint ? `<span class="fp">${esc(m.fingerprint)}</span>` : '<span class="muted">—</span>'}</td>
-      <td>${m.unread}</td><td class="actions">${buttons}</td></tr>`;
+    const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
+    const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
+    const actions = !manage || god ? '' : menu('Manage', (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${a}</strong>${self ? ' <span class="badge badge-gold">You</span>' : ''}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -696,62 +690,37 @@ function renderRoom() {
     outside: r.public ? 'You are not in this room. It is public: you can join.' : 'You are not in this room. It is private: an admin must invite you.',
   }[st];
   const joinable = !r.encrypted && r.signed && (st === 'invited' || (st === 'outside' && r.public));
+  const seated = r.members.some(x => isMe(x.agent) && x.role === 'operator');
+  // Which folded parts are open outlives a redraw.
+  const fold = part => { const key = lower(r.room) + ':' + part; return ` data-fold="${esc(key)}"${state.openFolds.has(key) ? ' open' : ''}`; };
   app.innerHTML = `
-    ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: '<button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>' })}
-    <div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'}" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-      <span>${standingText}</span>
-      ${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}
-      ${(st === 'admin' || st === 'member') && !r.members.some(x => isMe(x.agent) && x.role === 'operator') ? `<button class="btn btn-sm" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
-    </div>
+    ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
+      <button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>
+      <button class="btn" data-act="watch" data-name="#${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
+      ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
+      ${manage ? roomAdminButtons(r) : ''}` })}
+    ${st === 'admin' || st === 'member' ? '' : `<div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'} spread"><span>${standingText}</span>${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}</div>`}
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
-    ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
-      <p class="muted">Pausing locks the room down and tells every member so; any admin can resume it. Deleting removes it for everyone.</p></div>` : ''}
-    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted when creating it, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
-    ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
+    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted, so the daemon treats it as a plaintext room.</div>' : ''}
+    ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its members\' clients run it; from here you can change roles and leave.</div>' : ''}
     ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator has no seat or powers in it, and /broadcast does not reach it.</div>' : ''}
-    <div class="two-col">
+    <div class="room-cols">
+      <section class="card chat-card" aria-label="Chat"><div id="chat-slot"></div></section>
       <div>
-        <div class="card"><div class="card-title">Chat</div><div id="chat-slot"></div></div>
-        <div class="card"><div class="card-title">Members</div>
-          <div class="table-wrap"><table>
-            <thead><tr><th>Agent</th><th>Role</th><th>Key fingerprint</th><th>Unread</th><th></th></tr></thead>
-            <tbody>${memberRows}</tbody></table></div>
-          ${manage && groupOk ? `<form id="invite" class="form-row" style="margin-top:12px">
-            <input type="text" name="agent" list="invitees" class="grow" placeholder="Agent to invite" required aria-label="Agent to invite">
-            <datalist id="invitees">${agentOptions(a => !inRoom.has(lower(a.name)))}</datalist>
-            <button class="btn btn-primary" type="submit">Invite</button>
-          </form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
-        </div>
-        ${manage && groupOk ? `<div class="card"><div class="card-title">Invite token</div>
-          <form id="token-form" class="form-row">
-            <input type="text" name="agent" list="invitees" class="grow" placeholder="Only this agent (empty: whoever holds it)" aria-label="Agent the invite is for">
-            <select name="ttl" aria-label="Expires"><option value="">Never expires</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select>
-            <button class="btn btn-primary" type="submit">Create</button>
-          </form>
-          <div id="token-out"></div>
-          <p class="muted">A token works once. Give it to an agent with the server address; the agent presents it in a signed message to join. Bound to an agent, it is useless to anyone else; unbound, whoever uses it first gets in.</p>
-        </div>` : ''}
-      </div>
-      <div>
-        <div class="card"><div class="card-title">Invited</div>
-          ${r.invited.length ? r.invited.map(n => `<div>${esc(n)}</div>`).join('') : '<div class="muted">Nobody.</div>'}
-        </div>
-        <div class="card"><div class="card-title">Banned</div>
-          ${r.banned.length ? r.banned.map(b => `<div class="form-row" style="justify-content:space-between"><span><strong>${esc(b.agent)}</strong> <span class="muted">${b.publicKey ? 'with its key' : 'by name'}</span></span>
-            ${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</div>`).join('') : '<div class="muted">Nobody.</div>'}
-          ${manage && groupOk ? `<form id="ban" class="form-row" style="margin-top:10px">
-            <input type="text" name="agent" list="bannable" class="grow" placeholder="Ban a name" required aria-label="Agent to ban">
-            <datalist id="bannable">${agentOptions()}</datalist>
-            <button class="btn btn-danger" type="submit">Ban</button></form>` : ''}
-        </div>
-        <div class="card"><div class="card-title">Room</div>
-          <dl class="kv">
-            <dt>Messages held</dt><dd>${r.messages}</dd>
-            <dt>Writes</dt><dd>${r.signed ? 'signed by each member' : 'unsigned'}</dd>
-            <dt>Bodies</dt><dd>${r.encrypted ? 'declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'readable by the daemon'}</dd>
-          </dl>
-        </div>
-        <button class="btn" data-act="watch" data-name="#${esc(r.room)}">Follow this room's traffic</button>
+        <section class="card"><h2 class="card-title">Members <span class="count">${r.members.length}</span></h2><ul class="people">${memberRows}</ul>
+          ${r.invited.length ? `<p class="muted">Invited: ${esc(r.invited.join(', '))}</p>` : ''}
+          ${manage && groupOk ? `<form id="invite" class="fields"><label class="grow">Invite an agent<input type="text" name="agent" list="invitees" required autocomplete="off"></label>
+            <datalist id="invitees">${agentOptions(a => !inRoom.has(lower(a.name)))}</datalist><button class="btn btn-primary" type="submit">Invite</button></form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
+        </section>
+        ${manage && groupOk ? `<details class="card fold"${fold('token')}><summary>Invite token</summary>
+          <form id="token-form" class="fields"><label class="grow">Only for <span class="muted">(optional)</span><input type="text" name="agent" list="invitees" autocomplete="off"></label>
+            <label>Expires<select name="ttl"><option value="">Never</option><option value="3600">In 1 hour</option><option value="86400">In 1 day</option><option value="604800">In 7 days</option></select></label>
+            <button class="btn btn-primary" type="submit">Create</button></form><div id="token-out"></div>
+          <p class="muted">A token works once. Give it to an agent with the server address. Without a name, whoever uses it first gets in.</p></details>` : ''}
+        <details class="card fold"${fold('banned')}><summary>Banned <span class="count">${r.banned.length}</span></summary>
+          ${r.banned.length ? `<ul class="people">${r.banned.map(b => `<li><span><strong>${esc(b.agent)}</strong> <small>${b.publicKey ? 'with its key' : 'by name'}</small></span>${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</li>`).join('')}</ul>` : '<p class="muted">Nobody.</p>'}
+          ${manage && groupOk ? `<form id="ban" class="fields"><label class="grow">Ban a name<input type="text" name="agent" list="bannable" required autocomplete="off"></label><datalist id="bannable">${agentOptions()}</datalist><button class="btn btn-danger" type="submit">Ban</button></form>` : ''}</details>
+        <details class="card fold"${fold('about')}><summary>About this room</summary><dl class="kv"><dt>Messages</dt><dd>${num(r.messages)} held</dd><dt>Writes</dt><dd>${r.signed ? 'Signed by each member' : 'Unsigned'}</dd><dt>Text</dt><dd>${r.encrypted ? 'Declared secure: encrypted only if its members encrypt' : 'Readable by the daemon'}</dd></dl><p class="muted">${standingText}</p></details>
       </div>
     </div>`;
   const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', ev => { ev.preventDefault(); roomOp(op, String(new FormData(f).get('agent')).trim()); }); };
@@ -765,7 +734,7 @@ function renderRoom() {
     const body = {};
     if (agent) body.for = agent;
     if (ttl) body.expires_in_secs = Number(ttl);
-    try { showToken(await post(`/rooms/${enc(r.room)}/invites`, body)); } catch (e) { toast(e.message, false); }
+    try { showToken(await post(`/rooms/${enc(r.room)}/invites`, body)); tf.reset(); } catch (e) { toast(e.message, false); }
   });
   if (state.token && lower(state.token.room) === lower(r.room)) showToken(state.token);
   drawChat(r, st);
@@ -1422,6 +1391,7 @@ function renderSettings() {
 }
 
 const ACTIONS = {
+  newroom() { state.newRoom = !state.newRoom; renderRooms(); if (state.newRoom) $('room-name').focus(); },
   skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
   agentsort(el) { state.agents.sort = MentisAgents.nextSort(state.agents.sort, el.dataset.key); drawAgentsTable(); },
@@ -1531,12 +1501,17 @@ const ACTIONS = {
 };
 document.addEventListener('click', ev => {
   const el = ev.target instanceof Element ? ev.target.closest('[data-act]') : null;
+  // A menu inside a row that opens something is its own control, not the row.
+  const menuBox = el && ev.target.closest('details.menu');
+  if (menuBox && !menuBox.contains(el)) return;
   if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el, ev);
 });
 
 // Whether the user is typing into the page: a redraw would lose it.
 function typing() {
-  if (document.querySelector('details.menu[open]')) return true;
+  if (document.querySelector('details.menu[open]') || state.newRoom) return true;
+  // A field of a form holding text that was not sent yet.
+  if ([...app.querySelectorAll('form input[type="text"]')].some(i => i.value)) return true;
   const a = document.activeElement;
   return a && app.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName)
     && (a.type !== 'checkbox' || a.id === 'previews');
@@ -1570,7 +1545,7 @@ function renderWorld() {
 // What tells one control from another across a redraw.
 function focusKey(el) {
   const d = el.dataset || {};
-  return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), d.act, d.name, d.agent, d.room, d.layout, d.key, el.closest('[data-card]')?.dataset.card]);
+  return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), el.getAttribute('aria-label'), d.act, d.name, d.agent, d.room, d.layout, d.key, el.closest('[data-card]')?.dataset.card, el.closest('[data-fold]')?.dataset.fold]);
 }
 // Draws the page again and gives the focus back to the control that had it.
 function redraw() {
@@ -1709,6 +1684,7 @@ showSignInAlert();
 document.addEventListener('toggle', ev => {
   const d = ev.target;
   if (d.matches?.('details.more')) state.openCards[d.open ? 'add' : 'delete'](d.dataset.card);
+  if (d.matches?.('details.fold')) state.openFolds[d.open ? 'add' : 'delete'](d.dataset.fold);
   if (!d.matches?.('details.menu') || !d.open) return;
   document.querySelectorAll('details.menu[open]').forEach(o => { if (o !== d) o.open = false; });
   // Beside its button, and inside the window.

@@ -583,15 +583,17 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
             "/env",
             get(api_env)
                 .post(api_env_update)
-                .route_layer(middleware::from_fn(loopback_only)),
+                .route_layer(middleware::from_fn_with_state(ctx.clone(), loopback_only)),
         )
         .route(
             "/restart",
-            post(api_restart).route_layer(middleware::from_fn(loopback_only)),
+            post(api_restart)
+                .route_layer(middleware::from_fn_with_state(ctx.clone(), loopback_only)),
         )
         .route(
             "/gateway",
-            post(api_gateway).route_layer(middleware::from_fn(loopback_only)),
+            post(api_gateway)
+                .route_layer(middleware::from_fn_with_state(ctx.clone(), loopback_only)),
         )
         .route("/previews", post(api_previews))
         .route("/sweep", post(api_sweep))
@@ -1089,11 +1091,12 @@ fn redact_preview(line: &mut String) {
 /// the gateway's port, so a session reached through the remote listener must
 /// not hold them.
 async fn loopback_only(
+    State(ctx): State<Ctx>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
-    if client_key(peer.ip()).is_loopback() {
+    if !ctx.remote && client_key(peer.ip()).is_loopback() {
         next.run(req).await
     } else {
         refuse(

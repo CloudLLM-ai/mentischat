@@ -210,3 +210,32 @@ async fn remote_invite_names_the_https_server() {
     let response: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(response["server"], format!("https://{host}"));
 }
+
+#[tokio::test]
+async fn local_controls_stay_local_behind_a_loopback_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let app =
+        mentischat::build_remote_router(bus(dir.path()), addr, Some(config(dir.path(), None)))
+            .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))));
+    let host = "chat.example.com";
+    let cookie = login(&app, host, "https").await;
+    for (method, path) in [
+        ("GET", "env"),
+        ("POST", "env"),
+        ("POST", "restart"),
+        ("POST", "gateway"),
+    ] {
+        let req = http::Request::builder()
+            .method(method)
+            .uri(format!("/dashboard/api/{path}"))
+            .header("host", host)
+            .header("origin", format!("https://{host}"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .header("x-mentischat-dashboard", "1")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(call(&app, req).await.0, 403, "{method} {path}");
+    }
+}

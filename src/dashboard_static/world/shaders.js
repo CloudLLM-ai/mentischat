@@ -1,20 +1,22 @@
-// GLSL of the World view (WebGL2, GLSL ES 3.00). The sky, the bloom passes, the output with
-// its CRT mode (whole-pixel corners, dithered 15-bit colour) and the picking output come from
-// the MentisDB dashboard's 3D memory view; the island, the buildings, the sprites and the
-// effects are the World's own. Every colour is in linear light.
+// GLSL of the World view (WebGL2, GLSL ES 3.00). Everything solid is painted by one surface
+// shader, texel by texel, lit by the look's light; a post pass draws the sky, the pixel-art
+// outlines and the glow of what shines. Robots and effects are drawn over the finished picture.
+// Colours are sRGB from end to end.
+
+import { INKS, ART, CELL, PAD } from './robots.js';
+import { TILE, KIND } from './geo.js';
+
+/** Seconds a building takes to rise or change size. */
+export const RISE_SECONDS = 1.4;
 
 const COMMON = /* glsl */ `
-  uniform float uPx;        // pixels per world unit at distance 1
-  uniform float uPixelRatio;
+  uniform float uPx;        // screen pixels to a world unit
   uniform float uTime;      // seconds since the view opened
   uniform vec2 uHover;      // building and agent under the pointer, -1 none
   uniform float uFocus;     // building chosen with the keyboard, -1 none
-  uniform vec2 uFog;        // start, end
   uniform float uRetro;     // 1 while the CRT is on
   uniform float uReduced;   // 1 with reduced motion: nothing moves on its own
   uniform vec2 uScreen;     // drawn pixels
-  uniform float uMode;      // 0 the island, 1 a room's hall
-  uniform float uSpriteScale;
 
   // Whole-pixel corners, as on hardware without subpixel precision.
   vec4 snap(vec4 clip) {
@@ -22,21 +24,8 @@ const COMMON = /* glsl */ `
     vec2 half_ = uScreen * 0.5;
     return vec4(floor(clip.xy / clip.w * half_ + 0.5) / half_ * clip.w, clip.zw);
   }
-  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float flag(float flags, float bit) { return mod(floor(flags / bit), 2.0); }
   float ambient() { return uReduced > 0.5 ? 0.0 : uTime; }
-`;
-
-const SKY = /* glsl */ `
-  // The dashboard's banded sky: blue at the horizon, in hard steps to navy.
-  vec3 sky(vec3 dir) {
-    float up = floor(clamp(dir.y / 0.42, 0.0, 1.0) * 7.0 + 0.5) / 7.0;
-    float down = floor(clamp(-dir.y / 0.30, 0.0, 1.0) * 6.0 + 0.5) / 6.0;
-    vec3 horizon = vec3(0.0075, 0.0225, 0.1100);
-    if (uMode > 0.5) horizon = vec3(0.006, 0.004, 0.012);
-    return dir.y > 0.0 ? mix(horizon, vec3(0.0018, 0.0030, 0.0160), up) : mix(horizon, vec3(0.0024, 0.0042, 0.0210), down);
-  }
-  float fogAmount(float d) { return smoothstep(uFog.x, uFog.y, d); }
 `;
 
 export const PICK_OUT = /* glsl */ `
@@ -49,10 +38,7 @@ export const PICK_OUT = /* glsl */ `
 
 // 8x8 pixel glyphs, one row per uint (top row first, bit 7 the left column).
 const GLYPHS = /* glsl */ `
-  const uint LOCK[8] = uint[8](0x3Cu, 0x42u, 0x42u, 0xFFu, 0xE7u, 0xE7u, 0xFFu, 0x7Eu);
   const uint BELL[8] = uint[8](0x18u, 0x3Cu, 0x7Eu, 0x7Eu, 0x7Eu, 0xFFu, 0xFFu, 0x18u);
-  const uint SHIELD[8] = uint[8](0xFFu, 0xC3u, 0xDBu, 0xDBu, 0xC3u, 0x66u, 0x3Cu, 0x18u);
-  const uint BOARD[8] = uint[8](0x00u, 0xFFu, 0x81u, 0xBDu, 0x81u, 0xFFu, 0x24u, 0x24u);
   const uint PLANE[8] = uint[8](0x00u, 0x80u, 0xE0u, 0x78u, 0x3Fu, 0x78u, 0xE0u, 0x80u);
   const uint Z[8] = uint[8](0x00u, 0x7Eu, 0x06u, 0x0Cu, 0x18u, 0x30u, 0x7Eu, 0x00u);
   float glyph(uint rows[8], vec2 uv) {
@@ -62,362 +48,314 @@ const GLYPHS = /* glsl */ `
   }
 `;
 
-// ── The island floor (and the hall's floor) ─────────────────────────────────
+// ── Surfaces ───────────────────────────────────────────────────────────────
 
-export const FLOOR_VERTEX = /* glsl */ `
-  uniform float uRange;
-  uniform vec3 uCenter;
-  out vec3 vWorld;
-  void main() {
-    vWorld = vec3(position.x * uRange + uCenter.x, 0.0, position.y * uRange + uCenter.z);
-    gl_Position = projectionMatrix * viewMatrix * vec4(vWorld, 1.0);
-  }
-`;
-
-export const FLOOR_FRAGMENT = /* glsl */ `
+export const SURFACE_VERTEX = /* glsl */ `
   ${COMMON}
-  ${SKY}
-  uniform float uIsland;    // radius of the land, or half the hall's side
-  uniform float uPlaza;
-  uniform vec3 uCarpet;     // colour of the hall's carpet
-  in vec3 vWorld;
-  layout(location = 0) out highp vec4 outColor;
-  void main() {
-    vec2 p = vWorld.xz;
-    vec2 tile = floor(p);
-    vec2 f = fract(p);
-    float checker = mod(tile.x + tile.y, 2.0);
-    float dist = distance(cameraPosition, vWorld);
-    // Lines between tiles, fading when they get thinner than a pixel.
-    vec2 w = fwidth(p);
-    vec2 edge = smoothstep(vec2(0.0), w * 1.5, f) * smoothstep(vec2(0.0), w * 1.5, 1.0 - f);
-    float grid = 1.0 - min(edge.x, edge.y);
-    grid *= 1.0 - smoothstep(0.08, 0.3, max(w.x, w.y));
-    vec3 color;
-    if (uMode > 0.5) {
-      // The hall: stone flags inside the walls, a round carpet under the table.
-      float inside = step(max(abs(p.x), abs(p.y)), uIsland);
-      vec3 stone = mix(vec3(0.050, 0.040, 0.075), vec3(0.070, 0.058, 0.100), checker);
-      stone *= 0.85 + 0.3 * hash(tile);
-      float r = length(p);
-      float carpet = step(r, uPlaza);
-      float rim = step(uPlaza - 0.35, r) * carpet;
-      color = mix(stone, uCarpet * (0.55 + 0.1 * checker), carpet);
-      color = mix(color, vec3(0.55, 0.40, 0.08), rim);
-      color *= 1.0 - grid * 0.35;
-      color = mix(vec3(0.004, 0.003, 0.010), color, inside);
-    } else {
-      // A pixel coastline: each tile is land when its centre is inside a wobbly circle.
-      float wobble = (hash(tile * 0.37) - 0.5) * 2.2 + sin(atan(tile.y + 0.5, tile.x + 0.5) * 5.0) * 1.1;
-      float d = length(tile + 0.5) - wobble;
-      float land = step(d, uIsland);
-      float sand = land * step(uIsland - 1.6, d);
-      float plaza = step(length(tile + 0.5), uPlaza);
-      vec3 grass = mix(vec3(0.030, 0.140, 0.040), vec3(0.040, 0.175, 0.050), checker);
-      float flower = step(0.965, hash(tile + 17.0)) * step(abs(f.x - 0.5), 0.12) * step(abs(f.y - 0.5), 0.12);
-      grass += vec3(0.5, 0.35, 0.05) * flower;
-      vec3 stone = mix(vec3(0.20, 0.18, 0.14), vec3(0.25, 0.22, 0.17), checker);
-      vec3 sandColor = mix(vec3(0.42, 0.33, 0.15), vec3(0.47, 0.37, 0.17), checker);
-      // Water: deep blue with drifting light lines, in steps.
-      float wave = step(0.92, fract(p.y * 0.25 + sin(p.x * 0.35 + ambient() * 0.6) * 0.35 + ambient() * 0.05));
-      vec3 water = mix(vec3(0.004, 0.020, 0.090), vec3(0.006, 0.028, 0.120), checker) + vec3(0.03, 0.08, 0.20) * wave * 0.5;
-      float shore = (1.0 - land) * step(d, uIsland + 1.2);
-      water = mix(water, vec3(0.05, 0.16, 0.30), shore * 0.6);
-      color = land > 0.5 ? (plaza > 0.5 ? stone : (sand > 0.5 ? sandColor : grass)) : water;
-      color *= 1.0 - grid * (land > 0.5 ? 0.30 : 0.10);
-    }
-    vec3 ray = normalize(vWorld - cameraPosition);
-    color = mix(color, sky(ray), fogAmount(dist));
-    outColor = vec4(color, 1.0);
-  }
-`;
-
-export const SKY_VERTEX = /* glsl */ `
-  out vec3 vRay;
-  void main() {
-    vec4 far = inverse(projectionMatrix) * vec4(position.xy, 1.0, 1.0);
-    vRay = transpose(mat3(viewMatrix)) * (far.xyz / far.w);
-    gl_Position = vec4(position.xy, 1.0, 1.0);
-  }
-`;
-
-export const SKY_FRAGMENT = /* glsl */ `
-  uniform vec2 uFog;
-  uniform float uMode;
-  ${SKY}
-  in vec3 vRay;
-  layout(location = 0) out highp vec4 outColor;
-  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-  void main() {
-    vec3 ray = normalize(vRay);
-    vec3 color = sky(ray);
-    // A few square stars above the horizon.
-    vec2 cell = vec2(atan(ray.z, ray.x) * 40.0, ray.y * 40.0), at = fract(cell) - 0.5;
-    float pick = hash(floor(cell));
-    float star = step(0.955, pick) * step(max(abs(at.x), abs(at.y)), 0.05) * step(0.06, ray.y) * (1.0 - uMode);
-    outColor = vec4(color + vec3(0.35, 0.55, 0.9) * star * (pick - 0.93) * 12.0, 1.0);
-  }
-`;
-
-// ── Buildings: one per room ─────────────────────────────────────────────────
-// Flags: 1 private, 2 paused, 4 secure, 8 has members, 16 roof (this instance is the roof),
-// 32 prop (a plain block of the hall: wall, table, bench).
-
-export const BUILDING_VERTEX = /* glsl */ `
-  ${COMMON}
-  in vec4 aPlace;   // x, z, side, height
-  in vec3 aColor;
-  in vec4 aState;   // glow 0..1, flags, phase, index
-  out vec3 vLocal, vWorld;
-  flat out vec3 vNormal, vHalf, vColor;
-  flat out vec4 vState;
+  uniform highp sampler2D uBuildings;   // glow, born, from
+  uniform vec2 uMarked;     // the slots under the pointer and chosen with the keyboard, -1 none
+  in vec2 uvs, dim;
+  in vec3 tint;
+  in vec4 paint;            // kind, seed, lit, brand
+  in float room;            // the building's index, -1 for the rest
+  out vec2 vUv, vDim;
+  out vec3 vColor, vNormal, vAt;
+  out vec4 vPaint;
+  out float vBusy;
   flat out float vHover;
   flat out uint vPick;
   void main() {
-    float roof = flag(aState.y, 16.0), prop = flag(aState.y, 32.0);
-    // A prop (a block of a hall) carries its depth in aState.z; a building is square.
-    float depth = prop > 0.5 ? aState.z : aPlace.z;
-    vHalf = vec3(aPlace.z * 0.5, aPlace.w * 0.5, depth * 0.5);
-    vec3 base = vec3(aPlace.x, 0.0, aPlace.y);
-    vec3 p;
-    if (roof > 0.5) {
-      // A pyramid on top: the geometry's apex is at y = 1, its base a unit square at y = 0.
-      float secure = flag(aState.y, 4.0);
-      float rise = aPlace.z * mix(0.42, 0.06, secure);
-      p = vec3(position.x * (aPlace.z + 0.5), aPlace.w + position.y * rise, position.z * (aPlace.z + 0.5));
-      vLocal = p - vec3(0.0, aPlace.w, 0.0);
-    } else {
-      p = vec3(position.x * aPlace.z, (position.y + 0.5) * aPlace.w, position.z * depth);
-      vLocal = position * 2.0 * vHalf;
-    }
-    vHover = (abs(aState.w - uHover.x) < 0.5 || abs(aState.w - uFocus) < 0.5) ? 1.0 : 0.0;
-    vWorld = base + p;
-    vNormal = normal;
-    vColor = aColor;
-    vState = aState;
-    vPick = uint(aState.w) + 1u;
-    gl_Position = projectionMatrix * viewMatrix * vec4(vWorld, 1.0);
-    #ifndef PICK
-      gl_Position = snap(gl_Position);
+    mat4 model = modelMatrix;
+    #ifdef USE_INSTANCING
+      model = modelMatrix * instanceMatrix;
     #endif
+    vec4 world = model * vec4(position, 1.0);
+    vBusy = 0.0;
+    vHover = 0.0;
+    vPick = 0u;
+    if (room >= 0.0) {
+      int at = int(room + 0.5);
+      vec4 state = texelFetch(uBuildings, ivec2(at % 256, at / 256), 0);
+      // Rising, or growing to a new size, in steps.
+      float k = uReduced > 0.5 ? 1.0 : clamp((uTime - state.g) / ${RISE_SECONDS.toFixed(1)}, 0.0, 1.0);
+      world.y *= mix(state.b, 1.0, ceil(k * 9.0) / 9.0);
+      vBusy = state.r;
+      vHover = abs(room - uMarked.x) < 0.5 || abs(room - uMarked.y) < 0.5 ? 1.0 : 0.0;
+      vPick = uint(at + 1);
+    }
+    vUv = uvs;
+    vDim = dim;
+    vColor = tint;
+    vPaint = paint;
+    vNormal = normalize(mat3(model) * normal);
+    vAt = world.xyz * ${TILE.toFixed(1)};
+    gl_Position = projectionMatrix * viewMatrix * world;
   }
 `;
 
-export const BUILDING_FRAGMENT = /* glsl */ `
-  ${COMMON}
-  ${SKY}
-  in vec3 vLocal, vWorld;
-  flat in vec3 vNormal, vHalf, vColor;
-  flat in vec4 vState;
+export const SURFACE_FRAGMENT = /* glsl */ `
+  uniform float uTime, uBrand, uReduced;
+  uniform vec3 uAmb, uLift, uLand, uSand, uWater, uRampA, uRampB, uRampC;
+  in vec2 vUv, vDim;
+  in vec3 vColor, vNormal, vAt;
+  in vec4 vPaint;
+  in float vBusy;
   flat in float vHover;
-  layout(location = 0) out highp vec4 outColor;
+  layout(location = 0) out highp vec4 outColor;    // alpha: how much it glows
+  layout(location = 1) out highp vec4 outNormal;
+
+  float h1(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
+  // The Mentis look maps a colour's brightness onto a ramp from navy to pale blue.
+  vec3 brand(vec3 c, float k) {
+    float l = dot(c, vec3(0.3, 0.59, 0.11));
+    vec3 ramp = l < 0.5 ? mix(uRampA, uRampB, l * 2.0) : mix(uRampB, uRampC, l * 2.0 - 1.0);
+    return mix(c, ramp, uBrand * k);
+  }
 
   void main() {
-    float glow = vState.x, flags = vState.y;
-    float isPrivate = flag(flags, 1.0), paused = flag(flags, 2.0), secure = flag(flags, 4.0);
-    float roof = flag(flags, 16.0), prop = flag(flags, 32.0);
-    vec3 toCamera = cameraPosition - vWorld;
-    float dist = length(toCamera);
-    // Light from the upper left, one flat tone per face.
-    vec3 n = normalize(vNormal);
-    float tone = n.y > 0.5 ? 1.0 : n.y < -0.5 ? 0.2 : abs(n.z) > 0.5 ? (n.z > 0.0 ? 0.62 : 0.4) : (n.x < 0.0 ? 0.52 : 0.34);
-    vec3 color;
-    float pulse = 0.65 + 0.35 * sin(ambient() * (2.0 + glow * 4.0) + vState.z * 6.283);
-    if (prop > 0.5) {
-      vec3 toEdge = vHalf - abs(vLocal) + abs(n) * 1e3;
-      float e = min(toEdge.x, min(toEdge.y, toEdge.z));
-      float line = 1.0 - smoothstep(0.03, 0.03 + fwidth(e) * 1.5, e);
-      color = vColor * tone * (1.0 - 0.45 * line);
-    } else if (roof > 0.5) {
-      vec3 hue = secure > 0.5 ? vec3(0.16, 0.17, 0.20) : vColor;
-      // Shingles: rows of darker lines.
-      float rows = step(0.82, fract(vLocal.y * 3.0 + 0.5 * step(0.5, fract(vLocal.x * 1.5))));
-      color = hue * (0.35 + 0.65 * tone) * (1.0 - 0.25 * rows);
-      color *= mix(0.55, 1.0, paused > 0.5 ? 0.3 : 1.0);
-    } else {
-      vec3 wall = secure > 0.5 ? vec3(0.22, 0.24, 0.28) : mix(vec3(0.30, 0.27, 0.24), vColor, 0.18);
-      vec3 toEdge = vHalf - abs(vLocal) + abs(n) * 1e3;
-      float e = min(toEdge.x, min(toEdge.y, toEdge.z));
-      float line = 1.0 - smoothstep(0.05, 0.05 + fwidth(e) * 1.5, e);
-      // Bricks on stone walls, rivets on a vault.
-      vec2 face = abs(n.z) > 0.5 ? vLocal.xy : vLocal.zy;
-      vec2 brick = vec2(face.x * 2.0 + 0.5 * step(0.5, fract(face.y * 2.5)), face.y * 2.5);
-      float mortar = step(0.9, fract(brick.x)) + step(0.86, fract(brick.y));
-      float rivet = secure * step(length(fract(face * 1.5) - 0.5), 0.09);
-      color = wall * tone * (1.0 - 0.18 * min(mortar, 1.0)) + rivet * 0.08;
-      color = mix(color, wall * 0.25, line * 0.8);
-      float side = abs(n.y) < 0.5 ? 1.0 : 0.0;
-      // Windows on every wall: lit by traffic, dark when the room is quiet or paused.
-      vec2 win = vec2(fract(face.x * 0.8 + 0.5), face.y);
-      float windows = side * (1.0 - secure) * step(abs(win.x - 0.5), 0.16) * step(abs(face.y - vHalf.y * 1.25), 0.22) * step(0.9, vHalf.y);
-      float lit = clamp(glow, 0.0, 1.0) * (1.0 - paused);
-      color = mix(color, vec3(0.02, 0.02, 0.04) + vec3(1.0, 0.72, 0.25) * lit * pulse * 1.6, windows);
-      // The front (toward +z) has the door.
-      float front = step(0.5, n.z);
-      vec2 d = vec2(vLocal.x, vLocal.y + vHalf.y);
-      float doorW = clamp(vHalf.x * 0.32, 0.32, 0.7), doorH = min(1.25, vHalf.y * 1.2);
-      float door = front * step(abs(d.x), doorW) * step(d.y, doorH);
-      if (secure > 0.5) {
-        // A vault: a round steel door with a dial, never a window.
-        vec2 c = vec2(d.x, d.y - doorH * 0.6);
-        float r = length(c);
-        float ring = front * step(r, doorW * 1.25) * step(doorW * 1.0, r);
-        float spokes = front * step(r, doorW * 0.95) * step(abs(sin(atan(c.y, c.x) * 3.0 + ambient() * 0.3 * glow)), 0.12);
-        float hub = front * step(r, doorW * 0.25);
-        color = mix(color, vec3(0.45, 0.48, 0.55), ring + hub);
-        color = mix(color, vec3(0.30, 0.32, 0.38), spokes);
-        color += vec3(0.25, 0.7, 1.0) * hub * glow * pulse * 0.8;
-      } else if (paused > 0.5) {
-        // Boarded up: two planks across a closed door.
-        float plank = step(abs(d.y - doorH * 0.35 - d.x * 0.5), 0.09) + step(abs(d.y - doorH * 0.7 + d.x * 0.5), 0.09);
-        color = mix(color, vec3(0.10, 0.06, 0.03), door);
-        color = mix(color, vec3(0.42, 0.27, 0.12), door * min(plank, 1.0));
-      } else if (isPrivate > 0.5) {
-        // Private: a closed wooden door with a gold handle.
-        float handle = step(length(d - vec2(doorW * 0.55, doorH * 0.5)), 0.07);
-        color = mix(color, vec3(0.28, 0.16, 0.07) * (0.8 + 0.2 * step(0.5, fract(d.x * 4.0))), door);
-        color = mix(color, vec3(1.0, 0.75, 0.2), door * handle);
-      } else {
-        // Public: the door stands open on a warm, busy hall.
-        color = mix(color, vec3(0.03, 0.015, 0.01) + vec3(1.0, 0.55, 0.18) * (0.15 + 0.85 * glow) * pulse, door);
+    int kind = int(vPaint.x + 0.5);
+    float seed = vPaint.y, lit = vPaint.z, bk = vPaint.w, time = uReduced > 0.5 ? 0.0 : uTime;
+    vec2 p = floor(vUv);
+    vec3 c = vColor;
+    float g = 0.0;
+    if (kind == ${KIND.glass}) {
+      // A glass front: panes between mullions.
+      vec2 q = mod(p, vec2(6.0, 11.0)), id = floor(p / vec2(6.0, 11.0));
+      float a = h1(vec3(id, seed + vNormal.x));
+      c = brand(c, bk);
+      if (q.x >= 1.0 && q.y >= 2.0) {
+        if (a < lit * 0.55) { c = a < lit * 0.4 ? vec3(1.0, 0.9, 0.62) : vec3(0.62, 0.95, 0.95); g = 0.32; }
+        else c = mix(vec3(0.2, 0.42, 0.66), vec3(0.5, 0.78, 0.92), step(0.5, fract((p.x + p.y) / 38.0 + seed)) * 0.45 + a * 0.25);
       }
-    }
-    // Quiet rooms dim, busy ones glow.
-    float awake = prop > 0.5 ? 1.0 : mix(0.55, 1.0, clamp(glow * 2.0 + 0.25, 0.0, 1.0));
-    color *= awake;
-    color += vColor * vHover * 0.18 * (1.0 - prop);
-    color = mix(color, sky(-toCamera / dist), fogAmount(dist));
-    outColor = vec4(color, 1.0);
+    } else if (kind == ${KIND.wall} || kind == ${KIND.boards} || kind == ${KIND.upper}) {
+      // A wall with windows; the ground floor has a door, boarded up while the room is paused.
+      vec2 cell = vec2(8.0, 11.0), q = p - vec2(3.0, 5.0), id = floor(q / cell);
+      q -= id * cell;
+      float up = vDim.y - 1.0 - p.y;
+      bool upper = kind == ${KIND.upper};
+      if (seed > 0.45 && mod(p.y, 3.0) < 1.0) c *= 0.9;
+      bool fits = id.x >= 0.0 && id.y >= 0.0 && (id.x + 1.0) * cell.x + 1.0 < vDim.x && (up > 16.0 || upper && up > 6.0);
+      c = brand(c, bk);
+      if (fits && q.x < 4.0 && q.y < 6.0) {
+        float r = h1(vec3(id, seed)), tick = floor(time / 7.0 + r * 9.0);
+        if (h1(vec3(id + tick * 0.37, seed + vNormal.x * 3.0 + vNormal.z)) < lit) {
+          c = r < 0.4 ? vec3(1.0, 0.91, 0.63) : r < 0.65 ? vec3(1.0, 0.8, 0.4) : r < 0.88 ? vec3(0.62, 0.95, 0.95) : vec3(0.19, 0.94, 0.8);
+          c *= q.y > 4.5 ? 0.82 : 1.0;
+          g = 0.42;
+        } else {
+          c = brand(q.x < 1.0 || q.y < 1.0 ? vec3(0.5, 0.8, 0.95) : vec3(0.33, 0.62, 0.76), bk * 0.7);
+        }
+      } else if (fits && q.y < 7.0 && q.x < 5.0) c *= 1.28;
+      if (!upper && up <= 16.0 && up >= 0.0) {
+        float a = abs(p.x + 0.5 - floor(vDim.x * 0.5));
+        if (a < 10.0 && up < 16.0) {
+          if (kind == ${KIND.boards}) c = mod(up, 6.0) < 3.0 ? vec3(0.69, 0.48, 0.27) : vec3(0.35, 0.23, 0.13);
+          else if (lit < 0.45) c = a < 0.8 ? vec3(0.08) : a > 8.0 || up > 14.0 ? vec3(0.8, 0.7, 0.45) : vec3(0.45, 0.24, 0.17);
+          else if (a > 8.0 || up > 14.0) c = vec3(0.84, 0.87, 0.98);
+          else { c = vec3(1.0, 0.9, 0.62); g = 0.85; }
+        } else c *= up < 2.0 ? 0.6 : 0.86;
+      }
+      if (kind == ${KIND.boards} && up > 18.0 && p.y > 18.0 && (mod(p.x + p.y, 26.0) < 3.0 || mod(p.x - p.y + 400.0, 26.0) < 3.0)) { c = vec3(0.72, 0.53, 0.31); g = 0.0; }
+      if (p.x < 1.0 || p.y < 1.0) c *= 1.25;
+      if (p.x > vDim.x - 2.0) c *= 0.8;
+    } else if (kind == ${KIND.roof}) {
+      c = brand(c, bk) * (mod(p.x, 12.0) < 1.0 || mod(p.y, 12.0) < 1.0 ? 0.86 : 1.0);
+      if (min(min(p.x, p.y), min(vDim.x - 1.0 - p.x, vDim.y - 1.0 - p.y)) < 2.0) c *= 1.35;
+    } else if (kind == ${KIND.light}) {
+      c *= vNormal.y > 0.5 ? 1.15 : abs(vNormal.x) > abs(vNormal.z) ? 0.78 : 1.0;
+      g = lit;
+    } else if (kind == ${KIND.vault}) {
+      vec2 m = mod(p, vec2(16.0, 14.0));
+      c *= (m.x < 1.0 || m.y < 1.0) ? 0.62 : ((m.x == 3.0 || m.x == 13.0) && (m.y == 3.0 || m.y == 11.0)) ? 1.7 : 1.0;
+    } else if (kind == ${KIND.water}) {
+      c = mod(p.x * 3.0 + p.y * 5.0 + floor(time * 5.0), 23.0) < 3.0 ? vec3(0.75, 0.97, 1.0) : vec3(0.2, 0.66, 0.86);
+    } else if (kind == ${KIND.grass}) {
+      // Broad patches, tufts and flowers.
+      vec2 w = floor(vAt.xz), q = floor(w / 22.0);
+      float a = h1(vec3(q, 3.0)), b = h1(vec3(floor(w / 2.0), 5.0));
+      c = uLand * (a < 0.3 ? 0.9 : a > 0.75 ? 1.1 : 1.0);
+      if (b < 0.05) c *= 0.8;
+      else if (b > 0.975) c *= 1.25;
+      if (b > 0.9965) {
+        float f = h1(vec3(floor(w / 2.0), 9.0));
+        c = f < 0.3 ? vec3(1.0, 0.82, 0.29) : f < 0.6 ? vec3(1.0, 0.54, 0.62) : f < 0.8 ? vec3(0.96) : vec3(0.19, 0.94, 0.8);
+        g = 0.1;
+      }
+    } else if (kind == ${KIND.sand}) {
+      c = uSand * (h1(vec3(floor(vAt.xz / 2.0), 2.0)) < 0.08 ? 0.9 : 1.0);
+      if (vNormal.y < 0.5) c *= 0.8;
+    } else if (kind == ${KIND.sea}) {
+      // Broken lines of swell.
+      vec2 w = floor(vAt.xz / 2.0);
+      float t = floor(time * 3.0), line = mod(w.y + floor(sin(w.x * 0.11 + t * 0.12) * 3.0), 16.0);
+      c = uWater;
+      if (line < 1.0 && h1(vec3(floor(w.x / 9.0 + t * 0.15), floor(w.y / 16.0), 4.0)) < 0.34) c *= 1.35;
+    } else c = brand(c, bk);
+    // A busy room's lights burn brighter; the one under the pointer is picked out.
+    if (g > 0.0) g = min(1.0, g * (1.0 + vBusy));
+    float side = vNormal.y > 0.5 ? 1.08 : abs(vNormal.x) > abs(vNormal.z) ? 0.74 : 0.93;
+    vec3 shaded = g >= 0.01 ? c : c * side * uAmb + uLift;
+    outColor = vec4(shaded * (1.0 + 0.22 * vHover), g);
+    outNormal = vec4(vNormal * 0.5 + 0.5, 1.0);
   }
 `;
 
-// ── Sprites: agents ──────────────────────────────────────────────────────────
-// A sprite is 7 by 21 pixels: legs and tunic in rows 0-7, the avatar's head in rows 8-14 (a
-// 7x7 tile from the atlas: the 5x5 face on its tile colour, as on the dashboard page), a crown
-// or a "Zzz" above. Flags: 1 listening, 2 operator, 4 shared, 8 seated, 16 slumped, 32 walking.
+const ink = letter => INKS.indexOf(letter) + 1;
 
-const SPRITE_SHAPE = /* glsl */ `
-  const vec2 SPRITE = vec2(0.7, 2.1);
+const ROBOT_SHAPE = /* glsl */ `
+  const vec2 CELL = vec2(${CELL.w}.0, ${CELL.h}.0);
+  const float PAD = ${PAD}.0;
+  const float PIXEL = 0.6 / ${TILE}.0;    // one art pixel, in world units
 `;
 
 export const SPRITE_VERTEX = /* glsl */ `
   ${COMMON}
-  ${SPRITE_SHAPE}
+  ${ROBOT_SHAPE}
+  uniform float uYaw;         // the camera's
+  uniform float uFineRatio;   // screen pixels to each of the world's
+  uniform vec2 uFine;         // pixels of the screen it is drawn on
   in vec4 aPlace;   // x, y, z, index
-  in vec4 aLook;    // atlas cell, flags, phase, unused
+  in vec4 aLook;    // kind + 16 * face pattern, flags, phase, heading
   in vec3 aColor;
-  out vec2 vUv;
+  out vec2 vAt;             // texels within the cell, from its top left
+  out float vDepth;
+  flat out vec2 vCell;
   flat out vec4 vLook;
   flat out vec3 vColor;
-  flat out float vHover, vDist;
+  flat out float vHover;
   flat out uint vPick;
   void main() {
-    vec3 center = aPlace.xyz;
     float flags = aLook.y;
-    float listening = flag(flags, 1.0), slumped = flag(flags, 16.0), walking = flag(flags, 32.0);
-    float dist = distance(cameraPosition, center);
-    float px = uPx / max(dist, 0.01);
-    // From afar a sprite keeps at least a few pixels, so a crowd still reads.
-    float grow = max(uSpriteScale, 9.0 / max(px * SPRITE.x, 0.001));
-    vec2 size = SPRITE * grow;
-    vec3 right = normalize(vec3(viewMatrix[0][0], 0.0, viewMatrix[2][0]));
-    vec2 q = vec2(position.x, position.y);
+    float listening = flag(flags, 1.0), seated = flag(flags, 8.0), slumped = flag(flags, 16.0), walking = flag(flags, 32.0);
+    // The card is laid out on the screen round the robot's feet, all at their depth, so it is
+    // upright and its pixels are even wherever it stands.
+    vec4 feet = viewMatrix * vec4(aPlace.xyz, 1.0);
+    float depth = max(-feet.z, 0.01);
+    float perUnit = uPx;
+    // Screen pixels to one of the picture's, a whole number and never less than one: from afar
+    // a robot is drawn larger beside its building than its size says, so a crowd still reads.
+    float texel = PIXEL * perUnit;
+    texel = max(1.0, floor(texel + 0.5));
+    // Which side shows: the way it heads against the way the camera looks.
+    float rel = aLook.w - uYaw;
+    float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
+    float pose = seated > 0.5 ? 3.0 : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
+    vCell = vec2(view * 4.0 + pose, mod(aLook.x, 16.0));
+    // The side picture faces right; mirrored it faces left.
+    float mirror = view == 1.0 && sin(rel) < 0.0 ? 1.0 : 0.0;
+    vec2 q = vec2(position.x * CELL.x, position.y * CELL.y - PAD);
     // Slumped: leaning over, a little lower.
-    if (slumped > 0.5) { float a = 0.5; q = vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)); q.y -= 0.12; }
-    float t = ambient();
-    float bob = listening * (1.0 - slumped) * abs(sin(t * (walking > 0.5 ? 9.0 : 2.2) + aLook.z * 6.283)) * (walking > 0.5 ? 0.12 : 0.04);
-    vec3 p = center + right * q.x * size.x + vec3(0.0, q.y * size.y + bob, 0.0);
-    vUv = position.xy + vec2(0.5, 0.0);
+    if (slumped > 0.5) { float a = 0.5; q = vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)); q.y -= 2.0; }
+    float bob = listening * (1.0 - slumped) * abs(sin(ambient() * (walking > 0.5 ? 9.0 : 2.2) + aLook.z * 6.283)) * (walking > 0.5 ? 2.0 : 1.0);
+    q.y += floor(bob + 0.5);
+    vDepth = depth;
+    vAt = vec2(mirror > 0.5 ? 0.5 - position.x : position.x + 0.5, 1.0 - position.y) * CELL;
     vLook = aLook;
     vColor = aColor;
     vHover = abs(aPlace.w - uHover.y) < 0.5 ? 1.0 : 0.0;
-    vDist = dist;
     vPick = (1u << 29) | uint(aPlace.w);
-    gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+    gl_Position = projectionMatrix * vec4(feet.xy + q * texel / perUnit, feet.z, 1.0);
     #ifndef PICK
-      gl_Position = snap(gl_Position);
+      // The feet on a whole pixel of the screen.
+      vec4 base = projectionMatrix * feet;
+      if (base.w > 0.0) {
+        vec2 half_ = uFine * 0.5;
+        gl_Position.xy += (floor(base.xy / base.w * half_ + 0.5) / half_ - base.xy / base.w) * gl_Position.w;
+      }
     #endif
   }
 `;
 
 export const SPRITE_FRAGMENT = /* glsl */ `
   ${COMMON}
-  ${SKY}
   ${GLYPHS}
-  uniform sampler2D uAtlas;
-  uniform vec2 uAtlasCells; // cells across, cells down
-  in vec2 vUv;
+  ${ROBOT_SHAPE}
+  uniform highp sampler2D uRobots, uDepth;
+  uniform vec2 uClip, uFine;
+  in vec2 vAt;
+  in float vDepth;
+  flat in vec2 vCell;
   flat in vec4 vLook;
   flat in vec3 vColor;
-  flat in float vHover, vDist;
+  flat in float vHover;
   #ifdef PICK
     flat in uint vPick;
   #endif
   layout(location = 0) out highp vec4 outColor;
+
+  vec3 hex(int c) { return vec3((c >> 16) & 255, (c >> 8) & 255, c & 255) / 255.0; }
+  // The light, middle and dark tone of a colour.
+  vec3 tone(vec3 c, int which) {
+    return which == 0 ? mix(c, vec3(1.0), 0.3) : which == 1 ? c : mix(c, hex(0x1a1c50), 0.38);
+  }
+  // The whole robot is in the agent's colour: the shell lighter than the body, the joints and
+  // feet darker.
+  vec3 inkColor(int k, float operator) {
+    vec3 navy = hex(0x1a1c50);
+    if (k <= ${ink('j')}) return tone(mix(vColor, vec3(1.0), 0.2), k - ${ink('h')});
+    if (k <= ${ink('u')}) return tone(vColor, k - ${ink('t')});
+    if (k <= ${ink('q')}) return tone(mix(vColor, navy, 0.5), k - ${ink('p')});
+    if (k == ${ink('V')} || k == ${ink('v')}) return hex(0x0c1030);
+    if (k == ${ink('E')}) return operator > 0.5 ? hex(0xfff2b0) : hex(0x5cffe0);
+    if (k == ${ink('W')}) return hex(0xf4fffc);
+    if (k == ${ink('A')}) return mix(vColor, vec3(1.0), 0.5);
+    if (k == ${ink('B')}) return mix(vColor, navy, 0.68);
+    if (k == ${ink('M')}) return mix(vColor, vec3(1.0), 0.75);
+    if (k == ${ink('G')}) return hex(0xfff2a8);
+    if (k == ${ink('g')}) return hex(0xd0952c);
+    if (k == ${ink('S')}) return hex(0x24507a);
+    return hex(0x0c1030);
+  }
+
   void main() {
     float flags = vLook.y;
-    float listening = flag(flags, 1.0), operator = flag(flags, 2.0), shared = flag(flags, 4.0);
-    float seated = flag(flags, 8.0), slumped = flag(flags, 16.0);
-    vec2 px = floor(vUv * vec2(7.0, 21.0));
-    vec3 color;
-    float solid = 0.0;
-    float t = ambient();
-    if (px.y < 8.0) {
-      // Body: a tunic in the avatar's colour, a belt, two legs (hidden when seated).
-      float torso = step(1.0, px.x) * step(px.x, 5.0) * step(3.0, px.y);
-      float arms = step(2.0, px.y) * step(px.y, 6.0) * (step(abs(px.x - 0.0), 0.5) + step(abs(px.x - 6.0), 0.5));
-      float legs = (1.0 - seated) * step(px.y, 2.0) * (step(abs(px.x - 2.0), 0.5) + step(abs(px.x - 4.0), 0.5));
-      float belt = torso * step(abs(px.y - 4.0), 0.5);
-      solid = clamp(torso + arms * step(3.0, px.y) + legs, 0.0, 1.0);
-      color = vColor * 0.55;
-      color = mix(color, vColor * 0.3, belt);
-      color = mix(color, vec3(0.12, 0.09, 0.07), legs);
-      color = mix(color, vec3(0.85, 0.62, 0.45) * 0.6, arms * step(px.y, 3.0));
-    } else if (px.y < 15.0) {
-      // Head: the avatar's 7x7 tile from the atlas.
-      vec2 at = vec2(px.x, px.y - 8.0);
-      float cell = vLook.x;
-      vec2 cellXY = vec2(mod(cell, uAtlasCells.x), floor(cell / uAtlasCells.x));
-      vec2 uv = (cellXY * 7.0 + vec2(at.x, 6.0 - at.y) + 0.5) / (uAtlasCells * 7.0);
-      vec4 texel = texture(uAtlas, uv);
-      color = texel.rgb;
-      solid = texel.a;
-    } else {
-      vec2 above = vec2(px.x, px.y - 15.0);
-      if (operator > 0.5) {
-        // A gold crown with three points and a red jewel.
-        float band = step(above.y, 1.0) * step(1.0, above.x) * step(above.x, 5.0);
-        float points = step(above.y, 3.0) * (step(abs(above.x - 1.0), 0.5) + step(abs(above.x - 3.0), 0.5) + step(abs(above.x - 5.0), 0.5));
-        solid = clamp(band + points, 0.0, 1.0);
-        color = vec3(1.0, 0.74, 0.12) * 1.6;
-        color = mix(color, vec3(1.0, 0.1, 0.1) * 1.4, step(abs(above.x - 3.0), 0.5) * step(abs(above.y - 1.0), 0.5));
-      } else if (listening < 0.5) {
-        // Asleep: a "z" drifting up and away.
-        float rise = fract(t * 0.35 + vLook.z);
-        vec2 g = (vUv * vec2(7.0, 21.0) - vec2(3.0, 15.0 + rise * 3.5)) / 4.0;
-        solid = glyph(Z, g) * (1.0 - rise * rise);
-        color = vec3(0.7, 0.8, 1.0);
-      }
-    }
-    if (solid < 0.5) discard;
-    // Listening agents are bright; the others dim; shared names flicker.
-    float bright = listening > 0.5 || operator > 0.5 ? 1.0 : 0.42;
-    if (shared > 0.5 && step(0.6, fract(t * 3.0 + vLook.z)) > 0.5 && px.y < 15.0) bright *= 0.25;
-    color *= bright * (1.0 + 0.45 * vHover);
-    if (slumped > 0.5) color *= 0.7;
+    float listening = flag(flags, 1.0), operator = flag(flags, 2.0), shared = flag(flags, 4.0), slumped = flag(flags, 16.0);
+    ivec2 cell = ivec2(vCell * CELL), at = ivec2(clamp(floor(vAt), vec2(0.0), CELL - 1.0));
+    vec4 texel = texelFetch(uRobots, cell + at, 0);
+    int k = int(texel.r * 255.0 + 0.5);
+    // The face: the screen lights the pixels of the agent's avatar pattern.
+    int face = int(texel.a * 255.0 + 0.5);
+    if (face > 0 && ((int(vLook.x) / 16) >> (face - 1) & 1) == 1) k = ${ink('E')};
     #ifdef PICK
+      if (k == 0 || k == ${ink('S')}) discard;
       outColor = vec4(uvec4(vPick, vPick >> 8, vPick >> 16, vPick >> 24) & 255u) / 255.0;
     #else
-      vec3 ray = normalize(vec3(0.0, 0.1, 1.0));
-      color = mix(color, sky(ray), fogAmount(vDist));
-      outColor = vec4(color, 1.0);
+      // Hidden by whatever the world drew nearer.
+      float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
+      // The shadow lies on the ground, which is a little nearer than the feet below them.
+      float slack = k == ${ink('S')} ? 1.5 : 0.5;
+      if (vDepth > uClip.x + d * (uClip.y - uClip.x) + slack) discard;
+
+      // Listening agents are bright; the others dim; shared names flicker.
+      float t = ambient();
+      float bright = listening > 0.5 || operator > 0.5 ? 1.0 : 0.8;
+      if (shared > 0.5 && step(0.6, fract(t * 3.0 + vLook.z)) > 0.5) bright *= 0.55;
+      if (slumped > 0.5) bright *= 0.9;
+      vec3 color = vec3(0.0);
+      float solid = 0.0;
+      if (k > 0) {
+        color = inkColor(k, operator) * bright * (1.0 + 0.25 * vHover);
+        solid = 1.0;
+      }
+      if (listening < 0.5 && operator < 0.5) {
+        // Asleep: a "z" drifting up and away.
+        float rise = fract(t * 0.35 + vLook.z);
+        float z = glyph(Z, (vec2(vAt.x, CELL.y - vAt.y) - vec2(CELL.x * 0.5 + 6.0, CELL.y - PAD - 10.0 + rise * 6.0)) / 10.0);
+        if (z > 0.5 && rise < 0.8) { color = vec3(0.86, 0.9, 1.0); solid = 1.0; }
+      }
+      float halo = texel.g * 0.5 * bright;
+      if (halo > 0.0) color += inkColor(int(texel.b * 255.0 + 0.5), operator) * halo;
+      if (solid < 0.5 && halo <= 0.0) discard;
+      // A halo only adds light and hides nothing behind it.
+      gl_FragDepth = solid > 0.5 ? gl_FragCoord.z : 0.999999;
+      outColor = vec4(color, solid);
     #endif
   }
 `;
 
 // ── Effects: sparks, paper planes, bells, rings, icons ──────────────────────
 // Kinds: 0 spark (speaker to building), 1 paper plane (agent to agent), 2 ring on the ground,
-// 3 bell over a building, 4 lock icon, 5 shield icon, 6 boards icon. Icons (4-6) never end.
+// 3 bell over a building.
 
 export const FX_VERTEX = /* glsl */ `
   ${COMMON}
@@ -439,7 +377,7 @@ export const FX_VERTEX = /* glsl */ `
     if (age < 0.0 || age > 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     float e = age * age * (3.0 - 2.0 * age);
     vec3 at = mix(aFrom.xyz, aTo.xyz, kind < 1.5 ? e : 0.0) + vec3(0.0, aKind.y * 4.0 * e * (1.0 - e), 0.0);
-    vDist = distance(cameraPosition, at);
+    vDist = -(viewMatrix * vec4(at, 1.0)).z;
     if (kind > 1.5 && kind < 2.5) {
       // A ring flat on the ground, growing.
       float r = aKind.z * (0.3 + 0.7 * age);
@@ -447,7 +385,7 @@ export const FX_VERTEX = /* glsl */ `
       gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
       return;
     }
-    float px = uPx / max(vDist, 0.01);
+    float px = uPx;
     float size = max(aKind.z, (kind < 0.5 ? 6.0 : 12.0) / px);
     vec4 view = viewMatrix * vec4(at, 1.0);
     vec2 corner = position.xy;
@@ -470,14 +408,18 @@ export const FX_VERTEX = /* glsl */ `
 
 export const FX_FRAGMENT = /* glsl */ `
   ${COMMON}
-  ${SKY}
   ${GLYPHS}
+  uniform highp sampler2D uDepth;
+  uniform vec2 uClip, uFine;
   in vec2 vUv;
   flat in vec4 vKind;
   flat in vec3 vColor;
   flat in float vAge, vDist;
   layout(location = 0) out highp vec4 outColor;
   void main() {
+    // Hidden by whatever the world drew nearer.
+    float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
+    if (vDist > uClip.x + d * (uClip.y - uClip.x) + 0.6) discard;
     float kind = vKind.x;
     vec2 uv = vUv * 0.5 + 0.5;
     float a = 0.0;
@@ -495,106 +437,68 @@ export const FX_FRAGMENT = /* glsl */ `
       float r = length(vUv);
       a = step(abs(r - 0.9), 0.08) * (1.0 - vAge);
       color = vColor * 2.0;
-    } else if (kind < 3.5) {
+    } else {
       a = glyph(BELL, uv);
       color = vec3(1.0, 0.78, 0.2) * (1.6 + 0.6 * sin(uTime * 20.0));
       a *= 1.0 - smoothstep(0.85, 1.0, vAge);
-    } else if (kind < 4.5) {
-      a = glyph(LOCK, uv);
-      color = vec3(1.0, 0.78, 0.25) * 1.3;
-    } else if (kind < 5.5) {
-      a = glyph(SHIELD, uv);
-      color = vec3(0.45, 0.8, 1.0) * 1.3;
-    } else {
-      a = glyph(BOARD, uv);
-      color = vec3(0.6, 0.38, 0.16);
     }
     if (a < 0.02) discard;
-    a = clamp(a, 0.0, 1.0) * (1.0 - fogAmount(vDist));
+    a = clamp(a, 0.0, 1.0);
     outColor = vec4(color * a, a);
   }
 `;
 
-// ── Post-processing: bloom and output (as in the MentisDB dashboard) ───────────
+// ── The finished picture ───────────────────────────────────────────────────
 
 export const SCREEN_VERTEX = /* glsl */ `
   out vec2 vUv;
   void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }
 `;
 
-export const DOWN_FRAGMENT = /* glsl */ `
-  uniform sampler2D uSource;
+export const POST_FRAGMENT = /* glsl */ `
+  uniform sampler2D uColor, uNormals, uDepth;
   uniform vec2 uTexel;
-  uniform float uFirst;
+  uniform float uGlow, uStars;
+  uniform float uDeep;      // art units from the near plane to the far one
+  uniform float uRetro;
+  uniform vec3 uSkyA, uSkyB;
   in vec2 vUv;
   layout(location = 0) out highp vec4 outColor;
-  vec3 at(float x, float y) { return min(texture(uSource, vUv + uTexel * vec2(x, y)).rgb, vec3(12.0)); }
-  // Weighting by brightness keeps single hot pixels from sparkling.
-  vec3 tame(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+  float depth(vec2 o) { return texture(uDepth, vUv + o * uTexel).r; }
+  vec3 face(vec2 o) { return texture(uNormals, vUv + o * uTexel).rgb; }
+  float bayer(vec2 p) {
+    p = mod(p, 4.0);
+    float a = mod(p.x, 2.0), b = mod(p.y, 2.0), c = floor(p.x / 2.0), d = floor(p.y / 2.0);
+    return (4.0 * mod(2.0 * a + 3.0 * b, 4.0) + mod(2.0 * c + 3.0 * d, 4.0)) / 16.0;
+  }
   void main() {
-    vec3 a = at(-2.0, 2.0), b = at(0.0, 2.0), c = at(2.0, 2.0);
-    vec3 d = at(-2.0, 0.0), e = at(0.0, 0.0), f = at(2.0, 0.0);
-    vec3 g = at(-2.0, -2.0), h = at(0.0, -2.0), i = at(2.0, -2.0);
-    vec3 j = at(-1.0, 1.0), k = at(1.0, 1.0), l = at(-1.0, -1.0), m = at(1.0, -1.0);
-    vec3 color;
-    if (uFirst > 0.5) {
-      color = tame((j + k + l + m) * 0.25) * 0.5 + (tame((a + b + d + e) * 0.25) + tame((b + c + e + f) * 0.25)
-        + tame((d + e + g + h) * 0.25) + tame((e + f + h + i) * 0.25)) * 0.125;
-      color /= max(1.0 - max(color.r, max(color.g, color.b)), 0.05);
-      float v = max(color.r, max(color.g, color.b));
-      color *= smoothstep(0.16, 0.95, v);
+    vec2 px = floor(vUv / uTexel);
+    float d = depth(vec2(0.0));
+    vec4 t = texture(uColor, vUv);
+    vec3 c = t.rgb;
+    if (d >= 1.0) {
+      // The sky in hard steps, with a few stars in the dark looks.
+      c = mix(uSkyB, uSkyA, floor((vUv.y + (bayer(px) - 0.5) * 0.05) * 9.0) / 8.0);
+      vec2 s = floor(px / 2.0);
+      if (uStars > 0.5 && fract(sin(dot(s, vec2(12.98, 78.2))) * 43758.5) > 0.9985) c = vec3(0.85, 0.95, 1.0);
     } else {
-      color = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+      // A dark line round what stands before something else, a light one along a corner.
+      float step_ = max(depth(vec2(1, 0)) + depth(vec2(-1, 0)) - 2.0 * d, depth(vec2(0, 1)) + depth(vec2(0, -1)) - 2.0 * d) * uDeep;
+      vec3 n = face(vec2(0.0));
+      float turn = max(distance(n, face(vec2(1, 0))), distance(n, face(vec2(0, -1))));
+      if (step_ > 9.0) c *= t.a > 0.05 ? 0.8 : 0.42;
+      else if (turn > 0.25 && t.a < 0.05) c = min(c * 1.4 + 0.03, vec3(1.0));
     }
-    outColor = vec4(color, 1.0);
-  }
-`;
-
-export const UP_FRAGMENT = /* glsl */ `
-  uniform sampler2D uSource;
-  uniform vec2 uTexel;
-  uniform float uGain;
-  in vec2 vUv;
-  layout(location = 0) out highp vec4 outColor;
-  vec3 at(float x, float y) { return texture(uSource, vUv + uTexel * vec2(x, y)).rgb; }
-  void main() {
-    vec3 color = at(0.0, 0.0) * 4.0 + (at(-1.0, 0.0) + at(1.0, 0.0) + at(0.0, -1.0) + at(0.0, 1.0)) * 2.0
-      + at(-1.0, -1.0) + at(1.0, -1.0) + at(-1.0, 1.0) + at(1.0, 1.0);
-    outColor = vec4(color / 16.0 * uGain, 1.0);
-  }
-`;
-
-export const OUTPUT_FRAGMENT = /* glsl */ `
-  uniform sampler2D uSource, uBloom;
-  uniform float uGlow, uRetro;
-  in vec2 vUv;
-  layout(location = 0) out highp vec4 outColor;
-  // Identity up to 0.6, then a soft shoulder that keeps the hue.
-  vec3 tone(vec3 c) {
-    float peak = max(c.r, max(c.g, c.b));
-    if (peak <= 0.6) return c;
-    float mapped = 1.0 - 0.16 / (peak - 0.6 + 0.4);
-    vec3 scaled = c * mapped / peak;
-    return mix(scaled, vec3(mapped), clamp((peak - 1.0) * 0.16, 0.0, 0.6));
-  }
-  vec3 encode(vec3 c) {
-    return mix(c * 12.92, 1.055 * pow(max(c, 1e-5), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-  }
-  void main() {
-    vec3 color = texture(uSource, vUv).rgb + texture(uBloom, vUv).rgb * uGlow;
-    vec2 q = vUv - 0.5;
-    color *= 1.0 - dot(q, q) * 0.35;
-    color = encode(tone(color));
-    if (uRetro > 0.5) {
-      // 15-bit color with a 4 by 4 ordered dither.
-      ivec2 at = ivec2(gl_FragCoord.xy) & 3, x = at ^ at.yy;
-      int rank = ((x.x & 1) << 3) | ((at.y & 1) << 2) | (x.x & 2) | ((at.y & 2) >> 1);
-      outColor = vec4(floor(color * 31.0 + (float(rank) + 0.5) / 16.0) / 31.0, 1.0);
-      return;
+    // What shines spills round it.
+    vec3 spill = vec3(0.0);
+    for (int i = 0; i < 20; i++) {
+      float a = float(i) * 2.4, r = 1.5 + float(i) * 0.62;
+      vec4 s = texture(uColor, vUv + vec2(cos(a), sin(a)) * r * uTexel);
+      spill += s.rgb * s.a * (1.0 - float(i) / 22.0);
     }
-    // Dithering hides the steps of a dark 8-bit gradient.
-    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    outColor = vec4(color + (noise - 0.5) / 255.0, 1.0);
+    c += floor(spill * uGlow * 0.17 * 18.0 + bayer(px)) / 18.0 * (1.0 - t.a * 0.8);
+    // With the CRT on, dithered 15-bit colour.
+    if (uRetro > 0.5) c = floor(c * 31.0 + bayer(px)) / 31.0;
+    outColor = vec4(c, 1.0);
   }
 `;
-

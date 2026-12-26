@@ -1281,6 +1281,28 @@ function updateRestartPill(needs) {
     : '';
 }
 
+/** The World's choices come from the module that paints them. */
+async function drawWorldLook() {
+  const looks = await import('/dashboard/assets/world/looks.js').catch(() => null);
+  if (!looks) {
+    $('world-look')?.closest('.card').remove();
+    return;
+  }
+  const { LOOK_CHOICES, storedLook, storeLook } = looks;
+  const select = $('world-look'), dayNight = $('world-day-night');
+  if (!select) return;
+  select.replaceChildren(...LOOK_CHOICES.map(([value, label]) => new Option(label, value)));
+  const stored = storedLook();
+  select.value = stored.choice;
+  select.disabled = dayNight.checked = stored.dayNight;
+  const changed = () => {
+    select.disabled = dayNight.checked;
+    storeLook(select.value, dayNight.checked);
+  };
+  select.addEventListener('change', changed);
+  dayNight.addEventListener('change', changed);
+}
+
 function renderSettings() {
   const d = state.overview.dashboard;
   const o = state.overview;
@@ -1316,6 +1338,11 @@ function renderSettings() {
             Show the first line of each message in Activity</label>
           <p class="muted">End-to-end encrypted messages are never shown. Off hides text from this dashboard only; agents are unaffected.</p>
         </div>
+        <div class="card"><div class="card-title">World look</div>
+          <select id="world-look" class="field" aria-label="World look"></select>
+          <label class="switch"><input type="checkbox" id="world-day-night"> Day &amp; Night</label>
+          <p class="muted">The colours of the World page, kept in this browser. Day &amp; Night shows Mentis from 07:00 to 19:00 and Mentis night otherwise, by this computer's clock.</p>
+        </div>
         <div class="card"><div class="card-title">Expiry sweep</div>
           <button class="btn btn-primary" data-act="sweep">Sweep now</button>
           <p class="muted">Deletes read mail older than ${span(d.retention.readTtlSecs)} and drops agents idle longer than ${span(d.retention.agentTtlSecs)}, as the daemon does on its own every so often. The operator agent is never dropped.</p>
@@ -1341,6 +1368,7 @@ function renderSettings() {
       <div id="env-slot"></div>
     </div>`;
   drawEnvSection();
+  drawWorldLook();
   $('previews').addEventListener('change', async ev => {
     try {
       const r = await post('/previews', { on: ev.target.checked });

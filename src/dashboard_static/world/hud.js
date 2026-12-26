@@ -2,7 +2,9 @@
 // the speech bubbles, the RPG dialogue window and text box, the help card, and the optional
 // chiptune blips. Everything that comes from the chat (names, texts) reaches the page through
 // textContent only.
+import { LOOK_CHOICES } from './looks.js';
 import { avatarFor, avatarCell, avatarTile } from './avatar.js';
+import { coastAt, PLAZA } from './layout.js';
 
 export function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -36,17 +38,6 @@ export function paintAvatar(canvas, name, operator, size = 48) {
   }
 }
 
-/** Draw one 7x7 head into the atlas at cell (`cx`, `cy`). */
-export function paintHead(g, cx, cy, name, operator) {
-  const a = avatarFor(name, operator);
-  const x0 = cx * 7, y0 = cy * 7;
-  g.fillStyle = hex(avatarTile(a));
-  g.fillRect(x0, y0, 7, 7);
-  g.fillStyle = hex(a.rgb);
-  for (let r = 0; r < 5; r++) for (let c = 0; c < 5; c++) if (avatarCell(a, r, c)) g.fillRect(x0 + c + 1, y0 + r + 1, 1, 1);
-  return a;
-}
-
 export function buildHud(root, handlers) {
   const d = {};
   const button = (text, title, onclick, extra = {}) => el('button', { type: 'button', class: 'w3d-btn', title, 'aria-label': title, text, onclick, ...extra });
@@ -63,12 +54,31 @@ export function buildHud(root, handlers) {
   d.follow = el('select', { class: 'w3d-select', 'aria-label': 'Follow an agent' });
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
-  d.speak = button('Speak', 'Speak as the Operator (Enter)', () => handlers.speak());
-  d.log = button('Log', 'Open the conversation (Tab)', () => handlers.dialog(), { hidden: true });
+  d.speak = button('Speak', 'Speak as the Operator (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
+  d.log = button('Chat', 'Open or close the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true });
   d.sound = button('♪ Off', 'Chiptune blips on new messages', () => handlers.sound(), { 'aria-pressed': 'false' });
+  d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
+    ...LOOK_CHOICES.map(([value, label]) => el('option', { value, text: label })));
+  d.dayNight = el('input', { type: 'checkbox', class: 'w3d-day-night' });
+  d.dayNightLabel = el('label', { class: 'w3d-btn w3d-day-night-label', title: 'Day & Night: Mentis from 07:00 to 19:00, Mentis night otherwise' }, d.dayNight, 'Day & Night');
+  const looked = () => handlers.look(d.look.value, d.dayNight.checked);
+  d.look.addEventListener('change', looked);
+  d.dayNight.addEventListener('change', looked);
   d.helpBtn = button('?', 'Keys and help (?)', () => handlers.help());
+  // What a narrow bar keeps behind one button (view.js, fitBar); a wide one shows it all.
+  d.picks = el('div', { class: 'w3d-picks' }, d.rooms, d.follow);
+  d.menu = el('div', { class: 'w3d-menu' }, d.look, d.dayNightLabel, d.sound, d.helpBtn);
+  const openMenu = open => {
+    d.menu.classList.toggle('w3d-menu-open', open);
+    d.menuBtn.setAttribute('aria-expanded', String(open));
+  };
+  d.closeMenu = () => openMenu(false);
+  d.menuBtn = button('☰', 'Rooms, looks and help', () => openMenu(!d.menu.classList.contains('w3d-menu-open')), { class: 'w3d-btn w3d-menu-btn', 'aria-expanded': 'false' });
+  d.rooms.addEventListener('change', d.closeMenu);
+  d.follow.addEventListener('change', d.closeMenu);
+  d.helpBtn.addEventListener('click', d.closeMenu);
   d.bar = el('div', { class: 'w3d-bar' }, d.back, d.place, d.mode, d.counts,
-    el('span', { class: 'w3d-grow' }), d.rooms, d.follow, d.log, d.speak, d.sound, d.helpBtn);
+    el('span', { class: 'w3d-grow' }), d.picks, d.log, d.speak, d.menuBtn, d.menu);
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
@@ -80,35 +90,44 @@ export function buildHud(root, handlers) {
 
   d.hint = el('div', { class: 'w3d-hint', hidden: true });
 
-  // The RPG dialogue window: portrait, name, time, full text; arrows scroll through the log.
-  d.portrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
-  d.dName = el('div', { class: 'w3d-d-name' });
-  d.dWhen = el('div', { class: 'w3d-d-when' });
-  d.dText = el('div', { class: 'w3d-d-text' });
-  d.dPos = el('div', { class: 'w3d-d-pos' });
-  d.dialog = el('section', { class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1', 'aria-live': 'polite' },
-    d.portrait,
-    el('div', { class: 'w3d-d-body' }, el('div', { class: 'w3d-d-head' }, d.dName, d.dWhen), d.dText,
-      el('div', { class: 'w3d-d-foot' }, d.dPos, el('span', { class: 'w3d-d-keys', text: '↑ ↓ scroll · Home End · Enter speak · Esc close' }))));
+  // The conversation, beside a hall: the whole log, the replay and the Operator's text box.
+  d.chatTitle = el('h2', { class: 'w3d-chat-title' });
+  d.chatState = el('div', { class: 'w3d-chat-state' });
+  d.dLog = el('ol', { class: 'w3d-chat-log', 'aria-label': 'Messages', 'aria-live': 'polite' });
+  d.chatFoot = el('div', { class: 'w3d-chat-foot' });
+  d.dialog = el('section', { class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
+    el('div', { class: 'w3d-chat-head' }, d.chatTitle, button('✕', 'Close the conversation (Esc)', () => handlers.dialog())),
+    d.chatState, d.dLog, d.scrub, d.chatFoot,
+    el('div', { class: 'w3d-d-keys', text: '↑ ↓ scroll · Home End · Enter speak · Esc close' }));
 
   // The text box: the Operator speaks.
   d.sayLabel = el('label', { class: 'w3d-say-label', for: 'w3d-say-input' });
   d.sayInput = el('input', { id: 'w3d-say-input', class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', spellcheck: 'true' });
   d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · /help for commands' });
-  d.say = el('form', { class: 'w3d-say', hidden: true }, d.sayLabel, d.sayInput, d.sayHint);
+  d.say = el('form', { class: 'w3d-say', hidden: true }, d.sayLabel,
+    el('div', { class: 'w3d-say-row' }, d.sayInput, el('button', { type: 'submit', class: 'w3d-btn', title: 'Send (Enter)', text: 'Send' })),
+    d.sayHint);
   d.say.addEventListener('submit', ev => { ev.preventDefault(); handlers.send(d.sayInput.value); });
 
-  d.help = el('section', { class: 'w3d-help', hidden: true, role: 'dialog', 'aria-label': 'World keys' },
-    el('h2', { text: 'World keys' }),
-    el('dl', {},
+  d.help = el('section', { class: 'w3d-help', hidden: true, role: 'dialog', 'aria-label': 'World controls' },
+    el('h2', { text: 'World controls' }),
+    el('dl', { class: 'w3d-help-keys' },
       ...[
         ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'],
         ['Arrows, WASD', 'walk the Operator (the crowned figure); walk into a door to enter'],
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island); while following an agent: its card'],
-        ['Tab', 'open the conversation window in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['Esc', 'close, then back to the island'],
+        ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
+        ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
+      ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
+    el('dl', { class: 'w3d-help-touch' },
+      ...[
+        ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
+        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'],
+        ['Chat', 'open or close the conversation; type and press Send'], ['◀ Island', 'leave the room'],
+        ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
     button('Close', 'Close the help card', () => handlers.help(false)));
@@ -128,7 +147,7 @@ export function buildHud(root, handlers) {
   d.live = el('div', { class: 'w3d-sr', 'aria-live': 'polite' });
   d.status = el('div', { class: 'w3d-status', hidden: true });
 
-  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.scrub, d.dialog, d.say, d.card, d.help, d.status, d.toast);
+  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);
   root.append(d.root);
   return d;
@@ -138,16 +157,28 @@ export function buildHud(root, handlers) {
 export function drawMinimap(canvas, { radius, plots, glows, focus, operator, view, mode }) {
   const css = canvas.clientWidth || 150;
   const ratio = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(css * ratio)) { canvas.width = Math.round(css * ratio); canvas.height = Math.round(css * ratio); }
+  // A new canvas is 300 by 150: the width alone does not say that the size is set.
+  const side = Math.round(css * ratio);
+  if (canvas.width !== side || canvas.height !== side) { canvas.width = side; canvas.height = side; }
   const g = canvas.getContext('2d');
-  const W = canvas.width, scale = W / (radius * 2 + 8), c = W / 2;
+  const far = (radius * 1.12 + 1) * 1.11;
+  const W = canvas.width, scale = W / (far * 2 + 4), c = W / 2;
   g.clearRect(0, 0, W, W);
-  g.fillStyle = '#041438';
+  g.fillStyle = '#1a2f86';
   g.fillRect(0, 0, W, W);
-  g.fillStyle = '#165a26';
-  g.beginPath(); g.arc(c, c, radius * scale, 0, Math.PI * 2); g.fill();
-  g.fillStyle = '#5c5240';
-  g.beginPath(); g.arc(c, c, 5 * scale, 0, Math.PI * 2); g.fill();
+  const shore = (out, fill) => {
+    g.fillStyle = fill;
+    g.beginPath();
+    for (let i = 0; i < 72; i++) {
+      const a = (i / 72) * Math.PI * 2, r = (coastAt(a, radius) + out) * scale;
+      g.lineTo(c + Math.cos(a) * r, c + Math.sin(a) * r);
+    }
+    g.fill();
+  };
+  shore(1.7, '#8fa6ee');
+  shore(0, '#23907a');
+  g.fillStyle = '#b9c6f0';
+  g.beginPath(); g.arc(c, c, PLAZA * scale, 0, Math.PI * 2); g.fill();
   plots.forEach((p, i) => {
     const glow = glows[i] ?? 0;
     const s = Math.max(2, p.side * scale);

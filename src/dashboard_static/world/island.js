@@ -146,8 +146,8 @@ function* greenery(g, land, radius, plants) {
         continue;
       }
       if (!land.free(x, z, 8)) continue;
-      // One tree in three is left out, for open grass.
-      if (k < 0.66 && chance(i, j, 'n') < 1 / 3) continue;
+      // More than half the places for a tree are left as open grass.
+      if (k < 0.66 && chance(i, j, 'n') < 0.6) continue;
       if (k < 0.42) plants.push({ kind: `oak${tint}`, x, z, scale });
       else if (k < 0.66) plants.push({ kind: 'pine', x, z, scale });
       else if (k < 0.78) plants.push({ kind: `bush${tint}`, x, z, scale: 1 });

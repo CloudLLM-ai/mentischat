@@ -43,6 +43,14 @@ test('an island without rooms is all greenery, of every kind', () => {
   assert.deepEqual(Object.keys(plantModels()).sort(), [...PLANT_KINDS].sort());
 });
 
+test('most places for a tree are left as open grass', () => {
+  // Trees and bushes are drawn from the same places, 66 to 12 in a hundred before any are left out.
+  const { plants } = buildIsland([], 80);
+  const count = kind => plants.filter(p => kind.test(p.kind)).length;
+  const share = count(/^(oak|pine)/) / count(/^bush/);
+  assert.ok(share > 1.6 && share < 2.8, `${share.toFixed(2)} trees to a bush`);
+});
+
 test('the ground is the same every time, and built in steps or at once', () => {
   const { plots, radius } = town(12);
   const steps = islandSteps(plots, radius);

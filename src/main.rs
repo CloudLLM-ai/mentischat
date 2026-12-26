@@ -12,17 +12,68 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mentischat::bus::{Bus, Retention};
+use mentischat::bus::{Bus, CloseError, Retention};
 use mentischat::config::{plain_mode_enabled, traffic_log, EnvKey, RuntimeConfig};
 use mentischat::listen_addr;
 use mentischat::tui::{self, LogBuffer};
 use tokio::sync::Notify;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
-/// Set when graceful shutdown could not wipe the mailbox on disk.
-static SHUTDOWN_WIPE_FAILED: AtomicBool = AtomicBool::new(false);
-/// Unread messages a clean stop could not save (0 when it saved).
-static SHUTDOWN_UNSAVED: AtomicUsize = AtomicUsize::new(0);
+/// Outcome recorded by [`shutdown_signal`] for [`run_daemon`]'s exit decision.
+#[derive(Default)]
+struct ShutdownStatus {
+    wipe_failed: AtomicBool,
+    unsaved_unread: AtomicUsize,
+    unsaved_rooms: AtomicUsize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownExit {
+    Clean,
+    Restart,
+    Fail(String),
+}
+
+impl ShutdownStatus {
+    fn record_close_error(&self, err: CloseError) {
+        self.unsaved_unread
+            .store(err.unsaved_unread, Ordering::SeqCst);
+        self.unsaved_rooms
+            .store(err.unsaved_rooms, Ordering::SeqCst);
+    }
+
+    fn record_wipe_failed(&self) {
+        self.wipe_failed.store(true, Ordering::SeqCst);
+    }
+
+    fn decide(&self, restart_requested: bool) -> ShutdownExit {
+        if self.wipe_failed.load(Ordering::SeqCst) {
+            return ShutdownExit::Fail(
+                "mentischat: shutdown could not discard mailbox on disk".into(),
+            );
+        }
+        let unsaved_unread = self.unsaved_unread.load(Ordering::SeqCst);
+        let unsaved_rooms = self.unsaved_rooms.load(Ordering::SeqCst);
+        match (unsaved_unread, unsaved_rooms) {
+            (0, 0) => {
+                if restart_requested {
+                    ShutdownExit::Restart
+                } else {
+                    ShutdownExit::Clean
+                }
+            }
+            (u, 0) => ShutdownExit::Fail(format!(
+                "mentischat: shutdown could not save the mailbox: {u} unread message(s) lost"
+            )),
+            (0, r) => ShutdownExit::Fail(format!(
+                "mentischat: shutdown could not save the mailbox: {r} room(s) not set aside"
+            )),
+            (u, r) => ShutdownExit::Fail(format!(
+                "mentischat: shutdown could not save the mailbox: {u} unread message(s) lost, {r} room(s) not set aside"
+            )),
+        }
+    }
+}
 
 /// How long a clean stop retries a snapshot save the database refuses (a held
 /// write lock), inside the time a supervisor gives the daemon to stop. Eight
@@ -759,6 +810,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         })
     });
 
+    let shutdown_status = Arc::new(ShutdownStatus::default());
     let served = axum::serve(
         mentischat::low_latency_listener(listener),
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -769,6 +821,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         quit,
         runtime_config.persist_flag(),
         gateway_server,
+        Arc::clone(&shutdown_status),
     ))
     .await;
     sweeper.abort();
@@ -798,21 +851,14 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         eprintln!("mentischat: server error: {e}");
         return ExitCode::FAILURE;
     }
-    if SHUTDOWN_WIPE_FAILED.load(Ordering::SeqCst) {
-        eprintln!("mentischat: shutdown could not discard mailbox on disk");
-        return ExitCode::FAILURE;
+    match shutdown_status.decide(runtime_config.restart_requested()) {
+        ShutdownExit::Clean => ExitCode::SUCCESS,
+        ShutdownExit::Restart => exec_restart(&runtime_config),
+        ShutdownExit::Fail(msg) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
+        }
     }
-    let unsaved = SHUTDOWN_UNSAVED.load(Ordering::SeqCst);
-    if unsaved > 0 {
-        eprintln!(
-            "mentischat: shutdown could not save the mailbox: {unsaved} unread message(s) lost"
-        );
-        return ExitCode::FAILURE;
-    }
-    if runtime_config.restart_requested() {
-        return exec_restart(&runtime_config);
-    }
-    ExitCode::SUCCESS
 }
 
 /// Replace the current daemon process in place with the staged environment
@@ -1261,6 +1307,7 @@ async fn shutdown_signal(
     quit: Arc<Notify>,
     persist: Arc<AtomicBool>,
     gateway: GatewayServer,
+    status: Arc<ShutdownStatus>,
 ) {
     tokio::select! {
         () = signals.recv() => {}
@@ -1275,11 +1322,11 @@ async fn shutdown_signal(
             ))
             .await
         {
-            SHUTDOWN_UNSAVED.store(e.unsaved_unread, Ordering::SeqCst);
+            status.record_close_error(e);
         }
     } else if let Err(e) = bus.shutdown().await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");
-        SHUTDOWN_WIPE_FAILED.store(true, Ordering::SeqCst);
+        status.record_wipe_failed();
     }
     tracing::info!("the mailbox is closed");
 }
@@ -1295,7 +1342,11 @@ pub async fn journey_daemon() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{cleared_keys_marker, forget_cleared_keys, is_clearable, runtime_config_with};
+    use super::{
+        cleared_keys_marker, forget_cleared_keys, is_clearable, runtime_config_with, ShutdownExit,
+        ShutdownStatus,
+    };
+    use mentischat::bus::CloseError;
     use mentischat::config::EnvKey;
 
     /// The listed keys are joined in order, `MENTISCHAT_DIR` never is, and
@@ -1346,5 +1397,61 @@ mod tests {
         assert_eq!(with.restart_cleared_keys(), ["MENTISCHAT_REMOTE_ADDR"]);
         let without = runtime_config_with(|_| None, false, &[]);
         assert!(without.restart_cleared_keys().is_empty());
+    }
+
+    #[test]
+    fn test_shutdown_decision_propagates_unsaved_rooms_and_blocks_restart() {
+        let clean = ShutdownStatus::default();
+        assert_eq!(clean.decide(false), ShutdownExit::Clean);
+        assert_eq!(clean.decide(true), ShutdownExit::Restart);
+
+        let rooms_only = ShutdownStatus::default();
+        rooms_only.record_close_error(CloseError {
+            unsaved_unread: 0,
+            unsaved_rooms: 1,
+        });
+        for restart in [false, true] {
+            match rooms_only.decide(restart) {
+                ShutdownExit::Fail(msg) => {
+                    assert!(msg.contains("1 room(s)"), "{msg}");
+                    assert!(!msg.contains("unread"), "{msg}");
+                }
+                other => panic!("expected failure for room-only CloseError, got {other:?}"),
+            }
+        }
+
+        let unread_only = ShutdownStatus::default();
+        unread_only.record_close_error(CloseError {
+            unsaved_unread: 3,
+            unsaved_rooms: 0,
+        });
+        for restart in [false, true] {
+            match unread_only.decide(restart) {
+                ShutdownExit::Fail(msg) => {
+                    assert!(msg.contains("3 unread message(s)"), "{msg}");
+                    assert!(!msg.contains("room(s)"), "{msg}");
+                }
+                other => panic!("expected failure for unread-only CloseError, got {other:?}"),
+            }
+        }
+
+        let both = ShutdownStatus::default();
+        both.record_close_error(CloseError {
+            unsaved_unread: 2,
+            unsaved_rooms: 4,
+        });
+        for restart in [false, true] {
+            match both.decide(restart) {
+                ShutdownExit::Fail(msg) => {
+                    assert!(msg.contains("2 unread message(s)"), "{msg}");
+                    assert!(msg.contains("4 room(s)"), "{msg}");
+                }
+                other => panic!("expected failure for combined CloseError, got {other:?}"),
+            }
+        }
+
+        let wipe = ShutdownStatus::default();
+        wipe.record_wipe_failed();
+        assert!(matches!(wipe.decide(true), ShutdownExit::Fail(_)));
     }
 }

@@ -1053,7 +1053,6 @@ async fn serve_remote(
 /// out.
 struct LocalServer {
     task: tokio::task::JoinHandle<()>,
-    socket: PathBuf,
     ring: Option<PathBuf>,
 }
 
@@ -1061,7 +1060,6 @@ impl LocalServer {
     async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
-        mentischat::local::remove_socket(&self.socket);
         if let Some(ring) = self.ring {
             let _ = std::fs::remove_file(ring);
         }
@@ -1131,17 +1129,17 @@ fn serve_local(
         .clone()
         .layer(axum::Extension(LocalTransport { ring }))
         .into_make_service_with_connect_info::<SocketAddr>();
+    let listener = listener.into_serve();
     let task = tokio::spawn(async move {
         if ready.wait_for(|r| *r).await.is_err() {
             return;
         }
-        if let Err(e) = axum::serve(listener.into_serve(), app).await {
+        if let Err(e) = axum::serve(listener, app).await {
             tracing::error!(error = %e, "local socket server stopped");
         }
     });
     Ok(Some(LocalServer {
         task,
-        socket,
         ring: ring_path,
     }))
 }

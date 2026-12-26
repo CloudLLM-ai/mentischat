@@ -51,7 +51,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -292,16 +292,31 @@ pub struct LocalListener {
     inner: UnixListener,
     path: PathBuf,
     uid: u32,
+    identity: (u64, u64),
+    serving: bool,
+}
+
+fn same_socket(path: &Path, id: (u64, u64)) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == id)
+}
+
+impl Drop for LocalListener {
+    fn drop(&mut self) {
+        if self.serving && same_socket(&self.path, self.identity) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl LocalListener {
     /// Bind the socket at `path` with mode 0600.
     ///
-    /// The parent folder is created with mode 0700 when missing. A socket left
-    /// at `path` by a daemon that did not stop cleanly is replaced; anything
-    /// else there (a regular file, a folder) is an error, never removed. The
-    /// caller must already hold the single-instance lock (the TCP port), so
-    /// the socket replaced cannot be a live daemon's.
+    /// The parent folder is created with mode 0700 when missing. Explicit
+    /// paths can be shared across TCP ports. Only a socket that refuses a
+    /// connection and still has the same file identity may be replaced.
+    /// A dropped raw listener leaves its socket for stale recovery. Use
+    /// [`Self::into_serve`] for automatic cleanup.
     ///
     /// Call it inside a Tokio runtime.
     ///
@@ -309,7 +324,8 @@ impl LocalListener {
     ///
     /// [`io::ErrorKind::InvalidInput`] for a path longer than
     /// [`MAX_SOCKET_PATH`], [`io::ErrorKind::AlreadyExists`] when something
-    /// other than a socket is at `path`, else the error from creating the
+    /// other than a socket is at `path`, [`io::ErrorKind::AddrInUse`] for a live
+    /// or inconclusive socket probe, else the error from creating the
     /// folder, binding or setting the mode.
     pub fn bind(path: &Path) -> io::Result<Self> {
         if !fits(path) {
@@ -330,7 +346,20 @@ impl LocalListener {
             }
         }
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(meta) if meta.file_type().is_socket() => {
+                use futures_util::FutureExt;
+                // Poll once. A full backlog must never block startup. Pending,
+                // permission failures and other ambiguous results fail closed.
+                let refused = matches!(UnixStream::connect(path).now_or_never(),
+                    Some(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused);
+                if !refused || !same_socket(path, (meta.dev(), meta.ino())) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{} may be in use", path.display()),
+                    ));
+                }
+                std::fs::remove_file(path)?;
+            }
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -341,11 +370,14 @@ impl LocalListener {
             Err(e) => return Err(e),
         }
         let inner = UnixListener::bind(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             inner,
             path: path.to_path_buf(),
             uid: own_uid()?,
+            identity: (meta.dev(), meta.ino()),
+            serving: false,
         })
     }
 
@@ -356,7 +388,10 @@ impl LocalListener {
 
     /// Wrap for [`axum::serve()`], so the router gets [`LOCAL_PEER`] as its
     /// `ConnectInfo<SocketAddr>` like every TCP route expects.
-    pub fn into_serve(self) -> LocalServeListener {
+    /// Dropping the wrapper removes the socket if its path still names the
+    /// device and inode recorded at bind time. A replacement is left alone.
+    pub fn into_serve(mut self) -> LocalServeListener {
+        self.serving = true;
         use axum::serve::ListenerExt;
         fn keep(_: &mut UnixStream) {}
         self.tap_io(keep as fn(&mut UnixStream))
@@ -401,8 +436,9 @@ impl axum::serve::Listener for LocalListener {
     }
 }
 
-/// Remove the socket at `path` if it is still a socket: what a daemon does on
-/// its way out. Anything else at `path` is left alone.
+/// Remove a socket at a path exclusively controlled by the caller.
+/// Other file types are left alone. This checks only the file type. For
+/// daemon shutdown use [`LocalListener::into_serve`] to check ownership.
 pub fn remove_socket(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
         let _ = std::fs::remove_file(path);
@@ -462,6 +498,33 @@ mod tests {
             Ok(Some(MAX_RING_MB << 20))
         );
         assert!(ring_capacity(|_| Some("-1".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn socket_ownership_preserves_a_live_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.sock");
+        let _first = LocalListener::bind(&path).unwrap();
+        let ino = std::fs::symlink_metadata(&path).unwrap().ino();
+        assert_eq!(
+            LocalListener::bind(&path).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), ino);
+        connect(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socket_ownership_cleans_only_the_served_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.sock");
+        let first = LocalListener::bind(&path).unwrap().into_serve();
+        std::fs::rename(&path, dir.path().join("old.sock")).unwrap();
+        let second = LocalListener::bind(&path).unwrap().into_serve();
+        drop(first);
+        connect(&path).await.unwrap();
+        drop(second);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - fix(local): Refuse live socket paths and remove only the served socket on shutdown. Tests: duplicate binds, stale recovery and a replacement listener during cleanup.
   - perf(client): Move inline WebSocket batches into the queue without cloning JSON. Tests: preserve all 60 large body allocations and the frame charge, ignoring empty and malformed batches.
   - perf(journal): Bind live mail directly to SQLite during incremental flushes. Tests: check zero temporary row body copies on send and read, then reopen and verify the row.
   - perf(bus): Release the room lock before copying message text for persistence and quarantine. Tests: drain the live log at the first copy and verify both snapshots retain the original messages.

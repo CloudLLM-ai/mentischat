@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -219,16 +219,53 @@ pub(super) fn save(data_dir: &Path, snapshot: &Snapshot) -> Result<(), SnapshotE
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     fs::create_dir_all(data_dir).map_err(SnapshotError::Io)?;
     fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(SnapshotError::Io)?;
+    save_with(
+        data_dir,
+        snapshot,
+        |tmp| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(tmp)
+        },
+        fs::File::sync_all,
+    )
+}
+
+fn save_with<W: Write>(
+    data_dir: &Path,
+    snapshot: &Snapshot,
+    open_tmp: impl FnOnce(&Path) -> io::Result<W>,
+    sync: impl FnOnce(&W) -> io::Result<()>,
+) -> Result<(), SnapshotError> {
     let tmp = data_dir.join(format!("{SNAPSHOT_FILE}.tmp"));
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(SnapshotError::Io)?;
-    serde_json::to_writer(BufWriter::new(file), snapshot)
-        .map_err(|e| SnapshotError::Io(io::Error::other(e)))?;
+    let file = open_tmp(&tmp).map_err(SnapshotError::Io)?;
+    let mut out = BufWriter::new(file);
+    let written = serde_json::to_writer(&mut out, snapshot)
+        .map_err(|e| SnapshotError::Io(io::Error::other(e)))
+        .and_then(|()| out.flush().map_err(SnapshotError::Io));
+    let file = match written {
+        Ok(()) => match out.into_inner() {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(SnapshotError::Io(e.into_error()));
+            }
+        },
+        Err(err) => {
+            drop(out);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = sync(&file) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(SnapshotError::Io(err));
+    }
+    drop(file);
     fs::rename(&tmp, path(data_dir)).map_err(SnapshotError::Io)
 }
 
@@ -1453,5 +1490,93 @@ mod tests {
             started.elapsed()
         );
         holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn test_save_propagates_final_buffered_write_error_without_promotion() {
+        struct FailFinalWrite;
+        impl Write for FailFinalWrite {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated full disk on final flush"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::new(dir.path()).unwrap();
+        let snap = capture(bus.open().unwrap());
+        let good = path(dir.path());
+        fs::write(&good, b"previous-good-snapshot").unwrap();
+        let err = save_with(
+            dir.path(),
+            &snap,
+            |tmp| {
+                // Create an empty tmp file so rename would succeed if the error were swallowed.
+                fs::write(tmp, b"").unwrap();
+                Ok(FailFinalWrite)
+            },
+            |_| Ok(()),
+        );
+        assert!(
+            err.is_err(),
+            "final buffered write error must be propagated"
+        );
+        assert_eq!(
+            fs::read(&good).unwrap(),
+            b"previous-good-snapshot",
+            "existing good snapshot must not be overwritten"
+        );
+        assert!(
+            !dir.path().join(format!("{SNAPSHOT_FILE}.tmp")).exists(),
+            "failed temp file is cleaned up"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_close_checked_reports_unsaved_unread_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Bus::new(dir.path()).unwrap();
+        let alice = AgentName::parse("alice").unwrap();
+        let bob = AgentName::parse("bob").unwrap();
+        bus.register(&alice).await.unwrap();
+        bus.register(&bob).await.unwrap();
+        bus.send(&alice, &bob, "important".into()).await.unwrap();
+        let tmp = dir.path().join(format!("{SNAPSHOT_FILE}.tmp"));
+        fs::create_dir(&tmp).unwrap();
+
+        let err = bus
+            .close_checked(std::time::Duration::ZERO)
+            .await
+            .expect_err("failed file snapshot with unread mail must return CloseError");
+        assert_eq!((err.unsaved_unread, err.unsaved_rooms), (1, 0));
+
+        // Zero unread direct mail still closes cleanly when the file save fails.
+        let dir_empty = tempfile::tempdir().unwrap();
+        let bus_empty = Bus::new(dir_empty.path()).unwrap();
+        fs::create_dir(dir_empty.path().join(format!("{SNAPSHOT_FILE}.tmp"))).unwrap();
+        bus_empty
+            .close_checked(std::time::Duration::ZERO)
+            .await
+            .expect("zero unread mail closes Ok even if file save fails");
+
+        // Removing the obstacle within the retry budget allows close_checked to succeed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let bus2 = Bus::new(dir2.path()).unwrap();
+        bus2.register(&alice).await.unwrap();
+        bus2.register(&bob).await.unwrap();
+        bus2.send(&alice, &bob, "retry-me".into()).await.unwrap();
+        let tmp2 = dir2.path().join(format!("{SNAPSHOT_FILE}.tmp"));
+        fs::create_dir(&tmp2).unwrap();
+        let clearer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = fs::remove_dir(&tmp2);
+        });
+        bus2.close_checked(std::time::Duration::from_secs(3))
+            .await
+            .expect("retry budget should succeed once obstacle clears");
+        clearer.join().unwrap();
+        assert!(path(dir2.path()).exists());
     }
 }

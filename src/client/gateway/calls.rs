@@ -28,13 +28,17 @@ const NAME_REFUSALS: [&str; 5] = [
 /// message is late by.
 const POLL_EVERY: Duration = Duration::from_millis(150);
 
-/// Whether a `check_inbox` result carries messages, or reports skipped ones.
+/// Whether a `check_inbox` or waiting `send_message` result carries messages,
+/// one-time skip/malformed counts, or warnings.
 fn has_mail(result: &Value) -> bool {
     let page = result["content"][0]["text"]
         .as_str()
         .and_then(|t| serde_json::from_str::<Value>(t).ok());
     page.is_some_and(|p| {
-        p["messages"].as_array().is_some_and(|m| !m.is_empty()) || p["skipped"].is_u64()
+        p["messages"].as_array().is_some_and(|m| !m.is_empty())
+            || p["skipped"].as_u64().is_some_and(|n| n > 0)
+            || p["malformed"].as_u64().is_some_and(|n| n > 0)
+            || p["warnings"].as_array().is_some_and(|w| !w.is_empty())
     })
 }
 
@@ -101,15 +105,26 @@ impl Gateway {
         let body = result["content"][0]["text"]
             .as_str()
             .and_then(|t| serde_json::from_str::<Value>(t).ok());
-        let (Some(body), Some(name)) = (body, acting_name(args)) else {
+        let (Some(mut body), Some(name)) = (body, acting_name(args)) else {
             return;
         };
         let page = if tool == "send_message" {
-            json!({
+            let mut page = json!({
                 "agent": name,
-                "messages": body["messages"],
-                "remaining": body["remaining"],
-            })
+                "messages": body["messages"].take(),
+                "remaining": body["remaining"].take(),
+            });
+            for counter in ["skipped", "malformed"] {
+                if let Some(n) = body.get(counter).and_then(Value::as_u64).filter(|&n| n > 0) {
+                    page[counter] = json!(n);
+                }
+            }
+            if let Some(Value::Array(warnings)) = body.get_mut("warnings").map(Value::take) {
+                if !warnings.is_empty() {
+                    page["warnings"] = Value::Array(warnings);
+                }
+            }
+            page
         } else {
             body
         };

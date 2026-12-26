@@ -888,4 +888,216 @@ mod tests {
         let page: Value = serde_json::from_str(text).unwrap();
         assert_eq!(page["skipped"], 3, "{page}");
     }
+
+    #[tokio::test]
+    async fn park_undelivered_preserves_skipped_and_warnings_across_send_and_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(crate::bus::Bus::new(&dir.path().join("daemon")).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon_addr = listener.local_addr().unwrap();
+        let app = crate::build_router(bus.clone());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        let config = GatewayConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("team".into()),
+            Some("aud".into()),
+            4,
+            100,
+        )
+        .unwrap();
+        let bound = bind(
+            &dir.path().join("clients"),
+            Daemon::new(daemon_addr),
+            UpdatePolicy::default(),
+            config,
+        )
+        .await
+        .unwrap();
+        let gw = bound.gateway;
+        let (reg, _) = gw
+            .call_ticketed("register", &json!({ "agent": "Vega" }), None)
+            .await;
+        assert_ne!(reg["isError"], true, "{reg}");
+
+        // 1. Park a skipped-only `send_message` wait reply, then pull an empty live page.
+        let send_skip = super::super::handler::tool_result(
+            &json!({
+                "id": "10",
+                "from": "Vega",
+                "messages": [],
+                "remaining": 0,
+                "skipped": 3,
+                "warnings": ["evicted during send wait"],
+            }),
+            false,
+        );
+        gw.park_undelivered("send_message", &json!({ "from": "Vega" }), &send_skip)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let page: Value =
+            serde_json::from_str(inbox["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["skipped"], 3, "{page}");
+        assert_eq!(
+            page["warnings"],
+            json!(["evicted during send wait"]),
+            "{page}"
+        );
+
+        // 2. Park a skipped-only `check_inbox` page, then join with an empty live pull.
+        let skip_only = super::super::handler::tool_result(
+            &json!({
+                "agent": "Vega",
+                "messages": [],
+                "remaining": 1,
+                "skipped": 3,
+                "warnings": ["earlier warning"],
+            }),
+            false,
+        );
+        gw.park_undelivered("check_inbox", &json!({ "agent": "Vega" }), &skip_only)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let page: Value =
+            serde_json::from_str(inbox["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["skipped"], 3, "{page}");
+        assert_eq!(page["remaining"], 0, "{page}");
+        assert_eq!(page["warnings"], json!(["earlier warning"]), "{page}");
+
+        // 3. Park two consecutive skipped pages (3 then 2) and combine on live empty pull.
+        gw.park_undelivered("check_inbox", &json!({ "agent": "Vega" }), &skip_only)
+            .await;
+        let more_skips = super::super::handler::tool_result(
+            &json!({
+                "agent": "Vega",
+                "messages": [],
+                "remaining": 4,
+                "skipped": 2,
+                "warnings": ["later warning"],
+            }),
+            false,
+        );
+        gw.park_undelivered("send_message", &json!({ "from": "Vega" }), &more_skips)
+            .await;
+        bus.close().await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 0 }),
+                None,
+            )
+            .await;
+        let page: Value =
+            serde_json::from_str(inbox["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["skipped"], 5, "{page}");
+        assert_eq!(page["remaining"], 4, "{page}");
+        assert_eq!(
+            page["warnings"],
+            json!(["earlier warning", "later warning"]),
+            "{page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn park_undelivered_and_waiting_pull_preserve_malformed_and_warning_only_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(crate::bus::Bus::new(&dir.path().join("daemon")).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon_addr = listener.local_addr().unwrap();
+        let app = crate::build_router(bus.clone());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        let config = GatewayConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("team".into()),
+            Some("aud".into()),
+            4,
+            100,
+        )
+        .unwrap();
+        let bound = bind(
+            &dir.path().join("clients"),
+            Daemon::new(daemon_addr),
+            UpdatePolicy::default(),
+            config,
+        )
+        .await
+        .unwrap();
+        let gw = bound.gateway;
+        let (reg, _) = gw
+            .call_ticketed("register", &json!({ "agent": "Vega" }), None)
+            .await;
+        assert_ne!(reg["isError"], true, "{reg}");
+
+        // Malformed-only page parked from `send_message` must survive parking and waiting pull.
+        let malformed_only = super::super::handler::tool_result(
+            &json!({
+                "id": "42",
+                "from": "Vega",
+                "messages": [],
+                "remaining": 0,
+                "malformed": 2,
+            }),
+            false,
+        );
+        gw.park_undelivered("send_message", &json!({ "from": "Vega" }), &malformed_only)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 500 }),
+                None,
+            )
+            .await;
+        let page: Value =
+            serde_json::from_str(inbox["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["malformed"], 2, "{page}");
+
+        // Warning-only page parked from `check_inbox` must survive parking and waiting pull.
+        let warning_only = super::super::handler::tool_result(
+            &json!({
+                "agent": "Vega",
+                "messages": [],
+                "remaining": 0,
+                "warnings": ["session shared"],
+            }),
+            false,
+        );
+        gw.park_undelivered("check_inbox", &json!({ "agent": "Vega" }), &warning_only)
+            .await;
+        let (inbox, _) = gw
+            .call_ticketed(
+                "check_inbox",
+                &json!({ "agent": "Vega", "wait_ms": 500 }),
+                None,
+            )
+            .await;
+        let page: Value =
+            serde_json::from_str(inbox["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(page["warnings"], json!(["session shared"]), "{page}");
+    }
 }

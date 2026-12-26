@@ -270,35 +270,52 @@ impl Bus {
             .entries()
             .into_iter()
             .filter_map(|(_, room)| {
-                let st = room.inner.lock();
-                if st.retired {
-                    return None;
-                }
-                let signed = st.signed.as_ref();
-                let mut seated: Vec<(&String, &str)> =
-                    st.members.iter().map(|(k, m)| (k, &*m.name)).collect();
-                seated.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let (mut seated, secure, paused, last_id) = {
+                    let st = room.inner.lock();
+                    if st.retired {
+                        return None;
+                    }
+                    let signed = st.signed.as_ref();
+                    let seated: Vec<(Arc<str>, bool)> = st
+                        .members
+                        .iter()
+                        .map(|(key, m)| {
+                            (
+                                Arc::clone(&m.name),
+                                signed.is_some_and(|s| s.role_of(key) != super::Role::Participant),
+                            )
+                        })
+                        .collect();
+                    let secure = signed.is_some_and(|s| s.secure);
+                    let paused = signed.is_some_and(|s| s.paused);
+                    let last_id = st
+                        .log
+                        .iter()
+                        .rev()
+                        .find(|m| !m.is_dead())
+                        .map_or(0, |m| m.id);
+                    (seated, secure, paused, last_id)
+                };
+                seated.sort_unstable_by(|(a, _), (b, _)| {
+                    Key::fold(a).as_str().cmp(Key::fold(b).as_str())
+                });
                 let admins = seated
                     .iter()
-                    .filter(|(key, _)| {
-                        signed.is_some_and(|s| s.role_of(key) != super::Role::Participant)
-                    })
-                    .map(|(_, name)| name.to_string())
+                    .filter(|(_, is_admin)| *is_admin)
+                    .map(|(name, _)| name.to_string())
                     .collect();
-                let members = seated.iter().map(|(_, name)| name.to_string()).collect();
+                let members = seated
+                    .into_iter()
+                    .map(|(name, _)| name.to_string())
+                    .collect();
                 Some(LiveRoom {
                     name: room.name.to_string(),
                     members,
                     admins,
                     private: room.private,
-                    secure: signed.is_some_and(|s| s.secure),
-                    paused: signed.is_some_and(|s| s.paused),
-                    last_id: st
-                        .log
-                        .iter()
-                        .rev()
-                        .find(|m| !m.is_dead())
-                        .map_or(0, |m| m.id),
+                    secure,
+                    paused,
+                    last_id,
                 })
             })
             .collect();

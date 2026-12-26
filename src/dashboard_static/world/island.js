@@ -2,6 +2,7 @@
 // art units (geo.js). Pure: no DOM, no WebGL. The same rooms give the same island, and a tree
 // or pond stands where it does whatever the rooms are: they only clear it away.
 import { coastAt, seedOf, CITY_ROOMS } from './layout.js';
+import { lay } from './paths.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, GREENS, glow, sapling } from './geo.js';
 
 /** The sea lies this far below the grass. */
@@ -92,25 +93,6 @@ function ground() {
   };
 }
 
-/** Stepping stones from the plaza to each gate, bending a little. */
-function* paths(g, land, rooms) {
-  const plots = ground();
-  plots.take(0, 0, 50);
-  for (const room of rooms) plots.take(room.x, room.z, 46);
-  for (const room of rooms) {
-    yield;
-    const x1 = room.x, z1 = room.z + 54, length = Math.hypot(x1, z1);
-    const bend = (seedOf(room.name) % 2 ? 1 : -1) * Math.min(40, length * 0.12);
-    for (let d = 48; d <= length; d += 11) {
-      const f = d / length, side = Math.sin(f * Math.PI) * bend;
-      const x = x1 * f - (z1 / length) * side, z = z1 * f + (x1 / length) * side;
-      if (!plots.free(x, z, 2)) continue;
-      g.box(x - 5, 0, z - 5, 10, 1, 10, 0xd9dcea, [0, 0, 0, 0.35]);
-      land.take(x, z, 7);
-    }
-  }
-}
-
 /** A town: a paved block under every plot and avenues from a paved plaza to the shore. */
 function* streets(g, land, rooms) {
   for (const room of rooms) {
@@ -146,8 +128,8 @@ function* greenery(g, land, radius, plants) {
         continue;
       }
       if (!land.free(x, z, 8)) continue;
-      // One tree in three is left out, for open grass.
-      if (k < 0.66 && chance(i, j, 'n') < 1 / 3) continue;
+      // More than half the places for a tree are left as open grass.
+      if (k < 0.66 && chance(i, j, 'n') < 0.6) continue;
       if (k < 0.42) plants.push({ kind: `oak${tint}`, x, z, scale });
       else if (k < 0.66) plants.push({ kind: 'pine', x, z, scale });
       else if (k < 0.78) plants.push({ kind: `bush${tint}`, x, z, scale: 1 });
@@ -179,7 +161,7 @@ export function* islandSteps(plots, radius) {
   // A town's blocks take more ground than a lone building.
   for (const room of rooms) land.take(room.x, room.z, city ? 56 : 46);
   if (city) yield* streets(geo, land, rooms);
-  else yield* paths(geo, land, rooms);
+  yield* lay(geo, land, rooms, city);
   yield* greenery(geo, land, radius, plants);
   return { geo, plants, city, cars: city ? carsFor(rooms) : [] };
 }

@@ -119,6 +119,17 @@ export const SURFACE_FRAGMENT = /* glsl */ `
     vec2 p = floor(vUv);
     vec3 c = vColor;
     float g = 0.0;
+    if (kind >= ${KIND.brick}) {
+      // Brickwork: a mortar line every third row, joints every sixth column, half a brick
+      // over in every other course.
+      kind -= ${KIND.brick};
+      float course = floor(p.y / 3.0), along = p.x + mod(course, 2.0) * 3.0;
+      c = mod(p.y, 3.0) < 1.0 || mod(along, 6.0) < 1.0
+        ? mix(c * 0.72, vec3(0.8, 0.74, 0.7), 0.3)
+        : c * (0.9 + 0.24 * h1(vec3(floor(along / 6.0), course, seed + 1.0)));
+      // The mortar is the wall's only banding.
+      seed = min(seed, 0.45);
+    }
     if (kind == ${KIND.glass}) {
       // A glass front: panes between mullions.
       vec2 q = mod(p, vec2(6.0, 11.0)), id = floor(p / vec2(6.0, 11.0));

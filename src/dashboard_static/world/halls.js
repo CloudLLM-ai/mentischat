@@ -10,6 +10,9 @@ const BOOKS = [0xc8443c, GREEN, BLUE, 0xe0a030, 0x8a5ac8];
 const EDGE = [0, 0, 0, 0.3];
 const PLANKS = 0xb07e50, FLAGSTONES = 0xc4cbe0;
 
+/** A home's hall, as apartments and every brick building have. */
+const HOME = { paper: 0x5a9080, floor: PLANKS, fit: ['kitchen', 'couch', 'shelf', 'plant'] };
+
 /** Each type's wallpaper, floor, and the four pieces that furnish it. */
 export const INTERIORS = {
   tower: { paper: 0x3a5ab0, floor: PLANKS, fit: ['desk', 'board', 'rack', 'plant'] },
@@ -22,7 +25,7 @@ export const INTERIORS = {
   broadcast: { paper: 0x46709a, floor: PLANKS, fit: ['rack', 'desk', 'board', 'rack'] },
   theatre: { paper: 0x8a3a7a, floor: PLANKS, fit: ['machine', 'couch', 'machine', 'machine'] },
   station: { paper: 0x5a688c, floor: PLANKS, fit: ['locker', 'board', 'desk', 'plant'] },
-  apartments: { paper: 0x5a9080, floor: PLANKS, fit: ['kitchen', 'couch', 'shelf', 'plant'] },
+  loft: HOME, rowhouse: HOME, walkup: HOME, corner: HOME, school: HOME, deco: HOME, apartments: HOME,
 };
 
 // Furniture stands against a wall: x along it, z out from it.

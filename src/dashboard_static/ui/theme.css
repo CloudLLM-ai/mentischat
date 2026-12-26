@@ -118,6 +118,9 @@ kbd { padding: 0 5px; font-size: var(--small); color: var(--text); background: v
 .fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .fields label { display: grid; gap: 5px; font-size: 0.95rem; color: var(--text-2); }
 .fields .grow { flex: 1 1 180px; }
+.form-stack label, .card > label:not(.switch) { display: grid; gap: 5px; font-size: 0.95rem; color: var(--text-2); }
+.card > label select { width: 100%; }
+.world-dn { margin-top: 12px; }
 .people { list-style: none; margin-bottom: 14px; }
 .people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; border-bottom: 1px solid var(--line); }
 .people small { display: block; font-size: var(--small); color: var(--text-2); }
@@ -435,21 +438,27 @@ select option { background: var(--panel); }
 .feed .meta { font-size: var(--small); color: var(--text-3); white-space: nowrap; }
 .feed .room { color: var(--violet); }
 .log-list { font-family: var(--mono); font-size: var(--small); }
-.log-list li { padding: 5px 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); cursor: pointer; border-bottom: 1px solid var(--line); }
+.log-list li { display: grid; grid-template-columns: 84px 76px minmax(0, 1fr); gap: 10px; align-items: center; min-height: var(--tap); padding: 4px 12px; color: var(--text-2); cursor: pointer; border-bottom: 1px solid var(--line); }
+.log-list .text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-list li:not(.log-info) .lvl { font-weight: 700; }
 .log-list li:hover, .log-list li:focus-visible { background: rgba(143, 176, 255, 0.16); }
-.log-list li.empty { cursor: default; white-space: normal; }
+.log-list li.empty { display: block; cursor: default; }
 .log-list li.log-warn { color: var(--amber); }
 .log-list li.log-error { color: var(--coral); }
 @media (max-width: 600px) {
   .feed li { grid-template-columns: 70px 14px minmax(0, 1fr); }
   .feed .meta { grid-column: 3; }
   .toolbar input { flex: 1 1 100%; }
+  .log-list li { grid-template-columns: 70px 66px minmax(0, 1fr); }
 }
 
 /* ── Details, settings ────────────────────────────────────────────────── */
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; align-items: baseline; }
 .kv dt { font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
-.kv dd { overflow-wrap: anywhere; }
+.kv dd { min-width: 0; overflow-wrap: anywhere; }
+/* A fingerprint breaks between its groups rather than widen the page. */
+.kv .fp, .kv .badge { white-space: normal; }
+.two-col > * { min-width: 0; }
 .env-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: var(--tap); padding: 0; background: none; border: 0; cursor: pointer; text-align: left; font-family: var(--px-sm); font-size: 1rem; font-weight: 700; color: var(--text); }
 .env-toggle:hover { color: var(--amber); }
 .env-legend { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 14px 0; font-size: 0.88rem; color: var(--text-2); }

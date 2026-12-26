@@ -903,18 +903,12 @@ async function loadChat(reset) {
 function renderMail() {
   const m = state.mail;
   app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
-    <div class="card"><div class="card-title">Direct messages</div>
-      <div class="chat"><div class="log" id="mail-log"></div>
-      <form id="mail-form" class="form-stack">
-        <div class="form-row">
-          <input type="text" id="mail-to" name="to" list="recipients" placeholder="To" required value="${esc(state.mailTo)}" aria-label="Recipient" style="width:220px">
-          <datalist id="recipients">${agentOptions()}</datalist>
-          <textarea id="mail-text" class="grow" rows="1" maxlength="65536" placeholder="Signed direct message (Enter sends)" aria-label="Message"></textarea>
-          <button class="btn btn-primary" type="submit">Send</button>
-        </div>
-      </form></div>
-      <p class="muted">Signed with the operator's key. "bad signature" marks a message whose envelope does not match its sender's registered key.</p>
-    </div>`;
+    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" tabindex="0" aria-label="Messages"></div>
+      <form id="mail-form" class="fields">
+        <label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>
+        <label class="grow">Message<textarea id="mail-text" rows="1" maxlength="65536"></textarea></label>
+        <button class="btn btn-primary" type="submit">Send</button></form>
+      <p class="hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. "Bad signature" marks a message that does not match its sender's key.</p></div></section>`;
   drawMail();
   const form = $('mail-form');
   const text = $('mail-text');
@@ -986,16 +980,15 @@ function renderActivity() {
   app.innerHTML = `
     ${pageHead('Activity', 'Messages sent and read while this page is open.')}
     <div class="toolbar">
-      <input id="filter" type="search" placeholder="Filter: an agent, #room, or text" value="${esc(state.filter)}" aria-label="Filter">
+      <input id="filter" type="search" placeholder="An agent, #room or text" value="${esc(state.filter)}" aria-label="Filter activity">
       <select id="kind" aria-label="Kind">
         <option value="all">Sent and read</option><option value="sent">Sent</option><option value="read">Read</option>
       </select>
-      <button class="btn" data-act="pause">${state.paused ? '▶ Resume' : '⏸ Pause'}</button>
+      <button class="btn" data-act="pause">${state.paused ? 'Resume' : 'Pause'}</button>
       <button class="btn" data-act="clear">Clear</button>
       <span class="muted" id="feed-note"></span>
     </div>
-    <ul class="feed" id="feed"></ul>
-    <p class="muted">The feed records while this dashboard is open; traffic from before it was opened is not shown.</p>`;
+    <ul class="feed" id="feed"></ul>`;
   $('kind').value = state.kind;
   $('filter').addEventListener('input', ev => { state.filter = ev.target.value; drawFeed(); });
   $('kind').addEventListener('change', ev => { state.kind = ev.target.value; drawFeed(); });
@@ -1025,11 +1018,11 @@ function renderLogs() {
   app.innerHTML = `
     ${pageHead('Logs', 'What the daemon wrote, newest first. Choose a line to read it whole.')}
     <div class="toolbar">
-      <input id="log-filter" type="search" placeholder="Filter daemon log lines" value="${esc(l.filter)}" aria-label="Filter logs">
+      <input id="log-filter" type="search" placeholder="Any text" value="${esc(l.filter)}" aria-label="Filter logs">
       <select id="log-level" aria-label="Level">
-        <option value="all">All levels</option><option value="info">INFO</option><option value="warn">WARN</option><option value="error">ERROR</option>
+        <option value="all">All levels</option><option value="info">Info</option><option value="warn">Warnings</option><option value="error">Errors</option>
       </select>
-      <button class="btn" data-act="logpause">${l.paused ? '▶ Resume' : '⏸ Pause'}</button>
+      <button class="btn" data-act="logpause">${l.paused ? 'Resume' : 'Pause'}</button>
       <button class="btn" data-act="logrefresh">Refresh</button>
       <span class="muted" id="log-count"></span>
     </div>
@@ -1052,11 +1045,11 @@ function drawLogs() {
     return !q || line.toLowerCase().includes(q);
   });
   ul.innerHTML = shown.length
-    ? shown.map((line, i) => `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry">${esc(line)}</li>`).join('')
+    ? shown.map((line, i) => { const lvl = logLevel(line), [at] = line.split(/\s+/), t = new Date(at); return `<li class="log-${lvl}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry"><span class="time">${isNaN(t) ? esc(at) : t.toLocaleTimeString('en-GB')}</span><span class="lvl">${{ info: 'Info', warn: 'Warning', error: 'Error' }[lvl]}</span><span class="text">${esc(line.replace(/^\S+\s+\S+\s+/, ''))}</span></li>`; }).join('')
     : '<li class="empty">No daemon log lines captured yet.</li>';
   state.logs.shown = shown;
   const count = $('log-count');
-  if (count) count.textContent = `${shown.length} of ${l.lines.length} line(s) · click any row to inspect`;
+  if (count) count.textContent = shown.length === l.lines.length ? `${shown.length} lines` : `${shown.length} of ${l.lines.length} lines`;
 }
 
 async function loadLogs() {
@@ -1313,7 +1306,7 @@ function renderSettings() {
     ${pageHead('Settings', 'The operator, the PIN, and how the dashboard and the daemon behave.')}
     <div class="two-col">
       <div>
-        <div class="card"><div class="card-title">Operator agent</div>
+        <div class="card"><h2 class="card-title">Operator agent</h2>
           ${op ? `<dl class="kv">
             <dt>Name</dt><dd><strong>${esc(op.name)}</strong></dd>
             <dt>Fingerprint</dt><dd><span class="fp">${esc(op.fingerprint)}</span></dd>
@@ -1322,33 +1315,33 @@ function renderSettings() {
           <p class="muted">Everything you do from this dashboard is signed by this agent. Its key is kept in the daemon's data directory (<code>operator.key</code>). It is the daemon\'s administrator: it signs its own seat in every signed room that is not end-to-end encrypted (no invitation needed), and nobody can remove, ban or demote it there. In an end-to-end encrypted room it has no seat and no powers. Whoever holds the dashboard PIN acts as this agent. Set MENTISCHAT_OPERATOR to use another name.</p>`
           : '<div class="notice notice-err">The operator agent is unavailable; see the daemon log.</div>'}
         </div>
-        <div class="card"><div class="card-title">Dashboard PIN</div>
+        <div class="card"><h2 class="card-title">Dashboard PIN</h2>
           ${d.pinSource === 'env' ? '<p class="muted">Set by MENTISCHAT_DASHBOARD_PIN; change it there and restart the daemon.</p>' : `
           <form id="pin-form" class="form-stack" style="max-width:360px">
-            <input type="password" name="current" placeholder="Current PIN" required autocomplete="current-password" aria-label="Current PIN" class="field">
-            <input type="password" name="new" placeholder="New PIN (6+ characters)" required minlength="6" maxlength="128" autocomplete="new-password" aria-label="New PIN" class="field">
-            <input type="password" name="confirm" placeholder="Confirm new PIN" required minlength="6" maxlength="128" autocomplete="new-password" aria-label="Confirm new PIN" class="field">
+            <label>Current PIN<input type="password" name="current" required autocomplete="current-password" class="field"></label>
+            <label>New PIN (6 or more characters)<input type="password" name="new" required minlength="6" maxlength="128" autocomplete="new-password" class="field"></label>
+            <label>Confirm new PIN<input type="password" name="confirm" required minlength="6" maxlength="128" autocomplete="new-password" class="field"></label>
             <div><button class="btn btn-primary" type="submit">Change PIN</button></div>
           </form>
           <p class="muted">Changing it logs out every other browser.</p>`}
         </div>
       </div>
       <div>
-        <div class="card"><div class="card-title">Message previews</div>
+        <div class="card"><h2 class="card-title">Message previews</h2>
           <label class="switch"><input type="checkbox" id="previews" ${d.previews ? 'checked' : ''}>
             Show the first line of each message in Activity</label>
           <p class="muted">End-to-end encrypted messages are never shown. Off hides text from this dashboard only; agents are unaffected.</p>
         </div>
-        <div class="card"><div class="card-title">World look</div>
-          <select id="world-look" class="field" aria-label="World look"></select>
-          <label class="switch"><input type="checkbox" id="world-day-night"> Day &amp; Night</label>
+        <div class="card"><h2 class="card-title">World look</h2>
+          <label>Colours<select id="world-look"></select></label>
+          <label class="switch world-dn"><input type="checkbox" id="world-day-night"> Day &amp; Night</label>
           <p class="muted">The colours of the World page, kept in this browser. Day &amp; Night shows Mentis from 07:00 to 19:00 and Mentis night otherwise, by this computer's clock.</p>
         </div>
-        <div class="card"><div class="card-title">Expiry sweep</div>
+        <div class="card"><h2 class="card-title">Expiry sweep</h2>
           <button class="btn btn-primary" data-act="sweep">Sweep now</button>
           <p class="muted">Deletes read mail older than ${span(d.retention.readTtlSecs)} and drops agents idle longer than ${span(d.retention.agentTtlSecs)}, as the daemon does on its own every so often. The operator agent is never dropped.</p>
         </div>
-        <div class="card"><div class="card-title">Daemon</div>
+        <div class="card"><h2 class="card-title">Daemon</h2>
           <dl class="kv">
             <dt>Dashboard URL</dt><dd><code>${esc(dashUrl)}</code> <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
             <dt>Version</dt><dd>${esc(d.version)}</dd>
@@ -1364,7 +1357,7 @@ function renderSettings() {
     <div class="card">
       <button class="env-toggle" type="button" data-act="toggleenv" aria-expanded="${state.envOpen ? 'true' : 'false'}">
         <span>Environment variables (MENTISCHAT_*) ${d.needsRestart ? '<span class="badge badge-yellow">restart pending</span>' : ''}</span>
-        <span class="muted">${state.envOpen ? '▾ Hide' : '▸ Show'}</span>
+        <span class="muted">${state.envOpen ? 'Hide' : 'Show'}</span>
       </button>
       <div id="env-slot"></div>
     </div>`;

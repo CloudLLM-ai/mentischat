@@ -14,10 +14,12 @@ const colors = n => Array.from({ length: n }, (_, i) => 0x102030 + i);
 const hall = (type, room = {}, seats = 4) => hallFor(type, colors(seats), room, MARK);
 const parts = h => [h.fixed, ...h.walls.map(w => w.geo)];
 
-test('every building type that can be entered has its own room', () => {
+test('every building type that can be entered has a room, and the brick ones share the home of apartments', () => {
   const entered = Object.keys(TYPES).filter(t => t !== 'vault');
   assert.deepEqual(Object.keys(INTERIORS).sort(), entered.sort());
-  const rooms = entered.map(type => JSON.stringify(hall(type)));
+  const homes = ['loft', 'rowhouse', 'walkup', 'corner', 'school', 'deco'];
+  for (const type of homes) assert.equal(JSON.stringify(hall(type)), JSON.stringify(hall('apartments')), type);
+  const rooms = entered.filter(type => !homes.includes(type)).map(type => JSON.stringify(hall(type)));
   assert.equal(new Set(rooms).size, rooms.length);
 });
 

@@ -8,18 +8,37 @@ import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
 import { sideFor } from '../src/dashboard_static/world/layout.js';
 
 const room = (name, more = {}) => ({ name, agents: 4, private: false, secure: false, paused: false, ...more });
+/** The types a room gets whose name suggests none, each with a name that draws it. */
+const HOMES = { loft: 'garden', rowhouse: 'cellar', walkup: 'pond', corner: 'kitchen', school: 'hut', deco: 'tor2', apartments: 'attic' };
 /** A name of each type. */
 const NAMES = {
   tower: 'release', institute: 'research', studio: 'ui-review', bank: 'budget', library: 'docs', workshop: 'backend build',
-  townhall: 'standup', broadcast: 'news', theatre: 'lounge', station: 'bug triage', apartments: 'kitchen',
+  townhall: 'standup', broadcast: 'news', theatre: 'lounge', station: 'bug triage', ...HOMES,
 };
 
 test('a name picks the type, and short keywords match a whole word only', () => {
   for (const [type, name] of Object.entries(NAMES)) assert.equal(typeFor(name), type, name);
   assert.equal(typeFor('Releasing 2.0'), 'tower');
   assert.equal(typeFor('build'), 'workshop', '"build" must not match "ui"');
-  assert.equal(typeFor('circle'), 'apartments', '"ci" is a whole word only');
+  assert.ok(typeFor('circle') in HOMES, '"ci" is a whole word only');
   assert.equal(typeFor('the-ci'), 'workshop');
+});
+
+test('names that suggest nothing are spread over the brick buildings and apartments', () => {
+  const count = {};
+  for (let i = 0; i < 700; i++) {
+    const type = typeFor(`x${i}`);
+    count[type] = (count[type] ?? 0) + 1;
+  }
+  assert.deepEqual(Object.keys(count).sort(), Object.keys(HOMES).sort());
+  for (const [type, n] of Object.entries(count)) assert.ok(n > 60 && n < 140, `${n} of 700 are ${type}`);
+});
+
+test('brick buildings are laid in courses, and no other', () => {
+  const laid = b => b.geo.meta.some((v, i) => i % 4 === 0 && v >= KIND.brick);
+  for (const [type, name] of Object.entries(NAMES)) {
+    for (const paused of [false, true]) assert.equal(laid(buildingFor(room(name, { paused }))), type in HOMES && type !== 'apartments', type);
+  }
 });
 
 test('an encrypted room is a vault whatever its name', () => {

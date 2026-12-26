@@ -37,16 +37,25 @@ export const TYPES = {
   broadcast: { label: 'Broadcast house', words: ['news', 'announce', 'alert', 'broadcast', 'radio', 'ops', 'status', 'monitor', 'incident'] },
   theatre: { label: 'Theatre', words: ['lounge', 'random', 'social', 'fun', 'game', 'chat', 'cafe', 'break', 'music'] },
   station: { label: 'Station house', words: ['secur', 'audit', 'review', 'bug', 'bugs', 'guard', 'watch', 'safety', 'qa', 'legal'] },
+  loft: { label: 'Brick loft', words: [] },
+  rowhouse: { label: 'Brick townhouses', words: [] },
+  walkup: { label: 'Brick walk-up', words: [] },
+  corner: { label: 'Brick corner shop', words: [] },
+  school: { label: 'Brick schoolhouse', words: [] },
+  deco: { label: 'Brick tower', words: [] },
   apartments: { label: 'Apartments', words: [] },
   vault: { label: 'Vault', words: [] },
 };
+
+/** What a room gets whose name suggests no type; its name picks the same one every time. */
+const OTHERS = ['loft', 'rowhouse', 'walkup', 'corner', 'school', 'deco', 'apartments'];
 
 /** The type of the room called `name`; an encrypted room is a vault whatever its name. */
 export function typeFor(name, secure = false) {
   if (secure) return 'vault';
   const words = String(name).toLowerCase().split(/[^a-z0-9]+/);
   const hit = keyword => words.some(w => (keyword.length > 3 ? w.startsWith(keyword) : w === keyword));
-  return Object.keys(TYPES).find(t => TYPES[t].words.some(hit)) ?? 'apartments';
+  return Object.keys(TYPES).find(t => TYPES[t].words.some(hit)) ?? OTHERS[(seedOf(name) >>> 18) % OTHERS.length];
 }
 
 const ROOF = [KIND.roof, 0, 0, 0.3], TRIM = [0, 0, 0, 0.3];
@@ -106,15 +115,29 @@ function columns(g, count, w, y, z, h) {
   for (let q = 0; q < count; q++) g.lathe(-w / 2 + (q * w) / (count - 1), y, z, [[0, 2.8, WHITE], [h, 2.3, WHITE]], 7);
 }
 
+/** A water tank on legs `legs` high, standing at `y`. */
+function waterTank(g, x, y, z, legs) {
+  for (const [p, q] of [[-5, -5], [4, -5], [-5, 4], [4, 4]]) g.box(x + p, y, z + q, 1.6, legs, 1.6, 0x4a5478);
+  g.lathe(x, y + legs, z, [[0, 8, 0xa8683c], [12, 8, 0x8a5230], [12, 9, 0x6a4a3a], [19, 0, 0x6a4a3a]], 10);
+}
+
+const BRICKS = [0xd0523a, 0xb8443c, 0xd8784a, 0xa84a50];
+/** A block of brick: `kind` as for `storey`, `vary` to tell it from its neighbour. */
+function bricks(g, b, x, y, z, w, h, d, color, kind = KIND.upper, vary = 0) {
+  g.box(x, y, z, w, h, d, color, [KIND.brick + kind, b.seed + vary, b.lit, 0.08], ROOF);
+}
+/** A brick pier, chimney or parapet: courses and no windows. */
+function pier(g, x, y, z, w, h, d, color) {
+  g.box(x, y, z, w, h, d, color, [KIND.brick + KIND.plain, 0, 0, 0.08]);
+}
+
 /** What stands on a flat roof `w` × `d` at `y`: the name picks it. Returns the top. */
 function rooftop(g, b, y, w, d, hash = b.hash) {
   g.box(-w / 2, y, -d / 2, w, 3, 2, STONE, TRIM).box(-w / 2, y, d / 2 - 2, w, 3, 2, STONE, TRIM)
     .box(-w / 2, y, -d / 2, 2, 3, d, STONE, TRIM).box(w / 2 - 2, y, -d / 2, 2, 3, d, STONE, TRIM);
   const which = (hash >>> 9) % 5, u = w / 4, v = d / 4;
   if (which === 0) {
-    // A water tank on legs.
-    for (const [p, q] of [[-5, -5], [4, -5], [-5, 4], [4, 4]]) g.box(u * 0.6 + p, y, -v * 0.6 + q, 1.6, 8, 1.6, 0x4a5478);
-    g.lathe(u * 0.6, y + 8, -v * 0.6, [[0, 8, 0xa8683c], [12, 8, 0x8a5230], [12, 9, 0x6a4a3a], [19, 0, 0x6a4a3a]], 10);
+    waterTank(g, u * 0.6, y, -v * 0.6, 8);
   } else if (which === 1) {
     g.box(-w / 2 + 4, y, -d / 2 + 4, w - 8, 2, d - 8, 0x5cb85a);
     sapling(g, -u * 0.8, y + 2, v * 0.6, GREENS[0]);
@@ -304,6 +327,128 @@ const DRAW = {
     g.box(-13, 21, 31, 26, 3, 7, SILVER, TRIM).box(-4, 25, 32, 8, 7, 2, GOLD, glow(0.3))
       .box(-3, 32, 32, 1.6, 4, 2, SILVER).box(1.4, 32, 32, 1.6, 4, 2, SILVER).box(-3, 35, 32, 6, 1.6, 2, SILVER);
     return rooftop(g, b, 33 + H, 54, 50, 4 << 9);
+  },
+
+  loft(g, b) {
+    const c = tone(b, BRICKS), H = 40 + b.up, shade = c - 0x101008;
+    bricks(g, b, -35, 0, -30, 70, H, 60, c, b.wall);
+    g.box(-36, 17, -31, 72, 2, 62, STONE, TRIM);
+    // Piers up the front, the back and the sides.
+    for (const x of [-35.8, -12.5, 9.5, 32]) {
+      pier(g, x, 0, 29.4, 3.8, H, 1.8, shade);
+      pier(g, x, 0, -31, 3.8, H, 1.8, shade);
+    }
+    for (const z of [-30, -1.5, 26.5]) {
+      pier(g, 35, 0, z, 1.4, H, 3.8, shade);
+      pier(g, -36.4, 0, z, 1.4, H, 3.8, shade);
+    }
+    cornice(g, H, 70, 60, STONE);
+    // A parapet, stepped up in the middle of the front.
+    pier(g, -35, H + 3, 27, 70, 5, 3, c);
+    pier(g, -35, H + 3, -30, 70, 5, 3, c);
+    pier(g, -35, H + 3, -27, 3, 5, 54, c);
+    pier(g, 32, H + 3, -27, 3, 5, 54, c);
+    pier(g, -12, H + 8, 27, 24, 4, 3, c);
+    g.box(-13, H + 12, 26.5, 26, 1.4, 4, STONE, TRIM);
+    g.box(-13, 15.5, 30, 26, 1.6, 8, 0x3a4468);
+    waterTank(g, -14, H + 3, -12, 9);
+    g.box(0, H + 3, -4, 11, 7, 10, 0xb9c2d8, TRIM);
+    return H + 33;
+  },
+
+  rowhouse(g, b) {
+    const H = 34 + b.up * 0.7;
+    // Three narrow houses side by side.
+    for (let q = 0; q < 3; q++) {
+      const w = 23, x = -35 + q * 23.5, c = BRICKS[(b.hash + q) % BRICKS.length], eave = H + [0, 7, 3][q];
+      bricks(g, b, x, 0, -26, w, eave, 50, c, b.wall, q * 0.13);
+      g.box(x - 0.6, eave, -27, w + 1.2, 2.5, 52.6, WHITE, TRIM).box(x + 1, eave - 3, 24, w - 2, 1.4, 1.6, WHITE)
+        .box(x + 6, 0, 24, 11, 3.4, 6, STONE, TRIM).box(x + 6, 0, 30, 11, 1.7, 3, STONE, TRIM)
+        .box(x + 5, 16, 24, 13, 1.6, 4, WHITE, TRIM);
+      pier(g, x + 3, eave + 2.5, -18, 6, 11, 7, c);
+      g.box(x + 2.4, eave + 13.5, -18.6, 7.2, 1.6, 8.2, STONE, TRIM);
+      if (q === 1) sapling(g, x + 13, eave + 2.5, 8, GREENS[1]);
+    }
+    return H + 26;
+  },
+
+  walkup(g, b) {
+    const c = tone(b, BRICKS), H = 46 + b.up, iron = 0x2c3454;
+    bricks(g, b, -31, 0, -29, 62, H, 58, c, b.wall);
+    g.box(-32, 17, -30, 64, 1.8, 60, STONE, TRIM);
+    cornice(g, H - 1, 62, 58, STONE);
+    g.box(-33.5, H + 2, -31.5, 67, 2, 63, WHITE, TRIM);
+    // A fire escape: landings with rails, and a stair from each to the next.
+    const flights = Math.floor((H - 30) / 11);
+    for (let q = 0; q <= flights; q++) {
+      const y = 24 + q * 11;
+      g.box(-4, y, 29, 30, 1, 6, iron);
+      for (let i = 0; i < 3; i++) g.box(-4 + i * 14.5, y + 1, 34, 1, 4, 1, iron);
+      g.box(-4, y + 4.4, 34, 30, 1, 1, iron);
+      if (q < flights) for (let i = 0; i < 11; i++) g.box(q % 2 ? 20 - i * 1.9 : -1 + i * 1.9, y + 1 + i, 31, 3, 1, 2.4, iron);
+    }
+    awning(g, -30, 15, 29, 20, TEAL);
+    waterTank(g, 10, H + 4, -8, 9);
+    g.box(24, H + 4, 0, 6, 7, 10, 0xb9c2d8, TRIM);
+    return H + 34;
+  },
+
+  corner(g, b) {
+    const c = tone(b, BRICKS), H = 34 + b.up * 0.8, lamp = b.shut ? 0 : 0.5;
+    // The shop: glass and a door, under its sign.
+    storey(g, b, -33, 0, -29, 66, 17, 60, 0x33507a, b.shut ? KIND.boards : KIND.glass);
+    g.box(-8, 0, 31, 16, 15, 1, b.shut ? 0x6a4a34 : 0xffe9a8, glow(lamp))
+      .box(-34, 17, -30, 68, 5, 62, WHITE, TRIM).box(-24, 17.6, 32, 48, 3.8, 1, TEAL, glow(lamp * 0.7));
+    bricks(g, b, -32, 22, -28, 64, H, 58, c);
+    awning(g, -32.5, 14, 32, 25, CORAL);
+    awning(g, 7.5, 14, 32, 25, CORAL);
+    for (let q = 0; q < 8; q++) g.box(-32 + q * 8, 19 + H, 30, 4, 3, 1.4, WHITE, TRIM);
+    cornice(g, 22 + H, 64, 58, STONE);
+    pier(g, -26, 25 + H, -20, 8, 14, 8, c);
+    g.box(-27, 39 + H, -21, 10, 2, 10, STONE, TRIM);
+    g.box(-8, 25 + H, -18, 30, 2, 34, 0x5cb85a);
+    sapling(g, 14, 27 + H, -8, GREENS[0]);
+    sapling(g, 0, 27 + H, 8, GREENS[2]);
+    return H + 48;
+  },
+
+  school(g, b) {
+    const c = tone(b, BRICKS), H = 32 + b.up * 0.7, roof = tone(b, [0x4a5a8a, 0x3f7a78, 0x6a5a7a]);
+    bricks(g, b, -36, 0, -26, 72, H, 48, c);
+    g.box(-37, 0, -27, 74, 4, 50, STONE, TRIM);
+    cornice(g, H, 72, 48, WHITE, 0, -2);
+    roofAlong(g, H + 3, 72, 48, 18, roof, -2);
+    // The porch bay, with the door, under a pediment.
+    bricks(g, b, -14, 0, 20, 28, H + 8, 12, c, b.wall);
+    g.box(-15, H + 8, 19, 30, 2, 14, WHITE, TRIM);
+    pediment(g, H + 10, 30, 14, 12, WHITE, 26);
+    doorSteps(g, 22, 32);
+    // A bell tower.
+    const y = H + 19;
+    bricks(g, b, -8, y - 6, -10, 16, 14, 16, c);
+    g.box(-9, y + 8, -11, 18, 2, 18, WHITE, TRIM);
+    for (const [u, v] of [[-8, -10], [5.5, -10], [-8, 3.5], [5.5, 3.5]]) g.box(u, y + 10, v, 2.5, 10, 2.5, WHITE, TRIM);
+    g.lathe(0, y + 11, -2, [[0, 4.6, GOLD], [2, 4, GOLD], [7, 2, GOLD], [8, 0, GOLD]], 8);
+    g.lathe(0, y + 20, -2, [[0, 14, roof], [12, 0, roof]], 4);
+    return y + 34;
+  },
+
+  deco(g, b) {
+    const c = tone(b, BRICKS), H = 44 + b.up, y = 30.5 + H;
+    bricks(g, b, -33, 0, -31, 66, 28, 62, c, b.wall);
+    g.box(-34, 28, -32, 68, 2.5, 64, STONE, TRIM);
+    bricks(g, b, -26, 30.5, -25, 52, H, 50, c);
+    // Stone ribs up the shaft.
+    for (const x of [-26.8, -9.5, 6.5, 23.8]) g.box(x, 30.5, 24, 3, H + 5, 2, STONE, TRIM).box(x, 30.5, -26, 3, H + 5, 2, STONE, TRIM);
+    for (const z of [-25.8, -1.5, 22.8]) g.box(25, 30.5, z, 2, H + 5, 3, STONE, TRIM).box(-27, 30.5, z, 2, H + 5, 3, STONE, TRIM);
+    // It steps in twice to a crown.
+    g.box(-26, y, -25, 52, 2, 50, STONE, TRIM);
+    bricks(g, b, -17, y, -16, 34, 18, 32, c);
+    g.box(-18, y + 18, -17, 36, 2.5, 34, STONE, TRIM);
+    bricks(g, b, -10, y + 20, -9, 20, 9, 18, c);
+    g.box(-11, y + 29, -10, 22, 2, 20, TEAL, glow(b.shut ? 0 : 0.5));
+    g.lathe(0, y + 31, 0, [[0, 11, 0x3f8f86], [6, 6, 0x3f8f86], [10, 1, 0x3f8f86], [22, 0.6, SILVER]], 4);
+    return y + 54;
   },
 
   apartments(g, b) {

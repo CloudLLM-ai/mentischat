@@ -10,6 +10,8 @@ export const TILE = 18;
 export const KIND = {
   plain: 0, wall: 1, roof: 2, light: 3, vault: 4, water: 5, grass: 7, boards: 8,
   sand: 9, upper: 10, sea: 11, glass: 13,
+  /** Added to a kind: that surface laid in courses of brick. */
+  brick: 16,
 };
 
 const PLAIN = [0, 0, 0, 0];

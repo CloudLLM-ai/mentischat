@@ -189,5 +189,17 @@ export class BubbleQueue {
     if (now - b.born > typing) b.born = now - typing;
   }
 
+  /** Whether `name` has a bubble up at `now`. */
+  speaking(name, now) {
+    const key = String(name ?? '').toLowerCase();
+    return this.items.some(b => b.from.toLowerCase() === key && now - b.born < this.life(b));
+  }
+
   clear() { this.items = []; }
+}
+
+/** Whether the Operator's arms are up at `now`: in a hall exactly while a bubble of theirs shows,
+ * on the island, which has no bubbles, for HOLD_MS after they broadcast (at `broadcastAt`). */
+export function armUp(mode, bubbles, name, now, broadcastAt) {
+  return mode === 'island' ? now - broadcastAt < HOLD_MS : bubbles.speaking(name, now);
 }

@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from '../src/dashboard_static/world/operator.js';
 import { avatarFor, avatarCell } from '../src/dashboard_static/world/avatar.js';
-import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD } from '../src/dashboard_static/world/robots.js';
+import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt } from '../src/dashboard_static/world/robots.js';
 
 const all = [];
 for (const view of VIEWS) for (let pose = 0; pose < POSES; pose++) for (let kind = 0; kind < KINDS; kind++) all.push([view, pose, kind]);
@@ -42,21 +43,44 @@ test('the walk has two steps that differ from standing', () => {
 test('the atlas holds every cell, with halos round the lights', () => {
   const atlas = robotAtlas();
   assert.equal(atlas.width, VIEWS.length * POSES * CELL.w);
-  assert.equal(atlas.height, KINDS * CELL.h);
+  assert.equal(atlas.height, KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h);
   assert.equal(atlas.data.length, atlas.width * atlas.height * 4);
   const front = cellFor('front', 0, 0);
   assert.ok(front.some((v, i) => i % 4 === 1 && v > 0), 'eyes and lamp glow');
+  // Each Operator cell lies where the shader looks for it.
+  ARMS.forEach((arm, a) => VIEWS.forEach((view, v) => {
+    for (let pose = 0; pose < OPERATOR_POSES; pose++) {
+      const at = operatorAt(a, v, pose), cell = operatorCell(arm, view, pose);
+      assert.ok(at.x + OPERATOR_CELL.w <= atlas.width && at.y + OPERATOR_CELL.h <= atlas.height);
+      for (let y = 0; y < OPERATOR_CELL.h; y++) {
+        const from = ((at.y + y) * atlas.width + at.x) * 4;
+        assert.deepEqual(atlas.data.subarray(from, from + OPERATOR_CELL.w * 4), cell.subarray(y * OPERATOR_CELL.w * 4, (y + 1) * OPERATOR_CELL.w * 4), `${arm} ${view} ${pose}`);
+      }
+    }
+  }));
 });
 
-test('only the Operator wears the crown', () => {
-  const crown = INKS.indexOf('G') + 1;
-  const has = kind => cellFor('front', 0, kind).some((v, i) => i % 4 === 0 && v === crown);
-  assert.equal(robotFor(12345, true).kind, KINDS - 1);
-  assert.ok(has(KINDS - 1));
-  for (let h = 0; h < 4096; h += 97) {
-    const r = robotFor(h << 5, false);
-    assert.ok(r.kind < KINDS - 1 && !has(r.kind));
+test('the Operator fits its cell, in known inks, and raises both arms only in `up`', () => {
+  const letters = new Set(OPERATOR_INKS.map(([letter]) => letter));
+  const left = OPERATOR_CELL.w / 2 - OPERATOR_MIDDLE;
+  assert.ok(left >= 0 && left + OPERATOR_ART.w < OPERATOR_CELL.w, 'a free column at the right');
+  assert.ok(OPERATOR_CELL.h - PAD - OPERATOR_ART.h >= 1, 'a free row over the head');
+  for (const arm of ARMS) {
+    for (const view of VIEWS) {
+      assert.equal(OPERATOR_PICTURES[arm][view].length, OPERATOR_POSES);
+      for (const rows of OPERATOR_PICTURES[arm][view]) {
+        assert.equal(rows.length, OPERATOR_ART.h);
+        assert.ok(rows.every(r => r.length === OPERATOR_ART.w && [...r].every(c => c === '.' || letters.has(c))));
+      }
+      assert.notDeepEqual(operatorCell(arm, view, 1), operatorCell(arm, view, 0), `${arm} ${view} walks`);
+    }
   }
+  for (const view of VIEWS) assert.notDeepEqual(operatorCell('up', view, 0), operatorCell('down', view, 0));
+});
+
+test('robots are never drawn as the Operator', () => {
+  assert.equal(KINDS, 12);
+  for (let h = 0; h < 4096; h += 97) assert.ok(robotFor(h << 5, false).kind < KINDS);
 });
 
 test('names are spread over the three shapes', () => {

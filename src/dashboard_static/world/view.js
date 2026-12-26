@@ -1,6 +1,6 @@
 // The World view: the chat drawn as a 32-bit role-playing game. The island ("god mode") has a
 // building per room and a sprite per agent; a room's hall has its members around a table with
-// speech bubbles; the Operator (the crowned figure) walks about and speaks through the
+// speech bubbles; the Operator (a person in a tuxedo) walks about and speaks through the
 // dashboard's existing signed endpoints.
 //
 // Data comes from feed.js (live stream, or the polled APIs), goes through state.js, and is
@@ -15,7 +15,7 @@ import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook 
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
-import { BubbleQueue, LINE_PX, maxBubbleLines } from './bubbles.js';
+import { BubbleQueue, LINE_PX, maxBubbleLines, armUp } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -41,6 +41,7 @@ const HOME_YAW = Math.PI / 4, HOME_PITCH = Math.PI / 6;
 /** A hall is seen from a corner above. */
 const HALL_YAW = 0.62, HALL_PITCH = 0.62;
 const OP_FLAGS = 1 | 2;
+const OP_ARM_UP = 64;
 /** Messages of a log drawn at once. */
 const LOG_SHOWN = 100;
 /** How long one look takes to fade into another. */
@@ -118,6 +119,7 @@ class WorldView {
     this.labelNodes = [];
     this.echoes = [];
     this.lastCrier = -1e9;
+    this.broadcastAt = -1e9;   // ms, when the Operator last broadcast
     this.followed = null;
     this.dIndex = -1;
     this.scrubAt = null;
@@ -430,7 +432,7 @@ class WorldView {
       });
     }
     const operator = w.operator ? w.agents.get(lower(w.operator)) : null;
-    if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z, this.opHeading));
+    if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z, this.opHeading, this.armFlag()));
     this.spriteAt = list;
     this.spriteOf = new Map(list.map((sp, i) => [sp.key, i]));
     for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
@@ -701,6 +703,7 @@ class WorldView {
   crier(body) {
     const now = this.time;
     this.lastCrier = now;
+    this.broadcastAt = performance.now();
     const quick = this.reduced, ring = quick ? 1.2 : 3.4;
     this.scene.addFx({ from: [0, 3.2, 0], to: [0, 3.2, 0], start: now, duration: ring, kind: 3, size: 1.6 });
     for (const p of this.plots) {
@@ -834,6 +837,10 @@ class WorldView {
 
   // ── Walking the Operator ─────────────────────────────────────────────────
 
+  armFlag() {
+    return armUp(this.mode, this.bubbles, this.world.operator, performance.now(), this.broadcastAt) ? OP_ARM_UP : 0;
+  }
+
   walk(dt) {
     if (this.opSprite < 0) return;
     let f = 0, side = 0, turn = 0;
@@ -847,7 +854,7 @@ class WorldView {
     if (turn) { this.orbit.goal.yaw += turn * dt * 1.8; }
     const moving = f || side;
     const sp = this.spriteAt[this.opSprite];
-    const flags = OP_FLAGS | (moving ? 32 : 0);
+    const flags = OP_FLAGS | (moving ? 32 : 0) | this.armFlag();
     if (sp.flags !== flags) { sp.flags = flags; this.scene.setSpriteFlags(this.opSprite, flags); this.spritesDirty = true; }
     if (moving) {
       this.followed = null;
@@ -962,7 +969,7 @@ class WorldView {
       const mine = lower(b.from) === lower(this.world.operator) && this.opSprite >= 0;
       const feet = mine ? [this.op.x, 0, this.op.z] : this.spritePos(b.from, 0);
       const seated = !mine && (this.spriteAt[this.spriteOf.get(lower(b.from))]?.flags & 8) !== 0;
-      const head = feet ? s.robotTop(...feet, seated) : [0, 2.6, this.hallHalf - 1];
+      const head = feet ? s.figureTop(...feet, mine, seated) : [0, 2.6, this.hallHalf - 1];
       const at = s.project(...head);
       if (!at) { node.hidden = true; continue; }
       node.hidden = false;
@@ -1184,7 +1191,7 @@ class WorldView {
     const place = this.scene.sprites.arrays.aPlace;
     for (const [key, i] of this.spriteOf) {
       const sp = this.spriteAt[i], x = place[i * 4], z = place[i * 4 + 2], y = sp.y ?? 0;
-      const foot = this.scene.project(x, y, z), top = this.scene.project(...this.scene.robotTop(x, y, z, (sp.flags & 8) !== 0));
+      const foot = this.scene.project(x, y, z), top = this.scene.project(...this.scene.figureTop(x, y, z, (sp.flags & 2) !== 0, (sp.flags & 8) !== 0));
       if (!foot || !top) continue;
       const away = Math.hypot((foot.x + top.x) / 2 - at.x, (foot.y + top.y) / 2 - at.y);
       if (away < within) [best, within] = [key, away];

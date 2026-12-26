@@ -8,7 +8,7 @@ import { TILE } from './geo.js';
 import { LOOKS, drawingFor } from './looks.js';
 import { sea, plaza, mark, plantModels, islandSteps, boat, gull, wing, carModel, carAt, CAR_COLORS, PLANT_KINDS } from './island.js';
 import { coastAt } from './layout.js';
-import { robotAtlas, ART } from './robots.js';
+import { robotAtlas, ART, OPERATOR_ART } from './robots.js';
 
 /** The milliseconds a frame spends building a changed island. */
 const BUILD_MS = 6;
@@ -676,10 +676,11 @@ export class WorldScene {
 
   /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn: its
    * height follows the sizing in SPRITE_VERTEX. */
-  robotTop(x, y, z, seated) {
+  figureTop(x, y, z, operator, seated) {
     const perUnit = this.u.uPx.value;
     const texel = Math.max(1, Math.round((0.6 / TILE) * perUnit));
-    const height = ((ART.h - (seated ? 10 : 0)) * texel) / perUnit;
+    const tall = operator ? OPERATOR_ART.h : ART.h - (seated ? 10 : 0);
+    const height = (tall * texel) / perUnit;
     const up = this.camera.matrixWorld.elements;
     return [x + up[4] * height, y + up[5] * height, z + up[6] * height];
   }

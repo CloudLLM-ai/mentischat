@@ -101,12 +101,21 @@ impl StreamSession {
 
 impl Drop for StreamSession {
     fn drop(&mut self) {
-        let mut st = self.agent.inner.lock();
-        if st.stream_epoch == self.epoch {
-            release(&self.agent, &mut st, Release::Streams);
-            // The lease outlives the stream by a grace, so the session that
-            // reconnects keeps its place and nobody else slips in between.
-            st.lease.close(self.clock.now_ms());
+        let restored = {
+            let mut st = self.agent.inner.lock();
+            if st.stream_epoch == self.epoch {
+                let restored = release(&self.agent, &mut st, Release::Streams);
+                // The lease outlives the stream by a grace, so the session that
+                // reconnects keeps its place and nobody else slips in between.
+                st.lease.close(self.clock.now_ms());
+                restored && !st.removed
+            } else {
+                false
+            }
+        };
+        if restored {
+            self.agent.signal.notify.notify_one();
+            self.agent.signal.ring();
         }
     }
 }
@@ -121,15 +130,16 @@ enum Release {
 }
 
 /// Return the leases of `agent` that `which` names (its state `st` locked by
-/// the caller): direct mail to the front of the unread queue in id order, room
-/// mail by rewinding the member's cursor.
-fn release(agent: &Agent, st: &mut AgentState, which: Release) {
+/// the caller): direct mail merged back into the unread queue in id order, room
+/// mail by rewinding the member's cursor. Returns `true` when at least one
+/// direct or live room message became deliverable again.
+fn release(agent: &Agent, st: &mut AgentState, which: Release) -> bool {
     let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.leased)
         .into_iter()
         .partition(|l| which == Release::All || l.expires_ms.is_none());
     st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
     st.leased = kept;
-    give_back(agent, st, back);
+    give_back(agent, st, back)
 }
 
 /// Hand every pull lease of `agent` whose time has come at `now_ms` back to
@@ -142,13 +152,13 @@ pub(super) fn expire_pull_leases(agent: &Agent, st: &mut AgentState, now_ms: u64
         .partition(|l| l.expires_ms.is_some_and(|at| at <= now_ms));
     st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
     st.leased = kept;
-    let any = !back.is_empty();
-    give_back(agent, st, back);
-    any
+    give_back(agent, st, back)
 }
 
-/// Put `leased` (already out of `st.leased`) back where it came from.
-fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Leased>) {
+/// Put `leased` (already out of `st.leased`) back where it came from. Returns
+/// `true` when at least one direct message or live room membership was
+/// restored.
+fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Leased>) -> bool {
     let mut direct = Vec::new();
     let mut rooms: Vec<(Arc<super::rooms::Room>, u64, Vec<u64>)> = Vec::new();
     for lease in leased {
@@ -163,11 +173,13 @@ fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Lease
             },
         }
     }
+    let mut restored = !direct.is_empty();
     merge_direct_unread(&mut st.unread, direct);
     for (room, member_gen, mut ids) in rooms {
         ids.sort_unstable();
-        let _ = room.rewind(agent, member_gen, &ids);
+        restored |= room.rewind(agent, member_gen, &ids);
     }
+    restored
 }
 
 /// Merge returned direct leases back into `unread` in ascending message-id
@@ -296,13 +308,18 @@ impl State {
     /// them, as when it rotates its key and whoever held the old one must
     /// stop receiving its mail.
     pub(super) fn end_streams_of(&self, agent: &Agent) {
-        {
+        let restored = {
             let mut st = agent.inner.lock();
-            release(agent, &mut st, Release::All);
+            let restored = release(agent, &mut st, Release::All);
             st.stream_epoch += 1;
             st.lease.clear();
-        }
+            restored && !st.removed
+        };
         agent.takeover.notify_waiters();
+        if restored {
+            agent.signal.notify.notify_one();
+            agent.signal.ring();
+        }
     }
 
     /// End every stream: take back all leases and invalidate the streams, so a

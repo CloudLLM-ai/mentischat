@@ -418,3 +418,110 @@ async fn an_ack_from_a_superseded_stream_is_reported_as_not_applied() {
     bus.stream_push(&second).unwrap().unwrap();
     assert_eq!(bus.stream_ack_live(&second, u64::MAX).unwrap(), Some(1));
 }
+
+/// Dropping a stream that holds an unacknowledged direct message must wake a
+/// parked long pull promptly so it delivers the original message without
+/// waiting for its deadline.
+#[tokio::test(start_paused = true)]
+async fn dropping_a_stream_wakes_a_parked_pull_for_direct_mail() {
+    let (_d, bus) = fresh_bus("drop_wake_direct");
+    let bus = std::sync::Arc::new(bus);
+    pair(&bus).await;
+    let stream = open(&bus, "b");
+    let receipt = bus
+        .send(&name("a"), &name("b"), "returned".into())
+        .await
+        .unwrap();
+    let pushed = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(pushed.messages[0].id, receipt.id);
+
+    let pull = {
+        let bus = bus.clone();
+        tokio::spawn(async move { bus.check_inbox(&name("b"), 20_000).await.unwrap() })
+    };
+    // Let the pull check the empty inbox and park.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !pull.is_finished(),
+        "pull must be parked before stream drop"
+    );
+
+    let started = tokio::time::Instant::now();
+    drop(stream);
+    let page = tokio::time::timeout(Duration::from_secs(1), pull)
+        .await
+        .expect("stream drop must wake the parked pull promptly")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "delivered without waiting for the pull deadline"
+    );
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, receipt.id);
+    assert_eq!(page.messages[0].body, "returned");
+}
+
+/// Dropping a stream that holds an unacknowledged room message must also wake
+/// a parked long pull promptly, while dropping an empty stream must not
+/// spuriously end the pull.
+#[tokio::test(start_paused = true)]
+async fn dropping_a_stream_wakes_a_parked_pull_for_room_mail_only_when_restored() {
+    let (_d, bus) = fresh_bus("drop_wake_room");
+    let bus = std::sync::Arc::new(bus);
+    pair(&bus).await;
+    let lobby = RoomName::parse("lobby").unwrap();
+    bus.create_room(&name("a"), &lobby, false, None)
+        .await
+        .unwrap();
+    bus.join_room(&name("b"), &lobby).await.unwrap();
+
+    // First verify an empty stream drop does not end a parked pull.
+    let empty_stream = open(&bus, "b");
+    let pull = {
+        let bus = bus.clone();
+        tokio::spawn(async move { bus.check_inbox(&name("b"), 20_000).await.unwrap() })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    drop(empty_stream);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!pull.is_finished(), "empty release must keep pull parked");
+    pull.abort();
+
+    // Now lease a room post, park a pull, and drop the stream.
+    let stream = open(&bus, "b");
+    let receipt = bus
+        .send_room(&name("a"), &lobby, "room-returned".into())
+        .await
+        .unwrap();
+    let pushed = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(pushed.messages[0].id, receipt.id);
+
+    let pull = {
+        let bus = bus.clone();
+        tokio::spawn(async move { bus.check_inbox(&name("b"), 20_000).await.unwrap() })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !pull.is_finished(),
+        "pull must be parked before stream drop"
+    );
+
+    let started = tokio::time::Instant::now();
+    drop(stream);
+    let page = tokio::time::timeout(Duration::from_secs(1), pull)
+        .await
+        .expect("stream drop must wake the parked pull promptly")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, receipt.id);
+    assert_eq!(page.messages[0].body, "room-returned");
+}

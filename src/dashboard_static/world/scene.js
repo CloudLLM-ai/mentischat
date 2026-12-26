@@ -5,10 +5,10 @@ import * as THREE from './vendor/three.module.min.js';
 import * as GLSL from './shaders.js';
 import { FOV } from './camera.js';
 import { TILE } from './geo.js';
-import { LOOKS } from './looks.js';
+import { LOOKS, drawingFor } from './looks.js';
 import { sea, plaza, mark, plantModels, islandSteps, boat, gull, wing, carModel, carAt, CAR_COLORS, PLANT_KINDS } from './island.js';
 import { coastAt } from './layout.js';
-import { robotAtlas, ART } from './robots.js';
+import { robotAtlas, ART, OPERATOR_ART } from './robots.js';
 
 /** The milliseconds a frame spends building a changed island. */
 const BUILD_MS = 6;
@@ -205,11 +205,11 @@ export class WorldScene {
     this.renderer.info.autoReset = false;
     this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
     this.pixels = new Uint8Array(PICK_SIZE * PICK_SIZE * 4);
-    this.size = { width: 1, height: 1, ratio: 1 };
+    this.size = { width: 1, height: 1 };
     this.disposables = [];
     this.u = {
       uPx: { value: 1 }, uTime: { value: 0 }, uHover: { value: new THREE.Vector2(-1, -1) }, uFocus: { value: -1 }, uMarked: { value: new THREE.Vector2(-1, -1) },
-      uRetro: { value: 0 }, uReduced: { value: 0 }, uScreen: { value: new THREE.Vector2(1, 1) },
+      uSnap: { value: 1 }, uReduced: { value: 0 }, uScreen: { value: new THREE.Vector2(1, 1) },
       uBuildings: { value: null }, uRobots: { value: null }, uDepth: { value: null },
       uClip: { value: new THREE.Vector2(1, 2) }, uYaw: { value: 0 }, uFine: { value: new THREE.Vector2(1, 1) },
       uBrand: { value: 1 }, uAmb: { value: new THREE.Vector3(1, 1, 1) }, uLift: { value: new THREE.Vector3() },
@@ -276,7 +276,7 @@ export class WorldScene {
       uniforms: {
         uColor: { value: this.target.textures[0] }, uNormals: { value: this.target.textures[1] },
         uDepth: { value: this.target.depthTexture }, uTexel: { value: new THREE.Vector2() }, uGlow: { value: 1 },
-        uStars: { value: 1 }, uDeep: { value: 1 }, uRetro: this.u.uRetro,
+        uStars: { value: 1 }, uDeep: { value: 1 },
         uSkyA: { value: new THREE.Vector3() }, uSkyB: { value: new THREE.Vector3() },
       },
     });
@@ -359,17 +359,13 @@ export class WorldScene {
     this.cars = [];
   }
 
-  /** `retro` draws the world two CSS pixels to one of the picture's, in dithered 15-bit colour. */
-  resize(width, height, ratio, retro = false) {
-    this.size = { width, height, ratio };
-    this.u.uRetro.value = retro ? 1 : 0;
-    // With the CRT on the world is drawn coarse, and the screen holds two pixels for each of
-    // its own each way, for the robots.
-    const fine = retro ? ratio * 2 : ratio;
-    this.renderer.setPixelRatio(fine);
+  /** Size the drawing for a stage of `width` × `height` CSS pixels, as `drawingFor` says. */
+  resize(width, height) {
+    const { canvas: [cw, ch], picture: [w, h] } = drawingFor(width, height);
+    this.size = { width, height };
+    this.renderer.setPixelRatio(1);
     this.renderer.setSize(width, height, false);
-    this.u.uFine.value.set(Math.floor(width * fine), Math.floor(height * fine));
-    const w = Math.max(1, Math.floor(width * ratio)), h = Math.max(1, Math.floor(height * ratio));
+    this.u.uFine.value.set(cw, ch);
     this.target.setSize(w, h);
     this.post.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.u.uScreen.value.set(w, h);
@@ -680,10 +676,11 @@ export class WorldScene {
 
   /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn: its
    * height follows the sizing in SPRITE_VERTEX. */
-  robotTop(x, y, z, seated) {
+  figureTop(x, y, z, operator, seated) {
     const perUnit = this.u.uPx.value;
     const texel = Math.max(1, Math.round((0.6 / TILE) * perUnit));
-    const height = ((ART.h - (seated ? 10 : 0)) * texel) / perUnit;
+    const tall = operator ? OPERATOR_ART.h : ART.h - (seated ? 10 : 0);
+    const height = (tall * texel) / perUnit;
     const up = this.camera.matrixWorld.elements;
     return [x + up[4] * height, y + up[5] * height, z + up[6] * height];
   }
@@ -777,18 +774,18 @@ export class WorldScene {
     if (this.picking || this.disposed) return undefined;
     this.picking = true;
     try {
-      const { renderer: r, camera } = this, { width, height } = this.size, ratio = Math.max(1, this.size.ratio);
+      const { renderer: r, camera } = this, { width, height } = this.size;
       const half = (PICK_SIZE - 1) / 2;
-      const retro = this.u.uRetro.value;
-      this.u.uRetro.value = 0;
-      camera.setViewOffset(width * ratio, height * ratio, Math.round(x * ratio) - half, Math.round(y * ratio) - half, PICK_SIZE, PICK_SIZE);
+      // The picking pass has pixels of its own: nothing in it snaps to the picture's.
+      this.u.uSnap.value = 0;
+      camera.setViewOffset(width, height, Math.round(x) - half, Math.round(y) - half, PICK_SIZE, PICK_SIZE);
       r.setRenderTarget(this.pickTarget);
       r.setClearColor(0x000000, 0);
       r.clear();
       if (this.mode === 'island') r.render(this.pickIsland, camera);
       r.render(this.pickFolk, camera);
       camera.clearViewOffset();
-      this.u.uRetro.value = retro;
+      this.u.uSnap.value = 1;
       r.setRenderTarget(null);
       await r.readRenderTargetPixelsAsync(this.pickTarget, 0, 0, PICK_SIZE, PICK_SIZE, this.pixels);
       let building = null, agent = null, bAt = 99, aAt = 99;

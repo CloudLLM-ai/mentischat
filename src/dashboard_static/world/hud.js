@@ -42,7 +42,7 @@ export function buildHud(root, handlers) {
   const d = {};
   const button = (text, title, onclick, extra = {}) => el('button', { type: 'button', class: 'w3d-btn', title, 'aria-label': title, text, onclick, ...extra });
   d.stage = el('div', { class: 'w3d-stage' });
-  d.canvas = el('canvas', { class: 'w3d-canvas', 'aria-hidden': 'true' });
+  d.canvas = el('canvas', { class: 'w3d-canvas w3d-pixels', 'aria-hidden': 'true' });
   d.labels = el('div', { class: 'w3d-labels', 'aria-hidden': 'true' });
   d.bubbles = el('div', { class: 'w3d-bubbles', 'aria-hidden': 'true' });
   d.tip = el('div', { class: 'w3d-tip', hidden: true });
@@ -114,7 +114,7 @@ export function buildHud(root, handlers) {
     el('dl', { class: 'w3d-help-keys' },
       ...[
         ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'],
-        ['Arrows, WASD', 'walk the Operator (the crowned figure); walk into a door to enter'],
+        ['Arrows, WASD', 'walk the Operator (the person in a tuxedo); walk into a door to enter'],
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island); while following an agent: its card'],

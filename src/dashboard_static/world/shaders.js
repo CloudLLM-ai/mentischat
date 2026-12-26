@@ -3,7 +3,8 @@
 // outlines and the glow of what shines. Robots and effects are drawn over the finished picture.
 // Colours are sRGB from end to end.
 
-import { INKS, ART, CELL, PAD } from './robots.js';
+import { INKS, CELL, PAD, KINDS, OPERATOR_CELL, OPERATOR_POSES } from './robots.js';
+import { OPERATOR_INKS } from './operator.js';
 import { TILE, KIND } from './geo.js';
 
 /** Seconds a building takes to rise or change size. */
@@ -14,13 +15,13 @@ const COMMON = /* glsl */ `
   uniform float uTime;      // seconds since the view opened
   uniform vec2 uHover;      // building and agent under the pointer, -1 none
   uniform float uFocus;     // building chosen with the keyboard, -1 none
-  uniform float uRetro;     // 1 while the CRT is on
+  uniform float uSnap;      // 1 while the picture is drawn, 0 for picking
   uniform float uReduced;   // 1 with reduced motion: nothing moves on its own
   uniform vec2 uScreen;     // drawn pixels
 
   // Whole-pixel corners, as on hardware without subpixel precision.
   vec4 snap(vec4 clip) {
-    if (uRetro < 0.5 || clip.w <= 0.0) return clip;
+    if (uSnap < 0.5 || clip.w <= 0.0) return clip;
     vec2 half_ = uScreen * 0.5;
     return vec4(floor(clip.xy / clip.w * half_ + 0.5) / half_ * clip.w, clip.zw);
   }
@@ -204,6 +205,7 @@ const ink = letter => INKS.indexOf(letter) + 1;
 
 const ROBOT_SHAPE = /* glsl */ `
   const vec2 CELL = vec2(${CELL.w}.0, ${CELL.h}.0);
+  const vec2 OPERATOR_CELL = vec2(${OPERATOR_CELL.w}.0, ${OPERATOR_CELL.h}.0);
   const float PAD = ${PAD}.0;
   const float PIXEL = 0.6 / ${TILE}.0;    // one art pixel, in world units
 `;
@@ -212,7 +214,6 @@ export const SPRITE_VERTEX = /* glsl */ `
   ${COMMON}
   ${ROBOT_SHAPE}
   uniform float uYaw;         // the camera's
-  uniform float uFineRatio;   // screen pixels to each of the world's
   uniform vec2 uFine;         // pixels of the screen it is drawn on
   in vec4 aPlace;   // x, y, z, index
   in vec4 aLook;    // kind + 16 * face pattern, flags, phase, heading
@@ -240,16 +241,21 @@ export const SPRITE_VERTEX = /* glsl */ `
     float rel = aLook.w - uYaw;
     float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
     float pose = seated > 0.5 ? 3.0 : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
-    vCell = vec2(view * 4.0 + pose, mod(aLook.x, 16.0));
+    float operator = flag(flags, 2.0), raised = flag(flags, 64.0);
+    vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
+    // Where the picture starts in the atlas, in texels.
+    vCell = operator > 0.5
+      ? vec2((view * ${OPERATOR_POSES}.0 + pose) * OPERATOR_CELL.x, ${KINDS}.0 * CELL.y + raised * OPERATOR_CELL.y)
+      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0)) * CELL;
     // The side picture faces right; mirrored it faces left.
     float mirror = view == 1.0 && sin(rel) < 0.0 ? 1.0 : 0.0;
-    vec2 q = vec2(position.x * CELL.x, position.y * CELL.y - PAD);
+    vec2 q = vec2(position.x * size.x, position.y * size.y - PAD);
     // Slumped: leaning over, a little lower.
     if (slumped > 0.5) { float a = 0.5; q = vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)); q.y -= 2.0; }
     float bob = listening * (1.0 - slumped) * abs(sin(ambient() * (walking > 0.5 ? 9.0 : 2.2) + aLook.z * 6.283)) * (walking > 0.5 ? 2.0 : 1.0);
     q.y += floor(bob + 0.5);
     vDepth = depth;
-    vAt = vec2(mirror > 0.5 ? 0.5 - position.x : position.x + 0.5, 1.0 - position.y) * CELL;
+    vAt = vec2(mirror > 0.5 ? 0.5 - position.x : position.x + 0.5, 1.0 - position.y) * size;
     vLook = aLook;
     vColor = aColor;
     vHover = abs(aPlace.w - uHover.y) < 0.5 ? 1.0 : 0.0;
@@ -289,20 +295,20 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     return which == 0 ? mix(c, vec3(1.0), 0.3) : which == 1 ? c : mix(c, hex(0x1a1c50), 0.38);
   }
   // The whole robot is in the agent's colour: the shell lighter than the body, the joints and
-  // feet darker.
-  vec3 inkColor(int k, float operator) {
+  // feet darker. The Operator's inks come after the robots' and keep their own colours.
+  const int OPERATOR_INKS[${OPERATOR_INKS.length}] = int[](${OPERATOR_INKS.map(([, c]) => c).join(', ')});
+  vec3 inkColor(int k) {
+    if (k > ${INKS.length}) return hex(OPERATOR_INKS[k - ${INKS.length + 1}]);
     vec3 navy = hex(0x1a1c50);
     if (k <= ${ink('j')}) return tone(mix(vColor, vec3(1.0), 0.2), k - ${ink('h')});
     if (k <= ${ink('u')}) return tone(vColor, k - ${ink('t')});
     if (k <= ${ink('q')}) return tone(mix(vColor, navy, 0.5), k - ${ink('p')});
     if (k == ${ink('V')} || k == ${ink('v')}) return hex(0x0c1030);
-    if (k == ${ink('E')}) return operator > 0.5 ? hex(0xfff2b0) : hex(0x5cffe0);
+    if (k == ${ink('E')}) return hex(0x5cffe0);
     if (k == ${ink('W')}) return hex(0xf4fffc);
     if (k == ${ink('A')}) return mix(vColor, vec3(1.0), 0.5);
     if (k == ${ink('B')}) return mix(vColor, navy, 0.68);
     if (k == ${ink('M')}) return mix(vColor, vec3(1.0), 0.75);
-    if (k == ${ink('G')}) return hex(0xfff2a8);
-    if (k == ${ink('g')}) return hex(0xd0952c);
     if (k == ${ink('S')}) return hex(0x24507a);
     return hex(0x0c1030);
   }
@@ -310,7 +316,8 @@ export const SPRITE_FRAGMENT = /* glsl */ `
   void main() {
     float flags = vLook.y;
     float listening = flag(flags, 1.0), operator = flag(flags, 2.0), shared = flag(flags, 4.0), slumped = flag(flags, 16.0);
-    ivec2 cell = ivec2(vCell * CELL), at = ivec2(clamp(floor(vAt), vec2(0.0), CELL - 1.0));
+    vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
+    ivec2 cell = ivec2(vCell), at = ivec2(clamp(floor(vAt), vec2(0.0), size - 1.0));
     vec4 texel = texelFetch(uRobots, cell + at, 0);
     int k = int(texel.r * 255.0 + 0.5);
     // The face: the screen lights the pixels of the agent's avatar pattern.
@@ -334,7 +341,7 @@ export const SPRITE_FRAGMENT = /* glsl */ `
       vec3 color = vec3(0.0);
       float solid = 0.0;
       if (k > 0) {
-        color = inkColor(k, operator) * bright * (1.0 + 0.25 * vHover);
+        color = inkColor(k) * bright * (1.0 + 0.25 * vHover);
         solid = 1.0;
       }
       if (listening < 0.5 && operator < 0.5) {
@@ -344,7 +351,7 @@ export const SPRITE_FRAGMENT = /* glsl */ `
         if (z > 0.5 && rise < 0.8) { color = vec3(0.86, 0.9, 1.0); solid = 1.0; }
       }
       float halo = texel.g * 0.5 * bright;
-      if (halo > 0.0) color += inkColor(int(texel.b * 255.0 + 0.5), operator) * halo;
+      if (halo > 0.0) color += inkColor(int(texel.b * 255.0 + 0.5)) * halo;
       if (solid < 0.5 && halo <= 0.0) discard;
       // A halo only adds light and hides nothing behind it.
       gl_FragDepth = solid > 0.5 ? gl_FragCoord.z : 0.999999;
@@ -460,7 +467,6 @@ export const POST_FRAGMENT = /* glsl */ `
   uniform vec2 uTexel;
   uniform float uGlow, uStars;
   uniform float uDeep;      // art units from the near plane to the far one
-  uniform float uRetro;
   uniform vec3 uSkyA, uSkyB;
   in vec2 vUv;
   layout(location = 0) out highp vec4 outColor;
@@ -497,8 +503,8 @@ export const POST_FRAGMENT = /* glsl */ `
       spill += s.rgb * s.a * (1.0 - float(i) / 22.0);
     }
     c += floor(spill * uGlow * 0.17 * 18.0 + bayer(px)) / 18.0 * (1.0 - t.a * 0.8);
-    // With the CRT on, dithered 15-bit colour.
-    if (uRetro > 0.5) c = floor(c * 31.0 + bayer(px)) / 31.0;
+    // Dithered 15-bit colour.
+    c = floor(c * 31.0 + bayer(px)) / 31.0;
     outColor = vec4(c, 1.0);
   }
 `;

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import {
   BubbleQueue, clip, wrapLines, bubbleLayout, maxBubbleLines, typeRate,
-  BUBBLE_CAP, BUBBLE_CHARS, HOLD_MS, FADE_MS, MAX_LINES, LINE_PX, TYPE_MAX_MS, PER_SPEAKER,
+  BUBBLE_CAP, BUBBLE_CHARS, HOLD_MS, FADE_MS, MAX_LINES, LINE_PX, TYPE_MAX_MS, PER_SPEAKER, armUp,
 } from '../src/dashboard_static/world/bubbles.js';
 
 test('bubbles type out, hold, fade, stack per speaker and are capped per room', () => {
@@ -136,4 +136,24 @@ test('a bubble opened with the stream preview gets the whole text when the room 
   q.complete({ from: 'Vega', id: 7, body: 'first line\nand the rest', verified: false });
   assert.equal(b.kind, 'unverified');
   assert.equal(b.text, '?');
+});
+
+test('the Operator raises both arms in a hall exactly while their bubble is up', () => {
+  const queue = new BubbleQueue();
+  assert.equal(armUp('hall', queue, 'Operator', 1000, -1e9), false);
+  queue.push({ from: 'Blue', body: 'hello' }, 1000);
+  assert.equal(armUp('hall', queue, 'Operator', 1000, -1e9), false, 'another speaker');
+  const bubble = queue.push({ from: 'Operator', body: 'hello', operator: true }, 1000);
+  assert.equal(armUp('hall', queue, 'operator', 1000, -1e9), true);
+  assert.equal(armUp('hall', queue, 'Operator', 999 + queue.life(bubble), -1e9), true);
+  assert.equal(armUp('hall', queue, 'Operator', 1000 + queue.life(bubble), -1e9), false);
+  assert.equal(armUp('hall', new BubbleQueue(), 'Operator', 1000, 1000), false, 'a broadcast alone');
+});
+
+test('the Operator raises both arms on the island for HOLD_MS after a broadcast', () => {
+  const queue = new BubbleQueue();
+  assert.equal(armUp('island', queue, 'Operator', 1000, -1e9), false);
+  assert.equal(armUp('island', queue, 'Operator', 5000, 5000), true);
+  assert.equal(armUp('island', queue, 'Operator', 4999 + HOLD_MS, 5000), true);
+  assert.equal(armUp('island', queue, 'Operator', 5000 + HOLD_MS, 5000), false);
 });

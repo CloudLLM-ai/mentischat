@@ -1,12 +1,13 @@
 // Run with node --test tests/world_halls.mjs. The hall interiors of the dashboard's World view
 // (src/dashboard_static/world/halls.js) and its looks (looks.js).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { hallFor, hallSize, seatAngle, INTERIORS } from '../src/dashboard_static/world/halls.js';
 import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
 import { TYPES } from '../src/dashboard_static/world/buildings.js';
-import { LOOKS, LOOK_CHOICES, choiceOf, dayNightOf, lookAt, mixLook } from '../src/dashboard_static/world/looks.js';
+import { LOOKS, LOOK_CHOICES, choiceOf, dayNightOf, lookAt, mixLook, drawingFor } from '../src/dashboard_static/world/looks.js';
 
 const MARK = { runs: [[0, 0, 4], [2, 3, 6]], width: 56, height: 36 };
 const colors = n => Array.from({ length: n }, (_, i) => 0x102030 + i);
@@ -108,4 +109,15 @@ test('a fade runs from one look to the other', () => {
   assert.deepEqual(mixLook(mentis, mnight, 1), mnight);
   const half = mixLook({ ...mentis, sand: 0x000000 }, { ...mentis, sand: 0x8040ff }, 0.5);
   assert.equal(half.sand, 0x402080);
+});
+
+test('the World is drawn in pixels whatever the CRT switch and the display say', () => {
+  assert.deepEqual(drawingFor(1440, 900), { canvas: [1440, 900], picture: [720, 450] });
+  assert.deepEqual(drawingFor(391, 597), { canvas: [391, 597], picture: [195, 298] });
+  assert.deepEqual(drawingFor(1, 1), { canvas: [1, 1], picture: [1, 1] });
+  // The view and the scene, which need a browser, take the size from there alone.
+  for (const file of ['view.js', 'scene.js']) {
+    const source = readFileSync(new URL(`../src/dashboard_static/world/${file}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /devicePixelRatio|mentis-crt|data-crt|dataset\.crt/, file);
+  }
 });

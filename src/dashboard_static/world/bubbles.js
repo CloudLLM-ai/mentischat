@@ -27,6 +27,41 @@ export const MAX_LINES = 8;
 /** Share of the view's height one bubble's text may take. */
 export const MAX_VIEW_SHARE = 0.4;
 
+/** The replay's play button: how long it stays on one message, at least and at most (at 1×). */
+export const REPLAY_MIN_MS = 2200;
+export const REPLAY_MAX_MS = 12000;
+/** The replay speeds the speed button cycles through. */
+export const REPLAY_SPEEDS = [1, 2, 4];
+
+/** How long the replay stays on a message of `body` at `speed` before moving on: the time to
+ * type it out and then read it (READ_MS_PER_CHAR a character), within REPLAY_MIN_MS and
+ * REPLAY_MAX_MS, divided by the speed. A message with no text (a sealed room) gets the minimum. */
+export function replayPause(body, speed = 1) {
+  const n = [...(body ?? '')].length;
+  const typing = n ? (n / typeRate(n)) * 1000 : 0;
+  const ms = Math.min(REPLAY_MAX_MS, Math.max(REPLAY_MIN_MS, typing + n * READ_MS_PER_CHAR));
+  return ms / (speed > 0 ? speed : 1);
+}
+
+/** Where Play starts in a log of `length` messages when the replay stands at `at` (null: live):
+ * from the message shown, or from the first one when live or already at the last. Null when the
+ * log is empty. */
+export function replayStart(at, length) {
+  if (!length) return null;
+  return at === null || at >= length - 1 ? 0 : Math.max(0, at);
+}
+
+/** The message after `at`, or null when `at` was the last (the replay then goes back to live). */
+export function replayNext(at, length) {
+  return at + 1 < length ? at + 1 : null;
+}
+
+/** The speed after `speed` in REPLAY_SPEEDS, wrapping round. */
+export function nextReplaySpeed(speed) {
+  const i = REPLAY_SPEEDS.indexOf(speed);
+  return REPLAY_SPEEDS[(i + 1) % REPLAY_SPEEDS.length];
+}
+
 /** Cut `text` to one line of at most `limit` characters, with an ellipsis when cut. */
 export function clip(text, limit = BUBBLE_CHARS) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();

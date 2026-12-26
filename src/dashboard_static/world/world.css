@@ -97,10 +97,14 @@
   position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; font-family: var(--w-px-sm); font-size: 12px;
   padding: 6px 10px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; color: var(--w-gold);
 }
-.w3d-scrub { display: flex; align-items: center; gap: 8px; font-family: var(--w-px-sm); font-size: 11px; }
+/* The replay: label, play, the time shown, speed and Live on one row, the slider on its own full row below. */
+.w3d-scrub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-family: var(--w-px-sm); font-size: 11px; }
 .w3d-scrub[hidden] { display: none; }
-.w3d-scrub input { flex: 1; min-width: 0; accent-color: var(--w-brand); }
-.w3d-scrub-when { color: var(--w-text-2); min-width: 60px; }
+.w3d-scrub input { order: 10; flex: 1 1 100%; min-width: 0; accent-color: var(--w-brand); }
+.w3d-scrub-when { flex: 1 1 0; min-width: 0; color: var(--w-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.w3d-scrub-play { min-width: 34px; }
+.w3d-scrub-play[aria-pressed="true"] { color: var(--w-gold); }
+.w3d-scrub-speed { min-width: 40px; }
 .w3d-dialog, .w3d-say {
   position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
   background: var(--w-window); box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px; outline: none;

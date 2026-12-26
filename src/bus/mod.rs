@@ -2792,10 +2792,25 @@ impl Bus {
             });
         }
         let Some(store) = &self.store else {
-            if let Err(e) = snapshot::save(&self.data_dir, &snapshot) {
-                tracing::error!(error = %e, "could not write the mailbox snapshot");
+            let saved = loop {
+                match snapshot::save(&self.data_dir, &snapshot) {
+                    Ok(()) => break true,
+                    Err(e) if started.elapsed() >= retry_for => {
+                        tracing::error!(error = %e, "could not write the mailbox snapshot");
+                        break false;
+                    }
+                    Err(_) => tokio::time::sleep(SAVE_RETRY_EVERY).await,
+                }
+            };
+            let unsaved_unread = snapshot.unread_direct();
+            if saved || unsaved_unread == 0 {
+                return Ok(());
             }
-            return Ok(());
+            tracing::error!(unsaved_unread, "unread messages were not saved at shutdown");
+            return Err(CloseError {
+                unsaved_unread,
+                unsaved_rooms: 0,
+            });
         };
         if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
             tracing::warn!(error = %e, "could not flush telemetry on close");

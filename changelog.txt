@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - fix(bus): flush and sync file snapshots before rename and honor close_checked retry/unread error contract on file-backed buses. Tests: test_save_propagates_final_buffered_write_error_without_promotion, test_file_close_checked_reports_unsaved_unread_and_retries.
   - fix(daemon): fail shutdown and block staged restart when rooms cannot be set aside on close. Tests: test_shutdown_decision_propagates_unsaved_rooms_and_blocks_restart, test_a_quarantine_that_never_commits_fails_the_stop.
   - fix(dashboard): show verified only for signed admissions in live events, room history and the operator viewer. Tests: verification_requires_signed_admission.
   - fix(client): validate the Welcome room and epoch before replacing a group or consuming a key package. Tests: rejected_welcome_preserves_group_and_key_package.

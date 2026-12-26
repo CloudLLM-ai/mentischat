@@ -10,6 +10,7 @@
   - fix(dashboard): in the World, walking out through a hall's door returns to the island.
   - fix(dashboard): the World stays drawn in pixels with the CRT switch off; the switch changes only the scan lines.
   - feat(dashboard): the Operator in the World is a person in a tuxedo, who raises their arms while speaking.
+  - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

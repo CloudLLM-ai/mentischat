@@ -6,25 +6,47 @@
 // Data comes from feed.js (live stream, or the polled APIs), goes through state.js, and is
 // drawn by scene.js. Everything that comes from the chat (names, texts) reaches the page
 // through textContent only.
-import { OrbitCamera } from './camera.js';
-import { WorldScene, linear } from './scene.js';
+import { OrbitCamera, FOV } from './camera.js';
+import { TILE } from './geo.js';
+import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { layoutRooms, standingSpots, tableRadius, seedOf, PLAZA } from './layout.js';
+import { layoutRooms, standingSpots, hallStep, seedOf, coastAt, PLAZA, MIN_ISLAND } from './layout.js';
+import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
+import { hallFor, hallSize, seatAngle } from './halls.js';
+import { robotFor } from './robots.js';
+import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
-import { buildHud, drawMinimap, paintAvatar, paintHead, el, Blips } from './hud.js';
+import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
 /** Drawn pixels per CSS pixel while the CRT is on. */
 const RETRO_RATIO = 0.5;
 const MAX_LABELS = 40;
-const ATLAS_COLUMNS = 64;
-/** Roof colours of the island, picked per room from a hash of its name. */
-const ROOFS = [0xb8403a, 0x3a62b8, 0x2f8a4a, 0x8a3ab8, 0x2a9a9a, 0xc0702a, 0xa83a78, 0x5a7a2a, 0x3a3ab0, 0x9a8a2a];
 const WALK_SPEED = 7;
+/** Every building has the plot of a room this full, so that growing moves no other. */
+const PLOT_MEMBERS = 8;
+/** A stage this narrow or narrower opens no conversation by itself. */
+const PHONE_WIDTH = 640;
+/** Where the World sizes itself to what is visible. */
+const SMALL_SCREEN = '(max-width: 900px), (max-height: 600px)';
+/** How near, in stage pixels, a click must come to a figure too small to hit. */
+const TAP_REACH = 22;
+/** The zoom past which the island is seen from afar. */
+const FAR_ZOOM = 30;
+/** Up to this many rooms, a narrow stage opens on all their buildings. */
+const FEW_ROOMS = 12;
+/** The island is seen from here: a quarter turn, thirty degrees down. */
+const HOME_YAW = Math.PI / 4, HOME_PITCH = Math.PI / 6;
+/** A hall is seen from a corner above. */
+const HALL_YAW = 0.62, HALL_PITCH = 0.62;
 const OP_FLAGS = 1 | 2;
+/** Messages of a log drawn at once. */
+const LOG_SHOWN = 100;
+/** How long one look takes to fade into another. */
+const FADE_MS = 1500;
 
 export function hasWebGL2() {
   try {
@@ -64,6 +86,9 @@ function clock(ts) {
   return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
 }
 
+/** What a drawing of the log depends on. */
+const logState = log => log.map(m => `${m.id}:${m.body?.length ?? -1}:${+m.verified}`).join();
+
 class WorldView {
   constructor(root, api) {
     this.root = root;
@@ -73,7 +98,9 @@ class WorldView {
     this.orbit = new OrbitCamera();
     this.mode = 'island';
     this.hall = null;
-    this.layoutKey = '';
+    this.layoutKey = null;
+    // When each building began to rise; rooms already there at the first build do not.
+    this.made = null;
     this.plots = [];
     this.plotIndex = new Map();
     this.spriteOf = new Map();
@@ -83,11 +110,11 @@ class WorldView {
     // agent action card when open: `{ key, name, view, pending, info }`.
     this.spots = new Map();
     this.card = null;
-    this.atlasCell = new Map();
     this.focus = -1;
     this.hover = null;
     this.held = new Set();
     this.op = { x: 0, z: PLAZA * 0.4 };
+    this.opHeading = 0;
     this.bubbles = new BubbleQueue();
     this.bubbleNodes = new Map();
     this.labelNodes = [];
@@ -131,6 +158,7 @@ class WorldView {
       sound: () => this.toggleSound(),
       help: on => this.toggleHelp(on),
       send: text => this.send(text),
+      look: (choice, dayNight) => this.setLook(choice, dayNight),
       scrub: at => this.scrub(at),
     });
     if (!hasWebGL2()) {
@@ -139,13 +167,15 @@ class WorldView {
     }
     try {
       this.scene = new WorldScene(d.canvas);
+      this.applyLook();
     } catch (e) {
       this.status('The 3D view could not start: ' + e.message, true);
       return;
     }
     this.scene.setMode('island');
-    this.atlas = document.createElement('canvas');
     this.watchContext();
+    this.watchLook();
+    this.watchHeight();
     this.bindInput();
     const observer = new ResizeObserver(() => this.resize());
     observer.observe(d.stage);
@@ -160,7 +190,7 @@ class WorldView {
     this.feed.start();
     this.last = performance.now();
     this.request = requestAnimationFrame(t => this.frame(t));
-    this.orbit.jump({ x: 0, z: 0, zoom: 70, yaw: 0.55, pitch: 0.82 });
+    this.orbit.jump({ x: 0, z: 0, zoom: 70, yaw: HOME_YAW, pitch: HOME_PITCH });
     d.root.focus({ preventScroll: true });
     window.__mentisWorld = this;
   }
@@ -188,6 +218,8 @@ class WorldView {
     const { canvas } = this.dom, { signal } = this.stop;
     canvas.addEventListener('webglcontextlost', e => {
       e.preventDefault();
+      // A replaced canvas reports its own loss when `abandon` gives it up.
+      if (canvas !== this.dom.canvas) return;
       this.lost = true;
       this.status('The graphics context was lost. Waiting for the browser to restore it…');
     }, { signal });
@@ -197,11 +229,11 @@ class WorldView {
       canvas.replaceWith(fresh);
       this.dom.canvas = fresh;
       this.scene = new WorldScene(fresh);
+      this.paint(this.shownLook);
       this.watchContext();
       this.lost = false;
       this.status(null);
-      this.layoutKey = '';
-      this.atlasCell.clear();
+      this.layoutKey = null;
       this.rebuild(true);
       this.resize();
     }, { signal });
@@ -222,6 +254,56 @@ class WorldView {
     if (this.world.shape !== this.seenShape) this.shapeDirty = true;
   }
 
+  /** Keep both controls as the CRT and Motion switches are kept; this view hears of it too. */
+  setLook(choice, dayNight) {
+    storeLook(choice, dayNight);
+    // Without storage the event reads the default back: show what was chosen.
+    this.applyLook({ choice, dayNight });
+  }
+
+  /** Show the controls as they stand now, fading over from the colours on screen. */
+  applyLook({ choice, dayNight } = storedLook()) {
+    this.looked = { choice, dayNight };
+    this.dom.look.value = choice;
+    this.dom.look.disabled = this.dom.dayNight.checked = dayNight;
+    const name = lookAt(choice, dayNight, new Date().getHours());
+    if (name === this.look) return;
+    const from = this.shownLook;
+    this.look = name;
+    this.fade = from && !this.reduced ? { from, at: performance.now() } : null;
+    if (!this.fade) this.paint(LOOKS[name]);
+  }
+
+  watchHeight() {
+    const fit = () => this.fitHeight(), { signal } = this.stop;
+    window.addEventListener('resize', fit, { signal });
+    window.visualViewport?.addEventListener('resize', fit, { signal });
+    fit();
+  }
+
+  paint(look) {
+    this.shownLook = look;
+    this.scene?.setLook(look);
+  }
+
+  fadeLook(now) {
+    if (!this.fade) return;
+    const t = this.reduced ? 1 : Math.min(1, (now - this.fade.at) / FADE_MS);
+    this.paint(t < 1 ? mixLook(this.fade.from, LOOKS[this.look], t) : LOOKS[this.look]);
+    if (t === 1) this.fade = null;
+  }
+
+  /** Follow a choice made elsewhere, and the clock. Only a change to what is stored reads it
+   * again, so a choice holds in a browser that stores nothing. */
+  watchLook() {
+    const reread = () => this.applyLook(), recheck = () => this.applyLook(this.looked);
+    document.addEventListener(LOOK_KEY, reread, { signal: this.stop.signal });
+    window.addEventListener('storage', e => { if (e.key === LOOK_KEY || e.key === DAY_NIGHT_KEY) reread(); }, { signal: this.stop.signal });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) recheck(); }, { signal: this.stop.signal });
+    const clock = setInterval(recheck, 60_000);
+    this.stop.signal.addEventListener('abort', () => clearInterval(clock));
+  }
+
   // ── Building the scene from the model ────────────────────────────────────
 
   /** Recompute plots, sprites and icons when rooms, membership or presence changed. */
@@ -230,26 +312,45 @@ class WorldView {
     this.seenShape = w.shape;
     this.shapeDirty = false;
     const rooms = [...w.rooms.values()];
-    const key = rooms.map(r => `${r.key}:${r.members.length}:${+r.private}${+r.secure}${+r.paused}`).join('|');
+    // A building's plot and size go by the agents in its room; the Operator is not counted.
+    const agentsIn = new Map(rooms.map(r => [r.key, r.members.filter(m => !w.agents.get(lower(m))?.operator).length]));
+    const key = rooms.map(r => `${r.key}:${agentsIn.get(r.key)}:${+r.private}${+r.secure}${+r.paused}`).join('|');
     if (key !== this.layoutKey || force) {
       this.layoutKey = key;
-      const { plots, radius } = layoutRooms(rooms.map(r => ({ name: r.name, members: r.members.length })));
-      this.radius = radius;
+      const { plots, radius } = this.plotsFor(rooms);
+      this.radius = Math.max(MIN_ISLAND, radius);
       this.plots = [];
       this.plotIndex = new Map();
+      // Each room's building is made again only when what it shows changes. A new one rises
+      // from the ground, one that changes size from its old height.
+      const before = this.made, made = new Map();
       for (const r of rooms.sort((a, b) => (a.key < b.key ? -1 : 1))) {
         const p = plots.get(r.key);
         if (!p) continue;
         this.plotIndex.set(r.key, this.plots.length);
-        this.plots.push({ ...p, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused, height: 1.6 + p.side * 0.38 });
+        const agents = agentsIn.get(r.key);
+        const plot = { ...p, members: agents, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused };
+        const was = before?.get(r.key);
+        const shows = [r.name, sizeFor(agents), r.private, r.secure, r.paused].join('/');
+        const building = was?.shows === shows ? was.building : buildingFor({ ...plot, agents });
+        let { born, from } = was ?? { born: before ? this.time : -1e6, from: 0.02 };
+        if (was && was.building.size !== building.size) [born, from] = [this.time, was.building.height / building.height];
+        made.set(r.key, { shows, building, born, from });
+        plot.building = building;
+        plot.height = building.height;
+        this.plots.push(plot);
       }
-      this.orbit.setBounds(radius + 6, 8, Math.max(80, radius * 3.2));
-      // The first time, show the whole island.
-      if (!this.fitted && rooms.length) {
-        this.fitted = true;
-        if (this.mode === 'island') this.orbit.jump({ x: 0, z: 0, zoom: Math.max(40, radius * 2.5 * this.narrow()), yaw: 0.55, pitch: 0.82 });
+      this.made = made;
+      this.orbit.setBounds(this.radius + 6, 8, this.farthest());
+      // The first time, show the whole island. Rooms that arrive while a hall is open count as
+      // seen, so the camera does not move later.
+      if (!this.fitted) {
+        this.fitted = rooms.length > 0;
+        if (this.mode === 'island') this.fitIsland();
       }
       if (this.mode === 'island') this.pushIsland();
+      // A hall shows its room's state and has a place for each agent in it.
+      else if (w.rooms.has(this.hall)) this.buildHall(w.rooms.get(this.hall));
       this.fillRoomList();
     }
     this.placeAgents();
@@ -260,52 +361,36 @@ class WorldView {
     }
   }
 
+  /** Every plot is as large as every other, so only the rooms' names decide where they lie. */
+  plotsFor(rooms) {
+    const names = rooms.map(r => r.name).join('\n');
+    if (names !== this.plotNames) {
+      this.plotNames = names;
+      this.laid = layoutRooms(rooms.map(r => ({ name: r.name, members: PLOT_MEMBERS })));
+    }
+    return this.laid;
+  }
+
   pushIsland() {
     const s = this.scene;
     if (!s) return;
     s.setMode('island');
-    s.u.uIsland.value = this.radius;
-    s.u.uPlaza.value = PLAZA;
-    s.setBuildings(this.plots.map((p, i) => ({
-      x: p.x, z: p.z, side: p.side, height: p.height,
-      color: linear(ROOFS[seedOf(p.name) % ROOFS.length]),
-      glow: 0, flags: (p.private ? 1 : 0) | (p.paused ? 2 : 0) | (p.secure ? 4 : 0), phase: (seedOf(p.name) % 997) / 997, index: i,
+    s.setIsland(this.plots, this.radius);
+    s.setBuildings(this.plots.map(p => ({
+      key: p.key, x: p.x, z: p.z, building: p.building, born: this.made.get(p.key).born, from: this.made.get(p.key).from,
+      flags: (p.private ? 1 : 0) | (p.paused ? 2 : 0) | (p.secure ? 4 : 0),
     })));
-    const icons = [];
-    for (const p of this.plots) {
-      const top = p.height + p.side * (p.secure ? 0.06 : 0.42) + 0.9;
-      if (p.secure) icons.push({ at: [p.x, top, p.z], kind: 5, size: 1.1 });
-      else if (p.private) icons.push({ at: [p.x, top, p.z], kind: 4, size: 1.0 });
-      if (p.paused) icons.push({ at: [p.x, p.height * 0.55, p.z + p.side / 2 + 0.6], kind: 6, size: 1.1 });
-    }
-    s.setIcons(icons);
+    this.glowAt = 0;
   }
 
-  /** The atlas cell of an agent's head; draws new heads, grows the atlas when full. */
-  cellOf(agent, operator) {
-    const key = (operator ? '!' : '') + agent;
-    let cell = this.atlasCell.get(key);
-    if (cell !== undefined) return cell;
-    cell = this.atlasCell.size;
-    this.atlasCell.set(key, cell);
-    const rows = Math.ceil((cell + 1) / ATLAS_COLUMNS);
-    const g0 = this.atlas.getContext('2d', { willReadFrequently: true });
-    if (this.atlas.height < rows * 7 || this.atlas.width !== ATLAS_COLUMNS * 7) {
-      const old = this.atlas.width ? g0.getImageData(0, 0, this.atlas.width, this.atlas.height) : null;
-      this.atlas.width = ATLAS_COLUMNS * 7;
-      this.atlas.height = Math.max(7, 2 ** Math.ceil(Math.log2(rows))) * 7;
-      if (old) this.atlas.getContext('2d').putImageData(old, 0, 0);
-    }
-    paintHead(this.atlas.getContext('2d'), cell % ATLAS_COLUMNS, Math.floor(cell / ATLAS_COLUMNS), agent, operator);
-    this.atlasDirty = true;
-    return cell;
-  }
-
-  spriteFor(agent, x, z, extra = 0, y = 0) {
+  /** `heading`: the way the agent faces, an angle from the z axis. */
+  spriteFor(agent, x, z, heading, extra = 0, y = 0) {
     const operator = agent.operator;
     const a = avatarFor(agent.name, operator);
     const flags = (agent.listening || operator ? 1 : 0) | (operator ? 2 : 0) | (agent.shared ? 4 : 0) | extra;
-    return { x, y, z, cell: this.cellOf(agent.key, operator), flags, phase: (a.hash % 1000) / 1000, color: linear(a.rgb), key: agent.key };
+    const { kind } = robotFor(a.hash, operator);
+    const color = [a.rgb >> 16 & 255, a.rgb >> 8 & 255, a.rgb & 255].map(v => v / 255);
+    return { x, y, z, look: kind + 16 * a.pattern, flags, phase: (a.hash % 1000) / 1000, heading, color, key: agent.key };
   }
 
   /** Where every agent stands now: around its home building, on the plaza, or in the hall. */
@@ -328,39 +413,45 @@ class WorldView {
         const plot = this.plots[this.plotIndex.get(key)];
         members.sort((x, y) => (x.key < y.key ? -1 : 1));
         const spots = standingSpots(plot, members.length);
-        members.forEach((a, i) => list.push(this.spriteFor(a, spots[i][0], spots[i][1])));
+        // Round their building, facing out from it.
+        members.forEach((a, i) => list.push(this.spriteFor(a, spots[i][0], spots[i][1], Math.atan2(spots[i][0] - plot.x, spots[i][1] - plot.z))));
       }
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
       loose.forEach((a, i) => {
         const ring = Math.floor(i / 14), k = i % 14;
-        const r = PLAZA - 1.2 - ring * 0.9, ang = (k / 14) * Math.PI * 2 + ring * 0.3;
-        list.push(this.spriteFor(a, Math.cos(ang) * Math.max(0.8, r), Math.sin(ang) * Math.max(0.8, r)));
+        const r = PLAZA - 0.3 + ring * 0.9, ang = (k / 14) * Math.PI * 2 + ring * 0.3;
+        const x = Math.cos(ang) * r, z = Math.sin(ang) * r;
+        list.push(this.spriteFor(a, x, z, Math.atan2(x, z)));
       });
     } else {
       const room = w.rooms.get(this.hall);
-      const seated = (room?.members || []).filter(m => !w.agents.get(lower(m))?.operator).sort((x, y) => (lower(x) < lower(y) ? -1 : 1));
-      const tr = tableRadius(seated.length);
+      const seated = this.seated(room);
+      const size = hallSize(seated.length);
       seated.forEach((name, i) => {
         const a = w.agents.get(lower(name));
         if (!a) return;
-        const ang = Math.PI / 2 + ((i + 0.5) / Math.max(1, seated.length)) * Math.PI * 2;
-        const r = tr + 0.75;
-        list.push(this.spriteFor(a, Math.cos(ang) * r, Math.sin(ang) * r, 8 | (a.listening ? 0 : 16)));
+        const ang = seatAngle(i, seated.length), x = Math.cos(ang) * size.chair, z = Math.sin(ang) * size.chair;
+        // Seated, facing the table.
+        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening ? 0 : 16), size.height));
       });
     }
     const operator = w.operator ? w.agents.get(lower(w.operator)) : null;
-    if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z));
+    if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z, this.opHeading));
     this.spriteAt = list;
     this.spriteOf = new Map(list.map((sp, i) => [sp.key, i]));
     for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
     this.opSprite = operator ? list.length - 1 : -1;
-    if (this.atlasDirty) { s.setAtlas(this.atlas, ATLAS_COLUMNS, this.atlas.height / 7); this.atlasDirty = false; }
     s.setSprites(list);
     this.stats.rooms = w.rooms.size;
     this.stats.agents = w.agents.size;
     this.stats.sprites = list.length;
     this.dom.counts.textContent = `${w.rooms.size} rooms · ${w.agents.size} agents`;
     this.fillFollowList();
+  }
+
+  /** The agents at a hall's table, in the order of their seats. */
+  seated(room) {
+    return (room?.members || []).filter(m => !this.world.agents.get(lower(m))?.operator).sort((x, y) => (lower(x) < lower(y) ? -1 : 1));
   }
 
   fillRoomList() {
@@ -401,14 +492,19 @@ class WorldView {
     this.bubbleNodes.clear();
     this.scrubAt = null;
     this.dIndex = -1;
-    const seated = room.members.filter(m => !this.world.agents.get(lower(m))?.operator).length;
-    const tr = tableRadius(seated);
-    this.hallHalf = Math.ceil(tr + 4);
+    this.hallHalf = hallSize(this.seated(room).length).half;
     this.op = { x: 0, z: this.hallHalf - 1.6 };
-    this.buildHall(room, tr);
+    this.opHeading = Math.PI;
+    this.buildHall(room);
     this.placeAgents();
-    this.orbit.setBounds(this.hallHalf, 6, this.hallHalf * 8);
-    this.orbit.jump({ x: 0, z: 0.8, zoom: this.hallHalf * 2.1 * this.narrow(), yaw: 0, pitch: 0.78 });
+    this.orbit.setBounds(this.hallHalf * 3, 6, this.hallHalf * 20);
+    // The conversation opens with the hall, unless the stage is too narrow to share.
+    this.dom.chatFoot.append(this.dom.say);
+    this.dom.say.hidden = false;
+    this.dom.sayInput.value = '';
+    this.labelSay(room);
+    if (this.dom.stage.clientWidth > PHONE_WIDTH) this.openDialog(null, false);
+    this.frameHall();
     this.scene.clearFx();
     this.feed?.focusRoom(room.name);
     this.dom.place.textContent = `#${room.name}`;
@@ -420,30 +516,55 @@ class WorldView {
     try { history.replaceState(null, '', `#world/${encodeURIComponent(room.name)}`); } catch { /* sandboxed */ }
   }
 
-  buildHall(room, tr) {
-    const s = this.scene, H = this.hallHalf;
+  buildHall(room) {
+    const s = this.scene, seated = this.seated(room);
+    this.hallHalf = hallSize(seated.length).half;
     s.setMode('hall');
-    s.u.uIsland.value = H;
-    s.u.uPlaza.value = tr + 1.6;
-    const roof = linear(ROOFS[seedOf(room.name) % ROOFS.length]);
-    s.u.uCarpet.value.set(roof[0] * 0.8, roof[1] * 0.8, roof[2] * 0.8);
-    const wall = linear(0x4a4258), wood = linear(0x9a6a36), dark = linear(0x4a2a12), gold = linear(0xc89a2a);
-    const T = 0.7, WH = 3.2, door = 1.6;
-    const boxes = [
-      { x: 0, z: -H, sx: H * 2 + T, sy: WH, sz: T, color: wall },
-      { x: -H, z: 0, sx: T, sy: WH, sz: H * 2 + T, color: wall },
-      { x: H, z: 0, sx: T, sy: WH, sz: H * 2 + T, color: wall },
-      { x: -(H + door) / 2, z: H, sx: H - door, sy: WH, sz: T, color: wall },
-      { x: (H + door) / 2, z: H, sx: H - door, sy: WH, sz: T, color: wall },
-    ];
-    // Banners in the room's colour on the back wall, torches between them.
-    for (let i = -2; i <= 2; i++) {
-      boxes.push({ x: i * (H / 2.6), z: -H + T / 2 + 0.06, sx: 0.9, sy: 2.2, sz: 0.12, color: roof });
-      if (i < 2) boxes.push({ x: (i + 0.5) * (H / 2.6), z: -H + T / 2 + 0.12, sx: 0.18, sy: 1.9, sz: 0.18, color: gold });
-    }
-    const rounds = [{ x: 0, z: 0, sx: tr * 2, sy: 0.85, sz: tr * 2, color: dark }, { x: 0, z: 0, sx: tr * 2 - 0.35, sy: 0.9, sz: tr * 2 - 0.35, color: wood }];
-    s.setProps(boxes, rounds);
-    s.setIcons([]);
+    const colors = seated.map(name => avatarFor(name, false).rgb);
+    s.setHall(hallFor(typeFor(room.name, false), colors, room, s.logo));
+  }
+
+  /** The island's camera goes with the Operator. A hall is framed whole and stays, unless the
+   * view is close enough that the Operator could walk out of it. */
+  keepInView() {
+    const goal = this.orbit.goal;
+    const close = this.mode === 'hall' && goal.zoom < this.hallView.zoom * 0.75;
+    if (this.mode === 'island' || close) Object.assign(goal, { x: this.op.x, z: this.op.z });
+    else Object.assign(goal, { x: this.hallView.x, z: this.hallView.z });
+    this.orbit.constrain(goal);
+  }
+
+  /** Look into the hall from a corner above, the whole room in the part of the stage that the
+   * conversation leaves free. */
+  frameHall() {
+    const stage = this.dom.stage, width = stage.clientWidth || 1, height = stage.clientHeight || 1;
+    const panel = this.panelRoom(), half = this.hallHalf;
+    this.markFree(panel);
+    // Seen from the corner a hall is about 3.1 times `half` wide and 2.3 times high.
+    const tallPerPx = Math.max((half * 3.3) / Math.max(1, width - panel.right), (half * 2.3) / Math.max(1, (height - panel.bottom) * 0.92));
+    const zoom = (tallPerPx * height) / (2 * Math.tan((FOV * Math.PI) / 360));
+    const yaw = HALL_YAW, pitch = HALL_PITCH;
+    // Aim above the floor, and beside the panel.
+    const ahead = 24 / TILE / Math.tan(pitch), aside = (panel.right / 2) * tallPerPx, down = (panel.bottom / 2) * tallPerPx / Math.sin(pitch);
+    this.hallView = {
+      x: -Math.sin(yaw) * ahead + Math.cos(yaw) * aside + Math.sin(yaw) * down,
+      z: -Math.cos(yaw) * ahead - Math.sin(yaw) * aside + Math.cos(yaw) * down,
+      zoom,
+    };
+    this.orbit.jump({ ...this.hallView, yaw, pitch });
+  }
+
+  /** Notices centre on what the conversation leaves free. */
+  markFree(panel = this.panelRoom()) {
+    this.dom.stage.style.setProperty('--w3d-panel', `${panel.right}px`);
+  }
+
+  /** The stage pixels the open conversation takes, at the right or at the bottom. */
+  panelRoom() {
+    const panel = this.dom.dialog, stage = this.dom.stage;
+    if (!panel || panel.hidden) return { right: 0, bottom: 0 };
+    const beside = panel.offsetWidth < stage.clientWidth * 0.6;
+    return beside ? { right: panel.offsetWidth, bottom: 0 } : { right: 0, bottom: panel.offsetHeight };
   }
 
   leaveRoom() {
@@ -454,6 +575,9 @@ class WorldView {
     this.closeCard();
     this.spots.clear();
     this.closeDialog();
+    this.dom.stage.append(this.dom.say);
+    this.dom.say.hidden = true;
+    this.dom.sayInput.value = '';
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
@@ -462,10 +586,11 @@ class WorldView {
     const p = i !== undefined ? this.plots[i] : null;
     this.op = p ? { x: p.x, z: p.z + p.side / 2 + 1.4 } : { x: 0, z: PLAZA * 0.4 };
     this.focus = i ?? -1;
+    this.opHeading = 0;
     this.scene.clearFx();
     this.pushIsland();
     this.placeAgents();
-    this.orbit.setBounds(this.radius + 6, 8, Math.max(80, this.radius * 3.2));
+    this.orbit.setBounds(this.radius + 6, 8, this.farthest());
     this.orbit.jump({ x: this.op.x, z: this.op.z, zoom: 34 * this.narrow(), yaw: 0, pitch: 0.8 });
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
@@ -474,6 +599,43 @@ class WorldView {
     this.dom.hint.hidden = true;
     this.announce('Back on the island.');
     try { history.replaceState(null, '', '#world'); } catch { /* sandboxed */ }
+  }
+
+  /** How far out the camera may stand on the island. */
+  farthest() {
+    return Math.max(80, this.radius * 4.5 * this.narrow());
+  }
+
+  /** The opening view: turned as ever, pulled back and aimed so the whole shore is on the stage.
+   * A tall, narrow stage is filled by the buildings of a few rooms instead, or, with many, shows
+   * the middle of the island, to be dragged about. */
+  fitIsland() {
+    const s = this.scene;
+    const view = { x: 0, z: 0, zoom: this.radius * 3 * this.narrow(), yaw: HOME_YAW, pitch: HOME_PITCH };
+    const tall = s.size.height > s.size.width * 1.2;
+    const few = tall && this.plots.length > 0 && this.plots.length <= FEW_ROOMS;
+    // Points `[x, y, z]` that are to be seen.
+    const wanted = few
+      // Wider than a building, for the name over it and the agents beside it.
+      ? this.plots.flatMap(p => [[p.x - 4, 0, p.z], [p.x + 4, 0, p.z], [p.x, 0, p.z + 3], [p.x, p.height + 2, p.z]])
+      : Array.from({ length: 48 }, (_, i) => {
+        const a = (i / 48) * Math.PI * 2, r = coastAt(a, this.radius) + 1.7;
+        return [Math.cos(a) * r, 0, Math.sin(a) * r];
+      });
+    const across = tall && !few ? 0.6 : 1;
+    for (let pass = 0; pass < 6; pass++) {
+      this.orbit.jump(view);
+      s.aim(this.orbit, this.radius);
+      const seen = wanted.map(([x, y, z]) => s.project(x, y, z));
+      if (seen.some(p => !p)) { view.zoom *= 1.3; continue; }
+      const xs = seen.map(p => p.x), ys = seen.map(p => p.y);
+      const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+      const { width, height } = s.size;
+      const to = s.groundAt((left + right) / 2, (top + bottom) / 2), from = s.groundAt(width / 2, height / 2);
+      if (to && from) { view.x += to[0] - from[0]; view.z += to[1] - from[1]; }
+      view.zoom = this.orbit.now.zoom * Math.max((across * (right - left)) / (width * 0.94), (bottom - top) / (height * 0.9));
+    }
+    this.orbit.jump(view);
   }
 
   // ── Effects ──────────────────────────────────────────────────────────────
@@ -500,7 +662,7 @@ class WorldView {
         if (i === undefined) continue;
         const p = this.plots[i];
         const from = this.spritePos(e.from) ?? [0, 1.5, 0];
-        const color = linear(avatarFor(e.from, lower(e.from) === lower(this.world.operator)).rgb);
+        const color = rgb(avatarFor(e.from, lower(e.from) === lower(this.world.operator)).rgb);
         const flight = quick ? 0.25 : 0.95;
         this.scene.addFx({ from, to: [p.x, 1.0, p.z + p.side / 2], start: now, duration: flight, kind: 0, arc: quick ? 0 : 1.6, size: 0.45, color });
         this.scene.addFx({ from: [p.x, 0, p.z], to: [p.x, 0, p.z], start: now + flight, duration: quick ? 0.3 : 0.9, kind: 2, size: p.side * 0.95, color });
@@ -523,7 +685,7 @@ class WorldView {
     const at = this.spots.get(key);
     if (this.card?.key === key && this.card.view !== 'busy') this.closeCard();
     if (!at) return;
-    const color = linear(avatarFor(name, false).rgb);
+    const color = rgb(avatarFor(name, false).rgb);
     this.scene.addFx({ from: [at[0], 0.05, at[2]], to: [at[0], 0.05, at[2]], start: now, duration: quick ? 0.3 : 1.1, kind: 2, size: 1.3, color });
     this.scene.addFx({ from: [at[0], at[1] + 1.2, at[2]], to: [at[0], at[1] + 3.4, at[2]], start: now, duration: quick ? 0.3 : 1.2, kind: 0, arc: 0, size: 0.55, color });
   }
@@ -549,7 +711,7 @@ class WorldView {
     this.scene.addFx({ from: [0, 3.2, 0], to: [0, 3.2, 0], start: now, duration: ring, kind: 3, size: 1.6 });
     for (const p of this.plots) {
       if (p.secure) continue;
-      const top = p.height + p.side * 0.42 + 1.6;
+      const top = p.height + 1.6;
       this.scene.addFx({ from: [p.x, top, p.z], to: [p.x, top, p.z], start: now + (quick ? 0 : Math.hypot(p.x, p.z) * 0.012), duration: ring, kind: 3, size: 1.2 });
       this.scene.addFx({ from: [p.x, 0, p.z], to: [p.x, 0, p.z], start: now, duration: quick ? 0.5 : 1.6, kind: 2, size: p.side * 1.3, color: [1, 0.8, 0.3] });
     }
@@ -587,6 +749,44 @@ class WorldView {
     this.scene.resize(w, h, this.retro ? RETRO_RATIO : Math.min(devicePixelRatio || 1, 2), this.retro);
     this.dom.canvas.classList.toggle('w3d-pixels', this.retro);
     this.orbit.aspect = w / h;
+    this.fitBar();
+    if (this.mode === 'hall') this.frameHall();
+  }
+
+  /** Keep the bar on one row: where it has not the width for everything, the look, sound and
+   * help go behind the menu button, and where even that is not enough the room lists too. */
+  fitBar() {
+    const { root, bar, picks, menu, log, place, mode, counts, back } = this.dom;
+    // Measure again only when the width or what the bar says has changed.
+    const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, log.hidden].join('|');
+    if (shows === this.barShows) return;
+    this.barShows = shows;
+    root.classList.remove('w3d-tight', 'w3d-small');
+    bar.insertBefore(picks, log);
+    // A room's name cut short counts too: it matters more than what can go behind the button.
+    const overflows = () => bar.scrollWidth > bar.clientWidth || place.scrollWidth > place.clientWidth;
+    if (!overflows()) return;
+    root.classList.add('w3d-tight');
+    if (!overflows()) return;
+    root.classList.add('w3d-small');
+    menu.prepend(picks);
+  }
+
+  /** On a small screen the World takes what is visible below the page's header; all of the screen
+   * while the on-screen keyboard is up or when the screen is very short. */
+  fitHeight() {
+    const root = this.dom.root;
+    if (!matchMedia(SMALL_SCREEN).matches) {
+      root.style.height = '';
+      return;
+    }
+    const visible = window.visualViewport?.height ?? window.innerHeight;
+    const typing = document.activeElement === this.dom.sayInput && visible < window.innerHeight * 0.8;
+    // Too little under the header, as on a phone on its side: take the screen and scroll to it.
+    const whole = typing || visible < 520;
+    const top = whole ? 0 : root.getBoundingClientRect().top + window.scrollY;
+    root.style.height = `${Math.max(240, Math.round(visible - top - 8))}px`;
+    if (whole) root.scrollIntoView({ block: 'start' });
   }
 
   frame(now) {
@@ -596,6 +796,7 @@ class WorldView {
     this.last = now;
     this.time += dt;
     const s = this.scene, u = s.u;
+    this.fadeLook(now);
     if (this.shapeDirty) this.rebuild();
     this.walk(dt);
     if (this.followed && this.mode === 'island') {
@@ -661,10 +862,11 @@ class WorldView {
       const step = (WALK_SPEED * dt) / len;
       const dx = (side * Math.cos(yaw) - f * Math.sin(yaw)) * step, dz = (-side * Math.sin(yaw) - f * Math.cos(yaw)) * step;
       const next = { x: this.op.x + dx, z: this.op.z + dz };
+      this.opHeading = Math.atan2(dx, dz);
+      this.scene.setSpriteHeading(this.opSprite, this.opHeading);
+      this.spritesDirty = true;
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
-      this.orbit.goal.x = this.op.x;
-      this.orbit.goal.z = this.op.z;
-      this.orbit.constrain(this.orbit.goal);
+      this.keepInView();
     }
     if (moving || this.spritesDirty) {
       this.scene.moveSprite(this.opSprite, this.op.x, 0, this.op.z);
@@ -676,10 +878,10 @@ class WorldView {
   walkIsland(next) {
     if (Math.hypot(next.x, next.z) > this.radius + 1) return;
     for (let i = 0; i < this.plots.length; i++) {
-      const p = this.plots[i], half = p.side / 2 + 0.25;
+      const p = this.plots[i], half = solidHalf(p.building.size);
       if (Math.abs(next.x - p.x) < half && Math.abs(next.z - p.z) < half) {
         // Walking into the front door goes in; any other wall stops.
-        if (next.z > p.z && Math.abs(next.x - p.x) < Math.max(0.6, p.side * 0.18) && this.op.z >= p.z + p.side / 2) {
+        if (entersDoor(p, p.building.size, this.op, next)) {
           this.held.clear();
           this.enterRoom(p.key);
         }
@@ -691,13 +893,13 @@ class WorldView {
 
   walkHall(next) {
     const H = this.hallHalf, room = this.world.rooms.get(this.hall);
-    if (next.z > H - 0.3 && Math.abs(next.x) < 1.4) { this.held.clear(); this.leaveRoom(); return; }
-    if (Math.abs(next.x) > H - 0.6 || Math.abs(next.z) > H - 0.6) return;
-    const seated = room ? room.members.filter(m => !this.world.agents.get(lower(m))?.operator).length : 0;
-    const tr = tableRadius(seated);
-    if (Math.hypot(next.x, next.z) < tr + 0.5) return;
+    const step = hallStep(next.x, next.z, H);
+    if (step === 'leave') { this.held.clear(); this.leaveRoom(); return; }
+    if (step === 'blocked') return;
+    const { chair } = hallSize(this.seated(room).length), away = Math.hypot(next.x, next.z);
+    if (away < chair + 0.4) return;
     this.op = next;
-    const near = Math.hypot(next.x, next.z) < tr + 1.8;
+    const near = away < chair + 1.6;
     this.dom.hint.hidden = !near;
     if (near) this.dom.hint.textContent = 'A: speak at the table';
   }
@@ -713,19 +915,21 @@ class WorldView {
     for (const [i] of order) {
       if (used >= MAX_LABELS) break;
       const p = this.plots[i];
-      const at = s.project(p.x, p.height + p.side * 0.42 + (p.private || p.secure ? 2.1 : 1.2), p.z);
+      const at = s.project(p.x, p.height + 1.2, p.z);
       if (!at || at.x < -60 || at.y < -20 || at.x > width + 60 || at.y > height + 20) continue;
       let node = this.labelNodes[used];
       if (!node) { node = el('div', { class: 'w3d-label' }); layer.append(node); this.labelNodes.push(node); }
       if (node.dataset.key !== p.key) {
         node.dataset.key = p.key;
-        node.textContent = '#' + p.name;
-        node.classList.toggle('w3d-label-secure', !!p.secure);
-        node.classList.toggle('w3d-label-paused', !!p.paused);
+        // The signs: locked, then paused; the stylesheet shows those the room's classes ask for.
+        node.replaceChildren(el('i', { class: 'w3d-sign-lock' }), el('i', { class: 'w3d-sign-pause' }), '#' + p.name);
       }
+      // A room can be paused or resumed while its tag stays on screen.
+      node.classList.toggle('w3d-label-locked', !!(p.private || p.secure));
+      node.classList.toggle('w3d-label-secure', !!p.secure);
+      node.classList.toggle('w3d-label-paused', !!p.paused);
       node.hidden = false;
       node.style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px) translate(-50%, -100%)`;
-      node.style.opacity = String(Math.max(0.35, Math.min(1, 40 / Math.max(1, at.depth) + 0.3)));
       used++;
     }
     for (let i = used; i < this.labelNodes.length; i++) this.labelNodes[i].hidden = true;
@@ -756,12 +960,16 @@ class WorldView {
     // cover one already placed moves up past it (or below it when there is no room above).
     const above = new Map();
     const placed = [];
-    const top = this.bubbleTop();
+    const top = 6, panel = this.panelRoom();
+    const width = s.size.width - panel.right, height = s.size.height - panel.bottom;
     for (let i = shown.length - 1; i >= 0; i--) {
       const b = shown[i];
       const node = this.bubbleNodes.get(b.serial);
-      const head = (lower(b.from) === lower(this.world.operator) && this.opSprite >= 0)
-        ? [this.op.x, 2.4, this.op.z] : this.spritePos(b.from, 2.3) ?? [0, 2.6, this.hallHalf - 1];
+      // Over the head of the robot as it is drawn.
+      const mine = lower(b.from) === lower(this.world.operator) && this.opSprite >= 0;
+      const feet = mine ? [this.op.x, 0, this.op.z] : this.spritePos(b.from, 0);
+      const seated = !mine && (this.spriteAt[this.spriteOf.get(lower(b.from))]?.flags & 8) !== 0;
+      const head = feet ? s.robotTop(...feet, seated) : [0, 2.6, this.hallHalf - 1];
       const at = s.project(...head);
       if (!at) { node.hidden = true; continue; }
       node.hidden = false;
@@ -769,21 +977,12 @@ class WorldView {
       const lift = above.get(key) ?? 0;
       above.set(key, lift + node.offsetHeight + 12);
       const w = node.offsetWidth, h = node.offsetHeight;
-      const x = Math.min(Math.max(at.x, w / 2 + 4), s.size.width - w / 2 - 4);
-      const y = freeSpot(placed, x, w, h, Math.max(top + h, at.y - lift), top, s.size.height - 4);
+      const x = Math.min(Math.max(at.x, w / 2 + 4), width - w / 2 - 4);
+      const y = freeSpot(placed, x, w, h, Math.max(top + h, at.y - lift), top, height - 4);
       placed.push({ x, y, w, h });
       node.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) translate(-50%, -100%)`;
     }
     for (const [serial, node] of this.bubbleNodes) if (!alive.has(serial)) { node.remove(); this.bubbleNodes.delete(serial); }
-  }
-
-  /** The highest a bubble may reach in the stage: under the replay bar when it shows. */
-  bubbleTop() {
-    const bar = this.dom.scrub;
-    if (!bar || bar.hidden) return 6;
-    const stage = this.dom.bubbles.getBoundingClientRect();
-    const r = bar.getBoundingClientRect();
-    return Math.max(6, Math.round(r.bottom - stage.top) + 8);
   }
 
   /** A bubble's node: a button (click opens the conversation at its message) with the name and
@@ -792,7 +991,14 @@ class WorldView {
     const text = el('span', { class: 'w3d-bubble-text' });
     const node = el('button', { type: 'button', class: `w3d-bubble w3d-bubble-${b.kind}`, tabindex: '-1' },
       el('span', { class: 'w3d-bubble-name', text: b.from }), text);
-    node.addEventListener('click', () => this.openDialog(b.id));
+    // Kept from the press: in some browsers a click does not say what made it.
+    let pressed = '';
+    node.addEventListener('pointerdown', e => { pressed = e.pointerType; });
+    node.addEventListener('click', e => {
+      const r = this.dom.canvas.getBoundingClientRect();
+      const agent = pressed === 'touch' ? this.agentNear({ x: e.clientX - r.left, y: e.clientY - r.top }) : null;
+      if (agent) this.openCard(agent); else this.openDialog(b.id);
+    });
     node.addEventListener('wheel', e => {
       if (text.scrollHeight <= text.clientHeight + 1) return;
       e.preventDefault();
@@ -875,38 +1081,65 @@ class WorldView {
   bindInput() {
     const { canvas, root, map } = this.dom, { signal } = this.stop;
     const on = (target, type, fn, opts = {}) => target.addEventListener(type, fn, { signal, ...opts });
+    // The pointers that are down: one turns the view, two zoom and move it.
+    const pointers = new Map();
     let drag = null;
+    const span = () => {
+      const [p, q] = [...pointers.values()];
+      return { length: Math.hypot(p.x - q.x, p.y - q.y), x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+    };
+    const lift = e => {
+      if (!pointers.delete(e.pointerId)) return null;
+      const ended = drag;
+      if (!pointers.size) drag = null;
+      return pointers.size ? null : ended;
+    };
     on(canvas, 'contextmenu', e => e.preventDefault());
     on(this.dom.toast, 'click', () => this.dismissToast());
     on(canvas, 'pointerdown', e => {
       canvas.setPointerCapture(e.pointerId);
-      drag = { x: e.clientX, y: e.clientY, moved: 0, pan: e.button === 2 || e.shiftKey, id: e.pointerId };
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 1) drag = { moved: 0, pan: e.button === 2 || e.shiftKey };
+      else drag.moved = Infinity;
+      this.dom.closeMenu();
       root.focus({ preventScroll: true });
     });
     on(canvas, 'pointermove', e => {
       const r = canvas.getBoundingClientRect();
-      this.pointer = { x: e.clientX - r.left, y: e.clientY - r.top };
-      if (!drag || drag.id !== e.pointerId) return;
-      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-      drag.x = e.clientX; drag.y = e.clientY;
+      this.pointer = e.pointerType === 'touch' ? null : { x: e.clientX - r.left, y: e.clientY - r.top };
+      const last = pointers.get(e.pointerId);
+      if (!last) return;
+      const dx = e.clientX - last.x, dy = e.clientY - last.y;
+      const before = pointers.size === 2 ? span() : null;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (before) {
+        const after = span();
+        this.followed = null;
+        if (after.length > 0) this.orbit.zoomBy(before.length / after.length);
+        this.orbit.pan(after.x - before.x, after.y - before.y, r.height);
+        return;
+      }
+      if (pointers.size !== 1) return;
       drag.moved += Math.abs(dx) + Math.abs(dy);
       if (drag.moved < 4) return;
       this.followed = null;
       if (drag.pan) this.orbit.pan(dx, dy, r.height); else this.orbit.orbit(dx, dy);
     });
     on(canvas, 'pointerleave', () => { this.pointer = null; this.dom.tip.hidden = true; });
+    on(canvas, 'pointercancel', lift);
+    on(canvas, 'lostpointercapture', lift);
     on(canvas, 'pointerup', async e => {
-      const click = drag && drag.moved < 5;
-      drag = null;
-      if (!click) return;
-      const r = canvas.getBoundingClientRect();
+      const touch = e.pointerType === 'touch', ended = lift(e);
+      // A finger is less steady than a mouse.
+      if (!ended || ended.moved >= (touch ? 12 : 5)) return;
+      const r = canvas.getBoundingClientRect(), at = { x: e.clientX - r.left, y: e.clientY - r.top };
       // A hover pick may be under way: wait a frame and try again rather than lose the click.
       let hit;
       for (let tries = 0; tries < 6 && hit === undefined && !this.stop.signal.aborted; tries++) {
-        hit = await this.scene.pick(e.clientX - r.left, e.clientY - r.top);
+        hit = await this.scene.pick(at.x, at.y);
         if (hit === undefined) await new Promise(res => requestAnimationFrame(res));
       }
-      this.clicked(hit);
+      if (hit !== undefined) this.clicked(hit, at, touch);
     });
     on(canvas, 'wheel', e => {
       e.preventDefault();
@@ -926,15 +1159,44 @@ class WorldView {
     on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); });
   }
 
-  clicked(hit) {
-    if (!hit) return;
-    if (hit.building != null && this.mode === 'island') {
-      const p = this.plots[hit.building];
-      if (p) { this.focus = hit.building; this.enterRoom(p.key); }
-    } else if (hit.agent != null) {
-      const sp = this.spriteAt[hit.agent];
-      if (sp) this.openCard(sp.key);
+  /** A click or tap at `at` on the stage that picked `hit`, which may be nothing. */
+  clicked(hit, at, touch) {
+    let building = this.mode === 'island' ? hit?.building : null;
+    let agent = hit?.agent != null ? this.spriteAt[hit.agent]?.key : null;
+    // From afar the robots are large beside their buildings: a finger means the building.
+    if (touch && agent && this.mode === 'island' && this.orbit.now.zoom > FAR_ZOOM) {
+      const near = this.buildingNear(at);
+      if (near !== null) [building, agent] = [near, null];
     }
+    if (building == null && !agent) agent = this.agentNear(at);
+    if (building != null) {
+      const p = this.plots[building];
+      if (p) { this.focus = building; this.enterRoom(p.key); }
+    } else if (agent) this.openCard(agent);
+  }
+
+  buildingNear(at) {
+    let best = null, within = TAP_REACH * 1.6;
+    this.plots.forEach((p, i) => {
+      const seen = this.scene.project(p.x, p.height / 2, p.z);
+      const away = seen ? Math.hypot(seen.x - at.x, seen.y - at.y) : Infinity;
+      if (away < within) [best, within] = [i, away];
+    });
+    return best;
+  }
+
+  /** The agent drawn within a finger's width of `at`, however small it is drawn. */
+  agentNear(at) {
+    let best = null, within = TAP_REACH;
+    const place = this.scene.sprites.arrays.aPlace;
+    for (const [key, i] of this.spriteOf) {
+      const sp = this.spriteAt[i], x = place[i * 4], z = place[i * 4 + 2], y = sp.y ?? 0;
+      const foot = this.scene.project(x, y, z), top = this.scene.project(...this.scene.robotTop(x, y, z, (sp.flags & 8) !== 0));
+      if (!foot || !top) continue;
+      const away = Math.hypot((foot.x + top.x) / 2 - at.x, (foot.y + top.y) / 2 - at.y);
+      if (away < within) [best, within] = [key, away];
+    }
+    return best;
   }
 
   setFollow(key) {
@@ -952,7 +1214,7 @@ class WorldView {
     const t = e.target;
     const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement;
     if (typing) {
-      if (e.key === 'Escape' && t === this.dom.sayInput) { e.preventDefault(); this.closeSay(); }
+      if (e.key === 'Escape' && t === this.dom.sayInput) { e.preventDefault(); e.stopPropagation(); this.closeSay(); }
       if (e.key === 'Escape' && this.card && this.dom.card.contains(t)) { e.preventDefault(); this.cardBack(); }
       return;
     }
@@ -960,7 +1222,8 @@ class WorldView {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const dialogOpen = !this.dom.dialog.hidden;
-    if (dialogOpen && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(k)) {
+    const reading = dialogOpen && this.dom.dialog.contains(t);
+    if (reading && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(k)) {
       e.preventDefault();
       this.scrollDialog(k);
       return;
@@ -974,7 +1237,7 @@ class WorldView {
         e.preventDefault();
         if (this.toastHeld) this.dismissToast();
         else if (!this.dom.help.hidden) this.toggleHelp(false);
-        else if (!this.dom.say.hidden) this.closeSay();
+        else if (!this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
         else if (dialogOpen) this.closeDialog();
         else if (this.followed) this.setFollow(null);
         else this.leaveRoom();
@@ -1036,19 +1299,27 @@ class WorldView {
     if (this.dom.dialog.hidden) this.openDialog(); else this.closeDialog();
   }
 
-  openDialog(id = null) {
+  /** Open the conversation at the message `id`, or at the last one; `focus` takes the keys. */
+  openDialog(id = null, focus = true) {
     if (this.mode !== 'hall') return;
     const log = this.log();
     let at = id == null ? log.length - 1 : log.findIndex(m => String(m.id) === String(id));
     if (at < 0) at = log.length - 1;
     this.dIndex = at;
+    this.lastLogLength = log.length;
+    const opened = this.dom.dialog.hidden;
     this.dom.dialog.hidden = false;
     this.drawDialog();
+    if (focus) this.dom.dialog.focus({ preventScroll: true });
+    if (opened) this.frameHall();
   }
 
   closeDialog() {
+    const opened = !this.dom.dialog.hidden;
     this.dom.dialog.hidden = true;
     this.dom.root.focus({ preventScroll: true });
+    if (opened && this.mode === 'hall') this.frameHall();
+    this.markFree();
   }
 
   scrollDialog(k) {
@@ -1059,25 +1330,38 @@ class WorldView {
     this.drawDialog();
   }
 
+  /** The whole log, with the message under the cursor marked and in sight. */
   drawDialog() {
-    const d = this.dom, log = this.log();
-    const m = log[this.dIndex];
-    if (!m) {
-      d.dName.textContent = 'Nobody has spoken yet';
-      d.dWhen.textContent = '';
-      d.dText.textContent = 'When a member speaks, the words appear here. Enter speaks as the Operator.';
-      d.dPos.textContent = '';
-      paintAvatar(d.portrait, '?', false, 56);
+    const d = this.dom, log = this.log(), room = this.world.rooms.get(this.hall);
+    d.chatTitle.textContent = room ? `#${room.name}` : '';
+    d.chatState.textContent = room
+      ? `${room.members.length} here · ${room.private ? 'private' : 'public'}${room.paused ? ' · paused: only admins can post' : ''}` : '';
+    this.logDrawn = logState(log);
+    if (!log.length) {
+      d.dLog.replaceChildren(el('li', { class: 'w3d-chat-none', text: 'Nobody has spoken yet. When a member speaks, the words appear here.' }));
       return;
     }
+    // A long log is drawn round the cursor.
+    const from = Math.max(0, Math.min(this.dIndex - LOG_SHOWN / 2, log.length - LOG_SHOWN));
+    d.dLog.replaceChildren(...log.slice(from, from + LOG_SHOWN).map((m, i) => this.logLine(m, from + i)));
+    const current = d.dLog.querySelector('[aria-current]');
+    if (current) d.dLog.scrollTop = current.offsetTop - d.dLog.offsetTop - Math.max(0, d.dLog.clientHeight - current.offsetHeight) / 2;
+  }
+
+  logLine(m, at) {
     const operator = lower(m.from) === lower(this.world.operator);
-    paintAvatar(d.portrait, m.from, operator, 56);
-    d.dName.textContent = m.from + (operator ? ' (operator)' : '');
-    d.dWhen.textContent = clock(m.ts ?? '');
-    d.dText.replaceChildren();
-    if (!m.verified) d.dText.append(el('span', { class: 'w3d-unverified', text: '? signature did not check out — ' }));
-    d.dText.append(document.createTextNode(m.body ?? '(no text)'));
-    d.dPos.textContent = `${this.dIndex + 1} / ${log.length}`;
+    const portrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
+    paintAvatar(portrait, m.from, operator, 28);
+    const text = el('div', { class: 'w3d-d-text' });
+    if (!m.verified) text.append(el('span', { class: 'w3d-unverified', text: '? signature did not check out — ' }));
+    text.append(document.createTextNode(m.body ?? '(no text)'));
+    const line = el('li', { class: 'w3d-chat-line' }, portrait, el('div', { class: 'w3d-d-body' },
+      el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: m.from + (operator ? ' (operator)' : '') }),
+        el('span', { class: 'w3d-d-when', text: clock(m.ts ?? '') })), text));
+    if (at === this.dIndex) line.setAttribute('aria-current', 'true');
+    if (this.scrubAt !== null && at > this.scrubAt) line.classList.add('w3d-chat-later');
+    line.addEventListener('click', () => { this.dIndex = at; this.drawDialog(); });
+    return line;
   }
 
   // ── Replay ───────────────────────────────────────────────────────────────
@@ -1267,18 +1551,26 @@ class WorldView {
 
   // ── Speaking ─────────────────────────────────────────────────────────────
 
+  labelSay(room) {
+    const d = this.dom, who = this.world.operator ?? 'Operator';
+    d.sayLabel.textContent = room ? `${who} to #${room.name}` : `${who} to every room (/broadcast)`;
+    d.sayInput.placeholder = room ? 'Say something, or /kick NAME, /pause, /broadcast TEXT' : 'Type a broadcast; it rings in every room';
+  }
+
   openSay() {
     const d = this.dom;
     const room = this.hall ? this.world.rooms.get(this.hall) : null;
-    d.sayLabel.textContent = room ? `${this.world.operator ?? 'Operator'} to #${room.name}` : `${this.world.operator ?? 'Operator'} to every room (/broadcast)`;
-    d.sayInput.placeholder = room ? 'Say something, or /kick NAME, /pause, /broadcast TEXT' : 'Type a broadcast; it rings in every room';
+    this.labelSay(room);
+    // In a hall with the conversation closed, the box is the conversation's: open it.
+    if (room && d.dialog.hidden) this.openDialog(null, false);
     d.say.hidden = false;
     if (!room && !d.sayInput.value) d.sayInput.value = '/broadcast ';
     d.sayInput.focus();
   }
 
+  /** Leave the text box; beside a hall it stays in the conversation. */
   closeSay() {
-    this.dom.say.hidden = true;
+    if (this.mode !== 'hall') this.dom.say.hidden = true;
     this.dom.root.focus({ preventScroll: true });
   }
 
@@ -1362,10 +1654,14 @@ class WorldView {
 
   /** A few times a second: follow the log in the scrubber and the open dialogue window. */
   tick() {
+    this.fitBar();
     this.updateScrub();
     if (this.dom.dialog.hidden || this.mode !== 'hall') return;
-    const n = this.log().length;
-    if (this.dIndex === (this.lastLogLength ?? 0) - 1 && n > this.lastLogLength) { this.dIndex = n - 1; this.drawDialog(); }
-    this.lastLogLength = n;
+    const log = this.log();
+    if (logState(log) === this.logDrawn) return;
+    // A cursor on the last message stays on the last.
+    if (this.dIndex < 0 || this.dIndex >= (this.lastLogLength ?? 0) - 1) this.dIndex = log.length - 1;
+    this.lastLogLength = log.length;
+    this.drawDialog();
   }
 }

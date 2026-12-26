@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 import { avatarFor, avatarCell, AVATAR_OPERATOR } from '../src/dashboard_static/world/avatar.js';
-import { layoutRooms, sideFor, standingSpots, seats, GAP, PLAZA } from '../src/dashboard_static/world/layout.js';
+import { layoutRooms, sideFor, standingSpots, hallStep, coastAt, GAP, PLAZA, MIN_ISLAND, CITY_ROOMS } from '../src/dashboard_static/world/layout.js';
 
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/avatar_vectors.json', import.meta.url), 'utf8'));
 
@@ -99,7 +99,7 @@ test('the island stays compact: its radius grows like the square root of the roo
   assert.ok(big < small * 7, `${small} -> ${big}`);
 });
 
-test('agents stand around their building and outside it, and seats ring the table', () => {
+test('agents stand around their building and outside it', () => {
   const plot = { x: 10, z: -4, side: 5 };
   const spots = standingSpots(plot, 40);
   assert.equal(spots.length, 40);
@@ -108,7 +108,16 @@ test('agents stand around their building and outside it, and seats ring the tabl
   }
   const keys = new Set(spots.map(([x, z]) => `${x.toFixed(2)},${z.toFixed(2)}`));
   assert.equal(keys.size, 40, 'no two on the same spot');
-  const s = seats(6, 3);
-  assert.equal(s.length, 6);
-  for (const [x, z] of s) assert.ok(Math.abs(Math.hypot(x, z) - 3) < 1e-9);
+});
+
+test('walking down through the door of a hall leaves it', () => {
+  const half = 7;
+  // From where the Operator comes in, in steps as small as a frame's.
+  let z = half - 1.6, step = 'walk';
+  while (step === 'walk') { z += 0.11; step = hallStep(0, z, half); }
+  assert.equal(step, 'leave');
+  assert.equal(hallStep(3, half - 0.5, half), 'blocked');
+  assert.equal(hallStep(0, 0.5 - half, half), 'blocked');
+  assert.equal(hallStep(half - 0.5, 0, half), 'blocked');
+  assert.equal(hallStep(3, 0, half), 'walk');
 });

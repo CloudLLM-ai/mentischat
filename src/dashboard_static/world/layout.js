@@ -33,11 +33,6 @@ export function sideFor(members) {
   return 8;
 }
 
-function overlaps(a, b) {
-  const reach = (a.side + b.side) / 2 + GAP;
-  return Math.abs(a.x - b.x) < reach && Math.abs(a.z - b.z) < reach;
-}
-
 /**
  * Lay out `rooms` (`[{ name, members }]`, members a count). Returns
  * `{ plots: Map<lowercase name, {name, x, z, side}>, radius }`, `radius` being the distance
@@ -52,13 +47,19 @@ export function layoutRooms(rooms) {
   // A coarse grid of the placed squares keeps the overlap test short with hundreds of rooms.
   const CELL = 12, grid = new Map();
   const cellKey = (cx, cz) => cx * 100003 + cz;
-  const near = p => {
-    const out = [], cx = Math.floor(p.x / CELL), cz = Math.floor(p.z / CELL);
-    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
-      const list = grid.get(cellKey(cx + i, cz + j));
-      if (list) out.push(...list);
+  const clear = (x, z, side) => {
+    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        const list = grid.get(cellKey(cx + i, cz + j));
+        if (!list) continue;
+        for (let n = 0; n < list.length; n++) {
+          const q = list[n], reach = (side + q.side) / 2 + GAP;
+          if (Math.abs(x - q.x) < reach && Math.abs(z - q.z) < reach) return false;
+        }
+      }
     }
-    return out;
+    return true;
   };
   const plots = new Map();
   let radius = PLAZA + 4;
@@ -70,11 +71,11 @@ export function layoutRooms(rooms) {
       // r grows with the square root of the step: the spiral covers the disc evenly.
       const r = PLAZA + side / 2 + GAP + Math.sqrt(k) * 2.2;
       const a = start + k * GOLDEN;
-      const p = { name: room.name, x: Math.round(Math.cos(a) * r), z: Math.round(Math.sin(a) * r), side };
+      const x = Math.round(Math.cos(a) * r), z = Math.round(Math.sin(a) * r);
       // Keep the plaza clear.
       const reach = PLAZA + side / 2;
-      if (Math.abs(p.x) < reach && Math.abs(p.z) < reach) continue;
-      if (!near(p).some(q => overlaps(p, q))) plot = p;
+      if (Math.abs(x) < reach && Math.abs(z) < reach) continue;
+      if (clear(x, z, side)) plot = { name: room.name, x, z, side };
     }
     if (!plot) continue;
     placed.push(plot);
@@ -113,17 +114,27 @@ export function standingSpots(plot, count) {
   return out;
 }
 
-/** Seats around the round table of a room's hall: `count` evenly spaced, the first at the front. */
-export function seats(count, radius = 3.2) {
-  const out = [];
-  for (let i = 0; i < count; i++) {
-    const a = Math.PI / 2 + (i / Math.max(1, count)) * Math.PI * 2;
-    out.push([Math.cos(a) * radius, Math.sin(a) * radius, a]);
-  }
-  return out;
+/** Half the width of a hall's doorway, in the middle of the wall at +z. */
+const HALL_DOOR = 0.9;
+
+/** What a step to `(x, z)` does in a hall reaching `half` each way: 'walk', 'blocked' by a
+ * wall, or 'leave' through the door. */
+export function hallStep(x, z, half) {
+  const doorway = Math.abs(x) < HALL_DOOR;
+  if (doorway && z > half - 0.3) return 'leave';
+  if (Math.abs(x) > half - 0.6 || z < 0.6 - half || (z > half - 0.6 && !doorway)) return 'blocked';
+  return 'walk';
 }
 
-/** Radius of the table for `count` members: everyone gets about 1.4 tiles of the ring they sit on. */
-export function tableRadius(count) {
-  return Math.max(1.4, Math.min(14, (count * 1.4) / (Math.PI * 2) - 0.2));
+// ── The island's shore ─────────────────────────────────────────────────────
+
+/** The smallest island drawn, so that an empty one still has room for its greenery. */
+export const MIN_ISLAND = 10;
+/** From this many rooms the island is a town: paved between plots, with avenues from the plaza. */
+export const CITY_ROOMS = 16;
+
+/** Distance from the centre to the edge of the grass at `angle`, in tiles, for an island that
+ * must hold `radius`. */
+export function coastAt(angle, radius) {
+  return (radius + 2) * (1 + 0.05 * Math.sin(angle * 3 + 1) + 0.035 * Math.sin(angle * 5 + 2) + 0.02 * Math.sin(angle * 11));
 }

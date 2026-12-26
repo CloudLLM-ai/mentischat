@@ -16,13 +16,20 @@
   height: calc(100vh - 140px); min-height: 440px;
 }
 .w3d:focus-visible { box-shadow: 0 0 0 2px var(--w-brand); }
-.w3d-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 4px; }
+.w3d-bar { position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; padding: 8px 10px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 4px; }
 .w3d-place { font-family: var(--w-px); font-size: 12px; color: var(--w-gold); }
 .w3d-mode { font-family: var(--w-px-sm); font-size: 11px; padding: 2px 6px; border-radius: 3px; background: #0b123c; color: var(--w-text-2); }
 .w3d-mode[data-mode="live"] { color: #04201b; background: var(--w-brand); }
 .w3d-mode[data-mode="offline"] { color: #2a0010; background: var(--w-coral); }
 .w3d-counts { font-family: var(--w-px-sm); font-size: 11px; color: var(--w-text-2); }
 .w3d-grow { flex: 1; }
+.w3d-bar > *, .w3d-picks > * { flex-shrink: 0; white-space: nowrap; }
+.w3d-bar > .w3d-place { flex-shrink: 1; min-width: 80px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.w3d-picks, .w3d-menu { display: contents; }
+/* Lists keep one width, so that their longest option takes nothing from the room's name. */
+.w3d-picks .w3d-select { width: 132px; }
+.w3d-menu-btn { display: none; }
+.w3d-help .w3d-help-touch { display: none; }
 .w3d-btn, .w3d-select {
   font-family: var(--w-px-sm); font-size: 12px; color: var(--w-text); background: #142058; border: 0; border-radius: 3px;
   box-shadow: var(--w-rim); padding: 6px 10px; cursor: pointer; min-height: 30px;
@@ -35,12 +42,25 @@
 .w3d-pixels { image-rendering: pixelated; }
 .w3d-labels, .w3d-bubbles { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .w3d-label {
-  position: absolute; left: 0; top: 0; white-space: nowrap; font-family: var(--w-px-sm); font-size: 11px; color: var(--w-text);
-  padding: 2px 6px; background: rgba(4, 8, 24, 0.78); border: 1px solid rgba(143, 176, 255, 0.45); border-radius: 2px;
-  text-shadow: 1px 1px 0 #000;
+  position: absolute; left: 0; top: 0; white-space: nowrap; font-family: var(--w-px-sm); font-size: 11px; color: var(--w-gold);
+  padding: 3px 7px; background: #101a50; border: 2px solid #8fb0ff; border-radius: 2px; box-shadow: 0 0 0 2px #040818;
 }
-.w3d-label-secure { color: #9fd8ff; border-color: #5aa0d0; }
-.w3d-label-paused { color: #d8b088; border-color: #8a6a40; }
+.w3d-label i { display: none; margin-right: 7px; width: 10px; height: 12px; vertical-align: -1px; background-repeat: no-repeat; }
+.w3d-label-locked .w3d-sign-lock, .w3d-label-paused .w3d-sign-pause { display: inline-block; }
+/* A padlock: the keyhole, the body and the three sides of its shackle. */
+.w3d-sign-lock {
+  background-image: linear-gradient(#0b123c, #0b123c), linear-gradient(#ffc83c, #ffc83c), linear-gradient(#e6ecff, #e6ecff),
+    linear-gradient(#e6ecff, #e6ecff), linear-gradient(#e6ecff, #e6ecff);
+  background-size: 2px 3px, 10px 7px, 6px 2px, 2px 3px, 2px 3px;
+  background-position: 4px 7px, 0 5px, 2px 0, 2px 2px, 6px 2px;
+}
+.w3d-sign-pause {
+  background-image: linear-gradient(#ffc83c, #ffc83c), linear-gradient(#ffc83c, #ffc83c);
+  background-size: 4px 12px, 4px 12px;
+  background-position: 0 0, 6px 0;
+}
+.w3d-label-secure { color: #9fd8ff; }
+.w3d-label-paused { color: #b8bfd4; border-color: #7a84a8; }
 .w3d-bubble {
   position: absolute; left: 0; top: 0; max-width: 260px; min-width: 60px; pointer-events: auto; cursor: pointer; text-align: left;
   font-family: var(--w-font); font-size: 13px; color: #101428; background: #f4f6ff; border: 0; border-radius: 3px;
@@ -77,26 +97,40 @@
   position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; font-family: var(--w-px-sm); font-size: 12px;
   padding: 6px 10px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; color: var(--w-gold);
 }
-.w3d-scrub {
-  position: absolute; left: 10px; top: 10px; z-index: 3; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
-  background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; font-family: var(--w-px-sm); font-size: 11px;
-}
-.w3d-scrub input { width: 180px; accent-color: var(--w-brand); }
+.w3d-scrub { display: flex; align-items: center; gap: 8px; font-family: var(--w-px-sm); font-size: 11px; }
+.w3d-scrub[hidden] { display: none; }
+.w3d-scrub input { flex: 1; min-width: 0; accent-color: var(--w-brand); }
 .w3d-scrub-when { color: var(--w-text-2); min-width: 60px; }
 .w3d-dialog, .w3d-say {
-  position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; display: flex; gap: 12px; padding: 12px 14px;
+  position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 5; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
   background: var(--w-window); box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px; outline: none;
 }
+.w3d-dialog { left: auto; top: 10px; right: 10px; bottom: 10px; width: 340px; }
+.w3d-dialog:focus-visible { outline: 2px solid var(--w-brand); }
 .w3d-dialog[hidden], .w3d-say[hidden] { display: none; }
+.w3d-chat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.w3d-chat-title { margin: 0; font-family: var(--w-px); font-size: 13px; color: var(--w-gold); overflow-wrap: anywhere; }
+.w3d-chat-state, .w3d-d-keys { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
+.w3d-chat-log { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.w3d-chat-line { display: flex; gap: 8px; padding: 6px; border-radius: 3px; cursor: pointer; }
+.w3d-chat-line[aria-current] { background: rgba(143, 176, 255, 0.18); }
+.w3d-chat-later { opacity: 0.4; }
+.w3d-chat-none { font-size: 13px; color: var(--w-text-2); }
+.w3d-chat-foot .w3d-say { position: static; padding: 0; box-shadow: none; background: none; }
+.w3d-chat-foot .w3d-say-hint { display: none; }
 .w3d-portrait { flex: none; image-rendering: pixelated; box-shadow: 0 0 0 2px #040818, 0 0 0 4px #8fb0ff; border-radius: 2px; align-self: flex-start; }
 .w3d-d-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .w3d-d-head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
 .w3d-d-name { font-family: var(--w-px); font-size: 12px; color: var(--w-gold); }
 .w3d-d-when { font-family: var(--w-px-sm); font-size: 11px; color: var(--w-text-2); }
-.w3d-d-text { font-size: 15px; line-height: 1.45; max-height: 7.5em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.w3d-d-foot { display: flex; justify-content: space-between; gap: 12px; font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); flex-wrap: wrap; }
+.w3d-d-text { font-size: 14px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .w3d-unverified { color: #fff; background: #c02838; padding: 0 4px; font-weight: bold; }
-.w3d-say { flex-direction: column; gap: 6px; }
+.w3d-say { gap: 6px; }
+.w3d-day-night-label { display: inline-flex; align-items: center; gap: 6px; }
+.w3d-day-night { margin: 0; accent-color: var(--w-brand); }
+.w3d-select:disabled { opacity: 0.55; }
+.w3d-say-row { display: flex; gap: 6px; }
+.w3d-say-row .w3d-say-input { flex: 1; min-width: 0; }
 .w3d-say-label { font-family: var(--w-px); font-size: 11px; color: var(--w-gold); }
 .w3d-say-input {
   font-family: var(--w-font); font-size: 15px; color: var(--w-text); background: #060a20; border: 0; border-radius: 2px;
@@ -138,7 +172,8 @@
 .w3d-card-p { margin: 0; font-size: 13px; line-height: 1.4; }
 .w3d-card-whisper { display: flex; flex-direction: column; gap: 6px; }
 .w3d-toast {
-  position: absolute; left: 50%; top: 52px; transform: translateX(-50%); z-index: 8; max-width: min(560px, calc(100% - 24px));
+  position: absolute; left: calc((100% - var(--w3d-panel, 0px)) / 2); top: 52px; transform: translateX(-50%); z-index: 8;
+  width: max-content; max-width: min(560px, calc(100% - var(--w3d-panel, 0px) - 24px));
   padding: 8px 12px; font-size: 13px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; opacity: 0; transition: opacity 0.2s; pointer-events: none;
 }
 .w3d-show { opacity: 1; }
@@ -147,15 +182,58 @@
 .w3d-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 html[data-motion="off"] .w3d-toast { transition: none; }
 
-@media (max-width: 640px) {
-  .w3d { height: calc(100vh - 110px); min-height: 380px; }
-  .w3d-bar { gap: 6px; padding: 6px; }
-  .w3d-counts, .w3d-follow { display: none; }
-  .w3d-select { max-width: 120px; }
+/* A screen without a keyboard shows no key hints, and its help lists gestures. */
+@media (hover: none), (max-width: 640px) {
+  .w3d-d-keys, .w3d-say-hint { display: none; }
+}
+@media (hover: none) {
+  .w3d-help .w3d-help-keys { display: none; }
+  .w3d-help .w3d-help-touch { display: grid; }
+}
+
+/* A finger needs a target of 44 px. */
+@media (pointer: coarse) {
+  .w3d-btn, .w3d-select, .w3d-say-input { min-height: 44px; min-width: 44px; }
+  .w3d-card-item, .w3d-chat-line { min-height: 44px; }
+  .w3d-scrub input { height: 44px; }
+}
+
+/* A narrow bar: see fitBar in view.js. */
+.w3d-tight .w3d-bar { gap: 4px; }
+.w3d-tight .w3d-menu-btn { display: inline-block; }
+.w3d-tight .w3d-menu {
+  display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 9; flex-direction: row; flex-wrap: wrap;
+  justify-content: flex-end; gap: 6px; width: min(340px, 100%); padding: 8px; background: var(--w-window);
+  box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px;
+}
+.w3d-tight .w3d-menu.w3d-menu-open { display: flex; }
+.w3d-small .w3d-mode, .w3d-small .w3d-counts { display: none; }
+.w3d-small .w3d-bar { gap: 6px; padding: 6px; }
+.w3d-small .w3d-menu .w3d-picks { display: contents; }
+/* In a hall the conversation has its own text box. */
+.w3d-small .w3d-log:not([hidden]) + .w3d-speak { display: none; }
+
+@media (max-width: 640px), (max-height: 520px) {
+  .w3d { min-height: 240px; }
+  .w3d-stage { min-height: 0; }
+}
+
+/* On a very short screen the page's menu scrolls away, so that the World can have the screen. */
+@media (max-height: 520px) {
+  body:has(.w3d) nav { position: static; }
+}
+
+/* A phone on its side: the conversation keeps its room for the log. */
+@media (max-height: 520px) and (min-width: 641px) {
+  .w3d-dialog { width: 300px; padding: 8px 10px; gap: 4px; }
+  .w3d-chat-state, .w3d-chat-foot .w3d-say-label { display: none; }
   .w3d-map { width: 96px; height: 96px; }
-  .w3d-scrub input { width: 90px; }
+}
+
+@media (max-width: 640px) {
+  .w3d-map { width: 96px; height: 96px; }
   .w3d-dialog, .w3d-say { left: 6px; right: 6px; bottom: 6px; padding: 10px; gap: 8px; }
-  .w3d-d-text { font-size: 14px; max-height: 6em; }
+  .w3d-dialog { top: auto; left: 6px; width: auto; height: 60%; }
   .w3d-bubble { max-width: 200px; font-size: 12px; }
   .w3d-card { left: 6px; right: 6px; top: auto; bottom: 6px; width: auto; max-height: 62%; gap: 8px; padding: 10px; }
   .w3d-card-menu { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }

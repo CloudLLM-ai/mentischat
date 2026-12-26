@@ -1,0 +1,97 @@
+// Run with node --test tests/world_island.mjs. The ground of the dashboard's World view
+// (src/dashboard_static/world/island.js) and the geometry it and the buildings are made of
+// (geo.js).
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
+import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
+import { layoutRooms, coastAt, MIN_ISLAND, CITY_ROOMS } from '../src/dashboard_static/world/layout.js';
+
+/** The plots and radius of `n` rooms, as the view hands them to the planner. */
+function town(n) {
+  const rooms = Array.from({ length: n }, (_, i) => ({ name: `room-${i}`, members: 8 }));
+  const { plots, radius } = layoutRooms(rooms);
+  return { plots: rooms.map(r => ({ ...plots.get(r.name), private: r.name.endsWith('3') })), radius: Math.max(MIN_ISLAND, radius) };
+}
+
+const island = n => { const { plots, radius } = town(n); return { plots, radius, ...buildIsland(plots, radius) }; };
+
+test('a quad has four corners, two triangles and its values on each corner', () => {
+  const g = new Geo().box(0, 0, 0, 2, 3, 4, 0xff8000);
+  assert.equal(g.vertices, 24);
+  assert.equal(g.index.length, 36);
+  assert.deepEqual([g.position.length, g.normal.length, g.uv.length, g.dim.length, g.color.length, g.meta.length], [72, 72, 48, 48, 72, 96]);
+  assert.deepEqual(g.color.slice(0, 3), [1, 128 / 255, 0]);
+});
+
+test('geometry is turned, moved, widened and joined', () => {
+  const g = new Geo().box(1, 0, -1, 1, 1, 2, 0xffffff).scale(2).lift(5).place(Math.PI / 2, 10, 0);
+  const xs = g.position.filter((v, i) => i % 3 === 0), ys = g.position.filter((v, i) => i % 3 === 1), zs = g.position.filter((v, i) => i % 3 === 2);
+  const span = list => [Math.min(...list), Math.max(...list)].map(v => Math.round(v * 1000) / 1000);
+  assert.deepEqual([span(xs), span(ys), span(zs)], [[8, 12], [5, 6], [-4, -2]]);
+  const two = new Geo().add(g).add(g);
+  assert.equal(two.vertices, g.vertices * 2);
+  assert.equal(Math.max(...two.index), two.vertices - 1);
+});
+
+test('an island without rooms is all greenery, of every kind', () => {
+  assert.equal(island(0).city, false);
+  // Some kinds are rare: a wide island shows them all.
+  const { plants } = buildIsland([], 80);
+  assert.deepEqual([...new Set(plants.map(p => p.kind))].sort(), [...PLANT_KINDS].sort());
+  assert.deepEqual(Object.keys(plantModels()).sort(), [...PLANT_KINDS].sort());
+});
+
+test('the ground is the same every time, and built in steps or at once', () => {
+  const { plots, radius } = town(12);
+  const steps = islandSteps(plots, radius);
+  let step = steps.next(), count = 0;
+  while (!step.done) { step = steps.next(); count++; }
+  assert.ok(count > 12, `${count} steps`);
+  assert.deepEqual(step.value, buildIsland(plots, radius));
+});
+
+test('greenery keeps to the land, clear of the plaza and of every plot', () => {
+  for (const n of [1, 12, 60]) {
+    const { plots, radius, plants } = island(n);
+    for (const p of plants) {
+      // The pavement of the plaza is 46 art units across the middle.
+      assert.ok(Math.hypot(p.x, p.z) >= 46, `a ${p.kind} on the plaza`);
+      assert.ok(Math.hypot(p.x, p.z) < coastAt(Math.atan2(p.z, p.x), radius) * TILE, `a ${p.kind} in the sea`);
+      for (const q of plots) assert.ok(Math.max(Math.abs(p.x - q.x * TILE), Math.abs(p.z - q.z * TILE)) > 46, `a ${p.kind} on ${q.name}`);
+    }
+  }
+});
+
+test('the island becomes a town at 16 rooms', () => {
+  assert.equal(island(CITY_ROOMS - 1).city, false);
+  assert.equal(island(CITY_ROOMS).city, true);
+});
+
+test('the mark stands as tall as its runs', () => {
+  const g = mark([[0, 0, 4]], 56, 36);
+  assert.ok(g.vertices > 0 && g.vertices % 24 === 0);
+});
+
+test('a town has one car for every second room, and a smaller island none', () => {
+  assert.equal(island(CITY_ROOMS - 1).cars.length, 0);
+  for (const n of [CITY_ROOMS, CITY_ROOMS + 1, 40]) {
+    const { plots, cars } = island(n);
+    assert.equal(cars.length, Math.ceil(n / 2));
+    cars.forEach((car, q) => assert.deepEqual([car.x, car.z], [plots[q * 2].x * TILE, plots[q * 2].z * TILE]));
+    assert.ok(cars.every(car => car.color >= 0 && car.color < CAR_COLORS.length));
+  }
+});
+
+test('a car goes round its block on the paving, heading the way it goes', () => {
+  const car = { x: 100, z: -40, offset: 71, color: 0 };
+  // Its body and wheels reach 5 units to either side: inside the paving, between 47 and 64.
+  const wide = Math.max(...carModel(0xffffff).position.filter((_, i) => i % 3 === 2).map(Math.abs));
+  for (let t = 0; t < 40; t += 0.1) {
+    const at = carAt(car, t), out = Math.max(Math.abs(at.x - car.x), Math.abs(at.z - car.z));
+    assert.ok(out - wide > 47 && out + wide < 64, `${out} at ${t}`);
+    const next = carAt(car, t + 0.001), dx = next.x - at.x, dz = next.z - at.z;
+    if (Math.hypot(dx, dz) < 1) assert.ok(dx * Math.cos(at.turn) - dz * Math.sin(at.turn) > 0, `forward at ${t}`);
+  }
+});

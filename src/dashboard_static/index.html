@@ -644,7 +644,7 @@ function renderRooms() {
       return `
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
         <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
-        <td data-label="Access"><span>${roomBadges(r)}</span></td>
+        <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
         <td data-label="Members" class="n">${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
         <td data-label="Admins" class="wide">${admins}</td>
         <td data-label="Messages" class="n wide">${num(r.messages)}</td>
@@ -659,6 +659,7 @@ function renderRooms() {
       await post('/rooms', { room, description: f.get('description'), public: f.get('public') === '1' });
       toast(`#${room} created`);
       state.newRoom = false;
+      ev.target.reset();
       await refreshOverview(true);
       location.hash = 'rooms/' + enc(room);
     } catch (e) { toast(e.message, false); }
@@ -701,7 +702,7 @@ function renderRoom() {
       ${manage ? roomAdminButtons(r) : ''}` })}
     ${st === 'admin' || st === 'member' ? '' : `<div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'} spread"><span>${standingText}</span>${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}</div>`}
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
-    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted, so the daemon treats it as a plaintext room.</div>' : ''}
+    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
     ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its members\' clients run it; from here you can change roles and leave.</div>' : ''}
     ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator has no seat or powers in it, and /broadcast does not reach it.</div>' : ''}
     <div class="room-cols">
@@ -720,10 +721,16 @@ function renderRoom() {
         <details class="card fold"${fold('banned')}><summary>Banned <span class="count">${r.banned.length}</span></summary>
           ${r.banned.length ? `<ul class="people">${r.banned.map(b => `<li><span><strong>${esc(b.agent)}</strong> <small>${b.publicKey ? 'with its key' : 'by name'}</small></span>${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</li>`).join('')}</ul>` : '<p class="muted">Nobody.</p>'}
           ${manage && groupOk ? `<form id="ban" class="fields"><label class="grow">Ban a name<input type="text" name="agent" list="bannable" required autocomplete="off"></label><datalist id="bannable">${agentOptions()}</datalist><button class="btn btn-danger" type="submit">Ban</button></form>` : ''}</details>
-        <details class="card fold"${fold('about')}><summary>About this room</summary><dl class="kv"><dt>Messages</dt><dd>${num(r.messages)} held</dd><dt>Writes</dt><dd>${r.signed ? 'Signed by each member' : 'Unsigned'}</dd><dt>Text</dt><dd>${r.encrypted ? 'Declared secure: encrypted only if its members encrypt' : 'Readable by the daemon'}</dd></dl><p class="muted">${standingText}</p></details>
+        <details class="card fold"${fold('about')}><summary>About this room</summary><dl class="kv"><dt>Messages</dt><dd>${num(r.messages)} held</dd><dt>Writes</dt><dd>${r.signed ? 'Signed by each member' : 'Unsigned'}</dd><dt>Text</dt><dd>${r.encrypted ? 'Declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'Readable by the daemon'}</dd></dl><p class="muted">${standingText}</p></details>
       </div>
     </div>`;
-  const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', ev => { ev.preventDefault(); roomOp(op, String(new FormData(f).get('agent')).trim()); }); };
+  // A sent form is empty again; a refused one gets its name back.
+  const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const typed = String(new FormData(f).get('agent'));
+    f.reset();
+    if (!(await roomOp(op, typed.trim())) && $(id)) $(id).elements.agent.value = typed;
+  }); };
   bind('invite', 'invite');
   bind('ban', 'ban');
   $('copy-join-prompt').addEventListener('click', () => copyPrompt(r.room));
@@ -777,7 +784,8 @@ async function roomOp(op, agent, extra, inRoom) {
     } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
     await refreshOverview(true);
     loadChat(false);
-  } catch (e) { toast(e.message, false); }
+    return true;
+  } catch (e) { toast(e.message, false); return false; }
 }
 
 // Deterministic avatars. The same algorithm as src/avatar.rs (see its docs): FNV-1a 32 over the
@@ -1502,9 +1510,7 @@ document.addEventListener('click', ev => {
 
 // Whether the user is typing into the page: a redraw would lose it.
 function typing() {
-  if (document.querySelector('details.menu[open]') || state.newRoom) return true;
-  // A field of a form holding text that was not sent yet.
-  if ([...app.querySelectorAll('form input[type="text"]')].some(i => i.value)) return true;
+  if (document.querySelector('details.menu[open]')) return true;
   const a = document.activeElement;
   return a && app.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName)
     && (a.type !== 'checkbox' || a.id === 'previews');
@@ -1540,14 +1546,26 @@ function focusKey(el) {
   const d = el.dataset || {};
   return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), el.getAttribute('aria-label'), d.act, d.name, d.agent, d.room, d.layout, d.key, el.closest('[data-card]')?.dataset.card, el.closest('[data-fold]')?.dataset.fold]);
 }
-// Draws the page again and gives the focus back to the control that had it.
+// The named fields of the page's forms that hold something not yet sent.
+function unsentFields() {
+  return [...app.querySelectorAll('form[id] [name]')]
+    .filter(f => f.tagName === 'SELECT' ? f.selectedIndex > 0 && !f.options[f.selectedIndex].defaultSelected : f.value !== f.defaultValue)
+    .map(f => [f.form.id, f.name, f.value]);
+}
+// Draws the page again, keeping what was typed and not sent, and giving the
+// focus back to the control that had it.
 function redraw() {
+  const unsent = unsentFields();
   const active = document.activeElement;
-  if (!active || active === app || !app.contains?.(active)) return render();
+  const held = active && active !== app && app.contains?.(active);
   const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, [tabindex]')];
-  const key = focusKey(active), nth = all().filter(el => focusKey(el) === key).indexOf(active);
+  const key = held && focusKey(active), nth = held ? all().filter(el => focusKey(el) === key).indexOf(active) : 0;
   render();
-  all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
+  for (const [form, name, value] of unsent) {
+    const field = $(form)?.elements[name];
+    if (field) field.value = value;
+  }
+  if (held) all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
 }
 
 async function refreshOverview(force) {

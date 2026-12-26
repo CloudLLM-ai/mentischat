@@ -162,3 +162,16 @@ test('the overview lists what needs the operator, escaped', () => {
   assert.match(list, /#hush<\/strong> is paused/);
   assert.doesNotMatch(list, /<i>/);
 });
+
+test('a refresh keeps what was typed and not sent, and still draws the page', () => {
+  const { app, context } = page();
+  const field = (value) => ({ tagName: 'INPUT', form: { id: 'invite' }, name: 'agent', value, defaultValue: '' });
+  let shown = field('Ve'), draws = 0;
+  app.querySelectorAll = selector => selector === 'form[id] [name]' ? [shown] : [];
+  app.elements = { get agent() { return shown; } };
+  context.render = () => { draws++; shown = field(''); };
+  context.redraw();
+  assert.equal(draws, 1);
+  assert.equal(shown.value, 'Ve');
+});
+

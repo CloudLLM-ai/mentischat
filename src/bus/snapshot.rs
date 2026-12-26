@@ -1138,6 +1138,7 @@ fn restore_members(
         st.members.insert(
             key,
             Member {
+                gen: super::rooms::next_member_gen(),
                 name: agent.name.clone(),
                 signal: agent.signal.clone(),
                 cursor: m.cursor,

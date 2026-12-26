@@ -268,3 +268,83 @@ async fn test_overlapping_stream_and_pull_lease_returns_keep_direct_only_order()
     assert_eq!(bodies(&plain(&bus).await), ["m1", "m2"]);
     assert!(plain(&bus).await.messages.is_empty());
 }
+
+/// Leaving a room and rejoining starts a fresh membership at the room's head:
+/// dropping an old stream that still held a lease from the prior membership
+/// must not rewind the new membership back to pre-join posts.
+#[tokio::test]
+async fn test_old_stream_drop_after_leave_and_rejoin_does_not_rewind_new_membership() {
+    let (_d, bus, _clock) = setup().await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    post(&bus, "p1").await;
+    let pushed = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(pushed.messages.len(), 1);
+    assert_eq!(pushed.messages[0].body, "p1");
+
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    post(&bus, "p2").await;
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+
+    // Dropping the old stream releases the stale lease for p1 from the prior
+    // membership; the fresh membership must not see p1 or p2.
+    drop(stream);
+    post(&bus, "p3").await;
+
+    let page = plain(&bus).await;
+    assert_eq!(
+        bodies(&page),
+        ["p3"],
+        "only posts after rejoin may be unread"
+    );
+    assert_eq!(page.skipped, 0);
+    assert!(plain(&bus).await.messages.is_empty());
+}
+
+/// Same guarantee for an HTTP pull lease that expires after the member left
+/// and rejoined the room.
+#[tokio::test]
+async fn test_old_pull_lease_expiry_after_leave_and_rejoin_does_not_rewind_new_membership() {
+    let (_d, bus, clock) = setup().await;
+    post(&bus, "p1").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    post(&bus, "p2").await;
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+
+    // Let the stale HTTP pull lease expire, then post p3.
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+    post(&bus, "p3").await;
+
+    let page = plain(&bus).await;
+    assert_eq!(
+        bodies(&page),
+        ["p3"],
+        "expired lease from prior membership must not expose pre-join posts"
+    );
+    assert_eq!(page.skipped, 0);
+    assert!(plain(&bus).await.messages.is_empty());
+}
+
+/// While an old stream from a prior membership is still open, a rejoined
+/// membership is not blocked from reading new posts, and dropping the old
+/// stream afterwards still does not rewind it.
+#[tokio::test]
+async fn test_live_old_stream_after_leave_and_rejoin_does_not_block_new_membership() {
+    let (_d, bus, _clock) = setup().await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    post(&bus, "p1").await;
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 1);
+
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    post(&bus, "p2").await;
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+    post(&bus, "p3").await;
+
+    let page = plain(&bus).await;
+    assert_eq!(bodies(&page), ["p3"]);
+    assert_eq!(page.skipped, 0);
+
+    drop(stream);
+    assert!(plain(&bus).await.messages.is_empty());
+}

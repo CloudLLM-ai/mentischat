@@ -44,9 +44,21 @@ use super::{
 };
 use crate::names::RoomName;
 
+/// Monotonic generator for [`Member::gen`], unique across every join in this
+/// process so a stale lease from an earlier membership can never touch a
+/// later one.
+static NEXT_MEMBER_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Mint a fresh membership generation id.
+pub(super) fn next_member_gen() -> u64 {
+    NEXT_MEMBER_GEN.fetch_add(1, Relaxed)
+}
+
 /// One agent's place in a room.
 #[derive(Debug)]
 pub(super) struct Member {
+    /// Unique generation of this membership (changes on leave + rejoin).
+    pub gen: u64,
     /// The agent's name as registered.
     pub name: Arc<str>,
     /// What a send to the room pokes.
@@ -215,6 +227,7 @@ impl RoomState {
     /// its backlog.
     pub(super) fn member_for(&self, agent: &Agent) -> Member {
         Member {
+            gen: next_member_gen(),
             name: agent.name.clone(),
             signal: agent.signal.clone(),
             cursor: self.head(),
@@ -358,18 +371,27 @@ pub(super) struct Waiting {
     pub unread: usize,
     /// Messages it lost to the room filling up.
     pub skipped: u64,
+    /// Generation of the membership these messages belong to.
+    pub member_gen: u64,
 }
 
 impl Room {
     /// What `me` has waiting in this room (up to `limit` messages); `None` when it is not a member.
     ///
-    /// With `blocked` (another owner, a stream versus an HTTP pull or a plain
-    /// read, still holds unacknowledged mail from this room) no message is
-    /// handed out, only the counts: reading past held mail would let a restart
-    /// skip it, or a lease expiry deliver the later mail twice.
-    pub(super) fn waiting(&self, me: &Agent, limit: usize, blocked: bool) -> Option<Waiting> {
+    /// With `is_blocked(member.gen)` true (another owner, a stream versus an
+    /// HTTP pull or a plain read, still holds unacknowledged mail from this
+    /// membership) no message is handed out, only the counts: reading past
+    /// held mail would let a restart skip it, or a lease expiry deliver the
+    /// later mail twice.
+    pub(super) fn waiting(
+        &self,
+        me: &Agent,
+        limit: usize,
+        is_blocked: impl FnOnce(u64) -> bool,
+    ) -> Option<Waiting> {
         let st = self.inner.lock();
         let member = st.members.get(Key::fold(&me.name).as_str())?;
+        let blocked = is_blocked(member.gen);
         let messages: Vec<_> = if blocked {
             Vec::new()
         } else {
@@ -383,6 +405,7 @@ impl Room {
             messages,
             unread,
             skipped,
+            member_gen: member.gen,
         })
     }
 
@@ -444,31 +467,43 @@ impl Room {
 }
 
 impl Room {
-    /// Advance the durable position only once a lease is settled.
-    pub(super) fn acknowledge(&self, me: &Agent, id: u64) {
+    /// Advance the durable position only once a lease from the same membership
+    /// (`member_gen`) is settled. Returns `true` when that membership is still
+    /// current.
+    pub(super) fn acknowledge(&self, me: &Agent, member_gen: u64, id: u64) -> bool {
         if let Some(member) = self
             .inner
             .lock()
             .members
             .get_mut(Key::fold(&me.name).as_str())
         {
-            member.acknowledged = member.acknowledged.max(id);
+            if member.gen == member_gen {
+                member.acknowledged = member.acknowledged.max(id);
+                return true;
+            }
         }
+        false
     }
 
-    /// Take back what a stream had leased from this room and not yet
-    /// acknowledged: `ids` ascending. The member's cursor goes back before
-    /// the first of them and they count as unread again, except those pushed
-    /// out of the room meanwhile, which are reported as skipped instead.
-    pub(super) fn rewind(&self, me: &Agent, ids: &[u64]) {
+    /// Take back what a stream or pull had leased from this room under
+    /// `member_gen` and not yet acknowledged: `ids` ascending. If `me` left
+    /// and rejoined since (`member.gen != member_gen`), the stale lease is
+    /// ignored so the new membership keeps its starting cursor and counts.
+    pub(super) fn rewind(&self, me: &Agent, member_gen: u64, ids: &[u64]) -> bool {
         let mut st = self.inner.lock();
         let Some(member) = st.members.get_mut(Key::fold(&me.name).as_str()) else {
-            return;
+            return false;
         };
-        let Some(&first) = ids.first() else { return };
+        if member.gen != member_gen {
+            return false;
+        }
+        let Some(&first) = ids.first() else {
+            return false;
+        };
         member.cursor = member.cursor.min(first.saturating_sub(1));
         member.settled = member.settled.saturating_sub(ids.len() as u64);
         me.signal.mark_room(&self.name);
+        true
     }
 }
 

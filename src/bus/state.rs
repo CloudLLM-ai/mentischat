@@ -172,6 +172,9 @@ pub(super) struct Leased {
     pub msg: Arc<Msg>,
     /// The room it came from; `None` for direct mail.
     pub room: Option<Arc<Room>>,
+    /// Membership generation in `room` when the message was leased (0 for
+    /// direct mail), so a stale lease cannot affect a later rejoin.
+    pub member_gen: u64,
     /// `None` for mail a stream pushed (owned by the stream, given back when
     /// it ends); `Some(ms)` for mail an HTTP pull leased, which goes back to
     /// unread once the bus clock reaches `ms` unless it is acknowledged first.
@@ -500,16 +503,20 @@ pub(super) enum Pulled {
     Batch(Batch),
 }
 
-/// Whether another owner holds unacknowledged mail from `room`, so a take of
-/// kind `how` must not go past it. A room's durable position is the highest
-/// acknowledged id: a later read (or a lease of another kind, whose settlement
-/// is independent) could otherwise save a position beyond mail still leased,
-/// which a restart would skip and an expiry would deliver twice. Mail leased
-/// by the same owner (a stream pushing more, in order) does not block.
-fn held_by_other(st: &AgentState, room: &Arc<Room>, how: Take) -> bool {
+/// Whether another owner holds unacknowledged mail from `room` under the same
+/// membership `member_gen`, so a take of kind `how` must not go past it. A
+/// room's durable position is the highest acknowledged id: a later read (or a
+/// lease of another kind, whose settlement is independent) could otherwise
+/// save a position beyond mail still leased, which a restart would skip and an
+/// expiry would deliver twice. Mail leased by the same owner (a stream pushing
+/// more, in order) or from an older membership after a leave/rejoin does not
+/// block.
+fn held_by_other(st: &AgentState, room: &Arc<Room>, member_gen: u64, how: Take) -> bool {
     st.leased
         .iter()
-        .filter(|l| l.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room)))
+        .filter(|l| {
+            l.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room)) && l.member_gen == member_gen
+        })
         .any(|l| match how {
             Take::Read(_) => true,
             Take::Lease => l.expires_ms.is_some(),
@@ -517,13 +524,20 @@ fn held_by_other(st: &AgentState, room: &Arc<Room>, how: Take) -> bool {
         })
 }
 
-/// Lease `chosen` (candidates in id order, tagged with the index of their
-/// room in `rooms`, or `None` for direct mail): the first `direct` unread
-/// direct messages move to the lease list, room messages are leased as they
-/// are.
+/// Where a room candidate in [`State::take_merged`] came from: the room's
+/// index in the slice being drained and the membership generation that read it.
+#[derive(Clone, Copy)]
+struct RoomOrigin {
+    idx: usize,
+    member_gen: u64,
+}
+
+/// Lease `chosen` (candidates in id order, tagged with their [`RoomOrigin`]
+/// in `rooms`, or `None` for direct mail): the first `direct` unread direct
+/// messages move to the lease list, room messages are leased as they are.
 fn lease_chosen(
     st: &mut AgentState,
-    chosen: &[(Arc<Msg>, Option<usize>)],
+    chosen: &[(Arc<Msg>, Option<RoomOrigin>)],
     rooms: &[Arc<Room>],
     direct: usize,
     expires_ms: Option<u64>,
@@ -534,15 +548,17 @@ fn lease_chosen(
         st.leased.push(Leased {
             msg,
             room: None,
+            member_gen: 0,
             expires_ms,
         });
     }
     for (msg, room) in chosen {
-        if let Some(i) = room {
+        if let Some(origin) = room {
             st.leased_bytes += msg.page_len();
             st.leased.push(Leased {
                 msg: msg.clone(),
-                room: Some(rooms[*i].clone()),
+                room: Some(rooms[origin.idx].clone()),
+                member_gen: origin.member_gen,
                 expires_ms,
             });
         }
@@ -1251,23 +1267,28 @@ impl State {
             .partition(|l| l.msg.id <= up_to && l.expires_ms.is_some() == pulled);
         st.leased_bytes = kept.iter().map(|l| l.msg.page_len()).sum();
         st.leased = kept;
-        // One acknowledgement per room, at the highest id acked in it: a
-        // stream ack settles many leases of the same room, and each room
-        // acknowledgement takes that room's lock (the storm's hot lock).
-        let mut per_room: Vec<(&Arc<Room>, u64)> = Vec::new();
+        // One acknowledgement per (room, membership generation), at the highest
+        // id acked in it: a stream ack settles many leases of the same room,
+        // and each room acknowledgement takes that room's lock (the storm's hot
+        // lock).
+        let mut per_room: Vec<(&Arc<Room>, u64, u64)> = Vec::new();
         for lease in &acked {
             if let Some(room) = &lease.room {
-                match per_room.iter_mut().find(|(r, _)| Arc::ptr_eq(r, room)) {
-                    Some((_, id)) => *id = (*id).max(lease.msg.id),
-                    None => per_room.push((room, lease.msg.id)),
+                match per_room
+                    .iter_mut()
+                    .find(|(r, gen, _)| Arc::ptr_eq(r, room) && *gen == lease.member_gen)
+                {
+                    Some((_, _, id)) => *id = (*id).max(lease.msg.id),
+                    None => per_room.push((room, lease.member_gen, lease.msg.id)),
                 }
             }
         }
-        for (room, id) in per_room {
-            room.acknowledge(agent, id);
-            // Reads of this room held back by these leases may go on.
-            agent.signal.mark_room(&room.name);
-            agent.signal.notify.notify_one();
+        for (room, member_gen, id) in per_room {
+            if room.acknowledge(agent, member_gen, id) {
+                // Reads of this room held back by these leases may go on.
+                agent.signal.mark_room(&room.name);
+                agent.signal.notify.notify_one();
+            }
         }
         let direct: Vec<Arc<Msg>> = acked
             .iter()
@@ -1349,8 +1370,8 @@ impl State {
             .iter()
             .enumerate()
             .filter_map(|(i, room)| {
-                let blocked = held_by_other(st, room, how);
-                room.waiting(agent, page.items, blocked).map(|w| (i, w))
+                room.waiting(agent, page.items, |gen| held_by_other(st, room, gen, how))
+                    .map(|w| (i, w))
             })
             .collect();
         if waiting.len() < rooms.len() {
@@ -1360,7 +1381,7 @@ impl State {
                     || !rooms.iter().any(|m| Arc::ptr_eq(m, r))
             });
         }
-        let mut candidates: Vec<(Arc<Msg>, Option<usize>)> = st
+        let mut candidates: Vec<(Arc<Msg>, Option<RoomOrigin>)> = st
             .unread
             .iter()
             .take(page.items)
@@ -1370,10 +1391,14 @@ impl State {
         // every member it goes to, so each reference count touched is a cache
         // line the other members' pulls are fighting for.
         for (i, w) in &mut waiting {
+            let origin = RoomOrigin {
+                idx: *i,
+                member_gen: w.member_gen,
+            };
             candidates.extend(
                 std::mem::take(&mut w.messages)
                     .into_iter()
-                    .map(|m| (m, Some(*i))),
+                    .map(|m| (m, Some(origin))),
             );
         }
         candidates.sort_unstable_by_key(|(m, _)| m.id);
@@ -1400,7 +1425,7 @@ impl State {
         for (i, w) in &waiting {
             let ids: Vec<u64> = chosen
                 .iter()
-                .filter(|(_, room)| *room == Some(*i))
+                .filter(|(_, room)| room.is_some_and(|origin| origin.idx == *i))
                 .map(|(m, _)| m.id)
                 .collect();
             let left = if ids.is_empty() && w.skipped == 0 {

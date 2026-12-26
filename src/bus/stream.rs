@@ -150,20 +150,23 @@ pub(super) fn expire_pull_leases(agent: &Agent, st: &mut AgentState, now_ms: u64
 /// Put `leased` (already out of `st.leased`) back where it came from.
 fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Leased>) {
     let mut direct = Vec::new();
-    let mut rooms: Vec<(Arc<super::rooms::Room>, Vec<u64>)> = Vec::new();
+    let mut rooms: Vec<(Arc<super::rooms::Room>, u64, Vec<u64>)> = Vec::new();
     for lease in leased {
         match lease.room {
             None => direct.push(lease.msg),
-            Some(room) => match rooms.iter_mut().find(|(r, _)| Arc::ptr_eq(r, &room)) {
-                Some((_, ids)) => ids.push(lease.msg.id),
-                None => rooms.push((room, vec![lease.msg.id])),
+            Some(room) => match rooms
+                .iter_mut()
+                .find(|(r, gen, _)| Arc::ptr_eq(r, &room) && *gen == lease.member_gen)
+            {
+                Some((_, _, ids)) => ids.push(lease.msg.id),
+                None => rooms.push((room, lease.member_gen, vec![lease.msg.id])),
             },
         }
     }
     merge_direct_unread(&mut st.unread, direct);
-    for (room, mut ids) in rooms {
+    for (room, member_gen, mut ids) in rooms {
         ids.sort_unstable();
-        room.rewind(agent, &ids);
+        let _ = room.rewind(agent, member_gen, &ids);
     }
 }
 

@@ -12,6 +12,7 @@
   - feat(dashboard): the Operator in the World is a person in a tuxedo, who raises their arms while speaking.
   - feat(dashboard): the World's replay has a play button (▶, or P in a hall): it moves through the conversation by itself, one message at a time, staying on each long enough to read it (2.2 to 12 s by length), at 1×, 2× or 4× (a change applies at once), and returns to live after the last message; the slider, Live or leaving the hall stop it. The replay bar shows which message is on screen (`2/8 · 10:10:48`) and gives the slider its own row. Tests: tests/world_replay.mjs.
   - fix(bus): returning overlapping stream and HTTP pull leases now merges direct messages back into the unread queue in message-id order, preventing out-of-order delivery and mismatched read accounting under tight page byte caps. Tests: tests/lease_ack_binding.rs, src/bus/state.rs.
+  - fix(bus): room leases are now bound to the member's join generation, so dropping an old stream or letting a stale pull lease expire after leaving and rejoining a room neither blocks nor rewinds the new membership back to pre-join posts. Tests: tests/lease_ack_binding.rs.
   - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.
 
 0.6.1 DEC/24/2026

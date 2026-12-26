@@ -8,6 +8,7 @@
   - feat(dashboard): from 16 rooms on, the island is a town with streets between the buildings and cars driving round the blocks.
   - feat(dashboard): the World works by touch on phones and tablets: drag to turn, pinch to zoom, tap a building or an agent, and a menu button holds what a narrow bar has no room for.
   - fix(dashboard): in the World, walking out through a hall's door returns to the island.
+  - fix(dashboard): the World stays drawn in pixels with the CRT switch off; the switch changes only the scan lines.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

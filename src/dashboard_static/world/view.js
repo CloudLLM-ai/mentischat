@@ -22,8 +22,6 @@ import { avatarFor } from './avatar.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
-/** Drawn pixels per CSS pixel while the CRT is on. */
-const RETRO_RATIO = 0.5;
 const MAX_LABELS = 40;
 const WALK_SPEED = 7;
 /** Every building has the plot of a room this full, so that growing moves no other. */
@@ -128,21 +126,17 @@ class WorldView {
     this.stats = { fps: 0, frameMs: 0, rooms: 0, agents: 0, sprites: 0 };
     this.blips = new Blips();
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
-    // The dashboard's CRT and Motion switches are data attributes of <html> (theme retro.js),
-    // stored under mentis-crt and mentis-motion; read the storage too if the page has none.
+    // The dashboard's Motion switch is a data attribute of <html> (theme retro.js), stored under
+    // mentis-motion; read the storage too if the page has none.
     const display = () => {
-      const { crt, motion: wanted } = document.documentElement.dataset;
-      const stored = key => { try { return localStorage.getItem(key); } catch { return null; } };
-      const crtOn = (crt ?? stored('mentis-crt') ?? 'on') !== 'off';
-      const motionOn = (wanted ?? stored('mentis-motion') ?? 'on') !== 'off';
+      const stored = () => { try { return localStorage.getItem('mentis-motion'); } catch { return null; } };
+      const motionOn = (document.documentElement.dataset.motion ?? stored() ?? 'on') !== 'off';
       this.reduced = this.orbit.instant = motion.matches || !motionOn;
-      this.retro = crtOn;
     };
     display();
-    const changed = () => { display(); this.resize(); };
-    motion.addEventListener('change', changed, { signal: this.stop.signal });
-    const switches = new MutationObserver(changed);
-    switches.observe(document.documentElement, { attributes: true, attributeFilter: ['data-crt', 'data-motion'] });
+    motion.addEventListener('change', display, { signal: this.stop.signal });
+    const switches = new MutationObserver(display);
+    switches.observe(document.documentElement, { attributes: true, attributeFilter: ['data-motion'] });
     this.stop.signal.addEventListener('abort', () => switches.disconnect());
   }
 
@@ -746,8 +740,7 @@ class WorldView {
     if (!this.scene) return;
     const { clientWidth: w, clientHeight: h } = this.dom.stage;
     if (!w || !h) return;
-    this.scene.resize(w, h, this.retro ? RETRO_RATIO : Math.min(devicePixelRatio || 1, 2), this.retro);
-    this.dom.canvas.classList.toggle('w3d-pixels', this.retro);
+    this.scene.resize(w, h);
     this.orbit.aspect = w / h;
     this.fitBar();
     if (this.mode === 'hall') this.frameHall();

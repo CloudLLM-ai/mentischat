@@ -362,8 +362,9 @@ blips (off by default) mark new messages. The list in the top bar, or **World
 look** on the Settings page, sets the look: Mentis (the default) or Mentis
 night. A **Day & Night** switch beside it, off unless turned on, shows Mentis
 from 07:00 to 19:00 and Mentis night otherwise by the browser's clock. The
-browser remembers both. The CRT and Motion switches apply, and so does the
-system's reduced-motion setting. The view reads the live event stream
+browser remembers both. The picture is in pixels on every display. The CRT
+switch adds or removes the scan lines, the Motion switch applies, and so does
+the system's reduced-motion setting. The view reads the live event stream
 (`/dashboard/api/events`) and falls back to polling the dashboard's other routes
 when the stream is unavailable; it needs WebGL 2, and the other pages remain the
 full dashboard. Its files are served behind the session from

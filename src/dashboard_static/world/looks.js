@@ -30,6 +30,14 @@ export const choiceOf = stored => (LOOK_CHOICES.some(([value]) => value === stor
 /** Whether the stored Day & Night switch is on; it is off unless stored so. */
 export const dayNightOf = stored => stored === 'on';
 
+/** The pixels a stage of `width` × `height` CSS pixels is drawn with. The World is pixel art: its
+ * picture has one pixel to two of the stage's, and the canvas one to one, which leaves the robots
+ * twice the picture's resolution. Neither the CRT switch nor the display's pixel ratio bears on it. */
+export function drawingFor(width, height) {
+  const whole = n => Math.max(1, Math.floor(n));
+  return { canvas: [whole(width), whole(height)], picture: [whole(width / 2), whole(height / 2)] };
+}
+
 /** The look to show at `hour` (0 to 23): the chosen one, or with Day & Night on Mentis from 07:00
  * to 19:00 and Mentis night otherwise. */
 export function lookAt(choice, dayNight, hour) {

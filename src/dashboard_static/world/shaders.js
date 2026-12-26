@@ -14,13 +14,13 @@ const COMMON = /* glsl */ `
   uniform float uTime;      // seconds since the view opened
   uniform vec2 uHover;      // building and agent under the pointer, -1 none
   uniform float uFocus;     // building chosen with the keyboard, -1 none
-  uniform float uRetro;     // 1 while the CRT is on
+  uniform float uSnap;      // 1 while the picture is drawn, 0 for picking
   uniform float uReduced;   // 1 with reduced motion: nothing moves on its own
   uniform vec2 uScreen;     // drawn pixels
 
   // Whole-pixel corners, as on hardware without subpixel precision.
   vec4 snap(vec4 clip) {
-    if (uRetro < 0.5 || clip.w <= 0.0) return clip;
+    if (uSnap < 0.5 || clip.w <= 0.0) return clip;
     vec2 half_ = uScreen * 0.5;
     return vec4(floor(clip.xy / clip.w * half_ + 0.5) / half_ * clip.w, clip.zw);
   }
@@ -212,7 +212,6 @@ export const SPRITE_VERTEX = /* glsl */ `
   ${COMMON}
   ${ROBOT_SHAPE}
   uniform float uYaw;         // the camera's
-  uniform float uFineRatio;   // screen pixels to each of the world's
   uniform vec2 uFine;         // pixels of the screen it is drawn on
   in vec4 aPlace;   // x, y, z, index
   in vec4 aLook;    // kind + 16 * face pattern, flags, phase, heading
@@ -460,7 +459,6 @@ export const POST_FRAGMENT = /* glsl */ `
   uniform vec2 uTexel;
   uniform float uGlow, uStars;
   uniform float uDeep;      // art units from the near plane to the far one
-  uniform float uRetro;
   uniform vec3 uSkyA, uSkyB;
   in vec2 vUv;
   layout(location = 0) out highp vec4 outColor;
@@ -497,8 +495,8 @@ export const POST_FRAGMENT = /* glsl */ `
       spill += s.rgb * s.a * (1.0 - float(i) / 22.0);
     }
     c += floor(spill * uGlow * 0.17 * 18.0 + bayer(px)) / 18.0 * (1.0 - t.a * 0.8);
-    // With the CRT on, dithered 15-bit colour.
-    if (uRetro > 0.5) c = floor(c * 31.0 + bayer(px)) / 31.0;
+    // Dithered 15-bit colour.
+    c = floor(c * 31.0 + bayer(px)) / 31.0;
     outColor = vec4(c, 1.0);
   }
 `;

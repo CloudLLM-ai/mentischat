@@ -399,7 +399,7 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
         Some(state) => Some(state.to_rec()?),
         None => None,
     };
-    (!st.retired).then(|| rec_of(room, &st, signed))
+    (!st.retired).then(|| rec_of(room, st, signed))
 }
 
 /// The whole live room as a record, journal overflow or not: what is set
@@ -408,11 +408,22 @@ pub(super) fn room_rec(room: &Room) -> Option<RoomRec> {
 pub(super) fn room_rec_unchecked(room: &Room) -> RoomRec {
     let st = room.inner.lock();
     let signed = st.signed.as_ref().map(|s| s.to_rec_unchecked());
-    rec_of(room, &st, signed)
+    rec_of(room, st, signed)
 }
 
-fn rec_of(room: &Room, st: &RoomState, signed: Option<SignedRec>) -> RoomRec {
-    RoomRec {
+fn rec_of(
+    room: &Room,
+    st: parking_lot::MutexGuard<'_, RoomState>,
+    signed: Option<SignedRec>,
+) -> RoomRec {
+    // Pin immutable text and sample mutable fields alongside the cursors.
+    // A concurrent trim after unlock cannot change this snapshot.
+    let messages: Vec<_> = st
+        .log
+        .iter()
+        .map(|m| (m.clone(), pending_retry(m), m.read_at_ms().unwrap_or(0)))
+        .collect();
+    let mut rec = RoomRec {
         signed,
         name: room.name.to_string(),
         private: room.private,
@@ -427,19 +438,41 @@ fn rec_of(room: &Room, st: &RoomState, signed: Option<SignedRec>) -> RoomRec {
             })
             .collect(),
         invited: st.invited.iter().cloned().collect(),
-        messages: st.log.iter().map(msg_rec).collect(),
-    }
+        messages: Vec::new(),
+    };
+    drop(st);
+    rec.messages = messages
+        .into_iter()
+        .map(|(m, retry, read_ms)| copy_msg(&m, retry, read_ms))
+        .collect();
+    rec
+}
+
+fn pending_retry(m: &Msg) -> Option<Arc<super::retry::Record>> {
+    m.retry.upgrade().filter(|r| r.committed.get().is_none())
 }
 
 fn msg_rec(m: &Arc<Msg>) -> MsgRec {
+    copy_msg(m, pending_retry(m), m.read_at_ms().unwrap_or(0))
+}
+
+fn copy_msg(m: &Msg, retry: Option<Arc<super::retry::Record>>, read_ms: u64) -> MsgRec {
+    #[cfg(test)]
+    if let Some(room) = tests::DRAIN_ON_COPY.take() {
+        room.inner
+            .try_lock()
+            .expect("room held during body copy")
+            .log
+            .clear();
+    }
     MsgRec {
-        retry: m.retry.upgrade().filter(|r| r.committed.get().is_none()),
+        retry,
         id: m.id,
         from: m.from.to_string(),
         to: m.to.to_string(),
         body: m.body.to_string(),
         created_ms: m.created_ms,
-        read_ms: m.read_at_ms().unwrap_or(0),
+        read_ms,
     }
 }
 
@@ -1282,6 +1315,37 @@ mod tests {
     use crate::bus::{Bus, SignedRequest};
     use crate::names::{AgentName, RoomName};
     use crate::signed::{register_key_payload, Keypair, SignedOp};
+
+    thread_local! {
+        pub(super) static DRAIN_ON_COPY: std::cell::Cell<Option<Arc<Room>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[tokio::test]
+    async fn room_copy_releases_lock_and_keeps_captured_messages() {
+        for checked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = Bus::new(dir.path()).unwrap();
+            let who = AgentName::parse("alice").unwrap();
+            let name = RoomName::parse("den").unwrap();
+            bus.register(&who).await.unwrap();
+            bus.create_room(&who, &name, false, None).await.unwrap();
+            let room = bus.open().unwrap().rooms.get("den").unwrap();
+            for body in ["first", "second"] {
+                bus.send_room(&who, &name, body.into()).await.unwrap();
+            }
+            let ids: Vec<_> = room.inner.lock().log.iter().map(|m| m.id).collect();
+            DRAIN_ON_COPY.set(Some(room.clone()));
+            let rec = if checked {
+                room_rec(&room).unwrap()
+            } else {
+                room_rec_unchecked(&room)
+            };
+            assert!(room.inner.lock().log.is_empty());
+            assert_eq!(rec.messages.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+            assert_eq!(rec.messages[0].body, "first");
+            assert_eq!(rec.messages[1].body, "second");
+        }
+    }
 
     /// A bus over `dir` (with a store when `stored`) holding the signed room
     /// `den` founded by alice.

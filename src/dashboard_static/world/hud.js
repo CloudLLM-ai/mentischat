@@ -83,8 +83,10 @@ export function buildHud(root, handlers) {
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
     el('label', { class: 'w3d-scrub-label', for: 'w3d-scrub-range', text: 'Replay' }),
+    d.scrubPlay = button('▶', 'Play the conversation (P)', () => handlers.play(), { class: 'w3d-btn w3d-scrub-play', 'aria-pressed': 'false' }),
     d.scrubRange = el('input', { id: 'w3d-scrub-range', type: 'range', min: '0', max: '0', value: '0', step: '1', 'aria-label': 'Replay the conversation: drag to a message' }),
     d.scrubWhen = el('span', { class: 'w3d-scrub-when' }),
+    d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed' }),
     d.scrubLive = button('Live', 'Back to live', () => handlers.scrub(null)));
   d.scrubRange.addEventListener('input', () => handlers.scrub(Number(d.scrubRange.value)));
 
@@ -120,6 +122,7 @@ export function buildHud(root, handlers) {
         ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
+        ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('dl', { class: 'w3d-help-touch' },

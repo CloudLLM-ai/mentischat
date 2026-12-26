@@ -15,7 +15,7 @@ import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook 
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
-import { BubbleQueue, LINE_PX, maxBubbleLines, armUp } from './bubbles.js';
+import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, nextReplaySpeed } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -123,6 +123,8 @@ class WorldView {
     this.followed = null;
     this.dIndex = -1;
     this.scrubAt = null;
+    this.replayTimer = null;   // the play button's timer while the replay plays by itself
+    this.replaySpeed = 1;
     this.time = 0;
     this.frames = [];
     this.stats = { fps: 0, frameMs: 0, rooms: 0, agents: 0, sprites: 0 };
@@ -156,6 +158,8 @@ class WorldView {
       send: text => this.send(text),
       look: (choice, dayNight) => this.setLook(choice, dayNight),
       scrub: at => this.scrub(at),
+      play: () => this.togglePlay(),
+      speed: () => this.cycleSpeed(),
     });
     if (!hasWebGL2()) {
       this.status('This browser has no WebGL 2, which the World needs. The Rooms page shows everything.', true);
@@ -192,6 +196,7 @@ class WorldView {
   }
 
   dispose() {
+    this.stopPlay();
     this.stop.abort();
     cancelAnimationFrame(this.request);
     this.feed?.stop();
@@ -486,6 +491,7 @@ class WorldView {
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
+    this.stopPlay();
     this.scrubAt = null;
     this.dIndex = -1;
     this.hallHalf = hallSize(this.seated(room).length).half;
@@ -568,6 +574,7 @@ class WorldView {
     const key = this.hall;
     this.mode = 'island';
     this.hall = null;
+    this.stopPlay();
     this.closeCard();
     this.spots.clear();
     this.closeDialog();
@@ -1258,6 +1265,9 @@ class WorldView {
       case 'm':
         this.toggleSound();
         return;
+      case 'p':
+        if (this.mode === 'hall') { e.preventDefault(); this.togglePlay(); }
+        return;
       case '+': case '=':
         this.orbit.zoomBy(0.85);
         return;
@@ -1366,19 +1376,26 @@ class WorldView {
 
   // ── Replay ───────────────────────────────────────────────────────────────
 
-  scrub(at) {
+  /** Show the conversation as it stood at message `at` (null: live). A call from the slider or
+   * the Live button (`playing` false) stops the play button's replay. */
+  scrub(at, playing = false) {
+    if (!playing) this.stopPlay();
     const log = this.log();
     const d = this.dom;
     if (at === null || !log.length) {
       this.scrubAt = null;
       d.scrubRange.value = String(Math.max(0, log.length - 1));
       d.scrubWhen.textContent = 'live';
+      d.scrubWhen.title = '';
       this.bubbles.clear();
       return;
     }
     this.scrubAt = Math.max(0, Math.min(log.length - 1, at));
     const m = log[this.scrubAt];
-    d.scrubWhen.textContent = clock(m.ts ?? '');
+    // "2/8 · 10:10:48": which message, and its time of day; the full date is in the tooltip.
+    const when = clock(m.ts ?? '');
+    d.scrubWhen.textContent = `${this.scrubAt + 1}/${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
+    d.scrubWhen.title = when;
     // Show the last few messages up to that point as they stood, typed out.
     this.bubbles.clear();
     const t = performance.now();
@@ -1386,7 +1403,76 @@ class WorldView {
       const x = log[i];
       this.bubbles.push({ from: x.from, body: x.body ?? null, verified: x.verified, id: x.id, operator: lower(x.from) === lower(this.world.operator) }, t - (this.scrubAt - i) * 1200);
     }
+    d.scrubRange.value = String(this.scrubAt);
     if (!d.dialog.hidden) { this.dIndex = this.scrubAt; this.drawDialog(); }
+  }
+
+  /** The play button: replay the conversation by itself, one message at a time, staying on each
+   * long enough to read it (`replayPause`), from the message shown (or the first, when live or at
+   * the end) to the last, then back to live. Pressed again, it pauses where it is. */
+  togglePlay() {
+    if (this.replayTimer !== null) {
+      this.stopPlay();
+      this.announce('Replay paused.');
+      return;
+    }
+    if (this.mode !== 'hall') return;
+    const start = replayStart(this.scrubAt, this.log().length);
+    if (start === null) { this.announce('Nothing to replay yet.'); return; }
+    this.scrub(start, true);
+    this.setPlayButton(true);
+    this.announce(`Replaying from message ${start + 1}. P pauses.`);
+    this.scheduleReplay();
+  }
+
+  /** Wait on the message shown for its reading time at the current speed (or `delay` ms, when a
+   * speed change has already used part of it), then move to the next one. */
+  scheduleReplay(delay = null) {
+    const m = this.log()[this.scrubAt];
+    const wait = delay ?? replayPause(m?.body, this.replaySpeed);
+    this.replayDue = performance.now() + wait;
+    this.replayTimer = setTimeout(() => {
+      this.replayTimer = null;
+      if (this.mode !== 'hall' || this.scrubAt === null) { this.stopPlay(); return; }
+      const next = replayNext(this.scrubAt, this.log().length);
+      if (next === null) {
+        this.scrub(null);
+        this.announce('Replay finished: live again.');
+        return;
+      }
+      this.scrub(next, true);
+      this.scheduleReplay();
+    }, wait);
+  }
+
+  stopPlay() {
+    if (this.replayTimer !== null) clearTimeout(this.replayTimer);
+    this.replayTimer = null;
+    this.setPlayButton(false);
+  }
+
+  setPlayButton(playing) {
+    const b = this.dom?.scrubPlay;
+    if (!b) return;
+    b.textContent = playing ? '❚❚' : '▶';
+    b.title = playing ? 'Pause the replay (P)' : 'Play the conversation (P)';
+    b.setAttribute('aria-label', b.title);
+    b.setAttribute('aria-pressed', String(playing));
+  }
+
+  /** The speed button: 1×, 2×, 4×. A replay that is playing changes pace at once: what is left of
+   * the message on screen is scaled to the new speed. */
+  cycleSpeed() {
+    const was = this.replaySpeed;
+    this.replaySpeed = nextReplaySpeed(was);
+    if (this.replayTimer !== null) {
+      const left = Math.max(0, this.replayDue - performance.now());
+      clearTimeout(this.replayTimer);
+      this.replayTimer = null;
+      this.scheduleReplay(left * was / this.replaySpeed);
+    }
+    this.dom.scrubSpeed.textContent = `${this.replaySpeed}×`;
+    this.announce(`Replay speed ${this.replaySpeed}×.`);
   }
 
   updateScrub() {

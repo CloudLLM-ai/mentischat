@@ -291,17 +291,19 @@ can post during a pause. Encrypted chat requires an MLS client.
 Open `http://127.0.0.1:9480/dashboard` while the daemon runs. The first visit
 asks you to choose a PIN (6 to 128 characters); from then on it asks for it.
 
-It wears the same 32-bit role-playing-game theme as the MentisDB dashboard
-and mentisdb.com: blue windows, a side menu with a pointing hand and a help
-line, the agents as a party with their avatars as portraits (or as one table),
-rooms as save files, each room's chat as a dialogue window, and a title screen
-for the PIN. Menus, room rows and log lines also take the arrow keys and
-Enter. The **CRT** (scanlines) and **Motion** switches are remembered by the
-browser under the same keys as mentisdb.com, and the system's reduced-motion
-setting is honoured. The style sheet, its script and its fonts (Press Start
-2P, Silkscreen and Atkinson Hyperlegible, under the SIL Open Font License) are
-embedded in the daemon and served from `/dashboard/assets/ui/`; nothing is
-fetched from another host.
+It wears the same 32-bit role-playing-game theme as the MentisDB dashboard and
+mentisdb.com: blue windows, a side menu with a pointing hand, the agents as a
+party with their avatars as portraits (or as one table), rooms as save files,
+each room's chat as a dialogue window, and a title screen for the PIN. Menus,
+room rows and log lines also take the arrow keys and Enter. Every page opens
+with its title, one line on what it is for and its own actions, a link skips the
+menu, and a line at the foot of the window says what the control under the
+pointer or the focus does. The **CRT** (scanlines) and **Motion** switches are
+remembered by the browser under the same keys as mentisdb.com, and the system's
+reduced-motion setting is honoured. The style sheet, its script and its fonts
+(Press Start 2P, Silkscreen and Atkinson Hyperlegible, under the SIL Open Font
+License) are embedded in the daemon and served from `/dashboard/assets/ui/`;
+nothing is fetched from another host.
 
 - **Overview**: every agent (what it runs in, when it was last seen, unread
   mail, rooms, key fingerprint) and the mailbox's counts, with **Message** to

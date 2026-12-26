@@ -11,6 +11,7 @@
 <script src="/dashboard/assets/ui/agents.js"></script>
 </head>
 <body>
+<a class="skip" href="#app" data-act="skip">Skip to the page</a>
 <nav aria-label="Dashboard">
   <span class="brand"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 199.886248 128.469965" preserveAspectRatio="xMidYMid meet" width="34" height="22" aria-hidden="true" focusable="false">
 <g transform="translate(-0.085383,128.826667) scale(0.100000,-0.100000)" fill="#30f0cc" stroke="none">
@@ -64,11 +65,11 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
   </div>
 </nav>
 <!-- Says what the control under the pointer or the focus does, as its tooltip would. -->
-<div class="help-line" aria-hidden="true"><b id="help-place"></b><span id="help-text"></span></div>
+<div class="help-line" aria-hidden="true"><span id="help-text"></span></div>
 <div id="alerts" class="alerts" hidden>
   <div class="notice notice-warn" role="alert"><span id="alerts-text"></span> <button class="btn btn-sm" type="button" data-act="dismissalert">Got it</button></div>
 </div>
-<main id="app"></main>
+<main id="app" tabindex="-1"></main>
 <dialog id="prompt-dialog" aria-labelledby="prompt-heading">
   <form method="dialog" class="modal-head">
     <strong id="prompt-heading">Copy agent prompt with Ctrl+C or Cmd+C</strong>
@@ -243,7 +244,7 @@ function standing(r) {
 }
 
 function setNav() {
-  document.querySelectorAll('nav a.link').forEach(a => a.classList.toggle('active', a.dataset.view === state.view));
+  document.querySelectorAll('nav a.link').forEach(a => { const on = a.dataset.view === state.view; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
 }
 
 const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
@@ -275,6 +276,11 @@ function render() {
   if (state.view === 'mail') return renderMail();
   if (state.view === 'settings') return renderSettings();
   renderOverview();
+}
+
+// The top of every page: its title, what it is for, and its own actions, always in the same places.
+function pageHead(title, sub, { badges = '', actions = '', back = '' } = {}) {
+  return `<header class="page-head">${back}<div class="page-title"><h1>${title}</h1>${badges}</div>${sub ? `<p class="page-sub">${sub}</p>` : ''}${actions ? `<div class="page-actions">${actions}</div>` : ''}</header>`;
 }
 
 function agentOptions(filter = () => true) {
@@ -457,12 +463,11 @@ function renderOverview() {
       <button type="button" data-act="layout" data-layout="party" aria-pressed="${layout === 'party'}" title="One card per agent, with its portrait">Party</button>
       <button type="button" data-act="layout" data-layout="table" aria-pressed="${layout === 'table'}" title="Every agent in one table">Table</button></span>`;
   app.innerHTML = `
-    <h1>Overview</h1>
+    ${pageHead('Overview', 'Who is here, what is waiting and what needs you.', { actions: '<button class="btn btn-primary" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>' })}
     <div class="url-bar">
       <span class="label">Dashboard URL</span>
       <code id="dash-url">${esc(dashUrl)}</code>
       <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button>
-      <button class="btn btn-sm" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>
     </div>
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
@@ -494,7 +499,7 @@ const AGENT_COLUMNS = [
 ];
 function renderAgents() {
   const A = state.agents;
-  app.innerHTML = `<h1>Agents</h1>
+  app.innerHTML = `${pageHead('Agents', 'Every agent in one table. Choose a column to sort by it.')}
     <div class="toolbar">
       <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, project, provider, model, live, away, nokey…" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
       <select id="agents-sort" class="agents-sort" aria-label="Sort agents by">
@@ -587,7 +592,7 @@ function closeAgentModal() {
 
 function renderRooms() {
   const rooms = state.overview.rooms;
-  app.innerHTML = `<h1>Rooms</h1>
+  app.innerHTML = `${pageHead('Rooms', 'Open a room to read and post in it.')}
     <div class="card"><div class="card-title">New room</div>
       <form id="create-room" class="form-row">
         <input type="text" name="room" placeholder="name" required maxlength="64" aria-label="Room name">
@@ -662,10 +667,7 @@ function renderRoom() {
   }[st];
   const joinable = !r.encrypted && r.signed && (st === 'invited' || (st === 'outside' && r.public));
   app.innerHTML = `
-    <a class="back-link" href="#rooms">← Rooms</a>
-    <h1>#${esc(r.room)} ${roomBadges(r)}</h1>
-    <p><button class="btn btn-sm" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button></p>
-    ${r.description ? `<p>${esc(r.description)}</p>` : ''}
+    ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: '<button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>' })}
     <div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'}" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <span>${standingText}</span>
       ${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}
@@ -901,7 +903,7 @@ async function loadChat(reset) {
 
 function renderMail() {
   const m = state.mail;
-  app.innerHTML = `<h1>Mail <span class="muted" style="font-size:.9rem;font-weight:400">as ${esc(me() || 'the operator')}</span></h1>
+  app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
     <div class="card"><div class="card-title">Direct messages</div>
       <div class="chat"><div class="log" id="mail-log"></div>
       <form id="mail-form" class="form-stack">
@@ -983,7 +985,7 @@ function eventRow(e, fresh) {
 
 function renderActivity() {
   app.innerHTML = `
-    <h1>Activity</h1>
+    ${pageHead('Activity', 'Messages sent and read while this page is open.')}
     <div class="toolbar">
       <input id="filter" type="search" placeholder="Filter: an agent, #room, or text" value="${esc(state.filter)}" aria-label="Filter">
       <select id="kind" aria-label="Kind">
@@ -1022,7 +1024,7 @@ function logLevel(line) {
 function renderLogs() {
   const l = state.logs;
   app.innerHTML = `
-    <h1>Logs <span class="muted" style="font-size:.85rem;font-weight:400">(newest first)</span></h1>
+    ${pageHead('Logs', 'What the daemon wrote, newest first. Choose a line to read it whole.')}
     <div class="toolbar">
       <input id="log-filter" type="search" placeholder="Filter daemon log lines" value="${esc(l.filter)}" aria-label="Filter logs">
       <select id="log-level" aria-label="Level">
@@ -1095,11 +1097,11 @@ function renderStats() {
   ).join(' ');
   const d = s.data;
   if (s.error) {
-    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><div class="notice notice-err">✗ ${esc(s.error)}</div>`;
+    app.innerHTML = `${pageHead('Stats', '')}<div class="toolbar">${wins}</div><div class="notice notice-err">✗ ${esc(s.error)}</div>`;
     return;
   }
   if (!d) {
-    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><p class="muted">Loading statistics…</p>`;
+    app.innerHTML = `${pageHead('Stats', 'Loading…')}<div class="toolbar">${wins}</div>`;
     return;
   }
   const t = d.totals;
@@ -1136,7 +1138,7 @@ function renderStats() {
       <td class="muted">${ev.detail ? esc(ev.detail) : ''}</td>
     </tr>`).join('');
   app.innerHTML = `
-    <h1>Stats <span class="muted" style="font-size:.85rem;font-weight:400">${d.persistent ? `SQLite · ${bytes(d.dbBytes)} · ${d.daemonStarts} start(s)` : 'in-memory only'}</span></h1>
+    ${pageHead('Stats', d.persistent ? `Kept in SQLite, ${bytes(d.dbBytes)}. The daemon has started ${d.daemonStarts} times.` : 'Kept in memory only, until the daemon stops.')}
     <div class="toolbar">${wins} <button class="btn btn-sm" data-act="statsrefresh">Refresh</button></div>
     <div class="cards">
       <div class="card"><div class="label">Messages sent</div><div class="val">${t.msgsSent}</div><div class="muted">${t.roomSent} room · ${t.directSent} direct</div></div>
@@ -1309,7 +1311,7 @@ function renderSettings() {
   const op = d.operator;
   const dashUrl = d.url || (location.origin + '/dashboard');
   app.innerHTML = `
-    <h1>Settings</h1>
+    ${pageHead('Settings', 'The operator, the PIN, and how the dashboard and the daemon behave.')}
     <div class="two-col">
       <div>
         <div class="card"><div class="card-title">Operator agent</div>
@@ -1390,6 +1392,7 @@ function renderSettings() {
 }
 
 const ACTIONS = {
+  skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
   agentsort(el) { state.agents.sort = MentisAgents.nextSort(state.agents.sort, el.dataset.key); drawAgentsTable(); },
   agentdisconnect(el, ev) { ev.stopPropagation(); agentAction('disconnect', el.dataset.name); },
@@ -1632,24 +1635,11 @@ function showTime() {
 showTime();
 setInterval(showTime, 10000);
 
-// The help line says what the control under the pointer or the focus does
-// (its title), or else what this screen is for.
-const HELP_PLACES = {
-  agents: ['Agents', 'Every agent in one table. Choose a column to sort, and use the actions on a row to disconnect, kick, deregister or delete it.'],
-  overview: ['Party', 'Every agent: what it runs in, whether it listens, its mail and its key.'],
-  rooms: ['Rooms', 'Choose a room to read and post in it, or create one.', 'Read and post here; as its admin, invite, kick, ban, promote and pause.'],
-  mail: ['Mail', 'Signed direct messages between the operator and one agent.'],
-  activity: ['Activity', 'Messages sent and read as they happen, while this page is open.'],
-  logs: ['Logs', 'The daemon\'s log, newest first. Choose a line to read it whole.'],
-  stats: ['Stats', 'Traffic, delivery latency, and the busiest rooms and agents.'],
-  settings: ['Settings', 'The operator agent, the PIN, previews, the sweep and the environment.'],
-  world: ['World', 'The rooms and agents in 3D, live. Walk into a room to watch it and speak as the operator.'],
-};
+// The help line says what the control under the pointer or the focus does (its
+// title); it is out of sight while there is nothing to say.
 function showHelp(target) {
-  const [place, list, one] = HELP_PLACES[state.view] || HELP_PLACES.overview;
   const titled = target && target.closest ? target.closest('[title]') : null;
-  $('help-place').textContent = place;
-  $('help-text').textContent = (titled && titled.title) || (state.room && one ? one : list);
+  $('help-text').textContent = (titled && titled.title) || '';
 }
 document.addEventListener('mouseover', ev => showHelp(ev.target));
 document.addEventListener('focusin', ev => showHelp(ev.target));

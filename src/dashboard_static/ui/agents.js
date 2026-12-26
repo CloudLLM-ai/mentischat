@@ -21,6 +21,19 @@
     return p.listening ? 'live' : 'away';
   }
 
+  // How long a name counts as in use by two sessions after its takeover count last rose.
+  const SHARED_FOR_MS = 10 * 60 * 1000;
+  // The daemon only counts takeovers up, so only a rise seen here says two sessions are at it
+  // now. `before` is what the last call returned: each name's count and the time until which it
+  // counts. The first count seen for a name, and a fallen one (a new daemon), start over.
+  function noteTakeovers(before, agents, now) {
+    return new Map(agents.map(a => {
+      const count = (a.presence && a.presence.takeovers) || 0, last = before.get(a.name);
+      const until = !last || count < last.count ? 0 : count > last.count ? now + SHARED_FOR_MS : last.until;
+      return [a.name, { count, until }];
+    }));
+  }
+
   // How each sortable column reads an agent: a number or a lower-cased string,
   // or null when the agent has none (those sort last in either direction).
   const COLUMNS = {
@@ -156,5 +169,5 @@
     return r.action === 'kick-all' && Array.isArray(r.skipped) && r.skipped.length > 0;
   }
 
-  return { COLUMNS, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult };
+  return { COLUMNS, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, noteTakeovers };
 });

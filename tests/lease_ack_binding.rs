@@ -213,3 +213,58 @@ async fn test_late_ack_after_expiry_does_not_settle_the_reissued_page() {
         .unwrap();
     assert_eq!(fresh.acked, 1);
 }
+
+/// Returning overlapping stream and HTTP pull leases must keep the direct
+/// unread queue sorted by message id: a default `check_inbox` (16 KiB byte
+/// cap) with a hot room must deliver `m1`, then `m2`, then the room post,
+/// each exactly once and in order.
+#[tokio::test]
+async fn test_overlapping_stream_and_pull_lease_returns_preserve_order_and_accounting() {
+    let (_d, bus, clock) = setup().await;
+    let m1 = "a".repeat(10 * 1024);
+    let m2 = "b".repeat(10 * 1024);
+    bus.send(&name("a"), &name("b"), m1.clone()).await.unwrap();
+    let stream = bus.open_stream(&name("b")).unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 1);
+
+    bus.send(&name("a"), &name("b"), m2.clone()).await.unwrap();
+    let leased = lease_one(&bus).await;
+    assert_eq!(bodies(&leased), [m2.as_str()]);
+
+    // Stream drops first (returns m1), then HTTP pull lease expires (returns m2).
+    drop(stream);
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+    // Trigger a hot room so default `check_inbox` takes `take_merged` under the
+    // 16 KiB return-byte cap, which can hold only one 10 KiB direct message.
+    post(&bus, "room-post").await;
+
+    let first = plain(&bus).await;
+    assert_eq!(bodies(&first), [m1.as_str()], "m1 must be delivered first");
+    let second = plain(&bus).await;
+    assert_eq!(
+        bodies(&second),
+        [m2.as_str(), "room-post"],
+        "m2 and the room post must follow in order without loss or duplication"
+    );
+    assert!(plain(&bus).await.messages.is_empty());
+}
+
+/// Without any hot room, returning overlapping stream and HTTP pull leases
+/// must still deliver direct mail oldest-first.
+#[tokio::test]
+async fn test_overlapping_stream_and_pull_lease_returns_keep_direct_only_order() {
+    let (_d, bus, clock) = bus_with_clock("ack_direct_order", Retention::default());
+    register(&bus, &["a", "b"]).await;
+    bus.send(&name("a"), &name("b"), "m1".into()).await.unwrap();
+    let stream = bus.open_stream(&name("b")).unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 1);
+
+    bus.send(&name("a"), &name("b"), "m2".into()).await.unwrap();
+    assert_eq!(bodies(&lease_one(&bus).await), ["m2"]);
+
+    drop(stream);
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+
+    assert_eq!(bodies(&plain(&bus).await), ["m1", "m2"]);
+    assert!(plain(&bus).await.messages.is_empty());
+}

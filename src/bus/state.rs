@@ -1693,3 +1693,79 @@ impl State {
         counts
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::names::AgentName;
+
+    /// After overlapping stream and HTTP pull lease returns, `take_merged`
+    /// with a tight byte cap (`items = 2, bytes = 1`) must return `m1`, mark
+    /// `m1` alone read, and leave `m2` unread.
+    #[tokio::test]
+    async fn test_take_merged_with_tiny_byte_cap_after_overlapping_lease_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Arc::new(AtomicU64::new(1_000));
+        let tick = now.clone();
+        let bus = Bus::new(&dir.path().join("state_merge"))
+            .unwrap()
+            .with_clock(move || tick.load(Relaxed));
+        let (a, b) = (
+            AgentName::parse("a").unwrap(),
+            AgentName::parse("b").unwrap(),
+        );
+        bus.register(&a).await.unwrap();
+        bus.register(&b).await.unwrap();
+
+        let r1 = bus.send(&a, &b, "m1".into()).await.unwrap();
+        let m1_id: u64 = r1.id.parse().unwrap();
+        let stream = bus.open_stream(&b).unwrap();
+        assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 1);
+
+        let r2 = bus.send(&a, &b, "m2".into()).await.unwrap();
+        let m2_id: u64 = r2.id.parse().unwrap();
+        let leased = bus
+            .check_inbox_leased(&b, 0, Some(1), None, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(leased.messages[0].body, "m2");
+
+        drop(stream);
+        now.fetch_add(5_000, Relaxed);
+
+        let state = bus.open().unwrap();
+        let agent = state.agent("b", "b").unwrap();
+        let batch = {
+            let mut st = agent.inner.lock();
+            assert!(crate::bus::stream::expire_pull_leases(
+                &agent,
+                &mut st,
+                now.load(Relaxed)
+            ));
+            let ids: Vec<u64> = st.unread.iter().map(|m| m.id).collect();
+            assert_eq!(ids, vec![m1_id, m2_id], "unread deque stays sorted by id");
+            state
+                .take_merged(
+                    &agent,
+                    &mut st,
+                    Hot::default(),
+                    Take::Read(now.load(Relaxed)),
+                    Page { items: 2, bytes: 1 },
+                )
+                .expect("first direct message fits")
+        };
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].id, m1_id);
+        assert!(
+            batch.messages[0].read_at_ms().is_some(),
+            "m1 is marked read"
+        );
+        assert_eq!(batch.remaining, 1);
+
+        let st = agent.inner.lock();
+        assert_eq!(st.unread.len(), 1);
+        assert_eq!(st.unread[0].id, m2_id, "m2 stays unread");
+        assert!(st.unread[0].read_at_ms().is_none(), "m2 is still unread");
+    }
+}

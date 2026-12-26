@@ -160,14 +160,66 @@ fn give_back(agent: &Agent, st: &mut AgentState, leased: Vec<super::state::Lease
             },
         }
     }
-    direct.sort_unstable_by_key(|m| m.id);
-    for msg in direct.into_iter().rev() {
-        st.unread.push_front(msg);
-    }
+    merge_direct_unread(&mut st.unread, direct);
     for (room, mut ids) in rooms {
         ids.sort_unstable();
         room.rewind(agent, &ids);
     }
+}
+
+/// Merge returned direct leases back into `unread` in ascending message-id
+/// order. When every returned message precedes the existing front (the common
+/// single-owner case), prepend in place without allocating a new deque.
+fn merge_direct_unread(
+    unread: &mut std::collections::VecDeque<Arc<super::log::Msg>>,
+    mut direct: Vec<Arc<super::log::Msg>>,
+) {
+    if direct.is_empty() {
+        return;
+    }
+    direct.sort_unstable_by_key(|m| m.id);
+    if unread
+        .front()
+        .is_none_or(|front| direct.last().is_some_and(|last| last.id < front.id))
+    {
+        for msg in direct.into_iter().rev() {
+            unread.push_front(msg);
+        }
+        return;
+    }
+    let existing = std::mem::take(unread);
+    let mut merged = std::collections::VecDeque::with_capacity(direct.len() + existing.len());
+    let mut left = direct.into_iter();
+    let mut right = existing.into_iter();
+    let mut a = left.next();
+    let mut b = right.next();
+    loop {
+        match (a.take(), b.take()) {
+            (Some(la), Some(rb)) => {
+                if la.id <= rb.id {
+                    merged.push_back(la);
+                    a = left.next();
+                    b = Some(rb);
+                } else {
+                    merged.push_back(rb);
+                    a = Some(la);
+                    b = right.next();
+                }
+            }
+            (Some(la), None) => {
+                merged.push_back(la);
+                merged.extend(left);
+                break;
+            }
+            (None, Some(rb)) => {
+                merged.push_back(rb);
+                merged.extend(right);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    *unread = merged;
 }
 
 impl State {

@@ -98,15 +98,6 @@ const KEY_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Upper bound on cached agents and rooms in [`StreamKeyCache`].
 const MAX_CACHED_KEYS: usize = 4096;
 
-/// Standard system CA bundle paths tried when connecting `wss://` without
-/// `--ca-file`.
-const SYSTEM_CA_PATHS: &[&str] = &[
-    "/etc/ssl/cert.pem",
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-];
-
 /// The WebSocket close code the daemon uses when a newer stream for the same
 /// agent replaces this one (see `ws::stop_reason`).
 const REPLACED_CLOSE_CODE: u16 = 4000;
@@ -1433,51 +1424,29 @@ fn build_tls_connector(ca_file: Option<&Path>) -> Result<tokio_rustls::TlsConnec
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::CertificateDer;
 
-    let mut roots = rustls::RootCertStore::empty();
-    let mut loaded = 0usize;
+    let mut roots = Vec::new();
     if let Some(path) = ca_file {
-        let mut ca_loaded = 0usize;
-        let iter = CertificateDer::pem_file_iter(path)
+        roots = CertificateDer::pem_file_iter(path)
+            .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
             .map_err(|e| ClientError::Usage(format!("--ca-file {}: {e}", path.display())))?;
-        for cert in iter {
-            let cert =
-                cert.map_err(|e| ClientError::Usage(format!("--ca-file {}: {e}", path.display())))?;
-            if roots.add(cert).is_ok() {
-                ca_loaded += 1;
-            }
-        }
-        if ca_loaded == 0 {
+        if roots.is_empty() {
             return Err(ClientError::Usage(format!(
                 "--ca-file {}: no valid PEM certificates found",
                 path.display()
             )));
         }
-        loaded += ca_loaded;
     }
-    for path in SYSTEM_CA_PATHS {
-        if let Ok(iter) = CertificateDer::pem_file_iter(path) {
-            let mut sys_loaded = 0usize;
-            for cert in iter.flatten() {
-                if roots.add(cert).is_ok() {
-                    sys_loaded += 1;
-                }
-            }
-            if sys_loaded > 0 {
-                loaded += sys_loaded;
-                break;
-            }
-        }
-    }
-    if loaded == 0 {
-        return Err(ClientError::Transport(
-            "no CA certificates found for wss:// (pass --ca-file)".into(),
-        ));
-    }
+    // Match reqwest's native trust policy, including hostname, time and
+    // signature checks. Never special-case a failed certificate check.
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+        rustls_platform_verifier::Verifier::new_with_extra_roots(roots, provider.clone())
+            .map_err(|e| ClientError::Transport(format!("tls verifier: {e}")))?;
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| ClientError::Transport(format!("tls config: {e}")))?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }

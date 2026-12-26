@@ -472,6 +472,17 @@ async fn run_stdio_handles_chunked_stdin_ops_commands_secure_rooms_and_errors() 
 /// `request()` on closed stream.
 #[tokio::test]
 async fn client_stream_tls_and_error_paths() {
+    check_tls(false).await;
+}
+
+// macOS accepts explicitly trusted self-signed CA certificates as servers.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn wss_matches_https_for_explicit_ca() {
+    check_tls(true).await;
+}
+
+async fn check_tls(ca: bool) {
     let dir = tempfile::tempdir().unwrap();
     let bus = Arc::new(
         Bus::new(&dir.path().join("daemon"))
@@ -486,13 +497,18 @@ async fn client_stream_tls_and_error_paths() {
         .is_err());
 
     // 2. Empty --ca-file must be rejected as Usage error (L1 regression).
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    if ca {
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    }
+    let key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = params.self_signed(&key).unwrap();
     let cert_path = dir.path().join("cert.pem");
     let key_path = dir.path().join("key.pem");
     let truncated_ca = dir.path().join("truncated_ca.pem");
-    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
-    std::fs::write(&truncated_ca, cert.cert.pem()).unwrap();
+    std::fs::write(&cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    std::fs::write(&truncated_ca, server_cert.pem()).unwrap();
 
     let tls = mentischat::remote::tls_acceptor(&mentischat::remote::TlsFiles {
         cert: cert_path.clone(),
@@ -532,6 +548,18 @@ async fn client_stream_tls_and_error_paths() {
 
     // Valid CA file connects over wss:// and pulls cleanly, then fails when taken over.
     let ok_daemon = Daemon::remote(&https_url, Some(&cert_path)).unwrap();
+    let unrelated = params
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap();
+    std::fs::write(&truncated_ca, unrelated.pem()).unwrap();
+    let untrusted = Daemon::remote(&https_url, Some(&truncated_ca))
+        .unwrap()
+        .signing_as("Alice", alice_keys.clone());
+    let err = stream::ClientStream::connect(&untrusted, "Alice")
+        .await
+        .err()
+        .expect("unrelated certificate must fail");
+    assert!(err.to_string().contains("tls handshake"), "{err}");
     let signed_daemon = ok_daemon.signing_as("Alice", alice_keys);
     let mut alice = Client::open(alice_id, signed_daemon.clone()).unwrap();
     alice.register(true).await.unwrap();

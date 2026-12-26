@@ -59,6 +59,7 @@ openmls_traits = { version = "0.6", optional = true }
 parking_lot = "0.12.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ratatui = "0.30.0"
+rustls-platform-verifier = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

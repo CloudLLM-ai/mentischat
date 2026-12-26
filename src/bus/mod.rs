@@ -2530,9 +2530,19 @@ impl Bus {
         room: &RoomName,
         before: Option<i64>,
     ) -> Result<HistoryPage, MailErr> {
+        self.room_history_with_signing(agent, room, before)
+            .map(|(page, _)| page)
+    }
+
+    /// Read the signing policy and page from the same room incarnation.
+    pub(crate) fn room_history_with_signing(
+        &self,
+        agent: &AgentName,
+        room: &RoomName,
+        before: Option<i64>,
+    ) -> Result<(HistoryPage, bool), MailErr> {
         let (state, agent) = self.active(agent)?;
-        let (rows, next) = state.room_history(&agent, room, before)?;
-        Ok(history_page(&agent.name, &rows, next))
+        state.room_history(&agent, room, before)
     }
 
     /// The open state and the agent `name`, refreshed as seen now:

@@ -1857,13 +1857,12 @@ async fn api_room_messages(
     if let Err(e) = op.present(&ctx.bus).await {
         return error(&e);
     }
-    match ctx.bus.room_history(op.name(), &room, q.before).await {
-        Ok(page) => {
-            let messages: Vec<Value> = page
-                .messages
-                .iter()
-                .map(|m| shown(m, |e| e.verify(room.as_str(), &m.from).is_ok()))
-                .collect();
+    match ctx
+        .bus
+        .room_history_with_signing(op.name(), &room, q.before)
+    {
+        Ok((page, signed)) => {
+            let messages: Vec<Value> = page.messages.iter().map(|m| shown(m, |_| signed)).collect();
             Json(json!({ "room": room.as_str(), "messages": messages, "next": page.next }))
                 .into_response()
         }

@@ -5,8 +5,6 @@
 //! Read-only: building it never delivers anything, moves a cursor or touches
 //! `last_seen`. It holds no message text.
 
-use std::sync::Arc;
-
 use serde::Serialize;
 
 use super::clock::rfc3339_ms;
@@ -123,7 +121,7 @@ pub struct OperatorRoomMessage {
     pub text: Option<String>,
     /// True when the message was wrapped in a signed envelope.
     pub signed: bool,
-    /// True when the signed envelope verified against the room and sender.
+    /// True for a signed room envelope verified at admission or replay.
     pub verified: bool,
     /// True when the body is end-to-end encrypted (`mls/`).
     pub encrypted: bool,
@@ -762,9 +760,8 @@ impl Bus {
                 .ok_or_else(|| MailErr::RoomNotFound {
                     room: room.to_string(),
                 })?;
-        let canonical = found.name.to_string();
         let cap = limit.max(1);
-        let msgs: Vec<Arc<Msg>> = {
+        let (msgs, signed) = {
             let st = found.inner.lock();
             if st.retired {
                 return Err(MailErr::RoomNotFound {
@@ -772,16 +769,19 @@ impl Bus {
                 });
             }
             let start = st.log.len().saturating_sub(cap);
-            st.log.range(start..).cloned().collect()
+            (
+                st.log.range(start..).cloned().collect::<Vec<_>>(),
+                st.signed.is_some(),
+            )
         };
         Ok(msgs
             .iter()
-            .map(|m| decode_operator_message(&canonical, m))
+            .map(|m| decode_operator_message(signed, m))
             .collect())
     }
 }
 
-fn decode_operator_message(room: &str, msg: &Msg) -> OperatorRoomMessage {
+fn decode_operator_message(signed: bool, msg: &Msg) -> OperatorRoomMessage {
     let envelope = Envelope::parse(&msg.body).ok();
     let encrypted = envelope
         .as_ref()
@@ -791,9 +791,7 @@ fn decode_operator_message(room: &str, msg: &Msg) -> OperatorRoomMessage {
         Some(e) => Some(e.body.to_string()),
         None => Some(msg.body.to_string()),
     };
-    let verified = envelope
-        .as_ref()
-        .is_some_and(|e| e.verify(room, &msg.from).is_ok());
+    let verified = signed && envelope.is_some();
     OperatorRoomMessage {
         id: msg.id,
         from: msg.from.to_string(),

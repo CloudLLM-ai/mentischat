@@ -37,7 +37,7 @@ pub const LIVE_TAP_CAPACITY: usize = 4096;
 /// One accepted message, as the live tap hands it on: a pointer to the stored
 /// message, nothing copied.
 #[derive(Debug, Clone)]
-pub struct LiveMessage(Arc<Msg>);
+pub struct LiveMessage(Arc<Msg>, super::traffic::Body);
 
 impl LiveMessage {
     /// The message id (the room's or the mailbox's delivery order).
@@ -76,15 +76,11 @@ impl LiveMessage {
         crate::signed::Envelope::parse(&self.0.body).is_ok_and(|e| e.body.starts_with("mls/"))
     }
 
-    /// Whether the body is a signed envelope whose signature checks out for
-    /// this sender and this room or recipient. Unsigned messages are `false`.
-    /// Verifies a signature: call it off the send path.
+    /// Whether the bus accepted this message through signed admission,
+    /// checking the signature and the sender’s bound or pinned key.
+    /// Plain sends are unverified regardless of their text.
     pub fn verified(&self) -> bool {
-        let msg = &*self.0;
-        crate::signed::Envelope::parse(&msg.body).is_ok_and(|e| match msg.room.as_deref() {
-            Some(room) => e.verify(room, &msg.from).is_ok(),
-            None => e.verify_direct(&msg.from, &msg.to).is_ok(),
-        })
+        self.1 == super::traffic::Body::Signed
     }
 
     /// The start of the text, as the activity feed's preview: the first line,
@@ -125,10 +121,10 @@ impl Default for LiveTap {
 impl LiveTap {
     /// Offer `msg` to the listeners: nothing when none is wanted.
     #[inline]
-    pub(super) fn offer(&self, msg: &Arc<Msg>) {
+    pub(super) fn offer(&self, msg: &Arc<Msg>, body: super::traffic::Body) {
         if self.streams.load(Ordering::Relaxed) != 0 {
             // No receiver is not an error worth reporting.
-            let _ = self.tx.send(LiveMessage(msg.clone()));
+            let _ = self.tx.send(LiveMessage(msg.clone(), body));
         }
     }
 }

@@ -425,3 +425,53 @@ async fn test_tap_is_off_without_streams() {
         .unwrap();
     assert!(tap.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn verification_requires_signed_admission() {
+    use mentischat::signed::{direct_payload, send_payload, Envelope};
+    let (_dir, bus, app) = app(false);
+    let cookie = login(&app).await;
+    let sender = Keypair::from_seed([1; 32]);
+    keyed(&bus, "Alice", &sender).await;
+    let alice = common::name("Alice");
+    let operator = common::name("Operator");
+    let room = common::room("den");
+    let path = "/dashboard/api/rooms/den/messages";
+    // Bring the dashboard operator online before seating it.
+    let _ = app.clone().oneshot(get(path, Some(&cookie))).await.unwrap();
+    bus.create_room(&alice, &room, false, None).await.unwrap();
+    bus.join_room(&operator, &room).await.unwrap();
+    let mut stream = Stream::open(&app, &cookie).await;
+    stream.until("snapshot").await;
+    let unrelated = Keypair::from_seed([2; 32]);
+    let plain = |payload: Vec<u8>| {
+        Envelope::encode(1, &unrelated.public(), &unrelated.sign(&payload), "text")
+    };
+    bus.send_room(
+        &alice,
+        &room,
+        plain(send_payload("den", "Alice", 1, "text")),
+    )
+    .await
+    .unwrap();
+    let direct = direct_payload("Alice", "Operator", 1, "text");
+    bus.send(&alice, &operator, plain(direct.clone()))
+        .await
+        .unwrap();
+    bus.send_signed(&alice, &operator, "text".into(), 1, &sender.sign(&direct))
+        .await
+        .unwrap();
+    let mut flags = Vec::new();
+    for _ in 0..3 {
+        let events = stream.until("message").await;
+        flags.push(events.last().unwrap().data["verified"].as_bool().unwrap());
+    }
+    let messages = bus.operator_room_messages(&room, 10).await.unwrap();
+    flags.push(messages[0].verified);
+    let response = app.oneshot(get(path, Some(&cookie))).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    flags.push(page["messages"][0]["verified"].as_bool().unwrap());
+    assert_eq!(flags, [false, false, true, false, false]);
+}

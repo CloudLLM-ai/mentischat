@@ -202,7 +202,7 @@ impl Traffic {
     #[inline]
     pub(super) fn sent(&self, msg: &Arc<Msg>, body: Body) {
         self.log_mode().sent(msg, body);
-        self.tap.offer(msg);
+        self.tap.offer(msg, body);
         if self.feed.watched(msg.created_ms) {
             self.feed.push(
                 ActivityKind::Sent,

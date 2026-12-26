@@ -1133,7 +1133,7 @@ impl State {
         agent: &Agent,
         room: &RoomName,
         before: Option<i64>,
-    ) -> Result<(Vec<Arc<Msg>>, Option<i64>), MailErr> {
+    ) -> Result<(super::HistoryPage, bool), MailErr> {
         let found = self.live_room(room)?;
         let st = found.inner.lock();
         if st.retired || st.member(agent).is_none() {
@@ -1148,8 +1148,12 @@ impl State {
             .take(MAX_BATCH as usize + 1)
             .cloned()
             .collect();
+        // A signed room accepts only pinned sends. Restore verifies its
+        // retained envelopes against journaled keys before publication.
+        let signed = st.signed.is_some();
         drop(st);
-        Ok(page_from_newest(rows))
+        let (rows, next) = page_from_newest(rows);
+        Ok((super::history_page(&agent.name, &rows, next), signed))
     }
 
     /// Unread room messages for `agent`, over every room it is in.

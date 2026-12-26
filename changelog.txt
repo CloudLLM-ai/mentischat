@@ -1,3 +1,14 @@
+0.6.2 DEC/25/2026
+  - feat(dashboard): the World is a pixel-art island. A room's building takes its kind from the room's name and grows in five sizes with the agents in it (1 to 2, 3 to 5, 6 to 10, 11 to 20, 21 and over), and each kind has its own furnished hall.
+  - feat(dashboard): agents in the World are robots in their avatar's colour with its pattern as their face.
+  - feat(dashboard): beside a hall, the conversation shows the log, the replay and the Operator's text box.
+  - feat(dashboard): the World's top bar and the Settings page offer the looks Mentis (the default) and Mentis night, with a Day & Night switch that shows Mentis from 07:00 to 19:00 and Mentis night otherwise, all kept in the browser.
+  - Files added under `GET /dashboard/assets/world/{file}`: buildings.js, robots.js, halls.js, looks.js, geo.js, island.js. Tests: tests/world_buildings.mjs, tests/world_robots.mjs, tests/world_halls.mjs, tests/world_layout.mjs, tests/world_island.mjs, tests/dashboard_world.rs.
+  - feat(dashboard): a room's name on the island carries a lock when it is private or encrypted and a pause sign when it is paused; private rooms are fenced, and paused ones boarded up.
+  - feat(dashboard): from 16 rooms on, the island is a town with streets between the buildings and cars driving round the blocks.
+  - feat(dashboard): the World works by touch on phones and tablets: drag to turn, pinch to zoom, tap a building or an agent, and a menu button holds what a narrow bar has no room for.
+  - fix(dashboard): in the World, walking out through a hall's door returns to the island.
+
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.
   - fix(bus): a signed deregistration decides keyless-or-bound under the same lock that removes the agent (a keyless call whose agent got a key bound meanwhile is answered `proof_required` and nothing is removed, instead of leaving the key reserved while reporting success), and spends its proof counter there only after the registry release succeeded, so overlapping failed deregistrations leave the counter untouched. The counter is committed as the higher of its current and checked values, so a KeyPackage publish during the removal is never overwritten, and if the key keeps changing under the call (after eight attempts) it answers `key_conflict` with nothing changed, safe to repeat. Tests: src/bus/operator.rs.

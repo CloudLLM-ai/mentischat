@@ -85,6 +85,8 @@ export class Feed {
     this.mode = null;
     this.failures = 0;
     this.room = null;
+    this.roomGen = 0;
+    this.roomTimer = null;
     this.roomSeen = new Map();
     this.latest = null;
     this.secure = new Set();
@@ -96,6 +98,8 @@ export class Feed {
 
   stop() {
     this.stopped = true;
+    this.roomGen++;
+    this.clearRoomTimer();
     this.closeStream();
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
@@ -108,6 +112,20 @@ export class Feed {
   later(fn, ms) {
     const t = setTimeout(() => { this.timers.delete(t); if (!this.stopped) fn(); }, ms);
     this.timers.add(t);
+    return t;
+  }
+
+  cancel(t) {
+    if (t == null) return;
+    clearTimeout(t);
+    this.timers.delete(t);
+  }
+
+  clearRoomTimer() {
+    if (this.roomTimer !== null) {
+      this.cancel(this.roomTimer);
+      this.roomTimer = null;
+    }
   }
 
   // ── Live stream ─────────────────────────────────────────────────────────
@@ -223,25 +241,30 @@ export class Feed {
    */
   focusRoom(room) {
     this.room = room;
-    if (!room) return;
-    this.loadHistory(room).then(() => this.pollRoom());
+    const gen = ++this.roomGen;
+    this.clearRoomTimer();
+    if (!room || this.stopped) return;
+    this.loadHistory(room, gen).then(() => {
+      if (!this.stopped && this.roomGen === gen) this.pollRoom(room, gen);
+    });
   }
 
-  async loadHistory(room) {
+  async loadHistory(room, gen = this.roomGen) {
     try {
       const page = await this.api(`/rooms/${encodeURIComponent(room)}/messages`);
+      if (this.stopped || this.roomGen !== gen) return;
       const events = messagesToEvents(room, page);
       for (const e of events) this.onEvent(e, true);
       this.roomSeen.set(room.toLowerCase(), Math.max(0, ...events.map(e => Number(e.data.id) || 0)));
     } catch { /* not a member, or a secure room: the hall shows what it can */ }
   }
 
-  async pollRoom() {
-    const room = this.room;
-    if (!room || this.stopped || this.roomTimer) return;
-    this.roomTimer = true;
+  async pollRoom(room = this.room, gen = this.roomGen) {
+    if (!room || this.stopped || this.roomGen !== gen) return;
+    this.clearRoomTimer();
     try {
       const page = await this.api(`/rooms/${encodeURIComponent(room)}/messages`);
+      if (this.stopped || this.roomGen !== gen) return;
       const seen = this.roomSeen.get(room.toLowerCase()) ?? 0;
       let top = seen;
       for (const e of messagesToEvents(room, page)) {
@@ -251,7 +274,11 @@ export class Feed {
       }
       this.roomSeen.set(room.toLowerCase(), top);
     } catch { /* shown elsewhere */ }
-    this.roomTimer = false;
-    if (this.room === room) this.later(() => this.pollRoom(), ROOM_MS);
+    if (!this.stopped && this.roomGen === gen) {
+      this.roomTimer = this.later(() => {
+        this.roomTimer = null;
+        this.pollRoom(room, gen);
+      }, ROOM_MS);
+    }
   }
 }

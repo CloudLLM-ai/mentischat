@@ -17,6 +17,7 @@
   - fix(bus): room leases are now bound to the member's join generation, so dropping an old stream or letting a stale pull lease expire after leaving and rejoining a room neither blocks nor rewinds the new membership back to pre-join posts. Tests: tests/lease_ack_binding.rs.
   - fix(bus): dropping a stream (or ending it on key rotation) now wakes parked pulls and notify sockets when unacknowledged direct or live room mail is restored, without spurious wakes on empty releases. Tests: tests/stream.rs.
   - fix(dashboard): activity pollers in the dashboard and World now advance by delivered event sequence numbers and drain multiple 500-event pages instead of jumping straight to `latest`, preventing lost events during bursts over 500 entries while keeping baseline and restart skips. Tests: tests/world_feed.mjs.
+  - fix(dashboard): World room focus polling now scopes history loads, polls and timers to a focus generation, preventing stale room responses from killing or duplicating the active room's polling loop on fast room switches. Tests: tests/world_feed.mjs.
   - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.
 
 0.6.1 DEC/24/2026

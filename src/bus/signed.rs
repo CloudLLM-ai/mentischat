@@ -2355,36 +2355,14 @@ impl State {
         self.quarantined_names
             .lock()
             .insert(key.as_str().to_string());
-        let (members, invitees): (Vec<Arc<Agent>>, Vec<Arc<Agent>>) = {
+        let names = {
             let mut st = room.inner.lock();
             if st.retired {
                 return;
             }
-            st.retired = true;
-            self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
-            let names: Vec<String> = st.members.keys().cloned().collect();
-            for name in &names {
-                st.members.remove(name);
-            }
-            let invited: Vec<String> = st.invited.iter().cloned().collect();
-            st.invited.clear();
-            (
-                names.iter().filter_map(|n| self.agent(n, n).ok()).collect(),
-                invited
-                    .iter()
-                    .filter_map(|n| self.agent(n, n).ok())
-                    .collect(),
-            )
+            self.retire_locked(&mut st)
         };
-        self.rooms.remove_if(key.as_str(), |r| Arc::ptr_eq(r, room));
-        self.public_names.write().remove(key.as_str());
-        for member in members.iter().chain(invitees.iter()) {
-            let mut gone = member.inner.lock();
-            gone.rooms.retain(|r| !Arc::ptr_eq(r, room));
-            gone.invited_to.remove(key.as_str());
-            drop(gone);
-            member.signal.notify.notify_waiters();
-        }
+        self.unlink_retired(room, names);
     }
 
     /// Take the whole member `name` (folded) out of `room` with the exit record
@@ -2589,11 +2567,7 @@ impl State {
         }
         let info = st.info(&found);
         drop(st);
-        let mut inv = invitee.inner.lock();
-        if inv.invited_to.len() < MAX_ROOMS_PER_AGENT {
-            inv.invited_to
-                .insert(Key::fold(&found.name).as_str().to_string());
-        }
+        self.reconcile_invite(invitee, &found);
         Ok(info)
     }
 
@@ -2876,32 +2850,15 @@ impl State {
         (key, counter): (PublicKey, u64),
     ) -> Result<LeaveOutcome, MailErr> {
         let found = self.signed_room(room)?;
-        let members: Vec<Arc<Agent>> = {
+        let names = {
             let mut st = found.inner.lock();
             st.require_signed_member(&found, agent, room, key)?;
             st.require_admin(&found, agent)?;
             let signed = st.signed.as_mut().ok_or_else(|| not_a_signed_room(room))?;
             signed.bump(&found, key, counter)?;
-            st.retired = true;
-            self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
-            let names: Vec<String> = st.members.keys().cloned().collect();
-            for name in &names {
-                st.members.remove(name);
-            }
-            st.invited.clear();
-            names.iter().filter_map(|n| self.agent(n, n).ok()).collect()
+            self.retire_locked(&mut st)
         };
-        let key = Key::fold(&found.name);
-        self.rooms
-            .remove_if(key.as_str(), |r| Arc::ptr_eq(r, &found));
-        self.public_names.write().remove(key.as_str());
-        for member in members {
-            let mut gone = member.inner.lock();
-            gone.rooms.retain(|r| !Arc::ptr_eq(r, &found));
-            gone.invited_to.remove(key.as_str());
-            drop(gone);
-            member.signal.notify.notify_waiters();
-        }
+        self.unlink_retired(&found, names);
         Ok(LeaveOutcome {
             room: found.name.to_string(),
             deleted: true,
@@ -3097,6 +3054,57 @@ mod tests {
     use super::*;
     use crate::bus::Bus;
     use crate::signed::{rotate_key_payload, Keypair};
+
+    #[tokio::test]
+    async fn retired_room_releases_pending_invite_slots() {
+        for last_leave in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = Bus::new(dir.path()).unwrap();
+            let alice = Keypair::from_seed([1; 32]);
+            let carol = Keypair::from_seed([3; 32]);
+            for (who, keys) in [("alice", &alice), ("carol", &carol)] {
+                let name = AgentName::parse(who).unwrap();
+                bus.register(&name).await.unwrap();
+                let key = keys.public();
+                let signature = keys.sign(&register_key_payload(who, &key));
+                bus.register_key(&name, key, &signature).await.unwrap();
+            }
+            let request = |counter, op: SignedOp| SignedRequest {
+                agent: AgentName::parse("alice").unwrap(),
+                room: RoomName::parse("den").unwrap(),
+                signature: alice.sign(&op.payload("den", "alice", counter)),
+                counter,
+                op,
+            };
+            bus.signed_op(request(
+                1,
+                SignedOp::Create {
+                    description: String::new(),
+                    public: false,
+                },
+            ))
+            .await
+            .unwrap();
+            bus.signed_op(request(
+                2,
+                SignedOp::Invite {
+                    invitee: "carol".into(),
+                    invitee_key: carol.public(),
+                },
+            ))
+            .await
+            .unwrap();
+            let invitee = bus.open().unwrap().roster.get("carol").unwrap();
+            assert!(invitee.inner.lock().invited_to.contains("den"));
+            let op = if last_leave {
+                SignedOp::Leave
+            } else {
+                SignedOp::DeleteRoom
+            };
+            bus.signed_op(request(3, op)).await.unwrap();
+            assert!(!invitee.inner.lock().invited_to.contains("den"));
+        }
+    }
 
     /// A bus whose public room `den` seats alice (seed 1) and bob (seed 2),
     /// with the journal padded to exactly one free ordinary slot.

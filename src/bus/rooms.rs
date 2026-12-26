@@ -709,15 +709,7 @@ impl State {
             st.invited.insert(invitee_key.as_str().to_string());
             let info = st.info(&found);
             drop(st);
-            // Tell the invitee, so list_rooms finds the room without
-            // searching; the agent's lock is taken after the room's is
-            // released. A full list just means the room is not listed: the
-            // invitation itself still stands.
-            let mut inv = invitee.inner.lock();
-            if inv.invited_to.len() < MAX_ROOMS_PER_AGENT {
-                inv.invited_to
-                    .insert(Key::fold(&found.name).as_str().to_string());
-            }
+            self.reconcile_invite(invitee, &found);
             return Ok(info);
         }
         Ok(st.info(&found))
@@ -821,17 +813,64 @@ impl State {
     /// take it out of the maps. Looks at this room only, so deleting rooms
     /// costs the same however many exist.
     pub(super) fn reap_room(&self, room: &Arc<Room>) {
-        {
+        let names = {
             let mut st = room.inner.lock();
             if !st.members.is_empty() || st.retired {
                 return;
             }
-            st.retired = true;
-            self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
-        }
+            self.retire_locked(&mut st)
+        };
+        self.unlink_retired(room, names);
+    }
+
+    /// Retire once under the room lock. Take the membership map wholesale
+    /// so removal does not rebuild the wake list for every departing member.
+    pub(super) fn retire_locked(&self, st: &mut RoomState) -> Vec<String> {
+        st.retired = true;
+        self.release_bytes(st.log.iter().map(|m| m.cost()).sum());
+        let members = std::mem::take(&mut st.members);
+        members.map.into_keys().chain(st.invited.drain()).collect()
+    }
+
+    /// Resolve roster entries only after releasing the room lock.
+    pub(super) fn unlink_retired(&self, room: &Arc<Room>, names: Vec<String>) {
         let key = Key::fold(&room.name);
         self.rooms.remove_if(key.as_str(), |r| Arc::ptr_eq(r, room));
         self.public_names.write().remove(key.as_str());
+        for name in names {
+            if let Some(agent) = self.roster.get(&name) {
+                agent.inner.lock().rooms.retain(|r| !Arc::ptr_eq(r, room));
+                self.reconcile_invite(&agent, room);
+                agent.signal.notify.notify_waiters();
+            }
+        }
+    }
+
+    /// The reverse index uses the room name, so a delayed publication or
+    /// cleanup must respect a replacement room. Never nest the locks.
+    pub(super) fn reconcile_invite(&self, agent: &Agent, room: &Room) {
+        let key = Key::fold(&room.name);
+        let who = Key::fold(&agent.name);
+        let pending = || {
+            self.rooms.get(key.as_str()).is_some_and(|current| {
+                let st = current.inner.lock();
+                !st.retired && st.invited.contains(who.as_str())
+            })
+        };
+        loop {
+            let want = pending();
+            {
+                let mut inv = agent.inner.lock();
+                if !want {
+                    inv.invited_to.remove(key.as_str());
+                } else if inv.invited_to.len() < MAX_ROOMS_PER_AGENT {
+                    inv.invited_to.insert(key.as_str().to_owned());
+                }
+            }
+            if pending() == want {
+                break;
+            }
+        }
     }
 
     /// Note on the agent that it is in `room`, so a pull knows where to look.

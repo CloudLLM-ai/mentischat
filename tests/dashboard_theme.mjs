@@ -175,3 +175,23 @@ test('a refresh keeps what was typed and not sent, and still draws the page', ()
   assert.equal(shown.value, 'Ve');
 });
 
+test('byte counts name the unit that fits', () => {
+  const { context } = page();
+  assert.equal(context.bytes(512), '512 B');
+  assert.equal(context.bytes(2048), '2.0 KB');
+  assert.equal(context.bytes(1843200), '1.8 MB');
+});
+
+test('a log line splits only when it has the shape of one', () => {
+  const { context } = page();
+  const parts = line => ({ ...context.logParts(line) });
+  const timed = parts('2026-12-26T12:00:00.000-07:00  WARN webhook failed');
+  assert.match(timed.time, /^\d\d:\d\d:\d\d$/);
+  assert.equal(timed.level, 'Warning');
+  assert.equal(timed.text, 'webhook failed');
+  assert.deepEqual(parts(' INFO listening'), { time: '', level: 'Info', text: 'listening' });
+  assert.equal(context.logLevel('ERROR no time'), 'error');
+  for (const line of ["thread 'main' panicked at src/x.rs:1:5:", '    at mentischat::bus', 'note: run with INFO set']) {
+    assert.deepEqual(parts(line), { time: '', level: '', text: line });
+  }
+});

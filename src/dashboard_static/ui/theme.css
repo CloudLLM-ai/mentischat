@@ -230,11 +230,9 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
 @media (max-width: 980px) { .two-col, .two-col.even { grid-template-columns: minmax(0, 1fr); } }
 
 /* Totals, as on a status screen. */
-.stats, .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 18px; margin-bottom: 20px; padding: 14px 16px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
-.cards { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
-.cards .card { margin: 0; padding: 0; background: none; border: 0; box-shadow: none; }
-.stat .label, .cards .label { font-family: var(--px-sm); font-size: 0.88rem; color: var(--text-3); }
-.stat .value, .cards .val { margin-top: 5px; font-family: var(--px); font-size: 0.93rem; line-height: 1.3; color: var(--amber); text-shadow: 2px 2px 0 var(--ink); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 18px; margin-bottom: 20px; padding: 14px 16px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
+.stat .label { font-family: var(--px-sm); font-size: 0.88rem; color: var(--text-3); }
+.stat .value { margin-top: 5px; font-family: var(--px); font-size: 0.93rem; line-height: 1.3; color: var(--amber); text-shadow: 2px 2px 0 var(--ink); }
 .stats { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0; padding: 0; overflow: hidden; }
 .stats .stat { display: grid; gap: 4px; padding: 14px 18px; }
 .stats .stat + .stat { border-left: 2px solid var(--line); }
@@ -255,15 +253,23 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
   .stats .stat:nth-child(even) { border-left: 2px solid var(--line); }
   .stats .stat:nth-child(n+3) { border-top: 2px solid var(--line); }
 }
-.cards .muted { margin-top: 4px; font-size: var(--small); }
 
 /* A segmented gauge: 6 px on, 2 px off. */
 .gauge { display: block; height: 14px; padding: 3px; background: var(--well); box-shadow: 0 0 0 1px var(--ink), inset 0 0 0 1px var(--edge-mid); }
 .gauge i { display: block; height: 100%; min-width: 6px; background: linear-gradient(180deg, var(--brand-hi) 0 40%, var(--brand) 40% 70%, var(--brand-dk) 70%); -webkit-mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px); mask-image: repeating-linear-gradient(90deg, #000 0 6px, transparent 6px 8px); }
 .gauge i.zero { min-width: 0; width: 0; }
 .world-slot { min-height: 70vh; }
-.chart { display: block; width: 100%; height: 110px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 3px; }
+.chart { display: block; width: 100%; height: 150px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 3px; }
 .chart rect { fill: var(--brand); }
+.chart .got, .key .got { fill: #6b86ea; background: #6b86ea; }
+.plot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; font-size: var(--small); color: var(--text-2); }
+.plot b { font-weight: 400; }
+.plot .y, .plot .x { display: flex; justify-content: space-between; }
+.plot .y { flex-direction: column; text-align: right; }
+.plot .x { grid-column: 2; }
+.key { margin: 8px 0 0; font-size: var(--small); color: var(--text-2); }
+.key i { display: inline-block; width: 12px; height: 12px; margin: 0 6px 0 12px; vertical-align: -1px; }
+.key .sent { background: var(--brand); }
 
 /* ── Tables ───────────────────────────────────────────────────────────── */
 .table-wrap { overflow-x: auto; margin-bottom: 4px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
@@ -314,7 +320,7 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .more[open] summary::after { transform: rotate(-135deg) translate(-2px, -2px); }
 .more .kv { padding-top: 6px; }
 .has, .has dd { color: var(--amber); font-weight: 700; }
-.n { text-align: right; font-variant-numeric: tabular-nums; }
+.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* Status: a word and a shape, never a colour alone. */
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 0.95rem; white-space: nowrap; color: var(--text); }

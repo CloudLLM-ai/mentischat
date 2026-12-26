@@ -211,7 +211,10 @@ function ago(secs) {
   return Math.floor(secs / 86400) + 'd ago';
 }
 function span(secs) { return ago(secs).replace(' ago', ''); }
-function bytes(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; }
+function bytes(n) {
+  if (n < 1024) return n + ' B';
+  return n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+}
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
 function role(r) {
@@ -1014,11 +1017,8 @@ function drawFeed(freshFrom = Infinity) {
 }
 
 function logLevel(line) {
-  const parts = String(line || '').trim().split(/\s+/);
-  const lvl = parts[1] || '';
-  if (lvl === 'ERROR') return 'error';
-  if (lvl === 'WARN') return 'warn';
-  return 'info';
+  const { level } = logParts(line);
+  return level === 'Error' ? 'error' : level === 'Warning' ? 'warn' : 'info';
 }
 
 function renderLogs() {
@@ -1041,6 +1041,18 @@ function renderLogs() {
   drawLogs();
 }
 
+// A daemon log line is an optional RFC 3339 time, a level and the text. A line
+// of any other shape, such as part of a panic, is shown whole.
+function logParts(line) {
+  const m = /^\s*(?:(\d{4}-\d{2}-\d{2}T\S+)\s+)?(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$/.exec(line);
+  if (!m) return { time: '', level: '', text: line };
+  const at = m[1] ? new Date(m[1]) : null;
+  return {
+    time: at ? (isNaN(at) ? m[1] : at.toLocaleTimeString('en-GB')) : '',
+    level: { TRACE: 'Trace', DEBUG: 'Debug', INFO: 'Info', WARN: 'Warning', ERROR: 'Error' }[m[2]],
+    text: m[3],
+  };
+}
 function drawLogs() {
   const ul = $('log-list');
   if (!ul) return;
@@ -1053,7 +1065,7 @@ function drawLogs() {
     return !q || line.toLowerCase().includes(q);
   });
   ul.innerHTML = shown.length
-    ? shown.map((line, i) => { const lvl = logLevel(line), [at] = line.split(/\s+/), t = new Date(at); return `<li class="log-${lvl}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry"><span class="time">${isNaN(t) ? esc(at) : t.toLocaleTimeString('en-GB')}</span><span class="lvl">${{ info: 'Info', warn: 'Warning', error: 'Error' }[lvl]}</span><span class="text">${esc(line.replace(/^\S+\s+\S+\s+/, ''))}</span></li>`; }).join('')
+    ? shown.map((line, i) => { const p = logParts(line); return `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry"><span class="time">${esc(p.time)}</span><span class="lvl">${p.level}</span><span class="text">${esc(p.text)}</span></li>`; }).join('')
     : '<li class="empty">No daemon log lines captured yet.</li>';
   state.logs.shown = shown;
   const count = $('log-count');
@@ -1085,23 +1097,26 @@ function renderTimelineSvg(points) {
     const sh = Math.max(1, Math.round(((p.msgsSent || 0) / maxY) * (h - pad * 2)));
     const y = h - pad - sh;
     const tip = `${new Date(p.bucketMs).toLocaleTimeString()} · ${p.msgsSent} sent, ${p.msgsDelivered} delivered`;
-    return `<rect x="${x}" y="${y}" width="${bw}" height="${sh}"><title>${esc(tip)}</title></rect>`;
+    const dh = Math.max(1, Math.round(((p.msgsDelivered || 0) / maxY) * (h - pad * 2)));
+    return `<g><title>${esc(tip)}</title><rect class="got" x="${x}" y="${h - pad - dh}" width="${bw}" height="${dh}"></rect><rect x="${x}" y="${y}" width="${bw}" height="${sh}"></rect></g>`;
   }).join('');
-  return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages sent per minute">${bars}</svg>`;
+  const at = p => new Date(p.bucketMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return `<div class="plot"><span class="y"><b>${maxY}</b><b>0</b></span><svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages a minute, at most ${maxY}, from ${at(points[0])} to ${at(points[points.length - 1])}">${bars}</svg><span class="x"><b>${at(points[0])}</b><b>${at(points[points.length - 1])}</b></span></div><p class="key"><i class="sent"></i>Sent <i class="got"></i>Delivered</p>`;
 }
 
 function renderStats() {
   const s = state.stats;
   const wins = ['1h', '24h', '7d', 'all'].map(w =>
-    `<button class="btn btn-sm${s.window === w ? ' btn-primary' : ''}" data-act="statswin" data-win="${w}">${w === 'all' ? 'All' : w}</button>`
-  ).join(' ');
+    `<button type="button" data-act="statswin" data-win="${w}" aria-pressed="${s.window === w}">${{ '1h': '1 hour', '24h': '24 hours', '7d': '7 days', all: 'All' }[w]}</button>`
+  ).join('');
+  const head = note => pageHead('Stats', note, { actions: `<span class="layout-switch" role="group" aria-label="Time span">${wins}</span><button class="btn" data-act="statsrefresh">Refresh</button>` });
   const d = s.data;
   if (s.error) {
-    app.innerHTML = `${pageHead('Stats', '')}<div class="toolbar">${wins}</div><div class="notice notice-err">✗ ${esc(s.error)}</div>`;
+    app.innerHTML = head('') + `<div class="notice notice-err">${esc(s.error)}</div>`;
     return;
   }
   if (!d) {
-    app.innerHTML = `${pageHead('Stats', 'Loading…')}<div class="toolbar">${wins}</div>`;
+    app.innerHTML = head('Loading…');
     return;
   }
   const t = d.totals;
@@ -1111,55 +1126,54 @@ function renderStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr><td class="mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="mono">${c}</td></tr>`;
+    return `<tr><td class="n mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
     <tr>
-      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">private</span>' : '<span class="badge badge-blue">public</span>'}</td>
-      <td class="mono">${r.msgsSent}</td>
-      <td class="mono">${r.msgsDelivered}</td>
-      <td class="mono">${bytes(r.bytesSent)}</td>
-      <td class="mono">${r.joins}/${r.invites}/${r.kicks}/${r.bans}</td>
+      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</td>
+      <td class="n mono">${r.msgsSent}</td>
+      <td class="n mono">${r.msgsDelivered}</td>
+      <td class="n mono">${bytes(r.bytesSent)}</td>
+      <td class="n mono"><span title="${r.joins} joins, ${r.invites} invites, ${r.kicks} kicks, ${r.bans} bans">${r.joins}</span></td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
     <tr>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
-      <td class="mono">${a.msgsSent}</td>
-      <td class="mono">${a.msgsReceived}</td>
-      <td class="mono">${a.wsConnects}</td>
-      <td class="mono">${bytes(a.bytesSent)}</td>
+      <td class="n mono">${a.msgsSent}</td>
+      <td class="n mono">${a.msgsReceived}</td>
+      <td class="n mono">${a.wsConnects}</td>
+      <td class="n mono">${bytes(a.bytesSent)}</td>
     </tr>`).join('');
   const events = (d.recentEvents || []).slice(0, 25).map(ev => `
     <tr>
       <td class="mono muted">${esc(clock(new Date(ev.tsMs).toISOString()))}</td>
-      <td><span class="badge badge-gray">${esc(ev.kind)}</span></td>
+      <td>${esc(ev.kind.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()))}</td>
       <td>${ev.actor ? esc(ev.actor) : '<span class="muted">—</span>'}</td>
       <td>${ev.room ? '#' + esc(ev.room) : '<span class="muted">—</span>'}</td>
       <td class="muted">${ev.detail ? esc(ev.detail) : ''}</td>
     </tr>`).join('');
   app.innerHTML = `
-    ${pageHead('Stats', d.persistent ? `Kept in SQLite, ${bytes(d.dbBytes)}. The daemon has started ${d.daemonStarts} times.` : 'Kept in memory only, until the daemon stops.')}
-    <div class="toolbar">${wins} <button class="btn btn-sm" data-act="statsrefresh">Refresh</button></div>
-    <div class="cards">
-      <div class="card"><div class="label">Messages sent</div><div class="val">${t.msgsSent}</div><div class="muted">${t.roomSent} room · ${t.directSent} direct</div></div>
-      <div class="card"><div class="label">Delivered</div><div class="val">${t.msgsDelivered}</div><div class="muted">${t.wsPushes} via /ws · ${t.wsConnects} connects</div></div>
-      <div class="card"><div class="label">Delivery latency</div><div class="val">${fmtUs(lat.avgUs)}</div><div class="muted">p50 ≤${lat.p50Ms}ms · p95 ≤${lat.p95Ms}ms · max ${fmtUs(lat.maxUs)}</div></div>
-      <div class="card"><div class="label">Traffic & rooms</div><div class="val">${bytes(t.bytesSent)}</div><div class="muted">peak ${t.peakMsgsPerMin}/min · +${t.roomsCreated} / -${t.roomsDeleted} rooms</div></div>
+    ${head(d.persistent ? `Kept in SQLite, ${bytes(d.dbBytes)}. The daemon has started ${d.daemonStarts === 1 ? 'once' : `${num(d.daemonStarts)} times`}.` : 'Kept in memory only, until the daemon stops.')}
+    <div class="stats">
+      <div class="stat"><span class="label">Messages sent</span><span class="value">${num(t.msgsSent)}</span><span class="note">${num(t.roomSent)} in rooms, ${num(t.directSent)} direct</span></div>
+      <div class="stat"><span class="label">Delivered</span><span class="value">${num(t.msgsDelivered)}</span><span class="note">${num(t.wsPushes)} by live stream</span></div>
+      <div class="stat"><span class="label">Average delivery</span><span class="value">${fmtUs(lat.avgUs)}</span><span class="note">95% within ${lat.p95Ms} ms, slowest ${fmtUs(lat.maxUs)}</span></div>
+      <div class="stat"><span class="label">Traffic</span><span class="value">${bytes(t.bytesSent)}</span><span class="note">at most ${t.peakMsgsPerMin} messages a minute</span></div>
     </div>
-    <div class="panel"><h2>Throughput (messages / minute)</h2>${renderTimelineSvg(d.timeline)}</div>
-    <div class="two-col">
+    <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
+    <div>
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th>Sent</th><th>Delivered</th><th>Bytes</th><th>J/I/K/B</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n" title="Joins, invites, kicks and bans">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Sent</th><th>Recv</th><th>WS</th><th>Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
-    <div class="two-col">
-      <div class="panel"><h2>Delivery latency histogram (${lat.samples} samples)</h2>
+    <div>
+      <div class="panel"><h2>How long delivery took</h2>
         <div class="table-wrap"><table><tbody>${latRows}</tbody></table></div>
       </div>
-      <div class="panel"><h2>Recent lifecycle events</h2>
+      <div class="panel"><h2>Recent events</h2>
         ${events ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
       </div>
     </div>`;

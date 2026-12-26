@@ -1463,9 +1463,9 @@ const ACTIONS = {
       if (el.dataset.op === 'delete' && lower(state.room) === lower(el.dataset.room)) location.hash = 'rooms';
     });
   },
-  pause(el) { state.paused = !state.paused; el.textContent = state.paused ? '▶ Resume' : '⏸ Pause'; },
+  pause(el) { state.paused = !state.paused; el.textContent = state.paused ? 'Resume' : 'Pause'; },
   clear() { state.feed = []; drawFeed(); },
-  logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? '▶ Resume' : '⏸ Pause'; if (!state.logs.paused) loadLogs(); },
+  logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? 'Resume' : 'Pause'; if (!state.logs.paused) loadLogs(); },
   logrefresh() { const was = state.logs.paused; state.logs.paused = false; loadLogs().finally(() => { state.logs.paused = was; }); },
   navtoggle(el) { toggleNav(el.getAttribute('aria-expanded') !== 'true'); },
   openlog(el) {

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
-  replayPause, replayStart, replayNext, nextReplaySpeed,
+  replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed,
   REPLAY_MIN_MS, REPLAY_MAX_MS, REPLAY_SPEEDS, READ_MS_PER_CHAR,
 } from '../src/dashboard_static/world/bubbles.js';
 
@@ -67,4 +67,11 @@ test('the conversation has a play button and a speed button beside the slider, a
   const view = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
   assert.match(view, /play: \(\) => this\.togglePlay\(\)/);
   assert.match(view, /case 'p':/);
+});
+
+test('the replay follows its message when a full log drops its oldest', () => {
+  const [a, b, c, d] = [{}, {}, {}, {}];
+  assert.equal(replayPlace([a, b, c], b), 1);
+  assert.equal(replayPlace([b, c, d], b), 0);
+  assert.equal(replayPlace([c, d], b), 0, 'dropped: the oldest still held');
 });

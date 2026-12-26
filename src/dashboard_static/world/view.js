@@ -15,7 +15,7 @@ import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook 
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
-import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, nextReplaySpeed } from './bubbles.js';
+import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -960,7 +960,7 @@ class WorldView {
       node.classList.toggle('w3d-typing', b.typing);
       node.classList.toggle('w3d-scrolls', text.scrollHeight > text.clientHeight + 1);
       node.style.opacity = String(b.alpha);
-      if (node.matches(':hover') || node.dataset.read) this.bubbles.keep(b.serial, now);
+      if (b.held || node.matches(':hover') || node.dataset.read) this.bubbles.keep(b.serial, now);
     }
     // Newest bubble of each speaker right over the head, older ones stacked above it by their
     // real heights, all kept inside the stage and below the replay bar; a bubble that would
@@ -1391,20 +1391,36 @@ class WorldView {
       return;
     }
     this.scrubAt = Math.max(0, Math.min(log.length - 1, at));
-    const m = log[this.scrubAt];
-    // "2/8 · 10:10:48": which message, and its time of day; the full date is in the tooltip.
-    const when = clock(m.ts ?? '');
-    d.scrubWhen.textContent = `${this.scrubAt + 1}/${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
-    d.scrubWhen.title = when;
-    // Show the last few messages up to that point as they stood, typed out.
+    this.scrubMsg = log[this.scrubAt];
+    this.showPlace(log);
+    // Playing shows the message being read; dragging the slider also shows the few before it.
     this.bubbles.clear();
     const t = performance.now();
-    for (let i = Math.max(0, this.scrubAt - 3); i <= this.scrubAt; i++) {
+    for (let i = playing ? this.scrubAt : Math.max(0, this.scrubAt - 3); i <= this.scrubAt; i++) {
       const x = log[i];
-      this.bubbles.push({ from: x.from, body: x.body ?? null, verified: x.verified, id: x.id, operator: lower(x.from) === lower(this.world.operator) }, t - (this.scrubAt - i) * 1200);
+      // Held: a replay's words stay up until it moves on, paused or not.
+      this.bubbles.push({ from: x.from, body: x.body ?? null, verified: x.verified, id: x.id, operator: lower(x.from) === lower(this.world.operator) }, t - (this.scrubAt - i) * 1200).held = true;
     }
-    d.scrubRange.value = String(this.scrubAt);
     if (!d.dialog.hidden) { this.dIndex = this.scrubAt; this.drawDialog(); }
+  }
+
+  /** The slider and its label at the replay's place. */
+  showPlace(log) {
+    const d = this.dom;
+    // "2/8 · 10:10:48": which message, and its time of day; the full date is in the tooltip.
+    const when = clock(this.scrubMsg.ts ?? '');
+    d.scrubWhen.textContent = `${this.scrubAt + 1}/${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
+    d.scrubWhen.title = when;
+    d.scrubRange.value = String(this.scrubAt);
+  }
+
+  /** Follow the replay's message when the log has moved under it. */
+  keepPlace() {
+    const log = this.log();
+    if (this.scrubAt === null || !log.length || log[this.scrubAt] === this.scrubMsg) return;
+    this.scrubAt = replayPlace(log, this.scrubMsg);
+    this.scrubMsg = log[this.scrubAt];
+    this.showPlace(log);
   }
 
   /** The play button: replay the conversation by itself, one message at a time, staying on each
@@ -1417,6 +1433,7 @@ class WorldView {
       return;
     }
     if (this.mode !== 'hall') return;
+    this.keepPlace();
     const start = replayStart(this.scrubAt, this.log().length);
     if (start === null) { this.announce('Nothing to replay yet.'); return; }
     this.scrub(start, true);
@@ -1434,6 +1451,7 @@ class WorldView {
     this.replayTimer = setTimeout(() => {
       this.replayTimer = null;
       if (this.mode !== 'hall' || this.scrubAt === null) { this.stopPlay(); return; }
+      this.keepPlace();
       const next = replayNext(this.scrubAt, this.log().length);
       if (next === null) {
         this.scrub(null);
@@ -1479,6 +1497,7 @@ class WorldView {
     if (this.mode !== 'hall') return;
     const n = this.log().length;
     this.dom.scrubRange.max = String(Math.max(0, n - 1));
+    this.keepPlace();
     if (this.scrubAt === null) { this.dom.scrubRange.value = String(Math.max(0, n - 1)); this.dom.scrubWhen.textContent = 'live'; }
   }
 

@@ -11,6 +11,7 @@
   - fix(dashboard): the World stays drawn in pixels with the CRT switch off; the switch changes only the scan lines.
   - feat(dashboard): the Operator in the World is a person in a tuxedo, who raises their arms while speaking.
   - feat(dashboard): the World's island has about a third fewer trees.
+  - feat(dashboard): a path leads from the plaza to every front door on the World's island, shared where ways go the same way, with lamps beside it; in a town, streets reach every block. Added: `GET /dashboard/assets/world/paths.js`, tests/world_paths.mjs.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

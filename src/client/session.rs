@@ -928,12 +928,15 @@ impl Client {
     }
 
     /// Join a room this client was invited to: fetch its Welcome, join the MLS
-    /// group, and tell the daemon with a signed `join`.
+    /// group, and tell the daemon with a signed `join`. A rejected Welcome
+    /// preserves the previous group and the local key package.
     ///
     /// # Errors
     ///
     /// [`ClientError::Daemon`] (`room_not_found` when not invited),
-    /// [`ClientError::Usage`] when no Welcome is waiting yet, or an MLS failure.
+    /// [`ClientError::Usage`] when no Welcome is waiting or the room is active,
+    /// [`ClientError::RolledBack`] for an older epoch, [`ClientError::Mls`] for
+    /// an invalid or misaddressed Welcome, or a storage or transport error.
     pub async fn join_room(&mut self, room: &str) -> Result<(), ClientError> {
         let path = format!(
             "/signed/rooms/{}/welcome?agent={}",
@@ -953,40 +956,66 @@ impl Client {
             MlsMessageBodyIn::Welcome(welcome) => welcome,
             _ => return Err(ClientError::Mls("not a welcome".into())),
         };
-        // Rejoining a room this client already has a group for (it fell behind
-        // or was removed) replaces that group with the one in the Welcome.
-        if let Some(log) = self.rooms.get(&folded(room)) {
-            if !(log.behind || log.ended) {
-                return Err(ClientError::Usage(format!(
-                    "already in secure room {room}; nothing to rejoin"
-                )));
-            }
-            if let Ok(mut old) = self.group(room) {
-                old.delete(self.provider.storage())
-                    .map_err(mls("drop old group"))?;
-            }
+        let name = folded(room);
+        let previous = self.rooms.get(&name);
+        if previous.is_some_and(|log| !log.behind && !log.ended) {
+            return Err(ClientError::Usage(format!(
+                "already in secure room {room}; nothing to rejoin"
+            )));
         }
+
+        // Even staging consumes a one-time key package. Work in a private
+        // copy until validation and installation have both succeeded.
+        let candidate = OpenMlsRustCrypto::default();
+        let storage_error = || ClientError::Storage("storage lock poisoned".into());
+        *candidate
+            .storage()
+            .values
+            .write()
+            .map_err(|_| storage_error())? = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| storage_error())?
+            .clone();
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
             .max_past_epochs(PAST_EPOCHS)
             .build();
-        StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
-            .map_err(mls("stage welcome"))?
-            .into_group(&self.provider)
-            .map_err(mls("join group"))?;
-        let joined_epoch = self.group(room)?.epoch().as_u64();
-        let log = self.rooms.entry(folded(room)).or_default();
-        if joined_epoch < log.max_epoch {
-            // A Welcome older than a group this client already held: the daemon
-            // is serving a rolled-back room.
-            log.rolled_back = true;
-            let detail = format!(
-                "welcome is for epoch {joined_epoch}, this client held {}",
-                log.max_epoch
-            );
-            self.persist()?;
-            return Err(self.rolled_back_error(room, &detail));
+        let builder = StagedWelcome::build_from_welcome(&candidate, &config, welcome)
+            .map_err(mls("process welcome"))?;
+        let builder = if previous.is_some() {
+            builder.replace_old_group()
+        } else {
+            builder
+        };
+        let staged = builder.build().map_err(mls("stage welcome"))?;
+        let context = staged.group_context();
+        if context.group_id().as_slice() != name.as_bytes() {
+            return Err(ClientError::Mls("welcome is for another room".into()));
         }
+        let joined_epoch = context.epoch().as_u64();
+        if let Some(log) = self.rooms.get_mut(&name) {
+            if joined_epoch < log.max_epoch {
+                log.rolled_back = true;
+                let detail = format!(
+                    "welcome is for epoch {joined_epoch}, this client held {}",
+                    log.max_epoch
+                );
+                self.persist()?;
+                return Err(self.rolled_back_error(room, &detail));
+            }
+            if let Some(mut old) = MlsGroup::load(candidate.storage(), context.group_id())
+                .map_err(mls("load old group"))?
+            {
+                old.delete(candidate.storage())
+                    .map_err(mls("drop old group"))?;
+            }
+        }
+        staged.into_group(&candidate).map_err(mls("join group"))?;
+        self.provider = candidate;
+        let log = self.rooms.entry(name).or_default();
         log.max_epoch = joined_epoch;
         log.ended = false;
         log.behind = false;
@@ -2050,5 +2079,80 @@ fn already_delivered(sent: Result<Value, ClientError>) -> Result<Value, ClientEr
             Ok(json!({"delivered": true, "note": "sent before the stream dropped"}))
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejected_welcome_preserves_group_and_key_package() {
+        for rollback in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let daemon = Daemon::new(listener.local_addr().unwrap());
+            let open = |name| {
+                Client::open(Identity::open(dir.path(), name).unwrap(), daemon.clone()).unwrap()
+            };
+            let mut alice = open("Alice");
+            let bob = open("Bob");
+            let group = |client: &Client, name: &str| {
+                let config = MlsGroupCreateConfig::builder()
+                    .ciphersuite(SUITE)
+                    .use_ratchet_tree_extension(true)
+                    .build();
+                MlsGroup::new_with_group_id(
+                    &client.provider,
+                    &client.signer,
+                    &config,
+                    GroupId::from_slice(name.as_bytes()),
+                    client.credential.clone(),
+                )
+                .unwrap()
+            };
+            let _previous = group(&alice, "den");
+            alice.rooms.insert(
+                "den".into(),
+                RoomLog {
+                    behind: true,
+                    max_epoch: if rollback { 2 } else { 0 },
+                    ..Default::default()
+                },
+            );
+            let mut inviter = group(&bob, if rollback { "den" } else { "other" });
+            let bundle = KeyPackage::builder()
+                .build(
+                    SUITE,
+                    &alice.provider,
+                    &alice.signer,
+                    alice.credential.clone(),
+                )
+                .unwrap();
+            let (_, welcome, _) = inviter
+                .add_members(
+                    &bob.provider,
+                    &bob.signer,
+                    std::slice::from_ref(bundle.key_package()),
+                )
+                .unwrap();
+            let bytes = hex_encode(&welcome.to_bytes().unwrap());
+            let app = axum::Router::new().route(
+                "/signed/rooms/den/welcome",
+                axum::routing::get(move || async move { axum::Json(json!({"welcome": bytes})) }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let before = alice.provider.storage().values.read().unwrap().clone();
+            let error = alice.join_room("den").await.unwrap_err();
+            server.abort();
+            assert!(alice.group("den").is_ok());
+            assert!(alice.group("other").is_err());
+            assert!(before == *alice.provider.storage().values.read().unwrap());
+            if rollback {
+                assert!(matches!(error, ClientError::RolledBack { .. }));
+            } else {
+                assert!(matches!(error, ClientError::Mls(_)));
+            }
+        }
     }
 }

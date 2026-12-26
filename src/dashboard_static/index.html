@@ -35,7 +35,8 @@
 c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
 </svg><span>Mentis<b>Chat</b></span> <small id="version"></small></span>
-  <div class="nav-links">
+  <button type="button" class="btn nav-toggle" data-act="navtoggle" aria-expanded="false" aria-controls="nav-links">Menu</button>
+  <div class="nav-links" id="nav-links">
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
     <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
@@ -254,8 +255,16 @@ function standing(r) {
   return 'outside';
 }
 
+// The menu behind the Menu button, on a window too narrow for the sidebar.
+function toggleNav(open) {
+  document.body?.classList.toggle('nav-open', open);
+  document.querySelector?.('.nav-toggle')?.setAttribute('aria-expanded', String(open));
+}
+const closeNav = () => toggleNav(false);
+
 function setNav() {
   document.querySelectorAll('nav a.link').forEach(a => { const on = a.dataset.view === state.view; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  closeNav();
 }
 
 const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
@@ -1445,6 +1454,7 @@ const ACTIONS = {
   clear() { state.feed = []; drawFeed(); },
   logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? '▶ Resume' : '⏸ Pause'; if (!state.logs.paused) loadLogs(); },
   logrefresh() { const was = state.logs.paused; state.logs.paused = false; loadLogs().finally(() => { state.logs.paused = was; }); },
+  navtoggle(el) { toggleNav(el.getAttribute('aria-expanded') !== 'true'); },
   openlog(el) {
     const line = (state.logs.shown || [])[Number(el.dataset.idx)];
     if (line == null) return;
@@ -1654,6 +1664,7 @@ setInterval(() => {
 }, 2000);
 
 document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && document.body.classList.contains('nav-open')) { closeNav(); document.querySelector('.nav-toggle').focus(); }
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
   if (ev.key === 'Escape' && !$('agent-modal').hidden) closeAgentModal();
   else if (ev.key === 'Escape' && $('toast').title) dismissToast();

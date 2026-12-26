@@ -38,6 +38,7 @@
   - feat(dashboard): Rooms opens its New room form from a button, its table says who can join and your role, and pause and delete are in a Manage menu. One room shows the chat and its members first, each member's actions in a menu, with invite token, banned and details folded away.
   - feat(dashboard): Mail, Activity, Logs and Settings name every field above it; a log line shows its time, its level in a word and its text; the operator's fingerprint wraps on a phone.
   - feat(dashboard): Stats gives its chart a scale and shows delivered beside sent, lines numbers up on the right and names large sizes in MB.
+  - feat(dashboard): below the sidebar's width the menu, Log out and the display switches sit behind one Menu button.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

@@ -200,11 +200,20 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
   body:not(.title-screen) #app { padding-bottom: 76px; }
   .help-line span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 }
+.nav-toggle { display: none; }
+@media (max-width: 1099px) {
+  .nav-toggle { display: inline-flex; margin-left: auto; }
+  .nav-links, #signing, #logout, .retro-dock { display: none; }
+  body.nav-open .nav-links { display: grid; grid-template-columns: 1fr 1fr; order: 3; width: 100%; }
+  body.nav-open #signing { display: inline; }
+  body.nav-open #logout:not([hidden]) { display: inline; }
+  body.nav-open .nav-status, body.nav-open .retro-dock { order: 4; margin: 0; }
+  body.nav-open .retro-dock { display: flex; }
+  .nav-status { margin-left: 0; }
+  .nav-links a { min-height: 44px; }
+}
 @media (max-width: 600px) {
   nav { position: static; gap: 6px 10px; padding: 8px 10px; }
-  .nav-links { order: 3; width: 100%; }
-  .nav-links a { padding: 7px 8px 7px 24px; font-size: 0.88rem; }
-  .nav-status { margin-left: 0; }
   #app { padding: 14px 10px 40px; }
   .card, .panel { padding: 14px 12px; }
   h1 { font-size: 1.35rem; }
@@ -247,11 +256,6 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
 .todo li + li { border-top: 1px solid var(--line); }
 .two-col.even > .card { height: calc(100% - 20px); }
 @media (max-width: 600px) {
-  .stats { grid-template-columns: 1fr 1fr; }
-  .stats .stat { padding: 12px; }
-  .stats .stat + .stat { border-left: 0; }
-  .stats .stat:nth-child(even) { border-left: 2px solid var(--line); }
-  .stats .stat:nth-child(n+3) { border-top: 2px solid var(--line); }
 }
 
 /* A segmented gauge: 6 px on, 2 px off. */
@@ -458,6 +462,11 @@ select option { background: var(--panel); }
   .feed .meta { grid-column: 3; }
   .toolbar input { flex: 1 1 100%; }
   .log-list li { grid-template-columns: 70px 66px minmax(0, 1fr); }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .stats .stat { padding: 12px; }
+  .stats .stat + .stat { border-left: 0; }
+  .stats .stat:nth-child(even) { border-left: 2px solid var(--line); }
+  .stats .stat:nth-child(n+3) { border-top: 2px solid var(--line); }
 }
 
 /* ── Details, settings ────────────────────────────────────────────────── */

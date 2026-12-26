@@ -296,6 +296,8 @@ pub(super) struct MailRec {
 impl MailRec {
     /// The row for `m` as it is right now (its read mark included).
     pub(super) fn of(m: &Msg) -> Self {
+        #[cfg(test)]
+        COPIED_BODY_BYTES.set(COPIED_BODY_BYTES.get() + m.body.len());
         Self {
             retry: m.retry.upgrade().filter(|r| r.committed.get().is_none()),
             id: m.id,
@@ -801,4 +803,47 @@ impl Bus {
     pub(super) fn journal_compact(&self, cutoff_ms: u64) {
         let _ = self.journal_push(vec![Op::Compact(cutoff_ms)]);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIED_BODY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[tokio::test]
+async fn incremental_upserts_borrow_mail() {
+    use crate::names::AgentName;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(super::STORE_FILE);
+    let bus = Bus::new(dir.path())
+        .unwrap()
+        .with_store(&path)
+        .unwrap()
+        .with_journal(JournalConfig::default())
+        .unwrap();
+    let ann = AgentName::parse("Ann").unwrap();
+    let bob = AgentName::parse("Bob").unwrap();
+    bus.register(&ann).await.unwrap();
+    bus.register(&bob).await.unwrap();
+
+    COPIED_BODY_BYTES.set(0);
+    let body = "x".repeat(16384);
+    bus.send(&ann, &bob, body.clone()).await.unwrap();
+    assert_eq!(bus.flush_journal().unwrap(), 1);
+    assert_eq!(bus.check_inbox(&bob, 0).await.unwrap().messages.len(), 1);
+    assert_eq!(bus.flush_journal().unwrap(), 1);
+    let copied = COPIED_BODY_BYTES.take();
+    drop(bus);
+
+    let rows = super::db::Store::open(&path)
+        .unwrap()
+        .load_journal()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].from, "Ann");
+    assert_eq!(rows[0].to, "Bob");
+    assert_eq!(rows[0].body, body);
+    assert_ne!(rows[0].read_ms, 0);
+    assert_eq!(copied, 0);
 }

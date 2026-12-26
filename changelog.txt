@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - perf(journal): Bind live mail directly to SQLite during incremental flushes. Tests: check zero temporary row body copies on send and read, then reopen and verify the row.
   - perf(bus): Release the room lock before copying message text for persistence and quarantine. Tests: drain the live log at the first copy and verify both snapshots retain the original messages.
   - fix(stream): deliver inline if a push would overwrite its own shared ring records. Tests: ring_push_falls_back_when_its_own_writes_evict_records.
   - fix(config): serialize live updates so bus retention and traffic settings match the dashboard after concurrent edits. Tests: test_concurrent_live_sets_apply_in_config_order.

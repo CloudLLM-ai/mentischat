@@ -1941,7 +1941,7 @@ impl Store {
         now_ms: u64,
         next_id: u64,
     ) -> Result<(), StoreError> {
-        use super::journal::{MailRec, Op};
+        use super::journal::Op;
         self.injected()?;
         let mut conn = self.conn.lock();
         let tx = conn.savepoint()?;
@@ -1961,7 +1961,14 @@ impl Store {
                         if m.is_dead() {
                             delete.execute(params![m.id as i64])?;
                         } else {
-                            upsert.execute(mail_params(&MailRec::of(m)))?;
+                            upsert.execute(mail_params(
+                                m.id,
+                                &m.from,
+                                &m.to,
+                                &m.body,
+                                m.created_ms,
+                                m.read_at_ms().unwrap_or(0),
+                            ))?;
                         }
                     }
                     Op::ForgetTo(folded) => {
@@ -2022,7 +2029,14 @@ impl Store {
                     receipt_tx(&tx, record, now_ms)?;
                 }
                 note_counter_tx(&tx, &rec.from, &rec.body)?;
-                upsert.execute(mail_params(rec))?;
+                upsert.execute(mail_params(
+                    rec.id,
+                    &rec.from,
+                    &rec.to,
+                    &rec.body,
+                    rec.created_ms,
+                    rec.read_ms,
+                ))?;
             }
         }
         // The rewrite is now the authority: a clean snapshot (kept until
@@ -3051,15 +3065,22 @@ fn receipt_tx(
     Ok(())
 }
 
-fn mail_params(rec: &super::journal::MailRec) -> (i64, &str, &str, String, &str, i64, i64) {
+fn mail_params<'a>(
+    id: u64,
+    from: &'a str,
+    to: &'a str,
+    body: &'a str,
+    created_ms: u64,
+    read_ms: u64,
+) -> (i64, &'a str, &'a str, String, &'a str, i64, i64) {
     (
-        rec.id as i64,
-        &rec.from,
-        &rec.to,
-        rec.to.to_ascii_lowercase(),
-        &rec.body,
-        rec.created_ms as i64,
-        rec.read_ms as i64,
+        id as i64,
+        from,
+        to,
+        to.to_ascii_lowercase(),
+        body,
+        created_ms as i64,
+        read_ms as i64,
     )
 }
 

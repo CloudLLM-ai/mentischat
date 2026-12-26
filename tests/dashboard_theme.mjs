@@ -195,3 +195,15 @@ test('a log line splits only when it has the shape of one', () => {
     assert.deepEqual(parts(line), { time: '', level: '', text: line });
   }
 });
+
+test('the chart keeps the shorter bar in front and draws nothing for zero', () => {
+  const { context } = page();
+  const day = 86400000;
+  const svg = context.renderTimelineSvg([{ bucketMs: 0, msgsSent: 8, msgsDelivered: 2 }, { bucketMs: 3 * day, msgsSent: 4, msgsDelivered: 0 }]);
+  const [first, second] = [...svg.matchAll(/<g>.*?<\/g>/g)].map(m => m[0]);
+  assert.ok(first.indexOf('<rect x=') < first.indexOf('<rect class="got"'));
+  assert.equal(second.split('<rect').length - 1, 1);
+  assert.match(svg, /from 1 Jan \d\d:\d\d to 4 Jan|from 31 Dec \d\d:\d\d to 3 Jan/);
+  assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<div class="save-desc">1 kick, 2 bans</div>');
+  assert.equal(context.roomChanges({ invites: 0, kicks: 0, bans: 0 }), '');
+});

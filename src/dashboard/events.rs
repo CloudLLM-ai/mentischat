@@ -286,7 +286,9 @@ impl Hub {
                 got = taps.recv() => match got {
                     Ok(msg) => self.on_message(&msg),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        self.publish("resync", &json!({}));
+                        if !self.on_lag() {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -298,6 +300,22 @@ impl Hub {
             }
         }
         let _ = self.tx.send(Frame::End);
+    }
+
+    fn on_lag(&self) -> bool {
+        let Ok(view) = self.ctx.bus.live_view() else {
+            return false;
+        };
+        let operator = self.operator();
+        let snapshot = {
+            let mut state = self.state.lock();
+            let snapshot = snapshot_json(&view, &state.rate, operator.as_deref(), now_secs());
+            rebase(&mut state, view);
+            snapshot
+        };
+        self.publish("resync", &json!({}));
+        self.publish("snapshot", &snapshot);
+        true
     }
 
     fn on_message(&self, msg: &LiveMessage) {
@@ -618,6 +636,35 @@ async fn pump(hub: Arc<Hub>, ctx: Ctx, headers: HeaderMap, slot: Slot, out: mpsc
 mod tests {
     use super::*;
     use crate::bus::{LiveAgent, LiveRoom};
+
+    #[tokio::test]
+    async fn tap_lag_publishes_snapshot_and_rebases() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(crate::bus::Bus::new(dir.path()).unwrap());
+        let config = crate::dashboard::DashboardConfig {
+            pin: Some("123456".into()),
+            dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let hub = Hub::new(Arc::new(crate::dashboard::Dashboard::new(bus, config)));
+        let mut rx = hub.tx.subscribe();
+        assert!(hub.on_lag());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Frame::Event { name: "resync", .. })
+        ));
+        let Ok(Frame::Event {
+            name: "snapshot",
+            data,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing snapshot after tap lag");
+        };
+        let snapshot: Value = serde_json::from_str(&data).unwrap();
+        assert!(snapshot["agents"].is_array());
+        assert!(hub.state.lock().prev.is_some());
+    }
 
     fn agent(name: &str, listening: bool) -> LiveAgent {
         LiveAgent {

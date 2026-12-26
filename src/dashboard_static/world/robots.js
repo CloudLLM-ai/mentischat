@@ -1,0 +1,214 @@
+// The agents as pixel robots, as data. Pure: no DOM, no WebGL, so tests/world_robots.mjs can
+// run it under node.
+//
+// Each picture is drawn as rows of ink letters, made twice as fine by `finer`, and packed into
+// one atlas that every agent shares. A texel holds which ink it is, never a colour: the shader
+// colours the inks for each agent, so the atlas is built once.
+//
+// There are three shapes, round, screen and one-eyed; the name picks one, and how it is topped.
+//
+// Inks: h H j shell, t T u body in the agent's colour, p P q joints (each light, mid, dark),
+// V visor, v its shine, E eye or lit face pixel, W glint, A lamp, B foot, M badge, G g crown, O outline,
+// S shadow on the ground.
+
+export const INKS = 'hHjtTupPqVvEWABMGgOS';
+
+const ROUND_HEAD = {
+  front: ['..hhHHHHj..', '.hHHHHHHHj.', '.HVVVVVVVj.', 'THVEEVEEVju', 'THVEEVEEVju', '.HHVVVVVHj.', '..jHHHHjj..'],
+  side: ['..hhHHHHj..', '.hHHHHHHHj.', '.HHHHHVVVV.', '.HHTuHVEEV.', '.HHTuHVEEV.', '.HHHHHHVVj.', '..jHHHHjj..'],
+  back: ['..hhHHHHj..', '.hHHHHHHHj.', '.HHHHHHHHj.', 'THHjjjjjHju', 'THHjHHHjHju', '.HHjjjjjHj.', '..jHHHHjj..'],
+};
+/** What stands on the head: the name picks one of four. The Operator wears the crown. */
+const TOPS = [['.....A.....', '.....q.....'], ['..A.....A..', '..q.....q..'], ['...........', '...AAAAA...'], ['.......A...', '......qq...']];
+const CROWN = ['..G..G..g..', '..GGGGGGg..'];
+const ROUND_BODY = {
+  front: ['....pPq....', '.ttTTTTTuu.', 'pPtTTMMTuPq', 'pPtTTMMTuPq', 'PqtTTTTTuqq', 'hj.uTTTu.hj'],
+  side: ['....pPq....', '...tTTTu...', '..tTpPTTu..', '..tTpPTTu..', '..tTPqTTu..', '...uhjuu...'],
+  back: ['....pPq....', '.ttTTTTTuu.', 'pPtTqqqTuPq', 'pPtTqMqTuPq', 'PqtTqqqTuqq', 'hj.uTTTu.hj'],
+};
+const SCREEN_HEAD = {
+  front: ['.hHHHHHHHj.', 'hHVVVVVVVHj', 'hHVVVVVVVHj', 'hHVEEVEEVHj', 'hHVEEVEEVHj', 'hHVVVVVVVHj', '.jjjjjjjjj.'],
+  side: ['..hHHHHHj..', '..hHHHHHVV.', '..hHqqHHVV.', '..hHqqHHVE.', '..hHHHHHVE.', '..hHHHHHVV.', '..jjjjjjj..'],
+  back: ['.hHHHHHHHj.', 'hHHHHHHHHHj', 'hHqqqqqqqHj', 'hHHHHHHHHHj', 'hHqqqqqqqHj', 'hHHHHHHHHHj', '.jjjjjjjjj.'],
+};
+const SCREEN_BODY = {
+  front: ['....pPq....', '..tTTTTTu..', 'pPtTMMMTuPq', 'pPtTTTTTuPq', 'PqtTTTTTuqq', 'hj.uuuuu.hj'],
+  side: ROUND_BODY.side,
+  back: ['....pPq....', '..tTTTTTu..', 'pPtqqqqquPq', 'pPtTTTTTuPq', 'Pqtqqqqquqq', 'hj.uuuuu.hj'],
+};
+const LENS_HEAD = {
+  front: ['..hhHHHHj..', '.hHVVVVVHj.', 'hHVVEEEVVHj', 'hHVVEEEVVHj', 'hHVVEEEVVHj', '.HHVVVVVHj.', '..jHHHHjj..'],
+  side: ['..hhHHHHj..', '.hHHHHVVVj.', '.HHHHVVEEV.', '.HHHHVVEEV.', '.HHHHVVEEV.', '.HHHHHVVVj.', '..jHHHHjj..'],
+  back: ROUND_HEAD.back,
+};
+const SHAPES = [{ head: ROUND_HEAD, body: ROUND_BODY }, { head: SCREEN_HEAD, body: SCREEN_BODY }, { head: LENS_HEAD, body: ROUND_BODY }];
+
+const FRONT_LEGS = [
+  ['..uuuuuuu..', '...pq.pq...', '...pq.pq...', '..hHj.hHj..', '..BBB.BBB..'],
+  ['..uuuuuuu..', '...pq.pq...', '..hHj.pq...', '..BBB.hHj..', '......BBB..'],
+  ['..uuuuuuu..', '...pq.pq...', '...pq.hHj..', '..hHj.BBB..', '..BBB......'],
+];
+const LEGS = {
+  front: FRONT_LEGS,
+  side: [
+    ['...uuuuu...', '....pPq....', '....pPq....', '....hHj....', '...BBBBB...'],
+    ['...uuuuu...', '...pq.pq...', '..pq...pq..', '..hj...hj..', '..BBB..BBB.'],
+    ['...uuuuu...', '....pPq....', '....pPq....', '...hjhHj...', '...BBBBB...'],
+  ],
+  back: FRONT_LEGS,
+};
+
+export const VIEWS = ['front', 'side', 'back'];
+/** Standing, the two steps of a walk, and seated (no legs). */
+export const POSES = 4;
+/** The pictures of each view and pose: every shape with every top, then the Operator, who is
+ * round and crowned. */
+export const KINDS = SHAPES.length * TOPS.length + 1;
+
+/** The rows of one picture before it is made finer. */
+export function rowsFor(view, pose, kind) {
+  const crowned = kind === KINDS - 1;
+  const shape = SHAPES[crowned ? 0 : Math.floor(kind / TOPS.length)];
+  const top = crowned ? CROWN : TOPS[kind % TOPS.length];
+  return [...top, ...shape.head[view], ...shape.body[view], ...(pose === 3 ? [] : LEGS[view][pose])];
+}
+
+/** The same picture with twice the pixels each way: corners rounded, shine and glints added,
+ * outlined. It grows by one more pixel on every side for the outline. */
+export function finer(rows) {
+  const at = (g, x, y) => (g[y] || '')[x] || '.';
+  const w = rows[0].length;
+  const two = Array.from({ length: rows.length * 2 }, () => Array(w * 2));
+  rows.forEach((row, y) => {
+    for (let x = 0; x < w; x++) {
+      const p = row[x], a = at(rows, x, y - 1), b = at(rows, x + 1, y), c = at(rows, x - 1, y), d = at(rows, x, y + 1);
+      const X = x * 2, Y = y * 2;
+      two[Y][X] = c === a && c !== d && a !== b ? a : p;
+      two[Y][X + 1] = a === b && a !== c && b !== d ? b : p;
+      two[Y + 1][X] = d === c && d !== b && c !== a ? c : p;
+      two[Y + 1][X + 1] = b === d && b !== a && d !== c ? d : p;
+    }
+  });
+  return Array.from({ length: two.length + 2 }, (_, y) => Array.from({ length: w * 2 + 2 }, (_, x) => {
+    const q = at(two, x - 1, y - 1), n = at(two, x - 1, y - 2), l = at(two, x - 2, y - 1);
+    if (q === '.') return [n, l, at(two, x, y - 1), at(two, x - 1, y)].some(k => k !== '.') ? 'O' : '.';
+    if (q === 'E' && at(two, x - 1, y - 3) !== 'E' && n === 'E' && l !== 'E') return 'W';
+    if (q === 'V' && n !== 'V' && n !== 'E') return 'v';
+    return q;
+  }).join(''));
+}
+
+/** The standing picture's size in pixels, and the empty border round every cell for the halos. */
+export const ART = { w: 24, h: 42 };
+export const PAD = 7;
+export const CELL = { w: ART.w + PAD * 2, h: ART.h + PAD * 2 };
+/** How far each light's halo reaches past it, in pixels. The face has none: a glow would blur
+ * its pattern. */
+const HALOS = { A: 7, G: 7 };
+
+/** The screen that carries the avatar pattern, in art pixels: 12 rows from `FACE_TOP`, in front
+ * all 5 columns of the pattern two pixels each with a dark border, from the side the near 3. */
+export const FACE_TOP = 6;
+export const FACE = { front: { left: 6, width: 12 }, side: { left: 13, width: 8 } };
+
+/** What the screen shows at `(x, y)` of its `width`: 0 dark border, else 1 + the pattern bit
+ * (row * 3 + column of the three left ones, mirrored) that lights it. */
+function faceBit(view, x, y) {
+  const i = (x - 1) >> 1, j = (y - 1) >> 1;
+  if (x < 1 || y < 1 || j > 4 || i > (view === 'front' ? 4 : 2)) return 0;
+  return 1 + j * 3 + (i > 2 ? 4 - i : i);
+}
+
+/**
+ * One cell, `CELL.w` × `CELL.h` texels of RGBA: R the ink (1 + its place in `INKS`, 0 empty),
+ * G the strength of the halo there, B the halo's ink, A on the face 1 + the pattern bit that
+ * lights the pixel. A picture stands on the cell's bottom
+ * border, so a seated one is as far down as a standing one.
+ */
+export function cellFor(view, pose, kind) {
+  const art = finer(rowsFor(view, pose, kind)), top = CELL.h - PAD - art.length;
+  const data = new Uint8Array(CELL.w * CELL.h * 4);
+  const inside = (x, y) => x >= 0 && y >= 0 && x < CELL.w && y < CELL.h;
+  const ink = (x, y, letter) => { data[(y * CELL.w + x) * 4] = INKS.indexOf(letter) + 1; };
+
+  // A shadow on the ground under a standing robot, behind its feet.
+  if (pose !== 3) {
+    for (let y = -2; y <= 2; y++) {
+      const half = y === -2 || y === 2 ? 7 : 10;
+      for (let x = -half; x < half; x++) ink(CELL.w / 2 + x, CELL.h - PAD - 1 + y, 'S');
+    }
+  }
+  art.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) if (row[x] !== '.') ink(PAD + x, top + y, row[x]);
+  });
+
+  const screen = FACE[view];
+  const onFace = new Set();
+  if (screen) {
+    for (let y = 0; y < 12; y++) {
+      for (let x = 0; x < screen.width; x++) {
+        const ax = screen.left + x, ay = FACE_TOP + y;
+        const corner = (x === 0 || x === screen.width - 1) && (y === 0 || y === 11);
+        if (corner || '.O'.includes(art[ay][ax])) continue;
+        const at = ((top + ay) * CELL.w + PAD + ax) * 4;
+        data[at] = INKS.indexOf('V') + 1;
+        data[at + 3] = faceBit(view, x, y);
+        onFace.add((top + ay) * CELL.w + PAD + ax);
+      }
+    }
+  }
+
+  const seen = new Set();
+  art.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) {
+      const light = row[x];
+      if (!(light in HALOS) || seen.has(`${x},${y}`)) continue;
+      // The box round this light's pixels.
+      const todo = [[x, y]], box = [x, x, y, y];
+      while (todo.length) {
+        const [i, j] = todo.pop(), key = `${i},${j}`;
+        if (seen.has(key) || art[j]?.[i] !== light) continue;
+        seen.add(key);
+        box[0] = Math.min(box[0], i); box[1] = Math.max(box[1], i); box[2] = Math.min(box[2], j); box[3] = Math.max(box[3], j);
+        todo.push([i + 1, j], [i - 1, j], [i, j + 1], [i, j - 1]);
+      }
+      const R = HALOS[light];
+      const x0 = box[0] - R, x1 = box[1] + 1 + R, y0 = box[2] - R, y1 = box[3] + 1 + R;
+      for (let j = y0; j < y1; j++) {
+        for (let i = x0; i < x1; i++) {
+          if (!inside(PAD + i, top + j) || onFace.has((top + j) * CELL.w + PAD + i)) continue;
+          const dx = ((i + 0.5 - x0) / (x1 - x0)) * 2 - 1, dy = ((j + 0.5 - y0) / (y1 - y0)) * 2 - 1;
+          const level = Math.round((Math.floor(Math.max(0, 1 - Math.hypot(dx, dy)) * 5 + 0.5) / 5) * 255);
+          const at = ((top + j) * CELL.w + PAD + i) * 4;
+          if (level > data[at + 1]) { data[at + 1] = level; data[at + 2] = INKS.indexOf(light) + 1; }
+        }
+      }
+    }
+  });
+  return data;
+}
+
+/** Every cell in one picture: across, the views by their poses; down, the kinds. */
+export function robotAtlas() {
+  const columns = VIEWS.length * POSES;
+  const width = columns * CELL.w, height = KINDS * CELL.h;
+  const data = new Uint8Array(width * height * 4);
+  VIEWS.forEach((view, v) => {
+    for (let pose = 0; pose < POSES; pose++) {
+      for (let kind = 0; kind < KINDS; kind++) {
+        const cell = cellFor(view, pose, kind);
+        for (let y = 0; y < CELL.h; y++) {
+          data.set(cell.subarray(y * CELL.w * 4, (y + 1) * CELL.w * 4), ((kind * CELL.h + y) * width + (v * POSES + pose) * CELL.w) * 4);
+        }
+      }
+    }
+  });
+  return { width, height, data };
+}
+
+/** How an agent's robot is made from its name's hash: its shape and top. */
+export function robotFor(hash, operator) {
+  if (operator) return { kind: KINDS - 1 };
+  const shape = (hash >>> 13) % SHAPES.length, top = (hash >>> 9) % TOPS.length;
+  return { kind: shape * TOPS.length + top };
+}

@@ -825,6 +825,7 @@ struct ConfigInner {
 pub struct RuntimeConfig {
     pub(crate) dashboard_auth: std::sync::OnceLock<Arc<crate::dashboard::Auth>>,
     home: Option<String>,
+    apply: parking_lot::Mutex<()>,
     inner: RwLock<ConfigInner>,
     use_view: bool,
     persist: Arc<AtomicBool>,
@@ -870,6 +871,7 @@ impl RuntimeConfig {
         Self {
             dashboard_auth: Default::default(),
             home: var("HOME"),
+            apply: parking_lot::Mutex::new(()),
             inner: RwLock::new(ConfigInner {
                 current: boot.clone(),
                 boot,
@@ -1014,7 +1016,8 @@ impl RuntimeConfig {
     }
 
     /// Validate and apply (or stage) a new value for `key`. Passing `None` or
-    /// an empty string reverts `key` to its default.
+    /// an empty string reverts `key` to its default. Concurrent writes reach
+    /// the bus in the same order as the configuration changes.
     ///
     /// # Errors
     ///
@@ -1023,6 +1026,9 @@ impl RuntimeConfig {
     pub fn set(&self, key: EnvKey, value: Option<String>) -> Result<EnvEntry, ConfigError> {
         let validated = validate_single(key, value.as_deref())?;
 
+        // Keep writers ordered through application, without holding the
+        // configuration lock while calling the bus.
+        let apply = self.apply.lock();
         let (entry, live_action) = {
             let mut inner = self.inner.write();
             inner.current.insert(key, validated.clone());
@@ -1054,12 +1060,17 @@ impl RuntimeConfig {
         };
 
         // Apply bus updates after releasing the config lock.
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_APPLY_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         match live_action {
             LiveAction::Traffic(Some(bus), mode) => bus.set_traffic_log(mode),
             LiveAction::Retention(Some(bus), retention) => bus.set_retention(retention),
             _ => {}
         }
 
+        drop(apply);
         let logged_value = if key.is_secret() {
             if entry.is_set {
                 REDACTED_DISPLAY
@@ -1263,4 +1274,66 @@ enum LiveAction {
     None,
     Traffic(Option<Arc<Bus>>, TrafficLog),
     Retention(Option<Arc<Bus>>, Retention),
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_APPLY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod live_apply_order_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn test_concurrent_live_sets_apply_in_config_order() {
+        for (first, value, second, next) in [
+            (EnvKey::ReadTtl, "15m", EnvKey::AgentTtl, "2h"),
+            (EnvKey::Observe, "1", EnvKey::Observe, "0"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = Arc::new(Bus::new(dir.path()).unwrap());
+            let cfg = Arc::new(RuntimeConfig::from_env(|_| None, false));
+            cfg.attach_bus(Arc::clone(&bus));
+
+            let (a_paused_tx, a_paused_rx) = mpsc::channel();
+            let (a_go_tx, a_go_rx) = mpsc::channel();
+            let cfg_a = Arc::clone(&cfg);
+            let a = std::thread::spawn(move || {
+                BEFORE_APPLY_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        let _ = a_paused_tx.send(());
+                        let _ = a_go_rx.recv();
+                    }));
+                });
+                cfg_a.set(first, Some(value.into())).unwrap();
+            });
+            a_paused_rx.recv().unwrap();
+
+            // Config readers must remain unblocked while a live apply is in flight.
+            assert_eq!(cfg.entry(first).effective, value);
+
+            let (b_done_tx, b_done_rx) = mpsc::channel();
+            let cfg_b = Arc::clone(&cfg);
+            let b = std::thread::spawn(move || {
+                cfg_b.set(second, Some(next.into())).unwrap();
+                let _ = b_done_tx.send(());
+            });
+            let _ = b_done_rx.recv_timeout(Duration::from_millis(50));
+            a_go_tx.send(()).unwrap();
+            a.join().unwrap();
+            b.join().unwrap();
+
+            assert_eq!(cfg.entry(second).effective, next);
+            if second == EnvKey::Observe {
+                assert_eq!(bus.traffic_log(), TrafficLog::Off);
+            } else {
+                assert_eq!(bus.retention().read_ttl, Duration::from_secs(15 * 60));
+                assert_eq!(bus.retention().agent_ttl, Duration::from_secs(2 * 60 * 60));
+            }
+        }
+    }
 }

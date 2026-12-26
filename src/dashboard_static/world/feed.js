@@ -185,11 +185,34 @@ export class Feed {
   async pollActivity() {
     if (!this.polling) return;
     try {
-      const page = await this.api('/activity?after=' + (this.latest ?? 0));
-      // The first page is history from before the World opened: no sparks for it.
-      const replay = this.latest === null || page.latest < this.latest;
-      this.latest = page.latest;
-      if (!replay) for (const e of activityToEvents(page, this.secure)) this.onEvent(e, false);
+      for (let pageCount = 0; pageCount < 8 && this.polling; pageCount++) {
+        const after = this.latest ?? 0;
+        const page = await this.api('/activity?after=' + after);
+        if (!this.polling) return;
+        const latest = Number(page?.latest) || 0;
+        // The first page is history from before the World opened, and a lower
+        // `latest` means the daemon restarted: advance to the head with no sparks.
+        if (this.latest === null || latest < this.latest) {
+          this.latest = latest;
+          break;
+        }
+        const events = page?.events || [];
+        for (const e of activityToEvents(page, this.secure)) this.onEvent(e, false);
+        if (!events.length) {
+          this.latest = latest;
+          break;
+        }
+        const lastSeq = Number(events[events.length - 1].seq) || 0;
+        if (lastSeq <= after) {
+          this.latest = Math.max(this.latest, latest);
+          break;
+        }
+        this.latest = lastSeq;
+        if (lastSeq >= latest) {
+          this.latest = latest;
+          break;
+        }
+      }
     } catch { /* the overview poll reports it */ }
     if (this.polling) this.later(() => this.pollActivity(), globalThis.document?.hidden ? ACTIVITY_MS * 4 : ACTIVITY_MS);
   }

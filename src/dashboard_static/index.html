@@ -1554,14 +1554,41 @@ async function refreshOverview(force) {
 async function pollActivity() {
   if (!state.paused) {
     try {
-      const r = await api('/activity?after=' + state.latest);
-      state.previews = r.previews;
-      if (r.latest < state.latest) state.feed = [];          // the daemon restarted
-      const first = r.events.length ? r.events[0].seq : Infinity;
-      state.feed.push(...r.events);
+      let first = Infinity;
+      let added = 0;
+      for (let pageCount = 0; pageCount < 8 && !state.paused; pageCount++) {
+        const after = state.latest;
+        const r = await api('/activity?after=' + after);
+        state.previews = r.previews;
+        const latest = Number(r.latest) || 0;
+        if (latest < after) {
+          state.feed = [];                                   // the daemon restarted
+          state.latest = latest;
+          first = Infinity;
+          added = 0;
+          break;
+        }
+        const events = r.events || [];
+        if (!events.length) {
+          state.latest = latest;
+          break;
+        }
+        if (first === Infinity) first = events[0].seq;
+        state.feed.push(...events);
+        added += events.length;
+        const lastSeq = Number(events[events.length - 1].seq) || 0;
+        if (lastSeq <= after) {
+          state.latest = Math.max(state.latest, latest);
+          break;
+        }
+        state.latest = lastSeq;
+        if (lastSeq >= latest) {
+          state.latest = latest;
+          break;
+        }
+      }
       if (state.feed.length > 2000) state.feed = state.feed.slice(-2000);
-      state.latest = r.latest;
-      if (r.events.length && state.view === 'activity') drawFeed(first);
+      if (added && state.view === 'activity') drawFeed(first);
     } catch (_) { /* shown by the overview poll */ }
   }
   setTimeout(pollActivity, 1500);

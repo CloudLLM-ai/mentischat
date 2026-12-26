@@ -1062,7 +1062,18 @@ async fn rotate(keys: &Keys<'_>, endpoint: &Endpoint) -> Result<(), ClientError>
             Ok(())
         }
         Err(e) => {
-            identity.abandon_rotation();
+            if matches!(
+                &e,
+                ClientError::Daemon {
+                    status: 400..=499,
+                    ..
+                }
+            ) {
+                identity.abandon_rotation();
+            } else {
+                // The server may have committed before the reply was lost.
+                eprintln!("Rotation outcome unknown. Run `mentischat client key rotate {}` again with the same server settings to reconcile the staged key.", keys.flags());
+            }
             Err(e)
         }
     }
@@ -1085,5 +1096,62 @@ mod listen_state_tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
         assert!(load_listen_state(&path).is_ok());
         assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn rotation_reconciles_uncertain_commit_and_discards_refusal() {
+        for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::CONFLICT] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys = Keys::new(dir.path(), "Alice", None);
+            let identity = Identity::open(dir.path(), "Alice").unwrap();
+            let staged = identity.dir().join("identity.key.next");
+            let bound = Arc::new(Mutex::new(identity.public().to_hex()));
+            let read = bound.clone();
+            let write = bound.clone();
+            let app =
+                Router::new()
+                    .route(
+                        "/agents/Alice/key",
+                        get(move || async move {
+                            Json(json!({"publicKey": read.lock().unwrap().clone()}))
+                        }),
+                    )
+                    .route(
+                        "/agents/Alice/key/rotate",
+                        axum::routing::post(move |Json(body): Json<Value>| async move {
+                            if status.is_server_error() {
+                                *write.lock().unwrap() =
+                                    body["new_key"].as_str().unwrap().to_owned();
+                            }
+                            (status, Json(json!({"error": "key_in_use"})))
+                        }),
+                    );
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = Endpoint::Local(socket.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+            let error = rotate(&keys, &endpoint).await.unwrap_err();
+            assert!(
+                matches!(error, ClientError::Daemon { status: code, .. } if code == status.as_u16()),
+                "{error}"
+            );
+            assert_eq!(staged.exists(), status.is_server_error());
+            if status.is_server_error() {
+                rotate(&keys, &endpoint).await.unwrap();
+                assert_eq!(
+                    keys.existing().unwrap().public().to_hex(),
+                    *bound.lock().unwrap()
+                );
+                assert!(!staged.exists());
+            }
+            server.abort();
+        }
     }
 }

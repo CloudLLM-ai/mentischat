@@ -1130,7 +1130,7 @@ fn closed_error() -> ClientError {
 /// trace, so the stream ends and the daemon takes back what was never
 /// acknowledged), or a shared ring record that cannot be read.
 fn route_frame(
-    val: Value,
+    mut val: Value,
     size: usize,
     link: &Link,
     incoming: &mpsc::Sender<Queued>,
@@ -1173,17 +1173,18 @@ fn route_frame(
             Ok(())
         }
         Some("messages") => {
-            let Some(arr) = val.get("messages").and_then(Value::as_array) else {
+            let Some(Value::Array(messages)) = val.get_mut("messages") else {
                 return Ok(());
             };
-            if arr.is_empty() {
+            let count = messages.len();
+            if count == 0 {
                 return Ok(());
             }
             fits(admit(
                 link,
                 incoming,
-                StreamEvent::Messages(arr.clone()),
-                arr.len(),
+                StreamEvent::Messages(std::mem::take(messages)),
+                count,
                 size,
             ))
         }
@@ -2054,6 +2055,51 @@ mod seen_tests {
 mod queue_tests {
     use super::*;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn routing_inline_messages_keeps_the_body_allocations() {
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let ws =
+            WebSocketStream::from_raw_socket(Transport::Unix(client), Role::Client, None).await;
+        let stream = ClientStream::from_socket(ws, "Alice");
+        let (tx, mut rx) = mpsc::channel(1);
+        for invalid in [json!([]), Value::Null, json!("bad")] {
+            route_frame(
+                json!({"type":"messages","messages":invalid}),
+                42,
+                &stream.link,
+                &tx,
+                &stream.control,
+            )
+            .unwrap();
+        }
+        assert!(rx.is_empty());
+        let messages = vec![json!({"body":"x".repeat(60 * 1024)}); 60];
+        let frame = json!({"type":"messages","messages":messages});
+        let pointers = |items: &[Value]| {
+            items
+                .iter()
+                .map(|m| m["body"].as_str().unwrap().as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let original = pointers(frame["messages"].as_array().unwrap());
+        let size = frame.to_string().len();
+        route_frame(frame, size, &stream.link, &tx, &stream.control).unwrap();
+        let queued = rx.try_recv().unwrap();
+        assert_eq!((queued.msgs, queued.bytes), (60, size));
+        let StreamEvent::Messages(delivered) = queued.event else {
+            panic!("expected messages")
+        };
+        assert_eq!(delivered, messages);
+        assert_eq!(
+            pointers(&delivered)
+                .iter()
+                .zip(original)
+                .filter(|(a, b)| **a == *b)
+                .count(),
+            60
+        );
+    }
 
     #[tokio::test]
     async fn coalesced_push_returns_exact_byte_charge() {

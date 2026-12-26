@@ -2723,6 +2723,8 @@ impl Dashboard {
             .is_none_or(|cur| !cur.eq_ignore_ascii_case(&room));
         self.selected_room = Some(room);
         if changed {
+            self.room_messages_for = None;
+            self.room_messages.clear();
             self.room_msg_scroll = 0;
             self.room_status = None;
             self.selected_participant = None;

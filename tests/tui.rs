@@ -1321,6 +1321,39 @@ fn tab_and_backtab_step_through_the_rooms_panes_before_leaving_the_tab() {
     assert_eq!(dash.focus(), Focus::Agents);
 }
 
+#[test]
+fn switching_rooms_discards_the_previous_transcript_until_refresh() {
+    let mut dash = dashboard();
+    dash.update_rooms(sample_rooms(), None);
+    for label in ["Rooms (2)", "#secret"] {
+        let (x, y) = find(&painted(&mut dash, 120, 34), label);
+        dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    }
+    dash.update_rooms(
+        sample_rooms(),
+        Some(("secret".into(), sample_room_messages())),
+    );
+    assert!(rendered(&mut dash, 120, 34).contains("Reply from Vega"));
+    let (x, y) = find(&painted(&mut dash, 120, 34), "pub #lobby");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(dash.selected_room(), Some("lobby"));
+    for refresh in [None, Some(("secret".into(), sample_room_messages()))] {
+        dash.update_rooms(sample_rooms(), refresh);
+        assert!(!rendered(&mut dash, 120, 34).contains("Reply from Vega"));
+        dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!dash.log_popup_open());
+    }
+
+    let mut lobby = sample_room_messages();
+    lobby.truncate(1);
+    lobby[0].text = Some("Welcome to the lobby".into());
+    dash.update_rooms(sample_rooms(), Some(("lobby".into(), lobby)));
+    dash.update_rooms(sample_rooms(), None);
+    assert!(rendered(&mut dash, 120, 34).contains("Welcome to the lobby"));
+    dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(dash.log_popup_open());
+}
+
 /// The top main panel offers clickable `Logs | Rooms` tabs; clicking `Rooms`
 /// opens a split chatroom viewer with public/private badges on the left and
 /// live messages on the right, using only terminal palette colors.

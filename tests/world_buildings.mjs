@@ -4,9 +4,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { buildingFor, typeFor, sizeFor, SIZES, entersDoor, solidHalf, TYPES } from '../src/dashboard_static/world/buildings.js';
-import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH } from '../src/dashboard_static/world/layout.js';
+import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH, FOOTER } from '../src/dashboard_static/world/layout.js';
 import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
-import { sideFor } from '../src/dashboard_static/world/layout.js';
 
 const room = (name, more = {}) => ({ name, agents: 4, private: false, secure: false, paused: false, ...more });
 /** The types a room gets whose name suggests none, each with a name that draws it. */
@@ -60,9 +59,8 @@ function vertices(building) {
   return [...points(building.geo, [0, 0, 0], 1), ...building.moving.flatMap(m => points(m.geo, m.at, m.wide ?? 1))];
 }
 
-test('every type stays on its plot, above the ground, with a whole mesh', () => {
-  // Every plot is as large as that of a room of eight, and a path's width lies between two.
-  const reach = (sideFor(8) / 2 + 0.45) * TILE;
+test('every type stays on its footer, above the ground, with a whole mesh', () => {
+  const reach = FOOTER;
   for (const agents of [1, 4, 8, 15, 30]) {
     for (let i = 0; i < 8; i++) {
       for (const name of [...Object.values(NAMES), 'keys']) {
@@ -127,7 +125,6 @@ test('every room\'s building grows with every size', () => {
 test('a join within a size leaves the building as it is', () => {
   for (const [, name, secure] of EVERY) {
     for (const [few, many] of [[1, 2], [3, 5], [6, 10], [11, 20], [21, 50]]) {
-      assert.equal(sideFor(few), sideFor(many), `${few} and ${many} share a plot size`);
       assert.deepEqual(buildingFor(room(name, { agents: few, secure })), buildingFor(room(name, { agents: many, secure })));
     }
   }

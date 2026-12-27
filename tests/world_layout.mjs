@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 import { avatarFor, avatarCell, AVATAR_OPERATOR } from '../src/dashboard_static/world/avatar.js';
-import { layoutRooms, sideFor, standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH, hallStep, coastAt, GAP, PLAZA, MIN_ISLAND, CITY_ROOMS, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
+import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH, hallStep, coastAt, PLAZA, MIN_ISLAND, CITY_ROOMS, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/avatar_vectors.json', import.meta.url), 'utf8'));
@@ -44,61 +44,6 @@ test('the operator is gold with its fixed face, never hashed', () => {
   }
 });
 
-
-const roomsOf = n => Array.from({ length: n }, (_, i) => ({ name: `room-${i}`, members: (i * 7) % 60 }));
-
-function assertNoOverlap(plots) {
-  const list = [...plots.values()];
-  for (let i = 0; i < list.length; i++) {
-    const a = list[i];
-    assert.ok(Math.abs(a.x) >= PLAZA + a.side / 2 || Math.abs(a.z) >= PLAZA + a.side / 2, `${a.name} is on the plaza`);
-    for (let j = i + 1; j < list.length; j++) {
-      const b = list[j], reach = (a.side + b.side) / 2 + GAP;
-      assert.ok(Math.abs(a.x - b.x) >= reach || Math.abs(a.z - b.z) >= reach, `${a.name} overlaps ${b.name}`);
-    }
-  }
-}
-
-test('the island layout is deterministic and does not depend on input order', () => {
-  const rooms = roomsOf(40);
-  const a = layoutRooms(rooms), b = layoutRooms([...rooms].reverse());
-  assert.equal(a.plots.size, b.plots.size);
-  for (const [k, p] of a.plots) assert.deepEqual(b.plots.get(k), p);
-  assert.equal(a.radius, b.radius);
-});
-
-test('no two buildings overlap, a path is left between them, and the plaza stays clear', () => {
-  for (const n of [1, 2, 9, 60, 300]) {
-    const { plots } = layoutRooms(roomsOf(n));
-    assert.equal(plots.size, n);
-    assertNoOverlap(plots);
-  }
-});
-
-test('buildings sit on whole tiles and grow in steps with their members', () => {
-  assert.equal(sideFor(0), 3);
-  assert.equal(sideFor(2), 3);
-  assert.equal(sideFor(3), 4);
-  assert.equal(sideFor(11), 6);
-  assert.equal(sideFor(1000), 8);
-  for (const p of layoutRooms(roomsOf(30)).plots.values()) {
-    assert.ok(Number.isInteger(p.x) && Number.isInteger(p.z));
-  }
-});
-
-test('a new room moves at most the rooms it collides with', () => {
-  const rooms = roomsOf(50);
-  const before = layoutRooms(rooms).plots;
-  const after = layoutRooms([...rooms, { name: 'zzz-newcomer', members: 3 }]).plots;
-  // Placed last by name, the newcomer cannot move anyone.
-  for (const [k, p] of before) assert.deepEqual(after.get(k), p);
-  assertNoOverlap(after);
-});
-
-test('the island stays compact: its radius grows like the square root of the room count', () => {
-  const small = layoutRooms(roomsOf(25)).radius, big = layoutRooms(roomsOf(400)).radius;
-  assert.ok(big < small * 7, `${small} -> ${big}`);
-});
 
 const crowdOf = (n, tag = '') => Array.from({ length: n }, (_, i) => ({ name: `${tag}agent-${String(i).padStart(3, '0')}`, listening: false }));
 /** The least room between any two of `spots`. */
@@ -165,7 +110,7 @@ test('a member waking or falling asleep moves few others', () => {
 });
 
 test('on a full island the crowds of neighbours keep to their own ground', () => {
-  const { plots, radius } = layoutRooms(Array.from({ length: CITY_ROOMS - 1 }, (_, i) => ({ name: `room-${i}`, members: 8 })));
+  const { plots, radius } = planIsland(NAMED(CITY_ROOMS - 1));
   const list = [...plots.values()], all = [];
   for (const plot of list) {
     const spots = standingSpots({ ...plot, ground: HOUSE }, crowdOf(60, plot.name), { plots: list, radius }).filter(Boolean);
@@ -313,6 +258,9 @@ test('lots left far out by deletions, shared or missing still draw', () => {
   const after = planIsland([...rooms, { name: 'd', lot: 1 }]);
   sound(after, 4);
   for (const r of rooms) assert.deepEqual(after.plots.get(r.name), before.plots.get(r.name), r.name);
+  // A deletion may move it: here lot 5 was free and borrowed last, and lot 1 is the new last.
+  const two = [{ name: 'e', lot: 5 }, { name: 'i', lot: 9 }], alone = [{ name: 'i', lot: 9 }];
+  assert.notDeepEqual(planIsland(alone).plots.get('i'), planIsland(two).plots.get('i'));
   // In a later stage it stands where its lot says.
   sound(planIsland(NAMED(20).map((r, i) => ({ ...r, lot: i * 3 }))), 20);
   // A room with no lot comes after the rest, by name, and so does the later of two with one.

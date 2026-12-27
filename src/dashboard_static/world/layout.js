@@ -1,20 +1,14 @@
 // Where everything stands on the island. Pure: no DOM, no WebGL, so tests/world_layout.mjs
 // can run it under node.
 //
-// One world unit is one floor tile. A room is a square building of `side` tiles, its centre on
-// a whole tile; a gap of at least GAP tiles keeps a path between any two buildings. Rooms are
-// placed in name order, each starting at an angle taken from a hash of its name and walking a
-// spiral outward until its square is free, so a room keeps its plot when others come and go
-// (only the rooms that collided with a newcomer can move) and the same rooms always give the
-// same island.
+// One world unit is one floor tile. The plan of the island (`planIsland`) gives each room a
+// square plot by the lot the dashboard holds for it, so the same rooms and lots give the same
+// island in every page.
 
 import { TILE } from './geo.js';
 
-/** Tiles kept free between two buildings, for the paths. */
-export const GAP = 2;
 /** Radius of the plaza in the middle, where the Operator stands and the town crier rings. */
 export const PLAZA = 5;
-const GOLDEN = Math.PI * (3 - Math.sqrt(5));
 
 /** FNV-1a 32 of a string's UTF-16 units, lowercased: a stable seed per room name. */
 export function seedOf(name) {
@@ -22,72 +16,6 @@ export function seedOf(name) {
   const s = String(name).toLowerCase();
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
   return h;
-}
-
-/** Side in tiles of a room's building: grows in steps with the member count, so a join rarely moves it. */
-export function sideFor(members) {
-  const n = Math.max(0, members | 0);
-  if (n <= 2) return 3;
-  if (n <= 5) return 4;
-  if (n <= 10) return 5;
-  if (n <= 20) return 6;
-  if (n <= 50) return 7;
-  return 8;
-}
-
-/**
- * Lay out `rooms` (`[{ name, members }]`, members a count). Returns
- * `{ plots: Map<lowercase name, {name, x, z, side}>, radius }`, `radius` being the distance
- * from the centre that the island must reach to hold every building.
- */
-export function layoutRooms(rooms) {
-  const sorted = [...rooms].sort((a, b) => {
-    const x = String(a.name).toLowerCase(), y = String(b.name).toLowerCase();
-    return x < y ? -1 : x > y ? 1 : 0;
-  });
-  const placed = [];
-  // A coarse grid of the placed squares keeps the overlap test short with hundreds of rooms.
-  const CELL = 12, grid = new Map();
-  const cellKey = (cx, cz) => cx * 100003 + cz;
-  const clear = (x, z, side) => {
-    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
-    for (let i = -1; i <= 1; i++) {
-      for (let j = -1; j <= 1; j++) {
-        const list = grid.get(cellKey(cx + i, cz + j));
-        if (!list) continue;
-        for (let n = 0; n < list.length; n++) {
-          const q = list[n], reach = (side + q.side) / 2 + GAP;
-          if (Math.abs(x - q.x) < reach && Math.abs(z - q.z) < reach) return false;
-        }
-      }
-    }
-    return true;
-  };
-  const plots = new Map();
-  let radius = PLAZA + 4;
-  for (const room of sorted) {
-    const side = sideFor(room.members);
-    const start = (seedOf(room.name) / 2 ** 32) * Math.PI * 2;
-    let plot = null;
-    for (let k = 0; k < 200000 && !plot; k++) {
-      // r grows with the square root of the step: the spiral covers the disc evenly.
-      const r = PLAZA + side / 2 + GAP + Math.sqrt(k) * 2.2;
-      const a = start + k * GOLDEN;
-      const x = Math.round(Math.cos(a) * r), z = Math.round(Math.sin(a) * r);
-      // Keep the plaza clear.
-      const reach = PLAZA + side / 2;
-      if (Math.abs(x) < reach && Math.abs(z) < reach) continue;
-      if (clear(x, z, side)) plot = { name: room.name, x, z, side };
-    }
-    if (!plot) continue;
-    placed.push(plot);
-    const key = cellKey(Math.floor(plot.x / CELL), Math.floor(plot.z / CELL));
-    if (!grid.has(key)) grid.set(key, []);
-    grid.get(key).push(plot);
-    plots.set(String(room.name).toLowerCase(), plot);
-    radius = Math.max(radius, Math.hypot(plot.x, plot.z) + plot.side * 0.75 + 3);
-  }
-  return { plots, radius: Math.ceil(radius) };
 }
 
 // ── Where the members of a room stand ──────────────────────────────────────
@@ -269,7 +197,7 @@ export function hallStep(x, z, half) {
 
 /** The smallest island drawn, so that an empty one still has room for its greenery. */
 export const MIN_ISLAND = 10;
-/** From this many rooms the island is a town: paved between plots, with avenues from the plaza. */
+/** From this many rooms a robot keeps to its own block's pavement. */
 export const CITY_ROOMS = 16;
 
 /** How far the coast at `angle` lies out, as a share of `radius + 2`. */
@@ -320,6 +248,12 @@ const jitter = (key, reach) => (((seedOf('q' + key) >>> 7) % 1000) / 500 - 1) * 
 
 const way = (a, b, width, kind) => ({ a, b, width, kind });
 
+/** Which way `w` runs, and how long it is: `[dx, dz, length]`, (dx, dz) a unit step from `a`. */
+export function along({ a, b }) {
+  const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  return [(b[0] - a[0]) / length, (b[1] - a[1]) / length, length];
+}
+
 /** The corners of the way from the door of the building at path lot `k` to the plaza. */
 function pathFrom(k, x, z) {
   const side = Math.sign(x) || 1, door = z + FOOTER;
@@ -337,8 +271,9 @@ function pathFrom(k, x, z) {
 }
 
 /** The first stage, for rooms holding `lots`, which are in ascending order: a room whose lot is
- * past the last path lot takes the last of those no other room holds, so that the next new
- * room, which takes the lowest free lot, moves no one. */
+ * past the last path lot borrows the last of those no other room holds, so that the next new
+ * room, which takes the lowest free lot, does not take its place. A deletion can still move a
+ * borrower: the lot it frees may be the last free one. */
 function paths(lots) {
   const free = PATH_LOTS.map((_, k) => k).filter(k => !lots.includes(k));
   const spare = free.slice(free.length - lots.filter(lot => lot >= PATH_LOTS.length).length);
@@ -357,7 +292,7 @@ function paths(lots) {
 /** The first `count` places of `stage`, nearest the middle first: rows of single buildings on
  * both sides of the main road across, every other row shifted by half a block. Each place is
  * the side of the island (`s`), the row (`r`), the block along it (`b`) and the middle. */
-function order_(stage, count) {
+function nearestPlaces(stage, count) {
   const { small, main, back, uneven, extra } = ROADS[stage];
   const pitch = 2 * FOOTER + small + 2 * KERB + extra, rows = small + 2 * KERB + 2 * FOOTER + back;
   // Row line `k`: 0 is the main road across, the others small streets either side of it.
@@ -386,7 +321,7 @@ function order_(stage, count) {
 /** A later stage, for rooms holding `lots`, which are in ascending order. */
 function grid(stage, lots) {
   const { small, main, back } = ROADS[stage];
-  const { places, line, left } = order_(stage, lots.at(-1) + 1);
+  const { places, line, left } = nearestPlaces(stage, lots.at(-1) + 1);
   const taken = lots.map(lot => places[lot]), ways = [];
   // How far out each street goes, on each side.
   const reach = new Map(), crossed = new Set();
@@ -429,6 +364,28 @@ function grid(stage, lots) {
   return { spots: taken.map(p => [p.s * p.x, p.z]), ways };
 }
 
+/** How far apart the lamps stand along a marked road, and how far along it the first is. */
+const LAMP_EVERY = 104, FIRST_LAMP = 100;
+
+/** Lamps on the pavements of `ways`, on one side then the other, never on another way. */
+function lampsBy(ways) {
+  const lamps = [];
+  const on = (w, x, z) => {
+    const [dx, dz, length] = along(w);
+    const u = (x - w.a[0]) * dx + (z - w.a[1]) * dz, v = (x - w.a[0]) * -dz + (z - w.a[1]) * dx;
+    return Math.abs(v) < w.width / 2 + 3 && u > -4 && u < length + 4;
+  };
+  for (const w of ways) {
+    const [dx, dz, length] = along(w);
+    for (let s = FIRST_LAMP, k = 0; s < length - 10; s += LAMP_EVERY, k++) {
+      const side = (k % 2 ? 1 : -1) * (w.width / 2 + KERB / 2);
+      const x = w.a[0] + dx * s - dz * side, z = w.a[1] + dz * s + dx * side;
+      if (!ways.some(other => other !== w && on(other, x, z))) lamps.push([x, z]);
+    }
+  }
+  return lamps;
+}
+
 /** The smallest radius, in tiles, whose coast clears every footer, way and the plaza. */
 function shoreFor(spots, ways) {
   let radius = MIN_ISLAND;
@@ -449,10 +406,10 @@ function shoreFor(spots, ways) {
 }
 
 /**
- * The island of `rooms` (`[{ name, lot }]`): `{ stage, plots, ways, radius }`. `plots` maps a
+ * The island of `rooms` (`[{ name, lot }]`): `{ stage, plots, ways, lamps, radius }`. `plots` maps a
  * lowercase name to `{ name, x, z, side }` in tiles; `ways` are straight stretches
  * `{ a: [x, z], b: [x, z], width, kind }` in art units, along x or z, `kind` one of 'path',
- * 'door', 'cross', 'street' and 'main'; `radius` is in tiles. The order of `rooms` does not
+ * 'door', 'cross', 'street' and 'main'; `lamps` are `[x, z]` in art units; `radius` is in tiles. The order of `rooms` does not
  * matter. A room with no lot, or with a lot that a room before it by name has, comes after the rest.
  */
 export function planIsland(rooms) {
@@ -470,5 +427,5 @@ export function planIsland(rooms) {
     const [x, z] = spots[at];
     return [lower(sorted[i]), { name: sorted[i].name, x: x / TILE, z: z / TILE, side: PLOT_SIDE }];
   }));
-  return { stage, plots, ways, radius: shoreFor(spots, ways) };
+  return { stage, plots, ways, lamps: stage > 1 ? lampsBy(ways) : [], radius: shoreFor(spots, ways) };
 }

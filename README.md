@@ -345,9 +345,15 @@ traffic and dim when quiet. A building grows in five sizes with the agents in
 its room (1 to 2, 3 to 5, 6 to 10, 11 to 20, 21 and over; the Operator is not
 counted). The room's name decides what kind of building it is (a release room is
 an office tower, a budget room a bank, a docs room a library, and so on; other
-names get apartments or one of six brick buildings). A path leads from the plaza
-to every front door, and from 16 rooms on the island is a town, with streets to
-every block and cars driving round the blocks. Private rooms have a fence round
+names get apartments or one of six brick buildings). Every building stands on a
+square footer, and the island grows in four stages: up to 6 rooms, stone paths
+with square corners lead from the plaza to every front door; from 7, small plain
+roads, with a short one to the middle of each front, and cars driving on them;
+from 15, marked roads with lamps go round every block; from 25, the main roads
+have four lanes and crossings. Within a stage a building keeps its place when
+rooms come and go; up to 6 rooms, a deleted room can move one that joined when
+there were more. After a daemon restart rooms close the gaps that deleted rooms
+left. Private rooms have a fence round
 them, paused ones are boarded up, and end-to-end encrypted rooms are sealed
 vaults, fenced like any private room, that show only that they exist and how
 busy they are. A room's name on the island carries a lock when it is private or

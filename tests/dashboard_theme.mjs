@@ -341,3 +341,58 @@ test('opening Mail refreshes the counts once it has loaded, and a poll does not'
   await context.loadMail(true);
   assert.deepEqual(calls.slice(1), ['/dashboard/api/mail', '/dashboard/api/overview']);
 });
+
+// A page whose logs are new elements each time it is drawn, as in a browser.
+function redrawnPage() {
+  const logs = {}, posts = [];
+  const stub = () => ({innerHTML: '', textContent: '', hidden: false, dataset: {}, elements: {}, addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; }, focus() {}});
+  // Setting a container's HTML drops the logs it held and makes the ones it names.
+  const container = holds => {
+    let html = '';
+    return {...stub(), get innerHTML() { return html; }, set innerHTML(v) {
+      html = v;
+      for (const id of holds) delete logs[id];
+      for (const [, id, of] of v.matchAll(/class="log" id="([a-z-]+)" data-of="([^"]*)"/g)) logs[id] = {...stub(), dataset: {of}, scrollHeight: 500, scrollTop: 0, clientHeight: 100};
+    }};
+  };
+  const app = container(['chat-log', 'mail-log']), slot = container(['chat-log']), stubs = new Map();
+  const find = id => id === 'app' ? app : id === 'chat-slot' ? slot : id === 'chat-log' || id === 'mail-log' ? logs[id] ?? null : stubs.get(id) ?? stubs.set(id, stub()).get(id);
+  const context = vm.createContext({
+    document: {hidden: false, getElementById: find, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: (url, opts) => { if (opts?.method === 'POST') posts.push(url); return new Promise(() => {}); },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  const room = name => ({room: name, signed: true, public: true, encrypted: false, members: [{agent: 'Operator', role: 'operator'}], invited: [], banned: [], messages: 1});
+  state.overview = {dashboard: {operator: {name: 'Operator'}}, agents: [], rooms: [room('lobby'), room('den')]};
+  const open = name => {
+    state.view = 'rooms';
+    state.room = name;
+    state.chat = {room: name, error: null, messages: [{id: '7', from: 'Vega', room: name, text: 'hi', signed: true, verified: true, createdAt: 0}]};
+  };
+  return {context, state, logs, posts, open};
+}
+
+test('a page drawn again keeps a log where its reader left it, and only that room\'s', () => {
+  const {context, state, logs, posts, open} = redrawnPage();
+  open('lobby');
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 500, 'a room opens at its end');
+  logs['chat-log'].scrollTop = 40;
+  posts.length = 0;
+  state.readUpTo.clear();
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 40);
+  assert.deepEqual(posts, [], 'the newest message is not on screen');
+  open('den');
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 500);
+
+  state.view = 'mail';
+  context.renderMail();
+  logs['mail-log'].scrollTop = 40;
+  context.renderMail();
+  assert.equal(logs['mail-log'].scrollTop, 40);
+});

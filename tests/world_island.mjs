@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
 import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
-import { planIsland, standingSpots, loiterSpots, coastAt, along, OPERATOR_START, FIGURE, DOOR_WAY, OUTSIDE_ONE_IN, OUTSIDE_MOST, REACH, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
+import { planIsland, loiterSpots, coastAt, along, OPERATOR_START, FIGURE, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 
 /** The plan of `n` rooms, as the view hands it to the island; every tenth room is private. */
@@ -198,56 +198,10 @@ const HALF = (FIGURE / 2) * TILE, LAMP = 2.6;
 const into = ([x0, z0, x1, z1], x, z) => x > x0 - HALF + 0.01 && x < x1 + HALF - 0.01 && z > z0 - HALF + 0.01 && z < z1 + HALF - 0.01;
 const lampBox = ([x, z]) => [x - LAMP, z - LAMP, x + LAMP, z + LAMP];
 
-/** The members of every room of `it` standing outside, each room holding `count`, with its
- * building; every fourth room is private. */
-function crowds(it, count) {
-  const list = it.plots.map((p, i) => ({ ...p, private: i % 4 === 1 }));
-  return list.map(plot => {
-    const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: plot.private });
-    const members = Array.from({ length: count }, (_, i) => ({ name: `${plot.name}-agent-${i}`, listening: false }));
-    const spots = standingSpots({ ...plot, ground, walls }, members, { ...it, plots: list }).filter(Boolean);
-    return { plot, ground, walls, spots };
-  });
-}
-
-test('robots stand clear of ways, lamps, saplings and walls, near their own building, at every stage', () => {
-  for (const n of [1, 4, 6, 9, 14, 15, 24, 25, 48]) {
-    const it = plan(n), roads = [...it.ways.map(under), ...it.lamps.map(lampBox)];
-    for (const count of [1, 3, 4, 12, 18, 30, 60]) {
-      const all = [];
-      for (const { plot, ground, walls, spots } of crowds(it, count)) {
-        const at = `${plot.name} of ${n} with ${count}`;
-        const share = Math.min(Math.ceil(count / OUTSIDE_ONE_IN), OUTSIDE_MOST);
-        // A private room has less ground: its fence takes it, and a very full one may take all.
-        if (plot.private) assert.ok(spots.length <= share && spots.length >= (count < 30 ? 1 : 0), `${at}: ${spots.length} outside`);
-        else assert.equal(spots.length, share, `${at}: ${spots.length} outside`);
-        const inside = it.stage > 1 && plot.private;
-        for (const [x, z] of spots) {
-          const dx = x - plot.x, dz = z - plot.z, u = x * TILE, v = z * TILE;
-          for (const road of roads) assert.ok(!into(road, u, v), `${at}: on a way or a lamp at ${[u, v]}`);
-          if (!plot.private) assert.ok(Math.hypot(Math.abs(dx * TILE) - SAPLING, Math.abs(dz * TILE) - SAPLING) >= HALF, `${at}: in a tree`);
-          assert.ok(!(dz > 0 && Math.abs(dx) < DOOR_WAY - 0.01), `${at}: in the way to the door`);
-          const box = inside ? walls : ground;
-          assert.ok(Math.hypot(Math.max(box.x0 - dx, dx - box.x1, 0), Math.max(box.z0 - dz, dz - box.z1, 0)) > 0 || it.stage > 1, `${at}: in the building`);
-          if (inside) assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) * TILE <= 40 + 0.01, `${at}: past its fence`);
-          else if (it.stage > 1) assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) * TILE + HALF <= FOOTER + KERB + 0.01, `${at}: in the road`);
-          else assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) <= REACH + 0.01, `${at}: out of reach`);
-          for (const q of it.plots) {
-            if (q.name !== plot.name) assert.ok(Math.hypot(x - q.x, z - q.z) > Math.hypot(dx, dz), `${at}: nearer ${q.name}`);
-          }
-          all.push([x, z]);
-        }
-      }
-      all.forEach(([x, z], i) => assert.ok(all.slice(0, i).every(([a, b]) => Math.hypot(x - a, z - b) >= FIGURE - 1e-6), `${n} with ${count}: two on one another`));
-    }
-  }
-});
-
 test('no car drives through a robot', () => {
   for (const n of [7, 9, 14, 30]) {
     const it = plan(n), { cars } = buildIsland(it);
-    const gathered = crowds(it, 30).flatMap(c => c.spots);
-    const robots = [...gathered, ...loiterSpots(40, it)].map(([x, z]) => [x * TILE, z * TILE]);
+    const robots = loiterSpots(400, it).map(([x, z]) => [x * TILE, z * TILE]);
     for (const car of cars) {
       // Up and back, in steps far shorter than a figure.
       for (let t = 0; t < (2 * car.length) / 26; t += 0.08) {
@@ -266,8 +220,6 @@ test('those in no room stand on free ground nearest the fountain, and none is le
   const { x: ox, z: oz } = OPERATOR_START;
   for (const n of [0, 4, 9, 15, 48, 200]) {
     const it = plan(n), free = loiterSpots(400, it), roads = [...it.ways.map(under), ...it.lamps.map(lampBox)];
-    // Every place a crowd may stand, however many its members.
-    const crowded = [1, 4, 12, 60].flatMap(count => crowds(it, count).flatMap(c => c.spots));
     assert.equal(free.length, 400, `${n}: ${free.length}`);
     free.forEach(([x, z], i) => {
       const u = x * TILE, v = z * TILE;
@@ -279,7 +231,7 @@ test('those in no room stand on free ground nearest the fountain, and none is le
       // Beyond the second stage the plaza's edge is road.
       if (it.stage && !fountain) assert.ok(!into([-SQUARE, -SQUARE, SQUARE, SQUARE], u, v), `${n}: on the road round the fountain`);
       assert.ok(Math.hypot(x - ox, z - oz) >= FIGURE - 1e-6, `${n}: where the Operator starts`);
-      for (const [a, b] of [...crowded, ...free.slice(0, i)]) assert.ok(Math.hypot(x - a, z - b) >= FIGURE - 1e-6, `${n}: on another`);
+      for (const [a, b] of free.slice(0, i)) assert.ok(Math.hypot(x - a, z - b) >= FIGURE - 1e-6, `${n}: on another`);
     });
     // The island alone decides them, and one more agent moves no other.
     assert.deepEqual(loiterSpots(400, it), free);
@@ -290,16 +242,3 @@ test('those in no room stand on free ground nearest the fountain, and none is le
   for (const [x, z] of loiterSpots(20, plan(4))) assert.ok(Math.hypot(x, z) < 8 && Math.hypot(x, z) < coastAt(Math.atan2(z, x), plan(4).radius));
 });
 
-test('a private room of 1, 4 or 12 members shows someone at every stage', () => {
-  for (const n of [4, 12, 20, 200]) {
-    const it = plan(n);
-    for (const plot of it.plots) {
-      for (const count of [1, 4, 12]) {
-        const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: true });
-        const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
-        const spots = standingSpots({ ...plot, private: true, ground, walls }, members, it);
-        assert.ok(spots.some(Boolean), `${plot.name} of ${n}: nobody of ${count}`);
-      }
-    }
-  }
-});

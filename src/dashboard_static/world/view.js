@@ -10,7 +10,7 @@ import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { planIsland, standingSpots, loiterSpots, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
+import { planIsland, loiterSpots, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
@@ -577,7 +577,7 @@ class WorldView {
     return { x, y, z, look: kind + 16 * a.pattern, flags, phase: (a.hash % 1000) / 1000, heading, color, key: agent.key };
   }
 
-  /** Where every agent stands now: around its home building, on the plaza, or in the hall. */
+  /** Where every agent stands now: inside its home building, out on the island, or in the hall. */
   placeAgents() {
     const s = this.scene;
     if (!s) return;
@@ -586,32 +586,16 @@ class WorldView {
     /** Agents inside their building, who are not drawn: where each would start from. */
     this.inside = new Map();
     if (this.mode === 'island') {
-      const groups = new Map(), loose = [];
+      const loose = [];
       for (const a of w.agents.values()) {
         if (a.operator) continue;
-        const home = homeRoom(a);
-        if (home && this.plotIndex.has(home)) {
-          if (!groups.has(home)) groups.set(home, []);
-          groups.get(home).push(a);
-        } else loose.push(a);
+        // In a room it is inside that building: not drawn, and what starts from it starts at
+        // the door.
+        const plot = this.plots[this.plotIndex.get(homeRoom(a))];
+        if (plot) this.inside.set(a.key, [plot.x, 0, plot.z + plot.building.ground.z1]);
+        else loose.push(a);
       }
       const around = { ...this.plan, plots: this.plots, radius: this.radius };
-      for (const [key, members] of groups) {
-        const plot = this.plots[this.plotIndex.get(key)];
-        members.sort((x, y) => (x.key < y.key ? -1 : 1));
-        const spots = standingSpots({ ...plot, ground: plot.building.ground, walls: plot.building.walls },
-          members.map(a => ({ name: a.key, listening: a.listening })), around);
-        // Gathered near their building, facing out from it. The rest are inside: not drawn, and
-        // what starts from them starts at its door.
-        members.forEach((a, i) => {
-          if (!spots[i]) {
-            this.inside.set(a.key, [plot.x, 0, plot.z + plot.building.ground.z1]);
-            return;
-          }
-          const [x, z] = spots[i];
-          list.push(this.spriteFor(a, x, z, Math.atan2(x - plot.x, z - plot.z)));
-        });
-      }
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
       const free = loiterSpots(loose.length, around);
       loose.forEach((a, i) => {
@@ -838,6 +822,13 @@ class WorldView {
   }
 
   // ── Effects ──────────────────────────────────────────────────────────────
+
+  /** The name of the room `name` is inside, on the island, else null. */
+  indoors(name) {
+    const key = lower(name);
+    if (this.mode !== 'island' || !this.inside.has(key)) return null;
+    return this.world.rooms.get(homeRoom(this.world.agents.get(key)))?.name ?? null;
+  }
 
   spritePos(name, lift = 1.6) {
     const i = this.spriteOf.get(lower(name));
@@ -1413,7 +1404,10 @@ class WorldView {
       const p = this.spritePos(key, 0);
       if (p) this.orbit.flyTo({ x: p[0], z: p[2], zoom: Math.min(this.orbit.goal.zoom, 26) });
       const a = this.world.agents.get(key);
-      if (a) this.announce(`Following ${a.name}.`);
+      if (!a) return;
+      this.announce(`Following ${a.name}.`);
+      const home = this.indoors(key);
+      if (home) this.toast(`${a.name} is inside #${home}.`);
     }
   }
 
@@ -1788,7 +1782,8 @@ class WorldView {
     paintAvatar(d.cardPortrait, c.name, operator, 56);
     d.cardName.textContent = c.name + (operator ? ' (the Operator: you)' : '');
     d.cardRuns.textContent = about.runs;
-    d.cardStatus.textContent = [about.status, about.waiting].filter(Boolean).join(' · ');
+    const home = this.indoors(c.key);
+    d.cardStatus.textContent = [about.status, about.waiting, home && `inside #${home}`].filter(Boolean).join(' · ');
     d.cardKey.textContent = `key ${about.key}`;
     const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     const body = [];

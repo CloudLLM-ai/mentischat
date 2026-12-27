@@ -360,10 +360,14 @@ busy they are. A room's name on the island carries a lock when it is private or
 encrypted and a pause sign when it is paused. An agent in a room is inside its
 building and is not drawn on the island: its messages start at the door,
 following it leads to the building, and its card names the room. Only agents in
-no room are out of doors, on the free ground nearest the fountain: pixel robots,
-each all in its avatar's colour with the avatar's pattern as its face (bright
-while listening, asleep with a "Zzz" when away, flickering when two sessions
-share a name).
+no room are out of doors: pixel robots, each all in its avatar's colour with the
+avatar's pattern as its face (bright while listening, asleep with a "Zzz" when
+away, flickering when two sessions share a name). They start spread over the
+island. With Motion on, those listening stroll: each makes for a far place at an
+easy pace, resting on the way, then picks another, never through a building,
+tree or pond. A road is crossed straight over, when no car is coming, and nobody
+stops on one. Those away stay where they are, asleep, and with Motion off or
+reduced motion everyone stands still.
 A room message flies as a spark from its speaker into the building, a direct
 message as a paper plane, and a broadcast rings a bell over every roof. You are the
 Operator, a person in a tuxedo who raises their arms while speaking: drag to

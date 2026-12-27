@@ -222,7 +222,7 @@ function* streets(g, land, { plots, ways, lamps, stage }) {
 }
 
 /** Ponds, trees, bushes, flowers and rocks on the open grass. */
-function* greenery(g, land, radius, plants) {
+function* greenery(g, land, radius, plants, ponds) {
   const cells = Math.ceil((radius * TILE * 1.11) / STEP);
   for (let i = -cells; i <= cells; i++) {
     yield;
@@ -233,6 +233,7 @@ function* greenery(g, land, radius, plants) {
       if (k < 0.035 && land.free(x, z, 22)) {
         g.lathe(x, 0, z, [[0, 21, 0xc9d2e8], [1.4, 21, 0xc9d2e8], [1.4, 18, 0x2a90c0, [KIND.water]], [1.5, 18, 0x2a90c0, [KIND.water]]], 12);
         land.take(x, z, 21);
+        ponds.push([x, z, 21]);
         continue;
       }
       if (!land.free(x, z, 8)) continue;
@@ -257,16 +258,17 @@ function flowers(g, x, z, i, j) {
 
 /**
  * The island of `plan` (`planIsland`, with `plots` a list, each `{ x, z, private }` in tiles): the
- * mesh of its ground, `plants` (`{ kind, x, z, scale }` in art units) and its `cars`. It yields
+ * mesh of its ground, `plants` (`{ kind, x, z, scale }` in art units), `ponds` (`[x, z, radius]`
+ * in art units) and its `cars`. It yields
  * between small steps, so it can be built over several frames.
  */
 export function* islandSteps(plan) {
-  const geo = new Geo(), plants = [], land = ground();
+  const geo = new Geo(), plants = [], ponds = [], land = ground();
   shore(geo, plan.radius);
   land.take(0, 0, SQUARE + 6);
   yield* streets(geo, land, plan);
-  yield* greenery(geo, land, plan.radius, plants);
-  return { geo, plants, cars: carsFor(plan) };
+  yield* greenery(geo, land, plan.radius, plants, ponds);
+  return { geo, plants, ponds, cars: carsFor(plan) };
 }
 
 /** The island of `islandSteps`, built at once. */

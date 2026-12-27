@@ -10,7 +10,7 @@ import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { planIsland, loiterSpots, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
+import { planIsland, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
@@ -19,10 +19,13 @@ import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, 
 import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
+import { Strollers } from './stroll.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
+/** The milliseconds a frame spends on the graph the strollers walk on. */
+const STROLL_MS = 2;
 const MAX_LABELS = 40;
 const WALK_SPEED = 7;
 /** A stage this narrow or narrower opens no conversation by itself. */
@@ -110,6 +113,8 @@ class WorldView {
     // Where each agent stood when last placed (kept after it goes, for its fade-out), and the
     // agent action card when open: `{ key, name, view, pending, info }`.
     this.spots = new Map();
+    /** Those in no room, out on the island. */
+    this.strollers = new Strollers();
     this.card = null;
     this.focus = -1;
     this.hover = null;
@@ -597,10 +602,14 @@ class WorldView {
       }
       const around = { ...this.plan, plots: this.plots, radius: this.radius };
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
-      const free = loiterSpots(loose.length, around);
+      this.solid = s.solid;
+      const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, s.roadCars);
       loose.forEach((a, i) => {
-        const [x, z] = free[i];
-        list.push(this.spriteFor(a, x, z, Math.atan2(x, z)));
+        const walker = walkers[i];
+        walker.awake = a.listening;
+        walker.walking &&= a.listening && !this.reduced;
+        walker.sprite = list.length;
+        list.push(this.spriteFor(a, walker.x, walker.z, walker.heading, walker.walking ? 32 : 0));
       });
     } else {
       const room = w.rooms.get(this.hall);
@@ -627,6 +636,34 @@ class WorldView {
     this.stats.sprites = list.length;
     this.dom.counts.textContent = `${w.rooms.size} rooms · ${w.agents.size} agents`;
     this.fillFollowList();
+  }
+
+  /** Those in no room who are listening stroll about, unless motion is off. */
+  stroll(dt) {
+    if (this.mode !== 'island') return;
+    // A changed island's greenery is built over a few frames: place again when it arrives.
+    if (this.scene.solid !== this.solid) this.placeAgents();
+    this.strollers.work(STROLL_MS);
+    let moved = false;
+    for (const walker of this.strollers.list) {
+      if (this.reduced) walker.walking = false;
+      else this.strollers.step(walker, dt, this.op, this.time);
+      const i = walker.sprite, sp = this.spriteAt[i], flags = (sp.flags & ~32) | (walker.walking ? 32 : 0);
+      if (sp.flags !== flags) {
+        sp.flags = flags;
+        this.scene.setSpriteFlags(i, flags);
+        moved = true;
+      }
+      if (sp.x !== walker.x || sp.z !== walker.z) {
+        const spot = this.spots.get(walker.key);
+        spot[0] = sp.x = walker.x;
+        spot[2] = sp.z = walker.z;
+        this.scene.moveSprite(i, walker.x, 0, walker.z);
+        this.scene.setSpriteHeading(i, walker.heading);
+        moved = true;
+      }
+    }
+    if (moved) this.scene.commitSprites();
   }
 
   /** The agents at a hall's table, in the order of their seats. */
@@ -991,6 +1028,7 @@ class WorldView {
     const s = this.scene, u = s.u;
     this.fadeLook(now);
     if (this.shapeDirty) this.rebuild();
+    this.stroll(dt);
     this.walk(dt);
     if (this.followed && this.mode === 'island') {
       const p = this.spritePos(this.followed, 0);

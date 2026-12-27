@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
 import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
-import { planIsland, loiterSpots, coastAt, along, OPERATOR_START, FIGURE, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
+import { planIsland, coastAt, along, FIGURE, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 
 /** The plan of `n` rooms, as the view hands it to the island; every tenth room is private. */
@@ -197,48 +197,3 @@ const HALF = (FIGURE / 2) * TILE, LAMP = 2.6;
 /** Whether a figure at `(x, z)` (art units) reaches into the rectangle. */
 const into = ([x0, z0, x1, z1], x, z) => x > x0 - HALF + 0.01 && x < x1 + HALF - 0.01 && z > z0 - HALF + 0.01 && z < z1 + HALF - 0.01;
 const lampBox = ([x, z]) => [x - LAMP, z - LAMP, x + LAMP, z + LAMP];
-
-test('no car drives through a robot', () => {
-  for (const n of [7, 9, 14, 30]) {
-    const it = plan(n), { cars } = buildIsland(it);
-    const robots = loiterSpots(400, it).map(([x, z]) => [x * TILE, z * TILE]);
-    for (const car of cars) {
-      // Up and back, in steps far shorter than a figure.
-      for (let t = 0; t < (2 * car.length) / 26; t += 0.08) {
-        const at = carAt(car, t), cos = Math.abs(Math.cos(at.turn)), sin = Math.abs(Math.sin(at.turn));
-        const hx = 10.6 * cos + 5 * sin, hz = 10.6 * sin + 5 * cos;
-        for (const [x, z] of robots) {
-          if (Math.abs(x - at.x) > 20 || Math.abs(z - at.z) > 20) continue;
-          assert.ok(Math.hypot(Math.max(Math.abs(x - at.x) - hx, 0), Math.max(Math.abs(z - at.z) - hz, 0)) >= HALF - 0.01, `${n}: a car drives through a robot at ${[x, z]}`);
-        }
-      }
-    }
-  }
-});
-
-test('those in no room stand on free ground nearest the fountain, and none is left out', () => {
-  const { x: ox, z: oz } = OPERATOR_START;
-  for (const n of [0, 4, 9, 15, 48, 200]) {
-    const it = plan(n), free = loiterSpots(400, it), roads = [...it.ways.map(under), ...it.lamps.map(lampBox)];
-    assert.equal(free.length, 400, `${n}: ${free.length}`);
-    free.forEach(([x, z], i) => {
-      const u = x * TILE, v = z * TILE;
-      // The fountain's pavement covers the ends of the main roads: nobody there stands on one.
-      const fountain = Math.hypot(x, z) <= 2.4;
-      if (!fountain) for (const road of roads) assert.ok(!into(road, u, v), `${n}: on a way or a lamp`);
-      for (const p of it.plots) assert.ok(!into([p.x * TILE - FOOTER, p.z * TILE - FOOTER, p.x * TILE + FOOTER, p.z * TILE + FOOTER], u, v), `${n}: on ${p.name}'s footer`);
-      assert.ok(Math.hypot(u, v) >= 34 + HALF, `${n}: in the fountain`);
-      // Beyond the second stage the plaza's edge is road.
-      if (it.stage && !fountain) assert.ok(!into([-SQUARE, -SQUARE, SQUARE, SQUARE], u, v), `${n}: on the road round the fountain`);
-      assert.ok(Math.hypot(x - ox, z - oz) >= FIGURE - 1e-6, `${n}: where the Operator starts`);
-      for (const [a, b] of free.slice(0, i)) assert.ok(Math.hypot(x - a, z - b) >= FIGURE - 1e-6, `${n}: on another`);
-    });
-    // The island alone decides them, and one more agent moves no other.
-    assert.deepEqual(loiterSpots(400, it), free);
-    assert.deepEqual(loiterSpots(30, it), free.slice(0, 30));
-  }
-  assert.deepEqual(loiterSpots(0, plan(4)), []);
-  // A few stand on land, near the middle.
-  for (const [x, z] of loiterSpots(20, plan(4))) assert.ok(Math.hypot(x, z) < 8 && Math.hypot(x, z) < coastAt(Math.atan2(z, x), plan(4).radius));
-});
-

@@ -64,7 +64,7 @@ const off = (rects, x, z) => rects.every(([x0, z0, x1, z1]) => x <= x0 - FIGURE 
 // ── What stands outside ────────────────────────────────────────────────────
 //
 // An agent in a room is inside its building and is not drawn on the island. Only those in no
-// room stand out of doors, with the Operator.
+// room are out of doors, with the Operator.
 
 /** How wide a robot's figure is, in tiles. */
 export const FIGURE = 0.73;
@@ -79,64 +79,62 @@ export const SAPLING = 41;
 const LAMP = 2.6 / TILE;
 
 /** A number with every bit of `h` spread over it, as 0..1. */
-function scatter(h) {
+export function scatter(h) {
   h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
   h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
   return ((h ^ (h >>> 16)) >>> 0) / 2 ** 32;
 }
 
-// ── Where those in no room stand ───────────────────────────────────────────
+// ── Where those in no room may be ──────────────────────────────────────────
 
-/** How far apart those in no room stand on open ground, how far chance moves one, and the ring
- * round the fountain's basin where they stand once the plaza's edge is road. */
-const LOITER = 1, SHIFT = 0.12, ROUND_BASIN = 2.3;
+/** Where one stands on the pavement round the fountain, and how far out on it, clear of the
+ * cars that pass, in tiles. */
+export const ROUND_BASIN = 2.3;
+const RING_OUT = 2.32;
 /** How far from the middle open ground begins: clear of the fountain's basin, 34 art units out. */
 const BASIN_CLEAR = 34 / TILE + FIGURE / 2;
+/** The way to the camera of the first view, along the ground; how far a building hides the
+ * ground behind it for each tile of its height; and half the width it hides. */
+const TO_EYE = [Math.sin(0.6), Math.cos(0.6)], SHADOW = 1 / Math.tan(0.85), HIDES = 2;
 
 /**
- * `count` places for agents that are in no room, on the free ground nearest the fountain: off
- * the footers and their fences, the ways, the lamps and where the Operator starts, and a
- * figure's width from each other. `around` is the island as `planIsland` gives it, with `plots`
- * a list, and alone decides the places: nothing anyone else does moves them. None is left out:
- * when the land is full they stand past the shore.
+ * Whether a figure may be at `(x, z)` on the island `around` (as `planIsland` gives it, with
+ * `plots` a list) with `solid` (`[x, z, radius]` in tiles: trees, bushes and ponds): on land,
+ * clear of the basin, the footers, the lamps and `solid`. Stone paths may be walked on. Once
+ * there are cars it may not stay on a road, and round the fountain only the plaza's pavement is
+ * left. The returned function has three more: `ring` says whether a place is on the plaza,
+ * `road` whether one may cross it though not stay, and `hidden` whether a building (one with a
+ * `height`) hides it from the first view.
  */
-export function loiterSpots(count, { plots = [], ways = [], lamps = [], stage = 0, radius = 0 }) {
-  if (count <= 0) return [];
-  // Once there are cars, one overhangs the edge of a narrow road: keep half a kerb beside each.
-  const rects = keptOff(stage ? ways.map(w => ({ ...w, width: w.width + KERB })) : ways, lamps), half = FOOTER / TILE;
-  for (const p of plots) rects.push([p.x - half, p.z - half, p.x + half, p.z + half]);
-  // Once there are roads, the plaza's edge is the road round the fountain.
-  const square = SQUARE / TILE;
-  if (stage) rects.push([-square, -square, square, square]);
-  const { x: ox, z: oz } = OPERATOR_START, operator = [ox - FIGURE / 2, oz - FIGURE / 2, ox + FIGURE / 2, oz + FIGURE / 2];
-  // A figure reaches less than a tile, so one cell holds all that can touch it.
-  const cells = cellsOf([...rects, operator], FIGURE);
-  const ring = [];
-  if (stage) {
-    const many = Math.floor((2 * Math.PI * ROUND_BASIN) / (FIGURE + 0.05));
-    for (let k = 0; k < many; k++) {
-      const a = Math.PI / 2 + (k / many) * Math.PI * 2, x = Math.cos(a) * ROUND_BASIN, z = Math.sin(a) * ROUND_BASIN;
-      if (off([operator], x, z)) ring.push([x, z]);
-    }
-  }
-  // Every place no further than `reach` is gathered, so the nearest do not depend on it.
-  for (let reach = Math.sqrt(count) + 8; ; reach *= 1.5) {
-    const found = [], n = Math.ceil(reach / LOITER), last = reach > (radius + 2) * 1.2;
-    for (let i = -n; i <= n; i++) {
-      for (let j = -n; j <= n; j++) {
-        const at = scatter(Math.imul(i * 8192 + j + 1, 0x9e3779b1));
-        const x = i * LOITER + ((at * 16) % 1 - 0.5) * 2 * SHIFT, z = j * LOITER + ((at * 256) % 1 - 0.5) * 2 * SHIFT;
-        const out = Math.hypot(x, z);
-        if (out > reach || out < BASIN_CLEAR || !off(cells.get(cellKey(cellOf(x), cellOf(z))) ?? [], x, z)) continue;
-        found.push({ x, z, out, wet: out > coastAt(Math.atan2(z, x), radius) - SHORE });
-      }
-    }
-    found.sort((a, b) => a.wet - b.wet || a.out - b.out);
-    const dry = found.filter(p => !p.wet).length;
-    if (ring.length + dry >= count || (last && ring.length + found.length >= count)) {
-      return [...ring, ...found.map(p => [p.x, p.z])].slice(0, count);
-    }
-  }
+export function walkable({ plots = [], ways = [], lamps = [], stage = 0, radius = 0 }, solid = []) {
+  // A car overhangs the edge of a narrow road: keep half a kerb beside each.
+  const closed = keptOff([], lamps), half = FOOTER / TILE;
+  for (const p of plots) closed.push([p.x - half, p.z - half, p.x + half, p.z + half]);
+  for (const [x, z, r] of solid) closed.push([x - r, z - r, x + r, z + r]);
+  // A car overhangs the edge of a narrow road: the road takes half a kerb more on each side.
+  const roads = keptOff(stage ? ways.map(w => ({ ...w, width: w.width + KERB })) : [], []);
+  const shut = cellsOf(closed, FIGURE / 2), tar = cellsOf(roads, FIGURE / 2), square = SQUARE / TILE;
+  const clear = (cells, x, z) => off(cells.get(cellKey(cellOf(x), cellOf(z))) ?? [], x, z);
+  const ring = (x, z) => stage > 0 && Math.abs(x) < square && Math.abs(z) < square;
+  const land = (x, z) => Math.hypot(x, z) < coastAt(Math.atan2(z, x), radius) - SHORE;
+  const free = (x, z) => {
+    const out = Math.hypot(x, z);
+    if (out < BASIN_CLEAR) return false;
+    if (ring(x, z)) return out <= RING_OUT;
+    return land(x, z) && clear(shut, x, z) && clear(tar, x, z);
+  };
+  free.ring = ring;
+  // What the ground is made of, for a graph of it: the shut and the road rectangles, each as
+  // far round as half a figure, and the land.
+  free.shut = closed;
+  free.tar = roads;
+  free.land = land;
+  free.road = (x, z) => Math.hypot(x, z) >= BASIN_CLEAR && (ring(x, z) || (land(x, z) && clear(shut, x, z) && !clear(tar, x, z)));
+  free.hidden = (x, z) => plots.some(p => {
+    const dx = p.x - x, dz = p.z - z, toward = dx * TO_EYE[0] + dz * TO_EYE[1];
+    return toward > 0 && toward < (p.height ?? 0) * SHADOW + 1 && Math.abs(dx * TO_EYE[1] - dz * TO_EYE[0]) < HIDES;
+  });
+  return free;
 }
 
 /** Half the width of a hall's doorway, in the middle of the wall at +z. */

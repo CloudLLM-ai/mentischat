@@ -12,26 +12,17 @@ fn in_secs(now: SystemTime, secs: u64) -> SystemTime {
 }
 
 #[test]
-fn each_state_has_a_json_and_a_summary() {
+fn each_state_has_a_json_form() {
     let now = SystemTime::now();
     let addr = "127.0.0.1:9482".parse().unwrap();
-    for (state, json, line) in [
-        (GatewayState::Off, json!({"state": "off"}), "off"),
-        (
-            GatewayState::Starting,
-            json!({"state": "starting"}),
-            "starting",
-        ),
+    for (state, json) in [
+        (GatewayState::Off, json!({"state": "off"})),
+        (GatewayState::Starting, json!({"state": "starting"})),
         (
             GatewayState::Serving { addr },
             json!({"state": "serving", "addr": "127.0.0.1:9482"}),
-            "serving 127.0.0.1:9482",
         ),
-        (
-            GatewayState::Stopped,
-            json!({"state": "stopped"}),
-            "stopped",
-        ),
+        (GatewayState::Stopped, json!({"state": "stopped"})),
         (
             GatewayState::retrying(
                 RetryReason::BindFailed,
@@ -44,19 +35,16 @@ fn each_state_has_a_json_and_a_summary() {
                 "detail": "bind 127.0.0.1:9482: Address already in use",
                 "retryInSecs": 20,
             }),
-            "retrying in 20s: bind 127.0.0.1:9482: Address already in use",
         ),
     ] {
         assert_eq!(state.to_json(now), json);
-        assert_eq!(state.summary(now), line);
     }
 }
 
 #[test]
-fn a_retry_without_a_detail_shows_its_reason() {
+fn a_retry_without_a_detail_still_names_its_reason() {
     let now = SystemTime::now();
     let state = GatewayState::retrying(RetryReason::TimedOut, "", in_secs(now, 3));
-    assert_eq!(state.summary(now), "retrying in 3s: the start timed out");
     assert_eq!(state.to_json(now)["reason"], "the start timed out");
     assert_eq!(state.to_json(now)["detail"], "");
 }
@@ -66,7 +54,6 @@ fn a_retry_past_its_time_reports_zero_seconds() {
     let now = SystemTime::now();
     let state = GatewayState::retrying(RetryReason::Ended, "x", now - Duration::from_secs(5));
     assert_eq!(state.to_json(now)["retryInSecs"], 0);
-    assert_eq!(state.summary(now), "retrying in 0s: x");
 }
 
 #[test]

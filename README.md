@@ -764,8 +764,7 @@ for it per message. Recording and reading it changes nothing in the mailbox.
 Started from a terminal, the daemon paints a live view: the **MENTIS CHAT**
 banner (a one-line title on short terminals), four tiles — the **dashboard**
 URL (click it to copy), **messages sent** since the daemon started, **agents**
-registered, and **uptime**, plus **HTTP gateway** while a gateway is
-configured — a **Logs** pane (MCP tool calls and a line for
+registered, and **uptime** — a **Logs** pane (MCP tool calls and a line for
 each message sent and read), and a **Registered agents** table. A **You** tile
 beside the dashboard URL shows the operator and the direct messages waiting for
 you (click it to open Mail); a narrow terminal keeps the crown and the number.

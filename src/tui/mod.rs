@@ -12,7 +12,7 @@
 //! light backgrounds.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use ratatui::{
     crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind},
@@ -1053,21 +1053,7 @@ impl Dashboard {
             ("AGENTS", self.overview.agents_total.to_string()),
             ("UPTIME", elapsed_clock(self.started.elapsed())),
         ];
-        let mut weights = vec![6, 4, 3, 3];
-        let gateway = self.config.gateway().state();
-        if !matches!(gateway, GatewayState::Off) {
-            let mut summary = gateway.summary(SystemTime::now());
-            // What is asked for differs from what it is doing while a switch
-            // takes effect.
-            match (self.config.gateway().wanted(), &gateway) {
-                (true, GatewayState::Stopped) => summary.push_str(", switching on"),
-                (false, GatewayState::Stopped) => {}
-                (false, _) => summary.push_str(", switching off"),
-                (true, _) => {}
-            }
-            tiles.push(("HTTP GATEWAY", summary));
-            weights.push(9);
-        }
+        let weights = [6, 4, 3, 3];
         let you = self.overview.you.as_ref();
         let widths = match you {
             None => tile_widths(&tiles, &weights, area.width),

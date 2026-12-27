@@ -3676,10 +3676,10 @@ fn agent_details_show_registered_and_room_keys_separately() {
     }
 }
 
-/// The terminal view shows an HTTP GATEWAY tile with the supervisor's state
-/// once a gateway is configured, and none when it is not.
+/// The tile row leaves the gateway to the Logs pane and the web dashboard, so
+/// the YOU tile keeps the name and count beside a serving gateway.
 #[tokio::test]
-async fn the_gateway_tile_follows_the_supervisor_state() {
+async fn no_tile_shows_the_gateway_in_any_state() {
     use mentischat::gateway_link::{GatewayState, RetryReason};
     use std::time::SystemTime;
 
@@ -3694,34 +3694,30 @@ async fn the_gateway_tile_follows_the_supervisor_state() {
         },
         cfg.clone(),
     );
-
-    let out = rendered(&mut dash, 160, 30);
-    assert!(!out.contains("HTTP GATEWAY"), "{out}");
+    dash.update(vec![], with_you("Boss", 3, vec![]));
 
     let addr: SocketAddr = "127.0.0.1:9482".parse().unwrap();
-    for (state, want) in [
-        (GatewayState::Starting, "starting"),
-        (GatewayState::Serving { addr }, "serving 127.0.0.1:9482"),
-        (GatewayState::Stopped, "stopped"),
-        (
-            GatewayState::retrying(
-                RetryReason::BindFailed,
-                "bind 127.0.0.1:9482: Address already in use",
-                SystemTime::now() + Duration::from_secs(20),
-            ),
-            "bind 127.0.0.1:9482: Address already in",
+    for state in [
+        GatewayState::Off,
+        GatewayState::Starting,
+        GatewayState::Serving { addr },
+        GatewayState::Stopped,
+        GatewayState::retrying(
+            RetryReason::BindFailed,
+            "bind 127.0.0.1:9482: Address already in use",
+            SystemTime::now() + Duration::from_secs(20),
         ),
     ] {
-        cfg.gateway().publish(state);
-        let out = rendered(&mut dash, 160, 30);
-        assert!(out.contains("HTTP GATEWAY"), "{out}");
-        assert!(out.contains(want), "{want}: {out}");
+        cfg.gateway().publish(state.clone());
+        let out = rendered(&mut dash, 120, 40);
+        assert!(!out.contains("HTTP GATEWAY"), "{state:?}: {out}");
+        assert!(!out.contains("127.0.0.1:9482"), "{state:?}: {out}");
+        assert!(out.contains("♛ Boss · 3 direct"), "{state:?}: {out}");
     }
 }
 
 /// While a switch takes effect the gateway may still be doing what it was:
-/// the hint and the key follow what is asked for, and the tile says which way
-/// the gateway is going.
+/// the hint and the key follow what is asked for.
 #[tokio::test]
 async fn the_g_key_follows_what_is_asked_for_while_a_switch_takes_effect() {
     use mentischat::gateway_link::GatewayState;
@@ -3743,30 +3739,24 @@ async fn the_g_key_follows_what_is_asked_for_while_a_switch_takes_effect() {
     cfg.gateway().set_wanted(true).unwrap();
     let out = rendered(&mut dash, 160, 40);
     assert!(out.contains("g gateway off"), "{out}");
-    assert!(!out.contains("switching"), "{out}");
 
     // Off while a call drains: still serving, no longer wanted. The hint
-    // offers On, and the tile says it is switching off.
+    // offers On.
     dash.on_key(KeyCode::Char('g'), none);
     assert!(!cfg.gateway().wanted());
     let out = rendered(&mut dash, 160, 40);
     assert!(out.contains("g gateway on"), "{out}");
-    assert!(
-        out.contains("serving 127.0.0.1:9482, switching off"),
-        "{out}"
-    );
 
     // The next key reverses it, though the gateway still shows serving.
     dash.on_key(KeyCode::Char('g'), none);
     assert!(cfg.gateway().wanted());
     let out = rendered(&mut dash, 160, 40);
     assert!(out.contains("g gateway off"), "{out}");
-    assert!(!out.contains("switching"), "{out}");
 
-    // Stopped and asked to start: on is on its way.
+    // Stopped and asked to start: the key still offers Off.
     cfg.gateway().publish(GatewayState::Stopped);
     let out = rendered(&mut dash, 160, 40);
-    assert!(out.contains("stopped, switching on"), "{out}");
+    assert!(out.contains("g gateway off"), "{out}");
 }
 
 /// `g` switches the gateway off and on, and says why it cannot when no

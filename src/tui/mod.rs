@@ -26,7 +26,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::avatar::OPERATOR_GLYPH;
+use crate::avatar::{Avatar, OPERATOR_GLYPH};
 use crate::bus::{
     AgentOverview, OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport,
     StatsWindow, WakeEvidence,
@@ -863,6 +863,14 @@ impl Dashboard {
         self.avatar_colors = support;
     }
 
+    /// The mark of the operator's crown and of an admin's asterisk: the
+    /// operator's gold, or only bold without colour.
+    fn gold(&self) -> Style {
+        avatar_color(&Avatar::operator(), self.avatar_colors)
+            .map_or_else(Style::new, |c| Style::new().fg(c))
+            .add_modifier(Modifier::BOLD)
+    }
+
     /// Label and value of the last successful click-to-copy action, if any.
     pub fn last_copied(&self) -> Option<(&str, &str)> {
         self.copy_feedback
@@ -1102,7 +1110,7 @@ impl Dashboard {
                 let mut rest = value;
                 let crown = rest.remove(0);
                 Line::from(vec![
-                    Span::styled(crown.to_string(), bold(Color::Yellow)),
+                    Span::styled(crown.to_string(), self.gold()),
                     Span::styled(rest, Style::new().add_modifier(Modifier::BOLD)),
                 ])
             } else {
@@ -1796,18 +1804,21 @@ impl Dashboard {
                 if idx > 0 {
                     access_spans.push(Span::styled(", ", secondary()));
                 }
-                let style = if is_admin_role(m.role) {
-                    bold(Color::Yellow)
-                } else {
-                    Style::new().fg(Color::White)
-                };
                 let label = match m.role {
                     _ if is_you(&m.agent) => format!("You ({})", plain(&m.agent)),
                     Some(Role::Operator) => format!("{} (operator)", plain(&m.agent)),
-                    Some(Role::Admin) => format!("{}*", plain(&m.agent)),
                     _ => plain(&m.agent),
                 };
-                access_spans.push(Span::styled(label, style));
+                access_spans.push(Span::styled(label, Style::new().fg(Color::White)));
+                // An admin is marked by the asterisk; the name is as any other.
+                let starred = if is_you(&m.agent) {
+                    is_admin_role(m.role)
+                } else {
+                    m.role == Some(Role::Admin)
+                };
+                if starred {
+                    access_spans.push(Span::styled("*", self.gold()));
+                }
             }
         }
         if !room.invited.is_empty() {
@@ -2130,11 +2141,11 @@ impl Dashboard {
                 };
                 let (badge, name_style, suffix) = match p.kind {
                     ParticipantKind::Admin => (
-                        Span::styled("* ", bold(Color::Yellow)),
+                        Span::styled("* ", self.gold()),
                         if is_sel {
-                            bold(Color::Yellow)
+                            bold(Color::White)
                         } else {
-                            Style::new().fg(Color::Yellow)
+                            Style::new().fg(Color::White)
                         },
                         if p.unread > 0 {
                             format!(" ({})", p.unread)
@@ -2189,18 +2200,21 @@ impl Dashboard {
                 } else {
                     Span::raw("")
                 };
-                let (badge, label) = if p.you {
+                // Your own row leads with the crown, so an admin's asterisk follows the name.
+                let (badge, label, star) = if p.you {
                     (
-                        Span::styled(format!("{OPERATOR_GLYPH} "), bold(Color::Yellow)),
+                        Span::styled(format!("{OPERATOR_GLYPH} "), self.gold()),
                         format!("You ({})", plain(&p.agent)),
+                        (p.kind == ParticipantKind::Admin).then(|| Span::styled("*", self.gold())),
                     )
                 } else {
-                    (badge, plain(&p.agent))
+                    (badge, plain(&p.agent), None)
                 };
                 let line = Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1);
                 let suffix = Span::styled(suffix, secondary());
                 let status_width = if status.width() == 0 { 0 } else { 7 };
-                let name = Line::from(vec![marker, badge, Span::styled(label, name_style)]);
+                let mut name = Line::from(vec![marker, badge, Span::styled(label, name_style)]);
+                name.spans.extend(star);
                 let [label, count, _, state] = Layout::horizontal([
                     Constraint::Length(
                         (name.width() as u16).min(

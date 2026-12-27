@@ -6,17 +6,36 @@ import { test } from 'node:test';
 
 import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
 import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
-import { layoutRooms, standingSpots, coastAt, FIGURE, DOOR_WAY, SAPLING, CAR_LANE, CAR_WIDE, MIN_ISLAND, CITY_ROOMS } from '../src/dashboard_static/world/layout.js';
+import { planIsland, standingSpots, loiterSpots, coastAt, along, OPERATOR_START, FIGURE, DOOR_WAY, OUTSIDE_ONE_IN, OUTSIDE_MOST, REACH, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 
-/** The plots and radius of `n` rooms, as the view hands them to the planner. */
-function town(n) {
-  const rooms = Array.from({ length: n }, (_, i) => ({ name: `room-${i}`, members: 8 }));
-  const { plots, radius } = layoutRooms(rooms);
-  return { plots: rooms.map(r => ({ ...plots.get(r.name), private: r.name.endsWith('3') })), radius: Math.max(MIN_ISLAND, radius) };
+/** The plan of `n` rooms, as the view hands it to the island; every tenth room is private. */
+function plan(n) {
+  const rooms = Array.from({ length: n }, (_, i) => ({ name: `room-${i}`, lot: i }));
+  const { plots, ...rest } = planIsland(rooms);
+  return { ...rest, plots: rooms.map(r => ({ ...plots.get(r.name), private: r.name.endsWith('3') })) };
 }
 
-const island = n => { const { plots, radius } = town(n); return { plots, radius, ...buildIsland(plots, radius) }; };
+const island = n => { const it = plan(n); return { ...it, ...buildIsland(it) }; };
+/** The island with no rooms, of `radius` tiles. */
+const bare = radius => buildIsland({ ...plan(0), radius });
+
+/** The corners of the flat paving of `color` in `geo`, as `[x, z]`, four to a square. */
+function paved(geo, color) {
+  const want = [color >> 16 & 255, color >> 8 & 255, color & 255].join(), out = [];
+  for (let q = 0; q < geo.vertices; q += 4) {
+    if ([0, 1, 2].map(k => Math.round(geo.color[q * 3 + k] * 255)).join() !== want) continue;
+    if ([0, 1, 2, 3].some(k => geo.position[(q + k) * 3 + 1] > 1)) continue;
+    out.push([0, 1, 2, 3].map(k => [geo.position[(q + k) * 3], geo.position[(q + k) * 3 + 2]]));
+  }
+  return out;
+}
+/** The ground way `w` covers: `[x0, z0, x1, z1]`. */
+const under = w => {
+  const across = Math.abs(along(w)[0]) > 0.5, h = w.width / 2;
+  return [Math.min(w.a[0], w.b[0]) - (across ? 0 : h), Math.min(w.a[1], w.b[1]) - (across ? h : 0),
+    Math.max(w.a[0], w.b[0]) + (across ? 0 : h), Math.max(w.a[1], w.b[1]) + (across ? h : 0)];
+};
 
 test('a quad has four corners, two triangles and its values on each corner', () => {
   const g = new Geo().box(0, 0, 0, 2, 3, 4, 0xff8000);
@@ -37,45 +56,75 @@ test('geometry is turned, moved, widened and joined', () => {
 });
 
 test('an island without rooms is all greenery, of every kind', () => {
-  assert.equal(island(0).city, false);
+  assert.deepEqual(island(0).cars, []);
   // Some kinds are rare: a wide island shows them all.
-  const { plants } = buildIsland([], 80);
+  const { plants } = bare(80);
   assert.deepEqual([...new Set(plants.map(p => p.kind))].sort(), [...PLANT_KINDS].sort());
   assert.deepEqual(Object.keys(plantModels()).sort(), [...PLANT_KINDS].sort());
 });
 
 test('most places for a tree are left as open grass', () => {
   // Trees and bushes are drawn from the same places, 66 to 12 in a hundred before any are left out.
-  const { plants } = buildIsland([], 80);
+  const { plants } = bare(80);
   const count = kind => plants.filter(p => kind.test(p.kind)).length;
   const share = count(/^(oak|pine)/) / count(/^bush/);
   assert.ok(share > 1.6 && share < 2.8, `${share.toFixed(2)} trees to a bush`);
 });
 
 test('the ground is the same every time, and built in steps or at once', () => {
-  const { plots, radius } = town(12);
-  const steps = islandSteps(plots, radius);
+  const it = plan(12);
+  const steps = islandSteps(it);
   let step = steps.next(), count = 0;
   while (!step.done) { step = steps.next(); count++; }
   assert.ok(count > 12, `${count} steps`);
-  assert.deepEqual(step.value, buildIsland(plots, radius));
+  assert.deepEqual(step.value, buildIsland(it));
 });
 
-test('greenery keeps to the land, clear of the plaza and of every plot', () => {
-  for (const n of [1, 12, 60]) {
-    const { plots, radius, plants } = island(n);
+test('greenery keeps to the land, clear of the plaza, of every footer and of every way', () => {
+  for (const n of [1, 12, 20, 60]) {
+    const { plots, ways, radius, plants } = island(n);
     for (const p of plants) {
-      // The pavement of the plaza is 46 art units across the middle.
-      assert.ok(Math.hypot(p.x, p.z) >= 46, `a ${p.kind} on the plaza`);
-      assert.ok(Math.hypot(p.x, p.z) < coastAt(Math.atan2(p.z, p.x), radius) * TILE, `a ${p.kind} in the sea`);
-      for (const q of plots) assert.ok(Math.max(Math.abs(p.x - q.x * TILE), Math.abs(p.z - q.z * TILE)) > 46, `a ${p.kind} on ${q.name}`);
+      assert.ok(Math.max(Math.abs(p.x), Math.abs(p.z)) >= SQUARE, `${n}: a ${p.kind} on the plaza`);
+      assert.ok(Math.hypot(p.x, p.z) < coastAt(Math.atan2(p.z, p.x), radius) * TILE, `${n}: a ${p.kind} in the sea`);
+      for (const q of plots) {
+        // The saplings at the corners of a footer are drawn into the ground, not planted.
+        assert.ok(Math.max(Math.abs(p.x - q.x * TILE), Math.abs(p.z - q.z * TILE)) > FOOTER, `${n}: a ${p.kind} on ${q.name}`);
+      }
+      for (const [x0, z0, x1, z1] of ways.map(under)) {
+        assert.ok(p.x < x0 || p.x > x1 || p.z < z0 || p.z > z1, `${n}: a ${p.kind} on a way`);
+      }
     }
   }
 });
 
-test('the island becomes a town at 16 rooms', () => {
-  assert.equal(island(CITY_ROOMS - 1).city, false);
-  assert.equal(island(CITY_ROOMS).city, true);
+test('the ways are stone paths, then dark roads, marked from 15 rooms with crossings from 25', () => {
+  const drawn = n => {
+    const { geo } = island(n);
+    return Object.fromEntries(Object.entries({ stone: 0xaab6da, tar: 0x23262e, line: 0xffb400, white: 0xf4f6ff }).map(([k, c]) => [k, paved(geo, c).length > 0]));
+  };
+  // The road round the fountain is dark from the second stage.
+  assert.deepEqual(drawn(6), { stone: true, tar: false, line: false, white: false });
+  assert.deepEqual(drawn(14), { stone: false, tar: true, line: false, white: false });
+  assert.deepEqual(drawn(15), { stone: false, tar: true, line: true, white: false });
+  assert.deepEqual(drawn(25), { stone: false, tar: true, line: true, white: true });
+});
+
+test('every footer is paved under its building, and lamps stand on pavements from 15 rooms', () => {
+  for (const n of [6, 14, 15, 30, 200]) {
+    const { geo, plots, ways, lamps } = island(n);
+    assert.equal(lamps.length > 0, n >= 15, `${n}: ${lamps.length} lamps`);
+    for (const [x, z] of lamps) {
+      for (const p of plots) assert.ok(Math.max(Math.abs(x - p.x * TILE), Math.abs(z - p.z * TILE)) > FOOTER, `${n}: a lamp on the footer of ${p.name}`);
+      for (const [x0, z0, x1, z1] of ways.map(under)) assert.ok(x <= x0 || x >= x1 || z <= z0 || z >= z1, `${n}: a lamp in the road`);
+    }
+    // The top of a footer is a square of its own side.
+    let footers = 0;
+    for (let q = 0; q < geo.vertices; q += 4) {
+      const xs = [0, 1, 2, 3].map(k => geo.position[(q + k) * 3]), ys = [0, 1, 2, 3].map(k => geo.position[(q + k) * 3 + 1]);
+      if (ys.every(y => Math.abs(y - 1.4) < 1e-6) && Math.abs(Math.max(...xs) - Math.min(...xs) - 2 * FOOTER) < 1e-6) footers++;
+    }
+    assert.equal(footers, plots.length);
+  }
 });
 
 /** The boxes of the mark of `runs` on a `w` × `h` grid: the cells each covers, how far it
@@ -110,86 +159,147 @@ test('a navy line goes round every lit cell of the mark, into its gaps', () => {
   }
 });
 
-test('a town has one car for every second room, and a smaller island none', () => {
-  assert.equal(island(CITY_ROOMS - 1).cars.length, 0);
-  for (const n of [CITY_ROOMS, CITY_ROOMS + 1, 40]) {
-    const { plots, cars } = island(n);
-    assert.equal(cars.length, Math.ceil(n / 2));
-    cars.forEach((car, q) => assert.deepEqual([car.x, car.z], [plots[q * 2].x * TILE, plots[q * 2].z * TILE]));
+test('cars drive from 7 rooms, on the streets and main roads', () => {
+  assert.equal(island(6).cars.length, 0);
+  for (const n of [7, 15, 30, 200]) {
+    const { cars, ways } = island(n);
+    assert.ok(cars.length > 0, `${n}: no cars`);
     assert.ok(cars.every(car => car.color >= 0 && car.color < CAR_COLORS.length));
+    for (const car of cars) {
+      assert.ok(ways.some(w => (w.kind === 'street' || w.kind === 'main') && within(under(w), car.x, car.z)), `${n}: a car off the roads`);
+    }
   }
 });
 
-test('a car goes round its block on the paving, heading the way it goes', () => {
-  const car = { x: 100, z: -40, offset: 71, color: 0 };
-  // Its body and wheels reach 5 units to either side: inside the paving, between 47 and 64.
+const within = ([x0, z0, x1, z1], x, z) => x >= x0 && x <= x1 && z >= z0 && z <= z1;
+
+test('a car keeps its lane, goes round the fountain and heads the way it goes', () => {
   const wide = Math.max(...carModel(0xffffff).position.filter((_, i) => i % 3 === 2).map(Math.abs));
-  for (let t = 0; t < 40; t += 0.1) {
-    const at = carAt(car, t), out = Math.max(Math.abs(at.x - car.x), Math.abs(at.z - car.z));
-    assert.ok(out - wide > 47 && out + wide < 64, `${out} at ${t}`);
-    const next = carAt(car, t + 0.001), dx = next.x - at.x, dz = next.z - at.z;
-    if (Math.hypot(dx, dz) < 1) assert.ok(dx * Math.cos(at.turn) - dz * Math.sin(at.turn) > 0, `forward at ${t}`);
-  }
-});
-
-test('in a town the robots keep to their block, off the street and out of the cars\' way', () => {
-  const { plots, radius } = layoutRooms(Array.from({ length: 24 }, (_, i) => ({ name: `room-${i}`, members: 8 })));
-  const list = [...plots.values()].map((p, i) => ({ ...p, private: i % 4 === 1 }));
-  const half = (FIGURE / 2) * TILE, robots = [];
-  for (const plot of list) {
-    for (const count of [1, 4, 12, 30]) {
-      const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: plot.private });
-      const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
-      const spots = standingSpots({ ...plot, ground, walls }, members, { plots: list, radius }).filter(Boolean);
-      if (!plot.private) assert.ok(spots.length >= Math.min(count, 12), `${plot.name}: ${spots.length} of ${count}`);
-      else if (count <= 4) assert.equal(spots.length, count, `${plot.name}: inside its fence`);
-      for (const [x, z] of spots) {
-        const dx = (x - plot.x) * TILE, dz = (z - plot.z) * TILE, out = Math.max(Math.abs(dx), Math.abs(dz));
-        assert.ok(out + half <= CAR_LANE - CAR_WIDE / 2 + 0.01, `${plot.name}: in the street`);
-        if (plot.private) assert.ok(out <= 40 + 0.01 && !(dz > 0 && Math.abs(dx) < DOOR_WAY * TILE - 0.01), `${plot.name}: past its fence or in the gate`);
-        else assert.ok(Math.hypot(Math.abs(dx) - SAPLING, Math.abs(dz) - SAPLING) >= half, `${plot.name}: in a tree`);
-        robots.push([x * TILE, z * TILE]);
-      }
-    }
-  }
-  const { cars } = buildIsland(list, radius);
-  assert.ok(cars.length > 0);
-  for (const car of cars) {
-    // A lap, in steps far shorter than a figure.
-    for (let t = 0; t < 20; t += 0.05) {
-      const at = carAt(car, t), sideways = Math.round(at.turn / (Math.PI / 2)) % 2 !== 0;
-      const [hx, hz] = sideways ? [CAR_WIDE / 2, 10.6] : [10.6, CAR_WIDE / 2];
-      for (const [x, z] of robots) {
-        assert.ok(Math.hypot(Math.max(Math.abs(x - at.x) - hx, 0), Math.max(Math.abs(z - at.z) - hz, 0)) >= half - 0.01, 'a car drives through a robot');
+  for (const n of [7, 15, 30]) {
+    const { cars, plots } = island(n);
+    for (const car of cars) {
+      for (let t = 0; t < (2 * car.length) / 26; t += 0.1) {
+        const at = carAt(car, t);
+        assert.ok(Math.hypot(at.x, at.z) >= 60 - 1e-6, `${n}: a car in the fountain`);
+        for (const p of plots) {
+          assert.ok(Math.max(Math.abs(at.x - p.x * TILE), Math.abs(at.z - p.z * TILE)) - wide > FOOTER, `${n}: a car on the footer of ${p.name}`);
+        }
+        const next = carAt(car, t + 0.001), dx = next.x - at.x, dz = next.z - at.z;
+        // But for the turn at either end, and the curve round the fountain.
+        if (Math.hypot(dx, dz) < 1 && Math.hypot(at.x, at.z) > 61) assert.ok(dx * Math.cos(at.turn) - dz * Math.sin(at.turn) > 0, `${n}: forward at ${t}`);
       }
     }
   }
 });
 
-test('a town puts no lamp on a block\'s pavement, where the robots stand', () => {
-  const { plots, radius } = town(30);
-  const { geo } = buildIsland(plots, radius);
-  let lamps = 0;
-  for (let i = 0; i < geo.vertices; i++) {
-    const [r, g, b] = [0, 1, 2].map(k => Math.round(geo.color[i * 3 + k] * 255));
-    if (r !== 0xff || g !== 0xe9 || b !== 0xa0) continue;
-    lamps++;
-    const x = geo.position[i * 3], z = geo.position[i * 3 + 2];
-    for (const p of plots) assert.ok(Math.max(Math.abs(x - p.x * TILE), Math.abs(z - p.z * TILE)) >= 47, `a lamp on the pavement of ${p.name}`);
-  }
-  assert.ok(lamps > 0, 'there are lamps between the blocks');
-});
+/** Half a figure's width and half a lamp's cap, in art units. */
+const HALF = (FIGURE / 2) * TILE, LAMP = 2.6;
+/** Whether a figure at `(x, z)` (art units) reaches into the rectangle. */
+const into = ([x0, z0, x1, z1], x, z) => x > x0 - HALF + 0.01 && x < x1 + HALF - 0.01 && z > z0 - HALF + 0.01 && z < z1 + HALF - 0.01;
+const lampBox = ([x, z]) => [x - LAMP, z - LAMP, x + LAMP, z + LAMP];
 
-test('in a town a private room of 1, 4 or 12 members shows someone', () => {
-  const { plots, radius } = layoutRooms(Array.from({ length: 200 }, (_, i) => ({ name: `room-${i}`, members: 8 })));
-  const list = [...plots.values()];
-  for (const plot of list) {
-    for (const count of [1, 4, 12]) {
-      const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: true });
-      const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
-      const spots = standingSpots({ ...plot, private: true, ground, walls }, members, { plots: list, radius });
-      assert.ok(spots.some(Boolean), `${plot.name}: nobody of ${count}`);
+/** The members of every room of `it` standing outside, each room holding `count`, with its
+ * building; every fourth room is private. */
+function crowds(it, count) {
+  const list = it.plots.map((p, i) => ({ ...p, private: i % 4 === 1 }));
+  return list.map(plot => {
+    const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: plot.private });
+    const members = Array.from({ length: count }, (_, i) => ({ name: `${plot.name}-agent-${i}`, listening: false }));
+    const spots = standingSpots({ ...plot, ground, walls }, members, { ...it, plots: list }).filter(Boolean);
+    return { plot, ground, walls, spots };
+  });
+}
+
+test('robots stand clear of ways, lamps, saplings and walls, near their own building, at every stage', () => {
+  for (const n of [1, 4, 6, 9, 14, 15, 24, 25, 48]) {
+    const it = plan(n), roads = [...it.ways.map(under), ...it.lamps.map(lampBox)];
+    for (const count of [1, 3, 4, 12, 18, 30, 60]) {
+      const all = [];
+      for (const { plot, ground, walls, spots } of crowds(it, count)) {
+        const at = `${plot.name} of ${n} with ${count}`;
+        const share = Math.min(Math.ceil(count / OUTSIDE_ONE_IN), OUTSIDE_MOST);
+        // A private room has less ground: its fence takes it, and a very full one may take all.
+        if (plot.private) assert.ok(spots.length <= share && spots.length >= (count < 30 ? 1 : 0), `${at}: ${spots.length} outside`);
+        else assert.equal(spots.length, share, `${at}: ${spots.length} outside`);
+        const inside = it.stage > 1 && plot.private;
+        for (const [x, z] of spots) {
+          const dx = x - plot.x, dz = z - plot.z, u = x * TILE, v = z * TILE;
+          for (const road of roads) assert.ok(!into(road, u, v), `${at}: on a way or a lamp at ${[u, v]}`);
+          if (!plot.private) assert.ok(Math.hypot(Math.abs(dx * TILE) - SAPLING, Math.abs(dz * TILE) - SAPLING) >= HALF, `${at}: in a tree`);
+          assert.ok(!(dz > 0 && Math.abs(dx) < DOOR_WAY - 0.01), `${at}: in the way to the door`);
+          const box = inside ? walls : ground;
+          assert.ok(Math.hypot(Math.max(box.x0 - dx, dx - box.x1, 0), Math.max(box.z0 - dz, dz - box.z1, 0)) > 0 || it.stage > 1, `${at}: in the building`);
+          if (inside) assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) * TILE <= 40 + 0.01, `${at}: past its fence`);
+          else if (it.stage > 1) assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) * TILE + HALF <= FOOTER + KERB + 0.01, `${at}: in the road`);
+          else assert.ok(Math.max(Math.abs(dx), Math.abs(dz)) <= REACH + 0.01, `${at}: out of reach`);
+          for (const q of it.plots) {
+            if (q.name !== plot.name) assert.ok(Math.hypot(x - q.x, z - q.z) > Math.hypot(dx, dz), `${at}: nearer ${q.name}`);
+          }
+          all.push([x, z]);
+        }
+      }
+      all.forEach(([x, z], i) => assert.ok(all.slice(0, i).every(([a, b]) => Math.hypot(x - a, z - b) >= FIGURE - 1e-6), `${n} with ${count}: two on one another`));
     }
   }
 });
 
+test('no car drives through a robot', () => {
+  for (const n of [7, 9, 14, 30]) {
+    const it = plan(n), { cars } = buildIsland(it);
+    const gathered = crowds(it, 30).flatMap(c => c.spots);
+    const robots = [...gathered, ...loiterSpots(40, it)].map(([x, z]) => [x * TILE, z * TILE]);
+    for (const car of cars) {
+      // Up and back, in steps far shorter than a figure.
+      for (let t = 0; t < (2 * car.length) / 26; t += 0.08) {
+        const at = carAt(car, t), cos = Math.abs(Math.cos(at.turn)), sin = Math.abs(Math.sin(at.turn));
+        const hx = 10.6 * cos + 5 * sin, hz = 10.6 * sin + 5 * cos;
+        for (const [x, z] of robots) {
+          if (Math.abs(x - at.x) > 20 || Math.abs(z - at.z) > 20) continue;
+          assert.ok(Math.hypot(Math.max(Math.abs(x - at.x) - hx, 0), Math.max(Math.abs(z - at.z) - hz, 0)) >= HALF - 0.01, `${n}: a car drives through a robot at ${[x, z]}`);
+        }
+      }
+    }
+  }
+});
+
+test('those in no room stand on free ground nearest the fountain, and none is left out', () => {
+  const { x: ox, z: oz } = OPERATOR_START;
+  for (const n of [0, 4, 9, 15, 48, 200]) {
+    const it = plan(n), free = loiterSpots(400, it), roads = [...it.ways.map(under), ...it.lamps.map(lampBox)];
+    // Every place a crowd may stand, however many its members.
+    const crowded = [1, 4, 12, 60].flatMap(count => crowds(it, count).flatMap(c => c.spots));
+    assert.equal(free.length, 400, `${n}: ${free.length}`);
+    free.forEach(([x, z], i) => {
+      const u = x * TILE, v = z * TILE;
+      // The fountain's pavement covers the ends of the main roads: nobody there stands on one.
+      const fountain = Math.hypot(x, z) <= 2.4;
+      if (!fountain) for (const road of roads) assert.ok(!into(road, u, v), `${n}: on a way or a lamp`);
+      for (const p of it.plots) assert.ok(!into([p.x * TILE - FOOTER, p.z * TILE - FOOTER, p.x * TILE + FOOTER, p.z * TILE + FOOTER], u, v), `${n}: on ${p.name}'s footer`);
+      assert.ok(Math.hypot(u, v) >= 34 + HALF, `${n}: in the fountain`);
+      // Beyond the second stage the plaza's edge is road.
+      if (it.stage && !fountain) assert.ok(!into([-SQUARE, -SQUARE, SQUARE, SQUARE], u, v), `${n}: on the road round the fountain`);
+      assert.ok(Math.hypot(x - ox, z - oz) >= FIGURE - 1e-6, `${n}: where the Operator starts`);
+      for (const [a, b] of [...crowded, ...free.slice(0, i)]) assert.ok(Math.hypot(x - a, z - b) >= FIGURE - 1e-6, `${n}: on another`);
+    });
+    // The island alone decides them, and one more agent moves no other.
+    assert.deepEqual(loiterSpots(400, it), free);
+    assert.deepEqual(loiterSpots(30, it), free.slice(0, 30));
+  }
+  assert.deepEqual(loiterSpots(0, plan(4)), []);
+  // A few stand on land, near the middle.
+  for (const [x, z] of loiterSpots(20, plan(4))) assert.ok(Math.hypot(x, z) < 8 && Math.hypot(x, z) < coastAt(Math.atan2(z, x), plan(4).radius));
+});
+
+test('a private room of 1, 4 or 12 members shows someone at every stage', () => {
+  for (const n of [4, 12, 20, 200]) {
+    const it = plan(n);
+    for (const plot of it.plots) {
+      for (const count of [1, 4, 12]) {
+        const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: true });
+        const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
+        const spots = standingSpots({ ...plot, private: true, ground, walls }, members, it);
+        assert.ok(spots.some(Boolean), `${plot.name} of ${n}: nobody of ${count}`);
+      }
+    }
+  }
+});

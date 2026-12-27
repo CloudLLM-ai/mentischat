@@ -41,6 +41,7 @@
 
 mod events;
 mod limiter;
+pub(crate) mod lots;
 pub mod operator;
 pub mod pin;
 mod remote_url;
@@ -264,6 +265,18 @@ impl std::fmt::Debug for Dashboard {
 type Ctx = Arc<Dashboard>;
 
 impl Dashboard {
+    /// The roster and rooms now, and each room's lot in the World, in the
+    /// rooms' order. The view is taken under the lots' lock, so an older view
+    /// never frees a lot that a newer one gave.
+    fn live_with_lots(
+        &self,
+    ) -> Result<(crate::bus::LiveView, Vec<u32>), crate::errors::MailboxError> {
+        let mut lots = self.config.world_lots.lock();
+        let view = self.bus.live_view()?;
+        let held = lots.settle(&view.rooms);
+        Ok((view, held))
+    }
+
     /// A dashboard over `bus`. Previews start on.
     pub fn new(bus: Arc<Bus>, config: DashboardConfig) -> Self {
         let pin = Pin::load(
@@ -1021,6 +1034,22 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     match ctx.bus.operator_view().await {
         Ok(view) => {
             let mut body = serde_json::to_value(&view).unwrap_or(Value::Null);
+            // The World's polling fallback draws the same island as its stream.
+            if let (Ok((live, lots)), Some(rooms)) =
+                (ctx.live_with_lots(), body["rooms"].as_array_mut())
+            {
+                let held: HashMap<&str, u32> = live
+                    .rooms
+                    .iter()
+                    .zip(lots)
+                    .map(|(r, lot)| (r.name.as_str(), lot))
+                    .collect();
+                for room in rooms {
+                    if let Some(&lot) = room["room"].as_str().and_then(|n| held.get(n)) {
+                        room["lot"] = json!(lot);
+                    }
+                }
+            }
             // Only attach display metadata. Never expose a client session ID.
             if let Some(agents) = body["agents"].as_array_mut() {
                 for agent in agents {

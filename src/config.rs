@@ -824,6 +824,8 @@ struct ConfigInner {
 /// ```
 pub struct RuntimeConfig {
     pub(crate) dashboard_auth: std::sync::OnceLock<Arc<crate::dashboard::Auth>>,
+    /// The World's lots, shared by both dashboard listeners.
+    pub(crate) world_lots: Arc<parking_lot::Mutex<crate::dashboard::lots::Lots>>,
     home: Option<String>,
     apply: parking_lot::Mutex<()>,
     inner: RwLock<ConfigInner>,
@@ -870,6 +872,7 @@ impl RuntimeConfig {
             .is_none_or(|v| v != "0");
         Self {
             dashboard_auth: Default::default(),
+            world_lots: Default::default(),
             home: var("HOME"),
             apply: parking_lot::Mutex::new(()),
             inner: RwLock::new(ConfigInner {

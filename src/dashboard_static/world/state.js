@@ -34,9 +34,12 @@ export function createWorld() {
 function roomRecord(name) {
   return {
     name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
-    setAside: false, lastId: 0, basePerMinute: 0, baseAt: 0, traffic: [], log: [],
+    setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [],
   };
 }
+
+/** The room's place in the island (layout.js), from the dashboard's room record or event. */
+const lotOf = data => (Number.isInteger(data.lot) ? data.lot : null);
 
 function agentRecord(name) {
   return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, watchers: 0, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
@@ -108,7 +111,7 @@ function applySnapshot(world, data, now) {
     const room = roomRecord(name);
     Object.assign(room, {
       private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
-      lastId: Number(r.lastId) || 0, basePerMinute: Number(r.perMinute) || 0, baseAt: now,
+      lastId: Number(r.lastId) || 0, lot: lotOf(r), basePerMinute: Number(r.perMinute) || 0, baseAt: now,
       traffic: prev ? prev.traffic : [], log: prev ? prev.log : [],
     });
     // A room that turned secure forgets every body it had.
@@ -256,7 +259,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
       if (data.change === 'created') {
         if (!world.rooms.has(key)) {
           const room = roomRecord(String(data.room));
-          room.private = !!data.private; room.secure = !!data.secure; room.baseAt = now;
+          room.private = !!data.private; room.secure = !!data.secure; room.lot = lotOf(data); room.baseAt = now;
           world.rooms.set(key, room);
           setMembers(world, room, data.members || [], data.admins || []);
         }

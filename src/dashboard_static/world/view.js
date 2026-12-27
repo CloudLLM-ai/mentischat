@@ -10,7 +10,7 @@ import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { layoutRooms, standingSpots, hallStep, seedOf, coastAt, PLAZA, MIN_ISLAND } from './layout.js';
+import { planIsland, standingSpots, loiterSpots, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
@@ -25,8 +25,6 @@ import { agentActions, confirmCopy, actionRequest, resultText, failureText, desc
 
 const MAX_LABELS = 40;
 const WALK_SPEED = 7;
-/** Every building has the plot of a room this full, so that growing moves no other. */
-const PLOT_MEMBERS = 8;
 /** A stage this narrow or narrower opens no conversation by itself. */
 const PHONE_WIDTH = 640;
 /** Where the World sizes itself to what is visible. */
@@ -116,7 +114,7 @@ class WorldView {
     this.focus = -1;
     this.hover = null;
     this.held = new Set();
-    this.op = { x: 0, z: PLAZA * 0.4 };
+    this.op = { ...OPERATOR_START };
     this.opHeading = 0;
     this.bubbles = new BubbleQueue();
     this.bubbleNodes = new Map();
@@ -491,11 +489,12 @@ class WorldView {
     const rooms = [...w.rooms.values()];
     // A building's plot and size go by the agents in its room; the Operator is not counted.
     const agentsIn = new Map(rooms.map(r => [r.key, r.members.filter(m => !w.agents.get(lower(m))?.operator).length]));
-    const key = rooms.map(r => `${r.key}:${agentsIn.get(r.key)}:${+r.private}${+r.secure}${+r.paused}`).join('|');
+    const key = rooms.map(r => `${r.key}:${r.lot}:${agentsIn.get(r.key)}:${+r.private}${+r.secure}${+r.paused}`).join('|');
     if (key !== this.layoutKey || force) {
       this.layoutKey = key;
-      const { plots, radius } = this.plotsFor(rooms);
+      const { plots, radius, ...plan } = this.planFor(rooms);
       this.radius = Math.max(MIN_ISLAND, radius);
+      this.plan = plan;
       this.plots = [];
       this.plotIndex = new Map();
       // Each room's building is made again only when what it shows changes. A new one rises
@@ -546,12 +545,12 @@ class WorldView {
     else this.pendingRoom = room;
   }
 
-  /** Every plot is as large as every other, so only the rooms' names decide where they lie. */
-  plotsFor(rooms) {
-    const names = rooms.map(r => r.name).join('\n');
+  /** The island's plan, worked out again only when the rooms or their lots change. */
+  planFor(rooms) {
+    const names = rooms.map(r => `${r.name}:${r.lot}`).sort().join('\n');
     if (names !== this.plotNames) {
       this.plotNames = names;
-      this.laid = layoutRooms(rooms.map(r => ({ name: r.name, members: PLOT_MEMBERS })));
+      this.laid = planIsland(rooms);
     }
     return this.laid;
   }
@@ -560,7 +559,7 @@ class WorldView {
     const s = this.scene;
     if (!s) return;
     s.setMode('island');
-    s.setIsland(this.plots, this.radius);
+    s.setIsland({ ...this.plan, plots: this.plots, radius: this.radius });
     s.setBuildings(this.plots.map(p => ({
       key: p.key, x: p.x, z: p.z, building: p.building, born: this.made.get(p.key).born, from: this.made.get(p.key).from,
       flags: (p.private ? 1 : 0) | (p.paused ? 2 : 0) | (p.secure ? 4 : 0),
@@ -596,11 +595,12 @@ class WorldView {
           groups.get(home).push(a);
         } else loose.push(a);
       }
+      const around = { ...this.plan, plots: this.plots, radius: this.radius };
       for (const [key, members] of groups) {
         const plot = this.plots[this.plotIndex.get(key)];
         members.sort((x, y) => (x.key < y.key ? -1 : 1));
         const spots = standingSpots({ ...plot, ground: plot.building.ground, walls: plot.building.walls },
-          members.map(a => ({ name: a.key, listening: a.listening })), { plots: this.plots, radius: this.radius });
+          members.map(a => ({ name: a.key, listening: a.listening })), around);
         // Gathered near their building, facing out from it. The rest are inside: not drawn, and
         // what starts from them starts at its door.
         members.forEach((a, i) => {
@@ -613,10 +613,9 @@ class WorldView {
         });
       }
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
+      const free = loiterSpots(loose.length, around);
       loose.forEach((a, i) => {
-        const ring = Math.floor(i / 14), k = i % 14;
-        const r = PLAZA - 0.3 + ring * 0.9, ang = (k / 14) * Math.PI * 2 + ring * 0.3;
-        const x = Math.cos(ang) * r, z = Math.sin(ang) * r;
+        const [x, z] = free[i];
         list.push(this.spriteFor(a, x, z, Math.atan2(x, z)));
       });
     } else {
@@ -783,7 +782,7 @@ class WorldView {
     this.feed?.focusRoom(null);
     const i = this.plotIndex.get(key);
     const p = i !== undefined ? this.plots[i] : null;
-    this.op = p ? { x: p.x, z: p.z + p.side / 2 + 1.4 } : { x: 0, z: PLAZA * 0.4 };
+    this.op = p ? { x: p.x, z: p.z + p.side / 2 + 1.4 } : { ...OPERATOR_START };
     this.focus = i ?? -1;
     this.opHeading = 0;
     this.scene.clearFx();
@@ -817,10 +816,11 @@ class WorldView {
     const wanted = few
       // Wider than a building, for the name over it and the agents beside it.
       ? this.plots.flatMap(p => [[p.x - 4, 0, p.z], [p.x + 4, 0, p.z], [p.x, 0, p.z + 3], [p.x, p.height + 2, p.z]])
-      : Array.from({ length: 48 }, (_, i) => {
+      // The whole coast, and the top of every building with the name over it.
+      : [...Array.from({ length: 48 }, (_, i) => {
         const a = (i / 48) * Math.PI * 2, r = coastAt(a, this.radius) + 1.7;
         return [Math.cos(a) * r, 0, Math.sin(a) * r];
-      });
+      }), ...this.plots.map(p => [p.x, p.height + 2, p.z])];
     const across = tall && !few ? 0.6 : 1;
     for (let pass = 0; pass < 6; pass++) {
       this.orbit.jump(view);
@@ -1237,9 +1237,9 @@ class WorldView {
 
   drawMap() {
     const canvas = this.dom.map;
+    canvas.hidden = this.mode !== 'island';
+    // A hidden or unlaid canvas has no width to draw to.
     if (!canvas.clientWidth) return;
-    if (this.mode !== 'island') { canvas.hidden = true; return; }
-    canvas.hidden = false;
     const n = this.orbit.now;
     this.mapGeom = drawMinimap(canvas, {
       radius: this.radius ?? 30, plots: this.plots, glows: this.glows ?? [], focus: this.focus,

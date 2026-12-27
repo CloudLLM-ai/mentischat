@@ -28,6 +28,7 @@ export function overviewToSnapshot(o) {
     setAside: !!r.setAside,
     lastId: 0,
     perMinute: 0,
+    lot: r.lot ?? null,
   }));
   const agents = (o?.agents || []).map(a => ({
     agent: a.name,

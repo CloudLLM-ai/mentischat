@@ -1,8 +1,7 @@
 // The island's ground and everything that grows on it, the plaza and the sea, as geometry in
 // art units (geo.js). Pure: no DOM, no WebGL. The same rooms give the same island, and a tree
 // or pond stands where it does whatever the rooms are: they only clear it away.
-import { coastAt, seedOf, CITY_ROOMS, SAPLING, CAR_LANE } from './layout.js';
-import { lay } from './paths.js';
+import { along, coastAt, seedOf, FOOTER, KERB, SAPLING, SQUARE } from './layout.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, GREENS, glow, sapling } from './geo.js';
 
 /** The sea lies this far below the grass. */
@@ -116,23 +115,109 @@ function ground() {
   };
 }
 
-/** A town: a paved block under every plot and avenues from a paved plaza to the shore. */
-function* streets(g, land, rooms) {
-  for (const room of rooms) {
-    yield;
-    g.box(room.x - 64, 0, room.z - 64, 128, 0.5, 128, 0x4a5578, [0, 0, 0, 0.5])
-      .box(room.x - 47, 0.5, room.z - 47, 94, 0.9, 94, 0xc9cede, [KIND.roof, 0, 0, 0.4]);
-    if (!room.private) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([u, v]) => [u * SAPLING, v * SAPLING])) sapling(g, room.x + a, 1.4, room.z + b, GREENS[1]);
+/** Paving: flat, with no glow. */
+const PAVED = [KIND.plain, 0, 0, 0.4];
+/** The stones of a path, the pavement beside a road and round a footer, the road, its marks. */
+const PATH_STONE = 0xaab6da, PAVEMENT = 0x9aa3b8, FOOTER_STONE = 0xc9cede, TAR = 0x23262e, LINE = 0xffb400, WHITE = 0xf4f6ff;
+const LAMP_POST = 0x3a4468, LAMP = 0xffe9a0;
+/** Half the side of the road round the fountain, inside its pavement. */
+const ROUND = SQUARE - KERB;
+/** A road as wide as this has four lanes. */
+const FOUR_LANES = 40;
+
+const flat = (g, x0, z0, x1, z1, y, color) => g.quad([x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0], [0, 1, 0], x1 - x0, z1 - z0, color, PAVED);
+
+/** A flat strip of way `w`, from `from` along it for `length`, `off` to the side and `wide`. */
+function strip(g, w, from, length, off, wide, y, color) {
+  const [dx, dz] = along(w), x = w.a[0] + dx * from - dz * off, z = w.a[1] + dz * from + dx * off;
+  const u = x + dx * length, v = z + dz * length, across = Math.abs(dx) > 0.5, half = wide / 2;
+  flat(g, Math.min(x, u) - (across ? 0 : half), Math.min(z, v) - (across ? half : 0),
+    Math.max(x, u) + (across ? 0 : half), Math.max(z, v) + (across ? half : 0), y, color);
+}
+
+/** The stretches of way `w` with no other way across them, as `[from, to, crossed]`: `crossed`
+ * says that something lies across its far end. */
+function clearOf(w, ways) {
+  const [dx, dz, length] = along(w), on = Math.abs(dx) > 0.5 ? 0 : 1, side = 1 - on;
+  const met = [];
+  for (const o of ways) {
+    if (o === w || (Math.abs(along(o)[0]) > 0.5) === (on === 0)) continue;
+    const at = (o.a[on] - w.a[on]) * (on ? dz : dx);
+    const from = Math.min(o.a[side], o.b[side]) - w.width / 2 - 2, to = Math.max(o.a[side], o.b[side]) + w.width / 2 + 2;
+    if (at > -2 && at < length + 2 && w.a[side] > from && w.a[side] < to) met.push([at - o.width / 2, at + o.width / 2]);
   }
-  const blocks = rooms.map(r => [r.x, r.z]);
-  g.lathe(0, 0, 0, [[0, 74, 0x4a5578], [0.6, 74, 0x4a5578, [0, 0, 0, 0.5]]], 20);
-  const far = Math.max(...blocks.map(([x, z]) => Math.max(Math.abs(x), Math.abs(z))));
-  for (let d = 60; d < far; d += 10) {
-    for (const [x, z] of [[d, 0], [-d, 0], [0, d], [0, -d]]) {
-      if (blocks.some(([a, b]) => Math.abs(x - a) < 64 && Math.abs(z - b) < 64)) continue;
-      g.box(x - (z ? 15 : 5), 0, z - (z ? 5 : 15), z ? 30 : 10, 0.5, z ? 10 : 30, 0x4a5578, [0, 0, 0, 0.5]);
-      land.take(x, z, 17);
+  // The road round the fountain lies across the start of both main roads.
+  if (!w.a[0] && !w.a[1]) met.push([0, ROUND]);
+  const free = [];
+  let done = 0;
+  for (const [a, b] of met.sort((p, q) => p[0] - q[0])) {
+    if (a - done > 24) free.push([done, a, true]);
+    done = Math.max(done, b);
+  }
+  if (length - done > 24) free.push([done, length, false]);
+  return free;
+}
+
+/** The marks on a road: a broken line down two lanes; a double line, lane lines and crossings
+ * where the road has four. */
+function marks(g, w, ways) {
+  const four = w.width > FOUR_LANES;
+  for (const [a, b, crossed] of clearOf(w, ways)) {
+    const zebra = four && b - a > 70, from = a + (zebra && a ? 17 : 5), to = b - (zebra && crossed ? 17 : 5);
+    if (!four) {
+      for (let s = from; s < to - 7; s += 16) strip(g, w, s, 10, 0, 3, 0.9, LINE);
+      continue;
     }
+    for (const off of [-2, 2]) strip(g, w, from, to - from, off, 1.8, 0.9, LINE);
+    for (let s = from + 3; s < to - 9; s += 20) for (const off of [-13.5, 13.5]) strip(g, w, s, 9, off, 1.5, 0.9, WHITE);
+    if (!zebra) continue;
+    for (const s of [a ? a + 4 : -1, crossed ? b - 13 : -1]) {
+      if (s >= 0) for (let off = -23; off <= 23; off += 6.5) strip(g, w, s, 9, off, 3.4, 0.9, WHITE);
+    }
+  }
+}
+
+/** The ways of `plan`, the footer under every building and the lamps. `land` takes what they
+ * cover, so nothing grows on it. */
+function* streets(g, land, { plots, ways, lamps, stage }) {
+  if (!stage) {
+    for (const w of ways) strip(g, w, -w.width / 2, along(w)[2] + w.width, 0, w.width, 0.4, PATH_STONE);
+    g.lathe(0, 0, 0, [[0.45, SQUARE, PATH_STONE, PAVED], [0.45, 0, PATH_STONE, PAVED]], 24);
+  } else {
+    for (const w of ways) {
+      const length = along(w)[2];
+      strip(g, w, 0, length + KERB, 0, w.width + 2 * KERB, 0.3, PAVEMENT);
+      strip(g, w, 0, length, 0, w.width, 0.6, TAR);
+    }
+    flat(g, -SQUARE, -SQUARE, SQUARE, SQUARE, 0.32, PAVEMENT);
+    flat(g, -ROUND, -ROUND, ROUND, ROUND, 0.62, TAR);
+  }
+  // Markings and lamps come once the roads go round the blocks.
+  if (stage > 1) {
+    for (const w of ways) {
+      marks(g, w, ways);
+      yield;
+    }
+  }
+  for (const [x, z] of lamps) {
+    g.box(x - 0.8, 0, z - 0.8, 1.6, 15, 1.6, LAMP_POST).box(x - 2, 15, z - 2, 4, 4, 4, LAMP, glow(0.8))
+      .box(x - 2.6, 19, z - 2.6, 5.2, 1.2, 5.2, LAMP_POST);
+    land.take(x, z, 4);
+  }
+  for (const w of ways) {
+    yield;
+    const [dx, dz, length] = along(w), half = w.width / 2 + KERB + 2;
+    for (let s = 0; ; s = Math.min(s + half, length)) {
+      land.take(w.a[0] + dx * s, w.a[1] + dz * s, half);
+      if (s >= length) break;
+    }
+  }
+  for (const p of plots) {
+    yield;
+    const x = p.x * TILE, z = p.z * TILE;
+    g.box(x - FOOTER, 0, z - FOOTER, 2 * FOOTER, 1.4, 2 * FOOTER, FOOTER_STONE, [KIND.roof, 0, 0, 0.4]);
+    if (!p.private) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) sapling(g, x + a * SAPLING, 1.4, z + b * SAPLING, GREENS[1]);
+    land.take(x, z, FOOTER + 2);
   }
 }
 
@@ -171,47 +256,60 @@ function flowers(g, x, z, i, j) {
 }
 
 /**
- * The island of `radius` tiles holding `plots` (`[{ name, x, z, private }]`, in tiles): the
- * mesh of its ground and `plants`, `{ kind, x, z, scale }` in art units. From `CITY_ROOMS`
- * rooms on it is a town. It yields between small steps, so it can be built over several frames.
+ * The island of `plan` (`planIsland`, with `plots` a list, each `{ x, z, private }` in tiles): the
+ * mesh of its ground, `plants` (`{ kind, x, z, scale }` in art units) and its `cars`. It yields
+ * between small steps, so it can be built over several frames.
  */
-export function* islandSteps(plots, radius) {
+export function* islandSteps(plan) {
   const geo = new Geo(), plants = [], land = ground();
-  const rooms = plots.map(p => ({ name: p.name, private: p.private, x: p.x * TILE, z: p.z * TILE }));
-  const city = rooms.length >= CITY_ROOMS;
-  shore(geo, radius);
-  land.take(0, 0, 50);
-  // A town's blocks take more ground than a lone building.
-  for (const room of rooms) land.take(room.x, room.z, city ? 56 : 46);
-  if (city) yield* streets(geo, land, rooms);
-  yield* lay(geo, land, rooms, city);
-  yield* greenery(geo, land, radius, plants);
-  return { geo, plants, city, cars: city ? carsFor(rooms) : [] };
+  shore(geo, plan.radius);
+  land.take(0, 0, SQUARE + 6);
+  yield* streets(geo, land, plan);
+  yield* greenery(geo, land, plan.radius, plants);
+  return { geo, plants, cars: carsFor(plan) };
 }
 
 /** The island of `islandSteps`, built at once. */
-export function buildIsland(plots, radius) {
-  const steps = islandSteps(plots, radius);
+export function buildIsland(plan) {
+  const steps = islandSteps(plan);
   let step = steps.next();
   while (!step.done) step = steps.next();
   return step.value;
 }
 
 export const CAR_COLORS = [0xffc83c, 0xff6f86, 0xf0f4ff, 0x7cc7ff, 0x5ef08a];
-/** How fast a car drives round its block, in art units a second. */
-const CAR_SPEED = 26;
+/** How fast a car drives, in art units a second, and how near the fountain's middle it comes. */
+const CAR_SPEED = 26, ROUND_FOUNTAIN = 60;
 
-/** The town's cars, one for every second room: the block each one rounds, in art units, how far
- * along its way it starts and its colour, an index of `CAR_COLORS`. */
-function carsFor(rooms) {
-  return rooms.filter((_, i) => i % 2 === 0).map((room, q) => ({ x: room.x, z: room.z, offset: q * 71, color: q % CAR_COLORS.length }));
+/** The cars, from the second stage on: each drives up and down one street or main road, in its
+ * lane, `length` from `(x, z)` the way (`dx`, `dz`); `offset` is how far along it starts and
+ * `color` an index of `CAR_COLORS`. */
+function carsFor({ ways, stage }) {
+  const cars = [];
+  if (!stage) return cars;
+  for (const w of ways) {
+    if (w.kind !== 'street' && w.kind !== 'main') continue;
+    const [dx, dz, whole] = along(w), start = w.kind === 'main' ? ROUND + 5 : 8, length = whole - 12 - start;
+    if (length < 70) continue;
+    // Small roads are quiet at first; a four-lane road has cars on two lanes each way.
+    const four = w.width > FOUR_LANES, many = Math.max(1, Math.round(length / (stage > 1 ? 260 : 900))) * (four ? 2 : 1);
+    for (let q = 0; q < many; q++) {
+      cars.push({
+        x: w.a[0] + dx * start, z: w.a[1] + dz * start, dx, dz, length, lane: four ? (q % 2 ? 20 : 7.5) : w.width / 4,
+        offset: (2 * length * q) / many + 40, color: cars.length % CAR_COLORS.length,
+      });
+    }
+  }
+  return cars;
 }
 
 /** Where `car` is `t` seconds on, and the way it heads (radians about the upright axis). */
 export function carAt(car, t) {
-  const side = 2 * CAR_LANE, along = (car.offset + t * CAR_SPEED) % (4 * side), k = Math.floor(along / side), u = along - k * side - CAR_LANE;
-  const [x, z] = [[u, CAR_LANE], [CAR_LANE, -u], [-u, -CAR_LANE], [-CAR_LANE, u]][k];
-  return { x: car.x + x, z: car.z + z, turn: (k * Math.PI) / 2 };
+  const gone = (car.offset + t * CAR_SPEED) % (2 * car.length), there = gone < car.length, s = there ? gone : 2 * car.length - gone, k = there ? 1 : -1;
+  let x = car.x + car.dx * s - car.dz * car.lane * k, z = car.z + car.dz * s + car.dx * car.lane * k;
+  const out = Math.hypot(x, z);
+  if (out < ROUND_FOUNTAIN) [x, z] = [(x * ROUND_FOUNTAIN) / out, (z * ROUND_FOUNTAIN) / out];
+  return { x, z, turn: -Math.atan2(car.dz * k, car.dx * k) };
 }
 
 /** A car of `color`, its front toward +x. */

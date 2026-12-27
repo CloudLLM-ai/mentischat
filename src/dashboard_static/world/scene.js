@@ -491,14 +491,15 @@ export class WorldScene {
     this.u.uBuildings.value.needsUpdate = true;
   }
 
-  /** The island of `radius` tiles that holds `plots`: its ground and greenery. */
-  setIsland(plots, radius) {
+  /** The island of `plan` (`planIsland`, with `plots` a list): its ground, greenery and cars. */
+  setIsland(plan) {
+    const { plots, radius, stage } = plan;
     this.radius = radius;
-    // The ground depends on where the plots are and who may enter, not on who is in them.
-    const key = `${radius}|${plots.map(p => `${p.name}:${p.x}:${p.z}:${+p.private}`).join()}`;
+    // The ground depends on the stage, where the plots are and who may enter, not on who is in them.
+    const key = `${stage}|${radius}|${plots.map(p => `${p.x}:${p.z}:${+p.private}`).join()}`;
     if (key === this.islandKey) return;
     this.islandKey = key;
-    this.building = islandSteps(plots, radius);
+    this.building = islandSteps(plan);
     // The first island is built at once; a change to it over the next frames.
     if (!this.ground) this.buildGround(Infinity);
   }
@@ -533,7 +534,7 @@ export class WorldScene {
     });
   }
 
-  /** The town's cars, one instanced mesh to each colour; they are not there to be picked. */
+  /** The cars, one instanced mesh to each colour; they are not there to be picked. */
   setCars(cars) {
     for (const { mesh } of this.cars) { this.island.remove(mesh); mesh.dispose(); }
     this.cars = CAR_COLORS.flatMap((_, color) => {

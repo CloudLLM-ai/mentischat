@@ -43,6 +43,12 @@ export function replayPause(body, speed = 1) {
   return ms / (speed > 0 ? speed : 1);
 }
 
+/** Where the replay's `message` is now in `log`, which drops its oldest when it is full: a
+ * message that has been dropped leaves the replay on the oldest still held. */
+export function replayPlace(log, message) {
+  return Math.max(0, log.indexOf(message));
+}
+
 /** Where Play starts in a log of `length` messages when the replay stands at `at` (null: live):
  * from the message shown, or from the first one when live or already at the last. Null when the
  * log is empty. */

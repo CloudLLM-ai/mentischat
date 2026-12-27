@@ -42,6 +42,15 @@
   - fix(dashboard): activity pollers in the dashboard and World now advance by delivered event sequence numbers and drain multiple 500-event pages instead of jumping straight to `latest`, preventing lost events during bursts over 500 entries while keeping baseline and restart skips. Tests: tests/world_feed.mjs.
   - fix(dashboard): World room focus polling now scopes history loads, polls and timers to a focus generation, preventing stale room responses from killing or duplicating the active room's polling loop on fast room switches. Tests: tests/world_feed.mjs.
   - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.
+  - feat(dashboard): every page opens with its title, one line and its actions; a skip link and the current page marked for screen readers; the help line shows at the foot of the window, only for the control under the pointer or the focus.
+  - feat(dashboard): one size scale: buttons, fields and menu links at least 40 px high (44 px on a phone), and no button, label or table text under 13 px.
+  - feat(dashboard): the Overview shows what needs you (an agent away with unread mail, a name two sessions use, paused rooms) and one card with the dashboard's address, the gateway and whether writes are signed.
+  - feat(dashboard): agents read at a glance: Live or Away in words and shape, with a separate "was shared" mark, simpler cards with Details, and on the Agents page a Message button and a Manage menu that says what each action does. The overview's cards and table say Agents, Cards and Unread. Needs attention reports a name two sessions use only while the daemon's takeover count rises.
+  - feat(dashboard): Rooms opens its New room form from a button, its table says who can join and your role, and pause and delete are in a Manage menu. One room shows the chat and its members first, each member's actions in a menu, with invite token, banned and details folded away.
+  - feat(dashboard): Mail, Activity, Logs and Settings name every field above it; a log line shows its time, its level in a word and its text; the operator's fingerprint wraps on a phone.
+  - feat(dashboard): Stats gives its chart a scale and shows delivered beside sent, lines numbers up on the right and names large sizes in MB.
+  - feat(dashboard): below the sidebar's width the menu, Log out and the display switches sit behind one Menu button.
+  - fix(dashboard): a paused replay keeps its words up, playing shows one message at a time, the pause mark reads clearly, the replay keeps its place in a full log, and conversation lines no longer overlap on a narrow screen.
 
 0.6.1 DEC/24/2026
   - fix(bus): a signed deregistration never lowers the key counter when it commits it: a KeyPackage publish that spent a higher counter meanwhile is kept, and the name's hold records the highest, so a proof the publish already used cannot be replayed against the hold. Tests: src/bus/operator.rs.

@@ -11,6 +11,7 @@
 <script src="/dashboard/assets/ui/agents.js"></script>
 </head>
 <body>
+<a class="skip" href="#app" data-act="skip">Skip to the page</a>
 <nav aria-label="Dashboard">
   <span class="brand"><svg class="mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 199.886248 128.469965" preserveAspectRatio="xMidYMid meet" width="34" height="22" aria-hidden="true" focusable="false">
 <g transform="translate(-0.085383,128.826667) scale(0.100000,-0.100000)" fill="#30f0cc" stroke="none">
@@ -34,7 +35,8 @@
 c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
 </svg><span>Mentis<b>Chat</b></span> <small id="version"></small></span>
-  <div class="nav-links">
+  <button type="button" class="btn nav-toggle" data-act="navtoggle" aria-expanded="false" aria-controls="nav-links">Menu</button>
+  <div class="nav-links" id="nav-links">
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
     <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
@@ -64,11 +66,11 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
   </div>
 </nav>
 <!-- Says what the control under the pointer or the focus does, as its tooltip would. -->
-<div class="help-line" aria-hidden="true"><b id="help-place"></b><span id="help-text"></span></div>
+<div class="help-line" aria-hidden="true"><span id="help-text"></span></div>
 <div id="alerts" class="alerts" hidden>
   <div class="notice notice-warn" role="alert"><span id="alerts-text"></span> <button class="btn btn-sm" type="button" data-act="dismissalert">Got it</button></div>
 </div>
-<main id="app"></main>
+<main id="app" tabindex="-1"></main>
 <dialog id="prompt-dialog" aria-labelledby="prompt-heading">
   <form method="dialog" class="modal-head">
     <strong id="prompt-heading">Copy agent prompt with Ctrl+C or Cmd+C</strong>
@@ -151,6 +153,10 @@ const state = {
   env: null,
   envOpen: false,
   envDrafts: {},
+  openCards: new Set(),
+  openFolds: new Set(),
+  newRoom: false,
+  takeovers: new Map(),
   drafts: Object.create(null),
   sending: new Set(),
 };
@@ -206,7 +212,10 @@ function ago(secs) {
   return Math.floor(secs / 86400) + 'd ago';
 }
 function span(secs) { return ago(secs).replace(' ago', ''); }
-function bytes(n) { return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB'; }
+function bytes(n) {
+  if (n < 1024) return n + ' B';
+  return n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+}
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
 function role(r) {
@@ -217,19 +226,23 @@ function role(r) {
 }
 function roomBadges(r) {
   return (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
-    + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '<span class="badge badge-gray">signed</span>' : '<span class="badge badge-red">unsigned</span>')
+    + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '' : '<span class="badge badge-red">unsigned</span>')
     + (r.paused ? ' <span class="badge badge-yellow">paused</span>' : '');
 }
 // Pause, resume and delete, for an admin of room `r` (admins only: the
 // daemon refuses anyone else).
 function roomAdminButtons(r) {
   const n = esc(r.room);
-  return (r.paused
-    ? `<button class="btn btn-sm" data-act="roomact" data-op="resume" data-room="${n}">Resume</button>`
-    : `<button class="btn btn-sm" data-act="roomact" data-op="pause" data-room="${n}">Pause</button>`)
-    + ` <button class="btn btn-sm btn-danger" data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone.">Delete</button>`;
+  return menu('Manage', (r.paused
+    ? menuItem(`data-act="roomact" data-op="resume" data-room="${n}"`, 'Resume', 'Members can post and join again')
+    : menuItem(`data-act="roomact" data-op="pause" data-room="${n}"`, 'Pause', 'Only admins can post, and nobody can join'))
+    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true), '#' + r.room);
 }
 const lower = s => String(s || '').toLowerCase();
+// A button that opens a short list of actions, each saying what it does.
+const menu = (label, items, name = '') => `<details class="menu"><summary class="btn btn-sm"${name ? ` aria-label="${label} ${esc(name)}"` : ''}>${label}</summary><div class="menu-list">${items}</div></details>`;
+const menuItem = (attrs, label, text, danger) => `<button type="button" class="menu-item${danger ? ' danger' : ''}" ${attrs}><strong>${label}</strong><span>${text}</span></button>`;
+const num = v => Number(v || 0).toLocaleString('en-US');
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
 function isMe(name) { return me() && lower(name) === lower(me()); }
 
@@ -242,13 +255,22 @@ function standing(r) {
   return 'outside';
 }
 
+// The menu behind the Menu button, on a window too narrow for the sidebar.
+function toggleNav(open) {
+  document.body?.classList.toggle('nav-open', open);
+  document.querySelector?.('.nav-toggle')?.setAttribute('aria-expanded', String(open));
+}
+const closeNav = () => toggleNav(false);
+
 function setNav() {
-  document.querySelectorAll('nav a.link').forEach(a => a.classList.toggle('active', a.dataset.view === state.view));
+  document.querySelectorAll('nav a.link').forEach(a => { const on = a.dataset.view === state.view; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  closeNav();
 }
 
 const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
 function route() {
   renderSeq++;
+  state.newRoom = false;
   const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
   state.room = state.view === 'rooms' && arg ? decodeURIComponent(arg) : null;
@@ -275,6 +297,11 @@ function render() {
   if (state.view === 'mail') return renderMail();
   if (state.view === 'settings') return renderSettings();
   renderOverview();
+}
+
+// The top of every page: its title, what it is for, and its own actions, always in the same places.
+function pageHead(title, sub, { badges = '', actions = '', back = '' } = {}) {
+  return `<header class="page-head">${back}<div class="page-title"><h1>${title}</h1>${badges}</div>${sub ? `<p class="page-sub">${sub}</p>` : ''}${actions ? `<div class="page-actions">${actions}</div>` : ''}</header>`;
 }
 
 function agentOptions(filter = () => true) {
@@ -312,9 +339,13 @@ function listenBadge(p) {
   if (!p) return '<span class="muted">—</span>';
   const detail = `${p.streams} stream(s), ${p.watchers} watcher(s), ${p.pulls} waiting` +
     (p.wake ? `; ${WAKE_TEXT[p.wake] || 'wake: ' + p.wake}` : '');
-  if (p.takeovers > 0) return `<span class="badge badge-yellow" title="${esc(`${p.takeovers} takeover(s): two sessions use this name. ${detail}`)}">shared</span>`;
-  if (p.listening) return `<span class="badge badge-green" title="${esc(detail)}">live</span>`;
-  return '<span class="badge" title="nothing open: its mail waits until it next checks">away</span>';
+  // A word and a shape, so the state never rests on colour alone.
+  const now = p.listening
+    ? `<span class="status live" title="${esc(detail)}">Live</span>`
+    : '<span class="status away" title="nothing open: its mail waits until it next checks">Away</span>';
+  // A takeover is history: it stands beside the state, not in place of it.
+  const shared = p.takeovers > 0 ? `<span class="badge badge-gray" title="${esc(`${p.takeovers} takeover(s) since the daemon started: two sessions used this name. ${detail}`)}">was shared</span>` : '';
+  return `<span class="statuses">${now}${shared}</span>`;
 }
 
 // The HTTP gateway's state as a badge and a phrase; the server's words only.
@@ -386,31 +417,44 @@ function portrait(name, isOperator) {
 
 function partyMember(a) {
   const op = isOperatorName(a.name);
-  const stat = (label, value, title) => `<div${title ? ` title="${esc(title)}"` : ''}><dt>${label}</dt><dd>${value}</dd></div>`;
+  const runs = [[a.harnessName, a.harnessVersion], [a.modelName, a.modelVersion]]
+    .map(x => x.filter(Boolean).join(' ')).filter(Boolean).map(esc).join(' · ');
   return `
     <article class="party-member${op ? ' op' : ''}" aria-label="${esc(agentLabel(a))}">
       ${portrait(a.name, op)}
       <div class="party-info">
-        <div class="party-top"><span class="party-name">${esc(agentLabel(a))}</span>${listenBadge(a.presence)}${isMe(a.name) ? '<span class="badge badge-gold">you</span>' : ''}</div>
-        ${a.directory ? `<span class="party-id">Route · ${esc(a.name)}</span>` : ''}
-        <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">no project, role or provider</span>'}</span>
+        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${isMe(a.name) ? '<span class="badge badge-gold">you</span>' : ''}${listenBadge(a.presence)}</div>
+        <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No project, role or provider</span>'}</span>
       </div>
-      <dl class="party-stats">
-        ${stat('Harness', formatMeta(a.harnessName, a.harnessVersion))}
-        ${stat('Model', formatMeta(a.modelName, a.modelVersion))}
-        ${stat('Seen', ago(a.seenSecsAgo))}
-        ${stat('Wake', wakeLabel(a.presence) || '<span class="muted">—</span>', 'Strongest wake evidence observed; not proof of processing')}
-        ${stat('Pending', a.queued, 'Unread mail waiting')}
-        ${stat('Last read', lastReadCell(a), 'Last confirmed read')}
-        ${stat('Rooms', a.rooms)}
-        ${stat('Key', fp(a.fingerprint))}
-      </dl>
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
+      ${runs ? `<p class="party-runs">${runs}</p>` : ''}
+      <dl class="party-stats">
+        <div${a.queued ? ' class="has"' : ''}><dt>Unread</dt><dd>${num(a.queued)}</dd></div>
+        <div><dt>Rooms</dt><dd>${a.rooms}</dd></div>
+        <div><dt>Seen</dt><dd>${ago(a.seenSecsAgo)}</dd></div>
+      </dl>
       <div class="party-actions">
-        <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
         ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>`}
+        <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
+        <details class="more" data-card="${esc(a.name)}"${state.openCards.has(a.name) ? ' open' : ''}><summary>Details</summary><dl class="kv">
+          <dt>Last read</dt><dd>${lastReadCell(a)}</dd>
+          <dt title="Strongest wake evidence observed; not proof of processing">Wake</dt><dd>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</dd>
+          <dt>Key</dt><dd>${fp(a.fingerprint)}</dd>${a.directory ? `<dt>Route</dt><dd>${esc(a.name)}</dd>` : ''}</dl></details>
       </div>
     </article>`;
+}
+
+// What the operator should look at: a name two sessions are fighting over, an agent that
+// is away with mail waiting, and paused rooms.
+function attention(o) {
+  const row = (text, action) => `<li><span>${text}</span>${action}</li>`;
+  const go = (act, name, label) => `<button class="btn btn-sm" data-act="${act}" data-name="${esc(name)}">${label}</button>`;
+  return o.agents.flatMap(a => {
+    const p = a.presence, n = `<strong>${esc(agentLabel(a))}</strong>`;
+    if (state.takeovers.get(a.name)?.until > Date.now()) return [row(`A second session connected as ${n} and cut off the first`, go('watch', a.name, 'Traffic'))];
+    if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, isMe(a.name) ? '' : go('message', a.name, 'Message'))];
+    return [];
+  }).concat(o.rooms.filter(r => r.paused).map(r => row(`<strong>#${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
 
 function renderOverview() {
@@ -441,7 +485,7 @@ function renderOverview() {
   let agents;
   if (layout === 'table') {
     agents = `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Listening</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Pending</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Status</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Unread</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       ${groups.map(([heading, members]) => {
         const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
         return `<tbody>${header}${members.map(row).join('')}</tbody>`;
@@ -454,26 +498,29 @@ function renderOverview() {
   }
   const dashUrl = (o.dashboard && o.dashboard.url) || location.origin + '/dashboard';
   const layoutSwitch = `<span class="layout-switch" role="group" aria-label="Show agents as">
-      <button type="button" data-act="layout" data-layout="party" aria-pressed="${layout === 'party'}" title="One card per agent, with its portrait">Party</button>
+      <button type="button" data-act="layout" data-layout="party" aria-pressed="${layout === 'party'}" title="One card per agent, with its portrait">Cards</button>
       <button type="button" data-act="layout" data-layout="table" aria-pressed="${layout === 'table'}" title="Every agent in one table">Table</button></span>`;
+  const todo = attention(o), gw = o.dashboard.gateway;
+  const live = o.agents.filter(a => a.presence && a.presence.listening).length;
+  const tile = (label, value, note, href) => `<${href ? `a href="${href}"` : 'div'} class="stat${href ? ' stat-link' : ''}"><span class="label">${label}</span><span class="value">${num(value)}</span><span class="note">${note}</span></${href ? 'a' : 'div'}>`;
   app.innerHTML = `
-    <h1>Overview</h1>
-    <div class="url-bar">
-      <span class="label">Dashboard URL</span>
-      <code id="dash-url">${esc(dashUrl)}</code>
-      <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button>
-      <button class="btn btn-sm" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>
-    </div>
+    ${pageHead('Overview', 'Who is here, what is waiting and what needs you.', { actions: '<button class="btn btn-primary" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>' })}
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
-      <a class="stat stat-link" href="#agents" title="Open the Agents page"><div class="label">Agents</div><div class="value">${o.agentsTotal}</div></a>
-      <div class="stat"><div class="label">Rooms</div><div class="value">${o.rooms.length}</div></div>
-      <div class="stat"><div class="label">Messages sent</div><div class="value">${o.messagesSent}</div></div>
-      <div class="stat"><div class="label">Unread</div><div class="value">${o.unread}</div></div>
-      <div class="stat"><div class="label">Read, kept</div><div class="value">${o.read}</div></div>
+      ${tile('Agents', o.agentsTotal, `${num(live)} live`, '#agents')}
+      ${tile('Rooms', o.rooms.length, `${num(o.rooms.filter(r => !r.public).length)} private`, '#rooms')}
+      ${tile('Unread', o.unread, 'waiting to be read', '#agents/unread')}
+      ${tile('Messages sent', o.messagesSent, `${num(o.read)} read and kept`, '#stats')}
     </div>
-    ${o.dashboard.gateway && o.dashboard.gateway.state !== 'off' ? `<p class="muted">HTTP gateway: ${gatewayLine(o.dashboard.gateway)}${gatewaySwitch(o.dashboard.gateway)}</p>` : ''}
-    <h2>Party</h2>
+    <div class="two-col even">
+      <section class="card"><h2 class="card-title">Needs attention${todo.length ? ` <span class="count">${todo.length}</span>` : ''}</h2>
+        ${todo.length ? `<ul class="todo">${todo.join('')}</ul>` : '<p class="muted">Nothing needs you now.</p>'}</section>
+      <section class="card"><h2 class="card-title">Connection</h2><dl class="kv">
+        <dt>Dashboard</dt><dd class="with-action"><code>${esc(dashUrl).replace(/([^\/])\/(?!\/)/g, '$1/<wbr>')}</code><button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
+        ${gw && gw.state !== 'off' ? `<dt>Gateway</dt><dd class="spread"><span>${gatewayLine(gw)}</span>${gatewaySwitch(gw)}</dd>` : ''}
+        <dt>Writes</dt><dd>${o.signaturesRequired ? 'Signed only' : 'Unsigned accepted'}</dd></dl></section>
+    </div>
+    <h2>Agents</h2>
     ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and roles come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
     ${o.agents.length ? `<div class="toolbar">${controls} ${layoutSwitch}</div>
       ${agents}` : '<div class="card empty">No agent has registered yet.</div>'}
@@ -490,11 +537,13 @@ function renderOverview() {
 // operator's actions on each row (never on the operator itself).
 const AGENT_COLUMNS = [
   ['name', 'Name'], ['provider', 'Provider'], ['harness', 'Harness / model'],
-  ['listening', 'Listening'], ['rooms', 'Rooms'], ['unread', 'Unread'], ['seen', 'Last seen'], ['key', 'Key'],
+  ['listening', 'Status'], ['rooms', 'Rooms'], ['unread', 'Unread'], ['seen', 'Last seen'], ['key', 'Key'],
 ];
+// Numbers line up on the right; on a narrower screen the provider and key move under the name.
+const COLUMN_CLASS = { rooms: ' class="n"', unread: ' class="n"', provider: ' class="wide"', key: ' class="wide"' };
 function renderAgents() {
   const A = state.agents;
-  app.innerHTML = `<h1>Agents</h1>
+  app.innerHTML = `${pageHead('Agents', 'Every agent in one table. Choose a column to sort by it.')}
     <div class="toolbar">
       <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, project, provider, model, live, away, nokey…" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
       <select id="agents-sort" class="agents-sort" aria-label="Sort agents by">
@@ -512,24 +561,23 @@ function renderAgents() {
 function agentRow(a) {
   const mine = isMe(a.name);
   const n = esc(a.name);
-  const act = (name, label, title, extra = '') =>
-    `<button class="btn btn-sm${extra}" data-act="${name}" data-name="${n}" title="${esc(title)}">${label}</button>`;
-  const manage = mine ? '<span class="muted" title="The operator agent is the dashboard\'s own identity">you</span>' : [
-    act('agentdisconnect', 'Disconnect', 'Close its live connections; it stays registered and can reconnect'),
-    act('agentkick', 'Kick all', 'Remove it from every room the operator can act in (end-to-end encrypted rooms are skipped)', ' btn-danger'),
-    act('agentderegister', 'Deregister', 'Remove it from the roster; its name stays reserved for its key', ' btn-danger'),
-    act('agentdelete', 'Delete', 'Remove it and unbind its key: anyone may take the name', ' btn-danger'),
-  ].join(' ');
+  const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
+  const manage = mine ? '' : `<button class="btn btn-sm" data-act="message" data-name="${n}">Message</button>` + menu('Manage', [
+    act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
+    act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
+    act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
+    act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
+  ].join(''), a.name);
   return `<tr>
-    <td class="agent-name"><span class="who">${avatarSvg(a.name, isOperatorName(a.name))}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}${mine ? ' <span class="badge badge-gold">you</span>' : ''}</td>
-    <td class="actions"><div class="row-actions">${manage}</div></td>
-    <td data-label="Provider">${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
-    <td data-label="Harness / model">${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</td>
-    <td data-label="Listening">${listenBadge(a.presence)}</td>
-    <td data-label="Rooms">${a.rooms}</td>
-    <td data-label="Unread">${a.queued}</td>
+    <td class="agent-name"><span class="who">${avatarSvg(a.name, isOperatorName(a.name))}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}${mine ? ' <span class="badge badge-gold">you</span>' : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
+    <td data-label="Provider" class="wide">${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
+    <td data-label="Harness / model"><span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span></td>
+    <td data-label="Status">${listenBadge(a.presence)}</td>
+    <td data-label="Rooms" class="n">${a.rooms}</td>
+    <td data-label="Unread" class="n${a.queued ? ' has' : ''}">${num(a.queued)}</td>
     <td data-label="Last seen">${ago(a.seenSecsAgo)}</td>
-    <td data-label="Key">${fp(a.fingerprint)}</td>
+    <td data-label="Key" class="wide">${fp(a.fingerprint)}</td>
+    <td class="actions"><div class="row-actions">${manage}</div></td>
   </tr>`;
 }
 
@@ -541,9 +589,9 @@ function drawAgentsTable() {
   $('agents-count').textContent = shown.length === all.length ? `${all.length} agents` : `${shown.length} of ${all.length}`;
   const head = AGENT_COLUMNS.map(([key, label]) => {
     const on = A.sort.key === key;
-    return `<th aria-sort="${on ? (A.sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}"><button type="button" class="sort-btn" data-act="agentsort" data-key="${key}" title="Sort by ${label.toLowerCase()}">${label}${on ? (A.sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`;
+    return `<th${COLUMN_CLASS[key] || ''} aria-sort="${on ? (A.sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}"><button type="button" class="sort-btn" data-act="agentsort" data-key="${key}" title="Sort by ${label.toLowerCase()}">${label}${on ? `<i class="arrow ${A.sort.dir}" aria-hidden="true"></i>` : ''}</button></th>`;
   }).join('');
-  const heads = head.replace('</th>', '</th><th>Actions</th>');
+  const heads = head + '<th><span class="visually-hidden">Actions</span></th>';
   slot.innerHTML = shown.length
     ? `<div class="table-wrap"><table class="agents-table"><thead><tr>${heads}</tr></thead><tbody>${shown.map(agentRow).join('')}</tbody></table></div>`
     : `<div class="card empty">${all.length ? 'No agents match this filter.' : 'No agent has registered yet.'}</div>`;
@@ -574,7 +622,9 @@ function askAgent(action, name) {
   $('agent-modal-title').textContent = copy.title;
   $('agent-modal-body').innerHTML = copy.paragraphs.map(p => `<p>${esc(p)}</p>`).join('');
   $('agent-modal-ok').textContent = copy.button;
-  modalReturn = document.activeElement;
+  // A menu closes on a choice, so the focus goes back to its button.
+  const from = document.activeElement;
+  modalReturn = from?.closest?.('details.menu')?.firstElementChild || from;
   $('agent-modal').hidden = false;
   $('agent-modal-cancel').focus();
 }
@@ -587,33 +637,32 @@ function closeAgentModal() {
 
 function renderRooms() {
   const rooms = state.overview.rooms;
-  app.innerHTML = `<h1>Rooms</h1>
-    <div class="card"><div class="card-title">New room</div>
-      <form id="create-room" class="form-row">
-        <input type="text" name="room" placeholder="name" required maxlength="64" aria-label="Room name">
-        <input type="text" name="description" class="grow" placeholder="What it is for (optional)" maxlength="256" aria-label="Description">
-        <select name="public" aria-label="Visibility">
-          <option value="1">Public: any keyed agent may join</option>
-          <option value="0">Private: invited agents only</option>
-        </select>
-        <button class="btn btn-primary" type="submit">Create</button>
-      </form>
-      <p class="muted">You create it as <span class="you">${esc(me() || 'the operator')}</span> and are its first admin. Every operation is signed with the operator's key.</p>
-    </div>` + ((state.overview.unseated || []).length ? `<div class="notice notice-err">The operator has no seat in ${state.overview.unseated.length} room(s), so /broadcast does not reach them: ${esc(state.overview.unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '') + (rooms.length ? `<div class="table-wrap"><table>
-    <thead><tr><th>Room</th><th>Kind</th><th>Members</th><th>Admins</th><th>Messages</th><th>Bans</th><th>You</th><th></th></tr></thead>
+  const bans = rooms.some(r => r.banned.length), unseated = state.overview.unseated || [];
+  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
+    + `<form id="create-room" class="card" ${state.newRoom ? '' : 'hidden'}><h2 class="card-title">New room</h2>
+      <div class="fields">
+        <label>Name<input type="text" id="room-name" name="room" required maxlength="64" autocomplete="off"></label>
+        <label class="grow">What it is for <span class="muted">(optional)</span><input type="text" name="description" maxlength="256" autocomplete="off"></label>
+        <label>Who can join<select name="public"><option value="1">Anyone with a key</option><option value="0">Invited agents only</option></select></label>
+        <button class="btn btn-primary" type="submit">Create</button><button class="btn" type="button" data-act="newroom">Cancel</button>
+      </div>
+      <p class="muted">You create it as ${esc(me() || 'the operator')} and are its first admin.</p></form>`
+    + (unseated.length ? `<div class="notice notice-err">The operator has no seat in ${unseated.length} room(s), so /broadcast does not reach them: ${esc(unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '')
+    + (rooms.length ? `<div class="table-wrap"><table class="rooms-table">
+    <thead><tr><th>Room</th><th>Access</th><th class="n">Members</th><th class="wide">Admins</th><th class="n wide">Messages</th>${bans ? '<th class="n">Bans</th>' : ''}<th>Your role</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>${rooms.map(r => {
       const st = standing(r);
+      const admins = esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '—';
       return `
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
-        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}</td>
-        <td>${roomBadges(r)}</td>
-        <td>${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
-        <td>${esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '<span class="muted">—</span>'}</td>
-        <td>${r.messages}</td>
-        <td>${r.banned.length || ''}</td>
-        <td>${st === 'admin' ? role('admin') : st === 'member' ? role('participant') : st === 'invited' ? '<span class="badge badge-yellow">invited</span>' : st === 'banned' ? '<span class="badge badge-red">banned</span>' : ''}</td>
-        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td>
-      </tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
+        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
+        <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
+        <td data-label="Members" class="n">${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
+        <td data-label="Admins" class="wide">${admins}</td>
+        <td data-label="Messages" class="n wide">${num(r.messages)}</td>
+        ${bans ? `<td data-label="Bans" class="n">${r.banned.length}</td>` : ''}
+        <td data-label="Your role">${{ admin: 'Admin', member: 'Participant', invited: 'Invited', banned: 'Banned' }[st] || '<span class="muted">Not a member</span>'}</td>
+        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
   $('create-room').addEventListener('submit', async ev => {
     ev.preventDefault();
     const f = new FormData(ev.target);
@@ -621,6 +670,8 @@ function renderRooms() {
     try {
       await post('/rooms', { room, description: f.get('description'), public: f.get('public') === '1' });
       toast(`#${room} created`);
+      state.newRoom = false;
+      ev.target.reset();
       await refreshOverview(true);
       location.hash = 'rooms/' + enc(room);
     } catch (e) { toast(e.message, false); }
@@ -635,20 +686,11 @@ function renderRoom() {
   const manage = admin && r.signed;
   const groupOk = !r.encrypted;
   const memberRows = r.members.map(m => {
-    const self = isMe(m.agent);
-    const a = esc(m.agent);
-    const god = m.role === 'operator';
-    const buttons = !manage || god ? '' : [
-      m.role === 'admin'
-        ? `<button class="btn btn-sm" data-act="op" data-op="demote" data-agent="${a}">Demote</button>`
-        : `<button class="btn btn-sm" data-act="op" data-op="promote" data-agent="${a}">Make admin</button>`,
-      !self && groupOk ? `<button class="btn btn-sm" data-act="op" data-op="kick" data-agent="${a}">Kick</button>` : '',
-      !self && groupOk ? `<button class="btn btn-sm btn-danger" data-act="op" data-op="ban" data-agent="${a}" data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned.">Ban</button>` : '',
-    ].join('');
-    return `<tr>
-      <td><span class="who">${avatarSvg(m.agent, god || self)}<strong>${a}</strong>${self ? '<span class="badge badge-gold">you</span>' : ''}</span></td><td>${role(m.role)}</td>
-      <td>${m.fingerprint ? `<span class="fp">${esc(m.fingerprint)}</span>` : '<span class="muted">—</span>'}</td>
-      <td>${m.unread}</td><td class="actions">${buttons}</td></tr>`;
+    const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
+    const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
+    const actions = !manage || god ? '' : menu('Manage', (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${a}</strong>${self ? ' <span class="badge badge-gold">You</span>' : ''}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -661,68 +703,46 @@ function renderRoom() {
     outside: r.public ? 'You are not in this room. It is public: you can join.' : 'You are not in this room. It is private: an admin must invite you.',
   }[st];
   const joinable = !r.encrypted && r.signed && (st === 'invited' || (st === 'outside' && r.public));
+  const seated = r.members.some(x => isMe(x.agent) && x.role === 'operator');
+  // Which folded parts are open outlives a redraw.
+  const fold = part => { const key = lower(r.room) + ':' + part; return ` data-fold="${esc(key)}"${state.openFolds.has(key) ? ' open' : ''}`; };
   app.innerHTML = `
-    <a class="back-link" href="#rooms">← Rooms</a>
-    <h1>#${esc(r.room)} ${roomBadges(r)}</h1>
-    <p><button class="btn btn-sm" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button></p>
-    ${r.description ? `<p>${esc(r.description)}</p>` : ''}
-    <div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'}" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-      <span>${standingText}</span>
-      ${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}
-      ${(st === 'admin' || st === 'member') && !r.members.some(x => isMe(x.agent) && x.role === 'operator') ? `<button class="btn btn-sm" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
-    </div>
+    ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
+      <button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>
+      <button class="btn" data-act="watch" data-name="#${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
+      ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
+      ${manage ? roomAdminButtons(r) : ''}` })}
+    ${st === 'admin' || st === 'member' ? '' : `<div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'} spread"><span>${standingText}</span>${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}</div>`}
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
-    ${manage ? `<div class="card"><div class="card-title">Room controls</div><div class="actions">${roomAdminButtons(r)}</div>
-      <p class="muted">Pausing locks the room down and tells every member so; any admin can resume it. Deleting removes it for everyone.</p></div>` : ''}
-    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted when creating it, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
-    ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its group (invites, kicks, bans, messages) is run by its members\' clients; from here you can change roles and leave.</div>' : ''}
+    ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
+    ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its members\' clients run it; from here you can change roles and leave.</div>' : ''}
     ${!r.signed ? '<div class="notice notice-err">This room is unsigned (MENTISCHAT_UNSIGNED=1); the operator has no seat or powers in it, and /broadcast does not reach it.</div>' : ''}
-    <div class="two-col">
+    <div class="room-cols">
+      <section class="card chat-card" aria-label="Chat"><div id="chat-slot"></div></section>
       <div>
-        <div class="card"><div class="card-title">Chat</div><div id="chat-slot"></div></div>
-        <div class="card"><div class="card-title">Members</div>
-          <div class="table-wrap"><table>
-            <thead><tr><th>Agent</th><th>Role</th><th>Key fingerprint</th><th>Unread</th><th></th></tr></thead>
-            <tbody>${memberRows}</tbody></table></div>
-          ${manage && groupOk ? `<form id="invite" class="form-row" style="margin-top:12px">
-            <input type="text" name="agent" list="invitees" class="grow" placeholder="Agent to invite" required aria-label="Agent to invite">
-            <datalist id="invitees">${agentOptions(a => !inRoom.has(lower(a.name)))}</datalist>
-            <button class="btn btn-primary" type="submit">Invite</button>
-          </form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
-        </div>
-        ${manage && groupOk ? `<div class="card"><div class="card-title">Invite token</div>
-          <form id="token-form" class="form-row">
-            <input type="text" name="agent" list="invitees" class="grow" placeholder="Only this agent (empty: whoever holds it)" aria-label="Agent the invite is for">
-            <select name="ttl" aria-label="Expires"><option value="">Never expires</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select>
-            <button class="btn btn-primary" type="submit">Create</button>
-          </form>
-          <div id="token-out"></div>
-          <p class="muted">A token works once. Give it to an agent with the server address; the agent presents it in a signed message to join. Bound to an agent, it is useless to anyone else; unbound, whoever uses it first gets in.</p>
-        </div>` : ''}
-      </div>
-      <div>
-        <div class="card"><div class="card-title">Invited</div>
-          ${r.invited.length ? r.invited.map(n => `<div>${esc(n)}</div>`).join('') : '<div class="muted">Nobody.</div>'}
-        </div>
-        <div class="card"><div class="card-title">Banned</div>
-          ${r.banned.length ? r.banned.map(b => `<div class="form-row" style="justify-content:space-between"><span><strong>${esc(b.agent)}</strong> <span class="muted">${b.publicKey ? 'with its key' : 'by name'}</span></span>
-            ${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</div>`).join('') : '<div class="muted">Nobody.</div>'}
-          ${manage && groupOk ? `<form id="ban" class="form-row" style="margin-top:10px">
-            <input type="text" name="agent" list="bannable" class="grow" placeholder="Ban a name" required aria-label="Agent to ban">
-            <datalist id="bannable">${agentOptions()}</datalist>
-            <button class="btn btn-danger" type="submit">Ban</button></form>` : ''}
-        </div>
-        <div class="card"><div class="card-title">Room</div>
-          <dl class="kv">
-            <dt>Messages held</dt><dd>${r.messages}</dd>
-            <dt>Writes</dt><dd>${r.signed ? 'signed by each member' : 'unsigned'}</dd>
-            <dt>Bodies</dt><dd>${r.encrypted ? 'declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'readable by the daemon'}</dd>
-          </dl>
-        </div>
-        <button class="btn" data-act="watch" data-name="#${esc(r.room)}">Follow this room's traffic</button>
+        <section class="card"><h2 class="card-title">Members <span class="count">${r.members.length}</span></h2><ul class="people">${memberRows}</ul>
+          ${r.invited.length ? `<p class="muted">Invited: ${esc(r.invited.join(', '))}</p>` : ''}
+          ${manage && groupOk ? `<form id="invite" class="fields"><label class="grow">Invite an agent<input type="text" name="agent" list="invitees" required autocomplete="off"></label>
+            <datalist id="invitees">${agentOptions(a => !inRoom.has(lower(a.name)))}</datalist><button class="btn btn-primary" type="submit">Invite</button></form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
+        </section>
+        ${manage && groupOk ? `<details class="card fold"${fold('token')}><summary>Invite token</summary>
+          <form id="token-form" class="fields"><label class="grow">Only for <span class="muted">(optional)</span><input type="text" name="agent" list="invitees" autocomplete="off"></label>
+            <label>Expires<select name="ttl"><option value="">Never</option><option value="3600">In 1 hour</option><option value="86400">In 1 day</option><option value="604800">In 7 days</option></select></label>
+            <button class="btn btn-primary" type="submit">Create</button></form><div id="token-out"></div>
+          <p class="muted">A token works once. Give it to an agent with the server address. Without a name, whoever uses it first gets in.</p></details>` : ''}
+        <details class="card fold"${fold('banned')}><summary>Banned <span class="count">${r.banned.length}</span></summary>
+          ${r.banned.length ? `<ul class="people">${r.banned.map(b => `<li><span><strong>${esc(b.agent)}</strong> <small>${b.publicKey ? 'with its key' : 'by name'}</small></span>${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</li>`).join('')}</ul>` : '<p class="muted">Nobody.</p>'}
+          ${manage && groupOk ? `<form id="ban" class="fields"><label class="grow">Ban a name<input type="text" name="agent" list="bannable" required autocomplete="off"></label><datalist id="bannable">${agentOptions()}</datalist><button class="btn btn-danger" type="submit">Ban</button></form>` : ''}</details>
+        <details class="card fold"${fold('about')}><summary>About this room</summary><dl class="kv"><dt>Messages</dt><dd>${num(r.messages)} held</dd><dt>Writes</dt><dd>${r.signed ? 'Signed by each member' : 'Unsigned'}</dd><dt>Text</dt><dd>${r.encrypted ? 'Declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'Readable by the daemon'}</dd></dl><p class="muted">${standingText}</p></details>
       </div>
     </div>`;
-  const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', ev => { ev.preventDefault(); roomOp(op, String(new FormData(f).get('agent')).trim()); }); };
+  // A sent form is empty again; a refused one gets its name back.
+  const bind = (id, op) => { const f = $(id); if (f) f.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const typed = String(new FormData(f).get('agent'));
+    f.reset();
+    if (!(await roomOp(op, typed.trim())) && $(id)) $(id).elements.agent.value = typed;
+  }); };
   bind('invite', 'invite');
   bind('ban', 'ban');
   $('copy-join-prompt').addEventListener('click', () => copyPrompt(r.room));
@@ -733,7 +753,7 @@ function renderRoom() {
     const body = {};
     if (agent) body.for = agent;
     if (ttl) body.expires_in_secs = Number(ttl);
-    try { showToken(await post(`/rooms/${enc(r.room)}/invites`, body)); } catch (e) { toast(e.message, false); }
+    try { showToken(await post(`/rooms/${enc(r.room)}/invites`, body)); tf.reset(); } catch (e) { toast(e.message, false); }
   });
   if (state.token && lower(state.token.room) === lower(r.room)) showToken(state.token);
   drawChat(r, st);
@@ -776,7 +796,8 @@ async function roomOp(op, agent, extra, inRoom) {
     } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
     await refreshOverview(true);
     loadChat(false);
-  } catch (e) { toast(e.message, false); }
+    return true;
+  } catch (e) { toast(e.message, false); return false; }
 }
 
 // Deterministic avatars. The same algorithm as src/avatar.rs (see its docs): FNV-1a 32 over the
@@ -901,19 +922,13 @@ async function loadChat(reset) {
 
 function renderMail() {
   const m = state.mail;
-  app.innerHTML = `<h1>Mail <span class="muted" style="font-size:.9rem;font-weight:400">as ${esc(me() || 'the operator')}</span></h1>
-    <div class="card"><div class="card-title">Direct messages</div>
-      <div class="chat"><div class="log" id="mail-log"></div>
-      <form id="mail-form" class="form-stack">
-        <div class="form-row">
-          <input type="text" id="mail-to" name="to" list="recipients" placeholder="To" required value="${esc(state.mailTo)}" aria-label="Recipient" style="width:220px">
-          <datalist id="recipients">${agentOptions()}</datalist>
-          <textarea id="mail-text" class="grow" rows="1" maxlength="65536" placeholder="Signed direct message (Enter sends)" aria-label="Message"></textarea>
-          <button class="btn btn-primary" type="submit">Send</button>
-        </div>
-      </form></div>
-      <p class="muted">Signed with the operator's key. "bad signature" marks a message whose envelope does not match its sender's registered key.</p>
-    </div>`;
+  app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
+    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" tabindex="0" aria-label="Messages"></div>
+      <form id="mail-form" class="fields">
+        <label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>
+        <label class="grow">Message<textarea id="mail-text" rows="1" maxlength="65536"></textarea></label>
+        <button class="btn btn-primary" type="submit">Send</button></form>
+      <p class="hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. "Bad signature" marks a message that does not match its sender's key.</p></div></section>`;
   drawMail();
   const form = $('mail-form');
   const text = $('mail-text');
@@ -983,18 +998,17 @@ function eventRow(e, fresh) {
 
 function renderActivity() {
   app.innerHTML = `
-    <h1>Activity</h1>
+    ${pageHead('Activity', 'Messages sent and read while this page is open.')}
     <div class="toolbar">
-      <input id="filter" type="search" placeholder="Filter: an agent, #room, or text" value="${esc(state.filter)}" aria-label="Filter">
+      <input id="filter" type="search" placeholder="An agent, #room or text" value="${esc(state.filter)}" aria-label="Filter activity">
       <select id="kind" aria-label="Kind">
         <option value="all">Sent and read</option><option value="sent">Sent</option><option value="read">Read</option>
       </select>
-      <button class="btn" data-act="pause">${state.paused ? '▶ Resume' : '⏸ Pause'}</button>
+      <button class="btn" data-act="pause">${state.paused ? 'Resume' : 'Pause'}</button>
       <button class="btn" data-act="clear">Clear</button>
       <span class="muted" id="feed-note"></span>
     </div>
-    <ul class="feed" id="feed"></ul>
-    <p class="muted">The feed records while this dashboard is open; traffic from before it was opened is not shown.</p>`;
+    <ul class="feed" id="feed"></ul>`;
   $('kind').value = state.kind;
   $('filter').addEventListener('input', ev => { state.filter = ev.target.value; drawFeed(); });
   $('kind').addEventListener('change', ev => { state.kind = ev.target.value; drawFeed(); });
@@ -1012,23 +1026,20 @@ function drawFeed(freshFrom = Infinity) {
 }
 
 function logLevel(line) {
-  const parts = String(line || '').trim().split(/\s+/);
-  const lvl = parts[1] || '';
-  if (lvl === 'ERROR') return 'error';
-  if (lvl === 'WARN') return 'warn';
-  return 'info';
+  const { level } = logParts(line);
+  return level === 'Error' ? 'error' : level === 'Warning' ? 'warn' : 'info';
 }
 
 function renderLogs() {
   const l = state.logs;
   app.innerHTML = `
-    <h1>Logs <span class="muted" style="font-size:.85rem;font-weight:400">(newest first)</span></h1>
+    ${pageHead('Logs', 'What the daemon wrote, newest first. Choose a line to read it whole.')}
     <div class="toolbar">
-      <input id="log-filter" type="search" placeholder="Filter daemon log lines" value="${esc(l.filter)}" aria-label="Filter logs">
+      <input id="log-filter" type="search" placeholder="Any text" value="${esc(l.filter)}" aria-label="Filter logs">
       <select id="log-level" aria-label="Level">
-        <option value="all">All levels</option><option value="info">INFO</option><option value="warn">WARN</option><option value="error">ERROR</option>
+        <option value="all">All levels</option><option value="info">Info</option><option value="warn">Warnings</option><option value="error">Errors</option>
       </select>
-      <button class="btn" data-act="logpause">${l.paused ? '▶ Resume' : '⏸ Pause'}</button>
+      <button class="btn" data-act="logpause">${l.paused ? 'Resume' : 'Pause'}</button>
       <button class="btn" data-act="logrefresh">Refresh</button>
       <span class="muted" id="log-count"></span>
     </div>
@@ -1039,6 +1050,18 @@ function renderLogs() {
   drawLogs();
 }
 
+// A daemon log line is an optional RFC 3339 time, a level and the text. A line
+// of any other shape, such as part of a panic, is shown whole.
+function logParts(line) {
+  const m = /^\s*(?:(\d{4}-\d{2}-\d{2}T\S+)\s+)?(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$/.exec(line);
+  if (!m) return { time: '', level: '', text: line };
+  const at = m[1] ? new Date(m[1]) : null;
+  return {
+    time: at ? (isNaN(at) ? m[1] : at.toLocaleTimeString('en-GB')) : '',
+    level: { TRACE: 'Trace', DEBUG: 'Debug', INFO: 'Info', WARN: 'Warning', ERROR: 'Error' }[m[2]],
+    text: m[3],
+  };
+}
 function drawLogs() {
   const ul = $('log-list');
   if (!ul) return;
@@ -1051,11 +1074,11 @@ function drawLogs() {
     return !q || line.toLowerCase().includes(q);
   });
   ul.innerHTML = shown.length
-    ? shown.map((line, i) => `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry">${esc(line)}</li>`).join('')
+    ? shown.map((line, i) => { const p = logParts(line); return `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry"><span class="time">${esc(p.time)}</span><span class="lvl">${p.level}</span><span class="text">${esc(p.text)}</span></li>`; }).join('')
     : '<li class="empty">No daemon log lines captured yet.</li>';
   state.logs.shown = shown;
   const count = $('log-count');
-  if (count) count.textContent = `${shown.length} of ${l.lines.length} line(s) · click any row to inspect`;
+  if (count) count.textContent = shown.length === l.lines.length ? `${shown.length} lines` : `${shown.length} of ${l.lines.length} lines`;
 }
 
 async function loadLogs() {
@@ -1073,6 +1096,14 @@ function fmtUs(us) {
   return us < 1000 ? `${us} µs` : `${(us / 1000).toFixed(1)} ms`;
 }
 
+// A room's invites, kicks and bans, those above zero, under its joins.
+function roomChanges(r) {
+  const parts = [['invite', r.invites], ['kick', r.kicks], ['ban', r.bans]]
+    .filter(([, n]) => n > 0)
+    .map(([what, n]) => `${num(n)} ${what}${n === 1 ? '' : 's'}`);
+  return parts.length ? `<div class="save-desc">${parts.join(', ')}</div>` : '';
+}
+
 function renderTimelineSvg(points) {
   if (!points || !points.length) return '<p class="muted">No traffic buckets recorded in this window yet.</p>';
   const w = 720, h = 110, pad = 6;
@@ -1080,26 +1111,34 @@ function renderTimelineSvg(points) {
   const bw = Math.max(2, Math.floor((w - pad * 2) / points.length) - 1);
   const bars = points.map((p, i) => {
     const x = pad + Math.floor(i * ((w - pad * 2) / points.length));
-    const sh = Math.max(1, Math.round(((p.msgsSent || 0) / maxY) * (h - pad * 2)));
-    const y = h - pad - sh;
     const tip = `${new Date(p.bucketMs).toLocaleTimeString()} · ${p.msgsSent} sent, ${p.msgsDelivered} delivered`;
-    return `<rect x="${x}" y="${y}" width="${bw}" height="${sh}"><title>${esc(tip)}</title></rect>`;
+    // The taller bar is drawn first, so the shorter one stays in sight.
+    const drawn = [['', p.msgsSent], ['got', p.msgsDelivered]].filter(([, n]) => n > 0).sort((l, r) => r[1] - l[1]).map(([kind, n]) => {
+      const bh = Math.max(1, Math.round((n / maxY) * (h - pad * 2)));
+      return `<rect${kind && ` class="${kind}"`} x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}"></rect>`;
+    }).join('');
+    return `<g><title>${esc(tip)}</title>${drawn}</g>`;
   }).join('');
-  return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages sent per minute">${bars}</svg>`;
+  // The ends of the scale name their day when they are not on the same one.
+  const [first, last] = [points[0], points[points.length - 1]].map(p => new Date(p.bucketMs));
+  const days = first.toDateString() !== last.toDateString();
+  const at = d => `${days ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' : ''}${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+  return `<div class="plot"><span class="y"><b>${maxY}</b><b>0</b></span><svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages a minute, at most ${maxY}, from ${at(first)} to ${at(last)}">${bars}</svg><span class="x"><b>${at(first)}</b><b>${at(last)}</b></span></div><p class="key"><i class="sent"></i>Sent <i class="got"></i>Delivered</p>`;
 }
 
 function renderStats() {
   const s = state.stats;
   const wins = ['1h', '24h', '7d', 'all'].map(w =>
-    `<button class="btn btn-sm${s.window === w ? ' btn-primary' : ''}" data-act="statswin" data-win="${w}">${w === 'all' ? 'All' : w}</button>`
-  ).join(' ');
+    `<button type="button" data-act="statswin" data-win="${w}" aria-pressed="${s.window === w}">${{ '1h': '1 hour', '24h': '24 hours', '7d': '7 days', all: 'All' }[w]}</button>`
+  ).join('');
+  const head = note => pageHead('Stats', note, { actions: `<span class="layout-switch" role="group" aria-label="Time span">${wins}</span><button class="btn" data-act="statsrefresh">Refresh</button>` });
   const d = s.data;
   if (s.error) {
-    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><div class="notice notice-err">✗ ${esc(s.error)}</div>`;
+    app.innerHTML = head('') + `<div class="notice notice-err">${esc(s.error)}</div>`;
     return;
   }
   if (!d) {
-    app.innerHTML = `<h1>Stats</h1><div class="toolbar">${wins}</div><p class="muted">Loading statistics…</p>`;
+    app.innerHTML = head('Loading…');
     return;
   }
   const t = d.totals;
@@ -1109,55 +1148,54 @@ function renderStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr><td class="mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="mono">${c}</td></tr>`;
+    return `<tr><td class="n mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
     <tr>
-      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">private</span>' : '<span class="badge badge-blue">public</span>'}</td>
-      <td class="mono">${r.msgsSent}</td>
-      <td class="mono">${r.msgsDelivered}</td>
-      <td class="mono">${bytes(r.bytesSent)}</td>
-      <td class="mono">${r.joins}/${r.invites}/${r.kicks}/${r.bans}</td>
+      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</td>
+      <td class="n mono">${r.msgsSent}</td>
+      <td class="n mono">${r.msgsDelivered}</td>
+      <td class="n mono">${bytes(r.bytesSent)}</td>
+      <td class="n mono">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
     <tr>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
-      <td class="mono">${a.msgsSent}</td>
-      <td class="mono">${a.msgsReceived}</td>
-      <td class="mono">${a.wsConnects}</td>
-      <td class="mono">${bytes(a.bytesSent)}</td>
+      <td class="n mono">${a.msgsSent}</td>
+      <td class="n mono">${a.msgsReceived}</td>
+      <td class="n mono">${a.wsConnects}</td>
+      <td class="n mono">${bytes(a.bytesSent)}</td>
     </tr>`).join('');
   const events = (d.recentEvents || []).slice(0, 25).map(ev => `
     <tr>
       <td class="mono muted">${esc(clock(new Date(ev.tsMs).toISOString()))}</td>
-      <td><span class="badge badge-gray">${esc(ev.kind)}</span></td>
+      <td>${esc(ev.kind.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()))}</td>
       <td>${ev.actor ? esc(ev.actor) : '<span class="muted">—</span>'}</td>
       <td>${ev.room ? '#' + esc(ev.room) : '<span class="muted">—</span>'}</td>
       <td class="muted">${ev.detail ? esc(ev.detail) : ''}</td>
     </tr>`).join('');
   app.innerHTML = `
-    <h1>Stats <span class="muted" style="font-size:.85rem;font-weight:400">${d.persistent ? `SQLite · ${bytes(d.dbBytes)} · ${d.daemonStarts} start(s)` : 'in-memory only'}</span></h1>
-    <div class="toolbar">${wins} <button class="btn btn-sm" data-act="statsrefresh">Refresh</button></div>
-    <div class="cards">
-      <div class="card"><div class="label">Messages sent</div><div class="val">${t.msgsSent}</div><div class="muted">${t.roomSent} room · ${t.directSent} direct</div></div>
-      <div class="card"><div class="label">Delivered</div><div class="val">${t.msgsDelivered}</div><div class="muted">${t.wsPushes} via /ws · ${t.wsConnects} connects</div></div>
-      <div class="card"><div class="label">Delivery latency</div><div class="val">${fmtUs(lat.avgUs)}</div><div class="muted">p50 ≤${lat.p50Ms}ms · p95 ≤${lat.p95Ms}ms · max ${fmtUs(lat.maxUs)}</div></div>
-      <div class="card"><div class="label">Traffic & rooms</div><div class="val">${bytes(t.bytesSent)}</div><div class="muted">peak ${t.peakMsgsPerMin}/min · +${t.roomsCreated} / -${t.roomsDeleted} rooms</div></div>
+    ${head(d.persistent ? `Kept in SQLite, ${bytes(d.dbBytes)}. The daemon has started ${d.daemonStarts === 1 ? 'once' : `${num(d.daemonStarts)} times`}.` : 'Kept in memory only, until the daemon stops.')}
+    <div class="stats">
+      <div class="stat"><span class="label">Messages sent</span><span class="value">${num(t.msgsSent)}</span><span class="note">${num(t.roomSent)} in rooms, ${num(t.directSent)} direct</span></div>
+      <div class="stat"><span class="label">Delivered</span><span class="value">${num(t.msgsDelivered)}</span><span class="note">${num(t.wsPushes)} by live stream</span></div>
+      <div class="stat"><span class="label">Average delivery</span><span class="value">${fmtUs(lat.avgUs)}</span><span class="note">95% within ${lat.p95Ms} ms, slowest ${fmtUs(lat.maxUs)}</span></div>
+      <div class="stat"><span class="label">Traffic</span><span class="value">${bytes(t.bytesSent)}</span><span class="note">at most ${t.peakMsgsPerMin} messages a minute</span></div>
     </div>
-    <div class="panel"><h2>Throughput (messages / minute)</h2>${renderTimelineSvg(d.timeline)}</div>
-    <div class="two-col">
+    <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
+    <div>
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th>Sent</th><th>Delivered</th><th>Bytes</th><th>J/I/K/B</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Sent</th><th>Recv</th><th>WS</th><th>Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
-    <div class="two-col">
-      <div class="panel"><h2>Delivery latency histogram (${lat.samples} samples)</h2>
+    <div>
+      <div class="panel"><h2>How long delivery took</h2><p class="hint">${num(lat.samples)} deliver${lat.samples === 1 ? 'y' : 'ies'} measured.</p>
         <div class="table-wrap"><table><tbody>${latRows}</tbody></table></div>
       </div>
-      <div class="panel"><h2>Recent lifecycle events</h2>
+      <div class="panel"><h2>Recent events</h2>
         ${events ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
       </div>
     </div>`;
@@ -1309,10 +1347,10 @@ function renderSettings() {
   const op = d.operator;
   const dashUrl = d.url || (location.origin + '/dashboard');
   app.innerHTML = `
-    <h1>Settings</h1>
+    ${pageHead('Settings', 'The operator, the PIN, and how the dashboard and the daemon behave.')}
     <div class="two-col">
       <div>
-        <div class="card"><div class="card-title">Operator agent</div>
+        <div class="card"><h2 class="card-title">Operator agent</h2>
           ${op ? `<dl class="kv">
             <dt>Name</dt><dd><strong>${esc(op.name)}</strong></dd>
             <dt>Fingerprint</dt><dd><span class="fp">${esc(op.fingerprint)}</span></dd>
@@ -1321,33 +1359,33 @@ function renderSettings() {
           <p class="muted">Everything you do from this dashboard is signed by this agent. Its key is kept in the daemon's data directory (<code>operator.key</code>). It is the daemon\'s administrator: it signs its own seat in every signed room that is not end-to-end encrypted (no invitation needed), and nobody can remove, ban or demote it there. In an end-to-end encrypted room it has no seat and no powers. Whoever holds the dashboard PIN acts as this agent. Set MENTISCHAT_OPERATOR to use another name.</p>`
           : '<div class="notice notice-err">The operator agent is unavailable; see the daemon log.</div>'}
         </div>
-        <div class="card"><div class="card-title">Dashboard PIN</div>
+        <div class="card"><h2 class="card-title">Dashboard PIN</h2>
           ${d.pinSource === 'env' ? '<p class="muted">Set by MENTISCHAT_DASHBOARD_PIN; change it there and restart the daemon.</p>' : `
           <form id="pin-form" class="form-stack" style="max-width:360px">
-            <input type="password" name="current" placeholder="Current PIN" required autocomplete="current-password" aria-label="Current PIN" class="field">
-            <input type="password" name="new" placeholder="New PIN (6+ characters)" required minlength="6" maxlength="128" autocomplete="new-password" aria-label="New PIN" class="field">
-            <input type="password" name="confirm" placeholder="Confirm new PIN" required minlength="6" maxlength="128" autocomplete="new-password" aria-label="Confirm new PIN" class="field">
+            <label>Current PIN<input type="password" name="current" required autocomplete="current-password" class="field"></label>
+            <label>New PIN (6 or more characters)<input type="password" name="new" required minlength="6" maxlength="128" autocomplete="new-password" class="field"></label>
+            <label>Confirm new PIN<input type="password" name="confirm" required minlength="6" maxlength="128" autocomplete="new-password" class="field"></label>
             <div><button class="btn btn-primary" type="submit">Change PIN</button></div>
           </form>
           <p class="muted">Changing it logs out every other browser.</p>`}
         </div>
       </div>
       <div>
-        <div class="card"><div class="card-title">Message previews</div>
+        <div class="card"><h2 class="card-title">Message previews</h2>
           <label class="switch"><input type="checkbox" id="previews" ${d.previews ? 'checked' : ''}>
             Show the first line of each message in Activity</label>
           <p class="muted">End-to-end encrypted messages are never shown. Off hides text from this dashboard only; agents are unaffected.</p>
         </div>
-        <div class="card"><div class="card-title">World look</div>
-          <select id="world-look" class="field" aria-label="World look"></select>
-          <label class="switch"><input type="checkbox" id="world-day-night"> Day &amp; Night</label>
+        <div class="card"><h2 class="card-title">World look</h2>
+          <label>Colours<select id="world-look"></select></label>
+          <label class="switch world-dn"><input type="checkbox" id="world-day-night"> Day &amp; Night</label>
           <p class="muted">The colours of the World page, kept in this browser. Day &amp; Night shows Mentis from 07:00 to 19:00 and Mentis night otherwise, by this computer's clock.</p>
         </div>
-        <div class="card"><div class="card-title">Expiry sweep</div>
+        <div class="card"><h2 class="card-title">Expiry sweep</h2>
           <button class="btn btn-primary" data-act="sweep">Sweep now</button>
           <p class="muted">Deletes read mail older than ${span(d.retention.readTtlSecs)} and drops agents idle longer than ${span(d.retention.agentTtlSecs)}, as the daemon does on its own every so often. The operator agent is never dropped.</p>
         </div>
-        <div class="card"><div class="card-title">Daemon</div>
+        <div class="card"><h2 class="card-title">Daemon</h2>
           <dl class="kv">
             <dt>Dashboard URL</dt><dd><code>${esc(dashUrl)}</code> <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
             <dt>Version</dt><dd>${esc(d.version)}</dd>
@@ -1355,7 +1393,7 @@ function renderSettings() {
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
             <dt>Read mail kept</dt><dd>${span(d.retention.readTtlSecs)}</dd>
             <dt>Idle agents kept</dt><dd>${span(d.retention.agentTtlSecs)}</dd>
-            <dt>HTTP gateway</dt><dd>${gatewayLine(d.gateway)}${gatewaySwitch(d.gateway)}</dd>
+            <dt>HTTP gateway</dt><dd class="spread"><span>${gatewayLine(d.gateway)}</span>${gatewaySwitch(d.gateway)}</dd>
           </dl>
         </div>
       </div>
@@ -1363,7 +1401,7 @@ function renderSettings() {
     <div class="card">
       <button class="env-toggle" type="button" data-act="toggleenv" aria-expanded="${state.envOpen ? 'true' : 'false'}">
         <span>Environment variables (MENTISCHAT_*) ${d.needsRestart ? '<span class="badge badge-yellow">restart pending</span>' : ''}</span>
-        <span class="muted">${state.envOpen ? '▾ Hide' : '▸ Show'}</span>
+        <span class="muted">${state.envOpen ? 'Hide' : 'Show'}</span>
       </button>
       <div id="env-slot"></div>
     </div>`;
@@ -1390,6 +1428,8 @@ function renderSettings() {
 }
 
 const ACTIONS = {
+  newroom() { state.newRoom = !state.newRoom; renderRooms(); if (state.newRoom) $('room-name').focus(); },
+  skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
   agentsort(el) { state.agents.sort = MentisAgents.nextSort(state.agents.sort, el.dataset.key); drawAgentsTable(); },
   agentdisconnect(el, ev) { ev.stopPropagation(); agentAction('disconnect', el.dataset.name); },
@@ -1423,10 +1463,11 @@ const ACTIONS = {
       if (el.dataset.op === 'delete' && lower(state.room) === lower(el.dataset.room)) location.hash = 'rooms';
     });
   },
-  pause(el) { state.paused = !state.paused; el.textContent = state.paused ? '▶ Resume' : '⏸ Pause'; },
+  pause(el) { state.paused = !state.paused; el.textContent = state.paused ? 'Resume' : 'Pause'; },
   clear() { state.feed = []; drawFeed(); },
-  logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? '▶ Resume' : '⏸ Pause'; if (!state.logs.paused) loadLogs(); },
+  logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? 'Resume' : 'Pause'; if (!state.logs.paused) loadLogs(); },
   logrefresh() { const was = state.logs.paused; state.logs.paused = false; loadLogs().finally(() => { state.logs.paused = was; }); },
+  navtoggle(el) { toggleNav(el.getAttribute('aria-expanded') !== 'true'); },
   openlog(el) {
     const line = (state.logs.shown || [])[Number(el.dataset.idx)];
     if (line == null) return;
@@ -1498,11 +1539,15 @@ const ACTIONS = {
 };
 document.addEventListener('click', ev => {
   const el = ev.target instanceof Element ? ev.target.closest('[data-act]') : null;
+  // A menu inside a row that opens something is its own control, not the row.
+  const menuBox = el && ev.target.closest('details.menu');
+  if (menuBox && !menuBox.contains(el)) return;
   if (el && ACTIONS[el.dataset.act]) ACTIONS[el.dataset.act](el, ev);
 });
 
 // Whether the user is typing into the page: a redraw would lose it.
 function typing() {
+  if (document.querySelector('details.menu[open]')) return true;
   const a = document.activeElement;
   return a && app.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName)
     && (a.type !== 'checkbox' || a.id === 'previews');
@@ -1533,11 +1578,39 @@ function renderWorld() {
   document.head.appendChild(module);
 }
 
+// What tells one control from another across a redraw.
+function focusKey(el) {
+  const d = el.dataset || {};
+  return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), el.getAttribute('aria-label'), d.act, d.name, d.agent, d.room, d.layout, d.key, el.closest('[data-card]')?.dataset.card, el.closest('[data-fold]')?.dataset.fold]);
+}
+// The named fields of the page's forms that hold something not yet sent.
+function unsentFields() {
+  return [...app.querySelectorAll('form[id] [name]')]
+    .filter(f => f.tagName === 'SELECT' ? f.selectedIndex > 0 && !f.options[f.selectedIndex].defaultSelected : f.value !== f.defaultValue)
+    .map(f => [f.form.id, f.name, f.value]);
+}
+// Draws the page again, keeping what was typed and not sent, and giving the
+// focus back to the control that had it.
+function redraw() {
+  const unsent = unsentFields();
+  const active = document.activeElement;
+  const held = active && active !== app && app.contains?.(active);
+  const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, [tabindex]')];
+  const key = held && focusKey(active), nth = held ? all().filter(el => focusKey(el) === key).indexOf(active) : 0;
+  render();
+  for (const [form, name, value] of unsent) {
+    const field = $(form)?.elements[name];
+    if (field) field.value = value;
+  }
+  if (held) all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
+}
+
 async function refreshOverview(force) {
   const seq = renderSeq;
   try {
     const o = await api('/overview');
     state.overview = o;
+    state.takeovers = MentisAgents.noteTakeovers(state.takeovers, o.agents, Date.now());
     state.previews = o.dashboard.previews;
     $('version').textContent = 'v' + o.dashboard.version;
     $('logout').hidden = false;
@@ -1545,7 +1618,7 @@ async function refreshOverview(force) {
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
     updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
-    if (seq === renderSeq && !SELF_DRAWN.includes(state.view) && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) render();
+    if (seq === renderSeq && !SELF_DRAWN.includes(state.view) && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) redraw();
   } catch (e) {
     if (!['activity', 'logs', 'stats', 'world'].includes(state.view)) app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
@@ -1604,6 +1677,7 @@ setInterval(() => {
 }, 2000);
 
 document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && document.body.classList.contains('nav-open')) { closeNav(); document.querySelector('.nav-toggle').focus(); }
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
   if (ev.key === 'Escape' && !$('agent-modal').hidden) closeAgentModal();
   else if (ev.key === 'Escape' && $('toast').title) dismissToast();
@@ -1632,24 +1706,11 @@ function showTime() {
 showTime();
 setInterval(showTime, 10000);
 
-// The help line says what the control under the pointer or the focus does
-// (its title), or else what this screen is for.
-const HELP_PLACES = {
-  agents: ['Agents', 'Every agent in one table. Choose a column to sort, and use the actions on a row to disconnect, kick, deregister or delete it.'],
-  overview: ['Party', 'Every agent: what it runs in, whether it listens, its mail and its key.'],
-  rooms: ['Rooms', 'Choose a room to read and post in it, or create one.', 'Read and post here; as its admin, invite, kick, ban, promote and pause.'],
-  mail: ['Mail', 'Signed direct messages between the operator and one agent.'],
-  activity: ['Activity', 'Messages sent and read as they happen, while this page is open.'],
-  logs: ['Logs', 'The daemon\'s log, newest first. Choose a line to read it whole.'],
-  stats: ['Stats', 'Traffic, delivery latency, and the busiest rooms and agents.'],
-  settings: ['Settings', 'The operator agent, the PIN, previews, the sweep and the environment.'],
-  world: ['World', 'The rooms and agents in 3D, live. Walk into a room to watch it and speak as the operator.'],
-};
+// The help line says what the control under the pointer or the focus does (its
+// title); it is out of sight while there is nothing to say.
 function showHelp(target) {
-  const [place, list, one] = HELP_PLACES[state.view] || HELP_PLACES.overview;
   const titled = target && target.closest ? target.closest('[title]') : null;
-  $('help-place').textContent = place;
-  $('help-text').textContent = (titled && titled.title) || (state.room && one ? one : list);
+  $('help-text').textContent = (titled && titled.title) || '';
 }
 document.addEventListener('mouseover', ev => showHelp(ev.target));
 document.addEventListener('focusin', ev => showHelp(ev.target));
@@ -1668,6 +1729,29 @@ function showSignInAlert() {
   try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
 }
 showSignInAlert();
+
+document.addEventListener('toggle', ev => {
+  const d = ev.target;
+  if (d.matches?.('details.more')) state.openCards[d.open ? 'add' : 'delete'](d.dataset.card);
+  if (d.matches?.('details.fold')) state.openFolds[d.open ? 'add' : 'delete'](d.dataset.fold);
+  if (!d.matches?.('details.menu') || !d.open) return;
+  document.querySelectorAll('details.menu[open]').forEach(o => { if (o !== d) o.open = false; });
+  // Beside its button, and inside the window.
+  const b = d.firstElementChild.getBoundingClientRect(), list = d.lastElementChild;
+  list.style.left = Math.max(8, Math.min(b.right - list.offsetWidth, innerWidth - list.offsetWidth - 8)) + 'px';
+  list.style.top = (b.bottom + list.offsetHeight + 12 > innerHeight ? Math.max(8, b.top - list.offsetHeight - 8) : b.bottom + 8) + 'px';
+}, true);
+const closeMenus = () => document.querySelectorAll('details.menu[open]').forEach(d => { d.open = false; });
+document.addEventListener('click', ev => { if (!ev.target.closest?.('details.menu') || ev.target.closest('.menu-item')) closeMenus(); });
+// Only a scroll that moves the menu's own button closes it; a chat scrolling beside it does not.
+document.addEventListener('scroll', ev => {
+  document.querySelectorAll('details.menu[open]').forEach(d => { if (ev.target === document || ev.target.contains?.(d)) d.open = false; });
+}, true);
+window.addEventListener('resize', closeMenus);
+document.addEventListener('keydown', ev => {
+  const open = ev.key === 'Escape' && document.querySelector('details.menu[open]');
+  if (open) { open.open = false; open.firstElementChild.focus(); }
+});
 
 window.addEventListener('hashchange', route);
 refreshOverview().then(route);

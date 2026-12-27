@@ -120,7 +120,7 @@ test('the side totals link to their pages and keep their live ids', () => {
   assert.match(html, /<dt>Time<\/dt><dd id="hud-time">/, 'the time stays plain text');
   assert.match(html, /<a class="link" href="#agents" data-view="agents"/);
   assert.match(html, /const VIEWS = \['overview', 'agents',/);
-  assert.match(html, /<a class="stat stat-link" href="#agents"/);
+  assert.match(html, /tile\('Agents', o\.agentsTotal, .*, '#agents'\)/);
 });
 
 test('the side menu lists Overview, World, then the rest', () => {
@@ -184,4 +184,18 @@ test('the page dismisses a held toast on click or Escape, and holds Kick all res
   assert.equal(A.holdsResult({ action: 'kick-all', kicked: ['a'], skipped: [{ room: 'v', reason: 'secure_room' }] }), true);
   assert.equal(A.holdsResult({ action: 'kick-all', kicked: ['a'], skipped: [] }), false);
   assert.equal(A.holdsResult({ action: 'deregister', discarded: 0 }), false);
+});
+
+test('a name counts as shared only while its takeover count is seen to rise', () => {
+  const at = (takeovers, name = 'Vega') => [{ name, presence: { listening: true, takeovers } }];
+  const minute = 60_000;
+  let seen = A.noteTakeovers(new Map(), at(3), 0);
+  assert.equal(seen.get('Vega').until, 0, 'the first count is where it starts');
+  seen = A.noteTakeovers(seen, at(4), minute);
+  assert.equal(seen.get('Vega').until, 11 * minute, 'a rise holds for ten minutes');
+  seen = A.noteTakeovers(seen, at(4), 5 * minute);
+  assert.equal(seen.get('Vega').until, 11 * minute, 'and is not renewed by the same count');
+  seen = A.noteTakeovers(seen, at(1), 6 * minute);
+  assert.equal(seen.get('Vega').until, 0, 'a fallen count starts over');
+  assert.equal(A.noteTakeovers(seen, at(0, 'Orion'), 7 * minute).has('Vega'), false, 'an agent that left is forgotten');
 });

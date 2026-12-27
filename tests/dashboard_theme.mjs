@@ -422,3 +422,11 @@ test('a room\'s name in Stats does not break inside the word', () => {
   const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
   assert.match(css, /\.who \{[^}]*white-space: nowrap/);
 });
+
+test('a card row has one value beside its label, so a number stays with its detail', () => {
+  assert.match(html, /data-label="Unread"[^>]*><span>\$\{unreadCount\(a\)\}<\/span><\/td>/);
+  const { app, context, state } = page();
+  state.overview.rooms = [{room: 'app-team', public: true, signed: true, members: [{agent: 'Vega', role: 'admin'}], invited: ['Orion'], banned: [], messages: 0}];
+  context.renderRooms();
+  assert.match(app.innerHTML, /data-label="Members" class="n"><span>1 <span class="muted">\+1 invited<\/span><\/span><\/td>/);
+});

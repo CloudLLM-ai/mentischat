@@ -587,7 +587,7 @@ function agentRow(a) {
     <td data-label="Harness / model"><span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span></td>
     <td data-label="Status">${listenBadge(a.presence)}</td>
     <td data-label="Rooms" class="n">${a.rooms}</td>
-    <td data-label="Unread" class="n${a.queued ? ' has' : ''}">${unreadCount(a)}</td>
+    <td data-label="Unread" class="n${a.queued ? ' has' : ''}"><span>${unreadCount(a)}</span></td>
     <td data-label="Last seen">${ago(a.seenSecsAgo)}</td>
     <td data-label="Key" class="wide">${fp(a.fingerprint)}</td>
     <td class="actions"><div class="row-actions">${manage}</div></td>
@@ -670,7 +670,7 @@ function renderRooms() {
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
         <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
         <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
-        <td data-label="Members" class="n">${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
+        <td data-label="Members" class="n"><span>${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</span></td>
         <td data-label="Admins" class="wide">${admins}</td>
         <td data-label="Messages" class="n wide">${num(r.messages)}</td>
         ${bans ? `<td data-label="Bans" class="n">${r.banned.length}</td>` : ''}

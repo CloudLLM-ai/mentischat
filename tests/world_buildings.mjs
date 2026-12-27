@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { buildingFor, typeFor, sizeFor, SIZES, entersDoor, solidHalf, TYPES } from '../src/dashboard_static/world/buildings.js';
+import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH } from '../src/dashboard_static/world/layout.js';
 import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
 import { sideFor } from '../src/dashboard_static/world/layout.js';
 
@@ -154,3 +155,61 @@ test('the door is walked into from the front only', () => {
     assert.ok(!entersDoor(plot, size, { x: 10, z: plot.z - half - 0.2 }, { x: 10, z: plot.z - half + 0.1 }), 'from behind');
   }
 });
+
+// ── Where the members stand ────────────────────────────────────────────────
+
+/** A room of each type, by a name that gives it. */
+const OF_EACH_TYPE = (() => {
+  const found = new Map();
+  const words = Object.values(TYPES).flatMap(t => t.words);
+  for (let i = 0; found.size < Object.keys(TYPES).length - 1 && i < 5000; i++) {
+    const name = i < words.length ? words[i] : `plain-${i}`;
+    if (!found.has(typeFor(name))) found.set(typeFor(name), { name, secure: false });
+  }
+  found.set('vault', { name: 'keys', secure: true });
+  return [...found.values()];
+})();
+
+/** Check the crowd of `members` round the building of `of` drawn for `agents` agents. */
+function crowd(of, agents, members, flags) {
+  const building = buildingFor({ ...of, agents, ...flags });
+  const plot = { name: of.name, x: 20, z: -12, side: 5, ground: building.ground };
+  const spots = standingSpots(plot, Array.from({ length: members }, (_, i) => ({ name: `agent-${i}`, listening: i % 3 === 0 })));
+  const placed = spots.filter(Boolean).map(([x, z]) => [x - plot.x, z - plot.z]);
+  const what = `${building.type} size ${building.size}, ${members} members${flags.private ? ', private' : ''}`;
+  const g = building.ground;
+  assert.equal(placed.length, Math.min(members, OUTSIDE), `${what}: outside`);
+  placed.forEach(([x, z], i) => {
+    assert.ok(Math.max(Math.abs(x), Math.abs(z)) <= REACH + 1e-9, `${what}: out of reach`);
+    assert.ok(!(z > 0 && Math.abs(x) < DOOR_WAY - 1e-9), `${what}: on the way to the door`);
+    assert.ok(Math.hypot(Math.max(g.x0 - x, x - g.x1, 0), Math.max(g.z0 - z, z - g.z1, 0)) >= FIGURE / 2 - 1e-9, `${what}: in a wall or fence`);
+    for (const [a, b] of placed.slice(0, i)) assert.ok(Math.hypot(x - a, z - b) >= 1.15 - 1e-9, `${what}: crowded with ground to spare`);
+  });
+  return building;
+}
+
+test('every type of building, at every size, keeps its crowd clear and apart', () => {
+  assert.equal(OF_EACH_TYPE.length, Object.keys(TYPES).length);
+  for (const of of OF_EACH_TYPE) {
+    for (const [size, { most }] of SIZES.entries()) {
+      const agents = Number.isFinite(most) ? most : 60;
+      for (const flags of [{}, { private: true }]) {
+        for (const members of [1, Math.min(agents, 4), agents]) assert.equal(crowd(of, agents, members, flags).size, size);
+      }
+    }
+  }
+});
+
+test('from 1 member to 60, public and private, the crowd stays clear and apart', () => {
+  for (let members = 1; members <= 60; members++) {
+    for (const flags of [{}, { private: true }]) crowd({ name: 'general', secure: false }, members, members, flags);
+  }
+});
+
+test('the ground of a building is its walls, and its fence when members only', () => {
+  const open = buildingFor(room('release', { agents: 4 })).ground;
+  const fenced = buildingFor(room('release', { agents: 4, private: true })).ground;
+  for (const side of ['x0', 'x1', 'z0', 'z1']) assert.ok(Math.abs(open[side]) < Math.abs(fenced[side]), side);
+  assert.ok(fenced.x0 <= -44 / 18 && fenced.x1 >= 44 / 18);
+});
+

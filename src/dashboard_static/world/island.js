@@ -1,7 +1,7 @@
 // The island's ground and everything that grows on it, the plaza and the sea, as geometry in
 // art units (geo.js). Pure: no DOM, no WebGL. The same rooms give the same island, and a tree
 // or pond stands where it does whatever the rooms are: they only clear it away.
-import { coastAt, seedOf, CITY_ROOMS } from './layout.js';
+import { coastAt, seedOf, CITY_ROOMS, SAPLING, CAR_LANE } from './layout.js';
 import { lay } from './paths.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, GREENS, glow, sapling } from './geo.js';
 
@@ -122,7 +122,7 @@ function* streets(g, land, rooms) {
     yield;
     g.box(room.x - 64, 0, room.z - 64, 128, 0.5, 128, 0x4a5578, [0, 0, 0, 0.5])
       .box(room.x - 47, 0.5, room.z - 47, 94, 0.9, 94, 0xc9cede, [KIND.roof, 0, 0, 0.4]);
-    if (!room.private) for (const [a, b] of [[-41, -41], [41, -41], [-41, 41], [41, 41]]) sapling(g, room.x + a, 1.4, room.z + b, GREENS[1]);
+    if (!room.private) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([u, v]) => [u * SAPLING, v * SAPLING])) sapling(g, room.x + a, 1.4, room.z + b, GREENS[1]);
   }
   const blocks = rooms.map(r => [r.x, r.z]);
   g.lathe(0, 0, 0, [[0, 74, 0x4a5578], [0.6, 74, 0x4a5578, [0, 0, 0, 0.5]]], 20);
@@ -198,8 +198,8 @@ export function buildIsland(plots, radius) {
 }
 
 export const CAR_COLORS = [0xffc83c, 0xff6f86, 0xf0f4ff, 0x7cc7ff, 0x5ef08a];
-/** A car drives round a square this far from the middle of its block, this fast, in art units. */
-const CAR_LANE = 56, CAR_SPEED = 26;
+/** How fast a car drives round its block, in art units a second. */
+const CAR_SPEED = 26;
 
 /** The town's cars, one for every second room: the block each one rounds, in art units, how far
  * along its way it starts and its colour, an index of `CAR_COLORS`. */

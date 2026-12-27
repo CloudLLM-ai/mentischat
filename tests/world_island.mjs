@@ -6,7 +6,8 @@ import { test } from 'node:test';
 
 import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
 import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
-import { layoutRooms, coastAt, MIN_ISLAND, CITY_ROOMS } from '../src/dashboard_static/world/layout.js';
+import { layoutRooms, standingSpots, coastAt, FIGURE, DOOR_WAY, SAPLING, CAR_LANE, CAR_WIDE, MIN_ISLAND, CITY_ROOMS } from '../src/dashboard_static/world/layout.js';
+import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 
 /** The plots and radius of `n` rooms, as the view hands them to the planner. */
 function town(n) {
@@ -130,3 +131,65 @@ test('a car goes round its block on the paving, heading the way it goes', () => 
     if (Math.hypot(dx, dz) < 1) assert.ok(dx * Math.cos(at.turn) - dz * Math.sin(at.turn) > 0, `forward at ${t}`);
   }
 });
+
+test('in a town the robots keep to their block, off the street and out of the cars\' way', () => {
+  const { plots, radius } = layoutRooms(Array.from({ length: 24 }, (_, i) => ({ name: `room-${i}`, members: 8 })));
+  const list = [...plots.values()].map((p, i) => ({ ...p, private: i % 4 === 1 }));
+  const half = (FIGURE / 2) * TILE, robots = [];
+  for (const plot of list) {
+    for (const count of [1, 4, 12, 30]) {
+      const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: plot.private });
+      const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
+      const spots = standingSpots({ ...plot, ground, walls }, members, { plots: list, radius }).filter(Boolean);
+      if (!plot.private) assert.ok(spots.length >= Math.min(count, 12), `${plot.name}: ${spots.length} of ${count}`);
+      else if (count <= 4) assert.equal(spots.length, count, `${plot.name}: inside its fence`);
+      for (const [x, z] of spots) {
+        const dx = (x - plot.x) * TILE, dz = (z - plot.z) * TILE, out = Math.max(Math.abs(dx), Math.abs(dz));
+        assert.ok(out + half <= CAR_LANE - CAR_WIDE / 2 + 0.01, `${plot.name}: in the street`);
+        if (plot.private) assert.ok(out <= 40 + 0.01 && !(dz > 0 && Math.abs(dx) < DOOR_WAY * TILE - 0.01), `${plot.name}: past its fence or in the gate`);
+        else assert.ok(Math.hypot(Math.abs(dx) - SAPLING, Math.abs(dz) - SAPLING) >= half, `${plot.name}: in a tree`);
+        robots.push([x * TILE, z * TILE]);
+      }
+    }
+  }
+  const { cars } = buildIsland(list, radius);
+  assert.ok(cars.length > 0);
+  for (const car of cars) {
+    // A lap, in steps far shorter than a figure.
+    for (let t = 0; t < 20; t += 0.05) {
+      const at = carAt(car, t), sideways = Math.round(at.turn / (Math.PI / 2)) % 2 !== 0;
+      const [hx, hz] = sideways ? [CAR_WIDE / 2, 10.6] : [10.6, CAR_WIDE / 2];
+      for (const [x, z] of robots) {
+        assert.ok(Math.hypot(Math.max(Math.abs(x - at.x) - hx, 0), Math.max(Math.abs(z - at.z) - hz, 0)) >= half - 0.01, 'a car drives through a robot');
+      }
+    }
+  }
+});
+
+test('a town puts no lamp on a block\'s pavement, where the robots stand', () => {
+  const { plots, radius } = town(30);
+  const { geo } = buildIsland(plots, radius);
+  let lamps = 0;
+  for (let i = 0; i < geo.vertices; i++) {
+    const [r, g, b] = [0, 1, 2].map(k => Math.round(geo.color[i * 3 + k] * 255));
+    if (r !== 0xff || g !== 0xe9 || b !== 0xa0) continue;
+    lamps++;
+    const x = geo.position[i * 3], z = geo.position[i * 3 + 2];
+    for (const p of plots) assert.ok(Math.max(Math.abs(x - p.x * TILE), Math.abs(z - p.z * TILE)) >= 47, `a lamp on the pavement of ${p.name}`);
+  }
+  assert.ok(lamps > 0, 'there are lamps between the blocks');
+});
+
+test('in a town a private room of 1, 4 or 12 members shows someone', () => {
+  const { plots, radius } = layoutRooms(Array.from({ length: 200 }, (_, i) => ({ name: `room-${i}`, members: 8 })));
+  const list = [...plots.values()];
+  for (const plot of list) {
+    for (const count of [1, 4, 12]) {
+      const { ground, walls } = buildingFor({ name: plot.name, agents: count, private: true });
+      const members = Array.from({ length: count }, (_, i) => ({ name: `agent-${i}`, listening: false }));
+      const spots = standingSpots({ ...plot, private: true, ground, walls }, members, { plots: list, radius });
+      assert.ok(spots.some(Boolean), `${plot.name}: nobody of ${count}`);
+    }
+  }
+});
+

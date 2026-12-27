@@ -514,10 +514,26 @@ function fence(g) {
   }
 }
 
+/** The rectangle of ground, `{ x0, x1, z0, z1 }` in tiles from the middle of the plot, that
+ * what is drawn lower than a robot takes. */
+function groundOf(geo) {
+  const ground = { x0: 0, x1: 0, z0: 0, z1: 0 };
+  for (let i = 0; i < geo.position.length; i += 3) {
+    if (geo.position[i + 1] >= TILE) continue;
+    const x = geo.position[i] / TILE, z = geo.position[i + 2] / TILE;
+    ground.x0 = Math.min(ground.x0, x);
+    ground.x1 = Math.max(ground.x1, x);
+    ground.z0 = Math.min(ground.z0, z);
+    ground.z1 = Math.max(ground.z1, z);
+  }
+  return ground;
+}
+
 /**
  * The building of `room` (`{ name, agents, private, secure, paused }`, `agents` not counting the
- * Operator): `{ type, size, geo, moving, height }`. `moving` lists the parts that are drawn on
- * their own, `{ move, geo, at, turn?, phase? }`; `height` is its top, in tiles.
+ * Operator): `{ type, size, geo, moving, height, walls, ground }`. `moving` lists the parts
+ * that are drawn on their own, `{ move, geo, at, turn?, phase? }`; `height` is its top, in
+ * tiles; `walls` is where its walls and steps stand, and `ground` that with its fence.
  */
 export function buildingFor(room) {
   const hash = seedOf(room.name), type = typeFor(room.name, room.secure), size = sizeFor(room.agents ?? 0);
@@ -536,6 +552,7 @@ export function buildingFor(room) {
     geo.add(piece.scale(wide).place(turn, x * wide, z * wide).lift(y));
     moving.splice(i, 1);
   }
+  const walls = groundOf(geo);
   if (room.private || room.secure) fence(geo);
-  return { type, size, geo, moving, height: height / TILE };
+  return { type, size, geo, moving, height: height / TILE, walls, ground: groundOf(geo) };
 }

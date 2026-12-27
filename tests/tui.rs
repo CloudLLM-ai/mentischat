@@ -3827,11 +3827,13 @@ fn participants_follow_live_presence_without_losing_unread_counts() {
             overview(0, vec![vega.clone(), agent("Operator", 0, 0)]),
         );
         let buf = painted(&mut dash, 90, 40);
-        let (_, y) = find(&buf, "* operator");
-        let y = y + 1;
-        let row = row_text(&buf, y);
+        // The list's rows are below the Members line, which marks the same name.
+        let (_, members) = find(&buf, "Members: ");
+        let y = (members + 1..40)
+            .find(|&y| row_text(&buf, y).contains("* operator"))
+            .expect("the leader's row");
+        let row = row_text(&buf, y + 1);
         assert!(row.contains("(1)") && row.contains(expected), "{row}");
-        let (_, y) = find(&buf, "* operator");
         assert!(row_text(&buf, y).contains("away"));
     }
 }
@@ -4192,13 +4194,51 @@ fn a_room_lists_the_operator_first_as_you_and_does_not_count_it() {
     dash.set_main_tab(MainTab::Rooms);
     let screen = rendered(&mut dash, 160, 40);
     assert!(screen.contains("Participants (1)"), "{screen}");
-    let you = screen.find("♛ You (Boss)").expect(&screen);
+    // The row and the Members line: the crown and the name, and no asterisk.
+    let you = screen.find("♛ Boss").expect(&screen);
     assert!(you < screen.find("Alpha (4)").expect(&screen), "{screen}");
     assert!(
-        screen.contains("Members: You (Boss)*, Alpha") && !screen.contains("19"),
+        screen.contains("Members: ♛ Boss, Alpha") && !screen.contains("19"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("You (") && !screen.contains("Boss*"),
         "{screen}"
     );
     assert_eq!(dash.selected_participant(), Some("Alpha"));
+}
+
+/// The crown is yours alone: a member holding the operator's role who is not
+/// you, as an earlier operator's seat does, has the asterisk in both places.
+#[test]
+fn another_member_with_the_operators_role_has_the_asterisk_not_the_crown() {
+    let member = |agent: &str, role| OperatorMember {
+        agent: agent.into(),
+        role: Some(role),
+        fingerprint: None,
+        unread: 0,
+    };
+    let mut rooms = sample_rooms();
+    rooms.remove(0);
+    rooms[0].members = vec![
+        member("Former", Role::Operator),
+        member("Boss", Role::Operator),
+    ];
+    let mut dash = dashboard();
+    dash.update(vec![], with_you("Boss", 0, vec![agent("Former", 0, 0)]));
+    dash.update_rooms(rooms, None);
+    dash.set_main_tab(MainTab::Rooms);
+    let screen = rendered(&mut dash, 160, 34);
+    assert!(screen.contains("Members: ♛ Boss, * Former"), "{screen}");
+    let list = &screen[screen.find("Participants (1)").expect(&screen)..];
+    assert!(
+        list.contains("♛ Boss") && list.contains("* Former"),
+        "{screen}"
+    );
+    assert!(
+        !list.contains("♛ Former") && !list.contains("* Boss"),
+        "{screen}"
+    );
 }
 
 /// A room is reported read up to its newest message once, when that message
@@ -4245,12 +4285,18 @@ fn a_room_on_screen_is_reported_read_up_to_its_newest_message() {
     assert_eq!(taken(), [("lobby".to_string(), 7)]);
 }
 
-/// Leaders' names are white like anyone's, in the list and on the Members
-/// line; only the asterisk and your own crown are the operator's gold.
+/// Marks stand before the names, in the list and on the Members line: your
+/// crown, whatever your role, and a leader's asterisk, both the operator's
+/// gold, the names white.
 #[test]
-fn leader_names_are_white_and_only_their_mark_is_gold() {
+fn marks_stand_before_white_names_and_only_the_marks_are_gold() {
     let gold = Color::Rgb(0xff, 0xd2, 0x4a);
-    for you_lead in [true, false] {
+    let cases = [
+        ("operator", Role::Admin),
+        ("operator", Role::Participant),
+        ("Boss", Role::Operator),
+    ];
+    for (you, yours) in cases {
         let mut rooms = sample_rooms();
         rooms.remove(0);
         let room = &mut rooms[0];
@@ -4260,25 +4306,20 @@ fn leader_names_are_white_and_only_their_mark_is_gold() {
             fingerprint: None,
             unread: 0,
         };
-        let yours = if you_lead {
-            Role::Admin
-        } else {
-            Role::Participant
-        };
         room.members = vec![
-            member("operator", yours),
             member("Agy", Role::Admin),
+            member(you, yours),
             member("Vega", Role::Participant),
         ];
         let mut dash = dashboard();
         dash.set_avatar_colors(ColorSupport::TrueColor);
-        dash.update(vec![], with_you("operator", 0, vec![agent("Agy", 1, 0)]));
+        dash.update(vec![], with_you(you, 0, vec![agent("Agy", 1, 0)]));
         dash.update_rooms(rooms, None);
         dash.set_main_tab(MainTab::Rooms);
 
         // The header's crown is the same gold.
         let header = painted(&mut dash, 160, 34);
-        assert_eq!(header[find(&header, "♛ operator")].fg, gold);
+        assert_eq!(header[find(&header, &format!("♛ {you}"))].fg, gold);
 
         let mut seen_selected = Vec::new();
         // Tab to the participant list, then step down past every agent.
@@ -4287,22 +4328,19 @@ fn leader_names_are_white_and_only_their_mark_is_gold() {
             let buf = painted(&mut dash, 160, 34);
             let (_, members_y) = find(&buf, "Members: ");
             let line = row_text(&buf, members_y);
+            let marked = format!("Members: ♛ {you}, * Agy, Vega");
+            assert!(line.contains(&marked), "{line}");
+            assert!(!line.contains('('), "{line}");
             let column = |needle: &str| line[..line.find(needle).unwrap()].chars().count() as u16;
 
             // The Members line.
-            for name in ["You (operator)", "Agy", "Vega"] {
+            for name in [you, "Agy", "Vega"] {
                 let cell = &buf[(column(name), members_y)];
                 assert_eq!(cell.fg, Color::White, "{name} on the Members line");
                 assert!(!cell.modifier.contains(Modifier::BOLD), "{name}");
             }
-            let after =
-                |name: &str| buf[(column(name) + name.chars().count() as u16, members_y)].clone();
-            assert_eq!((after("Agy").symbol(), after("Agy").fg), ("*", gold));
-            assert_ne!(after("Vega").symbol(), "*");
-            let you = after("You (operator)");
-            assert_eq!(you.symbol() == "*", you_lead, "your asterisk");
-            if you_lead {
-                assert_eq!(you.fg, gold);
+            for name in [you, "Agy"] {
+                assert_eq!(buf[(column(name) - 2, members_y)].fg, gold, "{name}");
             }
 
             // The participant list, below the Members line.
@@ -4315,7 +4353,7 @@ fn leader_names_are_white_and_only_their_mark_is_gold() {
                     })
                     .unwrap_or_else(|| panic!("no {needle:?} row"))
             };
-            for (mark, name) in [("♛ ", "You (operator)"), ("* ", "Agy"), ("  ", "Vega")] {
+            for (mark, name) in [("♛", you), ("*", "Agy"), (" ", "Vega")] {
                 let (x, y) = row(name);
                 let cell = &buf[(x, y)];
                 assert_eq!(cell.fg, Color::White, "{name} in the list");
@@ -4324,20 +4362,13 @@ fn leader_names_are_white_and_only_their_mark_is_gold() {
                 if selected {
                     seen_selected.push(name);
                 }
-                if mark != "  " {
-                    let badge = &buf[(x - 2, y)];
-                    assert_eq!((badge.symbol(), badge.fg), (&mark[..mark.len() - 1], gold));
+                let badge = &buf[(x - 2, y)];
+                assert_eq!(badge.symbol(), mark, "{name}");
+                if mark != " " {
+                    assert_eq!(badge.fg, gold, "{name}");
                 }
-            }
-            let (x, y) = row("You (operator)");
-            let trailing = &buf[(x + "You (operator)".len() as u16, y)];
-            assert_eq!(
-                trailing.symbol() == "*",
-                you_lead,
-                "your asterisk in the list"
-            );
-            if you_lead {
-                assert_eq!(trailing.fg, gold);
+                // Nothing follows the name.
+                assert_eq!(buf[(x + name.len() as u16, y)].symbol(), " ", "{name}");
             }
             dash.on_key(KeyCode::Down, KeyModifiers::NONE);
         }
@@ -4349,5 +4380,11 @@ fn leader_names_are_white_and_only_their_mark_is_gold() {
             ["Agy", "Vega"],
             "both agents were checked selected"
         );
+
+        // With NO_COLOR the marks stay, in no colour.
+        dash.set_avatar_colors(ColorSupport::None);
+        let buf = painted(&mut dash, 160, 34);
+        let (x, y) = find(&buf, &format!("Members: ♛ {you}, * Agy"));
+        assert_eq!(buf[(x + "Members: ".len() as u16, y)].fg, Color::Reset);
     }
 }

@@ -1804,21 +1804,14 @@ impl Dashboard {
                 if idx > 0 {
                     access_spans.push(Span::styled(", ", secondary()));
                 }
-                let label = match m.role {
-                    _ if is_you(&m.agent) => format!("You ({})", plain(&m.agent)),
-                    Some(Role::Operator) => format!("{} (operator)", plain(&m.agent)),
-                    _ => plain(&m.agent),
-                };
-                access_spans.push(Span::styled(label, Style::new().fg(Color::White)));
-                // An admin is marked by the asterisk; the name is as any other.
-                let starred = if is_you(&m.agent) {
-                    is_admin_role(m.role)
-                } else {
-                    m.role == Some(Role::Admin)
-                };
-                if starred {
-                    access_spans.push(Span::styled("*", self.gold()));
+                // The crown is yours alone, whatever your role, and any other admin has the
+                // asterisk, as in the participants list; the names are as any other.
+                if is_you(&m.agent) {
+                    access_spans.push(Span::styled(format!("{OPERATOR_GLYPH} "), self.gold()));
+                } else if is_admin_role(m.role) {
+                    access_spans.push(Span::styled("* ", self.gold()));
                 }
+                access_spans.push(Span::styled(plain(&m.agent), Style::new().fg(Color::White)));
             }
         }
         if !room.invited.is_empty() {
@@ -2200,21 +2193,20 @@ impl Dashboard {
                 } else {
                     Span::raw("")
                 };
-                // Your own row leads with the crown, so an admin's asterisk follows the name.
-                let (badge, label, star) = if p.you {
-                    (
-                        Span::styled(format!("{OPERATOR_GLYPH} "), self.gold()),
-                        format!("You ({})", plain(&p.agent)),
-                        (p.kind == ParticipantKind::Admin).then(|| Span::styled("*", self.gold())),
-                    )
+                // Your own row has the crown in place of any other mark.
+                let badge = if p.you {
+                    Span::styled(format!("{OPERATOR_GLYPH} "), self.gold())
                 } else {
-                    (badge, plain(&p.agent), None)
+                    badge
                 };
                 let line = Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1);
                 let suffix = Span::styled(suffix, secondary());
                 let status_width = if status.width() == 0 { 0 } else { 7 };
-                let mut name = Line::from(vec![marker, badge, Span::styled(label, name_style)]);
-                name.spans.extend(star);
+                let name = Line::from(vec![
+                    marker,
+                    badge,
+                    Span::styled(plain(&p.agent), name_style),
+                ]);
                 let [label, count, _, state] = Layout::horizontal([
                     Constraint::Length(
                         (name.width() as u16).min(

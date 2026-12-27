@@ -10,7 +10,7 @@ import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { planIsland, standingSpots, hallStep, seedOf, coastAt, PLAZA, MIN_ISLAND } from './layout.js';
+import { planIsland, standingSpots, loiterSpots, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';
@@ -114,7 +114,7 @@ class WorldView {
     this.focus = -1;
     this.hover = null;
     this.held = new Set();
-    this.op = { x: 0, z: PLAZA * 0.4 };
+    this.op = { ...OPERATOR_START };
     this.opHeading = 0;
     this.bubbles = new BubbleQueue();
     this.bubbleNodes = new Map();
@@ -595,11 +595,12 @@ class WorldView {
           groups.get(home).push(a);
         } else loose.push(a);
       }
+      const around = { ...this.plan, plots: this.plots, radius: this.radius };
       for (const [key, members] of groups) {
         const plot = this.plots[this.plotIndex.get(key)];
         members.sort((x, y) => (x.key < y.key ? -1 : 1));
         const spots = standingSpots({ ...plot, ground: plot.building.ground, walls: plot.building.walls },
-          members.map(a => ({ name: a.key, listening: a.listening })), { plots: this.plots, radius: this.radius });
+          members.map(a => ({ name: a.key, listening: a.listening })), around);
         // Gathered near their building, facing out from it. The rest are inside: not drawn, and
         // what starts from them starts at its door.
         members.forEach((a, i) => {
@@ -612,10 +613,9 @@ class WorldView {
         });
       }
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
+      const free = loiterSpots(loose.length, around);
       loose.forEach((a, i) => {
-        const ring = Math.floor(i / 14), k = i % 14;
-        const r = PLAZA - 0.3 + ring * 0.9, ang = (k / 14) * Math.PI * 2 + ring * 0.3;
-        const x = Math.cos(ang) * r, z = Math.sin(ang) * r;
+        const [x, z] = free[i];
         list.push(this.spriteFor(a, x, z, Math.atan2(x, z)));
       });
     } else {
@@ -782,7 +782,7 @@ class WorldView {
     this.feed?.focusRoom(null);
     const i = this.plotIndex.get(key);
     const p = i !== undefined ? this.plots[i] : null;
-    this.op = p ? { x: p.x, z: p.z + p.side / 2 + 1.4 } : { x: 0, z: PLAZA * 0.4 };
+    this.op = p ? { x: p.x, z: p.z + p.side / 2 + 1.4 } : { ...OPERATOR_START };
     this.focus = i ?? -1;
     this.opHeading = 0;
     this.scene.clearFx();

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { buildingFor, typeFor, sizeFor, SIZES, entersDoor, solidHalf, TYPES } from '../src/dashboard_static/world/buildings.js';
-import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH, FOOTER } from '../src/dashboard_static/world/layout.js';
+import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE_ONE_IN, OUTSIDE_MOST, REACH, FOOTER } from '../src/dashboard_static/world/layout.js';
 import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
 
 const room = (name, more = {}) => ({ name, agents: 4, private: false, secure: false, paused: false, ...more });
@@ -175,7 +175,7 @@ function crowd(of, agents, members, flags) {
   const placed = spots.filter(Boolean).map(([x, z]) => [x - plot.x, z - plot.z]);
   const what = `${building.type} size ${building.size}, ${members} members${flags.private ? ', private' : ''}`;
   const g = building.ground;
-  assert.equal(placed.length, Math.min(members, OUTSIDE), `${what}: outside`);
+  assert.equal(placed.length, Math.min(Math.ceil(members / OUTSIDE_ONE_IN), OUTSIDE_MOST), `${what}: outside`);
   placed.forEach(([x, z], i) => {
     assert.ok(Math.max(Math.abs(x), Math.abs(z)) <= REACH + 1e-9, `${what}: out of reach`);
     assert.ok(!(z > 0 && Math.abs(x) < DOOR_WAY - 1e-9), `${what}: on the way to the door`);

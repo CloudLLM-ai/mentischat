@@ -18,35 +18,101 @@ export function seedOf(name) {
   return h;
 }
 
+/** Half the side of the footer every building stands on, the width of the pavement beside a
+ * road, and half the side of the plaza, in art units (`TILE` to a tile). */
+export const FOOTER = 47, KERB = 7, SQUARE = 62;
+
+// ── What a figure keeps off ────────────────────────────────────────────────
+
+/** Which way `w` runs, and how long it is: `[dx, dz, length]`, (dx, dz) a unit step from `a`. */
+export function along({ a, b }) {
+  const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+  return [(b[0] - a[0]) / length, (b[1] - a[1]) / length, length];
+}
+
+/** The ground of `ways` and of `lamps` (art units), as rectangles `[x0, z0, x1, z1]` in tiles. */
+function keptOff(ways, lamps) {
+  const road = ({ a, b, width }) => {
+    const across = a[1] === b[1], half = width / 2;
+    return [(Math.min(a[0], b[0]) - (across ? 0 : half)) / TILE, (Math.min(a[1], b[1]) - (across ? half : 0)) / TILE,
+      (Math.max(a[0], b[0]) + (across ? 0 : half)) / TILE, (Math.max(a[1], b[1]) + (across ? half : 0)) / TILE];
+  };
+  return [...ways.map(road), ...lamps.map(([x, z]) => [x / TILE - LAMP, z / TILE - LAMP, x / TILE + LAMP, z / TILE + LAMP])];
+}
+
+/** The side of a cell of an index of rectangles, in tiles. */
+const CELL = 8, cellOf = v => Math.floor(v / CELL);
+const cellKey = (i, j) => i * 4096 + j;
+
+/** `rects` by the cells they come within `pad` of. */
+function cellsOf(rects, pad = 0) {
+  const cells = new Map();
+  for (const r of rects) {
+    for (let i = cellOf(r[0] - pad); i <= cellOf(r[2] + pad); i++) {
+      for (let j = cellOf(r[1] - pad); j <= cellOf(r[3] + pad); j++) {
+        const key = cellKey(i, j);
+        (cells.get(key) ?? cells.set(key, []).get(key)).push(r);
+      }
+    }
+  }
+  return cells;
+}
+
+/** The cells of `keptOff`, worked out once for each island. */
+const indexed = new WeakMap();
+
+/** The rectangles of `keptOff` that come within `reach` of `(x, z)`, each once. */
+function keptNear(ways, lamps, x, z, reach) {
+  let cells = indexed.get(ways);
+  if (!cells) indexed.set(ways, (cells = cellsOf(keptOff(ways, lamps))));
+  const found = new Set();
+  for (let i = cellOf(x - reach); i <= cellOf(x + reach); i++) {
+    for (let j = cellOf(z - reach); j <= cellOf(z + reach); j++) {
+      for (const r of cells.get(cellKey(i, j)) ?? []) {
+        if (r[0] < x + reach && r[2] > x - reach && r[1] < z + reach && r[3] > z - reach) found.add(r);
+      }
+    }
+  }
+  return [...found];
+}
+
+/** Whether a figure at `(x, z)` keeps off every one of `rects`. */
+const off = (rects, x, z) => rects.every(([x0, z0, x1, z1]) => x <= x0 - FIGURE / 2 || x >= x1 + FIGURE / 2 || z <= z0 - FIGURE / 2 || z >= z1 + FIGURE / 2);
+
 // ── Where the members of a room stand ──────────────────────────────────────
 
 /** How wide a robot's figure is, in tiles. */
 export const FIGURE = 0.73;
 /** Half the width of the way to a building's front door, which stays clear. */
 export const DOOR_WAY = 0.9;
-/** How far from its building's middle a robot may stand, and the most that stand outside one. */
-export const REACH = 6, OUTSIDE = 25;
+/** How far from its building's middle, either way, a robot may stand. */
+export const REACH = 4.5;
+/** Where the Operator starts, south of the fountain. */
+export const OPERATOR_START = { x: 0, z: PLAZA * 0.4 };
+/** One in this many of a room's agents stands outside, rounded up, and never more than the most. */
+export const OUTSIDE_ONE_IN = 3, OUTSIDE_MOST = 6;
 /** The room between robots: a loose crowd's, then closer where that does not fit them all. */
-const APART = [1.15, 0.95, FIGURE];
-/** The first to stand outside stand in front, by the door. */
+const APART = [1.15, FIGURE];
+/** The first places are in front, by the door. */
 const BY_DOOR = 4;
 /** How far out from the middle of the island the plaza keeps to itself, and how far in from the
  * coast the beach does. */
 const PLAZA_CLEAR = PLAZA + 0.6, SHORE = 0.8;
-/** Spacing of the ground tried; how far chance moves a place up or down the order; and how far
- * it stirs the order a full crowd is packed in. */
-const TRIED = 0.15, UNEVEN = 1.4, STIR = 0.1;
+/** Spacing of the ground tried, and how far chance moves a place up or down the order. */
+const TRIED = 0.15, UNEVEN = 1.4;
 /** The nearest the coast comes, as a share of `radius + 2` (see `coastAt`). */
 const COAST_LEAST = 0.895;
-/** A town block in art units (`TILE` to a tile): the small tree at each of its corners stands
- * `SAPLING` from the middle both ways, and cars `CAR_WIDE` across drive round it `CAR_LANE` out. */
-export const SAPLING = 41, CAR_LANE = 56, CAR_WIDE = 10;
-/** In a town: how far out a robot stands on its own block's pavement without reaching into the
- * cars' way, or inside its fence, where a figure overlaps the rail by about a quarter; how far
- * out walls go (lower trim beyond them is stepped on); the trunk of a corner tree; and the
- * spacing of the ground tried, finer as there is less. */
-const PAVEMENT = (CAR_LANE - CAR_WIDE / 2) / TILE - FIGURE / 2, YARD = 40 / TILE;
-const WALLS = 2, TRUNK = 0.1, TRIED_TOWN = 0.06;
+/** How far from the middle of its footer the small tree at each corner of a public room's
+ * stands, both ways, in art units. */
+export const SAPLING = 41;
+/** Where the roads go round the blocks: how far out a robot stands on its own footer and the
+ * pavement round it without reaching into the road, or inside its fence, where a figure
+ * overlaps the rail by about a quarter; how far out walls go (lower trim beyond them is stepped
+ * on). */
+const PAVEMENT = (FOOTER + KERB) / TILE - FIGURE / 2, YARD = 40 / TILE;
+const WALLS = 2;
+/** The trunk of a corner tree, and half a lamp's cap, in tiles. */
+const TRUNK = 0.1, LAMP = 2.6 / TILE;
 
 /** A number with every bit of `h` spread over it, as 0..1. */
 function scatter(h) {
@@ -57,19 +123,19 @@ function scatter(h) {
 
 /**
  * The ground round `plot` a robot may stand on, as places `{ x, z }` from its middle, the nearer
- * the building the earlier, give or take chance: clear of its walls and the way to its door.
- * On the island it is nearer to the plot than to any of the plots `near` it by a figure's width
- * (so two rooms' crowds never meet), off the plaza and, on an island of `radius`, off the beach.
- * In a `town` it is on the plot's own block, out of the street: on the pavement clear of the
- * corner trees, or inside the fence of a room that has one.
+ * the building the earlier, give or take chance: clear of its walls, the way to its door, the
+ * corner trees and `rects`, the ways and lamps. In the open it is also nearer to the plot than
+ * to any of the plots `near` it by a figure's width (so two rooms' crowds never meet), off the
+ * plaza and, on an island of `radius`, off the beach. On a `block`, with roads round it, it is
+ * on the plot's own footer and pavement, or inside the fence of a room that has one.
  */
-function ground(plot, near, radius, town) {
+function ground(plot, near, rects, radius, block) {
   const half = plot.side / 2, any = { x0: -half, x1: half, z0: -half, z1: half };
   const fenced = plot.private || plot.secure;
-  let { x0, x1, z0, z1 } = (town ? plot.walls : plot.ground) ?? any;
-  if (town) [x0, x1, z0, z1] = [Math.max(x0, -WALLS), Math.min(x1, WALLS), Math.max(z0, -WALLS), Math.min(z1, WALLS)];
-  const reach = !town ? REACH : fenced ? YARD : PAVEMENT;
-  const steps = Math.ceil((2 * reach) / (town ? TRIED_TOWN : TRIED)), step = (2 * reach) / steps;
+  let { x0, x1, z0, z1 } = (block ? plot.walls : plot.ground) ?? any;
+  if (block) [x0, x1, z0, z1] = [Math.max(x0, -WALLS), Math.min(x1, WALLS), Math.max(z0, -WALLS), Math.min(z1, WALLS)];
+  const reach = !block ? REACH : fenced ? YARD : PAVEMENT;
+  const steps = Math.ceil((2 * reach) / TRIED), step = (2 * reach) / steps;
   const seed = seedOf(plot.name), tried = [];
   const theirs = near.map(q => [q.x - plot.x, q.z - plot.z]);
   const tree = SAPLING / TILE, clear = FIGURE / 2 + TRUNK;
@@ -79,19 +145,19 @@ function ground(plot, near, radius, town) {
       if (z > 0 && Math.abs(x) < DOOR_WAY) continue;
       const dx = Math.max(x0 - x, x - x1, 0), dz = Math.max(z0 - z, z - z1, 0), gap = Math.sqrt(dx * dx + dz * dz);
       if (gap < FIGURE / 2) continue;
-      if (town) {
-        if (!plot.private && Math.hypot(Math.abs(x) - tree, Math.abs(z) - tree) < clear) continue;
-      } else {
+      if (!plot.private && Math.hypot(Math.abs(x) - tree, Math.abs(z) - tree) < clear) continue;
+      if (!block) {
         // Nearer its own middle than a neighbour's, by a figure's width.
         const own = Math.sqrt(x * x + z * z) + FIGURE;
         if (theirs.some(([qx, qz]) => (x - qx) * (x - qx) + (z - qz) * (z - qz) < own * own)) continue;
         const wx = plot.x + x, wz = plot.z + z, out = Math.sqrt(wx * wx + wz * wz);
         if (out < PLAZA_CLEAR || (radius && out > coastAt(Math.atan2(wz, wx), radius) - SHORE)) continue;
       }
+      if (!off(rects, plot.x + x, plot.z + z)) continue;
       const chance = scatter(seed ^ Math.imul(i * 4096 + j + 1, 0x9e3779b1));
       tried.push({
         x, z, behind: z < z0, door: z > z1 && Math.abs(x) < Math.max(x1, -x0) + 0.6,
-        rank: gap + chance * UNEVEN, sweep: z + chance * STIR,
+        rank: gap + chance * UNEVEN,
       });
     }
   }
@@ -121,33 +187,30 @@ const remembered = new Map();
 /**
  * Up to `count` places round the building of `plot` (`{ name, x, z, side, ground?, walls?,
  * private?, secure? }`, `walls` the rectangle its walls and steps take and `ground` that with its
- * fence), as offsets from its middle, on an island holding `plots` out to `radius`; from
- * `CITY_ROOMS` plots on it is a town. When a loose crowd does not fit, the whole room closes
- * ranks, to as near as figures stay apart; past what fits then, there are no more places.
+ * fence), as offsets from its middle, on the island of `plots`, `ways`, `lamps`, `stage` and
+ * `radius`, as `planIsland` gives them. When they do not fit loosely, they stand as near as
+ * figures stay apart; past what fits then, there are no more places.
  */
-function places(plot, count, { plots = [], radius = 0 }) {
-  const town = plots.length >= CITY_ROOMS;
-  const near = town ? [] : plots.filter(q => (q.x !== plot.x || q.z !== plot.z) && Math.abs(q.x - plot.x) <= 2 * REACH + 1 && Math.abs(q.z - plot.z) <= 2 * REACH + 1);
+function places(plot, count, { plots = [], ways = [], lamps = [], stage = 0, radius = 0 }) {
+  // From the third stage the roads go round every block.
+  const block = stage > 1;
+  const near = block ? [] : plots.filter(q => (q.x !== plot.x || q.z !== plot.z) && Math.abs(q.x - plot.x) <= 2 * REACH + 1 && Math.abs(q.z - plot.z) <= 2 * REACH + 1);
+  // As far as ground is tried, and a figure past that.
+  const rects = keptNear(ways, lamps, plot.x, plot.z, (block ? PAVEMENT : REACH) + FIGURE);
   // The island's size matters only where the coast could come within reach of this plot.
   const farthest = Math.hypot(Math.abs(plot.x) + REACH, Math.abs(plot.z) + REACH);
-  const coast = !town && farthest > (radius + 2) * COAST_LEAST - SHORE ? radius : 0;
+  const coast = !block && farthest > (radius + 2) * COAST_LEAST - SHORE ? radius : 0;
   const g = plot.ground, w = plot.walls;
-  const key = [plot.x, plot.z, plot.side, count, coast, town, !!plot.private, !!plot.secure,
-    g?.x0, g?.x1, g?.z0, g?.z1, w?.x0, w?.x1, w?.z0, w?.z1, ...near.flatMap(q => [q.x, q.z])].join();
+  const key = [plot.x, plot.z, plot.side, count, coast, block, !!plot.private, !!plot.secure,
+    g?.x0, g?.x1, g?.z0, g?.z1, w?.x0, w?.x1, w?.z0, w?.z1, ...near.flatMap(q => [q.x, q.z]), ...rects.flat()].join();
   const last = remembered.get(plot.name);
   if (last?.key === key) return last.taken;
-  const tried = ground(plot, near, coast, town);
+  const tried = ground(plot, near, rects, coast, block);
   let taken = [];
   for (const apart of APART) {
     const got = arrange(tried, count, apart);
     if (got.length > taken.length) taken = got;
     if (taken.length >= count) break;
-  }
-  if (taken.length < count) {
-    // Packed row on row from the back, which fits the most; the front and sides go first.
-    const close = fill([], [...tried].sort((a, b) => a.sweep - b.sweep || a.x - b.x), Infinity, FIGURE);
-    close.sort((a, b) => a.behind - b.behind || a.rank - b.rank);
-    if (close.length > taken.length) taken = close.slice(0, count);
   }
   remembered.set(plot.name, { key, taken });
   return taken;
@@ -155,17 +218,21 @@ function places(plot, count, { plots = [], radius = 0 }) {
 
 /**
  * Where the `members` (`[{ name, listening }]`) of the room on `plot` stand: a loose crowd near
- * its building, mostly in front and at the sides. At most `OUTSIDE` of them, and no more than
- * the ground has room for, stand out: those listening first, then by name. Returns, for each
+ * its building, mostly in front and at the sides. One in `OUTSIDE_ONE_IN` of them, rounded up,
+ * at most `OUTSIDE_MOST` and no more than the ground has room for, stand out: those listening
+ * first, then by name. Returns, for each
  * member in turn, `[x, z]`, or null for one who is inside. The answer does not depend on the
  * order of the members: those outside are gone through in an order of their own and each takes
  * the free place it likes best, so one more or one fewer moves few of the others.
  */
 export function standingSpots(plot, members, around = {}) {
-  const free = places(plot, Math.min(members.length, OUTSIDE), around).map((p, i) => [i, [plot.x + p.x, plot.z + p.z]]);
+  const share = Math.min(Math.ceil(members.length / OUTSIDE_ONE_IN), OUTSIDE_MOST);
+  // Twice as many places as ever stand out, however many members there are, so that one who
+  // joins or comes out rarely takes another's.
+  const free = places(plot, 2 * OUTSIDE_MOST, around).map((p, i) => [i, [plot.x + p.x, plot.z + p.z]]);
   const outside = members.map((m, at) => at)
     .sort((a, b) => !!members[b].listening - !!members[a].listening || (members[a].name < members[b].name ? -1 : 1))
-    .slice(0, free.length)
+    .slice(0, Math.min(share, free.length))
     .map(at => [scatter(seedOf(members[at].name)), at])
     .sort((a, b) => a[0] - b[0]);
   const out = members.map(() => null);
@@ -173,12 +240,66 @@ export function standingSpots(plot, members, around = {}) {
     const liked = seedOf(members[at].name);
     let best = 0, most = -1;
     free.forEach(([i], k) => {
-      const liking = scatter(liked ^ Math.imul(i + 1, 0x9e3779b1));
+      // The places by the door are taken before any other.
+      const liking = scatter(liked ^ Math.imul(i + 1, 0x9e3779b1)) + (i < BY_DOOR);
       if (liking > most) [best, most] = [k, liking];
     });
     out[at] = free.splice(best, 1)[0][1];
   }
   return out;
+}
+
+// ── Where those in no room stand ───────────────────────────────────────────
+
+/** How far apart those in no room stand on open ground, how far chance moves one, and the ring
+ * round the fountain's basin where they stand once the plaza's edge is road. */
+const LOITER = 1, SHIFT = 0.12, ROUND_BASIN = 2.3;
+/** How far from the middle open ground begins: clear of the fountain's basin, 34 art units out. */
+const BASIN_CLEAR = 34 / TILE + FIGURE / 2;
+
+/**
+ * `count` places for agents that are in no room, on the free ground nearest the fountain: off
+ * the ways, the lamps, all the ground a room's crowd may use and where the Operator starts, and
+ * a figure's width from each other. `around` is the island, as `standingSpots` takes it, and
+ * alone decides the places: nothing anyone else does moves them. None is left out: when the
+ * land is full they stand past the shore.
+ */
+export function loiterSpots(count, { plots = [], ways = [], lamps = [], stage = 0, radius = 0 }) {
+  if (count <= 0) return [];
+  const rects = keptOff(ways, lamps), half = (stage > 1 ? PAVEMENT : REACH) + FIGURE / 2;
+  for (const p of plots) rects.push([p.x - half, p.z - half, p.x + half, p.z + half]);
+  // Once there are roads, the plaza's edge is the road round the fountain.
+  const square = SQUARE / TILE;
+  if (stage) rects.push([-square, -square, square, square]);
+  const { x: ox, z: oz } = OPERATOR_START, operator = [ox - FIGURE / 2, oz - FIGURE / 2, ox + FIGURE / 2, oz + FIGURE / 2];
+  // A figure reaches less than a tile, so one cell holds all that can touch it.
+  const cells = cellsOf([...rects, operator], FIGURE);
+  const ring = [];
+  if (stage) {
+    const many = Math.floor((2 * Math.PI * ROUND_BASIN) / (FIGURE + 0.05));
+    for (let k = 0; k < many; k++) {
+      const a = Math.PI / 2 + (k / many) * Math.PI * 2, x = Math.cos(a) * ROUND_BASIN, z = Math.sin(a) * ROUND_BASIN;
+      if (off([operator], x, z)) ring.push([x, z]);
+    }
+  }
+  // Every place no further than `reach` is gathered, so the nearest do not depend on it.
+  for (let reach = Math.sqrt(count) + 8; ; reach *= 1.5) {
+    const found = [], n = Math.ceil(reach / LOITER), last = reach > (radius + 2) * 1.2;
+    for (let i = -n; i <= n; i++) {
+      for (let j = -n; j <= n; j++) {
+        const at = scatter(Math.imul(i * 8192 + j + 1, 0x9e3779b1));
+        const x = i * LOITER + ((at * 16) % 1 - 0.5) * 2 * SHIFT, z = j * LOITER + ((at * 256) % 1 - 0.5) * 2 * SHIFT;
+        const out = Math.hypot(x, z);
+        if (out > reach || out < BASIN_CLEAR || !off(cells.get(cellKey(cellOf(x), cellOf(z))) ?? [], x, z)) continue;
+        found.push({ x, z, out, wet: out > coastAt(Math.atan2(z, x), radius) - SHORE });
+      }
+    }
+    found.sort((a, b) => a.wet - b.wet || a.out - b.out);
+    const dry = found.filter(p => !p.wet).length;
+    if (ring.length + dry >= count || (last && ring.length + found.length >= count)) {
+      return [...ring, ...found.map(p => [p.x, p.z])].slice(0, count);
+    }
+  }
 }
 
 /** Half the width of a hall's doorway, in the middle of the wall at +z. */
@@ -197,8 +318,6 @@ export function hallStep(x, z, half) {
 
 /** The smallest island drawn, so that an empty one still has room for its greenery. */
 export const MIN_ISLAND = 10;
-/** From this many rooms a robot keeps to its own block's pavement. */
-export const CITY_ROOMS = 16;
 
 /** How far the coast at `angle` lies out, as a share of `radius + 2`. */
 const wobble = angle => 1 + 0.05 * Math.sin(angle * 3 + 1) + 0.035 * Math.sin(angle * 5 + 2) + 0.02 * Math.sin(angle * 11);
@@ -217,9 +336,6 @@ export function coastAt(angle, radius) {
 // grows in stages: stone paths, small dark roads to each door, marked roads round every block,
 // and those with four-lane main roads.
 
-/** Half the side of the footer every building stands on, the width of the pavement beside a
- * road, and half the side of the plaza. */
-export const FOOTER = 47, KERB = 7, SQUARE = 62;
 /** The fewest rooms of each stage after the first. */
 export const STAGES = [7, 15, 25];
 /** The stage of an island of `rooms` rooms, 0 to 3. */
@@ -247,12 +363,6 @@ const COAST_CLEAR = TILE;
 const jitter = (key, reach) => (((seedOf('q' + key) >>> 7) % 1000) / 500 - 1) * reach;
 
 const way = (a, b, width, kind) => ({ a, b, width, kind });
-
-/** Which way `w` runs, and how long it is: `[dx, dz, length]`, (dx, dz) a unit step from `a`. */
-export function along({ a, b }) {
-  const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
-  return [(b[0] - a[0]) / length, (b[1] - a[1]) / length, length];
-}
 
 /** The corners of the way from the door of the building at path lot `k` to the plaza. */
 function pathFrom(k, x, z) {

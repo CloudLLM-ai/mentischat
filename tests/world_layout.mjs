@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 import { avatarFor, avatarCell, AVATAR_OPERATOR } from '../src/dashboard_static/world/avatar.js';
-import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE, REACH, hallStep, coastAt, PLAZA, MIN_ISLAND, CITY_ROOMS, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
+import { standingSpots, FIGURE, DOOR_WAY, OUTSIDE_ONE_IN, OUTSIDE_MOST, REACH, hallStep, coastAt, PLAZA, MIN_ISLAND, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/avatar_vectors.json', import.meta.url), 'utf8'));
@@ -55,7 +55,7 @@ const NOTES = { name: 'notes', x: 12, z: -6, side: 5, ground: HOUSE };
 test('the first members stand in front of their building, by its door', () => {
   for (const name of ['notes', 'budget', 'release', 'research', 'team']) {
     const plot = { ...NOTES, name };
-    for (const [x, z] of standingSpots(plot, crowdOf(4))) {
+    for (const [x, z] of standingSpots(plot, crowdOf(6)).filter(Boolean)) {
       assert.ok(z - plot.z > HOUSE.z1, `${name}: in front`);
       assert.ok(Math.abs(x - plot.x) >= DOOR_WAY - 1e-9 && Math.abs(x - plot.x) < HOUSE.x1 + 0.6, `${name}: beside the door`);
     }
@@ -63,8 +63,8 @@ test('the first members stand in front of their building, by its door', () => {
 });
 
 test('a crowd with ground to spare stands loosely, at the front and sides', () => {
-  const spots = standingSpots(NOTES, crowdOf(12));
-  assert.equal(spots.filter(Boolean).length, 12);
+  const spots = standingSpots(NOTES, crowdOf(18)).filter(Boolean);
+  assert.equal(spots.length, 6);
   assert.ok(closest(spots) >= 1.15 - 1e-9, 'room between them');
   for (const [, z] of spots) assert.ok(z - NOTES.z >= HOUSE.z0, 'nobody behind while there is room');
 });
@@ -78,7 +78,8 @@ test('the same members stand in the same places however they arrive', () => {
 test('a join takes one new place and moves few members', () => {
   let moved = 0;
   for (let room = 0; room < 30; room++) {
-    const plot = { ...NOTES, name: `room-${room}` }, members = crowdOf(12, `${room * 37}-`);
+    // The tenth member makes a third of the room one more.
+    const plot = { ...NOTES, name: `room-${room}` }, members = crowdOf(10, `${room * 37}-`);
     const before = standingSpots(plot, members.slice(0, -1)).map(String), after = standingSpots(plot, members).map(String);
     assert.equal(after.filter(p => !before.includes(p)).length, 1, 'the places already there stay');
     moved += before.filter((p, i) => after[i] !== p).length;
@@ -86,16 +87,24 @@ test('a join takes one new place and moves few members', () => {
   assert.ok(moved / 30 < 4, `${moved / 30} moved on average`);
 });
 
-test('at most 25 stand outside: those listening first, then by name', () => {
-  const members = crowdOf(40).map((m, i) => ({ ...m, listening: i >= 30 }));
+test('a third of a room stands outside, rounded up, and never more than 6', () => {
+  assert.deepEqual([OUTSIDE_ONE_IN, OUTSIDE_MOST], [3, 6]);
+  for (const [members, out] of [[0, 0], [1, 1], [3, 1], [4, 2], [12, 4], [18, 6], [30, 6], [60, 6]]) {
+    const spots = standingSpots(NOTES, crowdOf(members));
+    assert.equal(spots.length, members);
+    assert.equal(spots.filter(Boolean).length, out, `${members} members`);
+  }
+});
+
+test('those listening stand outside first, then by name', () => {
+  const members = crowdOf(15).map((m, i) => ({ ...m, listening: i >= 12 }));
   const spots = standingSpots(NOTES, members);
   const outside = members.filter((_, i) => spots[i]).map(m => m.name);
-  assert.equal(OUTSIDE, 25);
-  assert.deepEqual(outside, [...members.slice(0, 15), ...members.slice(30)].map(m => m.name));
+  assert.deepEqual(outside, [...members.slice(0, 2), ...members.slice(12)].map(m => m.name));
 });
 
 test('a member waking or falling asleep moves few others', () => {
-  const some = crowdOf(20), woken = some.map((m, i) => ({ ...m, listening: i === 7 }));
+  const some = crowdOf(20), woken = some.map((m, i) => ({ ...m, listening: i === 3 }));
   assert.deepEqual(standingSpots(NOTES, woken), standingSpots(NOTES, some));
   let moved = 0;
   for (let k = 0; k < 40; k++) {
@@ -105,16 +114,16 @@ test('a member waking or falling asleep moves few others', () => {
     assert.ok(before[39] === 'null' && after[39] !== 'null', 'it comes outside');
     moved += before.filter((p, i) => after[i] !== p).length;
   }
-  // The one that comes out, the one that goes in, and a few who change places.
-  assert.ok(moved / 40 < 5, `${moved / 40} moved on average`);
+  // The one that comes out, the one that goes in, and hardly anyone else.
+  assert.ok(moved / 40 < 3, `${moved / 40} moved on average`);
 });
 
 test('on a full island the crowds of neighbours keep to their own ground', () => {
-  const { plots, radius } = planIsland(NAMED(CITY_ROOMS - 1));
+  const { plots, radius } = planIsland(NAMED(14));
   const list = [...plots.values()], all = [];
   for (const plot of list) {
     const spots = standingSpots({ ...plot, ground: HOUSE }, crowdOf(60, plot.name), { plots: list, radius }).filter(Boolean);
-    assert.equal(spots.length, OUTSIDE, plot.name);
+    assert.equal(spots.length, OUTSIDE_MOST, plot.name);
     for (const [x, z] of spots) {
       const own = Math.hypot(x - plot.x, z - plot.z);
       for (const q of list) if (q !== plot) assert.ok(Math.hypot(x - q.x, z - q.z) - own >= FIGURE - 1e-9, `${plot.name}: nearer ${q.name}`);
@@ -127,12 +136,13 @@ test('on a full island the crowds of neighbours keep to their own ground', () =>
   assert.ok(closest(all) >= FIGURE - 1e-9, 'no two anywhere on one another');
 });
 
-test('a room with little ground closes ranks and keeps the rest inside', () => {
-  const near = [-1, 0, 1].flatMap(i => [-1, 0, 1].map(j => ({ x: NOTES.x + i * 5, z: NOTES.z + j * 5 })));
-  const spots = standingSpots(NOTES, crowdOf(60), { plots: near });
+test('a room with little ground keeps those it has no place for inside', () => {
+  // Inside a fence on a block, round a building that fills all but the corners.
+  const walls = { x0: -1.9, x1: 1.9, z0: -1.9, z1: 1.9 };
+  const spots = standingSpots({ ...NOTES, private: true, walls }, crowdOf(60), { stage: 2 });
   assert.equal(spots.length, 60);
   const placed = spots.filter(Boolean);
-  assert.ok(placed.length > 4 && placed.length < OUTSIDE, `${placed.length} outside`);
+  assert.ok(placed.length > 0 && placed.length < OUTSIDE_MOST, `${placed.length} outside`);
   assert.ok(closest(placed) >= FIGURE - 1e-9, 'none on another');
 });
 

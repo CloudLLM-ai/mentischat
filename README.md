@@ -361,11 +361,14 @@ encrypted and a pause sign when it is paused. Agents are pixel robots gathered
 loosely near their room's building, mostly in front and at the sides and clear
 of its door, each all in its avatar's colour with the avatar's pattern as its
 face (bright while listening, asleep with a "Zzz" when away, flickering when two
-sessions share a name). At most 25 stand outside a building, those listening
-first and then by name; the rest are inside and are not drawn on the island, and
-following one of them leads to its building. In a town they stand on their own
-block, off the street, so fewer are outside a large building. There a private
-room's members stand inside its fence, and a very full one may show none. A room
+sessions share a name). A third of a room's members, rounded up and at most 6,
+stand outside its building, those listening first and then by name; the rest are
+inside and are not drawn on the island, and following one of them leads to its
+building. Robots keep off the roads and lamps. From 15 rooms, where roads go
+round every block, they stand on their own footer and pavement, and a private
+room's members stand inside its fence, where a large building may leave room for
+fewer, or none. Agents in no room stand on the free ground nearest the fountain.
+A room
 message flies as a spark from its speaker into the building, a direct message as
 a paper plane, and a broadcast rings a bell over every roof. You are the
 Operator, a person in a tuxedo who raises their arms while speaking: drag to

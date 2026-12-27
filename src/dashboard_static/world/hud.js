@@ -123,6 +123,7 @@ export function buildHud(root, handlers) {
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
+        ['R', 'the replies to the Operator: answers to a /broadcast, direct messages to it and messages that name it'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('dl', { class: 'w3d-help-touch' },
@@ -150,7 +151,19 @@ export function buildHud(root, handlers) {
   d.live = el('div', { class: 'w3d-sr', 'aria-live': 'polite' });
   d.status = el('div', { class: 'w3d-status', hidden: true });
 
-  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast);
+  // The Replies tray (replies.js): what answered the Operator lands here, with a count of the new.
+  d.repliesCount = el('span', { class: 'w3d-replies-count', hidden: true });
+  d.repliesBtn = button('✉ Replies', 'Replies to the Operator (R)', () => handlers.replies(), { class: 'w3d-btn w3d-replies-btn', 'aria-expanded': 'false', 'aria-controls': 'w3d-tray' });
+  d.repliesBtn.append(d.repliesCount);
+  d.trayEmpty = el('p', { class: 'w3d-tray-empty', text: 'Nothing yet. After a /broadcast, the answers fly back here; so do direct messages to the Operator and messages that name it.' });
+  d.trayList = el('ol', { class: 'w3d-tray-list', 'aria-label': 'Replies, newest first' });
+  d.trayRead = el('div', { class: 'w3d-tray-read', hidden: true });
+  d.tray = el('section', { id: 'w3d-tray', class: 'w3d-tray', hidden: true, role: 'dialog', 'aria-label': 'Replies to the Operator', 'aria-modal': 'false' },
+    el('div', { class: 'w3d-chat-head' }, el('h2', { class: 'w3d-chat-title', text: 'Replies' }), button('✕', 'Close the replies (Esc)', () => handlers.replies(false))),
+    d.trayEmpty, d.trayList, d.trayRead);
+  d.envelopes = el('div', { class: 'w3d-envelopes', 'aria-hidden': 'true' });
+
+  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);
   root.append(d.root);
   return d;

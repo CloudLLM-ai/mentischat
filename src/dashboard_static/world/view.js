@@ -20,6 +20,7 @@ import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
+import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
 const MAX_LABELS = 40;
@@ -46,6 +47,8 @@ const OP_ARM_UP = 64;
 const LOG_SHOWN = 100;
 /** How long one look takes to fade into another. */
 const FADE_MS = 1500;
+/** How long a reply's envelope takes from whoever answered to the Replies tray. */
+const FLIGHT_MS = 1800;
 
 export function hasWebGL2() {
   try {
@@ -120,6 +123,11 @@ class WorldView {
     this.echoes = [];
     this.lastCrier = -1e9;
     this.broadcastAt = -1e9;   // ms, when the Operator last broadcast
+    // What answered the Operator (replies.js), the envelopes on their way to the tray, and the tray.
+    this.replies = new Replies();
+    this.flights = [];
+    this.trayOpen = false;
+    this.trayReading = null;
     this.followed = null;
     this.dIndex = -1;
     this.scrubAt = null;
@@ -160,6 +168,7 @@ class WorldView {
       scrub: at => this.scrub(at),
       play: () => this.togglePlay(),
       speed: () => this.cycleSpeed(),
+      replies: on => this.toggleTray(on),
     });
     if (!hasWebGL2()) {
       this.status('This browser has no WebGL 2, which the World needs. The Rooms page shows everything.', true);
@@ -253,6 +262,167 @@ class WorldView {
     // A `resync` only marks the model stale: the stream sends a fresh snapshot right after it.
     reduce(this.world, event, performance.now(), replay);
     if (this.world.shape !== this.seenShape) this.shapeDirty = true;
+    if (event.type === 'message') this.noticeReply(event.data || {}, replay);
+  }
+
+  // ── Replies to the Operator ──────────────────────────────────────────────
+
+  /**
+   * A message that answers the Operator (replies.js) goes in the Replies tray; a live one flies
+   * there as an envelope. History filling a hall, and anything while the replay is scrubbed, only
+   * goes in the tray: replayed messages never fly.
+   */
+  noticeReply(d, replay) {
+    const op = this.world.operator;
+    if (!op) return;
+    const at = replay ? (Date.parse(d.ts) || Date.now()) : Date.now();
+    if (!replay && d.room != null && lower(d.from) === lower(op)) this.replies.noteOperatorMessage(d.room, d.body, at);
+    const item = this.replies.offer(d, op, at, replay);
+    if (item && !replay && this.scrubAt === null) this.fly(item);
+    if (item || this.trayOpen) this.drawTray();
+  }
+
+  /** The rooms a broadcast from here reaches: those the Operator sits in that are not secure. */
+  operatorRooms() {
+    const op = lower(this.world.operator);
+    return [...this.world.rooms.values()].filter(r => !r.secure && r.members.some(m => lower(m) === op)).map(r => r.key);
+  }
+
+  /** Send `item`'s envelope from whoever answered towards the Operator and into the tray; with
+   * reduced motion, or MAX_FLIGHTS already in the air, it only counts on the badge. */
+  fly(item) {
+    if (this.reduced || !this.scene || this.flights.length >= MAX_FLIGHTS) { this.landed(); return; }
+    const node = el('div', { class: 'w3d-envelope', text: '✉' });
+    this.dom.envelopes.append(node);
+    this.flights.push({ item, node, start: performance.now(), from: this.flightSource(item) });
+  }
+
+  /** Where an envelope starts: the robot that answered, else its room's building on the island;
+   * null (the stage's top corner) when neither is in view. */
+  flightSource(item) {
+    const robot = this.spritePos(item.from, 1.6);
+    if (robot) return robot;
+    if (this.mode === 'island' && item.room != null) {
+      const i = this.plotIndex.get(lower(item.room));
+      if (i !== undefined) { const p = this.plots[i]; return [p.x, p.height + 1, p.z]; }
+    }
+    return null;
+  }
+
+  /** Move the envelopes in the air; each one that arrives lands in the tray. */
+  moveFlights(now) {
+    if (!this.flights.length) return;
+    const s = this.scene, d = this.dom;
+    const stage = d.stage.getBoundingClientRect(), b = d.repliesBtn.getBoundingClientRect();
+    const tray = { x: b.left - stage.left + b.width / 2, y: b.top - stage.top + b.height / 2 };
+    const head = this.opSprite >= 0 ? s.project(...s.figureTop(this.op.x, 0, this.op.z, true, false)) : null;
+    const op = head ? { x: head.x, y: head.y } : null;
+    this.flights = this.flights.filter(f => {
+      const t = (now - f.start) / FLIGHT_MS;
+      if (t >= 1) { f.node.remove(); this.landed(); return false; }
+      const seen = f.from ? s.project(...f.from) : null;
+      const from = seen ? { x: seen.x, y: seen.y } : { x: s.size.width - 24, y: 24 };
+      const p = flightPoint(t, from, op, tray);
+      f.node.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px) translate(-50%, -50%)`;
+      return true;
+    });
+  }
+
+  /** A reply reached the tray: the badge counts it and the button blinks once. */
+  landed() {
+    this.drawTray();
+    const btn = this.dom.repliesBtn;
+    if (!this.reduced) { btn.classList.remove('w3d-replies-new'); void btn.offsetWidth; btn.classList.add('w3d-replies-new'); }
+    if (this.blips.on) this.blips.play(0, 'plane');
+  }
+
+  /** The badge (replies not seen yet, not counting those still in the air) and, while it is
+   * open, the tray's list. */
+  drawTray() {
+    const d = this.dom;
+    if (!d) return;
+    if (this.trayOpen) this.replies.seen();
+    const n = Math.max(0, this.replies.unseen - this.flights.length);
+    d.repliesCount.hidden = n === 0;
+    d.repliesCount.textContent = n > 99 ? '99+' : String(n);
+    d.repliesBtn.setAttribute('aria-label', `Replies to the Operator${n ? `, ${n} new` : ''} (R)`);
+    if (!this.trayOpen || this.trayReading) return;
+    const items = this.replies.items;
+    const focused = d.trayList.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    d.trayEmpty.hidden = items.length > 0;
+    d.trayList.hidden = false;
+    d.trayList.replaceChildren(...items.map(item => el('li', {},
+      el('button', { type: 'button', class: 'w3d-tray-item', 'data-id': item.id ?? '', title: 'Read the whole message', onclick: () => this.readReply(item) },
+        el('span', { class: 'w3d-tray-who', text: item.from }),
+        el('span', { class: 'w3d-tray-when', text: clock(item.ts ?? item.at) }),
+        el('span', { class: 'w3d-tray-where', text: item.room != null ? `#${item.room}` : 'direct to the Operator' }),
+        el('span', { class: 'w3d-tray-line', text: this.replyLine(item) })))));
+    if (focused != null) [...d.trayList.querySelectorAll('button')].find(x => x.dataset.id === focused)?.focus({ preventScroll: true });
+  }
+
+  replyLine(item) {
+    if (typeof item.body === 'string') return firstLine(item.body);
+    if (item.room != null && this.world.rooms.get(lower(item.room))?.secure) return 'Sealed: end-to-end encrypted.';
+    return 'Text hidden (message previews are off).';
+  }
+
+  /** Open or close the tray (`on`), or toggle it. */
+  toggleTray(on = !this.trayOpen) {
+    const d = this.dom;
+    this.trayOpen = on;
+    this.trayReading = null;
+    d.tray.hidden = !on;
+    d.trayRead.hidden = true;
+    d.repliesBtn.setAttribute('aria-expanded', String(on));
+    this.drawTray();
+    if (on) (d.trayList.querySelector('button') ?? d.tray.querySelector('button'))?.focus({ preventScroll: true });
+    else d.root.focus({ preventScroll: true });
+  }
+
+  /** One reply whole, in the tray: the text fetched from the dashboard, put in as text. */
+  async readReply(item) {
+    const d = this.dom;
+    this.trayReading = item;
+    d.trayList.hidden = true;
+    d.trayEmpty.hidden = true;
+    d.trayRead.hidden = false;
+    const text = el('pre', { class: 'w3d-tray-text', text: item.body ?? '' });
+    const note = el('p', { class: 'w3d-tray-note', text: 'Loading the whole message…' });
+    const back = el('button', { type: 'button', class: 'w3d-btn', text: '◀ Replies', title: 'Back to the list (Esc)', onclick: () => this.trayBack() });
+    const room = item.room != null ? this.world.rooms.get(lower(item.room)) : null;
+    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter #${room.name}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
+    d.trayRead.replaceChildren(
+      el('div', { class: 'w3d-tray-actions' }, back, enter),
+      el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: item.from }),
+        el('span', { class: 'w3d-d-when', text: `${item.room != null ? `#${item.room}` : `to ${item.to ?? 'the Operator'}`} · ${clock(item.ts ?? item.at)}` })),
+      text, note);
+    back.focus({ preventScroll: true });
+    if (item.id == null) { note.textContent = 'This message has no id to fetch it by.'; return; }
+    try {
+      const m = await this.api(`/messages/${encodeURIComponent(item.id)}${item.room != null ? `?room=${encodeURIComponent(item.room)}` : ''}`);
+      if (this.trayReading !== item) return;
+      if (typeof m?.text === 'string') {
+        text.textContent = item.body = m.text;
+        item.partial = false;
+        note.hidden = true;
+      } else {
+        text.hidden = !item.body;
+        note.textContent = m?.encrypted ? 'End-to-end encrypted: only the room\'s members can read it.'
+          : m?.hidden ? 'The text is hidden while message previews are off (Settings).' : 'There is no text to show.';
+      }
+    } catch (e) {
+      if (this.trayReading === item) note.textContent = e.code === 'message_gone' ? 'The daemon no longer holds this message.' : (e.message || String(e));
+    }
+  }
+
+  /** From one reply back to the list. */
+  trayBack() {
+    const id = this.trayReading?.id;
+    this.trayReading = null;
+    this.dom.trayRead.hidden = true;
+    this.drawTray();
+    const btn = [...this.dom.trayList.querySelectorAll('button')].find(x => x.dataset.id === String(id ?? ''));
+    (btn ?? this.dom.tray.querySelector('button'))?.focus({ preventScroll: true });
   }
 
   /** Keep both controls as the CRT and Motion switches are kept; this view hears of it too. */
@@ -815,6 +985,7 @@ class WorldView {
     s.aim(this.orbit, this.mode === 'island' ? this.radius ?? 30 : this.hallHalf ?? 10);
     s.render();
     if (this.mode === 'island') this.placeLabels(); else this.placeBubbles(now);
+    this.moveFlights(now);
     if (now - (this.mapAt ?? 0) > 250) { this.mapAt = now; this.drawMap(); this.tick(); }
     if (this.pointer && now - (this.pickAt ?? 0) > 60) { this.pickAt = now; this.updateHover(); }
     this.measure(dt);
@@ -1225,6 +1396,10 @@ class WorldView {
       if (e.key === 'Escape' && this.card && this.dom.card.contains(t)) { e.preventDefault(); this.cardBack(); }
       return;
     }
+    if (this.trayOpen && this.dom.tray.contains(t)) {
+      if (e.key === 'Escape') { e.preventDefault(); if (this.trayReading) this.trayBack(); else this.toggleTray(false); return; }
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab') return;
+    }
     if (this.card) { this.cardKey(e); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -1244,6 +1419,7 @@ class WorldView {
         e.preventDefault();
         if (this.toastHeld) this.dismissToast();
         else if (!this.dom.help.hidden) this.toggleHelp(false);
+        else if (this.trayOpen) this.toggleTray(false);
         else if (!this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
         else if (dialogOpen) this.closeDialog();
         else if (this.followed) this.setFollow(null);
@@ -1264,6 +1440,10 @@ class WorldView {
         return;
       case 'm':
         this.toggleSound();
+        return;
+      case 'r':
+        e.preventDefault();
+        this.toggleTray();
         return;
       case 'p':
         if (this.mode === 'hall') { e.preventDefault(); this.togglePlay(); }
@@ -1690,8 +1870,11 @@ class WorldView {
     if (!req) { this.toast('There is no room the Operator can post in.', false); return; }
     if (this.sending) return;
     this.sending = true;
+    // Noted before the request, so a reply quicker than the answer still counts.
+    const broadcast = cmd.kind === 'broadcast' ? this.replies.noteBroadcast(this.operatorRooms(), Date.now()) : null;
     try {
       const done = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
+      if (broadcast && Array.isArray(done?.broadcast?.sent)) broadcast.rooms = done.broadcast.sent.map(lower);
       this.dom.sayInput.value = '';
       this.closeSay();
       if (cmd.kind === 'send') {
@@ -1707,6 +1890,7 @@ class WorldView {
         this.toast(`${cmd.op}${cmd.agent ? ' ' + cmd.agent : ''}: done.`);
       }
     } catch (e) {
+      if (broadcast) broadcast.rooms = [];
       this.toast(e.message || String(e), false);
     } finally {
       this.sending = false;

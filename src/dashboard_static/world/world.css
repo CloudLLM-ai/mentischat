@@ -242,3 +242,46 @@ html[data-motion="off"] .w3d-toast { transition: none; }
   .w3d-card-menu { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
   .w3d-card-item { font-size: 10px; padding: 6px 6px; }
 }
+
+/* Replies to the Operator: the button and its count at the stage's top left, the tray under it,
+   and the envelopes flying there (view.js, replies.js). */
+.w3d-replies-btn { position: absolute; left: 10px; top: 10px; z-index: 4; display: inline-flex; align-items: center; gap: 6px; }
+.w3d-replies-count {
+  min-width: 18px; padding: 1px 5px; border-radius: 9px; background: var(--w-coral); color: #2a0010;
+  font-family: var(--w-px-sm); font-size: 11px; text-align: center;
+}
+.w3d-replies-count[hidden] { display: none; }
+.w3d-replies-new { animation: w3d-replies-new 0.6s steps(4); }
+@keyframes w3d-replies-new { 50% { background: var(--w-gold); color: #2a1a00; } }
+.w3d-tray {
+  position: absolute; left: 10px; top: 52px; z-index: 6; width: min(340px, calc(100% - 20px)); max-height: calc(100% - 64px);
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; overflow: hidden; background: var(--w-window);
+  box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px;
+}
+.w3d-tray[hidden], .w3d-tray-list[hidden], .w3d-tray-read[hidden], .w3d-tray-empty[hidden], .w3d-tray-note[hidden], .w3d-tray-text[hidden] { display: none; }
+.w3d-tray-empty { margin: 0; font-size: 13px; color: var(--w-text-2); }
+.w3d-tray-list { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.w3d-tray-item {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; width: 100%; padding: 6px 8px; text-align: left; cursor: pointer;
+  color: var(--w-text); background: #142058; border: 0; border-radius: 3px; box-shadow: var(--w-rim); font: inherit;
+}
+.w3d-tray-item:hover { background: #1c2d78; }
+.w3d-tray-item:focus-visible { outline: 2px solid var(--w-gold); outline-offset: 1px; }
+.w3d-tray-who { font-family: var(--w-px-sm); font-size: 12px; color: var(--w-gold); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w3d-tray-when { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
+.w3d-tray-where { grid-column: 1 / -1; font-family: var(--w-px-sm); font-size: 10px; color: #c8a8ff; }
+.w3d-tray-line { grid-column: 1 / -1; font-size: 13px; color: var(--w-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w3d-tray-read { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.w3d-tray-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.w3d-tray-text {
+  flex: 1; min-height: 3em; overflow: auto; margin: 0; padding: 8px 10px; background: #060a20; border-radius: 2px; box-shadow: inset 0 0 0 2px #3a54b4;
+  font-family: var(--w-font); font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--w-text);
+}
+.w3d-tray-note { margin: 0; font-size: 12px; color: var(--w-text-2); }
+.w3d-envelopes { position: absolute; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
+.w3d-envelope {
+  position: absolute; left: 0; top: 0; padding: 2px 5px; font-size: 18px; line-height: 1; color: #6a4a00; background: #ffe9a0;
+  border-radius: 2px; box-shadow: 0 0 0 2px #040818, 3px 3px 0 1px rgba(4, 8, 24, 0.6);
+}
+html[data-motion="off"] .w3d-replies-new { animation: none; }
+@media (prefers-reduced-motion: reduce) { .w3d-replies-new { animation: none; } }

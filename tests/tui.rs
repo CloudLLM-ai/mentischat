@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mentischat::bus::{
-    AgentOverview, Ban, Bus, OperatorMember, OperatorRoom, OperatorRoomMessage, Overview, Presence,
-    Role, SignedRequest, TrafficLog,
+    AgentOverview, Ban, Bus, OperatorMember, OperatorRoom, OperatorRoomMessage, OperatorSelf,
+    Overview, Presence, Role, SignedRequest, TrafficLog,
 };
 use mentischat::config::{EnvKey, RuntimeConfig};
 use mentischat::dashboard::operator::Operator;
@@ -4119,4 +4119,88 @@ fn agent_table_columns_are_evenly_spaced() {
     let expected =
         "NAME         QUEUED   READ   STATUS   MODEL           PROVIDER   HARNESS       DESCRIPTION";
     assert!(header.contains(expected), "{header}");
+}
+
+fn with_you(name: &str, direct: i64, agents: Vec<AgentOverview>) -> Overview {
+    Overview {
+        you: Some(OperatorSelf {
+            name: name.into(),
+            direct,
+        }),
+        ..overview(7, agents)
+    }
+}
+
+/// The operator has a YOU tile after DASHBOARD, with its direct mail when there
+/// is some, and a click on it opens Mail.
+#[test]
+fn the_you_tile_shows_direct_mail_and_opens_it() {
+    let mut dash = dashboard();
+    dash.update(vec![], overview(7, vec![agent("Vega", 1, 0)]));
+    assert!(!rendered(&mut dash, 160, 30).contains(" YOU "));
+
+    dash.update(vec![], with_you("Boss", 0, vec![agent("Vega", 1, 0)]));
+    let screen = rendered(&mut dash, 160, 30);
+    assert!(
+        screen.contains("♛ Boss") && !screen.contains("direct"),
+        "{screen}"
+    );
+
+    dash.update(vec![], with_you("Boss", 3, vec![agent("Vega", 1, 0)]));
+    let buf = painted(&mut dash, 160, 30);
+    let screen = rendered(&mut dash, 160, 30);
+    assert!(screen.contains("♛ Boss · 3 direct"), "{screen}");
+    let (title, row) = find(&buf, " YOU ");
+    assert!(find(&buf, " DASHBOARD ").0 < title && title < find(&buf, " MESSAGES SENT ").0);
+
+    assert!(!screen.contains("Operator mail"), "{screen}");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), title + 1, row + 1);
+    let screen = rendered(&mut dash, 160, 30);
+    assert!(screen.contains("Operator mail"), "{screen}");
+}
+
+/// A narrow row keeps the crown and the number, and the other tiles stay.
+#[test]
+fn a_narrow_row_keeps_the_crown_and_the_number() {
+    let mut dash = dashboard();
+    dash.update(vec![], with_you("Boss", 22, vec![]));
+    let screen = rendered(&mut dash, 80, 24);
+    assert!(
+        screen.contains(" YOU ") && screen.contains("♛ 22"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Boss"), "{screen}");
+    for title in [" DASHBOARD ", " AGENTS ", " UPTIME"] {
+        assert!(screen.contains(title), "{title}: {screen}");
+    }
+}
+
+/// In a room the operator is listed first as "You", is not counted, shows no
+/// unread number, and is not the row the actions start on.
+#[test]
+fn a_room_lists_the_operator_first_as_you_and_does_not_count_it() {
+    let member = |agent: &str, role, unread| OperatorMember {
+        agent: agent.into(),
+        role: Some(role),
+        fingerprint: None,
+        unread,
+    };
+    let mut rooms = sample_rooms();
+    rooms[0].members = vec![
+        member("Alpha", Role::Participant, 4),
+        member("Boss", Role::Operator, 19),
+    ];
+    let mut dash = dashboard();
+    dash.update(vec![], with_you("Boss", 0, vec![agent("Alpha", 1, 0)]));
+    dash.update_rooms(rooms, None);
+    dash.set_main_tab(MainTab::Rooms);
+    let screen = rendered(&mut dash, 160, 40);
+    assert!(screen.contains("Participants (1)"), "{screen}");
+    let you = screen.find("♛ You (Boss)").expect(&screen);
+    assert!(you < screen.find("Alpha (4)").expect(&screen), "{screen}");
+    assert!(
+        screen.contains("Members: You (Boss), Alpha") && !screen.contains("19"),
+        "{screen}"
+    );
+    assert_eq!(dash.selected_participant(), Some("Alpha"));
 }

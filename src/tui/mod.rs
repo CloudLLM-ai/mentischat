@@ -26,6 +26,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::avatar::OPERATOR_GLYPH;
 use crate::bus::{
     AgentOverview, OperatorRoom, OperatorRoomMessage, Overview, Presence, Role, StatsReport,
     StatsWindow, WakeEvidence,
@@ -97,9 +98,9 @@ impl Info {
 }
 
 /// Header tile widths: each tile gets what its title and value need, and the
-/// spare columns are shared equally. A row too narrow for that is split by
-/// `weights`.
-fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Constraint> {
+/// spare columns are shared equally. `None` when the row is too narrow for
+/// that.
+fn fitted_widths(tiles: &[(&str, String)], total: u16) -> Option<Vec<Constraint>> {
     // Two borders, and one blank column each side where the row has room.
     for padding in [4, 2] {
         let needs: Vec<usize> = tiles
@@ -113,18 +114,29 @@ fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Con
         let used: usize = needs.iter().sum();
         if let Some(spare) = usize::from(total).checked_sub(used) {
             let (share, extra) = (spare / needs.len(), spare % needs.len());
-            return needs
-                .iter()
-                .enumerate()
-                .map(|(i, need)| {
-                    let width = need + share + usize::from(i < extra);
-                    Constraint::Length(width as u16)
-                })
-                .collect();
+            return Some(
+                needs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, need)| {
+                        let width = need + share + usize::from(i < extra);
+                        Constraint::Length(width as u16)
+                    })
+                    .collect(),
+            );
         }
     }
-    weights.iter().copied().map(Constraint::Fill).collect()
+    None
 }
+
+/// [`fitted_widths`], or a split by `weights` in a row too narrow for it.
+fn tile_widths(tiles: &[(&str, String)], weights: &[u16], total: u16) -> Vec<Constraint> {
+    fitted_widths(tiles, total)
+        .unwrap_or_else(|| weights.iter().copied().map(Constraint::Fill).collect())
+}
+
+/// The YOU tile's place in the row, after DASHBOARD.
+const YOU_TILE: usize = 1;
 
 /// The STATUS word: `shared` outranks everything; otherwise the strongest wake
 /// evidence observed (a `/notify` watcher, a parked pull or only a stream),
@@ -306,6 +318,8 @@ struct ParticipantRow {
     agent: String,
     kind: ParticipantKind,
     unread: usize,
+    /// Whether this is the operator's own row.
+    you: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +501,7 @@ pub struct Dashboard {
     room_handler: Option<RoomActionHandler>,
     /// Last rendered clickable rectangle of the `DASHBOARD` tile.
     dashboard_url_rect: Rect,
+    you_rect: Rect,
     /// Last rendered Environment table rectangle and top-row offset.
     env_table_area: Rect,
     env_table_offset: usize,
@@ -709,6 +724,7 @@ impl Dashboard {
             agent_status: None,
             room_handler: None,
             dashboard_url_rect: Rect::default(),
+            you_rect: Rect::default(),
             env_table_area: Rect::default(),
             env_table_offset: 0,
             log_popup: None,
@@ -1033,8 +1049,39 @@ impl Dashboard {
             tiles.push(("HTTP GATEWAY", summary));
             weights.push(9);
         }
-        let areas = Layout::horizontal(tile_widths(&tiles, &weights, area.width)).split(area);
+        let you = self.overview.you.as_ref();
+        let widths = match you {
+            None => tile_widths(&tiles, &weights, area.width),
+            Some(you) => {
+                let mut value = format!("{OPERATOR_GLYPH} {}", plain(&you.name));
+                if you.direct > 0 {
+                    value.push_str(&format!(" · {} direct", you.direct));
+                }
+                tiles.insert(YOU_TILE, ("YOU", value));
+                fitted_widths(&tiles, area.width).unwrap_or_else(|| {
+                    // A narrow row: the crown and the number, in a fixed
+                    // width, and the other tiles share the rest.
+                    let (label, _) = tiles.remove(YOU_TILE);
+                    let short = match you.direct {
+                        0 => OPERATOR_GLYPH.to_string(),
+                        n => format!("{OPERATOR_GLYPH} {n}"),
+                    };
+                    let width = Line::raw(short.as_str()).width().max(label.len() + 2) as u16 + 2;
+                    let mut widths =
+                        tile_widths(&tiles, &weights, area.width.saturating_sub(width));
+                    widths.insert(YOU_TILE, Constraint::Length(width));
+                    tiles.insert(YOU_TILE, (label, short));
+                    widths
+                })
+            }
+        };
+        let areas = Layout::horizontal(widths).split(area);
         self.dashboard_url_rect = areas[0];
+        self.you_rect = if you.is_some() {
+            areas[YOU_TILE]
+        } else {
+            Rect::default()
+        };
         let dashboard_style = if self.is_copy_selected(&CopyTarget::DashboardUrl) {
             Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
@@ -1045,6 +1092,13 @@ impl Dashboard {
                 Line::from(vec![
                     Span::styled("● ", bold(Color::Green)),
                     Span::styled(value, dashboard_style),
+                ])
+            } else if label == "YOU" {
+                let mut rest = value;
+                let crown = rest.remove(0);
+                Line::from(vec![
+                    Span::styled(crown.to_string(), bold(Color::Yellow)),
+                    Span::styled(rest, Style::new().add_modifier(Modifier::BOLD)),
                 ])
             } else {
                 Line::from(Span::styled(
@@ -1553,7 +1607,7 @@ impl Dashboard {
                     };
                     let suffix = format!(
                         " ({}){}{}",
-                        r.members.len(),
+                        agent_members(r, self.you_name()),
                         if r.encrypted { " e2e" } else { "" },
                         if r.paused { " ⏸" } else { "" }
                     );
@@ -1729,7 +1783,11 @@ impl Dashboard {
         if room.members.is_empty() {
             access_spans.push(Span::styled("none", secondary()));
         } else {
-            for (idx, m) in room.members.iter().enumerate() {
+            let you = self.you_name();
+            let is_you = |name: &str| you.is_some_and(|y| y.eq_ignore_ascii_case(name));
+            let (mine, others): (Vec<_>, Vec<_>) =
+                room.members.iter().partition(|m| is_you(&m.agent));
+            for (idx, m) in mine.into_iter().chain(others).enumerate() {
                 if idx > 0 {
                     access_spans.push(Span::styled(", ", secondary()));
                 }
@@ -1739,6 +1797,7 @@ impl Dashboard {
                     Style::new().fg(Color::White)
                 };
                 let label = match m.role {
+                    _ if is_you(&m.agent) => format!("You ({})", plain(&m.agent)),
                     Some(Role::Operator) => format!("{} (operator)", plain(&m.agent)),
                     Some(Role::Admin) => format!("{}*", plain(&m.agent)),
                     _ => plain(&m.agent),
@@ -1954,8 +2013,9 @@ impl Dashboard {
     fn draw_room_participants(&mut self, f: &mut Frame, area: Rect, room: Option<&OperatorRoom>) {
         let focused =
             self.focus == Focus::Logs && self.rooms_subfocus == RoomsSubFocus::Participants;
-        let rows = room.map(room_participant_rows).unwrap_or_default();
-        let member_count = room.map_or(0, |r| r.members.len());
+        let you = self.you_name();
+        let rows = room.map_or_else(Vec::new, |r| room_participant_rows(r, you));
+        let member_count = room.map_or(0, |r| agent_members(r, you));
         let border_style = if focused {
             bold(Color::Yellow)
         } else {
@@ -2079,7 +2139,10 @@ impl Dashboard {
                         " ban".to_string(),
                     ),
                 };
-                let status = if matches!(p.kind, ParticipantKind::Admin | ParticipantKind::Member) {
+                // The operator's own row has no listening state to show.
+                let status = if !p.you
+                    && matches!(p.kind, ParticipantKind::Admin | ParticipantKind::Member)
+                {
                     self.overview
                         .agents
                         .iter()
@@ -2091,14 +2154,18 @@ impl Dashboard {
                 } else {
                     Span::raw("")
                 };
+                let (badge, label) = if p.you {
+                    (
+                        Span::styled(format!("{OPERATOR_GLYPH} "), bold(Color::Yellow)),
+                        format!("You ({})", plain(&p.agent)),
+                    )
+                } else {
+                    (badge, plain(&p.agent))
+                };
                 let line = Rect::new(list_area.x, list_area.y + row as u16, list_area.width, 1);
                 let suffix = Span::styled(suffix, secondary());
                 let status_width = if status.width() == 0 { 0 } else { 7 };
-                let name = Line::from(vec![
-                    marker,
-                    badge,
-                    Span::styled(plain(&p.agent), name_style),
-                ]);
+                let name = Line::from(vec![marker, badge, Span::styled(label, name_style)]);
                 let [label, count, _, state] = Layout::horizontal([
                     Constraint::Length(
                         (name.width() as u16).min(
@@ -2188,6 +2255,11 @@ impl Dashboard {
             }
         }
         f.render_widget(Paragraph::new(Line::from(spans)), bar_area);
+    }
+
+    /// The operator's name, when the daemon has an operator.
+    fn you_name(&self) -> Option<&str> {
+        self.overview.you.as_ref().map(|y| y.name.as_str())
     }
 
     fn selected_room_index(&self) -> Option<usize> {
@@ -2736,7 +2808,7 @@ impl Dashboard {
     fn selected_participant_rows(&self) -> Vec<ParticipantRow> {
         self.selected_room_index()
             .and_then(|i| self.rooms.get(i))
-            .map(room_participant_rows)
+            .map(|r| room_participant_rows(r, self.you_name()))
             .unwrap_or_default()
     }
 
@@ -2757,7 +2829,12 @@ impl Dashboard {
             .as_deref()
             .is_some_and(|sel| rows.iter().any(|r| r.agent.eq_ignore_ascii_case(sel)));
         if !still_exists {
-            self.selected_participant = rows.first().map(|r| r.agent.clone());
+            // An agent rather than the operator: the actions are about agents.
+            self.selected_participant = rows
+                .iter()
+                .find(|r| !r.you)
+                .or_else(|| rows.first())
+                .map(|r| r.agent.clone());
             self.room_participants_offset = 0;
         }
     }
@@ -3656,6 +3733,8 @@ impl Dashboard {
                 if rect_contains(self.dashboard_url_rect, column, row) {
                     let url = self.info.dashboard_url();
                     self.copy_value(CopyTarget::DashboardUrl, "Dashboard URL", url);
+                } else if rect_contains(self.you_rect, column, row) {
+                    self.open_mail(None);
                 } else if rect_contains(self.tab_logs_rect, column, row) {
                     self.main_tab = MainTab::Logs;
                     self.focus = Focus::Logs;
@@ -4129,7 +4208,17 @@ fn is_admin_role(role: Option<Role>) -> bool {
     matches!(role, Some(Role::Admin | Role::Operator))
 }
 
-fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
+/// How many of `room`'s members are agents: all but the operator, `you`.
+fn agent_members(room: &OperatorRoom, you: Option<&str>) -> usize {
+    room.members
+        .iter()
+        .filter(|m| !you.is_some_and(|y| y.eq_ignore_ascii_case(&m.agent)))
+        .count()
+}
+
+/// The participant list's rows: the operator first, when it is a member, then
+/// the other members, the invited and the banned.
+fn room_participant_rows(room: &OperatorRoom, you: Option<&str>) -> Vec<ParticipantRow> {
     let mut rows = Vec::with_capacity(room.members.len() + room.invited.len() + room.banned.len());
     for m in &room.members {
         let kind = if is_admin_role(m.role) {
@@ -4137,18 +4226,23 @@ fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
         } else {
             ParticipantKind::Member
         };
+        let you = you.is_some_and(|y| y.eq_ignore_ascii_case(&m.agent));
         rows.push(ParticipantRow {
             agent: m.agent.clone(),
             kind,
-            unread: m.unread,
+            // Room messages are not the operator's unread count.
+            unread: if you { 0 } else { m.unread },
+            you,
         });
     }
+    rows.sort_by_key(|r| !r.you);
     for inv in &room.invited {
         if !rows.iter().any(|r| r.agent.eq_ignore_ascii_case(inv)) {
             rows.push(ParticipantRow {
                 agent: inv.clone(),
                 kind: ParticipantKind::Invited,
                 unread: 0,
+                you: false,
             });
         }
     }
@@ -4161,6 +4255,7 @@ fn room_participant_rows(room: &OperatorRoom) -> Vec<ParticipantRow> {
                 agent: ban.agent.clone(),
                 kind: ParticipantKind::Banned,
                 unread: 0,
+                you: false,
             });
         }
     }

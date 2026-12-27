@@ -15,12 +15,12 @@
 //!
 //! | event | `data` |
 //! |---|---|
-//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute}], agents:[<agent record>], operator}` |
+//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot}], agents:[<agent record>], operator}` |
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
 //! | `presence` | `{agent, listening, watchers}` |
 //! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, change:"deregistered"}` |
-//! | `room` | `{room, change:"created", private, secure, paused, members, admins}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
+//! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
 //! | `resync` | `{}` |
 //!
 //! * **`<agent record>`** is one object shape everywhere an agent is
@@ -39,6 +39,9 @@
 //!   `body`, nor a `verified`: it is `{kind, room, from, id, ts}` only. `id`
 //!   is the message id, `ts` is RFC 3339 UTC. Direct messages show `from`
 //!   and `to`, and a `body` under the same rule as a room message.
+//! * **`lot`** is the room's place in the World: the lowest number no other
+//!   room held when it was first seen, kept until the room is deleted. The
+//!   daemon keeps the lots in memory and gives them afresh after a restart.
 //! * **`join`/`leave`/`presence`/`agent`/`room`** changes are found by
 //!   comparing the roster and rooms four times a second while at least one
 //!   stream is open, so they arrive within about 250 ms and are always
@@ -303,13 +306,14 @@ impl Hub {
     }
 
     fn on_lag(&self) -> bool {
-        let Ok(view) = self.ctx.bus.live_view() else {
+        let Ok((view, lots)) = self.ctx.live_with_lots() else {
             return false;
         };
         let operator = self.operator();
         let snapshot = {
             let mut state = self.state.lock();
-            let snapshot = snapshot_json(&view, &state.rate, operator.as_deref(), now_secs());
+            let snapshot =
+                snapshot_json(&view, &lots, &state.rate, operator.as_deref(), now_secs());
             rebase(&mut state, view);
             snapshot
         };
@@ -337,7 +341,7 @@ impl Hub {
     /// `false` once the daemon is shutting down.
     fn on_tick(&self) -> bool {
         let operator = self.operator();
-        let Ok(view) = self.ctx.bus.live_view() else {
+        let Ok((view, lots)) = self.ctx.live_with_lots() else {
             return false;
         };
         let events = {
@@ -346,7 +350,7 @@ impl Hub {
             let events = state
                 .prev
                 .as_ref()
-                .map(|old| diff(old, &view, operator.as_deref()))
+                .map(|old| diff(old, &view, &lots, operator.as_deref()))
                 .unwrap_or_default();
             rebase(&mut state, view);
             events
@@ -369,12 +373,12 @@ impl Hub {
     /// A fresh snapshot with its id, or `None` once the daemon is closing.
     fn snapshot(&self) -> Option<(u64, Value)> {
         let id = self.next_id();
-        let view = self.ctx.bus.live_view().ok()?;
+        let (view, lots) = self.ctx.live_with_lots().ok()?;
         let operator = self.operator();
         let state = self.state.lock();
         Some((
             id,
-            snapshot_json(&view, &state.rate, operator.as_deref(), now_secs()),
+            snapshot_json(&view, &lots, &state.rate, operator.as_deref(), now_secs()),
         ))
     }
 }
@@ -445,13 +449,21 @@ fn agent_changed(was: &LiveAgent, now: &LiveAgent) -> bool {
         || was.shared != now.shared
 }
 
-fn snapshot_json(view: &LiveView, rate: &Rate, operator: Option<&str>, sec: u64) -> Value {
+/// `lots` are those of `view.rooms`, in order.
+fn snapshot_json(
+    view: &LiveView,
+    lots: &[u32],
+    rate: &Rate,
+    operator: Option<&str>,
+    sec: u64,
+) -> Value {
     let rooms: Vec<Value> = view
         .rooms
         .iter()
-        .map(|r| {
+        .zip(lots)
+        .map(|(r, lot)| {
             json!({
-                "room": r.name, "members": r.members, "admins": r.admins,
+                "room": r.name, "members": r.members, "admins": r.admins, "lot": lot,
                 "private": r.private, "secure": r.secure, "paused": r.paused,
                 "setAside": false, "lastId": r.last_id,
                 "perMinute": rate.per_minute(&r.name, sec),
@@ -485,7 +497,12 @@ fn member_delta<'a, T: Eq + std::hash::Hash>(
 /// What changed between two looks at the roster, in the order the events are
 /// sent: registrations, new rooms, joins, leaves, member lists, presence and
 /// agent updates, pauses, then deleted rooms and deregistrations.
-fn diff(old: &LiveView, new: &LiveView, operator: Option<&str>) -> Vec<(&'static str, Value)> {
+fn diff(
+    old: &LiveView,
+    new: &LiveView,
+    lots: &[u32],
+    operator: Option<&str>,
+) -> Vec<(&'static str, Value)> {
     let mut out = Vec::new();
     let old_agents: HashMap<&str, _> = old.agents.iter().map(|a| (a.name.as_str(), a)).collect();
     let new_agents: HashMap<&str, _> = new.agents.iter().map(|a| (a.name.as_str(), a)).collect();
@@ -496,14 +513,14 @@ fn diff(old: &LiveView, new: &LiveView, operator: Option<&str>) -> Vec<(&'static
     }
     let old_rooms: HashMap<&str, _> = old.rooms.iter().map(|r| (r.name.as_str(), r)).collect();
     let new_rooms: HashMap<&str, _> = new.rooms.iter().map(|r| (r.name.as_str(), r)).collect();
-    for r in &new.rooms {
+    for (i, r) in new.rooms.iter().enumerate() {
         let Some(was) = old_rooms.get(r.name.as_str()) else {
             out.push((
                 "room",
                 json!({
                     "room": r.name, "change": "created", "private": r.private,
                     "secure": r.secure, "paused": r.paused,
-                    "members": r.members, "admins": r.admins,
+                    "members": r.members, "admins": r.admins, "lot": lots.get(i),
                 }),
             ));
             continue;
@@ -707,6 +724,7 @@ mod tests {
             secure: false,
             paused,
             last_id: 0,
+            founded: None,
         }
     }
 
@@ -728,7 +746,7 @@ mod tests {
             rooms: vec![room("r", &["A", "B"], true), room("fresh", &["A"], false)],
             set_aside: vec![],
         };
-        let events = diff(&old, &new, None);
+        let events = diff(&old, &new, &[], None);
         assert_eq!(
             names(&events),
             ["agent", "join", "leave", "room", "room", "room", "presence", "room", "agent"]
@@ -753,7 +771,7 @@ mod tests {
             agents: vec![fresh],
             ..Default::default()
         };
-        let events = diff(&LiveView::default(), &new, Some("b"));
+        let events = diff(&LiveView::default(), &new, &[], Some("b"));
         assert_eq!(
             events[0].1,
             json!({
@@ -787,7 +805,7 @@ mod tests {
                 agents: vec![changed],
                 ..Default::default()
             };
-            let events = diff(&base, &new, None);
+            let events = diff(&base, &new, &[], None);
             assert_eq!(names(&events), ["agent"]);
             assert_eq!(events[0].1["change"], "updated");
             assert_eq!(events[0].1["listening"], false);
@@ -796,7 +814,7 @@ mod tests {
             agents: vec![agent("A", true)],
             ..Default::default()
         };
-        assert_eq!(names(&diff(&base, &listening, None)), ["presence"]);
+        assert_eq!(names(&diff(&base, &listening, &[], None)), ["presence"]);
     }
 
     /// Identical views produce no events.
@@ -807,7 +825,7 @@ mod tests {
             rooms: vec![room("r", &["A"], false)],
             set_aside: vec![],
         };
-        assert!(diff(&view, &view, None).is_empty());
+        assert!(diff(&view, &view, &[], None).is_empty());
     }
 
     /// A room that left the live set but is on the set-aside list was
@@ -822,7 +840,7 @@ mod tests {
             set_aside: vec!["r".into()],
             ..Default::default()
         };
-        assert_eq!(diff(&old, &new, None)[0].1["change"], "setAside");
+        assert_eq!(diff(&old, &new, &[], None)[0].1["change"], "setAside");
     }
 
     /// The rate counts the last 60 seconds and forgets older buckets.
@@ -910,6 +928,7 @@ mod tests {
                 secure: false,
                 paused: false,
                 last_id: 0,
+                founded: None,
             }],
             ..Default::default()
         };
@@ -922,10 +941,11 @@ mod tests {
                 secure: false,
                 paused: false,
                 last_id: 0,
+                founded: None,
             }],
             ..Default::default()
         };
-        let events = diff(&old_view, &new_view, None);
+        let events = diff(&old_view, &new_view, &[], None);
         assert_eq!(
             names(&events),
             vec!["join", "join", "leave", "leave", "room"]

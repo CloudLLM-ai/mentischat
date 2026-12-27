@@ -286,6 +286,74 @@ async fn test_events_snapshot_then_changes_in_order() {
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
 }
 
+/// Each room's lot is in the snapshot and the `created` event and is the same
+/// for two readers: rooms take lots as they were founded, a deleted room
+/// frees its own and the next one takes it.
+#[tokio::test]
+async fn test_rooms_keep_their_lots_in_the_world() {
+    let (_d, bus, app) = app(true);
+    let vega = Keypair::from_seed([1; 32]);
+    keyed(&bus, "Vega", &vega).await;
+    let create = || SignedOp::Create {
+        description: "x".into(),
+        public: true,
+    };
+    // Founded in an order that is not the order of the names.
+    for (room, counter) in [("zulu", 10), ("alpha", 20), ("mike", 30)] {
+        bus.signed_op(signed_op(&vega, "Vega", room, counter, create()))
+            .await
+            .unwrap();
+    }
+    let cookie = login(&app).await;
+    let (mut one, mut two) = tokio::join!(Stream::open(&app, &cookie), Stream::open(&app, &cookie));
+    let lots = |snapshot: &Sse| -> Vec<(String, u64)> {
+        snapshot.data["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["room"].as_str().unwrap().to_string(),
+                    r["lot"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let expected = [("alpha", 1), ("mike", 2), ("zulu", 0)].map(|(n, l)| (n.to_string(), l));
+    let (a, b) = tokio::join!(one.next(), two.next());
+    assert_eq!(lots(&a.unwrap()), expected);
+    assert_eq!(lots(&b.unwrap()), expected);
+
+    bus.signed_op(signed_op(&vega, "Vega", "alpha", 40, SignedOp::Leave))
+        .await
+        .unwrap();
+    let gone = one.until("room").await.pop().unwrap();
+    assert_eq!(gone.data["change"], "deleted");
+    bus.signed_op(signed_op(&vega, "Vega", "bravo", 50, create()))
+        .await
+        .unwrap();
+    let made = one.until("room").await.pop().unwrap();
+    assert_eq!(made.data["change"], "created");
+    assert_eq!(made.data["lot"], 1);
+    two.until("room").await;
+    assert_eq!(two.until("room").await.pop().unwrap().data["lot"], 1);
+
+    let resp = app
+        .clone()
+        .oneshot(get("/dashboard/api/overview", Some(&cookie)))
+        .await
+        .unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let overview: Value = serde_json::from_slice(&body).unwrap();
+    let polled: Vec<(&str, u64)> = overview["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["room"].as_str().unwrap(), r["lot"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(polled, [("bravo", 1), ("mike", 2), ("zulu", 0)]);
+}
+
 /// An end-to-end encrypted message shows that it happened and nothing of it.
 #[tokio::test]
 async fn test_encrypted_message_has_no_body() {

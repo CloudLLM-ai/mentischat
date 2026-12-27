@@ -183,6 +183,10 @@ pub struct LiveRoom {
     pub paused: bool,
     /// The id of the newest message in the room, 0 when it has none.
     pub last_id: u64,
+    /// The signed counter of the room's founding operation, microseconds on
+    /// the founder's clock for this crate's clients; `None` in a room from
+    /// before rooms were signed.
+    pub founded: Option<u64>,
 }
 
 /// The roster and the rooms at one moment, for the event stream.
@@ -270,7 +274,7 @@ impl Bus {
             .entries()
             .into_iter()
             .filter_map(|(_, room)| {
-                let (mut seated, secure, paused, last_id) = {
+                let (mut seated, secure, paused, last_id, founded) = {
                     let st = room.inner.lock();
                     if st.retired {
                         return None;
@@ -294,7 +298,8 @@ impl Bus {
                         .rev()
                         .find(|m| !m.is_dead())
                         .map_or(0, |m| m.id);
-                    (seated, secure, paused, last_id)
+                    let founded = signed.and_then(|s| s.founded_at());
+                    (seated, secure, paused, last_id, founded)
                 };
                 seated.sort_unstable_by(|(a, _), (b, _)| {
                     Key::fold(a).as_str().cmp(Key::fold(b).as_str())
@@ -316,6 +321,7 @@ impl Bus {
                     secure,
                     paused,
                     last_id,
+                    founded,
                 })
             })
             .collect();

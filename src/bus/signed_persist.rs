@@ -377,6 +377,14 @@ impl SignedState {
         }
     }
 
+    /// The counter the room was founded with, from its first record.
+    pub(super) fn founded_at(&self) -> Option<u64> {
+        self.journal
+            .first()
+            .filter(|r| r.kind == "create")
+            .map(|r| r.counter)
+    }
+
     /// Drop the journaled Welcomes for `target` (folded): they are superseded or
     /// consumed, and the state they would rebuild is gone.
     pub(super) fn forget_welcomes(&mut self, target: &str) {

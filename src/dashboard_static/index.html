@@ -145,6 +145,8 @@ const state = {
   filter: '',
   kind: 'all',
   previews: false,
+  // The Activity message open in its panel: `{ seq, event, message, error, loading }`.
+  openMsg: null,
   mailTo: '',
   chat: { room: null, messages: [], error: null },
   mail: { messages: [], error: null },
@@ -989,11 +991,48 @@ function eventRow(e, fresh) {
       : e.encrypted ? '<span class="preview muted">ciphertext</span>'
       : state.previews ? '' : '<span class="preview muted">text hidden</span>')
     : '';
-  return `<li class="${fresh ? 'fresh' : ''}">
+  // The row is a button: a click, Enter or Space opens the whole message below the toolbar.
+  const open = !!state.openMsg && state.openMsg.seq === e.seq;
+  return `<li class="${fresh ? 'fresh' : ''}${open ? ' open' : ''}"><button type="button" class="feed-row" data-act="openmsg" data-seq="${esc(e.seq)}" aria-expanded="${open}" aria-controls="msg-detail" title="Read the whole message">
     <span class="time">${clock(e.at)}</span>
     <span class="kind-${e.kind}">${e.kind === 'sent' ? '→' : '✓'}</span>
     <span>${what} ${badges}${preview}</span>
-    <span class="meta">#${e.id} · ${bytes(e.bytes)}</span></li>`;
+    <span class="meta">#${esc(e.id)} · ${bytes(e.bytes)}</span></button></li>`;
+}
+
+// What the open message shows: `head` (HTML, every value escaped), `text` (the body to put in
+// with textContent, or null) and `note` (why there is no text).
+// `open` is `{ event, message, error, loading }`: the feed's event, then the fetched message.
+function messageView(open, operator) {
+  const e = open.event || {};
+  const m = open.message || {};
+  const from = m.from ?? e.from, room = m.room ?? e.room, to = m.to ?? e.to;
+  const at = m.createdAt ?? e.at, id = m.id ?? e.id;
+  const encrypted = m.encrypted ?? e.encrypted;
+  const when = (() => { const d = new Date(at); return isNaN(d) ? '' : d.toLocaleString(); })();
+  const seal = !open.message ? (e.signed ? 'signed' : 'unsigned')
+    : m.signed ? (m.verified ? 'signed, verified' : 'signed, not verified') : 'unsigned';
+  const sealBadge = seal === 'signed, verified' ? 'badge-green' : seal === 'signed' ? 'badge-gray' : 'badge-red';
+  const head = `<div class="msg-detail-head">
+      <strong>${esc(from)}</strong> → ${room ? `<span class="room">#${esc(room)}</span>` : esc(to || '')}
+      ${e.kind === 'read' ? `<span class="muted">(read by ${esc(e.reader)})</span>` : ''}
+      <span class="grow"></span>
+      <button class="btn btn-sm" type="button" data-act="closemsg" title="Close (Esc)">Close</button>
+    </div>
+    <dl class="msg-detail-meta">
+      <dt>Time</dt><dd>${esc(when)}</dd>
+      <dt>Message</dt><dd class="mono">#${esc(id)}</dd>
+      <dt>Signature</dt><dd><span class="badge ${sealBadge}">${esc(seal)}</span></dd>
+      ${encrypted ? '<dt>Encryption</dt><dd><span class="badge badge-green">end-to-end encrypted</span></dd>' : ''}
+    </dl>`;
+  let text = null, note = '';
+  if (open.loading) note = 'Loading the whole message…';
+  else if (open.error) note = open.error;
+  else if (encrypted) note = 'End-to-end encrypted: only the members of the room can read it. The daemon holds ciphertext it cannot read.';
+  else if (m.hidden) note = 'The text is hidden while message previews are off (Settings).';
+  else if (typeof m.text === 'string') text = m.text;
+  else note = 'This message has no text the dashboard can show.';
+  return { head, text, note };
 }
 
 function renderActivity() {
@@ -1008,19 +1047,73 @@ function renderActivity() {
       <button class="btn" data-act="clear">Clear</button>
       <span class="muted" id="feed-note"></span>
     </div>
+    <section id="msg-detail" class="card msg-detail" hidden aria-label="Message" aria-live="polite"></section>
     <ul class="feed" id="feed"></ul>`;
   $('kind').value = state.kind;
   $('filter').addEventListener('input', ev => { state.filter = ev.target.value; drawFeed(); });
   $('kind').addEventListener('change', ev => { state.kind = ev.target.value; drawFeed(); });
   drawFeed();
+  drawDetail();
+}
+
+// The open message, in its own panel: the feed below it redraws as events arrive without
+// touching it, so it stays open (and selectable) while the feed runs.
+function drawDetail() {
+  const panel = $('msg-detail');
+  if (!panel) return;
+  const open = state.openMsg;
+  panel.hidden = !open;
+  if (!open) { panel.replaceChildren(); return; }
+  const v = messageView(open, me());
+  panel.innerHTML = `${v.head}<pre class="msg-body" id="msg-detail-body"></pre>${v.note ? `<p class="muted msg-detail-note">${esc(v.note)}</p>` : ''}`;
+  const body = $('msg-detail-body');
+  body.hidden = v.text == null;
+  if (v.text != null) body.textContent = v.text;
+}
+
+// The feed rows say which one is open.
+function markOpenRow() {
+  for (const b of document.querySelectorAll('#feed .feed-row')) {
+    const open = !!state.openMsg && String(state.openMsg.seq) === b.dataset.seq;
+    b.setAttribute('aria-expanded', String(open));
+    b.parentElement.classList.toggle('open', open);
+  }
+}
+
+async function openMessage(event) {
+  const seq = event.seq;
+  state.openMsg = { seq, event, message: null, error: null, loading: true };
+  drawDetail();
+  markOpenRow();
+  try {
+    const m = await api(`/messages/${enc(event.id)}${event.room ? '?room=' + enc(event.room) : ''}`);
+    if (state.openMsg && state.openMsg.seq === seq) Object.assign(state.openMsg, { message: m, loading: false });
+  } catch (e) {
+    if (state.openMsg && state.openMsg.seq === seq) {
+      Object.assign(state.openMsg, { loading: false, error: e.code === 'message_gone' ? 'This message is no longer held by the daemon (deleted, or past its retention).' : e.message });
+    }
+  }
+  if (state.view === 'activity') drawDetail();
+}
+
+function closeMessage() {
+  const seq = state.openMsg && state.openMsg.seq;
+  state.openMsg = null;
+  drawDetail();
+  markOpenRow();
+  const row = seq != null ? document.querySelector(`#feed .feed-row[data-seq="${CSS.escape(String(seq))}"]`) : null;
+  if (row) row.focus();
 }
 
 function drawFeed(freshFrom = Infinity) {
   const feed = $('feed');
   if (!feed) return;
   const shown = state.feed.filter(matches).slice(-500).reverse();
+  // A redraw keeps the focus on the row that had it.
+  const focused = document.activeElement && feed.contains(document.activeElement) ? document.activeElement.dataset.seq : null;
   feed.innerHTML = shown.length ? shown.map(e => eventRow(e, e.seq >= freshFrom)).join('')
     : '<li class="empty" style="display:block">Nothing yet. Messages appear here as agents send and read them.</li>';
+  if (focused != null) feed.querySelector(`.feed-row[data-seq="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   const note = $('feed-note');
   if (note) note.textContent = state.previews ? '' : 'Previews are off (Settings).';
 }
@@ -1465,6 +1558,14 @@ const ACTIONS = {
   },
   pause(el) { state.paused = !state.paused; el.textContent = state.paused ? 'Resume' : 'Pause'; },
   clear() { state.feed = []; drawFeed(); },
+  // A feed row: open its message, or close it when it is the open one.
+  openmsg(el) {
+    const seq = Number(el.dataset.seq);
+    if (state.openMsg && state.openMsg.seq === seq) { closeMessage(); return; }
+    const event = state.feed.find(e => e.seq === seq);
+    if (event) openMessage(event);
+  },
+  closemsg() { closeMessage(); },
   logpause(el) { state.logs.paused = !state.logs.paused; el.textContent = state.logs.paused ? 'Resume' : 'Pause'; if (!state.logs.paused) loadLogs(); },
   logrefresh() { const was = state.logs.paused; state.logs.paused = false; loadLogs().finally(() => { state.logs.paused = was; }); },
   navtoggle(el) { toggleNav(el.getAttribute('aria-expanded') !== 'true'); },
@@ -1677,6 +1778,7 @@ setInterval(() => {
 }, 2000);
 
 document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && state.openMsg && state.view === 'activity' && $('log-modal').hidden && $('agent-modal').hidden && !document.body.classList.contains('nav-open')) { closeMessage(); return; }
   if (ev.key === 'Escape' && document.body.classList.contains('nav-open')) { closeNav(); document.querySelector('.nav-toggle').focus(); }
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;
   if (ev.key === 'Escape' && !$('agent-modal').hidden) closeAgentModal();

@@ -170,6 +170,18 @@ impl Feed {
         };
         (picked.iter().map(Entry::activity).collect(), latest)
     }
+
+    /// The message with id `id` among the events the feed still holds, the
+    /// newest event first. Looking does not keep the feed recording.
+    pub(super) fn message(&self, id: u64) -> Option<Arc<Msg>> {
+        let guard = self.events.lock();
+        guard
+            .1
+            .iter()
+            .rev()
+            .find(|e| e.msg.id == id)
+            .map(|e| e.msg.clone())
+    }
 }
 
 /// The traffic log and the activity feed together: what the bus reports of

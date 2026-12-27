@@ -606,6 +606,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/agents/{agent}/{action}", post(api_agent_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
+        .route("/messages/{id}", get(api_message))
         .route("/events", events::route(&ctx))
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
@@ -957,6 +958,7 @@ fn error(e: &MailboxError) -> Response {
 /// | `operator_unavailable` | 503 | The operator agent cannot be loaded |
 /// | `too_many_streams` | 429 | The live event stream's 16 slots are all in use |
 /// | `invalid_host` | 400 | The remote dashboard's prompt was asked with a malformed `Host` |
+/// | `message_gone` | 404 | A message asked for by id that neither the activity feed nor the operator's rooms and mail still hold |
 ///
 /// ```
 /// use mentischat::dashboard::ERROR_CODES;
@@ -964,7 +966,7 @@ fn error(e: &MailboxError) -> Response {
 /// assert!(ERROR_CODES.contains(&"cross_origin"));
 /// assert!(!ERROR_CODES.contains(&"unregistered"), "a mailbox code");
 /// ```
-pub const ERROR_CODES: [&str; 19] = [
+pub const ERROR_CODES: [&str; 20] = [
     "cross_origin",
     "login_required",
     "setup_required",
@@ -984,6 +986,7 @@ pub const ERROR_CODES: [&str; 19] = [
     "too_many_streams",
     "invalid_host",
     "forbidden",
+    "message_gone",
 ];
 
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
@@ -1867,6 +1870,100 @@ async fn api_room_messages(
                 .into_response()
         }
         Err(e) => error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MessageQuery {
+    room: Option<String>,
+}
+
+/// `GET /dashboard/api/messages/{id}?room=`: one message whole, for the
+/// Activity feed's reader and the World's replies tray, in the shape of the
+/// room page's messages (`id`, `from`, `to`, `room`, `createdAt`, `text`,
+/// `signed`, `verified`, `encrypted`) plus `hidden` and `previews`.
+///
+/// It is looked up in the activity feed first (what the feed's rows point
+/// at); a message the feed no longer holds is looked up as the operator
+/// reads it: in `room` when one is named and the operator sits in it,
+/// otherwise in the operator's own direct mail. Nothing is marked read.
+/// `text` is the body exactly as written (every line and space), and `null`
+/// for an end-to-end encrypted message, which the daemon cannot read, and
+/// while message previews are off (then `hidden` is `true`): the setting
+/// that hides the feed's text hides the whole text too.
+/// `404 message_gone` when nothing holds it any more.
+async fn api_message(
+    State(ctx): State<Ctx>,
+    Path(id): Path<u64>,
+    Query(q): Query<MessageQuery>,
+) -> Response {
+    let found = match ctx.bus.activity_message(id) {
+        Some(m) => Some(shown_checked(&ctx.bus, &m).await),
+        None => held_by_operator(&ctx, id, q.room.as_deref()).await,
+    };
+    let Some(mut message) = found else {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "message_gone",
+            "that message is no longer in the activity feed, nor in a room or mail the operator can read",
+        );
+    };
+    let previews = ctx.previews_on();
+    let hidden = !previews && message["text"].is_string();
+    if hidden {
+        message["text"] = Value::Null;
+    }
+    message["hidden"] = json!(hidden);
+    message["previews"] = json!(previews);
+    Json(message).into_response()
+}
+
+/// `m` as the dashboard shows it, its signature checked the way the room
+/// page and the mail page check theirs: a room message is verified when its
+/// room accepts only signed sends or its envelope verifies under the key
+/// bound to its sender; a direct message when its envelope verifies under
+/// that key.
+async fn shown_checked(bus: &Bus, m: &Message) -> Value {
+    let key = match AgentName::parse(&m.from) {
+        Ok(name) => bound_key(bus, &name).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let room_signed = m
+        .room
+        .as_deref()
+        .and_then(|r| RoomName::parse(r).ok())
+        .is_some_and(|room| matches!(bus.room_signed(&room), Ok(Some(true))));
+    shown(m, |e| match m.room.as_deref() {
+        Some(room) => room_signed || (key == Some(e.key) && e.verify(room, &m.from).is_ok()),
+        None => key == Some(e.key) && e.verify_direct(&m.from, &m.to).is_ok(),
+    })
+}
+
+/// Message `id` as the operator can read it without the feed: in `room`
+/// (when it sits there), or else in its own direct mail. `None` when there is
+/// no operator, no such message, or the operator may not read the room.
+async fn held_by_operator(ctx: &Ctx, id: u64, room: Option<&str>) -> Option<Value> {
+    let op = ctx.operator().ok()?;
+    let before = i64::try_from(id).ok()?.checked_add(1)?;
+    let want = id.to_string();
+    op.present(&ctx.bus).await.ok()?;
+    match room {
+        Some(room) => {
+            let room = RoomName::parse(room).ok()?;
+            let (page, signed) = ctx
+                .bus
+                .room_history_with_signing(op.name(), &room, Some(before))
+                .ok()?;
+            page.messages
+                .iter()
+                .find(|m| m.id == want)
+                .map(|m| shown(m, |_| signed))
+        }
+        None => {
+            let page = ctx.bus.history(op.name(), None, Some(before)).await.ok()?;
+            let m = page.messages.iter().find(|m| m.id == want)?;
+            Some(shown_checked(&ctx.bus, m).await)
+        }
     }
 }
 

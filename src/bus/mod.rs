@@ -1116,6 +1116,38 @@ impl Bus {
         self.traffic.feed.since(after, limit, self.now_ms())
     }
 
+    /// The whole message with id `id`, if the activity feed still holds an
+    /// event of it (the feed keeps the last [`ACTIVITY_CAPACITY`] events, and
+    /// only those recorded while someone watched it).
+    ///
+    /// The [`Message`] is the stored one: its `body` is exactly as sent, a
+    /// signed envelope included, and may be end-to-end encrypted ciphertext;
+    /// the caller decides what of it to show. Looking changes nothing in the
+    /// mailbox and does not keep the feed recording.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use mentischat::bus::Bus;
+    /// use mentischat::names::AgentName;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let bus = Bus::new(dir.path()).unwrap();
+    /// let (vega, orion) = (AgentName::parse("Vega").unwrap(), AgentName::parse("Orion").unwrap());
+    /// bus.register(&vega).await.unwrap();
+    /// bus.register(&orion).await.unwrap();
+    /// bus.watch_activity();
+    /// let sent = bus.send(&vega, &orion, "one\ntwo".into()).await.unwrap();
+    /// let id: u64 = sent.id.parse().unwrap();
+    /// assert_eq!(bus.activity_message(id).unwrap().body, "one\ntwo");
+    /// assert!(bus.activity_message(id + 1000).is_none());
+    /// # });
+    /// ```
+    pub fn activity_message(&self, id: u64) -> Option<Message> {
+        self.traffic.feed.message(id).map(|msg| msg.to_wire())
+    }
+
     /// Start (or keep) the activity feed recording for [`ACTIVITY_WATCH_MS`],
     /// without reading it.
     pub fn watch_activity(&self) {

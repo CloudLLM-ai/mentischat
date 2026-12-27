@@ -147,6 +147,9 @@ const state = {
   previews: false,
   // The Activity message open in its panel: `{ seq, event, message, error, loading }`.
   openMsg: null,
+  // A message to scroll to and mark on the Rooms or Mail page (`#rooms/ROOM/ID`, `#mail/AGENT/ID`):
+  // `{ view, key, id, status: 'seeking' | 'found' | 'missing', scrolled }`.
+  highlight: null,
   mailTo: '',
   chat: { room: null, messages: [], error: null },
   mail: { messages: [], error: null },
@@ -273,10 +276,13 @@ const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats
 function route() {
   renderSeq++;
   state.newRoom = false;
-  const [view, arg] = (location.hash.slice(1) || 'overview').split('/');
+  const { view, arg, msg } = parseHash(location.hash);
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
-  state.room = state.view === 'rooms' && arg ? decodeURIComponent(arg) : null;
-  if (state.view === 'mail' && arg) state.mailTo = decodeURIComponent(arg);
+  state.room = state.view === 'rooms' && arg ? arg : null;
+  if (state.view === 'mail' && arg) state.mailTo = arg;
+  const wanted = msg && arg && (state.view === 'rooms' || state.view === 'mail') ? { view: state.view, key: lower(arg), id: msg } : null;
+  const same = wanted && state.highlight && ['view', 'key', 'id'].every(k => state.highlight[k] === wanted[k]);
+  if (!same) state.highlight = wanted ? { ...wanted, status: 'seeking', scrolled: false } : null;
   if (state.view === 'agents' && arg === 'unread') state.agents.sort = { key: 'unread', dir: 'desc' };
   setNav();
   render();
@@ -858,7 +864,8 @@ function chatMessage(m) {
   const who = avatarFor(m.from, op).rgb.toString(16).padStart(6, '0');
   const body = m.encrypted ? '<span class="muted">ciphertext</span>' : esc(m.text);
   const flag = m.signed ? (m.verified ? '' : ' <span class="badge badge-red">bad signature</span>') : ' <span class="badge badge-red">unsigned</span>';
-  return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}" style="--who:#${who}"><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body">${body}</div></div>`;
+  const hl = !!state.highlight && String(m.id) === state.highlight.id;
+  return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}${hl ? ' hl' : ''}" style="--who:#${who}"${m.id != null ? ` data-id="${esc(m.id)}"` : ''}${hl ? ' aria-current="true"' : ''}><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body">${body}</div></div>`;
 }
 
 function drawChat(r, st) {
@@ -868,7 +875,7 @@ function drawChat(r, st) {
   if (!member) { slot.innerHTML = '<div class="muted">Join the room to read and post.</div>'; return; }
   const c = state.chat;
   const log = c.room && lower(c.room) === lower(r.room)
-    ? (c.error ? `<div class="muted">${esc(c.error)}</div>` : c.messages.length ? c.messages.map(chatMessage).join('') : '<div class="muted">No messages yet.</div>')
+    ? highlightNote('rooms') + (c.error ? `<div class="muted">${esc(c.error)}</div>` : c.messages.length ? c.messages.map(chatMessage).join('') : '<div class="muted">No messages yet.</div>')
     : '<div class="muted">Loading…</div>';
   const existing = $('chat-log');
   if (existing) {
@@ -915,11 +922,14 @@ async function loadChat(reset) {
   try {
     const page = await api(`/rooms/${enc(room)}/messages`);
     if (state.room !== room) return;
-    state.chat = { room, messages: page.messages, error: null };
+    const kept = lower(state.chat.room) === lower(room) ? state.chat : null;
+    const older = !!(kept && kept.older);
+    state.chat = { room, messages: older ? mergeMessages(kept.messages, page.messages) : page.messages, error: null, next: older ? kept.next : (page.next ?? null), older };
   } catch (e) {
     state.chat = { room, messages: [], error: e.message };
   }
   if (state.view === 'rooms' && state.room === room) drawChat(r, st);
+  if (state.highlight && state.highlight.view === 'rooms' && state.highlight.key === lower(room)) seekHighlight();
 }
 
 function renderMail() {
@@ -955,9 +965,9 @@ function drawMail() {
   if (!log) return;
   const m = state.mail;
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  log.innerHTML = m.error ? `<div class="muted">${esc(m.error)}</div>`
+  log.innerHTML = highlightNote('mail') + (m.error ? `<div class="muted">${esc(m.error)}</div>`
     : m.messages.length ? m.messages.slice().sort((a, b) => Number(a.id) - Number(b.id)).map(chatMessage).join('')
-    : '<div class="muted">No direct mail yet.</div>';
+    : '<div class="muted">No direct mail yet.</div>');
   if (atBottom || !log.dataset.drawn) log.scrollTop = log.scrollHeight;
   log.dataset.drawn = '1';
 }
@@ -965,9 +975,57 @@ function drawMail() {
 async function loadMail() {
   try {
     const page = await api('/mail');
-    state.mail = { messages: page.messages, error: null };
+    const older = !!state.mail.older;
+    state.mail = { messages: older ? mergeMessages(state.mail.messages, page.messages) : page.messages, error: null, next: older ? state.mail.next : (page.next ?? null), older };
   } catch (e) { state.mail = { messages: [], error: e.message }; }
   if (state.view === 'mail') drawMail();
+  if (state.view === 'mail' && state.highlight && state.highlight.view === 'mail') seekHighlight();
+}
+
+// What the Rooms or Mail page says when the message its address names is not there.
+function highlightNote(view) {
+  const h = state.highlight;
+  if (!h || h.view !== view || h.status !== 'missing') return '';
+  return `<div class="notice notice-warn hl-note" role="status">Message #${esc(h.id)} is not here any more: it was deleted, or is past its retention.</div>`;
+}
+
+// Find the message the address names: load older pages of the room (or the mail) until it is
+// there or there is nothing older, then scroll to it, marked; or say it is gone.
+async function seekHighlight() {
+  const h = state.highlight;
+  if (!h || h.busy) return;
+  const box = () => (h.view === 'rooms' ? state.chat : state.mail);
+  if (h.status === 'seeking') {
+    h.busy = true;
+    try {
+      for (let pages = 0; pages < 50; pages++) {
+        const b = box();
+        const step = seekStep(b.messages, h.id, b.next);
+        if (step !== 'older') { h.status = step; break; }
+        const page = await api(h.view === 'rooms' ? `/rooms/${enc(b.room)}/messages?before=${enc(b.next)}` : `/mail?before=${enc(b.next)}`);
+        if (state.highlight !== h) return;
+        const now = box();
+        now.messages = mergeMessages(page.messages, now.messages);
+        now.next = page.next ?? null;
+        now.older = true;
+      }
+      if (h.status === 'seeking') h.status = 'missing';
+    } catch (e) {
+      h.status = 'missing';
+    } finally {
+      h.busy = false;
+    }
+    if (state.highlight !== h) return;
+    if (h.view === 'rooms') {
+      const r = state.overview && state.overview.rooms.find(x => lower(x.room) === lower(state.room || ''));
+      if (r && state.view === 'rooms') drawChat(r, standing(r));
+    } else if (state.view === 'mail') drawMail();
+    if (h.status === 'missing') toast(`Message #${h.id} is no longer held: deleted, or past its retention.`, false);
+  }
+  if (h.status === 'found' && !h.scrolled) {
+    const el = document.querySelector(`.chat .msg[data-id="${CSS.escape(h.id)}"]`);
+    if (el) { h.scrolled = true; el.scrollIntoView({ block: 'center' }); }
+  }
 }
 
 function matches(e) {
@@ -1000,8 +1058,51 @@ function eventRow(e, fresh) {
     <span class="meta">#${esc(e.id)} · ${bytes(e.bytes)}</span></button></li>`;
 }
 
+// Where a message is read in place on this dashboard: its room's page, or the operator's mail
+// with the other party, with the message id last so the page scrolls to it and marks it (a link
+// that also works on reload). Null for direct mail between two other agents, which only the
+// Activity feed shows.
+function messageHref(m, operator) {
+  const id = m && m.id != null ? String(m.id) : '';
+  if (!/^[0-9]+$/.test(id)) return null;
+  if (m.room) return `#rooms/${enc(m.room)}/${id}`;
+  const op = lower(operator);
+  if (!op) return null;
+  if (m.to && lower(m.from) === op) return `#mail/${enc(m.to)}/${id}`;
+  if (m.from && lower(m.to) === op) return `#mail/${enc(m.from)}/${id}`;
+  return null;
+}
+
+// The page's address: `#view/arg/messageId`, each part optional. `arg` is decoded (null when it
+// does not decode); `msg` is kept only when it is a message id.
+function parseHash(hash) {
+  const parts = String(hash || '').replace(/^#/, '').split('/');
+  let arg = null;
+  if (parts[1]) { try { arg = decodeURIComponent(parts[1]); } catch (_) { arg = null; } }
+  return { view: parts[0] || 'overview', arg, msg: /^[0-9]+$/.test(parts[2] || '') ? parts[2] : null };
+}
+
+// Looking for the message the address names in a page of history (oldest first): 'found', 'older'
+// (it can only be on an older page, and there is one: `next`) or 'missing'.
+function seekStep(messages, id, next) {
+  if ((messages || []).some(m => String(m.id) === String(id))) return 'found';
+  const ids = (messages || []).map(m => Number(m.id));
+  const oldest = ids.length ? Math.min(...ids) : Infinity;
+  return next != null && oldest > Number(id) ? 'older' : 'missing';
+}
+
+// The newest page fetched again (`fresh`), plus what was loaded before it of older pages
+// (`kept`): one list, oldest first, each message once.
+function mergeMessages(kept, fresh) {
+  const ids = new Set((fresh || []).map(m => String(m.id)));
+  const newest = (fresh || []).map(m => Number(m.id));
+  const oldest = newest.length ? Math.min(...newest) : Infinity;
+  const older = (kept || []).filter(m => Number(m.id) < oldest && !ids.has(String(m.id)));
+  return [...older, ...(fresh || [])].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
 // What the open message shows: `head` (HTML, every value escaped), `text` (the body to put in
-// with textContent, or null) and `note` (why there is no text).
+// with textContent, or null), `note` (why there is no text) and `href` (where to read it in place).
 // `open` is `{ event, message, error, loading }`: the feed's event, then the fetched message.
 function messageView(open, operator) {
   const e = open.event || {};
@@ -1013,10 +1114,12 @@ function messageView(open, operator) {
   const seal = !open.message ? (e.signed ? 'signed' : 'unsigned')
     : m.signed ? (m.verified ? 'signed, verified' : 'signed, not verified') : 'unsigned';
   const sealBadge = seal === 'signed, verified' ? 'badge-green' : seal === 'signed' ? 'badge-gray' : 'badge-red';
+  const href = messageHref({ id, room, from, to }, operator);
   const head = `<div class="msg-detail-head">
       <strong>${esc(from)}</strong> → ${room ? `<span class="room">#${esc(room)}</span>` : esc(to || '')}
       ${e.kind === 'read' ? `<span class="muted">(read by ${esc(e.reader)})</span>` : ''}
       <span class="grow"></span>
+      ${href ? `<a class="btn btn-sm" href="${esc(href)}" title="${room ? 'Open the room with this message marked' : 'Open the mail with this message marked'}">${room ? `Open in #${esc(room)}` : 'Open in Mail'}</a>` : ''}
       <button class="btn btn-sm" type="button" data-act="closemsg" title="Close (Esc)">Close</button>
     </div>
     <dl class="msg-detail-meta">
@@ -1032,7 +1135,7 @@ function messageView(open, operator) {
   else if (m.hidden) note = 'The text is hidden while message previews are off (Settings).';
   else if (typeof m.text === 'string') text = m.text;
   else note = 'This message has no text the dashboard can show.';
-  return { head, text, note };
+  return { head, text, note, href };
 }
 
 function renderActivity() {

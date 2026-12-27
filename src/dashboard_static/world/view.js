@@ -391,8 +391,12 @@ class WorldView {
     const back = el('button', { type: 'button', class: 'w3d-btn', text: '◀ Replies', title: 'Back to the list (Esc)', onclick: () => this.trayBack() });
     const room = item.room != null ? this.world.rooms.get(lower(item.room)) : null;
     const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter #${room.name}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
+    // The dashboard's page for it, with the message marked (index.html reads `#rooms/ROOM/ID`, `#mail/AGENT/ID`).
+    const href = item.id == null ? null : item.room != null ? `#rooms/${encodeURIComponent(item.room)}/${item.id}`
+      : item.reason === 'direct' ? `#mail/${encodeURIComponent(item.from)}/${item.id}` : null;
+    const page = href ? el('a', { class: 'w3d-btn', href, text: item.room != null ? `Open in #${item.room}` : 'Open in Mail', title: 'Open it on the dashboard page, marked' }) : null;
     d.trayRead.replaceChildren(
-      el('div', { class: 'w3d-tray-actions' }, back, enter),
+      el('div', { class: 'w3d-tray-actions' }, back, enter, page),
       el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: item.from }),
         el('span', { class: 'w3d-d-when', text: `${item.room != null ? `#${item.room}` : `to ${item.to ?? 'the Operator'}`} · ${clock(item.ts ?? item.at)}` })),
       text, note);

@@ -14,7 +14,7 @@ test('the World derives the same avatar as src/avatar.rs for every vector', () =
   assert.ok(vectors.length >= 8);
   for (const v of vectors) {
     const a = avatarFor(v.name, false);
-    assert.deepEqual([a.hash, a.colour, a.pattern, a.glyph], [v.hash, v.colour, v.pattern, v.glyph], v.name);
+    assert.deepEqual([a.hash, a.colour, a.pattern, a.glyph, a.rgb], [v.hash, v.colour, v.pattern, v.glyph, v.rgb], v.name);
   }
 });
 
@@ -26,7 +26,7 @@ test('the World and the dashboard page agree on every avatar', () => {
   const palette = html.slice(html.indexOf('const AVATAR_PALETTE'), html.indexOf('const AVATAR_OPERATOR'));
   const context = vm.createContext({});
   vm.runInContext(palette.replace('const ', 'var ') + html.slice(start, end), context);
-  for (const name of ['Vega', 'claude-Kappa', 'ünïcødé', 'GPT-Sigma', 'x', 'Operator', '😀face']) {
+  for (const { name } of [...vectors, { name: 'Operator' }, { name: 'constructor' }, { name: '__proto__' }]) {
     const page = context.avatarFor(name, false), world = avatarFor(name, false);
     assert.deepEqual([page.hash, page.colour, page.pattern, page.rgb], [world.hash, world.colour, world.pattern, world.rgb], name);
   }

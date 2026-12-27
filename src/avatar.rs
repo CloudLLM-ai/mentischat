@@ -17,17 +17,26 @@
 //!      columns wide and column `3` repeats column `1`, column `4` repeats
 //!      column `0`, so it is mirrored left to right);
 //!    * glyph index = `(h >> 19) & 0xF` (0 to 15, an index into [`GLYPHS`]).
-//! 4. **Drawing.** The web dashboard draws the pattern: a rounded square in
+//! 4. **Colour words.** A name that is, as a whole and folded as in step 1,
+//!    one of the words of [`COLOUR_WORDS`] takes that word's colour in place
+//!    of the palette's: `Teal` is teal and `NEON` is neon green. Everything
+//!    else about its avatar (hash, colour index, pattern and glyph) is what
+//!    any name gets, and a longer name such as `Redd` or `Red.x` is not a
+//!    colour word. `black` is a slate grey, so that it reads on the dark
+//!    background.
+//! 5. **Drawing.** The web dashboard draws the pattern: a rounded square in
 //!    [`Avatar::tile`] with a pixel in [`Avatar::rgb`] wherever the pattern is
 //!    set. The terminal cannot draw a pixel grid reliably, so it shows the
 //!    glyph in [`Avatar::rgb`] and colours the name the same.
-//! 5. **The operator** (the daemon's administrator) is not hashed: it always
+//! 6. **The operator** (the daemon's administrator) is not hashed: it always
 //!    gets [`Avatar::operator`], a gold crown pattern and the `♛` glyph, which
 //!    no hashed avatar uses, so everyone recognises it.
 //!
-//! The palette is 16 hues, each at least 4.5:1 against the dashboard's dark
-//! background (`#0D1117`), so the name drawn in that colour meets WCAG AA, and
-//! at least 3:1 against its own darkened tile, so the pixels read. The test
+//! The palette is 16 hues. Each of them and of the colour words is at least
+//! 4.5:1 against the dashboard's dark background (`#0D1117`), so the name drawn
+//! in that colour meets WCAG AA, and at least 3:1 against its own darkened
+//! tile, so the pixels read. The colour words and the operator's gold are also
+//! at least 4.5:1 against the dashboard's panels (`#142058`). The test
 //! vectors in `tests/fixtures/avatar_vectors.json` are read by both the Rust
 //! tests and the web page's test, so the two implementations cannot drift.
 //!
@@ -47,6 +56,37 @@
 pub const PALETTE: [u32; 16] = [
     0xe77b6a, 0xf6c38e, 0xe7d86a, 0xdbf68e, 0x98e76a, 0x8ef68f, 0x6ae79a, 0x8ef6dd, 0x6ad6e7,
     0x8ec1f6, 0x6a78e7, 0xa98ef6, 0xb96ae7, 0xf68ef5, 0xe76ab7, 0xf68ea7,
+];
+
+/// The names that are colours, with the colour each takes, as `0xRRGGBB`. See
+/// step 4 of the [module documentation](self).
+pub const COLOUR_WORDS: [(&str, u32); 26] = [
+    ("red", 0xff5a5a),
+    ("orange", 0xff9c38),
+    ("yellow", 0xfff04a),
+    ("green", 0x46d95e),
+    ("teal", 0x22cdb8),
+    ("blue", 0x4a9bff),
+    ("indigo", 0x8480ff),
+    ("violet", 0xbd9bff),
+    ("purple", 0xd86cf8),
+    ("neon", 0x39ff14),
+    ("pink", 0xff8ec4),
+    ("cyan", 0x3fe0ff),
+    ("magenta", 0xff4fd0),
+    ("lime", 0xb4f02c),
+    ("gold", 0xe0b020),
+    ("silver", 0xc8d4e8),
+    ("coral", 0xff8468),
+    ("amber", 0xffb200),
+    ("mint", 0x9ff7cc),
+    ("lavender", 0xd9ccff),
+    ("olive", 0xa9ac38),
+    ("brown", 0xc4895a),
+    ("grey", 0xa6a6a6),
+    ("gray", 0xa6a6a6),
+    ("white", 0xffffff),
+    ("black", 0x7c8cb4),
 ];
 
 /// The 16 terminal glyphs, indexed by [`Avatar::glyph_index`]. Each is one
@@ -77,6 +117,7 @@ pub struct Avatar {
     colour: u8,
     pattern: u16,
     glyph: u8,
+    word: Option<u32>,
     operator: bool,
 }
 
@@ -114,6 +155,10 @@ impl Avatar {
             colour: (hash & 0xF) as u8,
             pattern: ((hash >> 4) & 0x7FFF) as u16,
             glyph: ((hash >> 19) & 0xF) as u8,
+            word: COLOUR_WORDS
+                .iter()
+                .find(|(word, _)| name.eq_ignore_ascii_case(word))
+                .map(|&(_, rgb)| rgb),
             operator: false,
         }
     }
@@ -133,6 +178,7 @@ impl Avatar {
             colour: 0,
             pattern: OPERATOR_PATTERN,
             glyph: 0,
+            word: None,
             operator: true,
         }
     }
@@ -172,12 +218,23 @@ impl Avatar {
         self.operator
     }
 
-    /// The colour as `0xRRGGBB`: the name's colour, or gold for the operator.
+    /// The colour as `0xRRGGBB`: gold for the operator, the word's own colour
+    /// for a name in [`COLOUR_WORDS`], else the palette's at
+    /// [`Avatar::colour_index`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::avatar::{Avatar, PALETTE};
+    /// assert_eq!(Avatar::for_name("Teal").rgb(), 0x22cdb8);
+    /// let redd = Avatar::for_name("Redd");
+    /// assert_eq!(redd.rgb(), PALETTE[usize::from(redd.colour_index())]);
+    /// ```
     pub fn rgb(&self) -> u32 {
         if self.operator {
             OPERATOR_RGB
         } else {
-            PALETTE[usize::from(self.colour)]
+            self.word.unwrap_or(PALETTE[usize::from(self.colour)])
         }
     }
 
@@ -239,6 +296,7 @@ mod tests {
             assert_eq!(u64::from(a.colour_index()), row["colour"].as_u64().unwrap());
             assert_eq!(u64::from(a.pattern()), row["pattern"].as_u64().unwrap());
             assert_eq!(u64::from(a.glyph_index()), row["glyph"].as_u64().unwrap());
+            assert_eq!(u64::from(a.rgb()), row["rgb"].as_u64().unwrap(), "{name}");
         }
     }
 
@@ -292,26 +350,61 @@ mod tests {
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
-    /// Every colour (and the operator's gold) reads as text on the dashboard
-    /// background (AA, 4.5:1) and its pixels read on its own tile (3:1).
+    /// Every colour word takes its own colour in any ASCII case, and nothing
+    /// but the colour differs from what the hash gives.
     #[test]
-    fn test_palette_meets_contrast_and_is_distinct() {
-        let bg = [0x0d, 0x11, 0x17];
-        let mut seen = std::collections::HashSet::new();
-        let mut all: Vec<Avatar> = (0..16u32)
-            .map(|i| Avatar {
-                hash: 0,
-                colour: i as u8,
-                pattern: 0,
-                glyph: 0,
-                operator: false,
-            })
-            .collect();
-        all.push(Avatar::operator());
-        for a in all {
-            assert!(contrast(a.rgb_bytes(), bg) >= 4.5, "{:06x}", a.rgb());
-            assert!(contrast(a.rgb_bytes(), a.tile()) >= 3.0, "{:06x}", a.rgb());
-            assert!(seen.insert(a.rgb()));
+    fn test_colour_words_take_their_colour() {
+        for (word, rgb) in COLOUR_WORDS {
+            let a = Avatar::for_name(word);
+            assert_eq!(a.rgb(), rgb, "{word}");
+            assert_eq!(a, Avatar::for_name(&word.to_ascii_uppercase()), "{word}");
+            assert_eq!(a.hash(), name_hash(word));
+            assert_eq!(u32::from(a.colour_index()), a.hash() & 0xF);
+            assert_eq!(Avatar::for_member(word, true), Avatar::operator());
         }
+        // The Kelvin sign lowercases to `k` outside ASCII; it is not folded.
+        for near in ["redd", "red.x", "re", " red", "bluey", "pin\u{212a}"] {
+            let a = Avatar::for_name(near);
+            assert_eq!(a.rgb(), PALETTE[usize::from(a.colour_index())], "{near}");
+        }
+    }
+
+    /// Every colour (the palette's, the words' and the operator's gold) reads
+    /// as text on the dashboard background (AA, 4.5:1) and its pixels read on
+    /// its own tile (3:1); the words and the gold read on a panel too. Only
+    /// `grey` and `gray` share a colour.
+    #[test]
+    fn test_colours_meet_contrast_and_are_distinct() {
+        let base = |colour, word| Avatar {
+            hash: 0,
+            colour,
+            pattern: 0,
+            glyph: 0,
+            word,
+            operator: false,
+        };
+        let mut all: Vec<Avatar> = (0..16).map(|i| base(i, None)).collect();
+        all.extend(
+            COLOUR_WORDS
+                .iter()
+                .filter(|(word, _)| *word != "gray")
+                .map(|&(_, rgb)| base(0, Some(rgb))),
+        );
+        all.push(Avatar::operator());
+        let mut seen = std::collections::HashSet::new();
+        for a in all {
+            let page = [0x0d, 0x11, 0x17];
+            assert!(contrast(a.rgb_bytes(), page) >= 4.5, "{:06x}", a.rgb());
+            if a.is_operator() || a.word.is_some() {
+                let panel = [0x14, 0x20, 0x58];
+                assert!(contrast(a.rgb_bytes(), panel) >= 4.5, "{:06x}", a.rgb());
+            }
+            assert!(contrast(a.rgb_bytes(), a.tile()) >= 3.0, "{:06x}", a.rgb());
+            assert!(seen.insert(a.rgb()), "{:06x}", a.rgb());
+        }
+        assert_eq!(
+            Avatar::for_name("grey").rgb(),
+            Avatar::for_name("gray").rgb()
+        );
     }
 }

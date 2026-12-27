@@ -27,7 +27,7 @@ test('the page derives the same avatar as the Rust implementation for every vect
   assert.ok(vectors.length >= 8);
   for (const v of vectors) {
     const a = context.avatarFor(v.name, false);
-    assert.deepEqual([a.hash, a.colour, a.pattern, a.glyph], [v.hash, v.colour, v.pattern, v.glyph], v.name);
+    assert.deepEqual([a.hash, a.colour, a.pattern, a.glyph, a.rgb], [v.hash, v.colour, v.pattern, v.glyph, v.rgb], v.name);
   }
 });
 

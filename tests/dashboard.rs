@@ -727,6 +727,89 @@ fn role_in(o: &Value, room: &str, agent: &str) -> Option<String> {
         .map(|m| m["role"].as_str().unwrap().to_string())
 }
 
+/// A room the page has shown is marked read up to that message by a post of
+/// its own; fetching the room or the mail marks no room post read.
+#[tokio::test]
+async fn a_shown_room_is_marked_read_and_a_fetch_marks_nothing() {
+    let (_d, bus, app) = app_with(Some("424242"));
+    let cookie = login(&app).await;
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms",
+        json!({ "room": "ops", "public": true }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let vega = Keypair::from_seed([1; 32]);
+    common::register(&bus, &["Vega"]).await;
+    bus.register_key(
+        &common::name("Vega"),
+        vega.public(),
+        &vega.sign(&register_key_payload("Vega", &vega.public())),
+    )
+    .await
+    .unwrap();
+    let say = |counter: u64, op: SignedOp| SignedRequest {
+        agent: common::name("Vega"),
+        room: common::room("ops"),
+        counter,
+        signature: vega.sign(&op.payload("ops", "Vega", counter)),
+        op,
+    };
+    bus.signed_op(say(10, SignedOp::Join)).await.unwrap();
+    for (counter, text) in [(11, "one"), (12, "two")] {
+        let body = text.to_string();
+        bus.signed_op(say(counter, SignedOp::Send { body }))
+            .await
+            .unwrap();
+    }
+    let unread = || async {
+        let view = bus.operator_view().await.unwrap();
+        let room = view.rooms.iter().find(|r| r.room == "ops").unwrap().clone();
+        let me = room.members.iter().find(|m| m.agent == "Operator").unwrap();
+        me.unread
+    };
+    assert_eq!(unread().await, 2);
+
+    let page = send(
+        &app,
+        get("/dashboard/api/rooms/ops/messages", Some(&cookie)),
+    )
+    .await
+    .json();
+    send(&app, get("/dashboard/api/mail", Some(&cookie))).await;
+    assert_eq!(unread().await, 2, "fetching marks nothing");
+
+    let first: u64 = page["messages"][0]["id"].as_str().unwrap().parse().unwrap();
+    let refused = send(
+        &app,
+        post_json(
+            "/dashboard/api/rooms/ops/read",
+            Some(&cookie),
+            json!({ "upTo": first }),
+            Some(ORIGIN),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(
+        refused.status, 403,
+        "only the dashboard's own page may post"
+    );
+    let r = act(&app, &cookie, "/rooms/ops/read", json!({ "upTo": first })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(unread().await, 1, "what came after stays unread");
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms/nowhere/read",
+        json!({ "upTo": first }),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+}
+
 /// The operator agent runs rooms from the dashboard under the room rules:
 /// it creates a room and is its admin, promotes, demotes, kicks, bans (with
 /// the key) and unbans, invites into a private room, posts signed messages

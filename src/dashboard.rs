@@ -600,6 +600,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/pin", post(api_pin))
         .route("/rooms", post(api_create_room))
         .route("/rooms/{room}/messages", get(api_room_messages))
+        .route("/rooms/{room}/read", post(api_room_read))
         .route("/rooms/{room}/invites", post(api_create_invite))
         .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
@@ -1869,6 +1870,36 @@ async fn api_room_messages(
             Json(json!({ "room": room.as_str(), "messages": messages, "next": page.next }))
                 .into_response()
         }
+        Err(e) => error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadBody {
+    up_to: u64,
+}
+
+/// `POST /dashboard/api/rooms/{room}/read {"upTo"}`: the page has shown the
+/// room up to message `upTo`, so that much of it is read for the operator.
+async fn api_room_read(
+    State(ctx): State<Ctx>,
+    Path(room): Path<String>,
+    Json(body): Json<ReadBody>,
+) -> Response {
+    let op = match ctx.operator() {
+        Ok(op) => op,
+        Err(r) => return *r,
+    };
+    let room = match RoomName::parse(&room) {
+        Ok(room) => room,
+        Err(e) => return error(&e),
+    };
+    if let Err(e) = op.present(&ctx.bus).await {
+        return error(&e);
+    }
+    match ctx.bus.mark_room_read(op.name(), &room, body.up_to) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => error(&e),
     }
 }

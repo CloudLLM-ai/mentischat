@@ -256,3 +256,67 @@ test('the chart keeps the shorter bar in front and draws nothing for zero', () =
   assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<div class="save-desc">1 kick, 2 bans</div>');
   assert.equal(context.roomChanges({ invites: 0, kicks: 0, bans: 0 }), '');
 });
+
+// The page with one element per id, a tab that can be hidden and the posts it made.
+function readingPage() {
+  const els = new Map(), posts = [];
+  const element = () => ({innerHTML: '', scrollHeight: 100, scrollTop: 100, clientHeight: 0, addEventListener() {}, querySelectorAll() { return []; }});
+  const document = {hidden: false, getElementById: id => els.get(id) ?? els.set(id, element()).get(id), addEventListener() {}};
+  const context = vm.createContext({
+    document, window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: (url, opts) => { if (opts?.method === 'POST') posts.push([url, JSON.parse(opts.body)]); return new Promise(() => {}); },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  state.overview = {dashboard: {operator: {name: 'Operator'}}, rooms: []};
+  state.room = 'lobby';
+  const show = ids => {
+    state.chat = {room: 'lobby', error: null, messages: ids.map(id => ({id: String(id), from: 'Vega', room: 'lobby', text: 'hi', signed: true, verified: true, createdAt: 0}))};
+    context.drawChat({room: 'lobby'}, 'member');
+  };
+  return {context, state, document, els, posts, show};
+}
+
+test('a room on screen is marked read up to its newest message, once', () => {
+  const {document, els, posts, show} = readingPage();
+  show([3, 7]);
+  show([3, 7]);
+  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', {upTo: 7}]]);
+  // A hidden tab has shown nothing, and neither has a log scrolled away from its end.
+  document.hidden = true;
+  show([3, 7, 8]);
+  document.hidden = false;
+  const log = els.get('chat-log');
+  log.scrollHeight = 500;
+  log.scrollTop = 0;
+  show([3, 7, 8]);
+  assert.equal(posts.length, 1);
+  log.scrollTop = 500;
+  show([3, 7, 8]);
+  assert.deepEqual(posts[1], ['/dashboard/api/rooms/lobby/read', {upTo: 8}]);
+});
+
+test('a room is not marked read while its linked message is still to be scrolled to', () => {
+  const {state, els, posts, show} = readingPage();
+  const link = (status, scrolled, key = 'lobby') => { state.highlight = {view: 'rooms', key, id: '3', status, scrolled}; show([3, 7]); };
+  link('seeking', false);
+  link('found', false);
+  assert.deepEqual(posts, []);
+  // Scrolled to it, away from the end: the newest message is not on screen.
+  const log = els.get('chat-log');
+  log.scrollHeight = 500;
+  log.scrollTop = 0;
+  link('found', true);
+  assert.deepEqual(posts, []);
+  log.scrollTop = 500;
+  link('found', true);
+  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', {upTo: 7}]]);
+  // A link into another room, or to a message that is gone, holds nothing back.
+  for (const [status, key] of [['seeking', 'other'], ['missing', 'lobby']]) {
+    const fresh = readingPage();
+    fresh.state.highlight = {view: 'rooms', key, id: '3', status, scrolled: false};
+    fresh.show([3, 7]);
+    assert.equal(fresh.posts.length, 1, status);
+  }
+});

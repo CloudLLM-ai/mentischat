@@ -159,7 +159,7 @@ const state = {
   envOpen: false,
   envDrafts: {},
   openCards: new Set(),
-  openFolds: new Set(),
+  openFolds: new Set(), readUpTo: new Map(),
   newRoom: false,
   takeovers: new Map(),
   drafts: Object.create(null),
@@ -875,6 +875,21 @@ function chatMessage(m) {
   return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}${hl ? ' hl' : ''}" style="--who:#${who}"${m.id != null ? ` data-id="${esc(m.id)}"` : ''}${hl ? ' aria-current="true"' : ''}><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body">${body}</div></div>`;
 }
 
+// Tell the daemon how far the open room has been shown: only with the page in
+// view and the log at its end, and only when there is something newer. While a
+// linked message is being looked for, the log has yet to move to it.
+function markShown(room, messages) {
+  const log = $('chat-log');
+  if (document.hidden || !log || log.scrollHeight - log.scrollTop - log.clientHeight >= 40) return;
+  const h = state.highlight;
+  if (h && h.view === 'rooms' && h.key === lower(room) && (h.status === 'seeking' || (h.status === 'found' && !h.scrolled))) return;
+  const newest = messages.reduce((top, m) => Math.max(top, Number(m.id) || 0), 0);
+  const key = lower(room), before = state.readUpTo.get(key) || 0;
+  if (newest <= before) return;
+  state.readUpTo.set(key, newest);
+  post(`/rooms/${enc(room)}/read`, { upTo: newest }).catch(() => state.readUpTo.set(key, before));
+}
+
 function drawChat(r, st) {
   const slot = $('chat-slot');
   if (!slot) return;
@@ -889,6 +904,7 @@ function drawChat(r, st) {
     const atBottom = existing.scrollHeight - existing.scrollTop - existing.clientHeight < 40;
     existing.innerHTML = log;
     if (atBottom) existing.scrollTop = existing.scrollHeight;
+    if (lower(c.room || '') === lower(r.room)) markShown(r.room, c.messages);
     return;
   }
   slot.innerHTML = `<div class="chat"><div class="log" id="chat-log">${log}</div>
@@ -897,6 +913,7 @@ function drawChat(r, st) {
       <button class="btn btn-primary" type="submit">Send</button></form>
       <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = logEl.scrollHeight;
+  if (lower(c.room || '') === lower(r.room)) markShown(r.room, c.messages);
   const form = $('chat-form');
   if (form) {
     const text = $('chat-text');

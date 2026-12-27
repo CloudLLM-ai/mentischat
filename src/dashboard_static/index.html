@@ -553,7 +553,7 @@ const AGENT_COLUMNS = [
   ['name', 'Name'], ['provider', 'Provider'], ['harness', 'Harness / model'],
   ['listening', 'Status'], ['rooms', 'Rooms'], ['unread', 'Unread'], ['seen', 'Last seen'], ['key', 'Key'],
 ];
-// Numbers line up on the right; on a narrower screen the provider and key move under the name.
+// The number columns keep to one line; on a narrower screen the provider and key move under the name.
 const COLUMN_CLASS = { rooms: ' class="n"', unread: ' class="n"', provider: ' class="wide"', key: ' class="wide"' };
 function renderAgents() {
   const A = state.agents;
@@ -1349,7 +1349,7 @@ function roomChanges(r) {
   const parts = [['invite', r.invites], ['kick', r.kicks], ['ban', r.bans]]
     .filter(([, n]) => n > 0)
     .map(([what, n]) => `${num(n)} ${what}${n === 1 ? '' : 's'}`);
-  return parts.length ? `<div class="save-desc">${parts.join(', ')}</div>` : '';
+  return parts.length ? `<br><small class="muted">${parts.join(', ')}</small>` : '';
 }
 
 function renderTimelineSvg(points) {

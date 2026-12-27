@@ -253,7 +253,7 @@ test('the chart keeps the shorter bar in front and draws nothing for zero', () =
   assert.ok(first.indexOf('<rect x=') < first.indexOf('<rect class="got"'));
   assert.equal(second.split('<rect').length - 1, 1);
   assert.match(svg, /from 1 Jan \d\d:\d\d to 4 Jan|from 31 Dec \d\d:\d\d to 3 Jan/);
-  assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<div class="save-desc">1 kick, 2 bans</div>');
+  assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<br><small class="muted">1 kick, 2 bans</small>');
   assert.equal(context.roomChanges({ invites: 0, kicks: 0, bans: 0 }), '');
 });
 
@@ -395,4 +395,18 @@ test('a page drawn again keeps a log where its reader left it, and only that roo
   logs['mail-log'].scrollTop = 40;
   context.renderMail();
   assert.equal(logs['mail-log'].scrollTop, 40);
+});
+
+test('table columns are on the left; only buttons and a phone card\'s values are on the right', () => {
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  const right = [...css.matchAll(/([^{}\n][^{}]*)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => /text-align:\s*(right|end)/.test(body))
+    .map(([, selector]) => selector.trim());
+  assert.deepEqual(right, [
+    '.plot .y', // a chart's axis, not a table
+    '.actions',
+    '.rooms-table td[data-label]',
+    '.agents-table td[data-label]',
+  ]);
+  assert.doesNotMatch(html, /text-align:\s*(right|end)|align="right"/);
 });

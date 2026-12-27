@@ -2562,6 +2562,45 @@ impl Bus {
             .map(|(page, _)| page)
     }
 
+    /// Mark `room` read for its member `agent` up to message `up_to`, the
+    /// newest one it was shown. Nothing is handed out: later posts and direct
+    /// mail stay unread, and an id at or behind what was read changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered`; `room_not_found`; `not_a_member`; `shutting_down`.
+    pub fn mark_room_read(
+        &self,
+        agent: &AgentName,
+        room: &RoomName,
+        up_to: u64,
+    ) -> Result<(), MailErr> {
+        let (state, agent) = self.active(agent)?;
+        let found =
+            state
+                .rooms
+                .get(room.folded().as_str())
+                .ok_or_else(|| MailErr::RoomNotFound {
+                    room: room.to_string(),
+                })?;
+        // Held so close sees the new position in its snapshot.
+        let _gate = self.send_gate.enter();
+        match found.mark_read(&agent, up_to) {
+            Some(moved) => {
+                if moved {
+                    self.journal_position(room);
+                }
+                Ok(())
+            }
+            None => Err(rooms::not_in_room(
+                &found,
+                &found.inner.lock(),
+                &agent,
+                room,
+            )),
+        }
+    }
+
     /// Mark all of `agent`'s waiting direct mail read, leaving its room posts
     /// unread: what a view that shows only direct mail has shown.
     ///

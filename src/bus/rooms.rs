@@ -467,6 +467,31 @@ impl Room {
 }
 
 impl Room {
+    /// Mark every message up to `up_to` read for the member `me`, handing none
+    /// out, so later posts stay unread. `true` when its position moved; `None`
+    /// when it is not a member.
+    pub(super) fn mark_read(&self, me: &Agent, up_to: u64) -> Option<bool> {
+        let mut guard = self.inner.lock();
+        let st = &mut *guard;
+        let key = Key::fold(&me.name);
+        let member = st.members.get(key.as_str())?;
+        let id = up_to.min(st.head());
+        if id <= member.cursor && id <= member.acknowledged {
+            return Some(false);
+        }
+        let cursor = member.cursor.max(id);
+        let left = st.unread_count(member, cursor);
+        let settled = (st.appended - member.own).saturating_sub(left as u64);
+        let member = st
+            .members
+            .get_mut(key.as_str())
+            .expect("the member was just found");
+        member.cursor = cursor;
+        member.acknowledged = member.acknowledged.max(id);
+        member.settled = settled;
+        Some(true)
+    }
+
     /// Advance the durable position only once a lease from the same membership
     /// (`member_gen`) is settled. Returns `true` when that membership is still
     /// current.

@@ -794,6 +794,14 @@ impl Bus {
         self.journal_push(ops)
     }
 
+    /// A member's read position in `room` moved without mail handed out. A
+    /// failed commit stays queued, is reported by health and retried.
+    pub(super) fn journal_position(&self, room: &crate::names::RoomName) {
+        if self.journal.is_some() {
+            let _ = self.journal_push(vec![Op::Room(room.folded(), None)]);
+        }
+    }
+
     /// The agent under `folded` left the roster with its mail.
     pub(super) fn journal_forget_to(&self, folded: &str) {
         let _ = self.journal_push(vec![Op::ForgetTo(folded.to_string())]);

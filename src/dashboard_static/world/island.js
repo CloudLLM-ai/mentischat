@@ -8,6 +8,8 @@ import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, GREENS, glow, sapling } fro
 /** The sea lies this far below the grass. */
 const SEA = -10;
 const LEAF = [0, 0, 0, 0];
+/** The line round the mark. */
+const OUTLINE = 0x0a1030;
 const SHORE_STEPS = 72;
 /** Spacing of the jittered grid the greenery grows on. */
 const STEP = 27;
@@ -32,11 +34,32 @@ export function plaza() {
   return g;
 }
 
+/** Runs of the cells that touch a cell of `runs`, corners included, and are in none. */
+function around(runs) {
+  const lit = new Set(), rows = new Map();
+  for (const [x, y, n] of runs) for (let a = x; a < x + n; a++) lit.add(`${a},${y}`);
+  for (const [x, y, n] of runs) {
+    for (let b = y - 1; b <= y + 1; b++) {
+      if (!rows.has(b)) rows.set(b, new Set());
+      for (let a = x - 1; a <= x + n; a++) if (!lit.has(`${a},${b}`)) rows.get(b).add(a);
+    }
+  }
+  return [...rows].flatMap(([y, xs]) => [...xs].sort((a, b) => a - b).reduce((out, x) => {
+    const last = out.at(-1);
+    if (last && last[0] + last[2] === x) last[2]++;
+    else out.push([x, y, 1]);
+    return out;
+  }, []));
+}
+
 /** The Mentis mark from its runs of lit cells (`[x, y, length]` on a `w` × `h` grid), standing
- * round the origin. */
+ * round the origin. A plain navy line a cell wide goes round the lit cells, into the gaps too,
+ * and stands just proud of them, so the shape reads through its own soft light. */
 export function mark(runs, w, h) {
   const g = new Geo(), cell = 1.35;
-  for (const [x, y, n] of runs) g.box((x - w / 2) * cell, (h - y) * cell, -4, n * cell, cell, 8, TEAL, glow(0.75));
+  const row = ([x, y, n], z, depth, color, paint) => g.box((x - w / 2) * cell, (h - y) * cell, z, n * cell, cell, depth, color, paint);
+  for (const run of runs) row(run, -4, 8, TEAL, glow(0.3));
+  for (const run of around(runs)) row(run, -4.4, 8.8, OUTLINE);
   return g;
 }
 

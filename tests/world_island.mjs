@@ -77,9 +77,36 @@ test('the island becomes a town at 16 rooms', () => {
   assert.equal(island(CITY_ROOMS).city, true);
 });
 
-test('the mark stands as tall as its runs', () => {
-  const g = mark([[0, 0, 4]], 56, 36);
-  assert.ok(g.vertices > 0 && g.vertices % 24 === 0);
+/** The boxes of the mark of `runs` on a `w` × `h` grid: the cells each covers, how far it
+ * reaches forward, its colour and how much it glows. */
+function markBoxes(runs, w, h) {
+  const g = mark(runs, w, h), cell = 1.35, boxes = [];
+  for (let first = 0; first < g.vertices; first += 24) {
+    const at = Array.from({ length: 24 }, (_, i) => g.position.slice((first + i) * 3, (first + i) * 3 + 3));
+    const low = k => Math.min(...at.map(p => p[k])), high = k => Math.max(...at.map(p => p[k]));
+    const x = Math.round(low(0) / cell + w / 2), y = Math.round(h - low(1) / cell), n = Math.round((high(0) - low(0)) / cell);
+    boxes.push({
+      cells: Array.from({ length: n }, (_, i) => `${x + i},${y}`), front: high(2),
+      color: g.color.slice(first * 3, first * 3 + 3), glows: g.meta[first * 4 + 2],
+    });
+  }
+  return boxes;
+}
+
+test('a navy line goes round every lit cell of the mark, into its gaps', () => {
+  // Two cells with a gap of one between them, and one alone below.
+  const boxes = markBoxes([[1, 1, 1], [3, 1, 1], [2, 4, 1]], 6, 6);
+  const lit = boxes.filter(b => b.glows > 0), line = boxes.filter(b => b.glows === 0);
+  assert.deepEqual(lit.flatMap(b => b.cells).sort(), ['1,1', '2,4', '3,1']);
+  const want = new Set();
+  for (const [x, y] of [[1, 1], [3, 1], [2, 4]]) for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) if (a || b) want.add(`${x + a},${y + b}`);
+  assert.deepEqual(line.flatMap(b => b.cells).sort(), [...want].sort(), 'each once');
+  assert.ok(want.has('2,1'), 'the gap is lined');
+  for (const b of lit) assert.ok(Math.abs(b.glows - 0.3) < 1e-6);
+  for (const b of line) {
+    assert.deepEqual(b.color, [10 / 255, 16 / 255, 48 / 255]);
+    assert.ok(b.front > lit[0].front, 'proud of the teal');
+  }
 });
 
 test('a town has one car for every second room, and a smaller island none', () => {

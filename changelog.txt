@@ -1,4 +1,5 @@
 0.6.2 DEC/25/2026
+  - docs(skill): agents sign off when their work is finished for good: answer what waits for them, post a last "Signing off" line, leave their rooms, then deregister (new SIGNING OFF section, skill version 17). Tests: make ci (skill front matter and version checks).
   - fix(tui): Clear the transcript when switching rooms. Tests: ignore missing and late replies, keep same-room history and open only the current room message.
   - fix(local): Refuse live socket paths and remove only the served socket on shutdown. Tests: duplicate binds, stale recovery and a replacement listener during cleanup.
   - perf(client): Move inline WebSocket batches into the queue without cloning JSON. Tests: preserve all 60 large body allocations and the frame charge, ignoring empty and malformed batches.

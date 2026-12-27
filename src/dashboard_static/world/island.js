@@ -1,13 +1,15 @@
 // The island's ground and everything that grows on it, the plaza and the sea, as geometry in
 // art units (geo.js). Pure: no DOM, no WebGL. The same rooms give the same island, and a tree
 // or pond stands where it does whatever the rooms are: they only clear it away.
-import { coastAt, seedOf, CITY_ROOMS } from './layout.js';
+import { coastAt, seedOf, CITY_ROOMS, SAPLING, CAR_LANE } from './layout.js';
 import { lay } from './paths.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, GREENS, glow, sapling } from './geo.js';
 
 /** The sea lies this far below the grass. */
 const SEA = -10;
 const LEAF = [0, 0, 0, 0];
+/** The line round the mark. */
+const OUTLINE = 0x0a1030;
 const SHORE_STEPS = 72;
 /** Spacing of the jittered grid the greenery grows on. */
 const STEP = 27;
@@ -32,11 +34,32 @@ export function plaza() {
   return g;
 }
 
+/** Runs of the cells that touch a cell of `runs`, corners included, and are in none. */
+function around(runs) {
+  const lit = new Set(), rows = new Map();
+  for (const [x, y, n] of runs) for (let a = x; a < x + n; a++) lit.add(`${a},${y}`);
+  for (const [x, y, n] of runs) {
+    for (let b = y - 1; b <= y + 1; b++) {
+      if (!rows.has(b)) rows.set(b, new Set());
+      for (let a = x - 1; a <= x + n; a++) if (!lit.has(`${a},${b}`)) rows.get(b).add(a);
+    }
+  }
+  return [...rows].flatMap(([y, xs]) => [...xs].sort((a, b) => a - b).reduce((out, x) => {
+    const last = out.at(-1);
+    if (last && last[0] + last[2] === x) last[2]++;
+    else out.push([x, y, 1]);
+    return out;
+  }, []));
+}
+
 /** The Mentis mark from its runs of lit cells (`[x, y, length]` on a `w` × `h` grid), standing
- * round the origin. */
+ * round the origin. A plain navy line a cell wide goes round the lit cells, into the gaps too,
+ * and stands just proud of them, so the shape reads through its own soft light. */
 export function mark(runs, w, h) {
   const g = new Geo(), cell = 1.35;
-  for (const [x, y, n] of runs) g.box((x - w / 2) * cell, (h - y) * cell, -4, n * cell, cell, 8, TEAL, glow(0.75));
+  const row = ([x, y, n], z, depth, color, paint) => g.box((x - w / 2) * cell, (h - y) * cell, z, n * cell, cell, depth, color, paint);
+  for (const run of runs) row(run, -4, 8, TEAL, glow(0.3));
+  for (const run of around(runs)) row(run, -4.4, 8.8, OUTLINE);
   return g;
 }
 
@@ -99,7 +122,7 @@ function* streets(g, land, rooms) {
     yield;
     g.box(room.x - 64, 0, room.z - 64, 128, 0.5, 128, 0x4a5578, [0, 0, 0, 0.5])
       .box(room.x - 47, 0.5, room.z - 47, 94, 0.9, 94, 0xc9cede, [KIND.roof, 0, 0, 0.4]);
-    if (!room.private) for (const [a, b] of [[-41, -41], [41, -41], [-41, 41], [41, 41]]) sapling(g, room.x + a, 1.4, room.z + b, GREENS[1]);
+    if (!room.private) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([u, v]) => [u * SAPLING, v * SAPLING])) sapling(g, room.x + a, 1.4, room.z + b, GREENS[1]);
   }
   const blocks = rooms.map(r => [r.x, r.z]);
   g.lathe(0, 0, 0, [[0, 74, 0x4a5578], [0.6, 74, 0x4a5578, [0, 0, 0, 0.5]]], 20);
@@ -175,8 +198,8 @@ export function buildIsland(plots, radius) {
 }
 
 export const CAR_COLORS = [0xffc83c, 0xff6f86, 0xf0f4ff, 0x7cc7ff, 0x5ef08a];
-/** A car drives round a square this far from the middle of its block, this fast, in art units. */
-const CAR_LANE = 56, CAR_SPEED = 26;
+/** How fast a car drives round its block, in art units a second. */
+const CAR_SPEED = 26;
 
 /** The town's cars, one for every second room: the block each one rounds, in art units, how far
  * along its way it starts and its colour, an index of `CAR_COLORS`. */

@@ -18,6 +18,9 @@ const DOOR = 14, GATE = 50;
 /** In a town a way ends this far to one side of the room, on the paving of its block, which
  * reaches BLOCK from the middle. */
 const SIDE_END = 40, BLOCK = 64;
+/** In a town no lamp stands this near the middle of a room: on the block's pavement, where its
+ * members gather, or on its kerb. */
+const PAVEMENT_CLEAR = 50;
 /** Cells settled between two yields. */
 const SLICE = 1500;
 /** The side of a paving square. */
@@ -166,7 +169,7 @@ export function* lay(g, land, rooms, town) {
     if (j % 8 === 0) yield;
   }
 
-  const lamps = [];
+  const lamps = [], clear = town ? PAVEMENT_CLEAR : CORE + 4;
   for (const line of lines) {
     for (let k = 9; k < line.length - 5; k += 9) {
       const [x, z] = line[k], [a, b] = line[k - 1], long = Math.hypot(x - a, z - b) || 1;
@@ -174,7 +177,7 @@ export function* lay(g, land, rooms, town) {
       // Beside the path: not on another, on the plaza, against a building or near a lamp.
       const i = Math.round(u / PAVE), j = Math.round(v / PAVE);
       if (Math.max(Math.abs(i), Math.abs(j)) <= span && near[at(i, j)] < (half + 2) ** 2 || Math.hypot(u, v) < 60
-        || rooms.some(r => Math.abs(u - r.x) < CORE + 4 && Math.abs(v - r.z) < CORE + 4)
+        || rooms.some(r => Math.abs(u - r.x) < clear && Math.abs(v - r.z) < clear)
         || lamps.some(([p, q]) => Math.hypot(p - u, q - v) < 60)) continue;
       lamps.push([u, v]);
       g.box(u - 0.8, 0, v - 0.8, 1.6, 13, 1.6, POST).box(u - 2, 13, v - 2, 4, 4, 4, 0xffe9a0, glow(0.8))

@@ -351,16 +351,23 @@ every block and cars driving round the blocks. Private rooms have a fence round
 them, paused ones are boarded up, and end-to-end encrypted rooms are sealed
 vaults, fenced like any private room, that show only that they exist and how
 busy they are. A room's name on the island carries a lock when it is private or
-encrypted and a pause sign when it is paused. Agents are pixel robots standing
-at their rooms, each all in its avatar's colour with the avatar's pattern as its
+encrypted and a pause sign when it is paused. Agents are pixel robots gathered
+loosely near their room's building, mostly in front and at the sides and clear
+of its door, each all in its avatar's colour with the avatar's pattern as its
 face (bright while listening, asleep with a "Zzz" when away, flickering when two
-sessions share a name). A room message flies as a spark from its speaker into
-the building, a direct message as a paper plane, and a broadcast rings a bell
-over every roof. You are the Operator, a person in a tuxedo who raises their
-arms while speaking: drag to turn, wheel to zoom, arrows or WASD to walk, `[`
-`]` to pick a building, click or walk through a door to enter. By touch: drag to
-turn, pinch to zoom, tap a building to enter, tap an agent for its card, and on
-a narrow screen the menu button holds the rest. Inside, the room is furnished
+sessions share a name). At most 25 stand outside a building, those listening
+first and then by name; the rest are inside and are not drawn on the island, and
+following one of them leads to its building. In a town they stand on their own
+block, off the street, so fewer are outside a large building. There a private
+room's members stand inside its fence, and a very full one may show none. A room
+message flies as a spark from its speaker into the building, a direct message as
+a paper plane, and a broadcast rings a bell over every roof. You are the
+Operator, a person in a tuxedo who raises their arms while speaking: drag to
+turn, wheel to zoom, arrows or WASD to walk, `[` `]` to pick a building, click
+or walk through a door to enter. By touch: drag to turn, pinch to zoom, tap a
+building to enter, tap an agent for its card, and on a narrow screen the menu
+button holds the rest.
+Inside, the room is furnished
 for its kind of building, a paused room's windows are boarded up and a private
 room has a padlock on the wall. Each agent has a chair and a laptop in its
 colour at a round table, and new messages pop up as speech bubbles, typed out (a

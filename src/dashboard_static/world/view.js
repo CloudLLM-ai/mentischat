@@ -107,6 +107,7 @@ class WorldView {
     this.plotIndex = new Map();
     this.spriteOf = new Map();
     this.spriteAt = [];
+    this.inside = new Map();
     this.opSprite = -1;
     // Where each agent stood when last placed (kept after it goes, for its fade-out), and the
     // agent action card when open: `{ key, name, view, pending, info }`.
@@ -583,6 +584,8 @@ class WorldView {
     if (!s) return;
     const w = this.world;
     const list = [];
+    /** Agents inside their building, who are not drawn: where each would start from. */
+    this.inside = new Map();
     if (this.mode === 'island') {
       const groups = new Map(), loose = [];
       for (const a of w.agents.values()) {
@@ -596,9 +599,18 @@ class WorldView {
       for (const [key, members] of groups) {
         const plot = this.plots[this.plotIndex.get(key)];
         members.sort((x, y) => (x.key < y.key ? -1 : 1));
-        const spots = standingSpots(plot, members.length);
-        // Round their building, facing out from it.
-        members.forEach((a, i) => list.push(this.spriteFor(a, spots[i][0], spots[i][1], Math.atan2(spots[i][0] - plot.x, spots[i][1] - plot.z))));
+        const spots = standingSpots({ ...plot, ground: plot.building.ground, walls: plot.building.walls },
+          members.map(a => ({ name: a.key, listening: a.listening })), { plots: this.plots, radius: this.radius });
+        // Gathered near their building, facing out from it. The rest are inside: not drawn, and
+        // what starts from them starts at its door.
+        members.forEach((a, i) => {
+          if (!spots[i]) {
+            this.inside.set(a.key, [plot.x, 0, plot.z + plot.building.ground.z1]);
+            return;
+          }
+          const [x, z] = spots[i];
+          list.push(this.spriteFor(a, x, z, Math.atan2(x - plot.x, z - plot.z)));
+        });
       }
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
       loose.forEach((a, i) => {
@@ -624,6 +636,7 @@ class WorldView {
     this.spriteAt = list;
     this.spriteOf = new Map(list.map((sp, i) => [sp.key, i]));
     for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
+    for (const [key, door] of this.inside) this.spots.set(key, door);
     this.opSprite = operator ? list.length - 1 : -1;
     s.setSprites(list);
     this.stats.rooms = w.rooms.size;
@@ -828,7 +841,10 @@ class WorldView {
 
   spritePos(name, lift = 1.6) {
     const i = this.spriteOf.get(lower(name));
-    if (i === undefined) return null;
+    if (i === undefined) {
+      const door = this.inside.get(lower(name));
+      return door ? [door[0], lift, door[2]] : null;
+    }
     const sp = this.spriteAt[i];
     const a = this.scene.sprites.arrays.aPlace;
     return [a[i * 4], (sp.y ?? 0) + lift, a[i * 4 + 2]];

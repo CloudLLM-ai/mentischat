@@ -176,6 +176,7 @@ fn dashboard_pins_selected_recipient_and_routes_paste_and_escape() {
             ..Default::default()
         }],
         agents_total: 1,
+        you: None,
         messages_sent: 0,
     };
     let (tx, rx) = std::sync::mpsc::channel();

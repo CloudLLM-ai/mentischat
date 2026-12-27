@@ -75,8 +75,9 @@ export function messagesToEvents(room, page) {
  * | 'offline')` says which source is in use. `api(path)` is the dashboard's JSON fetch.
  */
 export class Feed {
-  constructor({ api, onEvent, onMode = () => {}, EventSourceImpl = globalThis.EventSource }) {
+  constructor({ api, onEvent, onMode = () => {}, showsLatest = () => true, EventSourceImpl = globalThis.EventSource }) {
     this.api = api;
+    this.showsLatest = showsLatest;
     this.onEvent = onEvent;
     this.onMode = onMode;
     this.ES = EventSourceImpl;
@@ -93,6 +94,7 @@ export class Feed {
     this.roomGen = 0;
     this.roomTimer = null;
     this.roomSeen = new Map();
+    this.roomRead = new Map();
     this.latest = null;
     this.secure = new Set();
   }
@@ -315,13 +317,27 @@ export class Feed {
     });
   }
 
+  /**
+   * Tell the daemon the open hall has shown `room` up to message `upTo`: only with the page in
+   * view and the hall at its newest message (`showsLatest`), and only when the id rises.
+   */
+  markShown(room, upTo) {
+    const key = room.toLowerCase(), before = this.roomRead.get(key) ?? 0;
+    if (globalThis.document?.hidden || !this.showsLatest() || upTo <= before) return;
+    this.roomRead.set(key, upTo);
+    Promise.resolve(this.api(`/rooms/${encodeURIComponent(room)}/read`, { method: 'POST', body: JSON.stringify({ upTo }) }))
+      .catch(() => this.roomRead.set(key, before));
+  }
+
   async loadHistory(room, gen = this.roomGen) {
     try {
       const page = await this.api(`/rooms/${encodeURIComponent(room)}/messages`);
       if (this.stopped || this.roomGen !== gen) return;
       const events = messagesToEvents(room, page);
       for (const e of events) this.onEvent(e, true);
-      this.roomSeen.set(room.toLowerCase(), Math.max(0, ...events.map(e => Number(e.data.id) || 0)));
+      const top = Math.max(0, ...events.map(e => Number(e.data.id) || 0));
+      this.roomSeen.set(room.toLowerCase(), top);
+      this.markShown(room, top);
     } catch { /* not a member, or a secure room: the hall shows what it can */ }
   }
 
@@ -339,6 +355,7 @@ export class Feed {
         top = Math.max(top, id);
       }
       this.roomSeen.set(room.toLowerCase(), top);
+      this.markShown(room, top);
     } catch { /* shown elsewhere */ }
     if (!this.stopped && this.roomGen === gen) {
       this.roomTimer = this.later(() => {

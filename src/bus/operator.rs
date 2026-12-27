@@ -10,8 +10,8 @@ use serde::Serialize;
 use super::clock::rfc3339_ms;
 use super::log::Msg;
 use super::signed::{Ban, OperatorId, Role};
-use super::state::Key;
-use super::{roster_row, Bus, MailErr, Stats, MAX_OVERVIEW_AGENTS};
+use super::state::{Key, State};
+use super::{roster_row, Bus, MailErr, OperatorSelf, Stats, MAX_OVERVIEW_AGENTS};
 use crate::signed::Envelope;
 
 /// The base name of the copy of the database made, verified, before the first
@@ -43,6 +43,8 @@ pub struct OperatorAgent {
     /// Messages waiting for it, direct and room, including those a stream
     /// has taken and it has not acknowledged (the roster's count).
     pub queued: i64,
+    /// The direct messages among `queued`.
+    pub direct: i64,
     /// Its bound key's fingerprint; `None` for a keyless name.
     pub fingerprint: Option<String>,
     /// How many rooms it is in.
@@ -131,15 +133,18 @@ pub struct OperatorRoomMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorView {
-    /// The first [`MAX_OVERVIEW_AGENTS`] agents, sorted by name.
+    /// Agents other than the operator, sorted by name: at most
+    /// [`MAX_OVERVIEW_AGENTS`].
     pub agents: Vec<OperatorAgent>,
-    /// Agents on the roster in all.
+    /// Agents on the roster in all, the operator left out.
     pub agents_total: usize,
+    /// The operator; `None` when the daemon has none.
+    pub you: Option<OperatorSelf>,
     /// Every room, sorted by name.
     pub rooms: Vec<OperatorRoom>,
     /// Messages sent since the daemon started.
     pub messages_sent: u64,
-    /// Unread messages held.
+    /// Unread direct messages held for agents: the operator's are in `you`.
     pub unread: i64,
     /// Read messages kept for `history`.
     pub read: i64,
@@ -148,6 +153,12 @@ pub struct OperatorView {
     /// The rooms the operator is not in and why (full, unsigned, a journal at
     /// its cap, ...), encrypted ones left out: what `/broadcast` cannot reach.
     pub unseated: Vec<OperatorGap>,
+}
+
+/// Whether the agent called `name` is the operator `you`.
+pub(super) fn is_you(you: &Option<OperatorSelf>, name: &str) -> bool {
+    you.as_ref()
+        .is_some_and(|y| y.name.eq_ignore_ascii_case(name))
 }
 
 /// A room the operator is in, as [`Bus::operator_rooms`] lists it.
@@ -397,6 +408,18 @@ impl Bus {
         rooms
     }
 
+    /// The operator's own entry in `state`'s roster, for the views that show
+    /// it apart from the agents.
+    pub(super) fn operator_self(&self, state: &State) -> Option<OperatorSelf> {
+        let id = self.state.operator.get()?;
+        let agent = state.agent(&id.name, Key::fold(&id.name).as_str()).ok()?;
+        let st = agent.inner.lock();
+        Some(OperatorSelf {
+            name: agent.name.to_string(),
+            direct: (st.unread.len() + st.leased_direct()) as i64,
+        })
+    }
+
     /// The operator's view of every agent and room. Read-only.
     ///
     /// # Errors
@@ -406,10 +429,12 @@ impl Bus {
         let now = self.now_ms();
         let Stats { unread, read, .. } = self.stats().await?;
         let state = self.open()?;
+        let you = self.operator_self(state);
         let agents = state
             .agents_page(None, MAX_OVERVIEW_AGENTS)
             .0
             .iter()
+            .filter(|a| !is_you(&you, &a.name))
             .map(|a| {
                 let row = roster_row(state, a);
                 let st = a.inner.lock();
@@ -423,6 +448,7 @@ impl Bus {
                     harness_version: row.harness_version,
                     seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                     queued: row.queued,
+                    direct: row.direct,
                     fingerprint: st.key.map(|k| k.fingerprint()),
                     rooms: st.rooms.len(),
                     last_read: (row.last_read_ms != 0).then(|| rfc3339_ms(row.last_read_ms)),
@@ -483,10 +509,14 @@ impl Bus {
         rooms.sort_by_key(|r| r.room.to_ascii_lowercase());
         Ok(OperatorView {
             agents,
-            agents_total: state.roster.len(),
+            agents_total: state
+                .roster
+                .len()
+                .saturating_sub(usize::from(you.is_some())),
             rooms,
             messages_sent: state.messages_sent(),
-            unread,
+            unread: unread - you.as_ref().map_or(0, |y| y.direct).min(unread),
+            you,
             read,
             signatures_required: state.require_signatures,
             unseated: self

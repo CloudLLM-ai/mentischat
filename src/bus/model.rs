@@ -432,17 +432,29 @@ pub struct AgentOverview {
     pub presence: Presence,
 }
 
+/// The operator as the views show it: the person, apart from the agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorSelf {
+    /// The name the operator is registered under.
+    pub name: String,
+    /// Direct messages waiting for the operator. Room messages are not in it.
+    pub direct: i64,
+}
+
 /// The whole picture the terminal view needs in one read: the roster and how
 /// many messages have been sent since the daemon started.
 ///
 /// Built by [`crate::bus::Bus::overview`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overview {
-    /// Registered agents, sorted by name: the first [`MAX_OVERVIEW_AGENTS`].
+    /// Registered agents other than the operator, sorted by name: at most
+    /// [`MAX_OVERVIEW_AGENTS`].
     pub agents: Vec<AgentOverview>,
-    /// Agents on the roster in all, which exceeds `agents.len()` once the
-    /// roster passes [`MAX_OVERVIEW_AGENTS`].
+    /// Agents on the roster in all, the operator left out, which exceeds
+    /// `agents.len()` once the roster passes [`MAX_OVERVIEW_AGENTS`].
     pub agents_total: usize,
+    /// The operator; `None` when the daemon has none.
+    pub you: Option<OperatorSelf>,
     /// Messages accepted by `send` since this daemon process started.
     /// Expired, discarded and wiped mail still counts; the number never goes
     /// down and restarts at 0 with the process.

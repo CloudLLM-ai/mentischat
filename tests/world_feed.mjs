@@ -410,3 +410,40 @@ test('fallback polling invalidates in-flight overview/activity on live recovery 
     feed.stop();
   }
 });
+
+test('the open hall marks its room read up to the newest message, and only in view', async () => {
+  const posts = [];
+  let messages = [{ id: '4', from: 'Vega', createdAt: '2026-12-26T00:00:00.000Z', signed: true, verified: true, encrypted: false, text: 'one' }];
+  const api = async (path, opts) => {
+    if (opts?.method === 'POST') { posts.push([path, JSON.parse(opts.body)]); return { ok: true }; }
+    return { messages };
+  };
+  let replaying = false;
+  const feed = new Feed({ api, onEvent: () => {}, showsLatest: () => !replaying, EventSourceImpl: undefined });
+  feed.later = () => null;
+  feed.room = 'lobby';
+  await feed.loadHistory('lobby');
+  await feed.pollRoom('lobby');
+  assert.deepEqual(posts, [['/rooms/lobby/read', { upTo: 4 }]]);
+
+  messages = [...messages, { ...messages[0], id: '9' }];
+  globalThis.document = { hidden: true };
+  try {
+    await feed.pollRoom('lobby');
+    assert.equal(posts.length, 1, 'a hidden page has shown nothing');
+    document.hidden = false;
+    await feed.pollRoom('lobby');
+  } finally {
+    delete globalThis.document;
+  }
+  assert.deepEqual(posts[1], ['/rooms/lobby/read', { upTo: 9 }]);
+
+  // While the hall replays its history, a new post is not on screen.
+  messages = [...messages, { ...messages[0], id: '12' }];
+  replaying = true;
+  await feed.pollRoom('lobby');
+  assert.equal(posts.length, 2);
+  replaying = false;
+  await feed.pollRoom('lobby');
+  assert.deepEqual(posts[2], ['/rooms/lobby/read', { upTo: 12 }]);
+});

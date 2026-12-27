@@ -27,6 +27,7 @@ fn overview(agents: Vec<AgentOverview>) -> Overview {
         agents_total: agents.len(),
         agents,
         messages_sent: 0,
+        you: None,
     }
 }
 

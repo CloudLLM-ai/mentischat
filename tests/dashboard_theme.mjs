@@ -21,11 +21,11 @@ function page(storage = new Map()) {
   vm.runInContext(script, context);
   const state = vm.runInContext('state', context);
   state.overview = {
-    dashboard: {operator: {name: 'Operator'}}, rooms: [], agentsTotal: 2, messagesSent: 0, unread: 0, read: 0,
+    dashboard: {operator: {name: 'Operator'}}, rooms: [], agentsTotal: 1, messagesSent: 0, unread: 0, read: 0,
+    you: {name: 'Operator', direct: 0},
     signaturesRequired: true,
     agents: [
-      {name: 'Vega', provider: 'openai', fingerprint: 'aa bb cc', seenSecsAgo: 5, queued: 2, rooms: 1, description: '<b>bold</b>'},
-      {name: 'Operator', fingerprint: 'dd ee', seenSecsAgo: 1, queued: 0, rooms: 3},
+      {name: 'Vega', provider: 'openai', fingerprint: 'aa bb cc', seenSecsAgo: 5, queued: 5, direct: 2, rooms: 1, description: '<b>bold</b>'},
     ],
   };
   return { app, context, state, storage };
@@ -35,15 +35,64 @@ test('the overview shows the agents as a party, each with its portrait', () => {
   const { app, context } = page();
   context.renderOverview();
   const cards = app.innerHTML.split('<article class="party-member').slice(1);
-  assert.equal(cards.length, 2);
+  assert.equal(cards.length, 1);
   const vega = cards.find(c => c.includes('Vega'));
   assert.match(vega, /<span class="portrait" aria-hidden="true"><svg class="avatar"/);
   assert.match(vega, /data-act="message" data-name="Vega"/);
   assert.match(vega, /&lt;b&gt;bold&lt;\/b&gt;/, 'the description is escaped');
-  const op = cards.find(c => c.includes('Operator'));
-  assert.match(op, /^ op"/, 'the operator stands out');
-  assert.match(op, /fill="#ffd24a"/, 'and wears the gold crown');
-  assert.doesNotMatch(op, /data-act="message"/, 'nobody messages itself');
+  assert.match(vega, /Unread<\/dt><dd>5<\/dd>/, 'a card shows the number alone');
+  vm.runInContext('ACTIONS', context).layout({ dataset: { layout: 'table' } });
+  assert.match(app.innerHTML, /<td>5 <small class="muted">2 direct, 3 in rooms<\/small><\/td>/);
+});
+
+test('the operator is You: a tile and a line for its direct mail, and no count without it', () => {
+  const { app, context, state } = page();
+  context.renderOverview();
+  assert.match(app.innerHTML, /href="#mail"[^>]*><span class="label">You<\/span><span class="value">0<\/span>/);
+  assert.doesNotMatch(app.innerHTML, /for you<\/span>/, 'nothing waits, so nothing needs attention');
+  state.overview.you.direct = 3;
+  context.renderOverview();
+  assert.match(app.innerHTML, /<span class="value">3<\/span><span class="note">direct messages waiting/);
+  assert.match(app.innerHTML, /3 direct messages wait for you<\/span><a class="btn btn-sm" href="#mail">Open Mail<\/a>/);
+  assert.doesNotMatch(app.innerHTML, /Operator is away/);
+  state.overview.you = null;
+  context.renderOverview();
+  assert.doesNotMatch(app.innerHTML, /<span class="label">You<\/span>/);
+});
+
+test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
+  const els = new Map();
+  const context = vm.createContext({
+    document: {getElementById: id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id), addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {},
+    fetch: () => new Promise(() => {}), URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 2}});
+  assert.equal(els.get('mail-count').hidden, false);
+  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2<\/span><span class="visually-hidden">, 2 unread direct messages</);
+  context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 0}});
+  assert.equal(els.get('mail-count').hidden, true);
+  assert.equal(els.get('mail-count').innerHTML, '');
+});
+
+test('a room lists the operator first as You, without a count, and does not count it', () => {
+  const { app, context, state } = page();
+  const member = (agent, role, unread) => ({agent, role, unread});
+  state.overview.rooms = [{
+    room: 'lobby', signed: true, encrypted: false, public: true, messages: 1, invited: [], banned: [],
+    members: [member('Vega', 'participant', 4), member('Operator', 'operator', 19)],
+  }];
+  state.room = 'lobby';
+  // The stub answers every element with the page, so keep what was drawn first.
+  const drawn = [];
+  Object.defineProperty(app, 'innerHTML', {get: () => drawn[0] ?? '', set: html => drawn.push(html), configurable: true});
+  context.renderRoom();
+  assert.match(app.innerHTML, /Members <span class="count">1<\/span>/);
+  const you = app.innerHTML.indexOf('<strong>You (Operator)</strong>');
+  assert.ok(you > 0 && you < app.innerHTML.indexOf('<strong>Vega</strong>'));
+  assert.match(app.innerHTML, /4 unread/);
+  assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
 test('the party or the table, remembered by the browser', () => {
@@ -157,7 +206,7 @@ test('the overview lists what needs the operator, escaped', () => {
   context.renderOverview();
   const list = app.innerHTML.split('<ul class="todo">')[1].split('</ul>')[0];
   assert.equal(list.split('<li>').length - 1, 3);
-  assert.match(list, /<strong>Vega<\/strong> is away with 2 unread messages/);
+  assert.match(list, /<strong>Vega<\/strong> is away with 5 unread messages/);
   assert.match(list, /A second session connected as <strong>&lt;i&gt;Two&lt;\/i&gt;<\/strong>/);
   assert.match(list, /#hush<\/strong> is paused/);
   assert.doesNotMatch(list, /<i>/);
@@ -206,4 +255,144 @@ test('the chart keeps the shorter bar in front and draws nothing for zero', () =
   assert.match(svg, /from 1 Jan \d\d:\d\d to 4 Jan|from 31 Dec \d\d:\d\d to 3 Jan/);
   assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<div class="save-desc">1 kick, 2 bans</div>');
   assert.equal(context.roomChanges({ invites: 0, kicks: 0, bans: 0 }), '');
+});
+
+// The page with one element per id, a tab that can be hidden and the posts it made.
+function readingPage() {
+  const els = new Map(), posts = [];
+  const element = () => ({innerHTML: '', scrollHeight: 100, scrollTop: 100, clientHeight: 0, addEventListener() {}, querySelectorAll() { return []; }});
+  const document = {hidden: false, getElementById: id => els.get(id) ?? els.set(id, element()).get(id), addEventListener() {}};
+  const context = vm.createContext({
+    document, window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: (url, opts) => { if (opts?.method === 'POST') posts.push([url, JSON.parse(opts.body)]); return new Promise(() => {}); },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  state.overview = {dashboard: {operator: {name: 'Operator'}}, rooms: []};
+  state.room = 'lobby';
+  const show = ids => {
+    state.chat = {room: 'lobby', error: null, messages: ids.map(id => ({id: String(id), from: 'Vega', room: 'lobby', text: 'hi', signed: true, verified: true, createdAt: 0}))};
+    context.drawChat({room: 'lobby'}, 'member');
+  };
+  return {context, state, document, els, posts, show};
+}
+
+test('a room on screen is marked read up to its newest message, once', () => {
+  const {document, els, posts, show} = readingPage();
+  show([3, 7]);
+  show([3, 7]);
+  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', {upTo: 7}]]);
+  // A hidden tab has shown nothing, and neither has a log scrolled away from its end.
+  document.hidden = true;
+  show([3, 7, 8]);
+  document.hidden = false;
+  const log = els.get('chat-log');
+  log.scrollHeight = 500;
+  log.scrollTop = 0;
+  show([3, 7, 8]);
+  assert.equal(posts.length, 1);
+  log.scrollTop = 500;
+  show([3, 7, 8]);
+  assert.deepEqual(posts[1], ['/dashboard/api/rooms/lobby/read', {upTo: 8}]);
+});
+
+test('a room is not marked read while its linked message is still to be scrolled to', () => {
+  const {state, els, posts, show} = readingPage();
+  const link = (status, scrolled, key = 'lobby') => { state.highlight = {view: 'rooms', key, id: '3', status, scrolled}; show([3, 7]); };
+  link('seeking', false);
+  link('found', false);
+  assert.deepEqual(posts, []);
+  // Scrolled to it, away from the end: the newest message is not on screen.
+  const log = els.get('chat-log');
+  log.scrollHeight = 500;
+  log.scrollTop = 0;
+  link('found', true);
+  assert.deepEqual(posts, []);
+  log.scrollTop = 500;
+  link('found', true);
+  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', {upTo: 7}]]);
+  // A link into another room, or to a message that is gone, holds nothing back.
+  for (const [status, key] of [['seeking', 'other'], ['missing', 'lobby']]) {
+    const fresh = readingPage();
+    fresh.state.highlight = {view: 'rooms', key, id: '3', status, scrolled: false};
+    fresh.show([3, 7]);
+    assert.equal(fresh.posts.length, 1, status);
+  }
+});
+
+test('opening Mail refreshes the counts once it has loaded, and a poll does not', async () => {
+  const calls = [];
+  const element = () => ({innerHTML: '', addEventListener() {}, querySelectorAll() { return []; }});
+  const context = vm.createContext({
+    document: {hidden: false, getElementById: element, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: url => {
+      calls.push(url);
+      if (!url.endsWith('/mail')) return new Promise(() => {});
+      return Promise.resolve({ok: true, status: 200, text: async () => '{"messages":[]}'});
+    },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  calls.length = 0;
+  await context.loadMail(false);
+  assert.deepEqual(calls, ['/dashboard/api/mail']);
+  await context.loadMail(true);
+  assert.deepEqual(calls.slice(1), ['/dashboard/api/mail', '/dashboard/api/overview']);
+});
+
+// A page whose logs are new elements each time it is drawn, as in a browser.
+function redrawnPage() {
+  const logs = {}, posts = [];
+  const stub = () => ({innerHTML: '', textContent: '', hidden: false, dataset: {}, elements: {}, addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null; }, focus() {}});
+  // Setting a container's HTML drops the logs it held and makes the ones it names.
+  const container = holds => {
+    let html = '';
+    return {...stub(), get innerHTML() { return html; }, set innerHTML(v) {
+      html = v;
+      for (const id of holds) delete logs[id];
+      for (const [, id, of] of v.matchAll(/class="log" id="([a-z-]+)" data-of="([^"]*)"/g)) logs[id] = {...stub(), dataset: {of}, scrollHeight: 500, scrollTop: 0, clientHeight: 100};
+    }};
+  };
+  const app = container(['chat-log', 'mail-log']), slot = container(['chat-log']), stubs = new Map();
+  const find = id => id === 'app' ? app : id === 'chat-slot' ? slot : id === 'chat-log' || id === 'mail-log' ? logs[id] ?? null : stubs.get(id) ?? stubs.set(id, stub()).get(id);
+  const context = vm.createContext({
+    document: {hidden: false, getElementById: find, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: (url, opts) => { if (opts?.method === 'POST') posts.push(url); return new Promise(() => {}); },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext('state', context);
+  const room = name => ({room: name, signed: true, public: true, encrypted: false, members: [{agent: 'Operator', role: 'operator'}], invited: [], banned: [], messages: 1});
+  state.overview = {dashboard: {operator: {name: 'Operator'}}, agents: [], rooms: [room('lobby'), room('den')]};
+  const open = name => {
+    state.view = 'rooms';
+    state.room = name;
+    state.chat = {room: name, error: null, messages: [{id: '7', from: 'Vega', room: name, text: 'hi', signed: true, verified: true, createdAt: 0}]};
+  };
+  return {context, state, logs, posts, open};
+}
+
+test('a page drawn again keeps a log where its reader left it, and only that room\'s', () => {
+  const {context, state, logs, posts, open} = redrawnPage();
+  open('lobby');
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 500, 'a room opens at its end');
+  logs['chat-log'].scrollTop = 40;
+  posts.length = 0;
+  state.readUpTo.clear();
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 40);
+  assert.deepEqual(posts, [], 'the newest message is not on screen');
+  open('den');
+  context.renderRoom();
+  assert.equal(logs['chat-log'].scrollTop, 500);
+
+  state.view = 'mail';
+  context.renderMail();
+  logs['mail-log'].scrollTop = 40;
+  context.renderMail();
+  assert.equal(logs['mail-log'].scrollTop, 40);
 });

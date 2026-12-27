@@ -82,6 +82,7 @@ pub use journal::{
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use live::{LiveAgent, LiveGuard, LiveMessage, LiveRoom, LiveView, LIVE_TAP_CAPACITY};
+pub use model::OperatorSelf;
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
@@ -1612,10 +1613,12 @@ impl Bus {
     pub async fn overview(&self) -> Result<Overview, MailErr> {
         let now = self.now_ms();
         let state = self.open()?;
+        let you = self.operator_self(state);
         let agents = state
             .agents_page(None, MAX_OVERVIEW_AGENTS)
             .0
             .iter()
+            .filter(|a| !operator::is_you(&you, &a.name))
             .map(|a| roster_row(state, a))
             .map(|row| AgentOverview {
                 name: row.name,
@@ -1634,8 +1637,12 @@ impl Bus {
             .collect();
         Ok(Overview {
             agents,
-            agents_total: state.roster.len(),
+            agents_total: state
+                .roster
+                .len()
+                .saturating_sub(usize::from(you.is_some())),
             messages_sent: state.messages_sent(),
+            you,
         })
     }
 
@@ -2070,18 +2077,7 @@ impl Bus {
                 Ok(Some(self.leased_batch(agent, batch, delivery, now)))
             }
             Pulled::Batch(batch) => Ok(Some({
-                let now = self.now_ms();
-                let uncommitted = self.journal_read(&batch.messages).is_err();
-                self.traffic.read(&agent.name, &batch.messages, now);
-                self.telemetry.record_deliveries(
-                    &agent.name,
-                    batch
-                        .messages
-                        .iter()
-                        .map(|m| (m.room.as_deref(), m.created_ms)),
-                    false,
-                    now,
-                );
+                let uncommitted = self.record_read(agent, &batch.messages, self.now_ms());
                 Taken {
                     agent: agent.name.clone(),
                     messages: batch.messages,
@@ -2564,6 +2560,89 @@ impl Bus {
     ) -> Result<HistoryPage, MailErr> {
         self.room_history_with_signing(agent, room, before)
             .map(|(page, _)| page)
+    }
+
+    /// Mark `room` read for its member `agent` up to message `up_to`, the
+    /// newest one it was shown. Nothing is handed out: later posts and direct
+    /// mail stay unread, and an id at or behind what was read changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered`; `room_not_found`; `not_a_member`; `shutting_down`.
+    pub fn mark_room_read(
+        &self,
+        agent: &AgentName,
+        room: &RoomName,
+        up_to: u64,
+    ) -> Result<(), MailErr> {
+        let (state, agent) = self.active(agent)?;
+        let found =
+            state
+                .rooms
+                .get(room.folded().as_str())
+                .ok_or_else(|| MailErr::RoomNotFound {
+                    room: room.to_string(),
+                })?;
+        // Held so close sees the new position in its snapshot.
+        let _gate = self.send_gate.enter();
+        match found.mark_read(&agent, up_to) {
+            Some(moved) => {
+                if moved {
+                    self.journal_position(room);
+                }
+                Ok(())
+            }
+            None => Err(rooms::not_in_room(
+                &found,
+                &found.inner.lock(),
+                &agent,
+                room,
+            )),
+        }
+    }
+
+    /// Mark all of `agent`'s waiting direct mail read, leaving its room posts
+    /// unread: what a view that shows only direct mail has shown.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered`; `inbox_leased` while a session holds the name's inbox;
+    /// `shutting_down`.
+    pub async fn read_direct_mail(&self, agent: &AgentName) -> Result<(), MailErr> {
+        let state = self.open()?;
+        let found = state.agent(agent.as_str(), Key::fold(agent.as_str()).as_str())?;
+        loop {
+            // Held so close sees these read marks in its snapshot.
+            let _gate = self.send_gate.enter();
+            let now = self.now_ms();
+            match state.pull_direct(&found, now, Page::limited(None)) {
+                Pulled::Gone => return Err(state.unregistered(agent.as_str())),
+                Pulled::Leased(retry_after_ms) => {
+                    return Err(lease::leased(&found.name, retry_after_ms))
+                }
+                Pulled::Nothing => return Ok(()),
+                Pulled::Batch(batch) => {
+                    self.record_read(&found, &batch.messages, now);
+                    if batch.remaining == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Journal, log and count `messages` as read by `agent`. `true` when the
+    /// journal commit failed, so a crash now would deliver them again.
+    fn record_read(&self, agent: &Agent, messages: &[Arc<Msg>], now: u64) -> bool {
+        let uncommitted = self.journal_read(messages).is_err();
+        self.traffic.read(&agent.name, messages, now);
+        self.telemetry.record_deliveries(
+            &agent.name,
+            messages.iter().map(|m| (m.room.as_deref(), m.created_ms)),
+            false,
+            now,
+        );
+        uncommitted
     }
 
     /// Read the signing policy and page from the same room incarnation.
@@ -3070,6 +3149,8 @@ struct RosterRow {
     /// Millis of the last confirmed read; 0 when none since startup.
     last_read_ms: u64,
     queued: i64,
+    /// The part of `queued` that is direct mail.
+    direct: i64,
     presence: Presence,
 }
 
@@ -3088,6 +3169,7 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         // Leased mail of either kind is still waiting: a stream took it, the
         // agent has not acknowledged it. The `/notify` digest counts the same.
         queued: (st.unread.len() + st.leased.len() + state.room_unread(agent, &st.rooms)) as i64,
+        direct: (st.unread.len() + st.leased_direct()) as i64,
         presence: agent.signal.presence(),
     }
 }

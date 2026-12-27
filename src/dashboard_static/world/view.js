@@ -192,9 +192,10 @@ class WorldView {
     this.resize();
     this.pendingRoom = room;
     this.feed = new Feed({
-      api: path => this.api(path),
+      api: (path, opts) => this.api(path, opts),
       onEvent: (event, replay) => this.onEvent(event, replay),
       onMode: mode => this.showMode(mode),
+      showsLatest: () => this.scrubAt === null,
     });
     this.feed.start();
     this.last = performance.now();

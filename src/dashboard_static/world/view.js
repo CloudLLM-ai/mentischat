@@ -1237,9 +1237,9 @@ class WorldView {
 
   drawMap() {
     const canvas = this.dom.map;
+    canvas.hidden = this.mode !== 'island';
+    // A hidden or unlaid canvas has no width to draw to.
     if (!canvas.clientWidth) return;
-    if (this.mode !== 'island') { canvas.hidden = true; return; }
-    canvas.hidden = false;
     const n = this.orbit.now;
     this.mapGeom = drawMinimap(canvas, {
       radius: this.radius ?? 30, plots: this.plots, glows: this.glows ?? [], focus: this.focus,

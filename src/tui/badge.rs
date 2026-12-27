@@ -157,6 +157,12 @@ mod tests {
         for p in crate::avatar::PALETTE {
             assert!(nearest_256([(p >> 16) as u8, (p >> 8) as u8, p as u8]) >= 16);
         }
+        // A 256-colour terminal keeps the colour words apart (grey is gray).
+        let words: std::collections::HashSet<u8> = crate::avatar::COLOUR_WORDS
+            .iter()
+            .map(|(word, _)| nearest_256(Avatar::for_name(word).rgb_bytes()))
+            .collect();
+        assert_eq!(words.len(), crate::avatar::COLOUR_WORDS.len() - 1);
     }
 
     /// The operator's badge is the crown whatever it is called, and control

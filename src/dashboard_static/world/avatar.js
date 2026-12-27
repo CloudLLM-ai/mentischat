@@ -2,12 +2,21 @@
 // dashboard page (index.html), never a different one. FNV-1a 32 over the UTF-8 bytes of the
 // name with only ASCII A-Z folded to lowercase; the colour is bits 0-3, the 15 pattern bits
 // are bits 4-18 (row r, column c of the three left columns in bit r*3+c, mirrored to five
-// columns), the terminal glyph is bits 19-22. The operator is not hashed: gold, with a crown.
-// tests/world_avatar.mjs checks this file against tests/fixtures/avatar_vectors.json and
+// columns), the terminal glyph is bits 19-22. A colour-word name takes that colour. The operator
+// is not hashed: gold, with a crown.
+// tests/world_layout.mjs checks this file against tests/fixtures/avatar_vectors.json and
 // against the page's own copy.
 
 export const AVATAR_PALETTE = [0xe77b6a, 0xf6c38e, 0xe7d86a, 0xdbf68e, 0x98e76a, 0x8ef68f, 0x6ae79a, 0x8ef6dd,
   0x6ad6e7, 0x8ec1f6, 0x6a78e7, 0xa98ef6, 0xb96ae7, 0xf68ef5, 0xe76ab7, 0xf68ea7];
+// A name that is one of these words, ASCII A-Z folded, takes its colour; nothing else changes.
+const AVATAR_COLOUR_WORDS = new Map([
+  ['red', 0xff5a5a], ['orange', 0xff9c38], ['yellow', 0xfff04a], ['green', 0x46d95e], ['teal', 0x22cdb8],
+  ['blue', 0x4a9bff], ['indigo', 0x8480ff], ['violet', 0xbd9bff], ['purple', 0xd86cf8], ['neon', 0x39ff14],
+  ['pink', 0xff8ec4], ['cyan', 0x3fe0ff], ['magenta', 0xff4fd0], ['lime', 0xb4f02c], ['gold', 0xe0b020],
+  ['silver', 0xc8d4e8], ['coral', 0xff8468], ['amber', 0xffb200], ['mint', 0x9ff7cc], ['lavender', 0xd9ccff],
+  ['olive', 0xa9ac38], ['brown', 0xc4895a], ['grey', 0xa6a6a6], ['gray', 0xa6a6a6], ['white', 0xffffff],
+  ['black', 0x7c8cb4]]);
 export const AVATAR_OPERATOR = Object.freeze({ hash: 0, colour: 0, pattern: 0x71FD, glyph: 0, rgb: 0xffd24a, operator: true });
 
 export function utf8Bytes(str) {
@@ -31,7 +40,8 @@ export function avatarFor(name, isOperator) {
     h = Math.imul(h ^ b, 0x01000193) >>> 0;
   }
   const colour = h & 15;
-  return { hash: h, colour, pattern: (h >>> 4) & 0x7fff, glyph: (h >>> 19) & 15, rgb: AVATAR_PALETTE[colour], operator: false };
+  const word = AVATAR_COLOUR_WORDS.get(String(name).replace(/[A-Z]/g, c => c.toLowerCase()));
+  return { hash: h, colour, pattern: (h >>> 4) & 0x7fff, glyph: (h >>> 19) & 15, rgb: word ?? AVATAR_PALETTE[colour], operator: false };
 }
 
 /** Whether cell (row r, column c) of the 5x5 face is set: the three left columns, mirrored. */

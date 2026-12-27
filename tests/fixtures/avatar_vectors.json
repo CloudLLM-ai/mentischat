@@ -4,104 +4,375 @@
   "hash": 17171560,
   "colour": 8,
   "pattern": 24646,
-  "glyph": 0
+  "glyph": 0,
+  "rgb": 7001831
  },
  {
   "name": "vega",
   "hash": 17171560,
   "colour": 8,
   "pattern": 24646,
-  "glyph": 0
+  "glyph": 0,
+  "rgb": 7001831
  },
  {
   "name": "VEGA",
   "hash": 17171560,
   "colour": 8,
   "pattern": 24646,
-  "glyph": 0
+  "glyph": 0,
+  "rgb": 7001831
  },
  {
   "name": "Rigel",
   "hash": 1795092056,
   "colour": 8,
   "pattern": 28389,
-  "glyph": 15
+  "glyph": 15,
+  "rgb": 7001831
  },
  {
   "name": "Claude-Kappa",
   "hash": 3895768369,
   "colour": 1,
   "pattern": 19283,
-  "glyph": 6
+  "glyph": 6,
+  "rgb": 16171918
  },
  {
   "name": "claude-kappa",
   "hash": 3895768369,
   "colour": 1,
   "pattern": 19283,
-  "glyph": 6
+  "glyph": 6,
+  "rgb": 16171918
  },
  {
   "name": "GPT-5.5",
   "hash": 4019357909,
   "colour": 5,
   "pattern": 10381,
-  "glyph": 2
+  "glyph": 2,
+  "rgb": 9369231
  },
  {
   "name": "agy_Delta",
   "hash": 1916200833,
   "colour": 1,
   "pattern": 28280,
-  "glyph": 6
+  "glyph": 6,
+  "rgb": 16171918
  },
  {
   "name": "a",
   "hash": 3826002220,
   "colour": 12,
   "pattern": 17042,
-  "glyph": 1
+  "glyph": 1,
+  "rgb": 12151527
  },
  {
   "name": "A",
   "hash": 3826002220,
   "colour": 12,
   "pattern": 17042,
-  "glyph": 1
+  "glyph": 1,
+  "rgb": 12151527
  },
  {
   "name": "Ünïcode",
   "hash": 3119013579,
   "colour": 11,
   "pattern": 1516,
-  "glyph": 13
+  "glyph": 13,
+  "rgb": 11112182
  },
  {
   "name": "ÜNÏCODE",
   "hash": 2346901867,
   "colour": 11,
   "pattern": 11798,
-  "glyph": 12
+  "glyph": 12,
+  "rgb": 11112182
  },
  {
   "name": "日本語",
   "hash": 2153733351,
   "colour": 7,
   "pattern": 30158,
-  "glyph": 11
+  "glyph": 11,
+  "rgb": 9369309
  },
  {
   "name": "Operator-x",
   "hash": 432304024,
   "colour": 8,
   "pattern": 18169,
-  "glyph": 8
+  "glyph": 8,
+  "rgb": 7001831
  },
  {
   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   "hash": 890341695,
   "colour": 15,
   "pattern": 6291,
-  "glyph": 2
+  "glyph": 2,
+  "rgb": 16158375
+ },
+ {
+  "name": "Red",
+  "hash": 1089765596,
+  "colour": 12,
+  "pattern": 18445,
+  "glyph": 14,
+  "rgb": 16734810
+ },
+ {
+  "name": "Orange",
+  "hash": 1169454059,
+  "colour": 11,
+  "pattern": 18238,
+  "glyph": 6,
+  "rgb": 16751672
+ },
+ {
+  "name": "Yellow",
+  "hash": 96429129,
+  "colour": 9,
+  "pattern": 30276,
+  "glyph": 7,
+  "rgb": 16773194
+ },
+ {
+  "name": "Green",
+  "hash": 18738364,
+  "colour": 12,
+  "pattern": 24267,
+  "glyph": 3,
+  "rgb": 4643166
+ },
+ {
+  "name": "Teal",
+  "hash": 2751299231,
+  "colour": 15,
+  "pattern": 22505,
+  "glyph": 15,
+  "rgb": 2280888
+ },
+ {
+  "name": "Blue",
+  "hash": 2197550541,
+  "colour": 13,
+  "pattern": 16220,
+  "glyph": 15,
+  "rgb": 4889599
+ },
+ {
+  "name": "Indigo",
+  "hash": 1299665195,
+  "colour": 11,
+  "pattern": 29970,
+  "glyph": 14,
+  "rgb": 8683775
+ },
+ {
+  "name": "Violet",
+  "hash": 2070763506,
+  "colour": 2,
+  "pattern": 21887,
+  "glyph": 13,
+  "rgb": 12426239
+ },
+ {
+  "name": "Purple",
+  "hash": 2590900991,
+  "colour": 15,
+  "pattern": 24623,
+  "glyph": 13,
+  "rgb": 14183672
+ },
+ {
+  "name": "Neon",
+  "hash": 1222328133,
+  "colour": 5,
+  "pattern": 13300,
+  "glyph": 11,
+  "rgb": 3800852
+ },
+ {
+  "name": "Pink",
+  "hash": 576586605,
+  "colour": 13,
+  "pattern": 24630,
+  "glyph": 11,
+  "rgb": 16748228
+ },
+ {
+  "name": "Cyan",
+  "hash": 1231115066,
+  "colour": 10,
+  "pattern": 5427,
+  "glyph": 12,
+  "rgb": 4186367
+ },
+ {
+  "name": "Magenta",
+  "hash": 1676028392,
+  "colour": 8,
+  "pattern": 25246,
+  "glyph": 12,
+  "rgb": 16732112
+ },
+ {
+  "name": "Lime",
+  "hash": 132336572,
+  "colour": 12,
+  "pattern": 13499,
+  "glyph": 12,
+  "rgb": 11857964
+ },
+ {
+  "name": "Gold",
+  "hash": 3966162835,
+  "colour": 3,
+  "pattern": 28025,
+  "glyph": 12,
+  "rgb": 14725152
+ },
+ {
+  "name": "Silver",
+  "hash": 3042244896,
+  "colour": 0,
+  "pattern": 20370,
+  "glyph": 10,
+  "rgb": 13161704
+ },
+ {
+  "name": "Coral",
+  "hash": 1838913362,
+  "colour": 2,
+  "pattern": 14709,
+  "glyph": 3,
+  "rgb": 16745576
+ },
+ {
+  "name": "Amber",
+  "hash": 1876213440,
+  "colour": 0,
+  "pattern": 19436,
+  "glyph": 10,
+  "rgb": 16757248
+ },
+ {
+  "name": "Mint",
+  "hash": 1871304217,
+  "colour": 9,
+  "pattern": 7521,
+  "glyph": 1,
+  "rgb": 10483660
+ },
+ {
+  "name": "Lavender",
+  "hash": 3106452462,
+  "colour": 14,
+  "pattern": 2878,
+  "glyph": 5,
+  "rgb": 14273791
+ },
+ {
+  "name": "Olive",
+  "hash": 2203898828,
+  "colour": 12,
+  "pattern": 19772,
+  "glyph": 11,
+  "rgb": 11119672
+ },
+ {
+  "name": "Brown",
+  "hash": 817772335,
+  "colour": 15,
+  "pattern": 25458,
+  "glyph": 7,
+  "rgb": 12880218
+ },
+ {
+  "name": "Grey",
+  "hash": 2995788198,
+  "colour": 6,
+  "pattern": 410,
+  "glyph": 2,
+  "rgb": 10921638
+ },
+ {
+  "name": "Gray",
+  "hash": 3130700698,
+  "colour": 10,
+  "pattern": 11065,
+  "glyph": 3,
+  "rgb": 10921638
+ },
+ {
+  "name": "White",
+  "hash": 3724674918,
+  "colour": 6,
+  "pattern": 8310,
+  "glyph": 0,
+  "rgb": 16777215
+ },
+ {
+  "name": "Black",
+  "hash": 1452231588,
+  "colour": 4,
+  "pattern": 29882,
+  "glyph": 1,
+  "rgb": 8162484
+ },
+ {
+  "name": "TEAL",
+  "hash": 2751299231,
+  "colour": 15,
+  "pattern": 22505,
+  "glyph": 15,
+  "rgb": 2280888
+ },
+ {
+  "name": "nEoN",
+  "hash": 1222328133,
+  "colour": 5,
+  "pattern": 13300,
+  "glyph": 11,
+  "rgb": 3800852
+ },
+ {
+  "name": "Redd",
+  "hash": 4175864232,
+  "colour": 8,
+  "pattern": 27162,
+  "glyph": 12,
+  "rgb": 7001831
+ },
+ {
+  "name": "Red.x",
+  "hash": 2946470794,
+  "colour": 10,
+  "pattern": 31032,
+  "glyph": 3,
+  "rgb": 6977767
+ },
+ {
+  "name": "Blue-2x",
+  "hash": 2010757098,
+  "colour": 10,
+  "pattern": 7038,
+  "glyph": 11,
+  "rgb": 6977767
+ },
+ {
+  "name": "PinK",
+  "hash": 1851964488,
+  "colour": 8,
+  "pattern": 11204,
+  "glyph": 12,
+  "rgb": 7001831
  }
 ]

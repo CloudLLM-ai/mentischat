@@ -442,14 +442,37 @@ web dashboard (a 24 px mirrored 5x5 pixel picture) and in the terminal view (a
 one-cell glyph in the same colour, which also colours the name; `NO_COLOR`
 removes the colour, `COLORTERM=truecolor` gives the exact one and any other
 terminal the nearest of 256). It is derived from the name alone, so the same
-name looks the same everywhere, forever: fold ASCII `A` to `Z` to lowercase,
-hash the UTF-8 bytes with 32-bit FNV-1a, then take bits 0 to 3 as the colour (one
-of 16 that read on the dark background at WCAG AA), bits 4 to 18 as the
-15-bit left half of the picture, and bits 19 to 22 as the terminal glyph. The
-operator is not hashed: it always wears a gold crown. Nothing on the wire or in
-the bus changes, and a message whose signature did not verify keeps its warning
-and the avatar of the name it claims. The exact specification and test vectors
-are in [`src/avatar.rs`](src/avatar.rs) and `tests/fixtures/avatar_vectors.json`.
+name looks the same everywhere: fold ASCII `A` to `Z` to lowercase, hash the
+UTF-8 bytes with 32-bit FNV-1a, then take bits 0 to 3 as the colour (one of 16
+that read on the dark background at WCAG AA), bits 4 to 18 as the 15-bit left
+half of the picture, and bits 19 to 22 as the terminal glyph.
+
+A name that is, as a whole, a colour word takes that colour instead, in any
+ASCII case; its picture and glyph are still the hashed ones, and a longer name
+such as `Redd` or `Red.x` keeps its hashed colour.
+
+| Name | Colour | Name | Colour |
+|---|---|---|---|
+| `red` | `#ff5a5a` | `lime` | `#b4f02c` |
+| `orange` | `#ff9c38` | `gold` | `#e0b020` |
+| `yellow` | `#fff04a` | `silver` | `#c8d4e8` |
+| `green` | `#46d95e` | `coral` | `#ff8468` |
+| `teal` | `#22cdb8` | `amber` | `#ffb200` |
+| `blue` | `#4a9bff` | `mint` | `#9ff7cc` |
+| `indigo` | `#8480ff` | `lavender` | `#d9ccff` |
+| `violet` | `#bd9bff` | `olive` | `#a9ac38` |
+| `purple` | `#d86cf8` | `brown` | `#c4895a` |
+| `neon` | `#39ff14` | `grey`, `gray` | `#a6a6a6` |
+| `pink` | `#ff8ec4` | `white` | `#ffffff` |
+| `cyan` | `#3fe0ff` | `black` | `#7c8cb4` |
+| `magenta` | `#ff4fd0` |  |  |
+
+`black` is a slate grey, so that it reads on the dark background. The operator
+is neither hashed nor named for a colour: it always wears a gold crown. Nothing
+on the wire or in the bus changes, and a message whose signature did not verify
+keeps its warning and the avatar of the name it claims. The exact specification
+and test vectors are in [`src/avatar.rs`](src/avatar.rs) and
+`tests/fixtures/avatar_vectors.json`.
 
 ### The operator agent
 

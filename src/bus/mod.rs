@@ -2077,18 +2077,7 @@ impl Bus {
                 Ok(Some(self.leased_batch(agent, batch, delivery, now)))
             }
             Pulled::Batch(batch) => Ok(Some({
-                let now = self.now_ms();
-                let uncommitted = self.journal_read(&batch.messages).is_err();
-                self.traffic.read(&agent.name, &batch.messages, now);
-                self.telemetry.record_deliveries(
-                    &agent.name,
-                    batch
-                        .messages
-                        .iter()
-                        .map(|m| (m.room.as_deref(), m.created_ms)),
-                    false,
-                    now,
-                );
+                let uncommitted = self.record_read(agent, &batch.messages, self.now_ms());
                 Taken {
                     agent: agent.name.clone(),
                     messages: batch.messages,
@@ -2571,6 +2560,50 @@ impl Bus {
     ) -> Result<HistoryPage, MailErr> {
         self.room_history_with_signing(agent, room, before)
             .map(|(page, _)| page)
+    }
+
+    /// Mark all of `agent`'s waiting direct mail read, leaving its room posts
+    /// unread: what a view that shows only direct mail has shown.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered`; `inbox_leased` while a session holds the name's inbox;
+    /// `shutting_down`.
+    pub async fn read_direct_mail(&self, agent: &AgentName) -> Result<(), MailErr> {
+        let state = self.open()?;
+        let found = state.agent(agent.as_str(), Key::fold(agent.as_str()).as_str())?;
+        loop {
+            // Held so close sees these read marks in its snapshot.
+            let _gate = self.send_gate.enter();
+            let now = self.now_ms();
+            match state.pull_direct(&found, now, Page::limited(None)) {
+                Pulled::Gone => return Err(state.unregistered(agent.as_str())),
+                Pulled::Leased(retry_after_ms) => {
+                    return Err(lease::leased(&found.name, retry_after_ms))
+                }
+                Pulled::Nothing => return Ok(()),
+                Pulled::Batch(batch) => {
+                    self.record_read(&found, &batch.messages, now);
+                    if batch.remaining == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Journal, log and count `messages` as read by `agent`. `true` when the
+    /// journal commit failed, so a crash now would deliver them again.
+    fn record_read(&self, agent: &Agent, messages: &[Arc<Msg>], now: u64) -> bool {
+        let uncommitted = self.journal_read(messages).is_err();
+        self.traffic.read(&agent.name, messages, now);
+        self.telemetry.record_deliveries(
+            &agent.name,
+            messages.iter().map(|m| (m.room.as_deref(), m.created_ms)),
+            false,
+            now,
+        );
+        uncommitted
     }
 
     /// Read the signing policy and page from the same room incarnation.

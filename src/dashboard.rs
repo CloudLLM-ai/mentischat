@@ -2011,12 +2011,7 @@ pub(crate) async fn operator_mail(
     before: Option<i64>,
 ) -> Result<Value, MailboxError> {
     op.present(bus).await?;
-    loop {
-        let page = bus.check_inbox(op.name(), 0).await?;
-        if page.messages.is_empty() || page.remaining == 0 {
-            break;
-        }
-    }
+    bus.read_direct_mail(op.name()).await?;
     let page = bus.history(op.name(), None, before).await?;
     let mut keys: HashMap<String, Option<PublicKey>> = HashMap::new();
     for m in &page.messages {

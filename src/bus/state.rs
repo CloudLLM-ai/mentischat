@@ -1171,6 +1171,30 @@ impl State {
         batch.map_or(Pulled::Nothing, Pulled::Batch)
     }
 
+    /// The next batch of `agent`'s unread direct mail, marked read; its room
+    /// posts are left as they are.
+    pub(super) fn pull_direct(&self, agent: &Arc<Agent>, now_ms: u64, page: Page) -> Pulled {
+        let mut st = agent.inner.lock();
+        if st.removed {
+            return Pulled::Gone;
+        }
+        if let Err(retry_after_ms) = st.lease.pull(None, now_ms, self.lease_timing) {
+            return Pulled::Leased(retry_after_ms);
+        }
+        super::stream::expire_pull_leases(agent, &mut st, now_ms);
+        st.last_seen_ms = now_ms;
+        let Some(messages) = self.take_direct(agent, &mut st, now_ms, page) else {
+            return Pulled::Nothing;
+        };
+        st.last_read_ms = now_ms;
+        Pulled::Batch(Batch {
+            remaining: st.unread.len(),
+            messages,
+            skipped: 0,
+            page: 0,
+        })
+    }
+
     /// A pull that leases (see [`Take::PullLease`]) for `ms` from `now_ms`.
     ///
     /// At most one page is out at a time: while an earlier leased pull's mail

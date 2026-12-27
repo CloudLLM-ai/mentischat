@@ -727,6 +727,8 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
             let stats_bus = bus.clone();
             let key_bus = bus.clone();
             let key_handle = handle.clone();
+            let read_bus = bus.clone();
+            let read_operator = op_handle.clone();
             let mail_bus = bus.clone();
             let mail_handle = handle.clone();
             let mail_operator = op_handle.clone();
@@ -790,6 +792,16 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
                                     name,
                                     idle,
                                 ))
+                            })
+                            .with_room_read_handler(move |room, up_to| {
+                                let (Some(op), Ok(room)) = (
+                                    read_operator.as_ref(),
+                                    mentischat::names::RoomName::parse(room),
+                                ) else {
+                                    return;
+                                };
+                                // A room the operator is not in has nothing to mark.
+                                let _ = read_bus.mark_room_read(op.name(), &room, up_to);
                             })
                             .with_mail_handler(move |action| {
                                 let op = mail_operator

@@ -4204,3 +4204,47 @@ fn a_room_lists_the_operator_first_as_you_and_does_not_count_it() {
     );
     assert_eq!(dash.selected_participant(), Some("Alpha"));
 }
+
+/// A room is reported read up to its newest message once, when that message
+/// is on screen: not while something covers it or the tab is elsewhere.
+#[test]
+fn a_room_on_screen_is_reported_read_up_to_its_newest_message() {
+    let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&reported);
+    let mut dash = dashboard().with_room_read_handler(move |room, up_to| {
+        sink.lock().unwrap().push((room.to_string(), up_to));
+    });
+    let messages = |newest: u64| {
+        let mut all = sample_room_messages();
+        all.truncate(1);
+        all[0].id = newest;
+        Some(("lobby".to_string(), all))
+    };
+    let taken = || std::mem::take(&mut *reported.lock().unwrap());
+
+    dash.update_rooms(sample_rooms(), None);
+    dash.set_main_tab(MainTab::Rooms);
+    let (x, y) = find(&painted(&mut dash, 120, 34), "pub #lobby");
+    dash.on_mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    // Fetched is not yet shown.
+    dash.update_rooms(sample_rooms(), messages(4));
+    assert_eq!(taken(), []);
+    rendered(&mut dash, 120, 34);
+    rendered(&mut dash, 120, 34);
+    assert_eq!(taken(), [("lobby".to_string(), 4)]);
+
+    // Help covers the transcript.
+    dash.on_key(KeyCode::Char('?'), KeyModifiers::NONE);
+    dash.update_rooms(sample_rooms(), messages(7));
+    rendered(&mut dash, 120, 34);
+    assert_eq!(taken(), []);
+    dash.on_key(KeyCode::Esc, KeyModifiers::NONE);
+
+    dash.set_main_tab(MainTab::Logs);
+    rendered(&mut dash, 120, 34);
+    assert_eq!(taken(), []);
+
+    dash.set_main_tab(MainTab::Rooms);
+    rendered(&mut dash, 120, 34);
+    assert_eq!(taken(), [("lobby".to_string(), 7)]);
+}

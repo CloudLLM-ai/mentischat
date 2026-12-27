@@ -293,6 +293,9 @@ pub enum MainTab {
 /// Callback invoked when the user clicks a copyable value in the TUI.
 pub type ClipboardSink = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 
+/// Told a room's name and the newest message id the view has shown of it.
+pub type RoomReadHandler = Box<dyn FnMut(&str, u64) + Send>;
+
 /// Callback invoked when the user performs a room action (invite, token,
 /// kick, ban, unban, or create room) from the Chatrooms tab.
 pub type RoomActionHandler = Box<dyn FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send>;
@@ -499,6 +502,9 @@ pub struct Dashboard {
     removal: Option<agents::Removal>,
     agent_status: Option<(bool, String)>,
     room_handler: Option<RoomActionHandler>,
+    read_handler: Option<RoomReadHandler>,
+    /// The newest message id reported read for each room.
+    read_up_to: std::collections::HashMap<String, u64>,
     /// Last rendered clickable rectangle of the `DASHBOARD` tile.
     dashboard_url_rect: Rect,
     you_rect: Rect,
@@ -723,6 +729,8 @@ impl Dashboard {
             removal: None,
             agent_status: None,
             room_handler: None,
+            read_handler: None,
+            read_up_to: std::collections::HashMap::new(),
             dashboard_url_rect: Rect::default(),
             you_rect: Rect::default(),
             env_table_area: Rect::default(),
@@ -764,6 +772,17 @@ impl Dashboard {
         handler: impl FnMut(RoomAction) -> Result<RoomActionOutcome, String> + Send + 'static,
     ) -> Self {
         self.room_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Attach the handler told how far the operator has been shown a room:
+    /// its name and newest message id, each time that id rises.
+    #[must_use]
+    pub fn with_room_read_handler(
+        mut self,
+        handler: impl FnMut(&str, u64) + Send + 'static,
+    ) -> Self {
+        self.read_handler = Some(Box::new(handler));
         self
     }
 
@@ -1868,6 +1887,9 @@ impl Dashboard {
                 })
                 .collect();
             f.render_widget(Paragraph::new(lines), msgs_area);
+            if height > 0 {
+                self.report_room_read(&room.room);
+            }
             if total > height {
                 let mut bar = ScrollbarState::new(max_scroll).position(start);
                 f.render_stateful_widget(scrollbar(), msgs_area, &mut bar);
@@ -1877,6 +1899,33 @@ impl Dashboard {
         self.composer_area = composer;
         self.draw_composer(f, composer, &room.room);
         self.draw_room_bottom_bar(f, bar_area, Some(&room));
+    }
+
+    /// Report `room` read up to its newest message, when that message is on
+    /// screen and nothing covers it.
+    fn report_room_read(&mut self, room: &str) {
+        let covered = self.overlay.is_some()
+            || self.log_popup.is_some()
+            || self.removal.is_some()
+            || self.editor.is_some();
+        let loaded = self
+            .room_messages_for
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(room));
+        if covered || !loaded || self.room_msg_scroll != 0 {
+            return;
+        }
+        let Some(newest) = self.room_messages.last().map(|m| m.id) else {
+            return;
+        };
+        let Some(handler) = self.read_handler.as_mut() else {
+            return;
+        };
+        let reported = self.read_up_to.entry(room.to_string()).or_default();
+        if newest > *reported {
+            *reported = newest;
+            handler(room, newest);
+        }
     }
 
     fn draw_room_bottom_bar(&mut self, f: &mut Frame, area: Rect, room: Option<&OperatorRoom>) {

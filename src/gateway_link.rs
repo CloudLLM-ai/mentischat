@@ -112,33 +112,6 @@ impl GatewayState {
             Self::Stopped => json!({ "state": "stopped" }),
         }
     }
-
-    /// The state as one line for the terminal view: a retry shows its detail,
-    /// or its reason when it has none.
-    pub fn summary(&self, now: SystemTime) -> String {
-        match self {
-            Self::Off => "off".to_string(),
-            Self::Starting => "starting".to_string(),
-            Self::Serving { addr } => format!("serving {addr}"),
-            Self::Retrying {
-                reason,
-                detail,
-                next_at,
-            } => {
-                let secs = next_at
-                    .duration_since(now)
-                    .unwrap_or(Duration::ZERO)
-                    .as_secs();
-                let why = if detail.is_empty() {
-                    reason.as_str()
-                } else {
-                    detail
-                };
-                format!("retrying in {secs}s: {why}")
-            }
-            Self::Stopped => "stopped".to_string(),
-        }
-    }
 }
 
 /// Why the gateway cannot be switched.

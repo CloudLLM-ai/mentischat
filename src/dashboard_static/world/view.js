@@ -536,6 +536,14 @@ class WorldView {
     }
   }
 
+  /** Go into the hall of `room` (its name, any case): now when the island is built, otherwise as
+   * soon as it is (`#world/ROOM` while the World is open). */
+  visit(room) {
+    const key = lower(room);
+    if (this.world.rooms.has(key) && this.plots.length) this.enterRoom(key);
+    else this.pendingRoom = room;
+  }
+
   /** Every plot is as large as every other, so only the rooms' names decide where they lie. */
   plotsFor(rooms) {
     const names = rooms.map(r => r.name).join('\n');

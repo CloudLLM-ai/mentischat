@@ -717,6 +717,7 @@ function renderRoom() {
   app.innerHTML = `
     ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
       <button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>
+      <a class="btn" href="${esc(worldHref(r.room))}" title="Open the 3D World inside this room's hall">View in World</a>
       <button class="btn" data-act="watch" data-name="#${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
       ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
       ${manage ? roomAdminButtons(r) : ''}` })}
@@ -1099,6 +1100,11 @@ function mergeMessages(kept, fresh) {
   const oldest = newest.length ? Math.min(...newest) : Infinity;
   const older = (kept || []).filter(m => Number(m.id) < oldest && !ids.has(String(m.id)));
   return [...older, ...(fresh || [])].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+// The World with the camera in `room`'s hall (world.js reads `#world/ROOM`).
+function worldHref(room) {
+  return `#world/${enc(room)}`;
 }
 
 // What the open message shows: `head` (HTML, every value escaped), `text` (the body to put in

@@ -33,6 +33,8 @@ function styles() {
 }
 
 let current = null;
+// The room the address named when the view last followed it (`#world/ROOM`).
+let shown = null;
 
 function roomFromHash() {
   const m = /^#world\/(.+)$/.exec(location.hash);
@@ -50,7 +52,13 @@ function sync() {
   if (wanted && slot && !current) {
     styles();
     slot.replaceChildren();
-    current = mount(slot, { api, room: roomFromHash() });
+    shown = roomFromHash();
+    current = mount(slot, { api, room: shown });
+  } else if (current && wanted) {
+    // Already open: a new `#world/ROOM` (the Rooms page's View in World) walks into that room.
+    const room = roomFromHash();
+    if (room && room !== shown) current.visit(room);
+    shown = room;
   }
 }
 

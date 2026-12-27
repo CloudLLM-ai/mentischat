@@ -410,3 +410,15 @@ test('table columns are on the left; only buttons and a phone card\'s values are
   ]);
   assert.doesNotMatch(html, /text-align:\s*(right|end)|align="right"/);
 });
+
+test('a room\'s name in Stats does not break inside the word', () => {
+  const { app, context, state } = page();
+  state.stats.data = {
+    totals: {}, persistent: false,
+    topRooms: [{room: 'app-team', private: true, msgsSent: 1, msgsDelivered: 1, bytesSent: 1, joins: 1}],
+  };
+  context.renderStats();
+  assert.match(app.innerHTML, /<span class="who"><a class="save-file private" href="#rooms\/app-team">#app-team<\/a><span class="badge badge-purple">Private<\/span><\/span>/);
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  assert.match(css, /\.who \{[^}]*white-space: nowrap/);
+});

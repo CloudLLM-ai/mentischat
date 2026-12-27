@@ -1400,7 +1400,7 @@ function renderStats() {
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
     <tr>
-      <td><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a> ${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</td>
+      <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
       <td class="n mono">${r.msgsSent}</td>
       <td class="n mono">${r.msgsDelivered}</td>
       <td class="n mono">${bytes(r.bytesSent)}</td>

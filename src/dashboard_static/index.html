@@ -996,7 +996,9 @@ function drawMail() {
   log.dataset.drawn = '1';
 }
 
-async function loadMail() {
+// `opened` is the load that shows Mail, which marks it read: the counts in the
+// menu and the tiles are then out of date.
+async function loadMail(opened) {
   try {
     const page = await api('/mail');
     const older = !!state.mail.older;
@@ -1004,6 +1006,7 @@ async function loadMail() {
   } catch (e) { state.mail = { messages: [], error: e.message }; }
   if (state.view === 'mail') drawMail();
   if (state.view === 'mail' && state.highlight && state.highlight.view === 'mail') seekHighlight();
+  if (opened) refreshOverview();
 }
 
 // What the Rooms or Mail page says when the message its address names is not there.

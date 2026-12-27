@@ -320,3 +320,24 @@ test('a room is not marked read while its linked message is still to be scrolled
     assert.equal(fresh.posts.length, 1, status);
   }
 });
+
+test('opening Mail refreshes the counts once it has loaded, and a poll does not', async () => {
+  const calls = [];
+  const element = () => ({innerHTML: '', addEventListener() {}, querySelectorAll() { return []; }});
+  const context = vm.createContext({
+    document: {hidden: false, getElementById: element, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    fetch: url => {
+      calls.push(url);
+      if (!url.endsWith('/mail')) return new Promise(() => {});
+      return Promise.resolve({ok: true, status: 200, text: async () => '{"messages":[]}'});
+    },
+    localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  calls.length = 0;
+  await context.loadMail(false);
+  assert.deepEqual(calls, ['/dashboard/api/mail']);
+  await context.loadMail(true);
+  assert.deepEqual(calls.slice(1), ['/dashboard/api/mail', '/dashboard/api/overview']);
+});

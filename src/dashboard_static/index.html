@@ -41,7 +41,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
     <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms</a>
-    <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail</a>
+    <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail<span class="nav-count" id="mail-count" hidden></span></a>
     <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
     <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
     <a class="link" href="#stats" data-view="stats" title="Traffic, delivery latency and the busiest rooms and agents">Stats</a>
@@ -50,7 +50,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
   <dl class="hud" aria-label="Totals">
     <div class="hud-row"><dt><a class="hud-link" href="#agents" title="Every agent, with its actions">Agents</a></dt><dd id="hud-agents">-</dd></div>
     <div class="hud-row"><dt><a class="hud-link" href="#rooms" title="Every room">Rooms</a></dt><dd id="hud-rooms">-</dd></div>
-    <div class="hud-row"><dt><a class="hud-link" href="#agents/unread" title="Unread mail held, by agent: the agents with the most waiting first">Unread</a></dt><dd id="hud-unread">-</dd></div>
+    <div class="hud-row"><dt><a class="hud-link" href="#agents/unread" title="Direct messages waiting for agents. The page lists each agent, the most waiting first">Unread direct</a></dt><dd id="hud-unread">-</dd></div>
     <div><dt>Time</dt><dd id="hud-time">-</dd></div>
   </dl>
   <div class="nav-status">
@@ -248,6 +248,10 @@ const lower = s => String(s || '').toLowerCase();
 const menu = (label, items, name = '') => `<details class="menu"><summary class="btn btn-sm"${name ? ` aria-label="${label} ${esc(name)}"` : ''}>${label}</summary><div class="menu-list">${items}</div></details>`;
 const menuItem = (attrs, label, text, danger) => `<button type="button" class="menu-item${danger ? ' danger' : ''}" ${attrs}><strong>${label}</strong><span>${text}</span></button>`;
 const num = v => Number(v || 0).toLocaleString('en-US');
+// An agent's unread mail, direct and room together, and how it splits.
+const unreadCount = a => num(a.queued) + (a.queued ? ` <small class="muted">${num(a.direct)} direct, ${num(a.queued - a.direct)} in rooms</small>` : '');
+// A room's members other than the operator.
+const agentMembers = r => r.members.filter(m => !isMe(m.agent));
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
 function isMe(name) { return me() && lower(name) === lower(me()); }
 
@@ -313,7 +317,7 @@ function pageHead(title, sub, { badges = '', actions = '', back = '' } = {}) {
 }
 
 function agentOptions(filter = () => true) {
-  return state.overview.agents.filter(a => a.fingerprint && !isMe(a.name) && filter(a))
+  return state.overview.agents.filter(a => a.fingerprint && filter(a))
     .map(a => `<option value="${esc(a.name)}">${esc(agentLabel(a))}</option>`).join('');
 }
 
@@ -419,30 +423,29 @@ function setPartyLayout(layout) {
 }
 
 // An agent's portrait: its deterministic avatar in a framed window.
-function portrait(name, isOperator) {
-  return `<span class="portrait" aria-hidden="true">${avatarSvg(name, isOperator)}</span>`;
+function portrait(name) {
+  return `<span class="portrait" aria-hidden="true">${avatarSvg(name)}</span>`;
 }
 
 function partyMember(a) {
-  const op = isOperatorName(a.name);
   const runs = [[a.harnessName, a.harnessVersion], [a.modelName, a.modelVersion]]
     .map(x => x.filter(Boolean).join(' ')).filter(Boolean).map(esc).join(' · ');
   return `
-    <article class="party-member${op ? ' op' : ''}" aria-label="${esc(agentLabel(a))}">
-      ${portrait(a.name, op)}
+    <article class="party-member" aria-label="${esc(agentLabel(a))}">
+      ${portrait(a.name)}
       <div class="party-info">
-        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${isMe(a.name) ? '<span class="badge badge-gold">you</span>' : ''}${listenBadge(a.presence)}</div>
+        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${listenBadge(a.presence)}</div>
         <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No project, role or provider</span>'}</span>
       </div>
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
       ${runs ? `<p class="party-runs">${runs}</p>` : ''}
       <dl class="party-stats">
-        <div${a.queued ? ' class="has"' : ''}><dt>Unread</dt><dd>${num(a.queued)}</dd></div>
+        <div${a.queued ? ' class="has"' : ''}><dt title="Direct and room messages waiting">Unread</dt><dd>${num(a.queued)}</dd></div>
         <div><dt>Rooms</dt><dd>${a.rooms}</dd></div>
         <div><dt>Seen</dt><dd>${ago(a.seenSecsAgo)}</dd></div>
       </dl>
       <div class="party-actions">
-        ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>`}
+        <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
         <details class="more" data-card="${esc(a.name)}"${state.openCards.has(a.name) ? ' open' : ''}><summary>Details</summary><dl class="kv">
           <dt>Last read</dt><dd>${lastReadCell(a)}</dd>
@@ -457,12 +460,14 @@ function partyMember(a) {
 function attention(o) {
   const row = (text, action) => `<li><span>${text}</span>${action}</li>`;
   const go = (act, name, label) => `<button class="btn btn-sm" data-act="${act}" data-name="${esc(name)}">${label}</button>`;
-  return o.agents.flatMap(a => {
+  const direct = o.you ? o.you.direct : 0;
+  const mail = direct ? [row(`${num(direct)} direct message${direct === 1 ? ' waits' : 's wait'} for you`, '<a class="btn btn-sm" href="#mail">Open Mail</a>')] : [];
+  return mail.concat(o.agents.flatMap(a => {
     const p = a.presence, n = `<strong>${esc(agentLabel(a))}</strong>`;
     if (state.takeovers.get(a.name)?.until > Date.now()) return [row(`A second session connected as ${n} and cut off the first`, go('watch', a.name, 'Traffic'))];
-    if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, isMe(a.name) ? '' : go('message', a.name, 'Message'))];
+    if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, go('message', a.name, 'Message'))];
     return [];
-  }).concat(o.rooms.filter(r => r.paused).map(r => row(`<strong>#${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
+  }), o.rooms.filter(r => r.paused).map(r => row(`<strong>#${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
 
 function renderOverview() {
@@ -471,7 +476,7 @@ function renderOverview() {
   const layout = partyLayout();
   const row = a => `
     <tr>
-      <td><span class="who">${avatarSvg(a.name, isOperatorName(a.name))}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}${isMe(a.name) ? ' <span class="badge badge-gold">you</span>' : ''}</td>
+      <td><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}</td>
       <td>${esc(a.directory?.project || '—')}</td>
       <td>${esc(a.directory?.role || '—')}</td>
       <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
@@ -481,19 +486,19 @@ function renderOverview() {
       <td>${ago(a.seenSecsAgo)}</td>
       <td>${listenBadge(a.presence)}</td>
       <td>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</td>
-      <td>${a.queued}</td>
+      <td>${unreadCount(a)}</td>
       <td>${lastReadCell(a)}</td>
       <td>${a.rooms}</td>
       <td>${fp(a.fingerprint)}</td>
       <td class="actions">
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}">Traffic</button>
-        ${isMe(a.name) ? '' : `<button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>`}
+        <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>
       </td>
     </tr>`;
   let agents;
   if (layout === 'table') {
     agents = `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Status</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Unread mail waiting">Unread</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Status</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Direct and room messages waiting">Unread</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
       ${groups.map(([heading, members]) => {
         const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
         return `<tbody>${header}${members.map(row).join('')}</tbody>`;
@@ -515,9 +520,10 @@ function renderOverview() {
     ${pageHead('Overview', 'Who is here, what is waiting and what needs you.', { actions: '<button class="btn btn-primary" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>' })}
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
     <div class="stats">
+      ${o.you ? tile('You', o.you.direct, `direct message${o.you.direct === 1 ? '' : 's'} waiting`, '#mail') : ''}
       ${tile('Agents', o.agentsTotal, `${num(live)} live`, '#agents')}
       ${tile('Rooms', o.rooms.length, `${num(o.rooms.filter(r => !r.public).length)} private`, '#rooms')}
-      ${tile('Unread', o.unread, 'waiting to be read', '#agents/unread')}
+      ${tile('Unread direct', o.unread, 'waiting for agents', '#agents/unread')}
       ${tile('Messages sent', o.messagesSent, `${num(o.read)} read and kept`, '#stats')}
     </div>
     <div class="two-col even">
@@ -567,22 +573,21 @@ function renderAgents() {
 }
 
 function agentRow(a) {
-  const mine = isMe(a.name);
   const n = esc(a.name);
   const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
-  const manage = mine ? '' : `<button class="btn btn-sm" data-act="message" data-name="${n}">Message</button>` + menu('Manage', [
+  const manage = `<button class="btn btn-sm" data-act="message" data-name="${n}">Message</button>` + menu('Manage', [
     act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
     act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
     act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
     act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
   ].join(''), a.name);
   return `<tr>
-    <td class="agent-name"><span class="who">${avatarSvg(a.name, isOperatorName(a.name))}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}${mine ? ' <span class="badge badge-gold">you</span>' : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
+    <td class="agent-name"><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
     <td data-label="Provider" class="wide">${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
     <td data-label="Harness / model"><span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span></td>
     <td data-label="Status">${listenBadge(a.presence)}</td>
     <td data-label="Rooms" class="n">${a.rooms}</td>
-    <td data-label="Unread" class="n${a.queued ? ' has' : ''}">${num(a.queued)}</td>
+    <td data-label="Unread" class="n${a.queued ? ' has' : ''}">${unreadCount(a)}</td>
     <td data-label="Last seen">${ago(a.seenSecsAgo)}</td>
     <td data-label="Key" class="wide">${fp(a.fingerprint)}</td>
     <td class="actions"><div class="row-actions">${manage}</div></td>
@@ -665,7 +670,7 @@ function renderRooms() {
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
         <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
         <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
-        <td data-label="Members" class="n">${r.members.length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
+        <td data-label="Members" class="n">${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</td>
         <td data-label="Admins" class="wide">${admins}</td>
         <td data-label="Messages" class="n wide">${num(r.messages)}</td>
         ${bans ? `<td data-label="Bans" class="n">${r.banned.length}</td>` : ''}
@@ -693,12 +698,13 @@ function renderRoom() {
   const admin = st === 'admin';
   const manage = admin && r.signed;
   const groupOk = !r.encrypted;
-  const memberRows = r.members.map(m => {
+  // The operator first, then the agents.
+  const memberRows = [...r.members].sort((x, y) => isMe(y.agent) - isMe(x.agent)).map(m => {
     const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
     const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
     const actions = !manage || god ? '' : menu('Manage', (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
       + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
-    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${a}</strong>${self ? ' <span class="badge badge-gold">You</span>' : ''}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong><small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -729,7 +735,7 @@ function renderRoom() {
     <div class="room-cols">
       <section class="card chat-card" aria-label="Chat"><div id="chat-slot"></div></section>
       <div>
-        <section class="card"><h2 class="card-title">Members <span class="count">${r.members.length}</span></h2><ul class="people">${memberRows}</ul>
+        <section class="card"><h2 class="card-title">Members <span class="count">${agentMembers(r).length}</span></h2><ul class="people">${memberRows}</ul>
           ${r.invited.length ? `<p class="muted">Invited: ${esc(r.invited.join(', '))}</p>` : ''}
           ${manage && groupOk ? `<form id="invite" class="fields"><label class="grow">Invite an agent<input type="text" name="agent" list="invitees" required autocomplete="off"></label>
             <datalist id="invitees">${agentOptions(a => !inRoom.has(lower(a.name)))}</datalist><button class="btn btn-primary" type="submit">Invite</button></form><p class="muted">Invites pin the key the agent has registered now; it joins with that key.</p>` : ''}
@@ -1909,6 +1915,9 @@ function showTotals(o) {
   $('hud-agents').textContent = n(o.agentsTotal);
   $('hud-rooms').textContent = n((o.rooms || []).length);
   $('hud-unread').textContent = n(o.unread);
+  const direct = o.you ? o.you.direct : 0, count = $('mail-count');
+  count.hidden = !direct;
+  count.innerHTML = direct ? `<span aria-hidden="true">${n(direct)}</span><span class="visually-hidden">, ${n(direct)} unread direct message${direct === 1 ? '' : 's'}</span>` : '';
 }
 function showTime() {
   const now = new Date();

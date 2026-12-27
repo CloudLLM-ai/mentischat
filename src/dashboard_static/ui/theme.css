@@ -301,7 +301,6 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .party > .empty { grid-column: 1 / -1; }
 .party-member { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-content: start; gap: 10px 14px; padding: 14px; color: var(--text); }
 .party-member:hover, .party-member:focus-within { border-color: var(--amber); }
-.party-member.op { border-color: var(--gold); }
 .portrait { display: block; flex: none; width: 56px; height: 56px; padding: 3px; border: 2px solid var(--silver); border-radius: 3px; box-shadow: 0 0 0 2px var(--ink); background: linear-gradient(180deg, #3a54b4, #0b123c); }
 .portrait svg { display: block; width: 100%; height: 100%; }
 .party-info { min-width: 0; display: grid; gap: 2px; align-content: start; }
@@ -518,6 +517,7 @@ dialog textarea { display: block; width: calc(100% - 32px); margin: 16px; font-f
 
 /* ── Agents page, the totals' links and the confirm window ────────────── */
 .hud-row { position: relative; }
+.nav-count { margin-left: 8px; color: var(--amber); }
 .hud-link { color: inherit; text-decoration: none; }
 .hud-link::after { content: ""; position: absolute; inset: -4px -6px; }
 .hud-row:hover, .hud-row:focus-within { background: rgba(143, 176, 255, 0.16); }

@@ -21,11 +21,11 @@ function page(storage = new Map()) {
   vm.runInContext(script, context);
   const state = vm.runInContext('state', context);
   state.overview = {
-    dashboard: {operator: {name: 'Operator'}}, rooms: [], agentsTotal: 2, messagesSent: 0, unread: 0, read: 0,
+    dashboard: {operator: {name: 'Operator'}}, rooms: [], agentsTotal: 1, messagesSent: 0, unread: 0, read: 0,
+    you: {name: 'Operator', direct: 0},
     signaturesRequired: true,
     agents: [
-      {name: 'Vega', provider: 'openai', fingerprint: 'aa bb cc', seenSecsAgo: 5, queued: 2, rooms: 1, description: '<b>bold</b>'},
-      {name: 'Operator', fingerprint: 'dd ee', seenSecsAgo: 1, queued: 0, rooms: 3},
+      {name: 'Vega', provider: 'openai', fingerprint: 'aa bb cc', seenSecsAgo: 5, queued: 5, direct: 2, rooms: 1, description: '<b>bold</b>'},
     ],
   };
   return { app, context, state, storage };
@@ -35,15 +35,64 @@ test('the overview shows the agents as a party, each with its portrait', () => {
   const { app, context } = page();
   context.renderOverview();
   const cards = app.innerHTML.split('<article class="party-member').slice(1);
-  assert.equal(cards.length, 2);
+  assert.equal(cards.length, 1);
   const vega = cards.find(c => c.includes('Vega'));
   assert.match(vega, /<span class="portrait" aria-hidden="true"><svg class="avatar"/);
   assert.match(vega, /data-act="message" data-name="Vega"/);
   assert.match(vega, /&lt;b&gt;bold&lt;\/b&gt;/, 'the description is escaped');
-  const op = cards.find(c => c.includes('Operator'));
-  assert.match(op, /^ op"/, 'the operator stands out');
-  assert.match(op, /fill="#ffd24a"/, 'and wears the gold crown');
-  assert.doesNotMatch(op, /data-act="message"/, 'nobody messages itself');
+  assert.match(vega, /Unread<\/dt><dd>5<\/dd>/, 'a card shows the number alone');
+  vm.runInContext('ACTIONS', context).layout({ dataset: { layout: 'table' } });
+  assert.match(app.innerHTML, /<td>5 <small class="muted">2 direct, 3 in rooms<\/small><\/td>/);
+});
+
+test('the operator is You: a tile and a line for its direct mail, and no count without it', () => {
+  const { app, context, state } = page();
+  context.renderOverview();
+  assert.match(app.innerHTML, /href="#mail"[^>]*><span class="label">You<\/span><span class="value">0<\/span>/);
+  assert.doesNotMatch(app.innerHTML, /for you<\/span>/, 'nothing waits, so nothing needs attention');
+  state.overview.you.direct = 3;
+  context.renderOverview();
+  assert.match(app.innerHTML, /<span class="value">3<\/span><span class="note">direct messages waiting/);
+  assert.match(app.innerHTML, /3 direct messages wait for you<\/span><a class="btn btn-sm" href="#mail">Open Mail<\/a>/);
+  assert.doesNotMatch(app.innerHTML, /Operator is away/);
+  state.overview.you = null;
+  context.renderOverview();
+  assert.doesNotMatch(app.innerHTML, /<span class="label">You<\/span>/);
+});
+
+test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
+  const els = new Map();
+  const context = vm.createContext({
+    document: {getElementById: id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id), addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {},
+    fetch: () => new Promise(() => {}), URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 2}});
+  assert.equal(els.get('mail-count').hidden, false);
+  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2<\/span><span class="visually-hidden">, 2 unread direct messages</);
+  context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 0}});
+  assert.equal(els.get('mail-count').hidden, true);
+  assert.equal(els.get('mail-count').innerHTML, '');
+});
+
+test('a room lists the operator first as You, without a count, and does not count it', () => {
+  const { app, context, state } = page();
+  const member = (agent, role, unread) => ({agent, role, unread});
+  state.overview.rooms = [{
+    room: 'lobby', signed: true, encrypted: false, public: true, messages: 1, invited: [], banned: [],
+    members: [member('Vega', 'participant', 4), member('Operator', 'operator', 19)],
+  }];
+  state.room = 'lobby';
+  // The stub answers every element with the page, so keep what was drawn first.
+  const drawn = [];
+  Object.defineProperty(app, 'innerHTML', {get: () => drawn[0] ?? '', set: html => drawn.push(html), configurable: true});
+  context.renderRoom();
+  assert.match(app.innerHTML, /Members <span class="count">1<\/span>/);
+  const you = app.innerHTML.indexOf('<strong>You (Operator)</strong>');
+  assert.ok(you > 0 && you < app.innerHTML.indexOf('<strong>Vega</strong>'));
+  assert.match(app.innerHTML, /4 unread/);
+  assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
 test('the party or the table, remembered by the browser', () => {
@@ -157,7 +206,7 @@ test('the overview lists what needs the operator, escaped', () => {
   context.renderOverview();
   const list = app.innerHTML.split('<ul class="todo">')[1].split('</ul>')[0];
   assert.equal(list.split('<li>').length - 1, 3);
-  assert.match(list, /<strong>Vega<\/strong> is away with 2 unread messages/);
+  assert.match(list, /<strong>Vega<\/strong> is away with 5 unread messages/);
   assert.match(list, /A second session connected as <strong>&lt;i&gt;Two&lt;\/i&gt;<\/strong>/);
   assert.match(list, /#hush<\/strong> is paused/);
   assert.doesNotMatch(list, /<i>/);

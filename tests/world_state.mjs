@@ -334,3 +334,16 @@ test('a change of listening, shared or operator redraws the agent; other fields 
   reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'updated', shared: false } }, 2003);
   assert.notEqual(w.shape, shape, 'no longer shared');
 });
+
+test('a room keeps the lot the dashboard gives it, by snapshot, event or polling', () => {
+  const data = structuredClone(SNAP);
+  data.rooms[0].lot = 0;
+  const w = reduce(createWorld(), { type: 'snapshot', data, id: '1' }, 1000);
+  assert.equal(w.rooms.get('lobby').lot, 0);
+  // A record without one has none: the plan places it after the others.
+  assert.equal(w.rooms.get('vault').lot, null);
+  reduce(w, { type: 'room', data: { room: 'attic', change: 'created', members: [], admins: [], lot: 2 }, id: '2' }, 1001);
+  assert.equal(w.rooms.get('attic').lot, 2);
+  const polled = overviewToSnapshot({ rooms: [{ room: 'a', public: true, lot: 3 }, { room: 'b', public: true }] });
+  assert.deepEqual(polled.rooms.map(r => r.lot), [3, null]);
+});

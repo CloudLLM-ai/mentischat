@@ -272,8 +272,203 @@ export const MIN_ISLAND = 10;
 /** From this many rooms the island is a town: paved between plots, with avenues from the plaza. */
 export const CITY_ROOMS = 16;
 
+/** How far the coast at `angle` lies out, as a share of `radius + 2`. */
+const wobble = angle => 1 + 0.05 * Math.sin(angle * 3 + 1) + 0.035 * Math.sin(angle * 5 + 2) + 0.02 * Math.sin(angle * 11);
+
 /** Distance from the centre to the edge of the grass at `angle`, in tiles, for an island that
  * must hold `radius`. */
 export function coastAt(angle, radius) {
-  return (radius + 2) * (1 + 0.05 * Math.sin(angle * 3 + 1) + 0.035 * Math.sin(angle * 5 + 2) + 0.02 * Math.sin(angle * 11));
+  return (radius + 2) * wobble(angle);
+}
+
+// ── The island's plan ──────────────────────────────────────────────────────
+//
+// Where each room's building stands and the ways between them, worked out from the rooms' lots
+// alone, in art units (`TILE` to a tile). A room's lot is its number in the dashboard: the place
+// it takes in its stage's order, so that within a stage a building stays where it is. The island
+// grows in stages: stone paths, small dark roads to each door, marked roads round every block,
+// and those with four-lane main roads.
+
+/** Half the side of the footer every building stands on, the width of the pavement beside a
+ * road, and half the side of the plaza. */
+export const FOOTER = 47, KERB = 7, SQUARE = 62;
+/** The fewest rooms of each stage after the first. */
+export const STAGES = [7, 15, 25];
+/** The stage of an island of `rooms` rooms, 0 to 3. */
+export const stageOf = rooms => STAGES.filter(fewest => rooms >= fewest).length;
+/** A building's side in tiles: every plot is as large as every other. */
+export const PLOT_SIDE = 5;
+
+/** The six lots of the first stage, loose round the fountain, and how wide their paths are. */
+const PATH_LOTS = [[172, -118], [-168, 104], [-186, -96], [176, 122], [-34, -226], [-6, 238]];
+const PATH = 12;
+/** The later stages: the width of a small road and of a main one, how far a building stands
+ * back from its street, how far chance moves it along it, and the extra room a block takes. */
+const ROADS = [
+  null,
+  { small: 16, main: 16, back: 36, uneven: 15, extra: 34 },
+  { small: 28, main: 28, back: 0, uneven: 0, extra: 0 },
+  { small: 28, main: 54, back: 0, uneven: 0, extra: 0 },
+];
+/** How much further a lot counts for being away from the main road across. */
+const OFF_MAIN = 24;
+/** Ground kept between the outermost road or footer and the coast. */
+const COAST_CLEAR = TILE;
+
+/** A number from -`reach` to `reach` that depends only on `key`. */
+const jitter = (key, reach) => (((seedOf('q' + key) >>> 7) % 1000) / 500 - 1) * reach;
+
+const way = (a, b, width, kind) => ({ a, b, width, kind });
+
+/** The corners of the way from the door of the building at path lot `k` to the plaza. */
+function pathFrom(k, x, z) {
+  const side = Math.sign(x) || 1, door = z + FOOTER;
+  if (k === 4) {
+    const m = x > 0 ? x - 26 : x + 26;
+    return [[x, door], [x, door + 34], [m, door + 34], [m, 4 - SQUARE]];
+  }
+  if (k === 5) {
+    const m = x + FOOTER + 18;
+    return [[x, door], [x, door + 14], [m, door + 14], [m, 44], [36, 44]];
+  }
+  if (z < 0) return [[x, door], [x, door + 30], [side * 104, door + 30], [side * 104, side * 12 - 6], [side * (SQUARE - 6), side * 12 - 6]];
+  const m = x - side * (FOOTER + 16);
+  return [[x, door], [x, door + 14], [m, door + 14], [m, 48], [side * 30, 48]];
+}
+
+/** The first stage, for rooms holding `lots`, which are in ascending order: a room whose lot is
+ * past the last path lot takes the last of those no other room holds, so that the next new
+ * room, which takes the lowest free lot, moves no one. */
+function paths(lots) {
+  const free = PATH_LOTS.map((_, k) => k).filter(k => !lots.includes(k));
+  const spare = free.slice(free.length - lots.filter(lot => lot >= PATH_LOTS.length).length);
+  let next = 0;
+  const spots = [], ways = [];
+  for (const lot of lots) {
+    const k = lot < PATH_LOTS.length ? lot : spare[next++];
+    const x = Math.round(PATH_LOTS[k][0] + jitter('x' + k, 20)), z = Math.round(PATH_LOTS[k][1] + jitter('z' + k, 14));
+    spots.push([x, z]);
+    const corners = pathFrom(k, x, z);
+    for (let i = 1; i < corners.length; i++) ways.push(way(corners[i - 1], corners[i], PATH, 'path'));
+  }
+  return { spots, ways };
+}
+
+/** The first `count` places of `stage`, nearest the middle first: rows of single buildings on
+ * both sides of the main road across, every other row shifted by half a block. Each place is
+ * the side of the island (`s`), the row (`r`), the block along it (`b`) and the middle. */
+function order_(stage, count) {
+  const { small, main, back, uneven, extra } = ROADS[stage];
+  const pitch = 2 * FOOTER + small + 2 * KERB + extra, rows = small + 2 * KERB + 2 * FOOTER + back;
+  // Row line `k`: 0 is the main road across, the others small streets either side of it.
+  const line = k => (k ? Math.sign(k) * (main / 2 + 2 * KERB + 2 * FOOTER + back + small / 2 + (Math.abs(k) - 1) * rows) : 0);
+  const front = r => line(r + 1) - (r === -1 ? main : small) / 2 - KERB - FOOTER - back;
+  const left = (r, b) => SQUARE + 1 + pitch * b + (r & 1 ? pitch / 2 : 0) + (uneven ? Math.max(0, uneven + jitter(r + ';' + b, uneven)) : 0);
+  // Every place no further than `limit` is gathered, so the first ones do not depend on it.
+  for (let limit = Math.sqrt(count * pitch * rows) + 2 * pitch; ; limit *= 1.5) {
+    const found = [], most = Math.ceil(limit / rows) + 1;
+    for (let r = -most; r < most; r++) {
+      const z = front(r);
+      for (let b = 0; ; b++) {
+        const x = left(r, b) + FOOTER;
+        if (x > limit) break;
+        const cost = Math.hypot(x, z) + (r === -1 || r === 0 ? 0 : OFF_MAIN);
+        if (cost <= limit) for (const s of [1, -1]) found.push({ s, r, b, x, z, cost });
+      }
+    }
+    if (found.length >= count) {
+      found.sort((a, b) => a.cost - b.cost || a.r - b.r || b.s - a.s);
+      return { places: found.slice(0, count), line, left };
+    }
+  }
+}
+
+/** A later stage, for rooms holding `lots`, which are in ascending order. */
+function grid(stage, lots) {
+  const { small, main, back } = ROADS[stage];
+  const { places, line, left } = order_(stage, lots.at(-1) + 1);
+  const taken = lots.map(lot => places[lot]), ways = [];
+  // How far out each street goes, on each side.
+  const reach = new Map(), crossed = new Set();
+  const far = (k, s, x) => reach.set(`${k},${s}`, Math.max(reach.get(`${k},${s}`) ?? 0, x));
+  for (const p of taken) {
+    far(p.r + 1, p.s, back ? p.x + 6 : p.x + FOOTER);
+    // A building set back from its street has a short road to the middle of its front.
+    if (back) ways.push(way([p.s * p.x, line(p.r + 1)], [p.s * p.x, p.z + FOOTER], PATH, 'door'));
+  }
+  const cross = (s, r, x) => {
+    const key = `${s},${r},${Math.round(x)}`;
+    if (crossed.has(key)) return;
+    crossed.add(key);
+    ways.push(way([s * x, line(r)], [s * x, line(r + 1)], small, 'cross'));
+    far(r, s, x + small / 2);
+    far(r + 1, s, x + small / 2);
+  };
+  // Once the roads are marked they go round every block.
+  if (!back) {
+    for (const { s, r, b } of taken) {
+      const near = left(r, b) - KERB - small / 2;
+      cross(s, r, near + 2 * FOOTER + small + 2 * KERB);
+      // Next to the main road up and down, that road is the block's side.
+      if (near > main / 2 + small + 12 && (b || r & 1)) cross(s, r, near);
+    }
+  }
+  // How far the two main roads go from the plaza, each way.
+  const arms = new Map();
+  const arm = (x, z, length) => arms.set(`${x},${z}`, Math.max(arms.get(`${x},${z}`) ?? 0, length));
+  for (const [key, x] of reach) {
+    const [k, s] = key.split(',').map(Number);
+    if (!k) { arm(s, 0, x); continue; }
+    ways.push(way([0, line(k)], [s * x, line(k)], small, 'street'));
+    arm(0, Math.sign(k), Math.abs(line(k)) + small / 2);
+  }
+  for (const [key, length] of arms) {
+    const [x, z] = key.split(',').map(Number);
+    ways.push(way([0, 0], [x * length, z * length], main, 'main'));
+  }
+  return { spots: taken.map(p => [p.s * p.x, p.z]), ways };
+}
+
+/** The smallest radius, in tiles, whose coast clears every footer, way and the plaza. */
+function shoreFor(spots, ways) {
+  let radius = MIN_ISLAND;
+  const hold = (x, z) => {
+    radius = Math.max(radius, Math.ceil((Math.hypot(x, z) + COAST_CLEAR) / TILE / wobble(Math.atan2(z, x)) - 2));
+  };
+  const square = (x, z, half) => {
+    for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) hold(x + a * half, z + b * half);
+  };
+  square(0, 0, SQUARE);
+  for (const [x, z] of spots) square(x, z, FOOTER);
+  // Along the whole of each way: the coast is not a circle.
+  for (const { a, b, width } of ways) {
+    const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (2 * TILE)) || 1;
+    for (let i = 0; i <= steps; i++) square(a[0] + ((b[0] - a[0]) * i) / steps, a[1] + ((b[1] - a[1]) * i) / steps, width / 2 + KERB);
+  }
+  return radius;
+}
+
+/**
+ * The island of `rooms` (`[{ name, lot }]`): `{ stage, plots, ways, radius }`. `plots` maps a
+ * lowercase name to `{ name, x, z, side }` in tiles; `ways` are straight stretches
+ * `{ a: [x, z], b: [x, z], width, kind }` in art units, along x or z, `kind` one of 'path',
+ * 'door', 'cross', 'street' and 'main'; `radius` is in tiles. The order of `rooms` does not
+ * matter. A room with no lot, or with a lot that a room before it by name has, comes after the rest.
+ */
+export function planIsland(rooms) {
+  const known = r => Number.isInteger(r.lot) && r.lot >= 0;
+  const lower = r => String(r.name).toLowerCase();
+  const sorted = [...rooms].sort((a, b) => known(b) - known(a) || (known(a) && a.lot - b.lot) || (lower(a) < lower(b) ? -1 : 1));
+  const lots = [];
+  let highest = -1;
+  let after = sorted.reduce((most, r) => (known(r) ? Math.max(most, r.lot + 1) : most), 0);
+  for (const r of sorted) lots.push(known(r) && r.lot > highest ? (highest = r.lot) : after++);
+  const order = sorted.map((r, i) => i).sort((a, b) => lots[a] - lots[b]);
+  const stage = stageOf(rooms.length), held = order.map(i => lots[i]);
+  const { spots, ways } = !rooms.length ? { spots: [], ways: [] } : stage ? grid(stage, held) : paths(held);
+  const plots = new Map(order.map((i, at) => {
+    const [x, z] = spots[at];
+    return [lower(sorted[i]), { name: sorted[i].name, x: x / TILE, z: z / TILE, side: PLOT_SIDE }];
+  }));
+  return { stage, plots, ways, radius: shoreFor(spots, ways) };
 }

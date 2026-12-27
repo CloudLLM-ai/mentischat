@@ -82,6 +82,7 @@ pub use journal::{
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use live::{LiveAgent, LiveGuard, LiveMessage, LiveRoom, LiveView, LIVE_TAP_CAPACITY};
+pub use model::OperatorSelf;
 pub use model::{
     parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
     Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
@@ -1612,10 +1613,12 @@ impl Bus {
     pub async fn overview(&self) -> Result<Overview, MailErr> {
         let now = self.now_ms();
         let state = self.open()?;
+        let you = self.operator_self(state);
         let agents = state
             .agents_page(None, MAX_OVERVIEW_AGENTS)
             .0
             .iter()
+            .filter(|a| !operator::is_you(&you, &a.name))
             .map(|a| roster_row(state, a))
             .map(|row| AgentOverview {
                 name: row.name,
@@ -1634,8 +1637,12 @@ impl Bus {
             .collect();
         Ok(Overview {
             agents,
-            agents_total: state.roster.len(),
+            agents_total: state
+                .roster
+                .len()
+                .saturating_sub(usize::from(you.is_some())),
             messages_sent: state.messages_sent(),
+            you,
         })
     }
 
@@ -3070,6 +3077,8 @@ struct RosterRow {
     /// Millis of the last confirmed read; 0 when none since startup.
     last_read_ms: u64,
     queued: i64,
+    /// The part of `queued` that is direct mail.
+    direct: i64,
     presence: Presence,
 }
 
@@ -3088,6 +3097,7 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         // Leased mail of either kind is still waiting: a stream took it, the
         // agent has not acknowledged it. The `/notify` digest counts the same.
         queued: (st.unread.len() + st.leased.len() + state.room_unread(agent, &st.rooms)) as i64,
+        direct: (st.unread.len() + st.leased_direct()) as i64,
         presence: agent.signal.presence(),
     }
 }

@@ -190,7 +190,7 @@ async fn test_operator_is_refused_and_unknowns_fail_cleanly() {
     assert_eq!((status, body["error"].as_str()), (404, Some("not_found")));
     let (status, _) = act(&app, &cookie, "/agents/bad%20name/delete").await;
     assert_eq!(status, 400);
-    assert!(has_agent(&overview(&app, &cookie).await, "Operator"));
+    assert_eq!(overview(&app, &cookie).await["you"]["name"], "Operator");
 }
 
 /// Disconnect ends the agent's stream and notify socket but leaves it

@@ -754,13 +754,18 @@ async fn the_operator_runs_rooms_from_the_dashboard() {
     assert_eq!(role_in(&o, "ops", "Operator").as_deref(), Some("operator"));
     assert_eq!(room_of(&o, "ops")["public"], true);
     let op_fp = o["dashboard"]["operator"]["fingerprint"].clone();
-    let me = o["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "Operator")
-        .unwrap();
-    assert_eq!(me["fingerprint"], op_fp, "registered with its key");
+    assert_eq!(o["you"]["name"], "Operator");
+    assert!(
+        o["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["name"] != "Operator"),
+        "the operator is not one of the agents"
+    );
+    let me = bus.whois(&common::name("Operator")).await.unwrap();
+    let key: mentischat::signed::PublicKey = me.public_key.unwrap().parse().unwrap();
+    assert_eq!(op_fp, key.fingerprint(), "registered with its key");
 
     // Vega and Orion join the public room with their own keys.
     let (vega, orion) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));

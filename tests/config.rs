@@ -252,6 +252,10 @@ async fn validation_rejects_bad_values_and_incoherent_restart_configs() {
     // A six-character PIN makes the restart config coherent.
     cfg.set(EnvKey::DashboardPin, Some("654321".into()))
         .unwrap();
+    // The remote listener also needs the host clients dial.
+    assert!(cfg.validate_for_restart().is_err());
+    cfg.set(EnvKey::PublicHost, Some("chat.example.com".into()))
+        .unwrap();
     assert!(cfg.validate_for_restart().is_ok());
 
     // Attach daemon notifier and verify RestartPlan + trigger.
@@ -474,4 +478,29 @@ fn the_journal_variables_are_listed_for_the_dashboard() {
         assert_eq!(key.apply_mode(), ApplyMode::Restart);
         assert!(!key.description().is_empty());
     }
+}
+
+/// A remote listener needs `MENTISCHAT_PUBLIC_HOST` (or `*`), as startup and
+/// the restart check both say; loopback alone does not.
+#[test]
+fn the_remote_listener_needs_a_public_host() {
+    use mentischat::config::RuntimeConfig;
+    let check = |public: Option<&'static str>, remote: bool| {
+        RuntimeConfig::from_env(
+            move |var| match var {
+                "MENTISCHAT_REMOTE_ADDR" if remote => Some("0.0.0.0:9481".to_string()),
+                "MENTISCHAT_REMOTE_PLAINTEXT" if remote => Some("1".to_string()),
+                "MENTISCHAT_PUBLIC_HOST" => public.map(str::to_string),
+                _ => None,
+            },
+            false,
+        )
+        .validate_for_restart()
+    };
+    let err = check(None, true).expect_err("refused").to_string();
+    assert!(err.contains("MENTISCHAT_PUBLIC_HOST"), "{err}");
+    assert!(err.contains("chat.example.com:9481"), "{err}");
+    assert!(check(Some("chat.example.com:9481"), true).is_ok());
+    assert!(check(Some("*"), true).is_ok());
+    assert!(check(None, false).is_ok());
 }

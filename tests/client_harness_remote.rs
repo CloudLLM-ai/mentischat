@@ -96,6 +96,7 @@ fn remote_addr(log: &[String]) -> SocketAddr {
 fn daemon_with_remote(data: &Path) -> (Running, String, String) {
     let mut cmd = command(data);
     cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_PUBLIC_HOST", "*")
         .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
     let mut daemon = Running::start(cmd);
     let remote = remote_addr(&daemon.drain_log());

@@ -104,7 +104,8 @@ fn test_a_late_bind_failure_leaves_a_0_5_store_byte_identical() {
                 "MENTISCHAT_REMOTE_ADDR",
                 taken.local_addr().unwrap().to_string(),
             )
-            .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+            .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+            .env("MENTISCHAT_PUBLIC_HOST", "*");
         assert_ne!(exit_code(cmd), Some(0));
         assert_eq!(std::fs::read(db(dir.path())).unwrap(), before_db);
         assert_eq!(
@@ -147,7 +148,8 @@ fn test_a_late_bind_failure_keeps_the_legacy_snapshot_file() {
         "MENTISCHAT_REMOTE_ADDR",
         taken.local_addr().unwrap().to_string(),
     )
-    .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+    .env("MENTISCHAT_PUBLIC_HOST", "*");
     assert_ne!(exit_code(cmd), Some(0));
     assert_eq!(std::fs::read(&file).unwrap(), before);
     let rows: i64 = rusqlite::Connection::open(db(dir.path()))
@@ -217,7 +219,8 @@ fn test_registry_compaction_waits_for_readiness() {
         "MENTISCHAT_REMOTE_ADDR",
         taken.local_addr().unwrap().to_string(),
     )
-    .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+    .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+    .env("MENTISCHAT_PUBLIC_HOST", "*");
     assert_ne!(exit_code(cmd), Some(0));
     assert_eq!(std::fs::read_to_string(&registry).unwrap(), text);
     let daemon = common::process::Running::start(command(dir.path()));
@@ -240,7 +243,8 @@ fn test_an_ephemeral_start_wipes_only_after_it_succeeds() {
             "MENTISCHAT_REMOTE_ADDR",
             taken.local_addr().unwrap().to_string(),
         )
-        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+        .env("MENTISCHAT_PUBLIC_HOST", "*");
     assert_ne!(exit_code(cmd), Some(0));
     assert_eq!(std::fs::read(db(dir.path())).unwrap(), before);
     let mut cmd = command(dir.path());
@@ -268,7 +272,8 @@ fn test_an_ephemeral_refusal_keeps_a_snapshot_it_could_not_read() {
             "MENTISCHAT_REMOTE_ADDR",
             taken.local_addr().unwrap().to_string(),
         )
-        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+        .env("MENTISCHAT_PUBLIC_HOST", "*");
     assert_ne!(exit_code(cmd), Some(0));
     assert_eq!(
         std::fs::read(dir.path().join("snapshot.json")).unwrap(),

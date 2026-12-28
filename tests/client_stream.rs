@@ -537,6 +537,9 @@ async fn check_tls(ca: bool) {
     let alice_id = Identity::open(&dir.path().join("clients"), "Alice").unwrap();
     let alice_keys = alice_id.keypair().clone();
     let bad_ca_signed = bad_ca_daemon.signing_as("Alice", alice_keys.clone());
+    bad_ca_signed.attach_pins(mentischat::client::HomePins::new(
+        &dir.path().join("clients"),
+    ));
     let err = stream::ClientStream::connect(&bad_ca_signed, "Alice")
         .await
         .err()
@@ -555,12 +558,23 @@ async fn check_tls(ca: bool) {
     let untrusted = Daemon::remote(&https_url, Some(&truncated_ca))
         .unwrap()
         .signing_as("Alice", alice_keys.clone());
+    untrusted.attach_pins(mentischat::client::HomePins::new(
+        &dir.path().join("clients"),
+    ));
     let err = stream::ClientStream::connect(&untrusted, "Alice")
         .await
         .err()
         .expect("unrelated certificate must fail");
-    assert!(err.to_string().contains("tls handshake"), "{err}");
+    // Refused by the first (health) request now, before the socket is dialed.
+    let text = err.to_string();
+    assert!(
+        text.contains("tls handshake") || text.contains("certificate"),
+        "{err}"
+    );
     let signed_daemon = ok_daemon.signing_as("Alice", alice_keys);
+    signed_daemon.attach_pins(mentischat::client::HomePins::new(
+        &dir.path().join("clients"),
+    ));
     let mut alice = Client::open(alice_id, signed_daemon.clone()).unwrap();
     alice.register(true).await.unwrap();
     alice.enroll().await.unwrap();

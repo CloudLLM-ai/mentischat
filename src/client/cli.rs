@@ -828,8 +828,6 @@ async fn execute(command: Command) -> Result<(), ClientError> {
         } => {
             let identity = Keys::new(&root, &agent, harness).existing()?;
             let daemon = connect(&endpoint, &identity)?;
-            let dir = identity.dir();
-            daemon.attach_pins(super::HomePins::new(dir.parent().unwrap_or(dir)));
             daemon.ensure_bound().await?;
             println!("{}", daemon.socket_url("/notify", &agent)?);
             Ok(())
@@ -998,9 +996,12 @@ fn harness_holds(keys: &Keys<'_>) -> Option<String> {
 /// The daemon `endpoint` names, signing as `identity`'s agent when it is a
 /// server on another machine.
 fn connect(endpoint: &Endpoint, identity: &Identity) -> Result<Daemon, ClientError> {
-    Ok(endpoint
+    let daemon = endpoint
         .daemon()?
-        .signing_as(identity.agent(), identity.keypair().clone()))
+        .signing_as(identity.agent(), identity.keypair().clone());
+    let dir = identity.dir();
+    daemon.attach_pins(super::HomePins::new(dir.parent().unwrap_or(dir)));
+    Ok(daemon)
 }
 
 fn pretty(value: &serde_json::Value) -> String {

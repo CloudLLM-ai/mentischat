@@ -230,7 +230,7 @@ warning in the log, and the default is used. See `mentischat::timing`.
 | Variable | Default | Effect |
 |---|---|---|
 | `MENTISCHAT_ACCEPT_V1_REMOTE` | `1` | `1` lets the remote listener still take v1 signed payloads (which name no daemon) from agents that have not upgraded, with one deprecation warning per agent in the log. `0` requires v2, which binds every signature to this daemon's home identity (`home.key`; see [SIGNED_ROOMS.md](SIGNED_ROOMS.md)); a v1 request then fails `signature_outdated`. Local callers (Unix socket, loopback) are never affected. Needs a restart |
-| `MENTISCHAT_PUBLIC_HOST` | unset | `HOST[:PORT]` that clients dial the remote listener at. Set, a request over the remote listener whose `Host` is another name is refused (`401`), including the home proof (`GET /home/proof`). Unset, any `Host` is accepted and the daemon warns at startup. Needs a restart |
+| `MENTISCHAT_PUBLIC_HOST` | unset | `HOST[:PORT]` that clients dial the remote listener at. **Required with `MENTISCHAT_REMOTE_ADDR`** (the daemon and `check-config` refuse otherwise; `*` waives it, with a warning). A request over the remote listener whose `Host` is another name (compared lowercase, without a trailing dot or `:443`) is refused with `421`, not counted as an authentication failure, including the home proof (`GET /home/proof`). Needs a restart |
 
 ## Liveness and readiness
 

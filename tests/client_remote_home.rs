@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mentischat::bus::Bus;
-use mentischat::client::{Client, ClientError, Daemon, Identity};
+use mentischat::client::{Client, ClientError, ClientStream, Daemon, Identity};
 use mentischat::home::Home;
 use mentischat::signed::{register_key_payload_for, Binding, HomeId, Keypair};
 use serde_json::json;
@@ -37,6 +37,31 @@ async fn serve(dir: &std::path::Path, accept_v1: bool) -> (SocketAddr, HomeId) {
         .await;
     });
     (addr, id)
+}
+
+/// What a 0.6.x client does: a request signed in the v1 form, no proof, no pin.
+async fn v1_read(addr: SocketAddr, keys: &Keypair) -> u16 {
+    let host = addr.to_string();
+    let nonce = mentischat::invite::random_id().expect("nonce");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+    let auth = mentischat::remote::authorization(
+        "vega",
+        keys,
+        (&host, "GET", "/inboxes/vega"),
+        b"",
+        (now, nonce),
+    );
+    reqwest::Client::new()
+        .get(format!("http://{host}/inboxes/vega"))
+        .header("authorization", auth)
+        .send()
+        .await
+        .expect("send")
+        .status()
+        .as_u16()
 }
 
 fn url(addr: SocketAddr) -> String {
@@ -83,17 +108,52 @@ async fn test_upgraded_client_is_served_with_v1_off() {
         .await
         .expect("signed read");
 
-    let old = Daemon::remote(&url(addr), None)
+    assert_eq!(v1_read(addr, &keys).await, 401);
+}
+
+/// A signing daemon that has no pin file fails closed: it signs nothing v1
+/// without learning and proving the home. With one, `stream` and the
+/// `/notify` URL (what `client listen` and `notify-url` use) are signed v2
+/// after the proof, which a daemon with v1 off accepts.
+#[tokio::test]
+async fn test_stream_and_notify_sign_v2_after_a_proof_and_fail_closed_without_pins() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, home) = serve(dir.path(), false).await;
+    let clients = dir.path().join("clients");
+    let identity = Identity::open(&clients, "vega").expect("identity");
+    let keys = identity.keypair().clone();
+    enroll(addr, &keys, home).await;
+
+    let bare = Daemon::remote(&url(addr), None)
         .expect("daemon")
-        .signing_as("vega", keys);
-    let err = old
+        .signing_as("vega", keys.clone());
+    let err = bare
         .call("GET", "/inboxes/vega", None)
         .await
-        .expect_err("v1");
+        .expect_err("no pins");
+    assert!(matches!(err, ClientError::Usage(_)), "{err}");
+    let err = bare.socket_url("/notify", "vega").expect_err("no binding");
+    assert!(matches!(err, ClientError::Usage(_)), "{err}");
+    let err = ClientStream::connect(&bare, "vega")
+        .await
+        .err()
+        .expect("no pins");
+    assert!(matches!(err, ClientError::Usage(_)), "{err}");
+
+    bare.attach_pins(mentischat::client::HomePins::new(&clients));
+    ClientStream::connect(&bare, "vega")
+        .await
+        .expect("v2 stream");
+    let notify = bare.socket_url("/notify", "vega").expect("url");
+    assert!(notify.contains("/notify?agent=vega&mc_ts="), "{notify}");
     assert!(
-        matches!(err, ClientError::Daemon { status: 401, .. }),
-        "{err}"
+        notify.contains("&mc_nonce=") && notify.contains("&mc_sig="),
+        "{notify}"
     );
+    let (ws, _) = tokio_tungstenite::connect_async(notify)
+        .await
+        .expect("notify");
+    drop(ws);
 }
 
 /// While v1 is accepted (the default in this release) a client that does not
@@ -105,12 +165,7 @@ async fn test_old_client_is_served_while_v1_is_accepted() {
     let identity = Identity::open(&dir.path().join("clients"), "vega").expect("identity");
     let keys = identity.keypair().clone();
     enroll(addr, &keys, home).await;
-    let old = Daemon::remote(&url(addr), None)
-        .expect("daemon")
-        .signing_as("vega", keys);
-    old.call("GET", "/inboxes/vega", None)
-        .await
-        .expect("v1 read");
+    assert_eq!(v1_read(addr, &keys).await, 200);
 }
 
 /// An invite that names another home than the one the server proves is

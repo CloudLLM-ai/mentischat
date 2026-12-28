@@ -284,3 +284,27 @@ async fn test_server_aliases_share_one_pin() {
         None
     );
 }
+
+/// `stream` (and so `listen`, which uses the same path) refuses a server whose
+/// home is unproven before it signs a socket URL.
+#[tokio::test]
+async fn test_stream_refuses_an_unproven_home() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (real, other) = (keys(1), keys(2));
+    let addr = serve(Arc::new(Mutex::new(Fake::claiming(
+        HomeId::from(real.public()),
+        &other,
+    ))))
+    .await;
+    let daemon = Daemon::new(addr);
+    let _client = Client::open(
+        Identity::open(dir.path(), "vega").expect("identity"),
+        daemon.clone(),
+    )
+    .expect("open");
+    let err = mentischat::client::ClientStream::connect(&daemon, "vega")
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(err, ClientError::HomeUnproven { .. }), "{err}");
+}

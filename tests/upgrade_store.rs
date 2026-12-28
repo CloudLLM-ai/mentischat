@@ -308,6 +308,7 @@ fn test_the_upgrade_log_names_the_files_it_wrote() {
         taken.local_addr().unwrap().to_string(),
     )
     .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+    .env("MENTISCHAT_PUBLIC_HOST", "*")
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let child = cmd.spawn().unwrap();

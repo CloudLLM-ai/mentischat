@@ -243,7 +243,7 @@ async fn test_a_configured_public_host_is_checked() {
     assert_eq!(send(&s, right).await.0, 200);
     let mut wrong = inbox(&vega, home, "other.example.net", 7);
     wrong.host = Some("other.example.net");
-    assert_eq!(send(&s, wrong).await.0, 401);
+    assert_eq!(send(&s, wrong).await.0, 421);
 }
 
 /// `GET /home/proof` signs for the `Host` it was asked at and refuses another
@@ -262,4 +262,66 @@ async fn test_home_proof_is_bound_to_the_host() {
     other.host = Some("other.example.net");
     assert_eq!(send(&s, other).await.0, 404);
     assert_eq!(send(&s, call("GET", "/home/proof?nonce=zz")).await.0, 400);
+}
+
+/// `host` and `host:443` name one server, case and a trailing dot do not
+/// matter, and a request for another host is answered `421` without being
+/// counted as an authentication failure (so it cannot lock the address out).
+#[tokio::test]
+async fn test_public_host_forms_match_and_a_mismatch_is_not_a_failure() {
+    let vega = Keypair::from_seed([1; 32]);
+    let s = server_with(A, true, Some("Chat.Example.com:443"));
+    enroll(&s, &vega, HomeId::from_bytes(A)).await;
+    let home = Binding::V2(HomeId::from_bytes(A));
+    for (n, host) in [
+        "chat.example.com",
+        "CHAT.example.com.",
+        "chat.example.com:443",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut ok = inbox(&vega, home, host, 10 + n as u8);
+        ok.host = Some(host);
+        assert_eq!(send(&s, ok).await.0, 200, "{host}");
+    }
+    // Far more mismatches than the failure limit allows; then a good request.
+    for n in 0..100u8 {
+        let mut wrong = inbox(&vega, home, "other.example.net", n);
+        wrong.host = Some("other.example.net");
+        assert_eq!(send(&s, wrong).await.0, 421);
+    }
+    let mut ok = inbox(&vega, home, "chat.example.com", 200);
+    ok.host = Some("chat.example.com");
+    assert_eq!(send(&s, ok).await.0, 200, "not locked out");
+}
+
+/// The proof endpoint refuses a nonce that is not exactly 32 hex digits and a
+/// `Host` longer than 255 bytes, and is rate limited per address.
+#[tokio::test]
+async fn test_home_proof_input_and_rate_limits() {
+    let s = server(A, true);
+    let long = "a".repeat(300);
+    let mut c = call("GET", "/home/proof?nonce=00000000000000000000000000000000");
+    c.host = Some(&long);
+    assert_eq!(send(&s, c).await.0, 400);
+    for bad in [
+        "",
+        "00",
+        "0000000000000000000000000000000g",
+        "000000000000000000000000000000000",
+    ] {
+        let target = format!("/home/proof?nonce={bad}");
+        assert_eq!(send(&s, call("GET", &target)).await.0, 400, "{bad}");
+    }
+    let mut last = 0;
+    for _ in 0..130 {
+        last = send(
+            &s,
+            call("GET", "/home/proof?nonce=00000000000000000000000000000000"),
+        )
+        .await
+        .0;
+    }
+    assert_eq!(last, 429);
 }

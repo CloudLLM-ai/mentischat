@@ -378,9 +378,13 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         }
     };
     if remote.is_some() && public_host.is_none() {
+        eprintln!("mentischat: {}", mentischat::config::PUBLIC_HOST_REQUIRED);
+        return ExitCode::from(2);
+    }
+    if remote.is_some() && public_host.as_deref() == Some("*") {
         tracing::warn!(
-            "MENTISCHAT_PUBLIC_HOST is not set: the remote listener answers for any Host; \
-             set it to the host[:port] clients use"
+            "MENTISCHAT_PUBLIC_HOST=*: the remote listener answers for any Host, so the home \
+             proof only protects against passive capture; set the host:port clients dial"
         );
     }
     // Incompatible settings are refused here, before the store is opened.

@@ -502,17 +502,17 @@ async fn home_proof(
     let Query(q) = query.map_err(|_| MailboxError::InvalidBody)?;
     let nonce = q
         .get("nonce")
+        .filter(|n| {
+            n.len() == 2 * crate::home::PROOF_NONCE_LEN && n.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         .and_then(|n| crate::signed::hex_decode::<{ crate::home::PROOF_NONCE_LEN }>(n).ok())
         .ok_or(MailboxError::InvalidBody)?;
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
+        .filter(|h| h.len() <= 255)
         .ok_or(MailboxError::InvalidBody)?;
-    if crate::home::Origin::current() == crate::home::Origin::Remote
-        && bus
-            .public_host()
-            .is_some_and(|own| !own.eq_ignore_ascii_case(host))
-    {
+    if crate::home::Origin::current() == crate::home::Origin::Remote && !bus.host_is_ours(host) {
         return Err(MailboxError::NotFound);
     }
     let sig = bus.prove_home(&nonce, host).ok_or(MailboxError::NotFound)?;

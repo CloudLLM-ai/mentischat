@@ -53,6 +53,31 @@ use crate::signed::{HomeId, Keypair, PublicKey, Signature};
 /// Domain tag of a home proof, so the signature is valid for nothing else.
 const PROOF_DOMAIN: &[u8] = b"mentischat-home-proof/v1\0";
 
+/// An authority (`host[:port]`) in the form two spellings of one server
+/// share: lowercase, no trailing dot on the host, no `:443` (the https default,
+/// which clients leave out of `Host`). Used to compare `MENTISCHAT_PUBLIC_HOST`
+/// with a request's `Host`.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::home::normalize_authority;
+///
+/// assert_eq!(normalize_authority("Chat.Example.com:443"), "chat.example.com");
+/// assert_eq!(normalize_authority("chat.example.com."), "chat.example.com");
+/// assert_eq!(normalize_authority("chat.example.com.:9481"), "chat.example.com:9481");
+/// ```
+pub fn normalize_authority(authority: &str) -> String {
+    let lower = authority.trim().to_ascii_lowercase();
+    let lower = lower.strip_suffix(":443").unwrap_or(&lower);
+    match lower.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{}:{port}", host.trim_end_matches('.'))
+        }
+        _ => lower.trim_end_matches('.').to_string(),
+    }
+}
+
 /// Length in bytes of the nonce a client sends to ask for a home proof.
 pub const PROOF_NONCE_LEN: usize = 16;
 

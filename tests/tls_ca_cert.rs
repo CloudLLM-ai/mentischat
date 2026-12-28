@@ -23,6 +23,7 @@ fn check_with(ca: rcgen::IsCa) -> (Option<i32>, String) {
     let out = command(dir.path())
         .arg("check-config")
         .env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_PUBLIC_HOST", "*")
         .env("MENTISCHAT_TLS_CERT", &cert_path)
         .env("MENTISCHAT_TLS_KEY", &key_path)
         .stdout(Stdio::piped())

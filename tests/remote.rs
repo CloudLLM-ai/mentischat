@@ -720,18 +720,13 @@ fn a_socket_url_signs_in_its_query_for_a_remote_server() {
         remote.socket_url("/notify", "alice").is_err(),
         "not signing"
     );
-    let url = remote
+    // Signing, but its home is not learned yet: no URL is made (the format is
+    // checked against a daemon that has proved its home in client_remote_home).
+    let err = remote
         .signing_as("alice", keys)
         .socket_url("/notify", "alice")
-        .unwrap();
-    assert!(
-        url.starts_with("wss://chat.example.com:9481/notify?agent=alice&mc_ts="),
-        "{url}"
-    );
-    assert!(
-        url.contains("&mc_nonce=") && url.contains("&mc_sig="),
-        "{url}"
-    );
+        .expect_err("home not learned");
+    assert!(err.to_string().contains("ensure_bound"), "{err}");
 }
 
 // ---------------------------------------------------------------------------

@@ -651,8 +651,13 @@ pub fn accept_v1_remote_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result
     }
 }
 
+/// Why a remote listener without `MENTISCHAT_PUBLIC_HOST` is refused.
+pub const PUBLIC_HOST_REQUIRED: &str = "MENTISCHAT_REMOTE_ADDR needs MENTISCHAT_PUBLIC_HOST, the host:port clients dial (for example chat.example.com:9481, or chat.example.com behind a proxy on 443); MENTISCHAT_PUBLIC_HOST=* waives the check";
+
 /// The authority the remote listener answers for: `MENTISCHAT_PUBLIC_HOST`
-/// (`HOST` or `HOST:PORT`, no scheme or path), lowercased; `None` when unset.
+/// (`HOST` or `HOST:PORT`, no scheme or path), lowercased; `*` waives the
+/// check (`Some("*")`); `None` when unset. A remote listener refuses to start
+/// without it (see [`PUBLIC_HOST_REQUIRED`]).
 ///
 /// # Errors
 ///
@@ -668,6 +673,7 @@ pub fn accept_v1_remote_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result
 ///     public_host(|_| Some("Chat.Example.com:9481".into())),
 ///     Ok(Some("chat.example.com:9481".into()))
 /// );
+/// assert_eq!(public_host(|_| Some("*".into())), Ok(Some("*".into())));
 /// assert!(public_host(|_| Some("https://chat.example.com".into())).is_err());
 /// ```
 pub fn public_host<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<Option<String>, String> {
@@ -675,9 +681,9 @@ pub fn public_host<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<Option<St
         return Ok(None);
     };
     let ok = value.len() <= 253
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'*')
+        });
     if ok {
         Ok(Some(value.to_ascii_lowercase()))
     } else {
@@ -1218,7 +1224,12 @@ impl RuntimeConfig {
             remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
         let unsigned = unsigned_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         accept_v1_remote_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
-        public_host(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        let public = public_host(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        if remote.is_some() && public.is_none() {
+            return Err(ConfigError::InvalidRestartConfig(
+                PUBLIC_HOST_REQUIRED.into(),
+            ));
+        }
         journal_config(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         crate::local::check_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         if remote.is_some() && unsigned {

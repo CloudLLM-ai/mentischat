@@ -55,7 +55,10 @@ impl Endpoint {
     pub fn daemon(&self) -> Result<Daemon, ClientError> {
         match self {
             Self::Local(addr) => Ok(Daemon::discover(*addr)),
-            Self::Remote { url, ca_file } => Daemon::remote(url, ca_file.as_deref()),
+            Self::Remote { url, ca_file } => {
+                require_v2_flag(|var| std::env::var(var).ok()).map_err(ClientError::Usage)?;
+                Daemon::remote(url, ca_file.as_deref())
+            }
         }
     }
 }
@@ -81,17 +84,50 @@ struct Shared {
     binding: tokio::sync::OnceCell<Binding>,
     /// Refuse a server that advertises no home even when nothing is pinned.
     require_v2: std::sync::atomic::AtomicBool,
+    /// A `MENTISCHAT_REQUIRE_V2` value that is not a yes or a no.
+    bad_require_v2: Option<String>,
+}
+
+/// The `MENTISCHAT_REQUIRE_V2` setting: `1`, `true` or `yes` (any case) turn
+/// it on, `0`, `false` or `no` off, unset is off.
+///
+/// # Errors
+///
+/// A message naming the variable for any other value (cut to 32 characters).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::http::require_v2_flag;
+///
+/// assert_eq!(require_v2_flag(|_| None), Ok(false));
+/// assert_eq!(require_v2_flag(|_| Some("YES".into())), Ok(true));
+/// assert_eq!(require_v2_flag(|_| Some("no".into())), Ok(false));
+/// assert!(require_v2_flag(|_| Some("maybe".into())).is_err());
+/// ```
+pub fn require_v2_flag(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match lookup("MENTISCHAT_REQUIRE_V2")
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("" | "0" | "false" | "no") => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some(other) => Err(format!(
+            "MENTISCHAT_REQUIRE_V2 must be 1, true, yes, 0, false or no, not {:?}",
+            other.chars().take(32).collect::<String>()
+        )),
+    }
 }
 
 impl Shared {
     /// Fresh state; `MENTISCHAT_REQUIRE_V2=1` turns the requirement on.
     fn new() -> Arc<Self> {
+        let flag = require_v2_flag(|var| std::env::var(var).ok());
         Arc::new(Self {
             pins: std::sync::OnceLock::new(),
             binding: tokio::sync::OnceCell::new(),
-            require_v2: std::sync::atomic::AtomicBool::new(
-                std::env::var("MENTISCHAT_REQUIRE_V2").is_ok_and(|v| v == "1"),
-            ),
+            require_v2: std::sync::atomic::AtomicBool::new(flag.clone().unwrap_or(true)),
+            bad_require_v2: flag.err(),
         })
     }
 }
@@ -343,7 +379,8 @@ impl Daemon {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Usage`] when this daemon is remote but not signing.
+    /// [`ClientError::Usage`] when this daemon is remote but not signing, or
+    /// is signing and has not learned its home yet ([`ensure_bound`](Self::ensure_bound)).
     pub fn socket_url_with(
         &self,
         path: &str,
@@ -363,10 +400,15 @@ impl Daemon {
         match (&self.kind, &self.signer) {
             (Kind::Local(addr), _) => Ok(format!("ws://{addr}{target}")),
             (Kind::Remote(r), Some(signer)) => {
+                let Some(binding) = self.shared.binding.get().copied() else {
+                    return Err(ClientError::Usage(
+                        "the daemon's home is not learned yet: call ensure_bound first".into(),
+                    ));
+                };
                 let nonce = crate::invite::random_id()
                     .map_err(|e| ClientError::Transport(format!("no random bytes: {e}")))?;
                 let signed = crate::remote::signed_query_for(
-                    self.signing_binding(),
+                    binding,
                     &signer.keys,
                     &r.host,
                     &target,
@@ -437,6 +479,12 @@ impl Daemon {
     pub async fn ensure_bound(&self) -> Result<(), ClientError> {
         if self.shared.pins.get().is_some() {
             self.binding().await?;
+        } else if self.signer.is_some() {
+            // Fail closed: a signing daemon with no pin file would sign v1
+            // without learning or proving its home.
+            return Err(ClientError::Usage(
+                "this daemon has no home pin file; open it through a client (Client::open) or attach one".into(),
+            ));
         }
         Ok(())
     }
@@ -465,6 +513,9 @@ impl Daemon {
     }
 
     async fn learn_binding(&self) -> Result<Binding, ClientError> {
+        if let Some(bad) = &self.shared.bad_require_v2 {
+            return Err(ClientError::Usage(bad.clone()));
+        }
         let pins = self
             .shared
             .pins

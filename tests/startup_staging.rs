@@ -102,7 +102,9 @@ fn test_a_late_configuration_refusal_keeps_the_mail_and_the_start_counter() {
             let mut cmd = started(dir.path(), journal);
             cmd.env("MENTISCHAT_UNSIGNED", "1")
                 .env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
-                .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+                .env("MENTISCHAT_PUBLIC_HOST", "*")
+                .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+                .env("MENTISCHAT_PUBLIC_HOST", "*");
             assert_eq!(exit_code(cmd), Some(2), "journal {journal}");
             assert_eq!(fingerprint(dir.path()), before, "journal {journal}");
         }
@@ -124,7 +126,8 @@ fn test_a_remote_listener_that_cannot_bind_keeps_the_mail() {
             "MENTISCHAT_REMOTE_ADDR",
             taken.local_addr().unwrap().to_string(),
         )
-        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
+        .env("MENTISCHAT_REMOTE_PLAINTEXT", "1")
+        .env("MENTISCHAT_PUBLIC_HOST", "*");
         assert_ne!(exit_code(cmd), Some(0), "journal {journal}");
         assert_eq!(fingerprint(dir.path()), before, "journal {journal}");
         good_boot_keeps_mail(dir.path(), journal);

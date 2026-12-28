@@ -80,13 +80,25 @@ impl Bus {
     /// remote listener answers for: a request over it whose `Host` is another
     /// name is refused. Unset, any `Host` is accepted, as before.
     pub fn with_public_host(mut self, host: impl Into<String>) -> Self {
-        self.home.public_host = Some(host.into().to_ascii_lowercase());
+        let host = crate::home::normalize_authority(&host.into());
+        // `*` waives the check (see `MENTISCHAT_PUBLIC_HOST`).
+        self.home.public_host = (host != "*").then_some(host);
         self
     }
 
-    /// The configured public authority, lowercase, if any.
+    /// The configured public authority, normalised, if any.
     pub fn public_host(&self) -> Option<&str> {
         self.home.public_host.as_deref()
+    }
+
+    /// Whether a request's `Host` is this daemon's configured public
+    /// authority (always true when none is configured), comparing
+    /// [`normalize_authority`](crate::home::normalize_authority) forms.
+    pub fn host_is_ours(&self, host: &str) -> bool {
+        self.home
+            .public_host
+            .as_deref()
+            .is_none_or(|own| own == crate::home::normalize_authority(host))
     }
 
     /// Whether the remote listener accepts v1 payloads and request

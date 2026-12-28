@@ -353,12 +353,19 @@ client dialed, which the daemon reads from the request's `Host` header. The
 client checks it against the id `GET /health` advertises
 (`home::verify_home_proof`), on every session start, pinned or not; a server
 that cannot prove its home is refused with `ClientError::HomeUnproven` and
-nothing is pinned or signed for it. `MENTISCHAT_PUBLIC_HOST` (`HOST[:PORT]`, a
-restart setting, unset by default) names the authority the remote listener
-answers for: with it set, a request over the remote listener (signed
-requests, and the proof) for another `Host` is refused. Set it to what
-clients dial; the daemon warns at startup when the remote listener runs
-without it.
+nothing is pinned or signed for it. The proof endpoint is rate limited per address and refuses a nonce that is
+not exactly 32 hex digits and a `Host` over 255 bytes.
+
+`MENTISCHAT_PUBLIC_HOST` (`HOST[:PORT]`, a restart setting) names the
+authority the remote listener answers for: a request over it (signed
+requests, and the proof) for another `Host` is refused (`421`, not counted as
+an authentication failure). Forms are compared lowercase, without a trailing
+dot and without `:443`, so `chat.example.com` and `chat.example.com:443` are
+one host; a proxy must forward the `Host` clients dial. **The remote listener
+refuses to start without it**, and `check-config` says the same;
+`MENTISCHAT_PUBLIC_HOST=*` waives it, with a loud warning at startup, and
+then the home proof only protects against passive capture. Loopback and the
+Unix socket are unaffected.
 
 **HTTP request signatures.** The `Authorization` header (and the `mc_*` query
 of `/ws` and `/notify`) is signed over `mentischat-http/v1\0` and the host,
@@ -380,9 +387,12 @@ of one server share one pin). They sign v2 when the server advertises
 `signed_v2`, and v1 otherwise, pinning nothing. A server that later presents
 another home id, or stops advertising `home` or `signed_v2` after a pin, is
 refused with an error naming both fingerprints and the file
-(`ClientError::HomeChanged`). `MENTISCHAT_REQUIRE_V2=1` in the client's
-environment (or `Daemon::with_require_v2`) also refuses a server that
+(`ClientError::HomeChanged`). `MENTISCHAT_REQUIRE_V2` in the client's
+environment (`1`, `true` or `yes`; `0`, `false` or `no`, any case; anything
+else is refused) or `Daemon::with_require_v2` also refuses a server that
 advertises no home when nothing is pinned for it (`ClientError::HomeRequired`).
+A signing daemon with no pin file signs nothing: every path (`run`, `stream`,
+`listen`, `notify-url`, the proxy) learns and proves the home first.
 
 | client | daemon | `ACCEPT_V1_REMOTE=1` | `=0` |
 |---|---|---|---|

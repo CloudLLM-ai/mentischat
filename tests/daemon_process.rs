@@ -879,6 +879,7 @@ fn test_the_remote_listener_serves_agents_beside_loopback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = command(dir.path());
     cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_PUBLIC_HOST", "*")
         .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
     let mut daemon = Running::start(cmd);
     let remote = remote_addr(&daemon.drain_log());
@@ -906,6 +907,7 @@ fn test_the_remote_listener_terminates_tls() {
 
     let mut cmd = command(dir.path());
     cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_PUBLIC_HOST", "*")
         .env("MENTISCHAT_TLS_CERT", &cert)
         .env("MENTISCHAT_TLS_KEY", &key);
     let mut daemon = Running::start(cmd);
@@ -967,11 +969,21 @@ fn test_bad_remote_configuration_exits_before_serving() {
         2,
         "TLS:",
     );
+    // A remote listener needs the host clients dial (or an explicit waiver).
+    refused(
+        &[
+            ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
+            ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+        ],
+        2,
+        "MENTISCHAT_PUBLIC_HOST",
+    );
     // Unsigned mode and a remote listener cannot go together.
     refused(
         &[
             ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
             ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ("MENTISCHAT_PUBLIC_HOST", "*"),
             ("MENTISCHAT_UNSIGNED", "1"),
         ],
         2,
@@ -982,6 +994,7 @@ fn test_bad_remote_configuration_exits_before_serving() {
         &[
             ("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0"),
             ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ("MENTISCHAT_PUBLIC_HOST", "*"),
             ("MENTISCHAT_REMOTE_DASHBOARD", "1"),
             ("MENTISCHAT_DASHBOARD_PIN", "short"),
         ],
@@ -995,6 +1008,7 @@ fn test_bad_remote_configuration_exits_before_serving() {
         &[
             ("MENTISCHAT_REMOTE_ADDR", &addr),
             ("MENTISCHAT_REMOTE_PLAINTEXT", "1"),
+            ("MENTISCHAT_PUBLIC_HOST", "*"),
         ],
         1,
         "failed",
@@ -1012,6 +1026,7 @@ fn test_client_commands_reach_a_remote_listener() {
     let keys = tempfile::tempdir().expect("tempdir");
     let mut cmd = command(data.path());
     cmd.env("MENTISCHAT_REMOTE_ADDR", "127.0.0.1:0")
+        .env("MENTISCHAT_PUBLIC_HOST", "*")
         .env("MENTISCHAT_REMOTE_PLAINTEXT", "1");
     let mut daemon = Running::start(cmd);
     let remote = remote_addr(&daemon.drain_log());

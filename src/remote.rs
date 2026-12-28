@@ -74,6 +74,8 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const GENERAL_PER_MINUTE: u32 = 1200;
 /// Registrations and key bindings per address per minute.
 const OPEN_PER_MINUTE: u32 = 30;
+/// Home proofs (`GET /home/proof`) per address per minute.
+const PROOF_PER_MINUTE: u32 = 120;
 /// Failed authentications per address per minute.
 const FAILURES_PER_MINUTE: u32 = 60;
 /// Longest a TLS handshake may take.
@@ -677,6 +679,7 @@ pub struct Guard {
     general: Limiter,
     open: Limiter,
     failures: Limiter,
+    proof: Limiter,
 }
 
 impl Guard {
@@ -691,6 +694,7 @@ impl Guard {
             general: Limiter::new(GENERAL_PER_MINUTE),
             open: Limiter::new(OPEN_PER_MINUTE),
             failures: Limiter::new(FAILURES_PER_MINUTE),
+            proof: Limiter::new(PROOF_PER_MINUTE),
         }
     }
 
@@ -773,7 +777,14 @@ async fn guard_scoped(
     let access = classify(request.method(), request.uri().path());
     match access {
         Access::Deny => return StatusCode::NOT_FOUND.into_response(),
-        Access::Public => return next.run(request).await,
+        Access::Public => {
+            if request.uri().path().trim_end_matches('/') == "/home/proof" {
+                if let Err(retry) = guard.proof.hit(ip, now) {
+                    return limited(retry);
+                }
+            }
+            return next.run(request).await;
+        }
         Access::Open => {
             if let Err(retry) = guard.open.hit(ip, now) {
                 return limited(retry);
@@ -840,12 +851,21 @@ async fn guard_scoped(
         .or_else(|| parts.uri.host())
         .unwrap_or_default()
         .to_string();
-    if guard
-        .bus
-        .public_host()
-        .is_some_and(|own| !own.eq_ignore_ascii_case(&host))
-    {
-        return fail(&guard, ip, now, "not this server's host");
+    if !guard.bus.host_is_ours(&host) {
+        // Not an authentication failure: a misconfigured name must not lock
+        // every client out through the failure counter.
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                host = %host.chars().take(255).collect::<String>(),
+                "a request for a Host other than MENTISCHAT_PUBLIC_HOST was refused (421); a proxy must forward the Host clients dial"
+            );
+        }
+        return deny(
+            StatusCode::MISDIRECTED_REQUEST,
+            "misdirected",
+            "not this server's host",
+        );
     }
     let header_creds = parts
         .headers

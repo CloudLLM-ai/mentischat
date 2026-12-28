@@ -27,6 +27,13 @@ function island(n) {
 
 const names = count => Array.from({ length: count }, (_, i) => `walker-${i}`);
 
+/** Strollers that put everyone out in one placing, however slow the machine. */
+function unhurried(Kind = Strollers) {
+  const s = new Kind();
+  s.placeMs = Infinity;
+  return s;
+}
+
 /** Place `keys` as the view does, a frame at a time, till none is left waiting: the walkers. */
 function placeAll(strollers, keys, ...rest) {
   let list = strollers.place(keys, ...rest);
@@ -119,7 +126,7 @@ const where = w => `${w.key} at ${w.x.toFixed(2)}, ${w.z.toFixed(2)}`;
 
 test('over a long walk they cross the island, never through anything, never resting on a road, and no car reaches them', () => {
   for (const n of [5, 9, 15, 30, 48]) {
-    const it = island(n), strollers = new Strollers();
+    const it = island(n), strollers = unhurried();
     const list = strollers.place(names(6), it.around, it.solid, it.cars);
     const quarters = list.map(() => new Set());
     let walking = 0, crossings = 0, on = new Set();
@@ -141,7 +148,7 @@ test('over a long walk they cross the island, never through anything, never rest
 });
 
 test('many out keep their own destinations and walk at the pace of a stroll', () => {
-  const it = island(15), strollers = new Strollers();
+  const it = island(15), strollers = unhurried();
   const list = strollers.place(names(40), it.around, it.solid, it.cars);
   // Once the graph is there and each has been looked at, nobody jumps.
   strollers.work(Infinity);
@@ -161,7 +168,7 @@ test('they start spread over the island, few of them round the fountain and, onc
   for (const n of [5, 15, 30]) {
     const it = island(n);
     for (const count of [6, 20]) {
-      const strollers = new Strollers(), list = strollers.place(names(count), it.around, it.solid, it.cars);
+      const strollers = unhurried(), list = strollers.place(names(count), it.around, it.solid, it.cars);
       const atRing = list.filter(w => strollers.atRing(w.x, w.z)).length;
       assert.ok(atRing <= Math.floor(count / 3), `${n}, ${count}: ${atRing} round the fountain`);
       const check = () => list.forEach((a, i) => {
@@ -185,7 +192,7 @@ test('on an island too small for them all, every one starts on open ground, and 
     const it = island(n);
     for (const count of [300, 2000]) {
       // With motion off nobody steps: where they are placed is where they stay.
-      const strollers = new Strollers(), list = placeAll(strollers, names(count), it.around, it.solid, it.cars);
+      const strollers = unhurried(), list = placeAll(strollers, names(count), it.around, it.solid, it.cars);
       for (const w of list) {
         assert.equal(shut(it, w.x, w.z), null, `${n} rooms, ${count}: ${where(w)}`);
         assert.ok(!onRoad(it, w.x, w.z) && strollers.free(w.x, w.z), `${n} rooms, ${count}: ${where(w)} not on open ground`);
@@ -203,7 +210,7 @@ test('on an island too small for them all, every one starts on open ground, and 
 });
 
 test('placing is not held up by the graph, which is built a step a call, and not at all for nobody', () => {
-  const it = island(48), strollers = new Strollers();
+  const it = island(48), strollers = unhurried();
   // Nobody out: no graph is made.
   strollers.place([], it.around, it.solid, it.cars);
   for (let i = 0; i < 5; i++) strollers.work(Infinity);
@@ -239,10 +246,10 @@ test('placing is not held up by the graph, which is built a step a call, and not
 });
 
 test('one placed in a pocket is not moved while it is asleep or motion is off, and is moved to open ground once both are on', () => {
-  const it = island(15), strollers = new Strollers();
+  const it = island(15), strollers = unhurried();
   const list = strollers.place(names(6), it.around, it.solid, it.cars);
   // Built for the island once, to find a pocket: a point of the graph off the largest area.
-  const probe = new Strollers();
+  const probe = unhurried();
   probe.place(['probe'], it.around, it.solid, it.cars);
   probe.work(Infinity);
   const { paths } = probe;
@@ -270,7 +277,7 @@ test('one placed in a pocket is not moved while it is asleep or motion is off, a
 });
 
 test('one placed later never stands on another: who stands where is counted again since they walked and the island changed', () => {
-  const it = island(15), strollers = new Strollers(), list = strollers.place(names(40), it.around, it.solid, it.cars);
+  const it = island(15), strollers = unhurried(), list = strollers.place(names(40), it.around, it.solid, it.cars);
   const clear = (w, why) => {
     for (const o of strollers.list) {
       if (o !== w && !o.walking) assert.ok(Math.hypot(w.x - o.x, w.z - o.z) >= FIGURE - 1e-6, `${why}: ${where(w)} on ${where(o)}`);
@@ -294,7 +301,7 @@ test('one placed later never stands on another: who stands where is counted agai
 });
 
 test('a crowd too big to place in one frame is put over the next ones, and nobody already out moves for those who come later', () => {
-  const it = island(48), strollers = new Strollers(), keys = names(300);
+  const it = island(48), strollers = unhurried(), keys = names(300);
   // No time at all for placing: one newcomer a placing.
   strollers.placeMs = 0;
   let list = strollers.place(keys, it.around, it.solid, it.cars), frames = 1;
@@ -329,7 +336,7 @@ test('the walkers waiting for a way are served in turn: the last gets one in bou
       return w.key === 'walker-49' ? super.setOut(w, op) : (w.path = null, false);
     }
   }
-  const strollers = new Stuck(), list = strollers.place(names(50), it.around, it.solid, it.cars);
+  const strollers = unhurried(Stuck), list = strollers.place(names(50), it.around, it.solid, it.cars);
   for (const w of list) w.wait = 0;
   let now = 0;
   // One way looked for a frame, the least `work` does.
@@ -342,7 +349,7 @@ test('the walkers waiting for a way are served in turn: the last gets one in bou
 });
 
 test('one that goes away mid-crossing gets to the other side, then stays', () => {
-  const it = island(15), strollers = new Strollers();
+  const it = island(15), strollers = unhurried();
   strollers.place(names(6), it.around, it.solid, it.cars);
   let { w: crossing, now } = midCrossing(it, strollers);
   crossing.awake = false;
@@ -354,7 +361,7 @@ test('one that goes away mid-crossing gets to the other side, then stays', () =>
 });
 
 test('a crossing through what a changed island puts in its way turns back, or else leaves the road', () => {
-  const it = island(15), strollers = new Strollers();
+  const it = island(15), strollers = unhurried();
   strollers.place(names(6), it.around, it.solid, it.cars);
   const { w, now } = midCrossing(it, strollers);
   const back = [w.ox, w.oz], ahead = [w.tx, w.tz];
@@ -370,7 +377,7 @@ test('a crossing through what a changed island puts in its way turns back, or el
     assert.ok(!struck(it, o.x, o.z, at), `${where(o)}: under a car`);
   }, now);
   // With bushes both ways it is moved off the road to the nearest open ground.
-  const again = new Strollers();
+  const again = unhurried();
   again.place(names(6), it.around, it.solid, it.cars);
   const { w: v, now: then } = midCrossing(it, again);
   const toward = (p, by) => { const l = Math.hypot(p[0] - v.x, p[1] - v.z); return [v.x + ((p[0] - v.x) / l) * by, v.z + ((p[1] - v.z) / l) * by, 0.15]; };
@@ -381,7 +388,7 @@ test('a crossing through what a changed island puts in its way turns back, or el
 });
 
 test('a crossing that a changed fleet of cars would meet turns back, or else leaves the road', () => {
-  const it = island(15), strollers = new Strollers();
+  const it = island(15), strollers = unhurried();
   strollers.place(names(6), it.around, it.solid, it.cars);
   const { w, now } = midCrossing(it, strollers);
   const back = [w.ox, w.oz], ahead = [w.tx, w.tz];
@@ -393,7 +400,7 @@ test('a crossing that a changed fleet of cars would meet turns back, or else lea
   // The car stands where no lane runs: only the one that was crossing is watched.
   walk(strollers, 20, (o, at) => assert.ok(o !== w || !struck({ cars }, o.x, o.z, at), `${where(o)}: under the car`), now);
   // A car on it: it is moved off the road.
-  const again = new Strollers();
+  const again = unhurried();
   again.place(names(6), it.around, it.solid, it.cars);
   const { w: v, now: then } = midCrossing(it, again);
   const on = [parked(v.x, v.z)];
@@ -402,7 +409,7 @@ test('a crossing that a changed fleet of cars would meet turns back, or else lea
 });
 
 test('a pause in the middle of a road changes nothing: the clock the cars go by stands still with the walkers', () => {
-  const it = island(30), strollers = new Strollers();
+  const it = island(30), strollers = unhurried();
   strollers.place(names(6), it.around, it.solid, it.cars);
   const { w, now } = midCrossing(it, strollers);
   // However long motion is off or a hall open, neither the walkers nor the clock move; after,
@@ -416,7 +423,7 @@ test('a pause in the middle of a road changes nothing: the clock the cars go by 
 test('the same names on the same island walk the same way', () => {
   const it = island(5);
   const once = () => {
-    const strollers = new Strollers(), list = strollers.place(names(3), it.around, it.solid, it.cars);
+    const strollers = unhurried(), list = strollers.place(names(3), it.around, it.solid, it.cars);
     walk(strollers, 50);
     return list.map(w => [w.x, w.z]);
   };
@@ -425,14 +432,14 @@ test('the same names on the same island walk the same way', () => {
 
 test('a name starts in the same area whoever else is out', () => {
   const it = island(15);
-  const alone = new Strollers().place(['walker-3'], it.around, it.solid)[0];
-  const among = new Strollers().place(names(12), it.around, it.solid)[3];
+  const alone = unhurried().place(['walker-3'], it.around, it.solid)[0];
+  const among = unhurried().place(names(12), it.around, it.solid)[3];
   assert.ok(Math.hypot(alone.x - among.x, alone.z - among.z) < 4, `${[alone.x, alone.z]} and ${[among.x, among.z]}`);
 });
 
 test('a changed island moves only those whose ground it takes', () => {
   const small = island(4), large = island(9);
-  const strollers = new Strollers();
+  const strollers = unhurried();
   const before = strollers.place(names(20), small.around, small.solid, small.cars).map(w => [w.x, w.z]);
   const after = strollers.place(names(20), large.around, large.solid, large.cars);
   strollers.work(Infinity);

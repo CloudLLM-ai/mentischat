@@ -21,7 +21,7 @@ const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatar
 
 /** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
  * scene has the island's greenery and cars, as `buildIsland` makes them. */
-function island(world, built = false) {
+function island(world, built = false, hurried = false) {
   const laid = planIsland([...world.rooms.values()]);
   const plots = [...world.rooms.keys()].sort().map(key => {
     const room = world.rooms.get(key);
@@ -47,6 +47,9 @@ function island(world, built = false) {
     armFlag: () => 0, fillFollowList() {}, noticeReply() {}, announce() {}, toast(text) { this.toasts.push(text); }, noticeBroadcast() {}, onBubble() {},
     spriteFor: (agent, x, z, heading, extra = 0) => ({ key: agent.key, x, z, flags: (agent.listening ? 1 : 0) | extra }),
   });
+  // Everyone is put out in one placing, however slow the machine, unless a test is about the
+  // crowd that comes over several frames.
+  if (!hurried) view.strollers.placeMs = Infinity;
   view.placeAgents();
   return view;
 }
@@ -283,10 +286,10 @@ test('with motion off, a crowd of agents in no room all stand on open ground, on
       operator: 'Operator', agents: Array.from({ length: 2000 }, (_, i) => ({ agent: `agent-${i}`, listening: i % 3 > 0 })),
       rooms: rooms.map(([room, members], lot) => ({ room, members, lot })),
     } }, 0);
-    const view = island(world, true);
+    const view = island(world, true, true);
     view.reduced = true;
-    // Those of the crowd not out at once come over the next frames.
-    for (let i = 0; i < 1000 && view.strollers.waiting; i++) view.stroll(0.1);
+    // Those of the crowd not out at once come over the next frames, one a frame at least.
+    for (let i = 0; i < 2000 && view.strollers.waiting; i++) view.stroll(0.1);
     assert.equal(view.strollers.waiting, 0);
     const at = view.spriteAt.filter(sp => sp.key !== 'operator').map(sp => [sp.x, sp.z]);
     assert.equal(at.length, 2000);

@@ -208,7 +208,7 @@ export class WorldScene {
     this.size = { width: 1, height: 1 };
     this.disposables = [];
     /** The island's clock, in seconds, set by the view each frame: what moves on the island goes
-     * by it, and it stands still while motion is off. */
+     * by it, and it stands still while motion is off or a hall is open. */
     this.clock = 0;
     this.u = {
       uPx: { value: 1 }, uTime: { value: 0 }, uHover: { value: new THREE.Vector2(-1, -1) }, uFocus: { value: -1 }, uMarked: { value: new THREE.Vector2(-1, -1) },

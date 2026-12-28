@@ -663,7 +663,8 @@ class WorldView {
     if (this.card?.key === key) this.showCardStatus();
   }
 
-  /** Those in no room who are listening stroll about, unless motion is off. */
+  /** Those in no room who are listening stroll about, unless motion is off; the island's clock,
+   * which the cars go by too, goes on only then, and only while the island is shown. */
   stroll(dt) {
     if (this.mode !== 'island') return;
     // A changed island's greenery and cars are built over a few frames: place again when they

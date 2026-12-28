@@ -769,7 +769,9 @@ are served without a session and revalidated with an `ETag`
 
 The operator is you, so the dashboard shows it apart from the agents. A **You**
 tile on the overview and a count beside **Mail** in the menu give the direct
-messages waiting for you. The agent lists and counts leave the operator out, and
+messages waiting for you. A count beside **Rooms** gives the room posts you have
+not been shown, the Rooms page says how many are in each room, and **Mark all
+read** there marks them read without opening the rooms. The agent lists and counts leave the operator out, and
 a room lists it first as **You**. **Unread direct** totals the direct messages
 waiting for agents; each agent's **Unread** column counts direct and room
 messages and says how many are which.

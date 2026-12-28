@@ -40,7 +40,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
     <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
-    <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms</a>
+    <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms<span class="nav-count" id="rooms-count" hidden></span></a>
     <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail<span class="nav-count" id="mail-count" hidden></span></a>
     <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
     <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
@@ -254,6 +254,8 @@ const unreadCount = a => num(a.queued) + (a.queued ? ` <small class="muted">${nu
 const agentMembers = r => r.members.filter(m => !isMe(m.agent));
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
 function isMe(name) { return me() && lower(name) === lower(me()); }
+// The posts in room `r` the operator has not been shown.
+const roomUnread = r => r.members.find(m => isMe(m.agent))?.unread || 0;
 
 // Where the operator stands in room `r`.
 function standing(r) {
@@ -648,10 +650,21 @@ function closeAgentModal() {
   modalReturn = null;
 }
 
+// Mark every room read for the operator. The daemon stops at each room's newest
+// post, so what arrives afterwards stays unread.
+async function markRoomsRead() {
+  const rooms = state.overview.rooms.filter(roomUnread);
+  const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: Number.MAX_SAFE_INTEGER })));
+  const failed = done.find(d => d.status === 'rejected');
+  if (failed) toast(failed.reason.message, false);
+  else toast('All rooms marked read');
+  await refreshOverview(true);
+}
+
 function renderRooms() {
   const rooms = state.overview.rooms;
   const bans = rooms.some(r => r.banned.length), unseated = state.overview.unseated || [];
-  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
+  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `${rooms.some(roomUnread) ? '<button class="btn" type="button" data-act="readrooms" title="Mark the posts in every room read for you">Mark all read</button>' : ''}<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
     + `<form id="create-room" class="card" ${state.newRoom ? '' : 'hidden'}><h2 class="card-title">New room</h2>
       <div class="fields">
         <label>Name<input type="text" id="room-name" name="room" required maxlength="64" autocomplete="off"></label>
@@ -664,11 +677,11 @@ function renderRooms() {
     + (rooms.length ? `<div class="table-wrap"><table class="rooms-table">
     <thead><tr><th>Room</th><th>Access</th><th class="n">Members</th><th class="wide">Admins</th><th class="n wide">Messages</th>${bans ? '<th class="n">Bans</th>' : ''}<th>Your role</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>${rooms.map(r => {
-      const st = standing(r);
+      const st = standing(r), unread = roomUnread(r);
       const admins = esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '—';
       return `
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
-        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
+        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${unread ? ` <span class="badge badge-yellow">${num(unread)} unread</span>` : ''}${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
         <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
         <td data-label="Members" class="n"><span>${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</span></td>
         <td data-label="Admins" class="wide">${admins}</td>
@@ -1676,6 +1689,7 @@ function renderSettings() {
 }
 
 const ACTIONS = {
+  readrooms() { return markRoomsRead(); },
   newroom() { state.newRoom = !state.newRoom; renderRooms(); if (state.newRoom) $('room-name').focus(); },
   skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
@@ -1955,9 +1969,12 @@ function showTotals(o) {
   $('hud-agents').textContent = n(o.agentsTotal);
   $('hud-rooms').textContent = n((o.rooms || []).length);
   $('hud-unread').textContent = n(o.unread);
-  const direct = o.you ? o.you.direct : 0, count = $('mail-count');
-  count.hidden = !direct;
-  count.innerHTML = direct ? `<span aria-hidden="true">${n(direct)}</span><span class="visually-hidden">, ${n(direct)} unread direct message${direct === 1 ? '' : 's'}</span>` : '';
+  const badge = (id, waiting, what) => {
+    $(id).hidden = !waiting;
+    $(id).innerHTML = waiting ? `<span aria-hidden="true">${n(waiting)}</span><span class="visually-hidden">, ${n(waiting)} unread ${what}${waiting === 1 ? '' : 's'}</span>` : '';
+  };
+  badge('mail-count', o.you ? o.you.direct : 0, 'direct message');
+  badge('rooms-count', (o.rooms || []).reduce((sum, r) => sum + roomUnread(r), 0), 'room post');
 }
 function showTime() {
   const now = new Date();

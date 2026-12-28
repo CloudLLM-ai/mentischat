@@ -372,7 +372,8 @@ stops on one. Those away stay where they are, asleep, and with Motion off or
 reduced motion everyone stands still.
 A room message flies as a spark from its speaker into the building, a direct
 message as a paper plane, and a broadcast rings a bell over every roof. You are the
-Operator, a person in a tuxedo who raises their arms while speaking: drag to
+Operator, a white-haired conductor in a tailcoat who raises their arms while
+speaking: drag to
 turn, wheel to zoom, arrows or WASD to walk, `[` `]` to pick a building, click
 or walk through a door to enter. By touch: drag to turn, pinch to zoom, tap a
 building to enter, tap an agent for its card, and on a narrow screen the menu

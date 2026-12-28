@@ -234,7 +234,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::bus::state::{Key, LEASE_CHECK_HOOK};
-    use crate::bus::Bus;
+    use crate::bus::{Bus, StreamSession};
     use crate::names::{AgentName, RoomName};
 
     fn who(s: &str) -> AgentName {
@@ -243,7 +243,7 @@ mod tests {
 
     /// A bus where `b`, in room `r`, has had two posts of `a` leased by a
     /// stream and acknowledged neither.
-    async fn two_leased_posts() -> (tempfile::TempDir, Arc<Bus>) {
+    async fn two_leased_posts() -> (tempfile::TempDir, Arc<Bus>, StreamSession) {
         let dir = tempfile::tempdir().expect("tempdir");
         let bus = Arc::new(Bus::new(&dir.path().join("mail")).expect("bus"));
         let r = RoomName::parse("r").expect("room");
@@ -262,9 +262,8 @@ mod tests {
         }
         let pushed = bus.stream_push(&stream).expect("push").expect("mail");
         assert_eq!(pushed.messages.len(), 2);
-        // The stream stays open (and the lease held) for the test's length.
-        std::mem::forget(stream);
-        (dir, bus)
+        // The caller keeps the stream: it holds the lease for the test's length.
+        (dir, bus, stream)
     }
 
     /// Arm the seam: when the counting pass has read the room's answer for the
@@ -290,6 +289,10 @@ mod tests {
                         state.leave_room(&agent, &r).expect("leave");
                     })
                 };
+                // The pass holds b's lock while it waits here, so a leaver
+                // that panics or blocks must fail the test, not hang it: the
+                // panic unwinds out of the hook and releases the lock.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while room
                     .inner
                     .lock()
@@ -297,6 +300,11 @@ mod tests {
                     .get(Key::fold("b").as_str())
                     .is_some()
                 {
+                    assert!(!leaver.is_finished(), "the leaver ended without leaving");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the leaver did not remove b from the room in time"
+                    );
                     std::thread::yield_now();
                 }
                 *out.lock().expect("slot") = Some(leaver);
@@ -309,7 +317,7 @@ mod tests {
     /// the digest is counting, cannot split them: both count or neither.
     #[tokio::test]
     async fn test_a_leave_during_the_digest_does_not_split_a_membership() {
-        let (_d, bus) = two_leased_posts().await;
+        let (_d, bus, _stream) = two_leased_posts().await;
         let slot = leave_during_the_count(&bus);
         let watcher = bus.open_notify(&who("b")).expect("watch");
         let digest = bus.notify_digest(&watcher).expect("digest");
@@ -326,7 +334,7 @@ mod tests {
     /// The same for the roster's `queued`.
     #[tokio::test]
     async fn test_a_leave_during_the_roster_does_not_split_a_membership() {
-        let (_d, bus) = two_leased_posts().await;
+        let (_d, bus, _stream) = two_leased_posts().await;
         let slot = leave_during_the_count(&bus);
         let roster = bus.list_agents().await.expect("roster");
         let queued = roster

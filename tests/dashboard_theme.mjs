@@ -76,6 +76,51 @@ test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
   assert.equal(els.get('mail-count').innerHTML, '');
 });
 
+test('unread room posts are counted for the operator, and marked read together', async () => {
+  const els = new Map(), posts = [];
+  const el = id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id);
+  const context = vm.createContext({
+    document: {getElementById: el, addEventListener() {}},
+    window: {addEventListener() {}}, location: {}, setInterval() {},
+    fetch: () => new Promise(() => {}), URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
+  });
+  vm.runInContext(script, context);
+  const room = (name, unread) => ({
+    room: name, signed: true, public: true, messages: 9, invited: [], banned: [],
+    members: [{agent: 'Vega', role: 'admin', unread: 7}, {agent: 'Boss', role: 'operator', unread}],
+  });
+  const state = vm.runInContext('state', context);
+  state.overview = {dashboard: {operator: {name: 'Boss'}}, agentsTotal: 1, unread: 0, you: {name: 'Boss', direct: 0}, agents: [], rooms: [room('lobby', 3), room('ops', 1), room('quiet', 0)]};
+  context.showTotals(state.overview);
+  assert.equal(els.get('rooms-count').hidden, false);
+  assert.match(els.get('rooms-count').innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
+  context.renderRooms();
+  assert.match(el('app').innerHTML, /#lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
+  assert.doesNotMatch(el('app').innerHTML, /7 unread|0 unread/, "another member's count is not the operator's");
+
+  const said = [];
+  Object.assign(context, {
+    fetch: async (path, opts) => {
+      posts.push([path, JSON.parse(opts.body).upTo]);
+      const ok = !path.includes('/ops/') || posts.length > 2;
+      return {ok, status: ok ? 200 : 409, text: async () => ok ? '{"ok":true}' : '{"message":"no"}'};
+    },
+    toast: (text, ok) => said.push([text, ok]), refreshOverview: async () => {},
+  });
+  const { readrooms } = vm.runInContext('ACTIONS', context);
+  await readrooms();
+  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', Number.MAX_SAFE_INTEGER], ['/dashboard/api/rooms/ops/read', Number.MAX_SAFE_INTEGER]]);
+  assert.deepEqual(said, [['no', false]], 'a room that failed is said');
+  await readrooms();
+  assert.deepEqual(said[1], ['All rooms marked read', undefined]);
+
+  state.overview.rooms = [room('quiet', 0)];
+  context.showTotals(state.overview);
+  assert.equal(els.get('rooms-count').hidden, true);
+  context.renderRooms();
+  assert.doesNotMatch(el('app').innerHTML, /Mark all read|unread/);
+});
+
 test('a room lists the operator first as You, without a count, and does not count it', () => {
   const { app, context, state } = page();
   const member = (agent, role, unread) => ({agent, role, unread});

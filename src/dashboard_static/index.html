@@ -650,17 +650,27 @@ function closeAgentModal() {
   modalReturn = null;
 }
 
-// Mark every room read for the operator. The daemon stops at each room's newest
-// post, so what arrives afterwards stays unread.
-// A second click while the first is under way does nothing.
+// Mark every room read for the operator, each up to the newest post the page
+// showed for it (`newest` in the overview): what arrives after the click stays
+// unread, and ids only grow, so a room deleted and made again keeps its posts.
+// The rooms that fail are named with how many were marked; the next click
+// tries only the rooms still unread. A second click while the first is under
+// way does nothing.
 async function markRoomsRead() {
   if (state.markingRead) return;
   state.markingRead = true;
   try {
-    const rooms = state.overview.rooms.filter(roomUnread);
-    const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: Number.MAX_SAFE_INTEGER })));
-    const failed = done.find(d => d.status === 'rejected');
-    if (failed) toast(failed.reason.message, false);
+    const rooms = state.overview.rooms.filter(r => roomUnread(r) && Number(r.newest) > (state.readUpTo.get(lower(r.room)) || 0))
+      .map(r => ({ room: r.room, upTo: Number(r.newest) }));
+    const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: r.upTo })));
+    const failed = new Map();
+    rooms.forEach((r, i) => {
+      if (done[i].status === 'fulfilled') return state.readUpTo.set(lower(r.room), Math.max(state.readUpTo.get(lower(r.room)) || 0, r.upTo));
+      const why = done[i].reason.message;
+      failed.set(why, [...(failed.get(why) || []), r.room]);
+    });
+    const marked = rooms.length - [...failed.values()].flat().length;
+    if (failed.size) toast(`Not marked read: ${[...failed].map(([why, names]) => `${names.join(', ')} (${why})`).join('; ')}. ${marked ? `${num(marked)} room${marked === 1 ? '' : 's'} marked.` : 'None marked.'}`, false, true);
     else toast('All rooms marked read');
     await refreshOverview(true);
   } finally {

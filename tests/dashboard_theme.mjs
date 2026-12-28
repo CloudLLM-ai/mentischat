@@ -76,54 +76,6 @@ test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
   assert.equal(els.get('mail-count').innerHTML, '');
 });
 
-test('unread room posts are counted for the operator, and marked read together', async () => {
-  const els = new Map(), posts = [];
-  const el = id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id);
-  const context = vm.createContext({
-    document: {getElementById: el, addEventListener() {}},
-    window: {addEventListener() {}}, location: {}, setInterval() {},
-    fetch: () => new Promise(() => {}), URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
-  });
-  vm.runInContext(script, context);
-  const room = (name, unread) => ({
-    room: name, signed: true, public: true, messages: 9, invited: [], banned: [],
-    members: [{agent: 'Vega', role: 'admin', unread: 7}, {agent: 'Boss', role: 'operator', unread}],
-  });
-  const state = vm.runInContext('state', context);
-  state.overview = {dashboard: {operator: {name: 'Boss'}}, agentsTotal: 1, unread: 0, you: {name: 'Boss', direct: 0}, agents: [], rooms: [room('lobby', 3), room('ops', 1), room('quiet', 0)]};
-  context.showTotals(state.overview);
-  assert.equal(els.get('rooms-count').hidden, false);
-  assert.match(els.get('rooms-count').innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
-  context.renderRooms();
-  assert.match(el('app').innerHTML, />lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
-  assert.doesNotMatch(el('app').innerHTML, /7 unread|0 unread/, "another member's count is not the operator's");
-
-  const said = [];
-  Object.assign(context, {
-    fetch: async (path, opts) => {
-      posts.push([path, JSON.parse(opts.body).upTo]);
-      const ok = !path.includes('/ops/') || posts.length > 2;
-      return {ok, status: ok ? 200 : 409, text: async () => ok ? '{"ok":true}' : '{"message":"no"}'};
-    },
-    toast: (text, ok) => said.push([text, ok]), refreshOverview: async () => {},
-  });
-  const { readrooms } = vm.runInContext('ACTIONS', context);
-  await readrooms();
-  assert.deepEqual(posts, [['/dashboard/api/rooms/lobby/read', Number.MAX_SAFE_INTEGER], ['/dashboard/api/rooms/ops/read', Number.MAX_SAFE_INTEGER]]);
-  assert.deepEqual(said, [['no', false]], 'a room that failed is said');
-  await readrooms();
-  assert.deepEqual(said[1], ['All rooms marked read', undefined]);
-  const sent = posts.length;
-  await Promise.all([readrooms(), readrooms()]);
-  assert.equal(posts.length, sent + 2, 'a second click while the first runs sends nothing');
-
-  state.overview.rooms = [room('quiet', 0)];
-  context.showTotals(state.overview);
-  assert.equal(els.get('rooms-count').hidden, true);
-  context.renderRooms();
-  assert.doesNotMatch(el('app').innerHTML, /Mark all read|unread/);
-});
-
 // The page against a daemon in memory whose answers the test hands out, in any
 // order: each room holds message ids and the operator's read position, and a
 // read moves that position to `upTo` or the room's newest, whichever is less,
@@ -174,6 +126,43 @@ function roomsPage(rooms) {
   return {context, state, daemon, overview, reply, next, read, said, shown, actions: vm.runInContext('ACTIONS', context)};
 }
 
+test('unread room posts are counted for the operator, and nothing at zero', () => {
+  const {context, state, daemon, overview, shown} = roomsPage({lobby: [1, 2, 3], ops: [4], quiet: []});
+  context.showTotals(state.overview);
+  assert.equal(shown().count.hidden, false);
+  assert.match(shown().count.innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
+  context.renderRooms();
+  assert.match(shown().page, />lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
+  assert.match(shown().page, /Mark all read/);
+  assert.doesNotMatch(shown().page, /7 unread|0 unread/, "another member's count is not the operator's");
+
+  for (const r of daemon.values()) r.read = 9;
+  state.overview = overview();
+  context.showTotals(state.overview);
+  assert.equal(shown().count.hidden, true);
+  context.renderRooms();
+  assert.doesNotMatch(shown().page, /Mark all read|unread/);
+});
+
+test('Mark all read stops at the newest post shown: a later one, or a room made again, stays unread', async () => {
+  const {state, daemon, overview, next, read, said, actions} = roomsPage({lobby: [28, 29, 30], ops: [41]});
+  const click = actions.readrooms();
+  const lobby = await next('/rooms/lobby/read'), ops = await next('/rooms/ops/read');
+  assert.deepEqual([lobby.upTo, ops.upTo], [30, 41], 'the newest id each room showed');
+
+  // While the requests are on their way, lobby gets a post, and ops is
+  // deleted and made again under its name with a post of its own.
+  daemon.get('lobby').ids.push(42);
+  daemon.set('ops', {ids: [43], read: 0});
+  read(lobby);
+  read(ops);
+  (await next('/overview')).resolve({ok: true, status: 200, text: async () => JSON.stringify(overview())});
+  await click;
+  assert.deepEqual(said, [['All rooms marked read']]);
+  const unread = Object.fromEntries(state.overview.rooms.map(r => [r.room, r.members[1].unread]));
+  assert.deepEqual(unread, {lobby: 1, ops: 1}, 'what came after the click is still unread');
+});
+
 test('an overview poll that answers after the refresh following Mark all read is dropped', async () => {
   const {context, state, overview, reply, next, read, shown, actions} = roomsPage({lobby: [1, 2, 3], ops: [4]});
   const before = overview();
@@ -197,6 +186,37 @@ test('an overview poll that answers after the refresh following Mark all read is
   reply(first, 500, {message: 'daemon busy'});
   await Promise.all([failing, fresh]);
   assert.doesNotMatch(shown().page, /daemon busy/, 'nor does its error');
+});
+
+test('a partial failure names the rooms and the count marked, and a retry sends only the rooms still unread', async () => {
+  const {state, next, read, said, actions} = roomsPage({alpha: [1], beta: [2], gamma: [3]});
+  const click = actions.readrooms();
+  const [alpha, beta, gamma] = [await next('/rooms/alpha/read'), await next('/rooms/beta/read'), await next('/rooms/gamma/read')];
+  read(alpha, 'room is paused');
+  read(beta);
+  read(gamma, 'room is paused');
+  const refresh = await next('/overview');
+  // The refresh fails: the page must still know beta is done.
+  refresh.resolve({ok: false, status: 500, text: async () => '{"message":"down"}'});
+  await click;
+  assert.deepEqual(said, [['Not marked read: alpha, gamma (room is paused). 1 room marked.', false, true]]);
+
+  const again = actions.readrooms();
+  const sent = [await next('/rooms/alpha/read'), await next('/rooms/gamma/read')];
+  assert.deepEqual(sent.map(r => r.upTo), [1, 3]);
+  read(sent[0]);
+  read(sent[1], 'Failed to fetch');
+  (await next('/overview')).resolve({ok: false, status: 500, text: async () => '{}'});
+  await again;
+  assert.deepEqual(said[1], ['Not marked read: gamma (Failed to fetch). 1 room marked.', false, true]);
+  assert.equal(state.markingRead, false);
+
+  // A second click while the first is under way sends nothing more.
+  const one = actions.readrooms(), two = actions.readrooms();
+  read(await next('/rooms/gamma/read'));
+  (await next('/overview')).resolve({ok: false, status: 500, text: async () => '{}'});
+  await Promise.all([one, two]);
+  assert.deepEqual(said[2], ['All rooms marked read']);
 });
 
 test('a room lists the operator first as You, without a count, and does not count it', () => {

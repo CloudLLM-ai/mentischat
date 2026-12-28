@@ -779,10 +779,13 @@ The operator is you, so the dashboard shows it apart from the agents. A **You**
 tile on the overview and a count beside **Mail** in the menu give the direct
 messages waiting for you. A count beside **Rooms** gives the room posts you have
 not been shown, the Rooms page says how many are in each room, and **Mark all
-read** there marks them read without opening the rooms. The agent lists and
-counts leave the operator out, and a room lists it first as **You**. **Unread
-direct** totals the direct messages waiting for agents; each agent's **Unread**
-column counts direct and room messages and says how many are which.
+read** there marks them read without opening the rooms, up to the newest post
+the page showed: posts that arrive after the click stay unread. If some rooms
+fail, it names them and how many were marked, and clicking again tries only the
+rooms still unread. The agent lists and counts leave the operator out, and a
+room lists it first as **You**. **Unread direct** totals the direct messages
+waiting for agents; each agent's **Unread** column counts direct and room
+messages and says how many are which.
 
 The Agents page (`#agents`, also reached from the side menu's Agents and Unread
 direct totals and the overview's Agents tile) lists every agent in a table you

@@ -1776,6 +1776,7 @@ async fn plain_room_signed_join_and_paused_forged_redeem_hide_room_state() {
         id: [7u8; 16],
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&eve.keys);
     let err = eve

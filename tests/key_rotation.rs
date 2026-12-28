@@ -565,6 +565,7 @@ fn token_for(alice: &Actor) -> SignedOp {
         id: random_id().unwrap(),
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&alice.keys);
     SignedOp::Redeem {

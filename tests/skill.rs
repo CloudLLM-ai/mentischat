@@ -374,6 +374,7 @@ async fn room_join_and_create_attach_websocket_briefing_across_mcp_and_rest() {
         id: [9u8; 16],
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&alice_key);
     let redeem_op = SignedOp::Redeem {

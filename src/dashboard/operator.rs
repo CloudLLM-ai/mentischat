@@ -431,6 +431,7 @@ impl Operator {
             id: random_id().map_err(|_| MailboxError::InvalidBody)?,
             audience,
             expires_ms,
+            home: bus.home(),
         }
         .sign(&self.keys))
     }

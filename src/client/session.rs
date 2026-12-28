@@ -1358,6 +1358,18 @@ impl Client {
             .parse()
             .map_err(|e| ClientError::Usage(format!("not an invite token: {e}")))?;
         let room = token.invite.room.clone();
+        if let Some(home) = token.invite.home {
+            // The invite names the server's home id: pin it from the invite
+            // (first contact), or refuse a server that presents another.
+            let dir = self.identity.dir();
+            super::HomePins::new(dir.parent().unwrap_or(dir))
+                .check(&self.daemon.base_url(), Some(home))?;
+            if self.binding().await?.home() != Some(home) {
+                return Err(ClientError::Usage(
+                    "this invite is for another server (its home id differs)".into(),
+                ));
+            }
+        }
         self.post_op(
             &room,
             SignedOp::Redeem {
@@ -1413,6 +1425,7 @@ impl Client {
             id: random_id().map_err(|e| ClientError::Usage(format!("no random bytes: {e}")))?,
             audience,
             expires_ms: ttl.map(|t| now_ms + t.as_millis() as u64),
+            home: self.binding().await?.home(),
         }
         .sign(keys))
     }

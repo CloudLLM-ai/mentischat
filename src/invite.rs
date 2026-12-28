@@ -20,20 +20,32 @@
 //!
 //! The text form is `mci1.` followed by the base64url (no padding) of the
 //! binary token, safe to paste anywhere.
+//!
+//! A **v2** invite (`mci2.`, binary version 2) also carries the [`HomeId`] of
+//! the daemon it is for, inside the issuer's signature (domain
+//! `mentischat-invite/v2\0`). A client that redeems it pins that home id for
+//! the server from the invite itself, not on first use, and the daemon refuses
+//! an invite made for another home. `mci1.` tokens are still accepted.
 
 use std::fmt;
 use std::str::FromStr;
 
-use crate::signed::{Keypair, PublicKey, Signature};
+use crate::signed::{HomeId, Keypair, PublicKey, Signature};
 
 /// The prefix of the text form.
 pub const TOKEN_PREFIX: &str = "mci1.";
+/// The prefix of the text form of a v2 invite, which names a home.
+pub const TOKEN_PREFIX_V2: &str = "mci2.";
 /// Bytes of an invite id.
 pub const ID_LEN: usize = 16;
 /// The version byte of the binary form.
 const VERSION: u8 = 1;
 /// Domain tag of the issuer's signature, so it is valid for nothing else.
 const DOMAIN: &[u8] = b"mentischat-invite/v1\0";
+/// The issuer's domain tag for a v2 invite.
+const DOMAIN_V2: &[u8] = b"mentischat-invite/v2\0";
+/// The version byte of the binary v2 form.
+const VERSION_V2: u8 = 2;
 /// The longest room or issuer name (a name is at most 63 characters).
 const MAX_NAME: usize = 63;
 
@@ -78,6 +90,8 @@ pub struct Invite {
     pub audience: Option<PublicKey>,
     /// Unix milliseconds after which it is refused, or never when `None`.
     pub expires_ms: Option<u64>,
+    /// The daemon the invite is for (a v2 invite), or `None` for a v1 one.
+    pub home: Option<HomeId>,
 }
 
 /// An [`Invite`] with its issuer's signature: the token itself.
@@ -100,7 +114,13 @@ impl Invite {
     fn encode_claims(&self) -> Vec<u8> {
         let mut out =
             Vec::with_capacity(1 + 2 + self.room.len() + self.issuer.len() + 32 + 16 + 33 + 8);
-        out.push(VERSION);
+        match &self.home {
+            None => out.push(VERSION),
+            Some(home) => {
+                out.push(VERSION_V2);
+                out.extend_from_slice(home.as_bytes());
+            }
+        }
         put_name(&mut out, &self.room);
         put_name(&mut out, &self.issuer);
         out.extend_from_slice(self.issuer_key.as_bytes());
@@ -124,7 +144,12 @@ impl Invite {
             issuer: self.issuer.to_ascii_lowercase(),
             ..self.clone()
         };
-        let mut out = DOMAIN.to_vec();
+        let mut out = if self.home.is_some() {
+            DOMAIN_V2
+        } else {
+            DOMAIN
+        }
+        .to_vec();
         out.extend_from_slice(&folded.encode_claims());
         out
     }
@@ -186,9 +211,11 @@ impl SignedInvite {
     /// buffer, a bad name or key.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, InviteError> {
         let mut r = Reader(bytes);
-        if r.take(1)? != [VERSION] {
-            return Err(InviteError::Malformed);
-        }
+        let home = match r.take(1)? {
+            [VERSION] => None,
+            [VERSION_V2] => Some(HomeId::from_bytes(r.array::<32>()?)),
+            _ => return Err(InviteError::Malformed),
+        };
         let room = r.name()?;
         let issuer = r.name()?;
         let issuer_key = r.key()?;
@@ -211,6 +238,7 @@ impl SignedInvite {
                 id,
                 audience,
                 expires_ms: (expires != 0).then_some(expires),
+                home,
             },
             signature,
         })
@@ -218,7 +246,11 @@ impl SignedInvite {
 
     /// The text form, `mci1.` and the base64url of the binary token.
     pub fn to_token(&self) -> String {
-        let mut out = String::from(TOKEN_PREFIX);
+        let mut out = String::from(if self.invite.home.is_some() {
+            TOKEN_PREFIX_V2
+        } else {
+            TOKEN_PREFIX
+        });
         out.push_str(&base64url_encode(&self.to_bytes()));
         out
     }
@@ -234,11 +266,20 @@ impl FromStr for SignedInvite {
     type Err = InviteError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let body = s
-            .trim()
-            .strip_prefix(TOKEN_PREFIX)
-            .ok_or(InviteError::Malformed)?;
-        Self::from_bytes(&base64url_decode(body).ok_or(InviteError::Malformed)?)
+        let s = s.trim();
+        let (body, v2) = match s.strip_prefix(TOKEN_PREFIX_V2) {
+            Some(body) => (body, true),
+            None => (
+                s.strip_prefix(TOKEN_PREFIX).ok_or(InviteError::Malformed)?,
+                false,
+            ),
+        };
+        let token = Self::from_bytes(&base64url_decode(body).ok_or(InviteError::Malformed)?)?;
+        // The prefix and the version byte must agree, so each token has one text.
+        if token.invite.home.is_some() != v2 {
+            return Err(InviteError::Malformed);
+        }
+        Ok(token)
     }
 }
 

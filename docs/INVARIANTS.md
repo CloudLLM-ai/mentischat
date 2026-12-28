@@ -80,6 +80,7 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/signed_home_remote.rs::v1_over_the_remote_listener_follows_the_setting`
 - `tests/signed_home_persist.rs::test_v2_state_survives_a_restart_and_a_replaced_home_key`
 - `tests/client_home_pin.rs::test_client_pins_first_home_and_refuses_a_changed_one`
+- `tests/signed_invite_home.rs::test_an_invite_for_another_home_is_refused`
 
 ## 5. A dropped stream returns its unacknowledged mail to the inbox.
 

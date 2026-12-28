@@ -1471,6 +1471,15 @@ impl Bus {
             SignedOp::Leave => state
                 .signed_leave(&agent, room, key, counter, need()?)
                 .map(SignedOutcome::Left),
+            // An invite made for another daemon is not for this one.
+            SignedOp::Redeem { token }
+                if token.invite.home.is_some() && token.invite.home != self.home() =>
+            {
+                Err(MailErr::InvalidInvite {
+                    room: room.to_string(),
+                    reason: "other_server",
+                })
+            }
             SignedOp::Redeem { token } => state
                 .signed_redeem(&agent, room, (key, counter), &token, self.now_ms(), need()?)
                 .map(SignedOutcome::Room),

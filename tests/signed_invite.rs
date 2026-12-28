@@ -54,6 +54,7 @@ impl Actor {
             id: random_id().unwrap(),
             audience: audience.map(|a| a.keys.public()),
             expires_ms,
+            home: None,
         }
         .sign(&self.keys)
     }

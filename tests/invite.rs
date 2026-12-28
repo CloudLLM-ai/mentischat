@@ -15,6 +15,7 @@ fn invite(audience: Option<&Keypair>, expires_ms: Option<u64>) -> SignedInvite {
         id: [9; 16],
         audience: audience.map(Keypair::public),
         expires_ms,
+        home: None,
     }
     .sign(&admin())
 }
@@ -143,6 +144,7 @@ fn error_messages_and_name_length_bounds_match_contract() {
             id: [9; 16],
             audience: None,
             expires_ms: None,
+            home: None,
         }
         .sign(&admin())
     };

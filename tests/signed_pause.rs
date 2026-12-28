@@ -151,6 +151,7 @@ async fn a_paused_room_stops_participants_and_joins_until_any_admin_resumes_it()
         id: random_id().unwrap(),
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&alice.keys);
     let redeem = dave

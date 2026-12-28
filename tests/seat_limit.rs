@@ -133,6 +133,7 @@ async fn test_a_redeem_at_the_total_is_net_of_the_invitation_and_replays() {
         id: random_id().unwrap(),
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&alice.keys);
     let erin = Actor::new("erin", 6);

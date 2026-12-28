@@ -353,6 +353,14 @@ and v1 otherwise, pinning nothing. A server that later presents another home
 id, or none after pinning one, is refused with an error naming both
 fingerprints and the file.
 
+**Invites.** An invite made by an upgraded client or dashboard is a v2
+invite: text `mci2.`, binary version 2, carrying the daemon's home id inside
+the issuer's signature (domain `mentischat-invite/v2\0`). A client that
+redeems one pins that home id for the server from the invite itself, not on
+first use, and refuses a server that presents another. The daemon refuses an
+invite made for another home (`invalid_invite`, reason `other_server`).
+`mci1.` invites are still accepted.
+
 **Migration.** An upgraded daemon makes `home.key` at once and keeps serving
 old local and remote clients. A new client against an old daemon signs v1. An
 old reader shows v2-signed mail as `verified: false` until it is upgraded (the

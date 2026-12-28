@@ -402,6 +402,7 @@ fn token(issuer: &Actor, id: u8) -> mentischat::invite::SignedInvite {
         id: [id; 16],
         audience: None,
         expires_ms: None,
+        home: None,
     }
     .sign(&issuer.keys)
 }

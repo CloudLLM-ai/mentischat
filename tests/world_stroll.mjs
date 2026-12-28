@@ -217,7 +217,9 @@ test('placing is not held up by the graph, which is built a step a call, and not
   assert.equal(strollers.paths, null);
   strollers.place(names(2000), it.around, it.solid, it.cars);
   assert.equal(strollers.paths, null);
-  while (!strollers.paths) strollers.work(0);
+  calls = 0;
+  while (!strollers.paths && calls < 1e5) [calls] = [calls + 1, strollers.work(0)];
+  assert.ok(strollers.paths, `no graph after ${calls} calls`);
   assert.ok(strollers.list.every(w => strollers.free(w.x, w.z)));
   assert.equal(strollers.paths.n, graphOf(walkable(it.around, it.solid), it.around).n, 'the graph of the last island');
   // Placing the same again, with nobody new, counts nobody again.

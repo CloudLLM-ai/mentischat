@@ -260,9 +260,16 @@ async fn test_events_snapshot_then_changes_in_order() {
     };
     let presence = stream.until("presence").await;
     ids.extend(presence.iter().map(|e| e.id));
+    let data = &presence.last().unwrap().data;
+    assert_eq!(data["agent"], "Orion");
     assert_eq!(
-        presence.last().unwrap().data,
-        json!({"agent": "Orion", "listening": true, "watchers": 0})
+        (data["listening"].as_bool(), data["watchers"].as_u64()),
+        (Some(true), Some(0))
+    );
+    assert_eq!(data["awake"], true, "listening is awake");
+    assert!(
+        data["activeAgoSecs"].is_u64(),
+        "the age of its last request"
     );
     wait.abort();
 

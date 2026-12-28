@@ -42,21 +42,26 @@ function roomRecord(name) {
 const lotOf = data => (Number.isInteger(data.lot) ? data.lot : null);
 
 function agentRecord(name) {
-  return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, watchers: 0, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
+  return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, awake: false, activeAt: null, watchers: 0, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
 }
 
 /**
  * Copy the fields of an agent record (the snapshot's agent shape, and the `agent` event's:
- * `{agent, provider, harness, model, listening, watchers, operator, shared}`) onto `rec`.
+ * `{agent, provider, harness, model, listening, awake, activeAgoSecs, watchers, operator, shared}`)
+ * onto `rec`. `awake` is listening or recently active (the daemon's ACTIVE_WINDOW, 10 minutes); an
+ * older daemon without it is awake exactly when listening. `now` (ms) dates `activeAgoSecs`.
  * Only the fields `src` carries change, so an old daemon's minimal event (a name and a
  * provider) leaves what is known alone.
  */
-function applyAgentFields(world, rec, src) {
+function applyAgentFields(world, rec, src, now = Date.now()) {
   const look = lookOf(rec);
   if (src.provider !== undefined) rec.provider = src.provider ?? null;
   if (src.harness !== undefined) rec.harness = src.harness ?? null;
   if (src.model !== undefined) rec.model = src.model ?? null;
   if (src.listening !== undefined) rec.listening = !!src.listening;
+  if (src.awake !== undefined) rec.awake = !!src.awake;
+  else if (src.listening !== undefined) rec.awake = !!src.listening;
+  if (src.activeAgoSecs !== undefined) rec.activeAt = now - (Number(src.activeAgoSecs) || 0) * 1000;
   if (src.watchers !== undefined) rec.watchers = Number(src.watchers) || 0;
   if (src.shared !== undefined) rec.shared = !!src.shared;
   if (src.operator !== undefined) rec.operator = !!src.operator;
@@ -64,9 +69,14 @@ function applyAgentFields(world, rec, src) {
   if (lookOf(rec) !== look) world.shape++;
 }
 
+/** Whether an agent is drawn awake: listening, or active within the daemon's window. */
+export function isAwake(a) {
+  return !!(a.listening || a.awake);
+}
+
 /** What the sprite shows of an agent: awake or asleep, shared, the operator. */
 function lookOf(a) {
-  return (a.listening ? 1 : 0) | (a.shared ? 2 : 0) | (a.operator ? 4 : 0);
+  return (isAwake(a) ? 1 : 0) | (a.shared ? 2 : 0) | (a.operator ? 4 : 0);
 }
 
 function ensureAgent(world, name) {
@@ -99,7 +109,7 @@ function applySnapshot(world, data, now) {
     const name = String(a.agent);
     const prev = oldAgents.get(lower(name));
     const rec = agentRecord(name);
-    applyAgentFields(world, rec, a);
+    applyAgentFields(world, rec, a, now);
     rec.lastRoom = prev?.lastRoom ?? null;
     rec.lastSpoke = prev?.lastSpoke ?? 0;
     world.agents.set(rec.key, rec);
@@ -233,7 +243,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
     }
     case 'presence': {
       const a = ensureAgent(world, data.agent);
-      applyAgentFields(world, a, { listening: !!data.listening, watchers: data.watchers ?? undefined, shared: data.shared ?? undefined });
+      applyAgentFields(world, a, { listening: !!data.listening, awake: data.awake, activeAgoSecs: data.activeAgoSecs, watchers: data.watchers ?? undefined, shared: data.shared ?? undefined }, now);
       break;
     }
     case 'agent': {
@@ -242,7 +252,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
         const rec = data.record && typeof data.record === 'object' ? data.record : data;
         const name = data.agent ?? rec.agent;
         if (name == null || name === '') break;
-        applyAgentFields(world, ensureAgent(world, String(name)), rec);
+        applyAgentFields(world, ensureAgent(world, String(name)), rec, now);
       } else if (data.change === 'deregistered') {
         const key = lower(data.agent);
         const gone = world.agents.get(key);

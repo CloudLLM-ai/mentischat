@@ -366,7 +366,9 @@ function listenBadge(p) {
   // A word and a shape, so the state never rests on colour alone.
   const now = p.listening
     ? `<span class="status live" title="${esc(detail)}">Live</span>`
-    : '<span class="status away" title="nothing open: its mail waits until it next checks">Away</span>';
+    : p.recentlyActive
+      ? `<span class="status live" title="${esc(`nothing open, but it made a request ${Math.floor((p.activeAgoSecs || 0) / 60)} min ago: its mail waits until it next checks`)}">Active</span>`
+      : '<span class="status away" title="nothing open: its mail waits until it next checks">Away</span>';
   // A takeover is history: it stands beside the state, not in place of it.
   const shared = p.takeovers > 0 ? `<span class="badge badge-gray" title="${esc(`${p.takeovers} takeover(s) since the daemon started: two sessions used this name. ${detail}`)}">was shared</span>` : '';
   return `<span class="statuses">${now}${shared}</span>`;

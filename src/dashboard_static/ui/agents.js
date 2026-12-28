@@ -18,7 +18,9 @@
     const p = a.presence;
     if (!p) return '';
     if (p.takeovers > 0) return 'shared';
-    return p.listening ? 'live' : 'away';
+    if (p.listening) return 'live';
+    // Nothing open, but a request within the daemon's window (10 minutes): busy, not away.
+    return p.recentlyActive ? 'active' : 'away';
   }
 
   // How long a name counts as in use by two sessions after its takeover count last rose.
@@ -41,7 +43,7 @@
     provider: a => text(a.provider) || null,
     harness: a => text(a.harnessName) || null,
     model: a => text(a.modelName) || null,
-    listening: a => ({ live: 0, shared: 1, away: 2 }[status(a)] ?? null),
+    listening: a => ({ live: 0, active: 1, shared: 2, away: 3 }[status(a)] ?? null),
     unread: a => (typeof a.queued === 'number' ? a.queued : null),
     rooms: a => (typeof a.rooms === 'number' ? a.rooms : null),
     seen: a => (typeof a.seenSecsAgo === 'number' ? a.seenSecsAgo : null),

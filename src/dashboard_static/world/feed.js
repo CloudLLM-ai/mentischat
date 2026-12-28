@@ -35,6 +35,8 @@ export function overviewToSnapshot(o) {
     provider: a.provider ?? null,
     harness: a.harnessName ?? null,
     listening: !!a.presence?.listening,
+    awake: !!(a.presence?.listening || a.presence?.recentlyActive),
+    activeAgoSecs: a.presence?.activeAgoSecs,
     operator: operator != null && String(a.name).toLowerCase() === String(operator).toLowerCase(),
     shared: (a.presence?.streams ?? 0) > 1,
   }));

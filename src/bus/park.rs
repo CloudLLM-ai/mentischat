@@ -142,6 +142,9 @@ impl Signal {
             watchers,
             pulls,
             takeovers: self.takeovers.load(Relaxed),
+            // Filled in by the caller that knows `last_seen_ms`.
+            recently_active: false,
+            active_ago_secs: 0,
         }
     }
 

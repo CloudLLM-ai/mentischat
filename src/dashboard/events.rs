@@ -18,14 +18,18 @@
 //! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot}], agents:[<agent record>], operator}` |
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
-//! | `presence` | `{agent, listening, watchers}` |
+//! | `presence` | `{agent, listening, awake, activeAgoSecs, watchers}` |
 //! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, change:"deregistered"}` |
 //! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
 //! | `resync` | `{}` |
 //!
 //! * **`<agent record>`** is one object shape everywhere an agent is
-//!   described: `{agent, provider, harness, model, listening, watchers,
-//!   operator, shared}` (`provider`, `harness` and `model` are `null` when
+//!   described: `{agent, provider, harness, model, listening, awake,
+//!   activeAgoSecs, watchers, operator, shared}` (`awake` is `listening` or
+//!   any request by the agent within [`ACTIVE_WINDOW`](crate::bus::ACTIVE_WINDOW),
+//!   which is what the World draws as awake; `activeAgoSecs` is the age of
+//!   that last request when the record was made; `awake` lapses by itself,
+//!   announced by a `presence` event, with no request needed; `provider`, `harness` and `model` are `null` when
 //!   the agent did not say; `watchers` is the number of open `/notify`
 //!   watchers). A `registered` event carries the whole record as the roster
 //!   has it at that moment, so an agent that registers and starts listening
@@ -426,7 +430,8 @@ fn message_event(msg: &LiveMessage, secure: bool, previews: bool) -> Value {
 fn agent_json(a: &LiveAgent, operator: Option<&str>) -> Value {
     json!({
         "agent": a.name, "provider": a.provider, "harness": a.harness,
-        "model": a.model, "listening": a.listening, "watchers": a.watchers,
+        "model": a.model, "listening": a.listening, "awake": a.awake,
+        "activeAgoSecs": a.active_ago_secs, "watchers": a.watchers,
         "operator": operator.is_some_and(|o| o.eq_ignore_ascii_case(&a.name)),
         "shared": a.shared,
     })
@@ -548,10 +553,13 @@ fn diff(
     }
     for a in &new.agents {
         if let Some(was) = old_agents.get(a.name.as_str()) {
-            if was.listening != a.listening {
+            if was.listening != a.listening || was.awake != a.awake {
                 out.push((
                     "presence",
-                    json!({ "agent": a.name, "listening": a.listening, "watchers": a.watchers }),
+                    json!({
+                        "agent": a.name, "listening": a.listening, "awake": a.awake,
+                        "activeAgoSecs": a.active_ago_secs, "watchers": a.watchers,
+                    }),
                 ));
             }
             if agent_changed(was, a) {
@@ -710,6 +718,8 @@ mod tests {
             harness: None,
             model: None,
             listening,
+            awake: listening,
+            active_ago_secs: 0,
             watchers: 0,
             shared: false,
         }
@@ -776,7 +786,8 @@ mod tests {
             events[0].1,
             json!({
                 "agent": "B", "change": "registered", "provider": "p", "harness": "h",
-                "model": "m", "listening": true, "watchers": 2, "operator": true,
+                "model": "m", "listening": true, "awake": true, "activeAgoSecs": 0,
+                "watchers": 2, "operator": true,
                 "shared": true,
             })
         );
@@ -815,6 +826,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(names(&diff(&base, &listening, &[], None)), ["presence"]);
+    }
+
+    /// An agent that lapses out of its active window while nobody listens is
+    /// announced by a `presence` event carrying `awake: false`, and one that
+    /// makes a request is announced awake, though `listening` never changed.
+    #[test]
+    fn test_diff_announces_awake_lapsing_without_listening() {
+        let mut busy = agent("A", false);
+        busy.awake = true;
+        busy.active_ago_secs = 30;
+        let awake = LiveView {
+            agents: vec![busy],
+            ..Default::default()
+        };
+        let idle = LiveView {
+            agents: vec![agent("A", false)],
+            ..Default::default()
+        };
+        let lapsed = diff(&awake, &idle, &[], None);
+        assert_eq!(names(&lapsed), ["presence"]);
+        assert_eq!(lapsed[0].1["awake"], false);
+        assert_eq!(lapsed[0].1["listening"], false);
+        let woke = diff(&idle, &awake, &[], None);
+        assert_eq!(names(&woke), ["presence"]);
+        assert_eq!(woke[0].1["awake"], true);
+        assert_eq!(woke[0].1["activeAgoSecs"], 30);
     }
 
     /// Identical views produce no events.

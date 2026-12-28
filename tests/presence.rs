@@ -10,6 +10,15 @@ use std::time::Duration;
 use common::{fresh_bus, name, register};
 use mentischat::bus::{Bus, Presence};
 
+/// `p` without the request-recency fields, which these tests are not about.
+fn connections(p: Presence) -> Presence {
+    Presence {
+        recently_active: false,
+        active_ago_secs: 0,
+        ..p
+    }
+}
+
 async fn presence_of(bus: &Bus, who: &str) -> Presence {
     bus.list_agents()
         .await
@@ -27,7 +36,14 @@ async fn test_a_registered_agent_with_nothing_open_is_not_listening() {
     let (_d, bus) = fresh_bus("p1");
     register(&bus, &["a"]).await;
     let p = presence_of(&bus, "a").await;
-    assert_eq!(p, Presence::default());
+    assert_eq!(
+        p,
+        Presence {
+            recently_active: true,
+            ..Presence::default()
+        },
+        "a fresh registration is a request, so recently active"
+    );
     assert!(!p.listening && !p.shared());
 }
 
@@ -65,7 +81,10 @@ async fn test_each_way_of_listening_is_counted_and_ends_with_its_handle() {
 
     drop(watcher);
     drop(stream);
-    assert_eq!(presence_of(&bus, "a").await, Presence::default());
+    assert_eq!(
+        connections(presence_of(&bus, "a").await),
+        Presence::default()
+    );
 }
 
 /// A stream opened while another is open is a takeover: two sessions share
@@ -160,7 +179,10 @@ async fn test_wake_evidence_tells_a_stream_from_a_watcher_and_a_pull() {
 
     // Offline.
     drop(stream);
-    assert_eq!(presence_of(&bus, "a").await, Presence::default());
+    assert_eq!(
+        connections(presence_of(&bus, "a").await),
+        Presence::default()
+    );
 
     let b = bus.clone();
     let pull = tokio::spawn(async move { b.check_inbox(&name("b"), 30_000).await });

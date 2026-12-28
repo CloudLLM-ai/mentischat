@@ -95,7 +95,7 @@ pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
     MAX_ROOMS, MESSAGE_OVERHEAD_BYTES,
 };
-pub use model::{PullLease, MAX_PULL_LEASE_MS};
+pub use model::{PullLease, ACTIVE_WINDOW, MAX_PULL_LEASE_MS};
 pub use model::{ACK_NOT_COMMITTED, MAX_DIGEST_NAMES, MAX_NOTIFY_PER_AGENT};
 pub use model::{
     MAX_LIMITED_PAGE_BYTES, MAX_OVERVIEW_AGENTS, MAX_PAGE, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
@@ -1582,7 +1582,8 @@ impl Bus {
         let state = self.open()?;
         let after = after.map(AgentName::folded);
         let (page, more) = state.agents_page(after.as_deref(), limit.clamp(1, MAX_PAGE));
-        let rows: Vec<_> = page.iter().map(|a| roster_row(state, a)).collect();
+        let now = self.now_ms();
+        let rows: Vec<_> = page.iter().map(|a| roster_row(state, a, now)).collect();
         let next = more.then(|| rows.last().map(|r| r.name.clone())).flatten();
         let suggestions = state.free_suggestions(&state.holds.lock(), self.now_ms());
         let agents = rows
@@ -1628,7 +1629,7 @@ impl Bus {
             .0
             .iter()
             .filter(|a| !operator::is_you(&you, &a.name))
-            .map(|a| roster_row(state, a))
+            .map(|a| roster_row(state, a, now))
             .map(|row| AgentOverview {
                 name: row.name,
                 provider: row.provider,
@@ -3163,7 +3164,7 @@ struct RosterRow {
     presence: Presence,
 }
 
-fn roster_row(state: &State, agent: &Agent) -> RosterRow {
+fn roster_row(state: &State, agent: &Agent, now_ms: u64) -> RosterRow {
     let st = agent.inner.lock();
     // Leased mail still waiting: a stream took it, the agent has not
     // acknowledged it, and a room post only while its membership lasts. The
@@ -3181,6 +3182,9 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         last_read_ms: st.last_read_ms,
         queued: (st.unread.len() + leased + state.room_unread(agent, &st.rooms)) as i64,
         direct: (st.unread.len() + st.leased_direct()) as i64,
-        presence: agent.signal.presence(),
+        presence: agent
+            .signal
+            .presence()
+            .with_activity(st.last_seen_ms, now_ms),
     }
 }

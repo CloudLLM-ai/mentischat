@@ -23,7 +23,7 @@ import { avatarFor } from './avatar.js';
 import { Strollers } from './stroll.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
-import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
+import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
@@ -594,7 +594,7 @@ class WorldView {
   spriteFor(agent, x, z, heading, extra = 0, y = 0) {
     const operator = agent.operator;
     const a = avatarFor(agent.name, operator);
-    const flags = (agent.listening || operator ? 1 : 0) | (operator ? 2 : 0) | (agent.shared ? 4 : 0) | extra;
+    const flags = (agent.listening || agent.awake || operator ? 1 : 0) | (operator ? 2 : 0) | (agent.shared ? 4 : 0) | extra;
     const { kind } = robotFor(a.hash, operator);
     const color = [a.rgb >> 16 & 255, a.rgb >> 8 & 255, a.rgb & 255].map(v => v / 255);
     return { x, y, z, look: kind + 16 * a.pattern, flags, phase: (a.hash % 1000) / 1000, heading, color, key: agent.key };
@@ -626,8 +626,8 @@ class WorldView {
         const walker = walkers[i];
         // Of a big crowd come at once, some are only put in the next frames.
         if (!walker) return;
-        walker.awake = a.listening;
-        walker.walking &&= a.listening && !this.reduced;
+        walker.awake = a.listening || a.awake;
+        walker.walking &&= (a.listening || a.awake) && !this.reduced;
         walker.sprite = list.length;
         list.push(this.spriteFor(a, walker.x, walker.z, walker.heading, walker.walking ? 32 : 0));
       });
@@ -640,7 +640,7 @@ class WorldView {
         if (!a) return;
         const ang = seatAngle(i, seated.length), x = Math.cos(ang) * size.chair, z = Math.sin(ang) * size.chair;
         // Seated, facing the table.
-        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening ? 0 : 16), size.height));
+        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening || a.awake ? 0 : 16), size.height));
       });
     }
     const operator = w.operator ? w.agents.get(lower(w.operator)) : null;
@@ -1358,7 +1358,7 @@ class WorldView {
       if (!a) { tip.hidden = true; return; }
       const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.name ?? r).slice(0, 6).join(', ');
       tip.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
-        el('div', { text: [a.listening || a.operator ? 'listening' : 'away (asleep)', a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
+        el('div', { text: [presenceText({ listening: a.listening, awake: a.awake, ago: a.activeAt == null ? null : (performance.timeOrigin + performance.now() - a.activeAt) / 1000 }, a.operator), a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
         el('div', { class: 'w3d-tip-muted', text: rooms || 'in no room' }));
     } else { tip.hidden = true; return; }
     tip.hidden = false;

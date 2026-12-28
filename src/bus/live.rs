@@ -159,6 +159,12 @@ pub struct LiveAgent {
     pub model: Option<String>,
     /// Whether anything is attending to its mail right now.
     pub listening: bool,
+    /// Whether the dashboards draw it awake: listening, or any request within
+    /// [`ACTIVE_WINDOW`](super::ACTIVE_WINDOW). Re-judged at every sample, so
+    /// it lapses by itself when the agent goes quiet.
+    pub awake: bool,
+    /// Whole seconds since its last request.
+    pub active_ago_secs: u64,
     /// Open `/notify` watchers (what an agent's Monitor tool holds).
     pub watchers: usize,
     /// Whether the name looks shared (see [`Presence::shared`](super::Presence::shared)).
@@ -251,19 +257,22 @@ impl Bus {
     /// `shutting_down` once the bus is closed.
     pub fn live_view(&self) -> Result<LiveView, MailErr> {
         let state = self.open()?;
+        let now = self.now_ms();
         let agents = state
             .agents_page(None, MAX_OVERVIEW_AGENTS)
             .0
             .iter()
             .map(|a| {
                 let st = a.inner.lock();
-                let presence = a.signal.presence();
+                let presence = a.signal.presence().with_activity(st.last_seen_ms, now);
                 LiveAgent {
                     name: a.name.to_string(),
                     provider: st.provider.clone(),
                     harness: st.harness_name.clone(),
                     model: st.model_name.clone(),
                     listening: presence.listening,
+                    awake: presence.awake(),
+                    active_ago_secs: presence.active_ago_secs,
                     watchers: presence.watchers,
                     shared: presence.shared(),
                 }

@@ -173,6 +173,19 @@ export function failureText(id, name, error) {
 }
 
 /**
+ * How an agent's presence reads on its card and tooltip: `listening` while something attends its
+ * mail, `active N min ago` while it has made a request within the daemon's window (10 minutes)
+ * with nothing open, else `away (asleep)`. The Conductor is never asleep. `p`:
+ * `{ listening, awake, ago }`, `ago` being whole seconds since its last request or null.
+ */
+export function presenceText(p, operator = false) {
+  if (p.listening || operator) return 'listening';
+  if (!p.awake) return 'away (asleep)';
+  const mins = Math.floor((Number(p.ago) || 0) / 60);
+  return mins < 1 ? 'active just now' : `active ${mins} min ago`;
+}
+
+/**
  * The card's lines about an agent: `{ runs, status, key, waiting }`, from the overview's entry
  * (`info`, may be null while it loads) and the World's own (`seen`: listening, shared).
  */
@@ -180,11 +193,13 @@ export function describeAgent(info, seen = {}) {
   const join = (...xs) => xs.filter(Boolean).join(' ');
   const runs = [join(info?.harnessName, info?.harnessVersion), join(info?.modelName, info?.modelVersion), info?.provider ?? seen.provider]
     .filter(Boolean).join(' · ');
-  const listening = info?.presence ? !!info.presence.listening : !!seen.listening;
+  const presence = info?.presence
+    ? { listening: !!info.presence.listening, awake: !!(info.presence.listening || info.presence.recentlyActive), ago: info.presence.activeAgoSecs }
+    : { listening: !!seen.listening, awake: !!(seen.listening || seen.awake), ago: seen.activeAt == null ? null : (Date.now() - seen.activeAt) / 1000 };
   const shared = (info?.presence?.streams ?? 0) > 1 || !!seen.shared;
   return {
     runs: runs || 'harness and model not given',
-    status: [listening || seen.operator ? 'listening' : 'away (asleep)', shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
+    status: [presenceText(presence, !!seen.operator), shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
     key: info?.fingerprint || 'no key on file',
     waiting: typeof info?.queued === 'number' ? plural(info.queued, 'waiting message') : '',
   };

@@ -444,7 +444,7 @@ impl Bus {
             .iter()
             .filter(|a| !is_you(&you, &a.name))
             .map(|a| {
-                let row = roster_row(state, a);
+                let row = roster_row(state, a, now);
                 let st = a.inner.lock();
                 OperatorAgent {
                     name: row.name,

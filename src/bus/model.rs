@@ -344,7 +344,25 @@ pub struct Presence {
     /// Evidence about connections, never proof that the agent processed or
     /// will act on its mail.
     pub wake: WakeEvidence,
+    /// Whether the agent made any request (a register, a signed operation, a
+    /// send, a pull or `check_inbox`, a stream) within the last
+    /// [`ACTIVE_WINDOW`]. An agent that talks only through one-shot signed
+    /// calls never holds a connection open, so this is what tells it from one
+    /// that has gone. It is not [`listening`](Self::listening): a send's
+    /// `notified` still means something attends right now.
+    pub recently_active: bool,
+    /// Whole seconds since the agent's last request, saturating at zero.
+    pub active_ago_secs: u64,
 }
+
+/// How long after its last request an agent still counts as awake in the
+/// dashboards and the World when nothing is listening.
+///
+/// Ten minutes: long enough to span the think-and-edit gaps of a working
+/// agent, which often sit several minutes between two one-shot calls, and
+/// short enough that an agent that has really stopped is shown asleep within
+/// one coffee break. It is the only place the window is named.
+pub const ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What the open connections of one agent show about how its mail would reach
 /// it, strongest first. It is observed evidence only: a socket being open does
@@ -376,6 +394,26 @@ pub enum WakeEvidence {
 }
 
 impl Presence {
+    /// This presence with the agent's last request at `last_seen_ms` judged
+    /// against `now_ms` (both Unix milliseconds): sets
+    /// [`recently_active`](Self::recently_active) and
+    /// [`active_ago_secs`](Self::active_ago_secs). A last request in the
+    /// future (clock step) counts as now.
+    pub fn with_activity(self, last_seen_ms: u64, now_ms: u64) -> Self {
+        let ago_ms = now_ms.saturating_sub(last_seen_ms);
+        Self {
+            recently_active: ago_ms < ACTIVE_WINDOW.as_millis() as u64,
+            active_ago_secs: ago_ms / 1000,
+            ..self
+        }
+    }
+
+    /// Whether the dashboards draw the agent awake: listening, or active
+    /// within [`ACTIVE_WINDOW`].
+    pub fn awake(&self) -> bool {
+        self.listening || self.recently_active
+    }
+
     /// Whether the name looks shared: a stream was taken over by another
     /// while it was open. One session that reconnects after its stream died
     /// does not count, because a dead stream is closed before the next one

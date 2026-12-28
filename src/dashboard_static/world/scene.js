@@ -512,7 +512,10 @@ export class WorldScene {
     while (!step.done && performance.now() < until) step = this.building.next();
     if (!step.done) return;
     this.building = null;
-    const { geo, plants, cars } = step.value;
+    const { geo, plants, ponds, cars } = step.value;
+    // What a figure on the island walks round, in tiles.
+    this.solid = [...ponds.map(([x, z, r]) => [x * art, z * art, r * art]),
+      ...plants.map(p => [p.x * art, p.z * art, (p.kind.startsWith('bush') ? 6 : 8) * p.scale * art])];
     if (this.ground) {
       this.island.remove(this.ground);
       this.ground.geometry.dispose();
@@ -522,6 +525,7 @@ export class WorldScene {
     this.island.add(this.ground);
     for (const mesh of this.plants) { this.island.remove(mesh); mesh.dispose(); }
     const matrix = new THREE.Matrix4();
+    this.roadCars = cars;
     this.setCars(cars);
     this.plants = PLANT_KINDS.flatMap(kind => {
       const list = plants.filter(p => p.kind === kind);

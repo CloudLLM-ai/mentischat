@@ -531,9 +531,9 @@ function groundOf(geo) {
 
 /**
  * The building of `room` (`{ name, agents, private, secure, paused }`, `agents` not counting the
- * Operator): `{ type, size, geo, moving, height, walls, ground }`. `moving` lists the parts
+ * Operator): `{ type, size, geo, moving, height, ground }`. `moving` lists the parts
  * that are drawn on their own, `{ move, geo, at, turn?, phase? }`; `height` is its top, in
- * tiles; `walls` is where its walls and steps stand, and `ground` that with its fence.
+ * tiles; `ground` is where its walls, steps and fence stand.
  */
 export function buildingFor(room) {
   const hash = seedOf(room.name), type = typeFor(room.name, room.secure), size = sizeFor(room.agents ?? 0);
@@ -552,7 +552,6 @@ export function buildingFor(room) {
     geo.add(piece.scale(wide).place(turn, x * wide, z * wide).lift(y));
     moving.splice(i, 1);
   }
-  const walls = groundOf(geo);
   if (room.private || room.secure) fence(geo);
-  return { type, size, geo, moving, height: height / TILE, walls, ground: groundOf(geo) };
+  return { type, size, geo, moving, height: height / TILE, ground: groundOf(geo) };
 }

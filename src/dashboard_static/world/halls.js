@@ -130,7 +130,8 @@ function furnishings(look, half, colors) {
     const a = seatAngle(i, seats), x = Math.cos(a), z = Math.sin(a), turn = Math.atan2(-x, -z);
     g.add(new Geo().box(-6, 0, -5, 12, 6, 10, DARK_WOOD).box(-6, 6, -7, 12, 13, 2.4, 0x7a5636)
       .place(turn, x * (table + 14), z * (table + 14)));
-    const laptop = new Geo().box(-5, 13.2, -3, 10, 0.8, 6, 0x2a3464).box(-5, 14, -3.4, 10, 6.4, 1, color).box(8, 13.2, -1, 3, 3.4, 3, WHITE);
+    // The table's middle is toward +z, so the screen stands beyond the keys.
+    const laptop = new Geo().box(-5, 13.2, -3, 10, 0.8, 6, 0x2a3464).box(-5, 14, 2.4, 10, 6.4, 1, color).box(8, 13.2, -1, 3, 3.4, 3, WHITE);
     g.add(laptop.place(turn, x * (table - 7), z * (table - 7)));
   });
   return g;

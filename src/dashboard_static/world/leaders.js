@@ -6,8 +6,9 @@
 // the Conductor has his own look.
 //
 // A leader wears a tall black top hat with a gold band where its antenna would be, and holds a
-// small brass megaphone at its side. While a bubble of its own is up it raises the megaphone to
-// its mouth, as the Conductor raises his arms.
+// brass megaphone up at its shoulder, the bell tipped up and out beside its head, where a chair's back or a
+// table's edge does not hide it. While a bubble of its own is up it brings the megaphone down to
+// its mouth, pointing out, as the Conductor raises his arms.
 //
 // The props are drawn at the atlas's own size, outlined, over the robot's finished picture, in
 // ink letters of their own whose colours are fixed (as the Conductor's are); `O` is the robots'
@@ -17,6 +18,10 @@
  * too, 64. */
 export const LEADER = 128;
 export const RAISED = 64;
+
+/** How much nearer than a leader's feet (world units, tiles) something may stand and still not
+ * hide its hat and megaphone: its chair's back and the table's edge, not a wall or a building. */
+export const PROP_SLACK = 1;
 
 /** The props' own inks: the hat's black, its sheen and brim, the band's gold and shade, the
  * megaphone's brass, light to dark. */
@@ -51,40 +56,70 @@ export const HEAD_LINE = 4;
 /** How many pixels of the hat stand over the top of a robot's picture. */
 export const HAT_RISE = HAT.length - 1 - HEAD_LINE;
 
-/** The megaphone pointing right: the mouthpiece at the left, the bell's rim at the right. */
-const MEGAPHONE = [
-  '.......OOO',
-  '.....OOYyO',
-  '...OOYYYyO',
-  'OOOYYYYYyO',
-  'OnyyyyyynO',
-  'OOOnnnnnnO',
-  '...OOnnnnO',
-  '.....OOnnO',
-  '.......OOO',
+/** The megaphone pointing right, as it is held up to the mouth: the mouthpiece at the left, the
+ * bell's rim at the right, as tall as the face. */
+const SPEAKING = [
+  '........OO',
+  '......OOYO',
+  '....OOYYyO',
+  '..OOYYYYyO',
+  'OOYYYYYYyO',
+  'OnyyyyyyyO',
+  'OOnnnnnnnO',
+  '..OOnnnnnO',
+  '....OOnnnO',
+  '......OOnO',
+  '........OO',
+];
+/** The megaphone held up at the shoulder, its handle in the hand and its bell tipped up and out
+ * beside the head: high enough to show over a chair's back and a table's edge. */
+const HELD = [
+  '.....OO.....',
+  '....OYYO....',
+  '....OYyYO...',
+  '...OYyyyYO..',
+  '...OYyyyyYO.',
+  '..OYyyyyynYO',
+  '..OYyyynnnYO',
+  '.OYyynnnnOO.',
+  '.OYynnnOO...',
+  'OYynnOO.....',
+  'OnnOO.......',
+  'OOO.........',
+];
+
+/** Its sound going out of the bell, to the right of it while the megaphone is at the mouth. */
+const SOUND = [
+  'O..',
+  'YO.',
+  'OYO',
+  '.YO',
+  '.YO',
+  '.YO',
+  'OYO',
+  'YO.',
+  'O..',
 ];
 
 /** Each prop of a view, `[rows, x, y]` with `x, y` where its top left goes in the robot's
  * picture (which is `ART` in robots.js, 24 by 42); `rows` may run past the picture into the cell's
- * border. `down` holds the megaphone at the hand, `up` at the mouth with the forearm raised. */
+ * border. The arm that holds the megaphone is raised in both: `down` holds it upright at the
+ * shoulder, `up` at the mouth, pointing out. The back is the front seen from behind. */
 const arm = ['.OO.', 'OPqO', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
 const sideArm = ['..OO', '.OPq', 'OPqO', 'OPqO', 'OqO.', '.O..'];
+const ART_W = 24;
+const behind = props => props.map(([rows, x, y]) => [mirror(rows), ART_W - x - rows[0].length, y]);
+const FRONT = {
+  down: [[arm, 20, 18], [HELD, 19, 8]],
+  up: [[arm, 19, 18], [SPEAKING, 18, 9], [SOUND, 28, 10]],
+};
 export const PROPS = {
-  down: {
-    front: [[MEGAPHONE, 21, 25]],
-    side: [[MEGAPHONE, 11, 26]],
-    back: [[mirror(MEGAPHONE), -7, 25]],
-  },
-  up: {
-    front: [[arm, 20, 19], [MEGAPHONE, 20, 12]],
-    side: [[sideArm, 13, 21], [MEGAPHONE, 19, 12]],
-    back: [[mirror(arm), 0, 19], [mirror(MEGAPHONE), -6, 12]],
-  },
+  down: { front: FRONT.down, side: [[sideArm, 16, 18], [HELD, 18, 8]], back: behind(FRONT.down) },
+  up: { front: FRONT.up, side: [[sideArm, 15, 18], [SPEAKING, 18, 9], [SOUND, 28, 10]], back: behind(FRONT.up) },
 };
 
-/** Where the megaphone is up, the arm that holds it is raised: `[row, column, ink]` puts `ink` at
- * that place of the robot's body rows (coarse, before `finer`), in place of the hanging arm and its
- * hand. */
+/** The arm that holds the megaphone is raised: `[row, column, ink]` puts `ink` at that place of
+ * the robot's body rows (coarse, before `finer`), in place of the hanging arm and its hand. */
 export const RAISED_ARM = {
   front: [[2, 9, '..'], [3, 9, '..'], [4, 9, '..'], [5, 9, '..']],
   side: [[5, 4, 'Tu']],

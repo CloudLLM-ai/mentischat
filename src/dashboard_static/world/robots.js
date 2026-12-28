@@ -86,7 +86,7 @@ export function rowsFor(view, pose, kind, prop = null) {
   const shape = SHAPES[Math.floor(kind / TOPS.length)];
   const top = prop ? BARE : TOPS[kind % TOPS.length];
   const body = shape.body[view].slice();
-  if (prop === 'up') {
+  if (prop) {
     for (const [row, column, ink] of RAISED_ARM[view]) body[row] = body[row].slice(0, column) + ink + body[row].slice(column + ink.length);
   }
   return [...top, ...shape.head[view], ...body, ...(pose === 3 ? [] : LEGS[view][pose])];
@@ -166,6 +166,9 @@ function shadow(ink, size) {
  * lights the pixel. A picture stands on the cell's bottom
  * border, so a seated one is as far down as a standing one.
  */
+/** The blue of a hat's or megaphone's pixel: the sprite shader shows these over a chair's back. */
+export const PROP_MARK = 255;
+
 export function cellFor(view, pose, kind, prop = null) {
   const art = finer(rowsFor(view, pose, kind, prop)), top = CELL.h - PAD - art.length;
   const data = new Uint8Array(CELL.w * CELL.h * 4);
@@ -229,7 +232,8 @@ export function cellFor(view, pose, kind, prop = null) {
         for (let x = 0; x < row.length; x++) {
           if (row[x] === '.' || !inside(PAD + left + x, top + high + y)) continue;
           const at = ((top + high + y) * CELL.w + PAD + left + x) * 4;
-          data.set([propInk(row[x]), 0, 0, 0], at);
+          // A prop's pixel says so in its blue, where the glow (none) keeps its ink.
+          data.set([propInk(row[x]), 0, PROP_MARK, 0], at);
         }
       });
     }

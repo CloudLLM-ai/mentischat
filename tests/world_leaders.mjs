@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { HAT, HAT_RISE, LEADER, PROP_INKS, RAISED, leaderKeys } from '../src/dashboard_static/world/leaders.js';
-import { CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, PAD, POSES, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
+import { HAT, HAT_RISE, LEADER, PROP_INKS, PROP_SLACK, RAISED, leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, PAD, POSES, PROP_MARK, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
 import { OPERATOR_INKS } from '../src/dashboard_static/world/operator.js';
 import { BubbleQueue } from '../src/dashboard_static/world/bubbles.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -25,6 +25,24 @@ function pixels(cell, letters) {
 }
 const rows = list => list.map(([, y]) => y);
 const mean = list => list.reduce((a, b) => a + b, 0) / list.length;
+/** How many pieces `list` (`[x, y]` pixels) is in, a pixel touching another at a side or corner. */
+function pieces(list) {
+  const left = new Set(list.map(([x, y]) => `${x},${y}`));
+  let n = 0;
+  for (const start of left) {
+    n++;
+    const todo = [start];
+    left.delete(start);
+    while (todo.length) {
+      const [x, y] = todo.pop().split(',').map(Number);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const key = `${x + dx},${y + dy}`;
+        if (left.delete(key)) todo.push(key);
+      }
+    }
+  }
+  return n;
+}
 /** Where a cell's picture starts, from the top. */
 const topOf = (view, pose, kind, prop) => CELL.h - PAD - finer(rowsFor(view, pose, kind, prop)).length;
 
@@ -92,15 +110,21 @@ test('the hat sits on the head in place of the antenna, and fits the cell', () =
   }
 });
 
-test('the megaphone is held at the side, and raised to the head only while speaking', () => {
+test('the megaphone is held up beside the head, over a chair\'s back, and at the mouth while speaking', () => {
   for (const view of VIEWS) {
     for (let pose = 0; pose < POSES; pose++) {
       for (let kind = 0; kind < KINDS; kind++) {
         const top = topOf(view, pose, kind, 'down');
-        const down = rows(pixels(cellFor(view, pose, kind, 'down'), BRASS)), up = rows(pixels(cellFor(view, pose, kind, 'up'), BRASS));
+        const down = pixels(cellFor(view, pose, kind, 'down'), BRASS), up = pixels(cellFor(view, pose, kind, 'up'), BRASS);
         const head = [top + FACE_TOP, top + FACE_TOP + 12];
-        assert.ok(mean(down) > head[1] + 4, `${view} ${pose} ${kind}: down at the hand, below the head`);
-        assert.ok(mean(up) >= head[0] && mean(up) <= head[1], `${view} ${pose} ${kind}: up at the head`);
+        // Held: none of it lower than the shoulders (the body starts at row 19 of the picture),
+        // where a chair's back would stand, and the bell up by the face.
+        assert.ok(Math.max(...rows(down)) <= top + 20, `${view} ${pose} ${kind}: held above the shoulders`);
+        assert.ok(Math.min(...rows(down)) <= head[0] + 4, `${view} ${pose} ${kind}: bell up by the face`);
+        assert.ok(mean(rows(up)) >= head[0] && mean(rows(up)) <= head[1], `${view} ${pose} ${kind}: up at the head`);
+        // Only while speaking does sound go out of the bell: brass apart from the megaphone's.
+        assert.equal(pieces(down), 1, `${view} ${pose} ${kind}: the megaphone alone while held`);
+        assert.equal(pieces(up), 2, `${view} ${pose} ${kind}: and its sound while speaking`);
       }
     }
   }
@@ -152,6 +176,25 @@ test('the atlas has every robot plain, then as a leader with the megaphone down,
   assert.match(shader, /leader \* \(1\.0 \+ raised\)/);
   assert.equal(LEADER, 128);
   assert.equal(RAISED, 64);
+});
+
+test('a hat\'s and a megaphone\'s pixels are marked, and show over a chair\'s back and a table\'s edge', () => {
+  for (const { prop, view, pose, kind } of everyCell) {
+    const cell = cellFor(view, pose, kind, prop), plain = cellFor(view, pose, kind);
+    for (let i = 0; i < cell.length; i += 4) {
+      const ink = cell[i], marked = cell[i + 2] === PROP_MARK && cell[i + 1] === 0;
+      // Every pixel of a prop's own inks is marked, and nothing of the plain robot is.
+      if (ink > INKS.length + OPERATOR_INKS.length) assert.ok(marked, `${prop} ${view} ${pose} ${kind} at ${i / 4}`);
+      assert.ok(!(plain[i + 2] === PROP_MARK && plain[i + 1] === 0 && plain[i]), `${view} ${pose} ${kind}: plain unmarked`);
+    }
+  }
+  // The sprite shader lets marked pixels stand up to PROP_SLACK nearer than the feet, a chair's
+  // back (a third of a tile behind the seat) and the table's edge, but not a wall.
+  const shader = readFileSync(new URL('../src/dashboard_static/world/shaders.js', import.meta.url), 'utf8');
+  assert.match(shader, /texel\.g == 0\.0 && texel\.b == 1\.0\) held\+\+/);
+  assert.match(shader, /held \* 2 >= covered \? \$\{PROP_SLACK\.toFixed\(1\)\}/);
+  assert.equal(PROP_MARK, 255);
+  assert.ok(PROP_SLACK >= 0.5 && PROP_SLACK <= 1.5, 'over a chair, short of a wall');
 });
 
 // The view's own raising of the megaphones (view.js imports three.js, so the method is lifted

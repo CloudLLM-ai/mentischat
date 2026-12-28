@@ -5,6 +5,7 @@
 
 import { INKS, CELL, PAD, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS } from './robots.js';
 import { TILE, KIND } from './geo.js';
+import { PROP_SLACK } from './leaders.js';
 
 /** Seconds a building takes to rise or change size. */
 export const RISE_SECONDS = 1.4;
@@ -341,7 +342,7 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     float foot = 1.0 / uArtPixel;
     int n = floor(vAt - foot * 0.375) == floor(vAt + foot * 0.375) ? 1 : 4;
     vec3 color = vec3(0.0), halo = vec3(0.0);
-    int covered = 0, shadow = 0;
+    int covered = 0, shadow = 0, held = 0;
     for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
       vec2 p = vAt + ((vec2(i, j) + 0.5) / float(n) - 0.5) * foot;
       if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, size))) continue;
@@ -360,6 +361,8 @@ export const SPRITE_FRAGMENT = /* glsl */ `
           color += inkColor(k) * bright * (1.0 + 0.25 * vHover);
           covered++;
           if (k == ${ink('S')}) shadow++;
+          // A prop's pixel, its outline too, is marked by a full blue with no glow.
+          if (texel.g == 0.0 && texel.b == 1.0) held++;
         }
         if (texel.g > 0.0) halo += inkColor(int(texel.b * 255.0 + 0.5)) * texel.g * 0.5 * bright;
       #endif
@@ -373,8 +376,9 @@ export const SPRITE_FRAGMENT = /* glsl */ `
       if (!solid && halo == vec3(0.0)) discard;
       // Hidden by whatever the world drew nearer.
       float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
-      // The shadow lies on the ground, which is a little nearer than the feet below them.
-      float slack = shadow * 2 > covered ? 1.5 : 0.5;
+      // The shadow lies on the ground, which is a little nearer than the feet below them. A
+      // leader's hat and megaphone are held up over the back of its chair and the table's edge.
+      float slack = shadow * 2 > covered ? 1.5 : held * 2 >= covered ? ${PROP_SLACK.toFixed(1)} : 0.5;
       if (vDepth > uClip.x + d * (uClip.y - uClip.x) + slack) discard;
       // A halo only adds light and hides nothing behind it.
       gl_FragDepth = solid ? gl_FragCoord.z : 0.999999;

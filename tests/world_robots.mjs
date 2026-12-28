@@ -5,7 +5,8 @@ import { test } from 'node:test';
 
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from '../src/dashboard_static/world/operator.js';
 import { avatarFor, avatarCell } from '../src/dashboard_static/world/avatar.js';
-import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt } from '../src/dashboard_static/world/robots.js';
+import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt, PIXEL, FAR_PIXEL, figureTexel } from '../src/dashboard_static/world/robots.js';
+import { FOV } from '../src/dashboard_static/world/camera.js';
 
 const all = [];
 for (const view of VIEWS) for (let pose = 0; pose < POSES; pose++) for (let kind = 0; kind < KINDS; kind++) all.push([view, pose, kind]);
@@ -116,4 +117,30 @@ test('the face shows the pattern of the chat portrait', () => {
 
 test('the back has no face', () => {
   assert.ok(cellFor('back', 0, 0).every((v, i) => i % 4 !== 3 || v === 0));
+});
+
+// Screen pixels to one world unit on a stage `height` CSS pixels high, at orbit zoom `zoom`.
+const perUnit = (height, zoom) => height / (2 * zoom * Math.tan((FOV * Math.PI) / 360));
+// The orbit's zooms from nearest to farthest, each 2% farther than the last.
+const zooms = Array.from({ length: 192 }, (_, i) => Math.min(260, 6 * 1.02 ** i));
+const trueSize = (height, zoom, least) => figureTexel(perUnit(height, zoom), least) / (PIXEL * perUnit(height, zoom));
+
+test('in a hall a figure keeps its true size at every zoom', () => {
+  for (const height of [640, 760]) {
+    for (const zoom of zooms) assert.ok(Math.abs(trueSize(height, zoom, 0) - 1) < 1e-9, `${height}, ${zoom}`);
+  }
+});
+
+test('on the island a figure only shrinks on screen as the camera draws back, with no step, and is true size close up', () => {
+  assert.equal(zooms.at(-1), 260);
+  for (const height of [640, 760]) {
+    for (let i = 1; i < zooms.length; i++) {
+      const [near, far] = [zooms[i - 1], zooms[i]];
+      assert.ok(figureTexel(perUnit(height, far), FAR_PIXEL) < figureTexel(perUnit(height, near), FAR_PIXEL), `${height}, ${far}`);
+      const step = trueSize(height, far, FAR_PIXEL) / trueSize(height, near, FAR_PIXEL);
+      assert.ok(step >= 1 && step <= 1.02 + 1e-9, `${height}, ${far}: ${step}`);
+    }
+    for (const zoom of zooms) assert.ok(trueSize(height, zoom, FAR_PIXEL) >= 1, `${height}, ${zoom}`);
+  }
+  for (const zoom of zooms.filter(z => z <= 26)) assert.ok(trueSize(760, zoom, FAR_PIXEL) < 1.03, `${zoom}`);
 });

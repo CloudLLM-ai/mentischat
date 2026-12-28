@@ -293,6 +293,7 @@ fn op_kinds_roundtrip_through_strings() {
         OpKind::PublishKeyPackages,
         OpKind::Reclaim,
         OpKind::Deregister,
+        OpKind::SetRole,
         OpKind::RotateKey,
         OpKind::Direct,
         OpKind::Redeem,

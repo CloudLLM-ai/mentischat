@@ -100,6 +100,7 @@ async fn tools_list_shows_the_mailbox_and_room_tools_pattern_free() {
         vec![
             "register",
             "deregister",
+            "set_role",
             "send_message",
             "check_inbox",
             "history",
@@ -189,8 +190,14 @@ async fn register_tool_requires_a_name_and_takes_provider_description_and_reclai
             "model_version",
             "provider",
             "reclaim",
+            "role",
         ]
     );
+    assert_eq!(props["role"]["type"], "string");
+    assert!(props["role"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("lead"));
     assert_eq!(props["reclaim"]["type"], "boolean");
     assert_eq!(register["inputSchema"]["required"], json!(["agent"]));
 

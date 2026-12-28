@@ -36,6 +36,7 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             S::BAD_REQUEST,
             vec![],
         ),
+        (E::InvalidRole, "invalid_role", S::BAD_REQUEST, vec![]),
         (E::InvalidCursor, "invalid_cursor", S::BAD_REQUEST, vec![]),
         (E::InvalidLimit, "invalid_limit", S::BAD_REQUEST, vec![]),
         (

@@ -32,10 +32,12 @@ use serde_json::{json, Value};
 use super::http::query_escape;
 use super::identity::write_private;
 use super::{ClientError, Daemon, Identity};
+use crate::bus::AgentRole;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::signed::{
     deregister_payload_for, hex_decode_vec, hex_encode, key_packages_payload_for,
-    reclaim_payload_for, register_key_payload_for, Binding, PublicKey, Signature, SignedOp,
+    reclaim_payload_for, register_key_payload_for, set_role_payload_for, Binding, PublicKey,
+    Signature, SignedOp,
 };
 
 /// The one ciphersuite: X25519 HPKE, AES-128-GCM, SHA-256, Ed25519.
@@ -423,6 +425,34 @@ impl Client {
         .await
     }
 
+    /// Change this identity's own role (`lead` or `member`) through
+    /// `PUT /agents/{agent}/role`, with a proof signed by its key over the
+    /// role asked for ([`set_role_payload_for`]): the daemon refuses a
+    /// signature made for another role. Returns the daemon's reply,
+    /// `{ "agent", "role" }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`]: `invalid_role`, `unregistered`, or
+    /// `invalid_signature` when the name is bound to another key.
+    pub async fn set_role(&mut self, role: AgentRole) -> Result<Value, ClientError> {
+        let agent = query_escape(self.agent());
+        let word = role.to_string();
+        let payload = move |binding: Binding, name: &str, counter: u64| {
+            set_role_payload_for(binding, name, counter, &word)
+        };
+        let word = role.to_string();
+        self.call_proven(payload, |counter, signature| {
+            let body = json!({
+                "role": word,
+                "counter": counter,
+                "signature": signature.to_hex(),
+            });
+            ("PUT", format!("/agents/{agent}/role"), Some(body))
+        })
+        .await
+    }
+
     /// Take this identity's name off the roster with a proof signed by its
     /// key, through `DELETE /agents/{agent}`: a name bound to a key leaves
     /// only so. The daemon ignores the proof for a keyless name.
@@ -448,7 +478,7 @@ impl Client {
     /// once with a higher counter if the daemon says the counter fell behind.
     async fn call_proven(
         &mut self,
-        payload: fn(Binding, &str, u64) -> Vec<u8>,
+        payload: impl Fn(Binding, &str, u64) -> Vec<u8>,
         request: impl Fn(u64, &Signature) -> (&'static str, String, Option<Value>),
     ) -> Result<Value, ClientError> {
         let binding = self.binding().await?;

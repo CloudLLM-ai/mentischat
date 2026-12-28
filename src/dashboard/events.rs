@@ -434,6 +434,7 @@ fn agent_json(a: &LiveAgent, operator: Option<&str>) -> Value {
         "activeAgoSecs": a.active_ago_secs, "watchers": a.watchers,
         "operator": operator.is_some_and(|o| o.eq_ignore_ascii_case(&a.name)),
         "shared": a.shared,
+        "lead": a.lead,
     })
 }
 
@@ -452,6 +453,7 @@ fn agent_changed(was: &LiveAgent, now: &LiveAgent) -> bool {
         || was.model != now.model
         || was.watchers != now.watchers
         || was.shared != now.shared
+        || was.lead != now.lead
 }
 
 /// `lots` are those of `view.rooms`, in order.
@@ -722,6 +724,7 @@ mod tests {
             active_ago_secs: 0,
             watchers: 0,
             shared: false,
+            lead: false,
         }
     }
 
@@ -788,9 +791,28 @@ mod tests {
                 "agent": "B", "change": "registered", "provider": "p", "harness": "h",
                 "model": "m", "listening": true, "awake": true, "activeAgoSecs": 0,
                 "watchers": 2, "operator": true,
-                "shared": true,
+                "shared": true, "lead": false,
             })
         );
+    }
+
+    /// A change of `lead` alone is an `updated` agent event carrying it.
+    #[test]
+    fn test_diff_emits_an_update_when_an_agent_becomes_a_lead() {
+        let before = LiveView {
+            agents: vec![agent("A", true)],
+            ..Default::default()
+        };
+        let mut lead = agent("A", true);
+        lead.lead = true;
+        let after = LiveView {
+            agents: vec![lead],
+            ..Default::default()
+        };
+        let events = diff(&before, &after, &[], None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["change"], "updated");
+        assert_eq!(events[0].1["lead"], true);
     }
 
     /// A change of `shared`, watchers, provider, harness or model alone is

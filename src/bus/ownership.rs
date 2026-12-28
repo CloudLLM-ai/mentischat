@@ -42,7 +42,7 @@ pub(super) fn ownership(
     name: &AgentName,
     bound: Option<(PublicKey, u64)>,
     proof: Option<KeyProof>,
-    payload: fn(Binding, &str, u64) -> Vec<u8>,
+    payload: impl Fn(Binding, &str, u64) -> Vec<u8>,
 ) -> Result<Ownership, MailErr> {
     let Some((key, last)) = bound else {
         return Ok(Ownership::Keyless);

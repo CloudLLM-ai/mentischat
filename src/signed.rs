@@ -608,6 +608,9 @@ pub enum OpKind {
     Reclaim,
     /// Prove ownership of a key-bound name to take it off the roster.
     Deregister,
+    /// Prove ownership of a key-bound name to change its role (`lead` or
+    /// `member`); the role word is part of what is signed.
+    SetRole,
     /// Replace the key bound to a name, signed by the key being replaced.
     RotateKey,
     /// Send a direct message to one agent.
@@ -654,6 +657,7 @@ impl OpKind {
             Self::PublishKeyPackages => "key_packages",
             Self::Reclaim => "reclaim",
             Self::Deregister => "deregister",
+            Self::SetRole => "set_role",
             Self::RotateKey => "rotate_key",
             Self::Direct => "direct",
             Self::Redeem => "redeem",
@@ -692,6 +696,7 @@ impl FromStr for OpKind {
             "key_packages" => Self::PublishKeyPackages,
             "reclaim" => Self::Reclaim,
             "deregister" => Self::Deregister,
+            "set_role" => Self::SetRole,
             "rotate_key" => Self::RotateKey,
             "direct" => Self::Direct,
             "redeem" => Self::Redeem,
@@ -1042,6 +1047,30 @@ pub fn deregister_payload(signer: &str, counter: u64) -> Vec<u8> {
 /// [`deregister_payload`] in the form `binding` names (see [`Binding`]).
 pub fn deregister_payload_for(binding: Binding, signer: &str, counter: u64) -> Vec<u8> {
     header(binding, OpKind::Deregister, "", signer, counter, 0)
+}
+
+/// The bytes signed to change the role of the roster name `signer` to `role`
+/// (`lead` or `member`, as [`AgentRole`](crate::bus::AgentRole) prints it):
+/// proof that the caller holds the key bound to the name, and that this is the
+/// role it asked for. The counter follows the rule of [`reclaim_payload`]. The
+/// role word takes the place of the room.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::set_role_payload;
+///
+/// assert!(set_role_payload("Vega", 7, "lead").starts_with(b"mentischat/set-role/v1\0"));
+/// assert_eq!(set_role_payload("Vega", 7, "lead"), set_role_payload("vega", 7, "LEAD"));
+/// assert_ne!(set_role_payload("vega", 7, "lead"), set_role_payload("vega", 7, "member"));
+/// ```
+pub fn set_role_payload(signer: &str, counter: u64, role: &str) -> Vec<u8> {
+    set_role_payload_for(Binding::V1, signer, counter, role)
+}
+
+/// [`set_role_payload`] in the form `binding` names (see [`Binding`]).
+pub fn set_role_payload_for(binding: Binding, signer: &str, counter: u64, role: &str) -> Vec<u8> {
+    header(binding, OpKind::SetRole, role, signer, counter, 0)
 }
 
 /// The bytes the key bound to `signer` signs to replace itself with

@@ -269,6 +269,7 @@ async fn a_reclaim_updates_the_agents_details_and_refuses_a_stale_counter() {
             model_version: Some(text.clone()),
             harness_name: Some(text.clone()),
             harness_version: Some(text),
+            role: None,
         }
     };
     async fn row(bus: &Bus) -> mentischat::bus::RosterEntry {

@@ -51,6 +51,8 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                 [--limit N] [--session ID] [--state-file PATH]
        mentischat client whois NAME [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
+       mentischat client role lead|member [--harness NAME] --agent NAME
+                                    [--addr HOST:PORT | --server URL]
        mentischat client room COMMAND ROOM [NAME] [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
 
@@ -71,6 +73,11 @@ run --harness gateway --http ADDR
       carrying a valid Cloudflare Access token for --access-team and
       --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD), at
       most --rate-limit requests a minute (default 300)
+role  announce the agent as a lead of the agents it works with (role lead:
+      the World draws it with a top hat and a megaphone) or stop (role
+      member); the request is signed with the agent's key. Only the agent
+      itself changes its role here; the dashboard's operator can change
+      anyone's from the dashboard
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`
@@ -189,6 +196,18 @@ pub enum Command {
         endpoint: Endpoint,
         /// The name looked up.
         target: String,
+    },
+    /// Change the agent's own role, signed with its key.
+    Role {
+        /// The agent acting (and whose role changes).
+        agent: String,
+        /// The harness whose folder holds the key, or none for the client
+        /// directory's own.
+        harness: Option<String>,
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// The role to take: `lead` or `member`.
+        role: crate::bus::AgentRole,
     },
     /// Run a room command.
     Room {
@@ -552,6 +571,12 @@ pub fn parse_with(
                 target: (*target).to_string(),
             })
         }
+        (["role", role], Some(agent)) => Ok(Command::Role {
+            agent,
+            harness,
+            endpoint,
+            role: role.parse().map_err(|_| err("role is lead or member"))?,
+        }),
         (["room", verb, room, rest @ ..], Some(agent)) if rest.len() <= 1 => {
             crate::names::RoomName::parse(room)
                 .map_err(|_| err("ROOM is not a valid room name"))?;
@@ -861,6 +886,18 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             let daemon = connect(&endpoint, &identity)?;
             let client = Client::open(identity, daemon)?;
             println!("{}", pretty(&client.whois(&target).await?));
+            Ok(())
+        }
+        Command::Role {
+            agent,
+            harness,
+            endpoint,
+            role,
+        } => {
+            let identity = Keys::new(&root, &agent, harness).existing()?;
+            let daemon = connect(&endpoint, &identity)?;
+            let mut client = Client::open(identity, daemon)?;
+            println!("{}", pretty(&client.set_role(role).await?));
             Ok(())
         }
         Command::Room {

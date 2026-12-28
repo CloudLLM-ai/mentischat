@@ -37,6 +37,7 @@ pub fn router(bus: Ctx) -> Router {
         .route("/agents/{agent}/key", put(put_key).get(get_key))
         .route("/agents/{agent}/key/rotate", post(rotate_key))
         .route("/agents/{agent}/whois", get(whois))
+        .route("/agents/{agent}/role", put(put_role))
         .route("/agents/{agent}/keypackages", put(put_key_packages))
         .route("/agents/{agent}/keypackages/take", post(take_key_package))
         .route("/messages", post(send_msg))
@@ -359,6 +360,19 @@ async fn rotate_key(
     let agent = path_agent(path)?;
     Ok(Json(
         crate::signed_api::rotate_key(&bus, &agent, &json_body(body)?).await?,
+    ))
+}
+
+/// `PUT /agents/{agent}/role` `{ "role", "counter"?, "signature"? }` — the
+/// agent's own role (`lead` or `member`), signed when its name is bound to a key.
+async fn put_role(
+    State(bus): State<Ctx>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Reply {
+    let agent = path_agent(path)?;
+    Ok(Json(
+        crate::signed_api::set_role(&bus, &agent, &json_body(body)?).await?,
     ))
 }
 

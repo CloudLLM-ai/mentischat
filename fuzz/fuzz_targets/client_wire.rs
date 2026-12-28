@@ -102,6 +102,18 @@ fuzz_target!(|data: &[u8]| {
         }) => {
             assert!(valid(&agent) && valid_harness(&harness) && valid(&target));
         }
+        Ok(Command::Role {
+            agent,
+            harness,
+            endpoint,
+            role,
+        }) => {
+            // `role` parses only with a valid agent and a role word, and the
+            // word printed back parses to the same role.
+            assert!(valid(&agent) && valid_harness(&harness));
+            assert!(loopback_if_local(&endpoint));
+            assert_eq!(role.to_string().parse(), Ok(role));
+        }
         Ok(Command::Room {
             agent,
             harness,

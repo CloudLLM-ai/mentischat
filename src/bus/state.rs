@@ -238,6 +238,7 @@ pub(super) struct AgentMeta {
     pub model_version: Option<String>,
     pub harness_name: Option<String>,
     pub harness_version: Option<String>,
+    pub role: super::AgentRole,
 }
 
 /// What changes about an agent while it is on the roster.
@@ -249,6 +250,8 @@ pub(super) struct AgentState {
     pub model_version: Option<String>,
     pub harness_name: Option<String>,
     pub harness_version: Option<String>,
+    /// Whether the agent is a lead (see [`super::AgentRole`]).
+    pub role: super::AgentRole,
     /// Start of this registration; `history` shows only mail created since.
     pub registered_ms: u64,
     pub last_seen_ms: u64,
@@ -358,6 +361,7 @@ impl Agent {
                 model_version: meta.model_version,
                 harness_name: meta.harness_name,
                 harness_version: meta.harness_version,
+                role: meta.role,
                 registered_ms,
                 last_seen_ms: now_ms,
                 last_read_ms: 0,

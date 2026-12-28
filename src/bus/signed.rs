@@ -959,6 +959,8 @@ pub struct Whois {
     pub harness_name: Option<String>,
     /// Harness version it registered with, if any.
     pub harness_version: Option<String>,
+    /// `lead` when the agent is a lead; `None` for a plain member.
+    pub role: Option<super::AgentRole>,
     /// What is attending to its mail right now.
     pub presence: super::Presence,
     /// True when this name is the daemon's operator (administrator of every
@@ -1210,6 +1212,7 @@ impl Bus {
             model_version: st.model_version.clone(),
             harness_name: st.harness_name.clone(),
             harness_version: st.harness_version.clone(),
+            role: st.role.listed(),
             presence: found.signal.presence(),
             operator: state.operator.get().is_some_and(|op| {
                 op.name == Key::fold(&found.name).as_str() && st.key == Some(op.key)

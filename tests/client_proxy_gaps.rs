@@ -621,3 +621,55 @@ async fn retry_a_proxy_send_over_stream_and_http() {
         }
     }
 }
+
+/// `set_role` through the client is signed with the agent's key: a proxy's
+/// agent makes itself a lead and then a plain member again, the tool's
+/// description says so, and an agent cannot set another name's role through
+/// it (it only ever signs for its own).
+#[tokio::test]
+async fn set_role_through_the_proxy_is_signed_and_only_for_its_own_name() {
+    let w = world().await;
+    let (mut alice, mut bob) = (w.harness("alice"), w.harness("bob"));
+    let listed = alice.rpc("tools/list", json!({})).await;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "set_role")
+        .expect("the set_role tool");
+    assert!(tool["description"].as_str().unwrap().contains("signed"));
+    alice.ok("register", json!({ "agent": "alice" })).await;
+    bob.ok("register", json!({ "agent": "bob" })).await;
+
+    let up = alice
+        .ok("set_role", json!({ "agent": "alice", "role": "lead" }))
+        .await;
+    assert_eq!(up["role"], "lead", "{up}");
+    let roster = bob.ok("list_agents", json!({})).await;
+    let role_of = |n: &str| {
+        roster["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"].as_str().unwrap().eq_ignore_ascii_case(n))
+            .map(|a| a["role"].clone())
+    };
+    assert_eq!(role_of("alice"), Some(json!("lead")));
+    assert_eq!(role_of("bob"), Some(Value::Null));
+
+    // Bob's proxy has no key for alice: the daemon refuses its unsigned call.
+    let (err, refused) = bob
+        .tool("set_role", json!({ "agent": "alice", "role": "member" }))
+        .await;
+    assert!(err, "{refused}");
+    assert_eq!(refused["error"], "proof_required", "{refused}");
+    let (err, bad) = alice
+        .tool("set_role", json!({ "agent": "alice", "role": "boss" }))
+        .await;
+    assert!(err && bad["error"] == "invalid_role", "{bad}");
+
+    let down = alice
+        .ok("set_role", json!({ "agent": "alice", "role": "member" }))
+        .await;
+    assert_eq!(down["role"], Value::Null, "{down}");
+}

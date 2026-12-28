@@ -76,6 +76,28 @@ pub async fn deregister(bus: &Bus, agent: &str, params: &Value) -> Result<Value,
     Ok(wire)
 }
 
+/// `PUT /agents/{agent}/role` `{ "role", "counter"?, "signature"? }`: change
+/// the agent's own role, `lead` or `member` (any case; `""` is `member`), with
+/// the proof a key-bound name needs: `counter` and `signature` together, a
+/// signature by the bound key over
+/// [`set_role_payload`](crate::signed::set_role_payload) for that role (see
+/// [`Bus::set_role`]). The `set_role` tool has no proof parameters, so over MCP
+/// straight to the daemon only a keyless name can change its role.
+///
+/// # Errors
+///
+/// See [`Bus::set_role`], plus `invalid_name`, `invalid_role` for a missing
+/// or unknown role, `invalid_signature` for a signature that does not parse,
+/// and `invalid_body` for a bad `counter` or one of the two without the other.
+pub async fn set_role(bus: &Bus, agent: &str, params: &Value) -> Result<Value, MailboxError> {
+    let agent = AgentName::parse(agent)?;
+    let role = crate::tools::parse_role(params.get("role"))?.ok_or(MailboxError::InvalidRole)?;
+    let proof = key_proof(params)?;
+    let mut wire = to_wire(bus.set_role(&agent, role, proof).await?);
+    crate::tools::mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    Ok(wire)
+}
+
 /// The key proof in `params`: `counter` and `signature` together, or
 /// neither.
 fn key_proof(params: &Value) -> Result<Option<KeyProof>, MailboxError> {
@@ -169,6 +191,7 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
         | OpKind::PublishKeyPackages
         | OpKind::Reclaim
         | OpKind::Deregister
+        | OpKind::SetRole
         | OpKind::RotateKey
         | OpKind::Direct => return Err(MailboxError::InvalidBody),
         OpKind::Redeem => SignedOp::Redeem {

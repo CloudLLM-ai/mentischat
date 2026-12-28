@@ -707,6 +707,13 @@ pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
                 ));
             }
         }
+        if tool["name"] == "set_role" {
+            if let Some(d) = tool["description"].as_str() {
+                tool["description"] = json!(format!(
+                    "{d} Through this client the change is signed with your key."
+                ));
+            }
+        }
         if tool["name"] == "deregister" {
             if let Some(d) = tool["description"].as_str() {
                 tool["description"] = json!(format!(
@@ -871,6 +878,12 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
             }
             return res;
         }
+        ("set_role", _, _) if is_own_name(&bound.client, args) => Some(
+            match crate::tools::parse_role(args.get("role")).map(|r| r.ok_or(())) {
+                Ok(Ok(role)) => bound.client.set_role(role).await,
+                _ => return tool_result(&json!({ "error": "invalid_role" }), true),
+            },
+        ),
         ("deregister", _, _) if is_own_name(&bound.client, args) => {
             bound.stream = None;
             Some(bound.client.deregister().await)

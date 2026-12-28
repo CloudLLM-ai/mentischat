@@ -620,6 +620,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/rooms/{room}/invites", post(api_create_invite))
         .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
+        .route("/agents/{agent}/role", post(api_agent_role))
         .route("/agents/{agent}/{action}", post(api_agent_action))
         .route("/direct", post(api_direct))
         .route("/mail", get(api_mail))
@@ -1834,6 +1835,57 @@ async fn api_agent_action(
     };
     match done {
         Ok(body) => Json(body).into_response(),
+        Err(e) => error(&e),
+    }
+}
+
+/// The body of `POST /dashboard/api/agents/{agent}/role`.
+#[derive(Deserialize)]
+struct RoleBody {
+    /// `lead` or `member` (any case).
+    role: String,
+}
+
+/// `POST /dashboard/api/agents/{agent}/role` `{ "role": "lead" | "member" }`:
+/// the operator marks an agent as a lead of the agents it works with (the World
+/// draws it with a top hat and a megaphone) or takes the mark away. The
+/// operator may do this to any agent; a room admin may not, and an agent
+/// changes its own role with the `set_role` tool or `mentischat client role`.
+/// The operator agent itself is refused (`forbidden`): it has its own look.
+/// Behind the session and same-origin checks like every other post, so the
+/// remote dashboard has it too. The event stream shows the change at once.
+///
+/// # Errors
+///
+/// `invalid_role`, `invalid_name`, `unregistered`, `403 forbidden` for the
+/// operator agent.
+async fn api_agent_role(
+    State(ctx): State<Ctx>,
+    Checked(Path(agent)): Checked<Path<String>>,
+    Checked(Json(body)): Checked<Json<RoleBody>>,
+) -> Response {
+    let name = match AgentName::parse(&agent) {
+        Ok(name) => name,
+        Err(e) => return error(&e),
+    };
+    let Ok(role) = body.role.parse::<crate::bus::AgentRole>() else {
+        return error(&MailboxError::InvalidRole);
+    };
+    if ctx
+        .operator()
+        .is_ok_and(|op| op.name().folded() == name.folded())
+    {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the operator agent has its own look: it cannot be made a lead",
+        );
+    }
+    match ctx.bus.operator_set_role(&name, role).await {
+        Ok(out) => {
+            tracing::info!(agent = %name, role = %role, "agent role set by the operator");
+            Json(json!({ "agent": out.agent, "action": "role", "role": out.role })).into_response()
+        }
         Err(e) => error(&e),
     }
 }

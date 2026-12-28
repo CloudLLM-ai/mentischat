@@ -75,6 +75,9 @@ pub enum MailboxError {
     /// `description` is not a string, is over
     /// [`crate::bus::MAX_DESCRIPTION_BYTES`], or holds control characters.
     InvalidDescription,
+    /// `role` is not `lead` or `member` (any case; the empty string is `member`),
+    /// or is not a string.
+    InvalidRole,
     /// The named agent is not on the roster. Carries the current roster so
     /// callers can self-correct.
     Unregistered {
@@ -301,6 +304,7 @@ impl MailboxError {
             Self::InvalidWait => "invalid_wait",
             Self::InvalidLease => "invalid_lease",
             Self::InvalidDescription => "invalid_description",
+            Self::InvalidRole => "invalid_role",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidLimit => "invalid_limit",
             Self::NameTaken { .. } => "name_taken",
@@ -353,6 +357,7 @@ impl MailboxError {
             | Self::InvalidWait
             | Self::InvalidLease
             | Self::InvalidDescription
+            | Self::InvalidRole
             | Self::InvalidCursor
             | Self::InvalidKey
             | Self::InvalidLimit => StatusCode::BAD_REQUEST,
@@ -402,6 +407,7 @@ impl MailboxError {
             | Self::InvalidWait
             | Self::InvalidLease
             | Self::InvalidDescription
+            | Self::InvalidRole
             | Self::InvalidCursor
             | Self::InvalidSignature
             | Self::SignatureOutdated

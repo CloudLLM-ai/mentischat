@@ -169,6 +169,8 @@ pub struct LiveAgent {
     pub watchers: usize,
     /// Whether the name looks shared (see [`Presence::shared`](super::Presence::shared)).
     pub shared: bool,
+    /// Whether it is a lead (see [`AgentRole`](super::AgentRole)).
+    pub lead: bool,
 }
 
 /// One room, as the live view shows it.
@@ -275,6 +277,7 @@ impl Bus {
                     active_ago_secs: presence.active_ago_secs,
                     watchers: presence.watchers,
                     shared: presence.shared(),
+                    lead: st.role == super::AgentRole::Lead,
                 }
             })
             .collect();

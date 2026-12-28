@@ -317,6 +317,7 @@ impl OpRec {
             | OpKind::PublishKeyPackages
             | OpKind::Reclaim
             | OpKind::Deregister
+            | OpKind::SetRole
             | OpKind::RotateKey
             | OpKind::DeleteRoom
             | OpKind::Direct => return None,

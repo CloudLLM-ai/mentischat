@@ -62,6 +62,7 @@ mod ownership;
 mod park;
 mod retry;
 pub(crate) use retry::Destination;
+mod role;
 mod rooms;
 mod sharded;
 mod signed;
@@ -85,11 +86,11 @@ pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use live::{LiveAgent, LiveGuard, LiveMessage, LiveRoom, LiveView, LIVE_TAP_CAPACITY};
 pub use model::OperatorSelf;
 pub use model::{
-    parse_duration, AgentOverview, DiscardOutcome, HistoryPage, InboxPage, KeyProof, Message,
-    Overview, Presence, Reach, RegisterOutcome, Registration, Retention, RosterEntry,
-    RosterListing, SendReceipt, Stats, SweepOutcome, WakeEvidence, MAX_BATCH, MAX_BODY_BYTES,
-    MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER,
-    MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
+    parse_duration, AgentOverview, AgentRole, DiscardOutcome, HistoryPage, InboxPage, KeyProof,
+    Message, Overview, ParseAgentRoleError, Presence, Reach, RegisterOutcome, Registration,
+    Retention, RosterEntry, RosterListing, SendReceipt, Stats, SweepOutcome, WakeEvidence,
+    MAX_BATCH, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT,
+    MAX_RETURN_BYTES, MAX_ROSTER, MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
 };
 pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
@@ -106,6 +107,7 @@ pub use operator::{
     AgentRemoval, Disconnected, OperatorAgent, OperatorGap, OperatorMember, OperatorRoom,
     OperatorRoomMessage, OperatorRoomRef, OperatorView, PRE_0_6_BACKUP,
 };
+pub use role::RoleOutcome;
 pub use signed::{
     Ban, KeyBinding, KeyPackageOffer, KeyPackageStock, Role, SignedMember, SignedOutcome,
     SignedRequest, SignedRoomInfo, Unseated, MAX_BANS, MAX_KEY_PACKAGES, MAX_KEY_PACKAGE_BYTES,
@@ -1270,7 +1272,9 @@ impl Bus {
             model_version,
             harness_name,
             harness_version,
+            role: opts.role.unwrap_or_default(),
         };
+        let role_given = opts.role;
         let state = self.open()?;
         let now = self.now_ms();
         let key = name.folded();
@@ -1284,7 +1288,7 @@ impl Bus {
                 };
                 let owned = ownership(self, name, bound, opts.proof, reclaim_payload_for)?;
                 if let Ownership::Proven(counter) = owned {
-                    let outcome = refresh_agent(&agent, counter, now, meta)?;
+                    let outcome = refresh_agent(&agent, counter, now, meta, role_given)?;
                     if let Some(ring) = &state.keyring {
                         persist(ring.raise_counter(&key, counter));
                     }
@@ -1370,6 +1374,7 @@ impl Bus {
             model_version: non_empty(meta.model_version),
             harness_name: non_empty(meta.harness_name),
             harness_version: non_empty(meta.harness_version),
+            role: meta.role,
         };
         let gen = state.next_gen.fetch_add(1, Ordering::Relaxed);
         // A name the key registry holds keeps the spelling it was bound with;
@@ -1596,6 +1601,7 @@ impl Bus {
                 model_version: row.model_version,
                 harness_name: row.harness_name,
                 harness_version: row.harness_version,
+                role: row.role.listed(),
                 last_seen: rfc3339_ms(row.last_seen_ms),
                 queued: row.queued,
                 presence: row.presence,
@@ -1638,6 +1644,7 @@ impl Bus {
                 model_version: row.model_version,
                 harness_name: row.harness_name,
                 harness_version: row.harness_version,
+                role: row.role.listed(),
                 seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                 queued: row.queued,
                 last_read_secs_ago: (row.last_read_ms != 0)
@@ -3096,6 +3103,7 @@ fn register_outcome(agent: &Agent, created: bool) -> RegisterOutcome {
         model_version: st.model_version.clone(),
         harness_name: st.harness_name.clone(),
         harness_version: st.harness_version.clone(),
+        role: st.role.listed(),
     }
 }
 
@@ -3113,6 +3121,7 @@ fn refresh_agent(
     counter: u64,
     now: u64,
     meta: AgentMeta,
+    role: Option<AgentRole>,
 ) -> Result<RegisterOutcome, MailErr> {
     {
         let mut st = agent.inner.lock();
@@ -3142,6 +3151,9 @@ fn refresh_agent(
         if let Some(v) = meta.harness_version {
             st.harness_version = Some(v).filter(|s| !s.is_empty());
         }
+        if let Some(role) = role {
+            st.role = role;
+        }
     }
     Ok(register_outcome(agent, false))
 }
@@ -3155,6 +3167,7 @@ struct RosterRow {
     model_version: Option<String>,
     harness_name: Option<String>,
     harness_version: Option<String>,
+    role: AgentRole,
     last_seen_ms: u64,
     /// Millis of the last confirmed read; 0 when none since startup.
     last_read_ms: u64,
@@ -3178,6 +3191,7 @@ fn roster_row(state: &State, agent: &Agent, now_ms: u64) -> RosterRow {
         model_version: st.model_version.clone(),
         harness_name: st.harness_name.clone(),
         harness_version: st.harness_version.clone(),
+        role: st.role,
         last_seen_ms: st.last_seen_ms,
         last_read_ms: st.last_read_ms,
         queued: (st.unread.len() + leased + state.room_unread(agent, &st.rooms)) as i64,

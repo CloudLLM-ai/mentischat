@@ -159,6 +159,10 @@ pub(super) struct AgentRec {
     pub(super) harness_name: Option<String>,
     #[serde(default)]
     pub(super) harness_version: Option<String>,
+    /// `"lead"` for a lead; absent for a plain member and in snapshots from
+    /// before roles. An unknown word is read as a plain member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) role: Option<String>,
     registered_ms: u64,
     last_seen_ms: u64,
     /// The Ed25519 key bound to the name, with its proof of possession; verified
@@ -312,6 +316,7 @@ pub(super) fn agent_rec(a: &Agent) -> AgentRec {
         model_version: st.model_version.clone(),
         harness_name: st.harness_name.clone(),
         harness_version: st.harness_version.clone(),
+        role: st.role.listed().map(|r| r.to_string()),
         registered_ms: st.registered_ms,
         last_seen_ms: st.last_seen_ms,
         key: st.key.zip(st.key_proof).map(|(k, p)| KeyRec {
@@ -748,6 +753,7 @@ fn restore_agents(state: &State, agents: Vec<AgentRec>) -> usize {
                 harness_version: harness_version
                     .and_then(Result::ok)
                     .filter(|s| !s.is_empty()),
+                role: rec.role.and_then(|r| r.parse().ok()).unwrap_or_default(),
             },
             rec.registered_ms,
             rec.last_seen_ms,

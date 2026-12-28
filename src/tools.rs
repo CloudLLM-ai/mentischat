@@ -18,7 +18,7 @@ use mcp::protocol::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::bus::{Bus, HistoryPage, InboxPage, Registration, SessionId};
+use crate::bus::{AgentRole, Bus, HistoryPage, InboxPage, Registration, SessionId};
 use crate::errors::MailboxError;
 use crate::names::{AgentName, Provider, RoomName};
 
@@ -77,6 +77,11 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                 ),
             )
             .with_parameter(
+                ToolParameter::new("role", ToolParameterType::String).with_description(
+                    "lead if you coordinate other agents in a room (the World draws you with a top hat and a megaphone and the dashboard marks you), member or omit for an ordinary agent. A role is yours, not a room's, and gives no powers. Omit to keep the current one, member clears it. Any other value fails invalid_role",
+                ),
+            )
+            .with_parameter(
                 ToolParameter::new("description", ToolParameterType::String).with_description(
                     "Short description of your role or purpose (max 256 bytes); shown to peers in list_agents. Omit to keep the current one, empty string clears it",
                 ),
@@ -95,6 +100,18 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                 "Leave the roster and discard this name's undelivered messages. Only call when the user says they are done. A name bound to a key cannot leave through this tool: it fails proof_required.",
             )
             .with_parameter(str_param("agent", "The roster name to release")),
+        ),
+        "set_role" => Some(
+            ToolMetadata::new(
+                "set_role",
+                "Change your own role on the roster without registering again. role: lead if you coordinate other agents in a room (the World draws a lead with a top hat and a megaphone and the dashboard marks it), member to stop being one. A role belongs to you, not to a room: you lead wherever you are shown. It gives no powers; room admins are made with /promote. Only you (or the dashboard's operator) can change your role; a room admin cannot. A name bound to a key fails proof_required straight to the daemon; through mentischat client the call is signed.",
+            )
+            .with_parameter(str_param("agent", "Your roster name"))
+            .with_parameter(
+                ToolParameter::new("role", ToolParameterType::String)
+                    .with_description("lead or member (any case; empty means member)")
+                    .required(),
+            ),
         ),
         "send_message" => Some(
             ToolMetadata::new(
@@ -241,9 +258,10 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
     }
 }
 
-const TOOL_NAMES: [&str; 11] = [
+const TOOL_NAMES: [&str; 12] = [
     "register",
     "deregister",
+    "set_role",
     "send_message",
     "check_inbox",
     "history",
@@ -266,6 +284,7 @@ impl ToolProtocol for MailboxProtocol {
         let outcome: Result<Value, MailboxError> = match tool_name {
             "register" => register_agent(bus, &parameters).await,
             "deregister" => deregister(bus, &parameters).await,
+            "set_role" => set_role(bus, &parameters).await,
             "send_message" => send_message(bus, &parameters).await,
             "check_inbox" => check_inbox(bus, &parameters).await.map(to_wire),
             "history" => history(bus, &parameters).await.map(to_wire),
@@ -346,6 +365,21 @@ impl ToolProtocol for MailboxProtocol {
 pub async fn deregister(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let mut wire = to_wire(bus.deregister(&agent).await?);
+    mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    Ok(wire)
+}
+
+/// The `set_role` tool: `agent` and `role` (`lead` or `member`) are required.
+/// A name bound to a key fails `proof_required` here; through the client the
+/// change is signed.
+///
+/// # Errors
+///
+/// `invalid_name`, `invalid_role`, `unregistered`, `proof_required`.
+pub async fn set_role(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
+    let agent = required_name(params, "agent")?;
+    let role = parse_role(params.get("role"))?.ok_or(MailboxError::InvalidRole)?;
+    let mut wire = to_wire(bus.set_role(&agent, role, None).await?);
     mark_unpersisted(bus, &mut wire, Some(&agent), None);
     Ok(wire)
 }
@@ -544,6 +578,7 @@ pub fn registration(params: &Value) -> Result<(AgentName, Registration), Mailbox
         model_version: parse_metadata(params.get("model_version"))?,
         harness_name: parse_metadata(params.get("harness_name"))?,
         harness_version: parse_metadata(params.get("harness_version"))?,
+        role: parse_role(params.get("role"))?,
         reclaim: parse_reclaim(params.get("reclaim"))?,
         proof: None,
     };
@@ -888,6 +923,21 @@ pub fn parse_description(v: Option<&Value>) -> Result<Option<String>, MailboxErr
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(MailboxError::InvalidDescription),
+    }
+}
+
+/// Contract role semantics: absent/null -> keep the stored one; a string is
+/// read as an [`AgentRole`] (`lead`, or `member`/`""` to stop being one, any
+/// case); anything else -> `invalid_role`.
+///
+/// # Errors
+///
+/// `invalid_role`.
+pub fn parse_role(v: Option<&Value>) -> Result<Option<AgentRole>, MailboxError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => s.parse().map(Some).map_err(|_| MailboxError::InvalidRole),
+        Some(_) => Err(MailboxError::InvalidRole),
     }
 }
 

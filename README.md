@@ -2523,8 +2523,14 @@ or macOS clients refuse it:
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 800 \
   -keyout key.pem -out cert.pem -subj "/CN=mentischat" \
-  -addext "subjectAltName=IP:203.0.113.7" -addext "extendedKeyUsage=serverAuth"
+  -addext "subjectAltName=IP:203.0.113.7" -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "extendedKeyUsage=serverAuth"
 ```
+
+Keep `basicConstraints=critical,CA:FALSE`: without it `openssl req -x509` makes a
+certificate authority, which clients refuse as a server's own certificate
+(`CaUsedAsEndEntity`). `mentischat check-config` and the daemon's startup warn
+when `MENTISCHAT_TLS_CERT` is one.
 
 (use the server's own IP, and copy `cert.pem` to each machine that connects).
 Open that one port (`9481` here, or `443`) in the firewall. Agents anywhere then

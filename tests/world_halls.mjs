@@ -61,21 +61,48 @@ test('each agent has a chair and a laptop in its colour', () => {
   assert.ok(lit, 'the laptop shows the colour');
 });
 
+// The points of one colour on the table before seat `i` of `seats`, as distances from the middle.
+function onTable(seats, i, hex) {
+  const { position, color } = hall('tower', {}, seats).fixed, table = hallSize(seats).table * TILE;
+  const a = seatAngle(i, seats), rgb = [hex >> 16, (hex >> 8) & 255, hex & 255], found = [];
+  for (let p = 0; p < position.length; p += 3) {
+    if (!rgb.every((v, k) => Math.abs(color[p + k] - v / 255) < 1e-6)) continue;
+    const along = position[p] * Math.cos(a) + position[p + 2] * Math.sin(a);
+    const aside = position[p + 2] * Math.cos(a) - position[p] * Math.sin(a);
+    if (along > 0 && along < table && position[p + 1] >= 13.2 && Math.abs(aside) < 5.1) found.push(along);
+  }
+  assert.ok(found.length, `seat ${i} has ${hex.toString(16)}`);
+  return found;
+}
+const mean = found => found.reduce((sum, v) => sum + v, 0) / found.length;
+const KEYS = 0x1a2148, LID = 0x2a3464;
+
 test('a laptop is open toward its agent: the screen stands on the far side of the keys', () => {
-  const seats = 5, { position, color } = hall('tower', {}, seats).fixed;
-  // How far from the middle, along seat `i`, the points of one colour near that seat are.
-  const reach = (i, hex) => {
-    const a = seatAngle(i, seats), rgb = [hex >> 16, (hex >> 8) & 255, hex & 255], found = [];
+  const seats = 5;
+  colors(seats).forEach((screen, i) => assert.ok(mean(onTable(seats, i, screen)) < mean(onTable(seats, i, KEYS)), `seat ${i}`));
+});
+
+test('the agent\'s colour is only on the side of the lid that faces the agent', () => {
+  const seats = 5;
+  colors(seats).forEach((screen, i) => {
+    const front = Math.max(...onTable(seats, i, LID));
+    assert.ok(Math.min(...onTable(seats, i, screen)) >= front - 1e-6, `seat ${i}`);
+  });
+});
+
+test('everything set out on the table stays on it', () => {
+  for (const seats of [1, 8, 60]) {
+    const { position } = hall('tower', {}, seats).fixed, table = hallSize(seats).table * TILE;
+    // Above the table's top and short of the chairs there is only what is set out on it.
+    let count = 0;
     for (let p = 0; p < position.length; p += 3) {
-      if (!rgb.every((v, k) => Math.abs(color[p + k] - v / 255) < 1e-6)) continue;
-      const along = position[p] * Math.cos(a) + position[p + 2] * Math.sin(a);
-      const aside = position[p + 2] * Math.cos(a) - position[p] * Math.sin(a);
-      if (along > 0 && Math.abs(aside) < 5.1) found.push(along);
+      const out = Math.hypot(position[p], position[p + 2]), y = position[p + 1];
+      if (y < 13.2 || y > 22 || out > table + 8) continue;
+      assert.ok(out <= table - 1, `${seats} seats: ${out} of ${table}`);
+      count++;
     }
-    assert.ok(found.length, `seat ${i} has ${hex.toString(16)}`);
-    return found.reduce((sum, v) => sum + v, 0) / found.length;
-  };
-  colors(seats).forEach((screen, i) => assert.ok(reach(i, screen) < reach(i, 0x2a3464), `seat ${i}`));
+    assert.ok(count > seats * 8);
+  }
 });
 
 test('a paused room boards its windows and a private one hangs a padlock', () => {

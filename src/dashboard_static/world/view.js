@@ -10,7 +10,7 @@ import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { planIsland, hallStep, seedOf, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
+import { planIsland, hallStep, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAngle } from './halls.js';
 import { robotFor } from './robots.js';

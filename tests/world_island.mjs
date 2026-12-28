@@ -6,8 +6,7 @@ import { test } from 'node:test';
 
 import { buildIsland, islandSteps, mark, plantModels, carAt, carModel, CAR_COLORS, PLANT_KINDS } from '../src/dashboard_static/world/island.js';
 import { Geo, TILE } from '../src/dashboard_static/world/geo.js';
-import { planIsland, coastAt, along, FIGURE, SAPLING, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
-import { buildingFor } from '../src/dashboard_static/world/buildings.js';
+import { planIsland, coastAt, along, FOOTER, SQUARE } from '../src/dashboard_static/world/layout.js';
 
 /** The plan of `n` rooms, as the view hands it to the island; every tenth room is private. */
 function plan(n) {
@@ -191,9 +190,3 @@ test('a car keeps its lane, goes round the fountain and heads the way it goes', 
     }
   }
 });
-
-/** Half a figure's width and half a lamp's cap, in art units. */
-const HALF = (FIGURE / 2) * TILE, LAMP = 2.6;
-/** Whether a figure at `(x, z)` (art units) reaches into the rectangle. */
-const into = ([x0, z0, x1, z1], x, z) => x > x0 - HALF + 0.01 && x < x1 + HALF - 0.01 && z > z0 - HALF + 0.01 && z < z1 + HALF - 0.01;
-const lampBox = ([x, z]) => [x - LAMP, z - LAMP, x + LAMP, z + LAMP];

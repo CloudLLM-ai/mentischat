@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { buildingFor, typeFor, sizeFor, SIZES, entersDoor, solidHalf, TYPES } from '../src/dashboard_static/world/buildings.js';
 import { FOOTER } from '../src/dashboard_static/world/layout.js';
-import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
+import { KIND } from '../src/dashboard_static/world/geo.js';
 
 const room = (name, more = {}) => ({ name, agents: 4, private: false, secure: false, paused: false, ...more });
 /** The types a room gets whose name suggests none, each with a name that draws it. */

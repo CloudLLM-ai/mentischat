@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 import { avatarFor, avatarCell, AVATAR_OPERATOR } from '../src/dashboard_static/world/avatar.js';
-import { hallStep, coastAt, PLAZA, MIN_ISLAND, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
+import { hallStep, coastAt, MIN_ISLAND, planIsland, stageOf, FOOTER, KERB, SQUARE } from '../src/dashboard_static/world/layout.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 
 const vectors = JSON.parse(readFileSync(new URL('./fixtures/avatar_vectors.json', import.meta.url), 'utf8'));

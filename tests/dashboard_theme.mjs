@@ -253,7 +253,7 @@ test('the chart keeps the shorter bar in front and draws nothing for zero', () =
   assert.ok(first.indexOf('<rect x=') < first.indexOf('<rect class="got"'));
   assert.equal(second.split('<rect').length - 1, 1);
   assert.match(svg, /from 1 Jan \d\d:\d\d to 4 Jan|from 31 Dec \d\d:\d\d to 3 Jan/);
-  assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<div class="save-desc">1 kick, 2 bans</div>');
+  assert.equal(context.roomChanges({ invites: 0, kicks: 1, bans: 2 }), '<br><small class="muted">1 kick, 2 bans</small>');
   assert.equal(context.roomChanges({ invites: 0, kicks: 0, bans: 0 }), '');
 });
 
@@ -395,4 +395,38 @@ test('a page drawn again keeps a log where its reader left it, and only that roo
   logs['mail-log'].scrollTop = 40;
   context.renderMail();
   assert.equal(logs['mail-log'].scrollTop, 40);
+});
+
+test('table columns are on the left; only buttons and a phone card\'s values are on the right', () => {
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  const right = [...css.matchAll(/([^{}\n][^{}]*)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => /text-align:\s*(right|end)/.test(body))
+    .map(([, selector]) => selector.trim());
+  assert.deepEqual(right, [
+    '.plot .y', // a chart's axis, not a table
+    '.actions',
+    '.rooms-table td[data-label]',
+    '.agents-table td[data-label]',
+  ]);
+  assert.doesNotMatch(html, /text-align:\s*(right|end)|align="right"/);
+});
+
+test('a room\'s name in Stats does not break inside the word', () => {
+  const { app, context, state } = page();
+  state.stats.data = {
+    totals: {}, persistent: false,
+    topRooms: [{room: 'app-team', private: true, msgsSent: 1, msgsDelivered: 1, bytesSent: 1, joins: 1}],
+  };
+  context.renderStats();
+  assert.match(app.innerHTML, /<span class="who"><a class="save-file private" href="#rooms\/app-team">#app-team<\/a><span class="badge badge-purple">Private<\/span><\/span>/);
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  assert.match(css, /\.who \{[^}]*white-space: nowrap/);
+});
+
+test('a card row has one value beside its label, so a number stays with its detail', () => {
+  assert.match(html, /data-label="Unread"[^>]*><span>\$\{unreadCount\(a\)\}<\/span><\/td>/);
+  const { app, context, state } = page();
+  state.overview.rooms = [{room: 'app-team', public: true, signed: true, members: [{agent: 'Vega', role: 'admin'}], invited: ['Orion'], banned: [], messages: 0}];
+  context.renderRooms();
+  assert.match(app.innerHTML, /data-label="Members" class="n"><span>1 <span class="muted">\+1 invited<\/span><\/span><\/td>/);
 });

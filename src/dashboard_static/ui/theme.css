@@ -321,7 +321,7 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .more[open] summary::after { transform: rotate(-135deg) translate(-2px, -2px); }
 .more .kv { padding-top: 6px; }
 .has, .has dd { color: var(--amber); font-weight: 700; }
-.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.n { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* Status: a word and a shape, never a colour alone. */
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 0.95rem; white-space: nowrap; color: var(--text); }

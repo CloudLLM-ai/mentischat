@@ -55,7 +55,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{
+    ConnectInfo, FromRequest, FromRequestParts, OptionalFromRequest, Path, Query, Request, State,
+};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -531,7 +534,7 @@ struct PromptBody {
 async fn api_prompt(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
-    Json(body): Json<PromptBody>,
+    Checked(Json(body)): Checked<Json<PromptBody>>,
 ) -> Response {
     let Some(url) = ctx.agent_server(&headers) else {
         return invalid_host();
@@ -813,7 +816,7 @@ async fn checked<T: Send + 'static>(
 async fn login(
     State(ctx): State<Ctx>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Form(form): Form<LoginForm>,
+    Checked(Form(form)): Checked<Form<LoginForm>>,
 ) -> Response {
     if ctx.auth.pin.read().source() == PinSource::Unset {
         return Redirect::to("/dashboard/setup").into_response();
@@ -876,7 +879,7 @@ pub fn choose_setup_secret(
 async fn setup(
     State(ctx): State<Ctx>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Form(form): Form<SetupForm>,
+    Checked(Form(form)): Checked<Form<SetupForm>>,
 ) -> Response {
     if ctx.auth.pin.read().source() != PinSource::Unset {
         return Redirect::to("/dashboard/login").into_response();
@@ -945,6 +948,68 @@ async fn logout(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 
 fn error(e: &MailboxError) -> Response {
     (e.http_status(), Json(e.to_json())).into_response()
+}
+
+/// An extractor (`Form`, `Json`, `Query` or `Path`) whose rejection is the
+/// dashboard's own JSON error instead of axum's plain-text one.
+///
+/// Axum answers a request its extractors cannot read with a plain-text 415,
+/// 422, 413 or 400. The dashboard's contract is JSON everywhere, so a wrong
+/// or missing content type, an unparsable body, a missing field, an
+/// oversized body or an invalid typed query or path value is answered
+/// the JSON `invalid_body` error (status 400) through [`error`]. Wrap the inner
+/// extractor as `Checked(Json(body)): Checked<Json<Body>>`. For a body that
+/// may be absent use `Option<Checked<Json<Value>>>`: no body is `None`, as
+/// with plain `Option<Json<_>>`, and a body that is there but unreadable is
+/// refused.
+///
+/// The extractor runs after the origin and session checks, which are
+/// middleware, so those refusals (403, 401) are unchanged.
+struct Checked<T>(T);
+
+impl<S, T> FromRequest<S> for Checked<T>
+where
+    S: Send + Sync,
+    T: FromRequest<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        T::from_request(req, state)
+            .await
+            .map(Self)
+            .map_err(|_| error(&MailboxError::InvalidBody))
+    }
+}
+
+impl<S, T> FromRequestParts<S> for Checked<T>
+where
+    S: Send + Sync,
+    T: FromRequestParts<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        T::from_request_parts(parts, state)
+            .await
+            .map(Self)
+            .map_err(|_| error(&MailboxError::InvalidBody))
+    }
+}
+
+impl<S, T> OptionalFromRequest<S> for Checked<T>
+where
+    S: Send + Sync,
+    T: OptionalFromRequest<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
+        T::from_request(req, state)
+            .await
+            .map(|inner| inner.map(Self))
+            .map_err(|_| error(&MailboxError::InvalidBody))
+    }
 }
 
 /// Every `error` code the dashboard's own routes answer with, beside the
@@ -1143,7 +1208,10 @@ async fn loopback_only(
 /// `GET /dashboard/api/stats?window=1h|24h|7d|all`: durable SQLite telemetry
 /// totals, latency histogram, minute timeline, top rooms, top agents and
 /// recent lifecycle audit events.
-async fn api_stats(State(ctx): State<Ctx>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn api_stats(
+    State(ctx): State<Ctx>,
+    Checked(Query(q)): Checked<Query<HashMap<String, String>>>,
+) -> Response {
     let window = crate::bus::StatsWindow::parse(q.get("window").map(String::as_str));
     Json(ctx.bus.stats_report(window)).into_response()
 }
@@ -1175,7 +1243,10 @@ struct EnvUpdateBody {
 
 /// `POST /dashboard/api/env {"key", "value"?}`: validate and apply a live
 /// variable immediately, or stage a restart-required variable.
-async fn api_env_update(State(ctx): State<Ctx>, Json(body): Json<EnvUpdateBody>) -> Response {
+async fn api_env_update(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<EnvUpdateBody>>,
+) -> Response {
     // The PIN changes through `/pin`, which asks for the current one; setting
     // it here would skip that check at the next restart.
     if body.key.eq_ignore_ascii_case("MENTISCHAT_DASHBOARD_PIN") {
@@ -1233,7 +1304,10 @@ struct ActivityQuery {
 
 /// `GET /dashboard/api/activity?after=SEQ`: what was sent and read since
 /// `after`, oldest first, with previews only while they are on.
-async fn api_activity(State(ctx): State<Ctx>, Query(q): Query<ActivityQuery>) -> Response {
+async fn api_activity(
+    State(ctx): State<Ctx>,
+    Checked(Query(q)): Checked<Query<ActivityQuery>>,
+) -> Response {
     let (mut events, latest) = ctx.bus.activity(q.after.unwrap_or(0), MAX_ACTIVITY_PAGE);
     if !ctx.previews_on() {
         for event in &mut events {
@@ -1252,7 +1326,10 @@ struct GatewayBody {
 /// `POST /dashboard/api/gateway {"wanted": bool}`: close the HTTP gateway's
 /// port or open it again, until the daemon next starts. `409` when no gateway
 /// is configured.
-async fn api_gateway(State(ctx): State<Ctx>, Json(body): Json<GatewayBody>) -> Response {
+async fn api_gateway(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<GatewayBody>>,
+) -> Response {
     let link = ctx.config.gateway();
     match link.set_wanted(body.wanted) {
         Ok(()) => Json(json!({
@@ -1278,7 +1355,10 @@ struct PreviewsBody {
 
 /// `POST /dashboard/api/previews {"on": bool}`: show or hide message text in
 /// the activity feed.
-async fn api_previews(State(ctx): State<Ctx>, Json(body): Json<PreviewsBody>) -> Response {
+async fn api_previews(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<PreviewsBody>>,
+) -> Response {
     ctx.previews.store(body.on, Ordering::Relaxed);
     Json(json!({ "previews": ctx.previews_on() })).into_response()
 }
@@ -1309,7 +1389,7 @@ struct PinBody {
 async fn api_pin(
     State(ctx): State<Ctx>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(body): Json<PinBody>,
+    Checked(Json(body)): Checked<Json<PinBody>>,
 ) -> Response {
     if ctx.auth.pin.read().source() == PinSource::Env {
         return refuse(
@@ -1386,7 +1466,10 @@ struct CreateBody {
 
 /// `POST /dashboard/api/rooms {"room", "description"?, "public"?}`: create a
 /// signed room with the operator as its admin.
-async fn api_create_room(State(ctx): State<Ctx>, Json(body): Json<CreateBody>) -> Response {
+async fn api_create_room(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<CreateBody>>,
+) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
         Err(r) => return *r,
@@ -1452,9 +1535,9 @@ pub(crate) fn invite_ttl(seconds: Option<u64>) -> Result<Option<Duration>, Mailb
 /// stored; revoke it with the `revoke_invite` action and its `id`.
 async fn api_create_invite(
     State(ctx): State<Ctx>,
-    Path(room): Path<String>,
+    Checked(Path(room)): Checked<Path<String>>,
     headers: HeaderMap,
-    Json(body): Json<InviteBody>,
+    Checked(Json(body)): Checked<Json<InviteBody>>,
 ) -> Response {
     let Some(server) = ctx.agent_server(&headers) else {
         return invalid_host();
@@ -1533,14 +1616,14 @@ async fn api_create_invite(
 /// group) are taken: the rest belong to the members' clients.
 async fn api_room_action(
     State(ctx): State<Ctx>,
-    Path((room, action)): Path<(String, String)>,
-    body: Option<Json<Value>>,
+    Checked(Path((room, action))): Checked<Path<(String, String)>>,
+    body: Option<Checked<Json<Value>>>,
 ) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
         Err(r) => return *r,
     };
-    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let body = body.map(|Checked(Json(v))| v).unwrap_or(Value::Null);
     let room = match RoomName::parse(&room) {
         Ok(room) => room,
         Err(e) => return error(&e),
@@ -1713,7 +1796,7 @@ impl AgentAction {
 ///   changed, and the same request can be repeated.
 async fn api_agent_action(
     State(ctx): State<Ctx>,
-    Path((agent, action)): Path<(String, String)>,
+    Checked(Path((agent, action))): Checked<Path<(String, String)>>,
 ) -> Response {
     let Some(action) = AgentAction::parse(&action) else {
         return error(&MailboxError::NotFound);
@@ -1876,8 +1959,8 @@ struct BeforeQuery {
 /// the operator, a member, sees them; `not_a_member` otherwise.
 async fn api_room_messages(
     State(ctx): State<Ctx>,
-    Path(room): Path<String>,
-    Query(q): Query<BeforeQuery>,
+    Checked(Path(room)): Checked<Path<String>>,
+    Checked(Query(q)): Checked<Query<BeforeQuery>>,
 ) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
@@ -1913,8 +1996,8 @@ struct ReadBody {
 /// room up to message `upTo`, so that much of it is read for the operator.
 async fn api_room_read(
     State(ctx): State<Ctx>,
-    Path(room): Path<String>,
-    Json(body): Json<ReadBody>,
+    Checked(Path(room)): Checked<Path<String>>,
+    Checked(Json(body)): Checked<Json<ReadBody>>,
 ) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
@@ -1954,8 +2037,8 @@ struct MessageQuery {
 /// `404 message_gone` when nothing holds it any more.
 async fn api_message(
     State(ctx): State<Ctx>,
-    Path(id): Path<u64>,
-    Query(q): Query<MessageQuery>,
+    Checked(Path(id)): Checked<Path<u64>>,
+    Checked(Query(q)): Checked<Query<MessageQuery>>,
 ) -> Response {
     let found = match ctx.bus.activity_message(id) {
         Some(m) => Some(shown_checked(&ctx.bus, &m).await),
@@ -2037,7 +2120,10 @@ struct DirectBody {
 
 /// `POST /dashboard/api/direct {"to", "text"}`: a signed direct message from
 /// the operator.
-async fn api_direct(State(ctx): State<Ctx>, Json(body): Json<DirectBody>) -> Response {
+async fn api_direct(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<DirectBody>>,
+) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
         Err(r) => return *r,
@@ -2055,7 +2141,10 @@ async fn api_direct(State(ctx): State<Ctx>, Json(body): Json<DirectBody>) -> Res
 /// `GET /dashboard/api/mail?before=`: the operator's direct mail, both ways,
 /// newest page first; what was waiting is marked read. A message counts as
 /// verified when its envelope's key is the one bound to its sender.
-async fn api_mail(State(ctx): State<Ctx>, Query(q): Query<BeforeQuery>) -> Response {
+async fn api_mail(
+    State(ctx): State<Ctx>,
+    Checked(Query(q)): Checked<Query<BeforeQuery>>,
+) -> Response {
     let op = match ctx.operator() {
         Ok(op) => op,
         Err(r) => return *r,

@@ -687,7 +687,7 @@ class WorldView {
     this.scene.buildGround(Math.max(0, Math.min(BUILD_MS, left() - STROLL_MS)));
     if (this.scene.solid !== this.solid || this.scene.roadCars !== this.cars) this.placeAgents();
     if (!this.reduced) this.clock += dt;
-    this.strollers.work(Math.max(0, Math.min(STROLL_MS, left())), this.clock, this.op);
+    this.strollers.work(Math.max(0, Math.min(STROLL_MS, left())), this.clock, this.op, !this.reduced);
     let moved = false;
     for (const walker of this.strollers.list) {
       if (this.reduced) walker.walking = false;

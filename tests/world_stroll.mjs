@@ -230,6 +230,61 @@ test('placing is not held up by the graph, which is built a step a call, and not
   strollers.cells.count.set(before);
 });
 
+test('one placed in a pocket is not moved while it is asleep or motion is off, and is moved to open ground once both are on', () => {
+  const it = island(15), strollers = new Strollers();
+  const list = strollers.place(names(6), it.around, it.solid, it.cars);
+  // Built for the island once, to find a pocket: a point of the graph off the largest area.
+  const probe = new Strollers();
+  probe.place(['probe'], it.around, it.solid, it.cars);
+  probe.work(Infinity);
+  const { paths } = probe;
+  const pocket = paths.areas.flatMap((area, i) => (i === paths.largest ? [] : area)).find(node => node < paths.n * paths.n && probe.free(paths.x(node), paths.z(node)));
+  assert.ok(pocket !== undefined, 'no pocket on the island');
+  // The first of them stands in it, just placed, before the graph is there.
+  const w = list[0], at = [paths.x(pocket), paths.z(pocket)];
+  [w.x, w.z, w.tx, w.tz] = [...at, ...at];
+  const still = () => assert.deepEqual([w.x, w.z], at);
+  // Motion off: the graph comes and everyone is served, and it stays.
+  for (let i = 0; i < 5; i++) strollers.work(Infinity, 0, OPERATOR_START, false);
+  assert.ok(strollers.paths);
+  still();
+  // Motion on but it is asleep: it stays, through the frames.
+  w.awake = false;
+  walk(strollers, 5);
+  still();
+  // Awake, with motion on: moved, before it ever walks, to where the island can be walked from.
+  w.awake = true;
+  let first = null;
+  walk(strollers, 30, o => { if (o === w && !first && (w.x !== at[0] || w.z !== at[1])) first = [w.x, w.z, w.walking]; });
+  assert.ok(first, 'it never left the pocket');
+  assert.equal(strollers.paths.areaAt(first[0], first[1]), strollers.paths.largest);
+  assert.ok(strollers.free(first[0], first[1]));
+});
+
+test('one placed later never stands on another: who stands where is counted again since they walked and the island changed', () => {
+  const it = island(15), strollers = new Strollers(), list = strollers.place(names(40), it.around, it.solid, it.cars);
+  const clear = (w, why) => {
+    for (const o of strollers.list) {
+      if (o !== w && !o.walking) assert.ok(Math.hypot(w.x - o.x, w.z - o.z) >= FIGURE - 1e-6, `${why}: ${where(w)} on ${where(o)}`);
+    }
+  };
+  walk(strollers, 60);
+  // Put again by one standing still, after all have walked.
+  const [w, ...others] = list;
+  for (const o of others.filter(o => !o.walking).slice(0, 10)) {
+    strollers.move(w, o.x, o.z, true);
+    clear(w, 'after a walk');
+  }
+  // The island changes, taking nobody's ground (a bush far out at sea), so nobody is placed then;
+  // later one is put by another again.
+  const solid = [...it.solid, [1e4, 1e4, 1]];
+  strollers.place(names(40), it.around, solid, it.cars);
+  for (const o of others.filter(o => !o.walking).slice(0, 10)) {
+    strollers.move(w, o.x, o.z, true);
+    clear(w, 'after the island changed');
+  }
+});
+
 test('the walkers waiting for a way are served in turn: the last gets one in bounded frames while the others keep finding none', () => {
   const it = island(15);
   /** Those of the first 49 never find a way. */

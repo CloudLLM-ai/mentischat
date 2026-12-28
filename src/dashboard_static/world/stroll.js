@@ -7,11 +7,13 @@
 //
 // No frame does unbounded work here. A newcomer is put at once on a free cell of a coarse grid
 // whose cells count who stands on them, so placing one costs about the same however many are
-// out, and with every cell taken it shares the open ground nearest. The graph walked on is
+// out, and with every cell taken it shares the open ground nearest. Who stands where is counted
+// again, when anyone has walked since, before anyone is put anywhere. The graph walked on is
 // built a few milliseconds a frame; until it is there nobody sets off, and one that then turns
 // out to stand where the island cannot be walked from is moved, once, before it ever walks.
 // Those who want a way are served in turn from a queue for as long as the frame allows, a
-// walker that found none going to the back.
+// walker that found none going to the back. Nobody is moved for a better place while it is
+// asleep or motion is off: only when its ground is taken.
 import { TILE } from './geo.js';
 import { carAt } from './island.js';
 import { FIGURE, OPERATOR_START, ROUND_BASIN, seedOf, scatter, walkable } from './layout.js';
@@ -216,7 +218,10 @@ export class Strollers {
     this.head = 0;
     /** Where those round the fountain stand, and where each is making for. */
     this.round = [];
+    this.onRing = 0;
     this.goals = new Goals();
+    /** Whether anyone may have moved since `cells` and `round` last counted who stands where. */
+    this.stale = true;
   }
 
   /**
@@ -236,6 +241,7 @@ export class Strollers {
       [this.ground, this.solid] = [ground, solid];
       this.free = walkable(around, solid);
       this.cells = new Cells(this.free, around.radius ?? 0);
+      this.stale = true;
       // The graph of the new island is built in `work`, over the next frames.
       [this.paths, this.making, this.shape] = [null, null, [around.radius ?? 0, around.stage ?? 0]];
       const built = (around.plots ?? []).reduce((far, p) => Math.max(far, Math.abs(p.x) + MARGIN, Math.abs(p.z) + MARGIN), 0);
@@ -254,32 +260,28 @@ export class Strollers {
     this.list = keys.map(key => kept.get(key));
     // With nobody to place, that is all.
     if (!moved.size && kept.size === keys.length) return this.list;
-    const { cells } = this;
-    cells.count.fill(0);
-    this.round = [];
-    let onRing = 0;
-    for (const w of kept.values()) {
-      if (moved.has(w)) continue;
-      this.take(w);
-      onRing += this.atRing(w.x, w.z);
-    }
-    const batch = { full: [false, false, false, false], from: [0, 0], turn: 0 };
+    for (const w of moved) w.lost = true;
+    // Those moving are counted again without where they stood.
+    if (moved.size) this.stale = true;
+    this.occupied();
+    const batch = Strollers.batch();
     for (const key of keys) {
       let w = kept.get(key);
       if (w && !moved.has(w)) continue;
       if (w) {
         // Its ground is gone: the nearest free place, looked at again once the graph is there.
         this.settle(w, w.x, w.z, batch);
-        [w.cross, w.path, w.fresh] = [false, null, true];
+        [w.cross, w.path, w.fresh, w.lost] = [false, null, true, false];
       } else {
         w = {
           key, x: 0, z: 0, tx: 0, tz: 0, ox: 0, oz: 0, cross: false, path: null, at: 0, gx: 0, gz: 0, home: [0, 0],
           wait: 0, waited: 0, walked: 0, stretch: STRETCH[0], rolls: 0, heading: 0, walking: false, queued: false, fresh: true,
+          lost: false,
         };
         const own = [this.roll(w), this.roll(w)], wantsRing = this.roll(w) < 0.25;
         w.home = [(own[0] * 2 - 1) * this.reach, (own[1] * 2 - 1) * this.reach];
         // A third of them at most are round the fountain, or the one of a very few.
-        const ring = wantsRing && onRing < Math.max(1, Math.floor(keys.length / 3));
+        const ring = wantsRing && this.onRing < Math.max(1, Math.floor(keys.length / 3));
         this.settle(w, ...w.home, batch, { ring, angle: own[0], spread: true });
         w.heading = Math.atan2(w.x, w.z);
         w.wait = REST[1] * this.roll(w);
@@ -289,15 +291,30 @@ export class Strollers {
       // when the graph is.
       if (this.paths) this.enqueue(w);
       this.take(w);
-      onRing += this.atRing(w.x, w.z);
     }
     this.list = keys.map(key => kept.get(key));
     return this.list;
   }
 
+  /** What one placing has found full, and how far its searches over the whole island have gone. */
+  static batch() {
+    return { full: [false, false, false, false], from: [0, 0], turn: 0 };
+  }
+
+  /** Make `cells`, `round` and `onRing` count who stands where now, unless nobody has moved since
+   * they last did; those whose ground is gone are not counted. */
+  occupied() {
+    if (!this.stale) return;
+    this.stale = false;
+    this.cells.count.fill(0);
+    [this.round, this.onRing] = [[], 0];
+    for (const w of this.byKey.values()) if (!w.lost) this.take(w);
+  }
+
   /** Count `w`, where it is and where it is going, as standing there. */
   take(w) {
     const going = w.tx !== w.x || w.tz !== w.z, near = ROUND_BASIN + FIGURE;
+    this.onRing += this.atRing(w.x, w.z);
     this.cells.add(w.x, w.z);
     if (going) this.cells.add(w.tx, w.tz);
     if (Math.hypot(w.x, w.z) < near) this.round.push([w.x, w.z]);
@@ -437,10 +454,11 @@ export class Strollers {
 
   /**
    * Spend about `ms` milliseconds: on the graph of a changed island while it is not ready, and
-   * then on ways for those waiting, in turn, at least one a call. `now` is the island's clock,
-   * in seconds, and `op` where the Operator stands, which nobody makes for.
+   * then on ways for those waiting, in turn, at least one a call; with motion off (`moving`
+   * false) nobody is moved or given a way. `now` is the island's clock, in seconds, and `op`
+   * where the Operator stands, which nobody makes for.
    */
-  work(ms, now = 0, op = null) {
+  work(ms, now = 0, op = null, moving = true) {
     const until = performance.now() + ms;
     if (!this.paths) {
       // Nobody out, no graph.
@@ -456,7 +474,7 @@ export class Strollers {
     for (let served = 0; this.head < this.queue.length && (!served || performance.now() < until); served++) {
       const w = this.queue[this.head++];
       w.queued = false;
-      if (this.byKey.get(w.key) === w) this.serve(w, op, now);
+      if (this.byKey.get(w.key) === w) this.serve(w, op, now, moving);
     }
     if (this.head > 64 && this.head * 2 > this.queue.length) [this.queue, this.head] = [this.queue.slice(this.head), 0];
   }
@@ -470,13 +488,15 @@ export class Strollers {
 
   /** `w`'s turn in the queue: one just placed is moved if it stands where the island cannot be
    * walked from and there is a better place; one ready to go is given a way, or waits and goes to
-   * the back. */
-  serve(w, op, now) {
+   * the back. One asleep, or any with motion off (`moving` false), is not moved, nor given a way:
+   * it comes back to the queue when it next wants to go somewhere. */
+  serve(w, op, now, moving = true) {
+    if (w.awake === false || !moving) return;
     if (w.fresh) {
       w.fresh = false;
       if (this.paths.areaOf(this.start(w)) !== this.paths.largest) this.move(w, ...w.home, true);
     }
-    if (w.awake === false || w.wait > 0 || w.walking || (w.path && w.at < w.path.length - 1)) return;
+    if (w.wait > 0 || w.walking || (w.path && w.at < w.path.length - 1)) return;
     if (!this.setOut(w, op)) {
       w.wait = STUCK;
       return;
@@ -489,11 +509,13 @@ export class Strollers {
     return this.paths.near(w.x, w.z, (...line) => clearLine(this.free, ...line));
   }
 
-  /** Put `w`, standing, on a free place near `(u, v)`; with `better` only on open ground from
-   * which the island can be walked, and not at all if there is none. */
+  /** Put `w`, standing, on a free place near `(u, v)`, counting who stands where first if anyone
+   * has moved; with `better` only on open ground from which the island can be walked (where it
+   * is known), and not at all if there is none. */
   move(w, u, v, better = false) {
+    this.occupied();
     this.cells.add(w.x, w.z, -1);
-    if (this.settle(w, u, v, { full: [false, false, false, false], from: [0, 0], turn: 0 }, { spread: better, better })) [w.cross, w.path] = [false, null];
+    if (this.settle(w, u, v, Strollers.batch(), { spread: better, better })) [w.cross, w.path] = [false, null];
     this.cells.add(w.x, w.z);
   }
 
@@ -519,6 +541,8 @@ export class Strollers {
       w.walking = false;
       return;
     }
+    // Who stands where is to be counted again before anyone is placed.
+    this.stale = true;
     const to = Math.hypot(w.tx - w.x, w.tz - w.z);
     w.walking = to > 0;
     if (!w.walking) {

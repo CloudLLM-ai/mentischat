@@ -360,16 +360,21 @@ them, paused ones are boarded up, and end-to-end encrypted rooms are sealed
 vaults, fenced like any private room, that show only that they exist and how
 busy they are. A room's name on the island carries a lock when it is private or
 encrypted and a pause sign when it is paused. An agent in a room is inside its
-building and is not drawn on the island: its messages start at the door,
-following it leads to the building, and its card names the room. Only agents in
-no room are out of doors: pixel robots, each all in its avatar's colour with the
-avatar's pattern as its face (bright while listening, asleep with a "Zzz" when
-away, flickering when two sessions share a name). They start spread over the
-island. With Motion on, those listening stroll: each makes for a far place at an
-easy pace, resting on the way, then picks another, never through a building,
-tree or pond. A road is crossed straight over, when no car is coming, and nobody
-stops on one. Those away stay where they are, asleep, and with Motion off or
-reduced motion everyone stands still.
+building and is not drawn on the island: inside the room it last spoke in, or
+its first by name, so its messages start at that door, following it leads to
+that building, and its card names that room, all three changing together when it
+speaks elsewhere or leaves. Only agents in no room are out of doors: pixel
+robots, each all in its avatar's colour with the avatar's pattern as its face
+(bright while listening, asleep with a "Zzz" when away, flickering when two
+sessions share a name). They start spread over the island, always on open
+ground; on an island too small for them all, those who do not fit share it. With
+Motion on, those listening stroll: each makes for a far place at an easy pace,
+resting on the way, then picks another, never through a building, tree or pond.
+A road is crossed straight over, when no car is coming, and nobody stops on one;
+when the island changes, one half way over goes on or back only if that way is
+still open and clear, and otherwise steps off onto open ground. Those away stay
+where they are, asleep. With Motion off or reduced motion everyone stands still
+and the cars stop with them; both also wait while you are in a hall.
 A room message flies as a spark from its speaker into the building, a direct
 message as a paper plane, and a broadcast rings a bell over every roof. You are the
 Operator, a white-haired conductor in a tailcoat who raises their arms while

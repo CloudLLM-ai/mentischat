@@ -1,9 +1,11 @@
 // A room's leaders in the World view: who they are, and the top hat and megaphone that mark them
 // out from the other robots. Pure: no DOM, no WebGL, so tests/world_leaders.mjs runs it under node.
 //
-// A leader is an admin of a room (the TUI stars them). In a hall the admins of that room lead
-// it; on the island one leads if it is an admin of any room it is in. The Operator is never one:
-// the Conductor has his own look.
+// A leader is an admin of a room (the TUI stars them), or an agent that is a lead: it announced
+// itself so with `role: lead` at register (or `set_role`), or the Operator marked it. In a hall
+// the admins of that room, and the leads that are members of it, lead it; on the island one leads
+// if it is an admin of any room it is in, or a lead in any room. The Operator is never one: the
+// Conductor has his own look.
 //
 // A leader wears a tall black top hat with a gold band where its antenna would be, and holds a
 // brass megaphone up at its shoulder, the bell tipped up and out beside its head, where a chair's back or a
@@ -142,10 +144,11 @@ export function leaderKeys(world, hall) {
   const rooms = hall == null ? [...world.rooms.values()] : [world.rooms.get(hall)].filter(Boolean);
   for (const room of rooms) {
     const members = new Set((room.members || []).map(lower));
-    for (const admin of room.admins || []) {
-      const key = lower(admin), agent = world.agents.get(key);
-      if (members.has(key) && !agent?.operator && lower(admin) !== lower(world.operator ?? '')) out.add(key);
-    }
+    // A room admin leads its room; an agent that announced itself as a lead (its role, set at
+    // register or by the Operator) leads every room it is a member of.
+    const eligible = key => members.has(key) && !world.agents.get(key)?.operator && key !== lower(world.operator ?? '');
+    for (const admin of room.admins || []) if (eligible(lower(admin))) out.add(lower(admin));
+    for (const name of room.members || []) if (world.agents.get(lower(name))?.lead && eligible(lower(name))) out.add(lower(name));
   }
   return out;
 }

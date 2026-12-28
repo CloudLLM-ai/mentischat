@@ -20,7 +20,7 @@ test('Kick from all rooms is labelled for what it does: the eligible rooms', () 
 
 test('in a room: whisper, kick, ban, promote or demote, follow, then the agent-wide actions', () => {
   assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: lobby })),
-    ['whisper', 'kick', 'ban', 'promote', 'last', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
+    ['whisper', 'kick', 'ban', 'promote', 'last', 'lead', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
   // An admin is demoted, never promoted; case does not matter.
   const vega = ids(agentActions({ name: 'VEGA' }, { operator: 'operator', room: lobby }));
   assert.ok(vega.includes('demote') && !vega.includes('promote'));
@@ -28,7 +28,7 @@ test('in a room: whisper, kick, ban, promote or demote, follow, then the agent-w
 
 test('on the island: no room actions, only whisper, follow and the agent-wide ones', () => {
   assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: null })),
-    ['whisper', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
+    ['whisper', 'lead', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
 });
 
 test('a sealed vault (end-to-end encrypted) has no moderation by the operator', () => {

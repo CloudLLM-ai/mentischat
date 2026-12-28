@@ -5,9 +5,12 @@
 //
 // Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
 // with `{ agent }`. Agent-wide actions are the Agents page's:
-// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`. A whisper is a
+// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make lead and No
+// longer lead are `POST /dashboard/api/agents/{name}/role` (roleaction.js). A whisper is a
 // signed direct message, `POST /dashboard/api/direct` with `{ to, text }`. None of them is ever
 // offered for, or sent about, the Operator itself.
+
+import { LEAD_ACTIONS, isLeadAction, leadActionId, leadRequest, leadResultText, leadFailureText } from './roleaction.js';
 
 const lower = s => String(s ?? '').toLowerCase();
 const enc = s => encodeURIComponent(String(s));
@@ -36,6 +39,8 @@ export const ACTIONS = {
   ban: { label: 'Ban from this room', scope: 'room', confirm: true },
   promote: { label: 'Promote to admin', scope: 'room', confirm: false },
   demote: { label: 'Demote from admin', scope: 'room', confirm: false },
+  lead: { label: LEAD_ACTIONS.lead.label, scope: 'agent', confirm: false },
+  unlead: { label: LEAD_ACTIONS.unlead.label, scope: 'agent', confirm: false },
   last: { label: 'Read its last message', scope: 'local', confirm: false },
   follow: { label: 'Follow', scope: 'local', confirm: false },
   disconnect: { label: 'Disconnect', scope: 'agent', confirm: false },
@@ -61,7 +66,7 @@ export function agentActions(agent, { operator = null, room = null } = {}) {
     const admin = (room.admins || []).some(m => lower(m) === lower(agent.name));
     ids.push('kick', 'ban', admin ? 'demote' : 'promote', 'last');
   }
-  ids.push('follow', 'disconnect', 'kick-all', 'deregister', 'delete');
+  ids.push(leadActionId(!!agent.lead), 'follow', 'disconnect', 'kick-all', 'deregister', 'delete');
   return ids.map(action);
 }
 
@@ -122,6 +127,7 @@ export function actionRequest(id, agent, room = null, text = '', operator = null
   const a = ACTIONS[id];
   if (!a || isOperator(agent, operator)) return null;
   const name = String(agent.name);
+  if (isLeadAction(id)) return leadRequest(id, name);
   switch (a.scope) {
     case 'direct': {
       const said = String(text ?? '').trim();
@@ -138,6 +144,7 @@ export function actionRequest(id, agent, room = null, text = '', operator = null
 
 /** The toast after action `id` on `name` succeeded with the daemon's `reply`. */
 export function resultText(id, name, room, reply) {
+  if (isLeadAction(id)) return leadResultText(id, name);
   const where = room ? `the room ${room.name}` : 'the room';
   switch (id) {
     case 'whisper': return `Whispered to ${name}.`;
@@ -168,6 +175,7 @@ const VERBS = { whisper: 'whisper to', kick: 'kick', ban: 'ban', promote: 'promo
 
 /** The toast after action `id` on `name` failed with `error` (`{ message?, code? }`). */
 export function failureText(id, name, error) {
+  if (isLeadAction(id)) return leadFailureText(id, name, error);
   const why = error?.message || error?.code || 'unknown error';
   return `Could not ${VERBS[id] ?? id} ${name}${id === 'kick-all' ? ' from its rooms' : ''}: ${why}`;
 }
@@ -197,8 +205,10 @@ export function describeAgent(info, seen = {}) {
     ? { listening: !!info.presence.listening, awake: !!(info.presence.listening || info.presence.recentlyActive), ago: info.presence.activeAgoSecs }
     : { listening: !!seen.listening, awake: !!(seen.listening || seen.awake), ago: seen.activeAt == null ? null : (Date.now() - seen.activeAt) / 1000 };
   const shared = (info?.presence?.streams ?? 0) > 1 || !!seen.shared;
+  const lead = info?.role === 'lead' || !!seen.lead;
   return {
-    runs: runs || 'harness and model not given',
+    lead,
+    runs: [lead ? 'lead' : null, runs || 'harness and model not given'].filter(Boolean).join(' · '),
     status: [presenceText(presence, !!seen.operator), shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
     key: info?.fingerprint || 'no key on file',
     waiting: typeof info?.queued === 'number' ? plural(info.queued, 'waiting message') : '',

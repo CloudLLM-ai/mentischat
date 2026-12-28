@@ -42,12 +42,12 @@ function roomRecord(name) {
 const lotOf = data => (Number.isInteger(data.lot) ? data.lot : null);
 
 function agentRecord(name) {
-  return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, awake: false, activeAt: null, watchers: 0, operator: false, shared: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
+  return { name, key: lower(name), provider: null, harness: null, model: null, listening: false, awake: false, activeAt: null, watchers: 0, operator: false, shared: false, lead: false, rooms: new Set(), lastRoom: null, lastSpoke: 0 };
 }
 
 /**
  * Copy the fields of an agent record (the snapshot's agent shape, and the `agent` event's:
- * `{agent, provider, harness, model, listening, awake, activeAgoSecs, watchers, operator, shared}`)
+ * `{agent, provider, harness, model, listening, awake, activeAgoSecs, watchers, operator, shared, lead}`)
  * onto `rec`. `awake` is listening or recently active (the daemon's ACTIVE_WINDOW, 10 minutes); an
  * older daemon without it is awake exactly when listening. `now` (ms) dates `activeAgoSecs`.
  * Only the fields `src` carries change, so an old daemon's minimal event (a name and a
@@ -64,6 +64,7 @@ function applyAgentFields(world, rec, src, now = Date.now()) {
   if (src.activeAgoSecs !== undefined) rec.activeAt = now - (Number(src.activeAgoSecs) || 0) * 1000;
   if (src.watchers !== undefined) rec.watchers = Number(src.watchers) || 0;
   if (src.shared !== undefined) rec.shared = !!src.shared;
+  if (src.lead !== undefined) rec.lead = !!src.lead;
   if (src.operator !== undefined) rec.operator = !!src.operator;
   if (world.operator != null && rec.key === lower(world.operator)) rec.operator = true;
   if (lookOf(rec) !== look) world.shape++;
@@ -76,7 +77,7 @@ export function isAwake(a) {
 
 /** What the sprite shows of an agent: awake or asleep, shared, the operator. */
 function lookOf(a) {
-  return (isAwake(a) ? 1 : 0) | (a.shared ? 2 : 0) | (a.operator ? 4 : 0);
+  return (isAwake(a) ? 1 : 0) | (a.shared ? 2 : 0) | (a.operator ? 4 : 0) | (a.lead ? 8 : 0);
 }
 
 function ensureAgent(world, name) {

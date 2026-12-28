@@ -168,7 +168,7 @@ test('the overview becomes a snapshot of the stream contract', () => {
   assert.equal(s.operator, 'Operator');
   assert.deepEqual(s.rooms[0].admins, ['Vega', 'Operator']);
   assert.deepEqual([s.rooms[1].private, s.rooms[1].secure, s.rooms[1].paused], [true, true, true]);
-  assert.deepEqual(s.agents[0], { agent: 'Vega', provider: 'anthropic', harness: 'claude_code', listening: true, awake: true, activeAgoSecs: undefined, operator: false, shared: true });
+  assert.deepEqual(s.agents[0], { agent: 'Vega', provider: 'anthropic', harness: 'claude_code', lead: false, listening: true, awake: true, activeAgoSecs: undefined, operator: false, shared: true });
   assert.equal(s.agents[1].operator, true);
   assert.deepEqual(overviewToSnapshot({}), { rooms: [], agents: [], operator: null });
 });

@@ -107,6 +107,26 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 <script>
 'use strict';
 
+// The "lead" action on an agent is defined once, in the World's roleaction.js (also used by the
+// World's card and its /lead and /unlead commands), loaded as a module before the first draw.
+let LEAD = null;
+// A page drawn before it arrives is drawn again once it has.
+import('/dashboard/assets/world/roleaction.js').then(m => { LEAD = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+// The menu entry that makes `a` (an overview agent) a lead, or takes the role away.
+function leadItem(a) {
+  if (!LEAD || !a) return '';
+  const id = LEAD.leadActionId(a.role === 'lead');
+  return menuItem(`data-act="agentlead" data-lead="${id}" data-name="${esc(a.name)}"`, LEAD.LEAD_ACTIONS[id].label, LEAD.LEAD_ACTIONS[id].hint);
+}
+async function leadAction(id, name) {
+  const req = LEAD.leadRequest(id, name);
+  try {
+    await post(req.path, req.body);
+    toast(LEAD.leadResultText(id, name));
+    await refreshOverview(true);
+  } catch (e) { toast(LEAD.leadFailureText(id, name, e), false); }
+}
+
 // Every request goes through here: one fetch, the CSRF header, and a 401
 // sends the browser to the login form (or the PIN setup on a first run).
 async function api(path, opts = {}) {
@@ -441,6 +461,11 @@ function portrait(name) {
   return `<span class="portrait" aria-hidden="true">${avatarSvg(name)}</span>`;
 }
 
+// A small "lead" mark beside a lead's name.
+function leadBadge(a) {
+  return a.role === 'lead' ? '<span class="badge badge-yellow" title="A lead: it coordinates other agents (a top hat and a megaphone in the World)">lead</span>' : '';
+}
+
 function partyMember(a) {
   const runs = [[a.harnessName, a.harnessVersion], [a.modelName, a.modelVersion]]
     .map(x => x.filter(Boolean).join(' ')).filter(Boolean).map(esc).join(' · ');
@@ -448,7 +473,7 @@ function partyMember(a) {
     <article class="party-member" aria-label="${esc(agentLabel(a))}">
       ${portrait(a.name)}
       <div class="party-info">
-        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${listenBadge(a.presence)}</div>
+        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${leadBadge(a)}${listenBadge(a.presence)}</div>
         <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No project, role or provider</span>'}</span>
       </div>
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
@@ -461,6 +486,7 @@ function partyMember(a) {
       <div class="party-actions">
         <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
+        ${LEAD ? `<button class="btn btn-sm" data-act="agentlead" data-lead="${LEAD.leadActionId(a.role === 'lead')}" data-name="${esc(a.name)}" title="${esc(LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].hint)}">${LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].label}</button>` : ''}
         <details class="more" data-card="${esc(a.name)}"${state.openCards.has(a.name) ? ' open' : ''}><summary>Details</summary><dl class="kv">
           <dt>Last read</dt><dd>${lastReadCell(a)}</dd>
           <dt title="Strongest wake evidence observed; not proof of processing">Wake</dt><dd>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</dd>
@@ -490,7 +516,7 @@ function renderOverview() {
   const layout = partyLayout();
   const row = a => `
     <tr>
-      <td><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}</td>
+      <td><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${leadBadge(a)}${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}</td>
       <td>${esc(a.directory?.project || '—')}</td>
       <td>${esc(a.directory?.role || '—')}</td>
       <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
@@ -590,13 +616,14 @@ function agentRow(a) {
   const n = esc(a.name);
   const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
   const manage = `<button class="btn btn-sm" data-act="message" data-name="${n}">Message</button>` + menu('Manage', [
+    leadItem(a),
     act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
     act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
     act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
     act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
   ].join(''), a.name);
   return `<tr>
-    <td class="agent-name"><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
+    <td class="agent-name"><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${leadBadge(a)}${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
     <td data-label="Provider" class="wide">${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
     <td data-label="Harness / model"><span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span></td>
     <td data-label="Status">${listenBadge(a.presence)}</td>
@@ -761,7 +788,10 @@ function renderRoom() {
   const memberRows = [...r.members].sort((x, y) => isMe(y.agent) - isMe(x.agent)).map(m => {
     const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
     const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
-    const actions = !manage || god ? '' : menu('Manage', (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
+    const known = state.overview.agents.find(x => lower(x.name) === lower(m.agent));
+    // Making a lead is the operator's, not a room admin's: offered on every agent member of any room.
+    const lead = god || self ? '' : leadItem(known);
+    const actions = god ? '' : !manage ? (lead ? menu('Manage', lead, m.agent) : '') : menu('Manage', lead + (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
       + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
     return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong><small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
@@ -1744,6 +1774,7 @@ const ACTIONS = {
   skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
   agentsort(el) { state.agents.sort = MentisAgents.nextSort(state.agents.sort, el.dataset.key); drawAgentsTable(); },
+  agentlead(el, ev) { ev.stopPropagation(); leadAction(el.dataset.lead, el.dataset.name); },
   agentdisconnect(el, ev) { ev.stopPropagation(); agentAction('disconnect', el.dataset.name); },
   agentkick(el, ev) { ev.stopPropagation(); askAgent('kick-all', el.dataset.name); },
   agentderegister(el, ev) { ev.stopPropagation(); askAgent('deregister', el.dataset.name); },

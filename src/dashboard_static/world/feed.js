@@ -34,6 +34,7 @@ export function overviewToSnapshot(o) {
     agent: a.name,
     provider: a.provider ?? null,
     harness: a.harnessName ?? null,
+    lead: a.role === 'lead',
     listening: !!a.presence?.listening,
     awake: !!(a.presence?.listening || a.presence?.recentlyActive),
     activeAgoSecs: a.presence?.activeAgoSecs,

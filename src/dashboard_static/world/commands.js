@@ -5,18 +5,20 @@
 // commands are the room page's buttons: `POST /dashboard/api/rooms/{room}/{kick|ban|...}`.
 // Pure, so tests/world_commands.mjs can check every case.
 
+import { leadRequest } from './roleaction.js';
+
 /** Commands that name one agent, and the room action they call. */
 const NAMED = { kick: 'kick', ban: 'ban', unban: 'unban', invite: 'invite', promote: 'promote', demote: 'demote' };
 /** Commands without an argument. */
 const BARE = { pause: 'pause', resume: 'resume' };
 
-export const HELP = 'Commands: /broadcast TEXT, /kick NAME, /ban NAME, /unban NAME, /invite NAME, /promote NAME, /demote NAME, /pause [WHY], /resume. Start with // to send a leading /.';
+export const HELP = 'Commands: /broadcast TEXT, /kick NAME, /ban NAME, /unban NAME, /invite NAME, /promote NAME, /demote NAME, /lead NAME, /unlead NAME, /pause [WHY], /resume. Start with // to send a leading /.';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /**
  * Parse `input` typed in `room` (null in the overworld). Returns one of
- * `{ kind: 'send', text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`,
+ * `{ kind: 'send', text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`, `{ kind: 'lead', id: 'lead' | 'unlead', agent }`,
  * `{ kind: 'help' }`, `{ kind: 'none' }` (nothing to do) or `{ kind: 'error', message }`.
  */
 export function parseInput(input, room) {
@@ -45,6 +47,12 @@ export function parseInput(input, room) {
     if (!NAME.test(agent) || rest.length > 1) return { kind: 'error', message: `Usage: /${verb} NAME` };
     return { kind: 'op', op: NAMED[verb], agent };
   }
+  // A lead is the agent's own, not a room's: the command works on the island too.
+  if (verb === 'lead' || verb === 'unlead') {
+    const agent = rest[0] ?? '';
+    if (!NAME.test(agent) || rest.length > 1) return { kind: 'error', message: `Usage: /${verb} NAME` };
+    return { kind: 'lead', id: verb, agent };
+  }
   if (BARE[verb]) {
     if (!room) return { kind: 'error', message: `/${verb} works inside a room.` };
     // `/pause WHY` tells every member why.
@@ -69,6 +77,8 @@ export function requestFor(cmd, room, anyRoom) {
     }
     case 'op':
       return room ? { path: `/rooms/${enc(room)}/${cmd.op}`, body: cmd.agent ? { agent: cmd.agent } : cmd.reason ? { reason: cmd.reason } : {} } : null;
+    case 'lead':
+      return leadRequest(cmd.id, cmd.agent);
     default:
       return null;
   }

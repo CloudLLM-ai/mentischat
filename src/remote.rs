@@ -870,6 +870,108 @@ pub fn tls_acceptor(files: &TlsFiles) -> Result<tokio_rustls::TlsAcceptor, Strin
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
+/// The README's fixed command for a server certificate, printed beside the
+/// CA warning so the fix is in front of whoever sees it.
+pub const CA_CERT_FIX: &str = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+-nodes -days 800 -keyout key.pem -out cert.pem -subj \"/CN=mentischat\" \
+-addext \"subjectAltName=IP:203.0.113.7\" -addext \"basicConstraints=critical,CA:FALSE\" \
+-addext \"extendedKeyUsage=serverAuth\"";
+
+/// A warning when the server certificate is a certificate authority.
+///
+/// A client (rustls/webpki) refuses a certificate whose `basicConstraints`
+/// says `CA:TRUE` as a server's own certificate (`CaUsedAsEndEntity`), and
+/// `openssl req -x509` makes exactly that unless told `CA:FALSE`. The daemon
+/// would start and then no client could connect, so startup and
+/// `mentischat check-config` say so. Only the first certificate of the file
+/// (the server's own, ahead of its chain) is looked at. `None` when it is
+/// fine, and also when the file cannot be read or parsed: `tls_acceptor`
+/// reports those, and this is a warning, never a refusal.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::remote::{ca_certificate_warning, TlsFiles};
+///
+/// let none = TlsFiles { cert: "/nonexistent/cert.pem".into(), key: "k".into() };
+/// assert!(ca_certificate_warning(&none).is_none());
+/// ```
+#[must_use]
+pub fn ca_certificate_warning(files: &TlsFiles) -> Option<String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let leaf = CertificateDer::pem_file_iter(&files.cert)
+        .ok()?
+        .next()?
+        .ok()?;
+    der_says_ca(&leaf)?.then(|| {
+        format!(
+            "{} is a certificate authority (basicConstraints CA:TRUE), which clients refuse \
+             as a server certificate (CaUsedAsEndEntity). Make it again with CA:FALSE: {CA_CERT_FIX} \
+             (see the README, \"remote listener\")",
+            files.cert.display()
+        )
+    })
+}
+
+/// One DER element: its tag, its contents, and what follows it.
+fn der_element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = bytes.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return None;
+        }
+        let len = rest[..n]
+            .iter()
+            .fold(0usize, |a, &b| (a << 8) | usize::from(b));
+        (len, &rest[n..])
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+/// Whether the certificate's `basicConstraints` has `cA` true: `Some(false)`
+/// with no such extension, `None` when the DER does not parse.
+fn der_says_ca(cert: &[u8]) -> Option<bool> {
+    /// DER of the OID 2.5.29.19, basicConstraints.
+    const BASIC_CONSTRAINTS: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x13];
+    let (_, cert, _) = der_element(cert)?;
+    let (_, mut tbs, _) = der_element(cert)?;
+    while !tbs.is_empty() {
+        let (tag, body, rest) = der_element(tbs)?;
+        tbs = rest;
+        if tag != 0xa3 {
+            continue;
+        }
+        // [3] EXPLICIT SEQUENCE OF Extension
+        let (_, mut extensions, _) = der_element(body)?;
+        while !extensions.is_empty() {
+            let (_, extension, rest) = der_element(extensions)?;
+            extensions = rest;
+            if let Some(after_oid) = extension.strip_prefix(&BASIC_CONSTRAINTS[..]) {
+                // Optional `critical BOOLEAN`, then the OCTET STRING.
+                let (tag, body, after) = der_element(after_oid)?;
+                let value = if tag == 0x01 {
+                    der_element(after)?.1
+                } else {
+                    body
+                };
+                let (_, constraints, _) = der_element(value)?;
+                // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+                return Some(matches!(
+                    der_element(constraints),
+                    Some((0x01, [byte], _)) if *byte != 0
+                ));
+            }
+        }
+    }
+    Some(false)
+}
+
 /// A TCP listener whose connections are TLS. Handshakes run on their own
 /// tasks with a time limit, so a client that stalls one cannot hold up the
 /// others.

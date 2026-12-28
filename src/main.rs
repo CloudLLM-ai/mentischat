@@ -204,11 +204,22 @@ fn check_config() -> ExitCode {
         eprintln!("mentischat: {e}");
         return ExitCode::from(2);
     }
+    warn_if_ca_certificate(|warning| eprintln!("mentischat: warning: {warning}"));
     match std::env::var(mentischat::GATEWAY_ADDR_VAR) {
         Ok(addr) if !addr.is_empty() => println!("gateway: {addr}"),
         _ => println!("gateway: off"),
     }
     ExitCode::SUCCESS
+}
+
+/// Hand `say` the warning when `MENTISCHAT_TLS_CERT` is a CA certificate that
+/// clients will refuse. A warning only: nothing is refused here.
+fn warn_if_ca_certificate(say: impl FnOnce(&str)) {
+    let remote = mentischat::remote::remote_config(|var| std::env::var(var).ok());
+    let files = remote.ok().flatten().and_then(|r| r.tls);
+    if let Some(warning) = files.and_then(|f| mentischat::remote::ca_certificate_warning(&f)) {
+        say(&warning);
+    }
 }
 
 /// `mentischat client ...`: the key-holding client for secure rooms.
@@ -332,6 +343,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    warn_if_ca_certificate(|warning| tracing::warn!("{warning}"));
     let remote_tls = match remote.as_ref().and_then(|r| r.tls.as_ref()) {
         Some(files) => match mentischat::remote::tls_acceptor(files) {
             Ok(acceptor) => Some(acceptor),

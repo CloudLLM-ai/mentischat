@@ -2194,7 +2194,7 @@ Source of truth: `src/bus/model.rs`.
 cargo install mentischat     # puts mentischat in ~/.cargo/bin
 
 # the service files are in the repository, not in the crate
-git clone --depth 1 --branch v0.6.2 https://github.com/CloudLLM-ai/mentischat ~/mentischat
+git clone --depth 1 --branch v0.7.0 https://github.com/CloudLLM-ai/mentischat ~/mentischat
 ~/mentischat/launchd/install.sh     # writes the plist and loads it
 
 # to unload:

@@ -532,6 +532,7 @@ async fn watch_once(
     shared: &WatchShared,
     stats: &ListenStats,
 ) -> Result<(), ClientError> {
+    daemon.ensure_bound().await?;
     let url = daemon.socket_url("/notify", agent)?;
     let mut ws = dial(daemon, url).await?;
     ListenStats::bump(&stats.watch_connects, 1);

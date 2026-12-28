@@ -64,6 +64,7 @@ pub fn router(bus: Ctx) -> Router {
         .route("/skill", get(skill))
         .route("/health", get(health))
         .route("/home", get(home))
+        .route("/home/proof", get(home_proof))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(bus)
@@ -483,6 +484,40 @@ async fn home(State(bus): State<Ctx>) -> Reply {
         "home": home.to_hex(),
         "fingerprint": home.fingerprint(),
     })))
+}
+
+/// `GET /home/proof?nonce=<32 hex digits>`: the daemon's proof that it holds
+/// the key behind its home id, `{"home": "<64 hex>", "sig": "<128 hex>"}`:
+/// a signature by `home.key` over
+/// [`home_proof_payload`](crate::home::home_proof_payload) for the client's
+/// nonce and the request's `Host` (the authority the client dialed). Needs no
+/// signature. `invalid_body` for a missing or malformed nonce or `Host`;
+/// `not_found` for a bus without a home key, and, over the remote listener,
+/// for a `Host` other than the configured `MENTISCHAT_PUBLIC_HOST`.
+async fn home_proof(
+    State(bus): State<Ctx>,
+    headers: axum::http::HeaderMap,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Reply {
+    let Query(q) = query.map_err(|_| MailboxError::InvalidBody)?;
+    let nonce = q
+        .get("nonce")
+        .and_then(|n| crate::signed::hex_decode::<{ crate::home::PROOF_NONCE_LEN }>(n).ok())
+        .ok_or(MailboxError::InvalidBody)?;
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(MailboxError::InvalidBody)?;
+    if crate::home::Origin::current() == crate::home::Origin::Remote
+        && bus
+            .public_host()
+            .is_some_and(|own| !own.eq_ignore_ascii_case(host))
+    {
+        return Err(MailboxError::NotFound);
+    }
+    let sig = bus.prove_home(&nonce, host).ok_or(MailboxError::NotFound)?;
+    let home = bus.home().ok_or(MailboxError::NotFound)?;
+    Ok(Json(json!({ "home": home.to_hex(), "sig": sig.to_hex() })))
 }
 
 /// Unknown REST path.

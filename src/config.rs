@@ -233,6 +233,9 @@ pub enum EnvKey {
     /// Accept v1 signed payloads over the remote listener (`0` or `1`, default `1`).
     #[serde(rename = "MENTISCHAT_ACCEPT_V1_REMOTE")]
     AcceptV1Remote,
+    /// The `host[:port]` clients dial the remote listener at.
+    #[serde(rename = "MENTISCHAT_PUBLIC_HOST")]
+    PublicHost,
     /// Durable direct-mail journal so mail survives a crash (`0` or `1`).
     #[serde(rename = "MENTISCHAT_JOURNAL")]
     Journal,
@@ -289,6 +292,7 @@ impl EnvKey {
         Self::RemotePlaintext,
         Self::RemoteDashboard,
         Self::AcceptV1Remote,
+        Self::PublicHost,
         Self::Journal,
         Self::JournalBatch,
         Self::JournalFlushMs,
@@ -322,6 +326,7 @@ impl EnvKey {
             Self::RemotePlaintext => "MENTISCHAT_REMOTE_PLAINTEXT",
             Self::RemoteDashboard => "MENTISCHAT_REMOTE_DASHBOARD",
             Self::AcceptV1Remote => "MENTISCHAT_ACCEPT_V1_REMOTE",
+            Self::PublicHost => "MENTISCHAT_PUBLIC_HOST",
             Self::Journal => "MENTISCHAT_JOURNAL",
             Self::JournalBatch => "MENTISCHAT_JOURNAL_BATCH",
             Self::JournalFlushMs => "MENTISCHAT_JOURNAL_FLUSH_MS",
@@ -352,6 +357,7 @@ impl EnvKey {
             | Self::RemotePlaintext
             | Self::RemoteDashboard
             | Self::AcceptV1Remote
+            | Self::PublicHost
             | Self::Journal
             | Self::JournalBatch
             | Self::JournalFlushMs
@@ -386,6 +392,7 @@ impl EnvKey {
             | Self::JournalBatch
             | Self::JournalFlushMs
             | Self::JournalSync
+            | Self::PublicHost
             | Self::RingMb => ValueKind::Text,
         }
     }
@@ -412,6 +419,7 @@ impl EnvKey {
             Self::RemotePlaintext => "0",
             Self::RemoteDashboard => "0",
             Self::AcceptV1Remote => "1",
+            Self::PublicHost => "(any Host)",
             Self::Journal => "0",
             Self::JournalBatch => "256",
             Self::JournalFlushMs => "50",
@@ -447,6 +455,7 @@ impl EnvKey {
             Self::RemotePlaintext => "Serve remote listener without TLS behind a proxy (0/1)",
             Self::RemoteDashboard => "Serve the web dashboard on the remote listener (0/1)",
             Self::AcceptV1Remote => "Accept v1 signed payloads over the remote listener (1, until agents upgrade; 0 requires v2)",
+            Self::PublicHost => "HOST[:PORT] clients dial the remote listener at; requests for another Host are refused",
             Self::Journal => "Journal direct mail so it survives a crash (1; needs persistence)",
             Self::JournalBatch => "Journal ops per commit (a positive number)",
             Self::JournalFlushMs => "Journal flush interval in milliseconds",
@@ -642,6 +651,43 @@ pub fn accept_v1_remote_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result
     }
 }
 
+/// The authority the remote listener answers for: `MENTISCHAT_PUBLIC_HOST`
+/// (`HOST` or `HOST:PORT`, no scheme or path), lowercased; `None` when unset.
+///
+/// # Errors
+///
+/// A message naming the variable (the value is cut to 32 characters).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::config::public_host;
+///
+/// assert_eq!(public_host(|_| None), Ok(None));
+/// assert_eq!(
+///     public_host(|_| Some("Chat.Example.com:9481".into())),
+///     Ok(Some("chat.example.com:9481".into()))
+/// );
+/// assert!(public_host(|_| Some("https://chat.example.com".into())).is_err());
+/// ```
+pub fn public_host<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<Option<String>, String> {
+    let Some(value) = lookup("MENTISCHAT_PUBLIC_HOST").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let ok = value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    if ok {
+        Ok(Some(value.to_ascii_lowercase()))
+    } else {
+        Err(format!(
+            "MENTISCHAT_PUBLIC_HOST must be HOST or HOST:PORT, not {:?}",
+            value.chars().take(32).collect::<String>()
+        ))
+    }
+}
+
 /// The journal settings: `None` unless `MENTISCHAT_JOURNAL=1`.
 /// `MENTISCHAT_JOURNAL_BATCH` (ops per commit), `MENTISCHAT_JOURNAL_FLUSH_MS`
 /// and `MENTISCHAT_JOURNAL_SYNC` (`off`, `normal`, `full`) override the
@@ -747,6 +793,13 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
                     key,
                     message: "must be off, normal or full".into(),
                 })?;
+            Ok(Some(val))
+        }
+        EnvKey::PublicHost => {
+            public_host(|_| Some(val.clone())).map_err(|_| ConfigError::InvalidValue {
+                key,
+                message: "must be HOST or HOST:PORT".into(),
+            })?;
             Ok(Some(val))
         }
         EnvKey::Persist
@@ -1165,6 +1218,7 @@ impl RuntimeConfig {
             remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
         let unsigned = unsigned_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         accept_v1_remote_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        public_host(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         journal_config(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         crate::local::check_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         if remote.is_some() && unsigned {

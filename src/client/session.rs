@@ -35,7 +35,7 @@ use super::{ClientError, Daemon, Identity};
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::signed::{
     deregister_payload_for, hex_decode_vec, hex_encode, key_packages_payload_for,
-    reclaim_payload_for, register_key_payload_for, Binding, HomeId, PublicKey, Signature, SignedOp,
+    reclaim_payload_for, register_key_payload_for, Binding, PublicKey, Signature, SignedOp,
 };
 
 /// The one ciphersuite: X25519 HPKE, AES-128-GCM, SHA-256, Ed25519.
@@ -179,8 +179,6 @@ pub struct Client {
     credential: CredentialWithKey,
     rooms: BTreeMap<String, RoomLog>,
     last_counter: u64,
-    /// How this client signs for its daemon, learned on first use.
-    binding: tokio::sync::OnceCell<Binding>,
 }
 
 impl std::fmt::Debug for Client {
@@ -253,6 +251,8 @@ impl Client {
             credential: BasicCredential::new(identity.agent().as_bytes().to_vec()).into(),
             signature_key: public.as_bytes().to_vec().into(),
         };
+        let dir = identity.dir();
+        daemon.attach_pins(super::HomePins::new(dir.parent().unwrap_or(dir)));
         Ok(Self {
             identity,
             daemon,
@@ -262,42 +262,19 @@ impl Client {
             retries: saved.retries,
             rooms: saved.rooms,
             last_counter: micros_now(),
-            binding: tokio::sync::OnceCell::new(),
         })
     }
 
     /// How this client signs for its daemon: v2, bound to the daemon's home
-    /// id, when `GET /health` advertises `signed_v2` and a `home`; v1
-    /// otherwise. The first contact pins the home id in the client folder's
-    /// `known_homes` (see [`HomePins`](super::HomePins)); later contacts must
-    /// present the same one. Learned once per client.
+    /// id, when it advertises one and proves it holds that home's key; v1
+    /// otherwise. See [`Daemon::binding`] for the proof, the pin in
+    /// `known_homes` (see [`HomePins`](super::HomePins)) and the errors.
     ///
     /// # Errors
     ///
-    /// [`ClientError::HomeChanged`] when the daemon presents another home id
-    /// than the pinned one; otherwise as [`Daemon::call`].
+    /// As [`Daemon::binding`].
     pub async fn binding(&self) -> Result<Binding, ClientError> {
-        self.binding
-            .get_or_try_init(|| async {
-                // A daemon that answers `/health` with an error advertises nothing.
-                let health = match self.daemon.call("GET", "/health", None).await {
-                    Ok(health) => health,
-                    Err(ClientError::Daemon { .. }) => Value::Null,
-                    Err(e) => return Err(e),
-                };
-                let v2 = health["features"]
-                    .as_array()
-                    .is_some_and(|f| f.iter().any(|v| v == crate::FEATURE_SIGNED_V2));
-                let advertised = health["home"]
-                    .as_str()
-                    .filter(|_| v2)
-                    .and_then(|h| h.parse::<HomeId>().ok());
-                let dir = self.identity.dir();
-                let pins = super::HomePins::new(dir.parent().unwrap_or(dir));
-                pins.check(&self.daemon.base_url(), advertised)
-            })
-            .await
-            .copied()
+        self.daemon.binding().await
     }
 
     /// The agent name.
@@ -1359,11 +1336,8 @@ impl Client {
             .map_err(|e| ClientError::Usage(format!("not an invite token: {e}")))?;
         let room = token.invite.room.clone();
         if let Some(home) = token.invite.home {
-            // The invite names the server's home id: pin it from the invite
-            // (first contact), or refuse a server that presents another.
-            let dir = self.identity.dir();
-            super::HomePins::new(dir.parent().unwrap_or(dir))
-                .check(&self.daemon.base_url(), Some(home))?;
+            // The server proves its home before anything is pinned (see
+            // `binding`); the invite must name that same home.
             if self.binding().await?.home() != Some(home) {
                 return Err(ClientError::Usage(
                     "this invite is for another server (its home id differs)".into(),

@@ -2,10 +2,23 @@
 //!
 //! Every daemon owns a dedicated Ed25519 key, `home.key` in its data
 //! folder (64 hex digits, mode `0600`, created on first start). It is not
-//! the operator's key and signs nothing today: its public half is the
-//! daemon's [`HomeId`], which a v2 signed payload names
-//! (see [`signed`](crate::signed)), so a signature made for one daemon
-//! verifies at that daemon only.
+//! the operator's key: its public half is the daemon's [`HomeId`], which a
+//! v2 signed payload names (see [`signed`](crate::signed)), so a signature
+//! made for one daemon verifies at that daemon only.
+//!
+//! # Home proof
+//!
+//! The daemon proves its home identity with its home key before a client
+//! pins it. `GET /home/proof?nonce=<32 hex digits>` answers
+//! `{"home": ..., "sig": ...}`, a signature by `home.key` over
+//! [`home_proof_payload`]: a domain tag, the home id, the client's fresh
+//! random nonce and the authority (`host[:port]`) the client dialed, which
+//! the daemon reads from the request's `Host` header. The client checks it
+//! with [`verify_home_proof`] against the id `/health` advertises, on every
+//! session start (a pinned home is proved again, not trusted), and refuses a
+//! server whose proof fails. A daemon with a configured public host
+//! (`MENTISCHAT_PUBLIC_HOST`) answers over its remote listener only for a
+//! request addressed to that host.
 //!
 //! The daemon also keeps `homes.log` beside it: one line per home id this
 //! data folder has ever used (public values, not secrets). Stored
@@ -35,7 +48,73 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use crate::signed::{HomeId, Keypair};
+use crate::signed::{HomeId, Keypair, PublicKey, Signature};
+
+/// Domain tag of a home proof, so the signature is valid for nothing else.
+const PROOF_DOMAIN: &[u8] = b"mentischat-home-proof/v1\0";
+
+/// Length in bytes of the nonce a client sends to ask for a home proof.
+pub const PROOF_NONCE_LEN: usize = 16;
+
+/// The bytes a daemon signs with `home.key` to prove its home identity: the
+/// domain tag, the home id, the client's `nonce` and the `authority`
+/// (`host[:port]`, lowercased, behind a 4-byte big-endian length).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::home::home_proof_payload;
+/// use mentischat::signed::HomeId;
+///
+/// let home = HomeId::from_bytes([1; 32]);
+/// let a = home_proof_payload(&home, &[0; 16], "Chat.Example.com");
+/// assert_eq!(a, home_proof_payload(&home, &[0; 16], "chat.example.com"));
+/// assert_ne!(a, home_proof_payload(&home, &[1; 16], "chat.example.com"));
+/// assert_ne!(a, home_proof_payload(&home, &[0; 16], "other.example.com"));
+/// ```
+pub fn home_proof_payload(
+    home: &HomeId,
+    nonce: &[u8; PROOF_NONCE_LEN],
+    authority: &str,
+) -> Vec<u8> {
+    let authority = authority.to_ascii_lowercase();
+    let mut out = PROOF_DOMAIN.to_vec();
+    out.extend_from_slice(home.as_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&(authority.len() as u32).to_be_bytes());
+    out.extend_from_slice(authority.as_bytes());
+    out
+}
+
+/// Whether `signature` is `home`'s proof for `nonce` and `authority`: made by
+/// the key whose public half is the home id itself.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::home::{verify_home_proof, Home};
+///
+/// let dir = tempfile::tempdir()?;
+/// let home = Home::open(dir.path())?;
+/// let sig = home.prove(&[7; 16], "chat.example.com");
+/// assert!(verify_home_proof(&home.id(), &[7; 16], "chat.example.com", &sig));
+/// assert!(!verify_home_proof(&home.id(), &[8; 16], "chat.example.com", &sig));
+/// assert!(!verify_home_proof(&home.id(), &[7; 16], "other.example.com", &sig));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn verify_home_proof(
+    home: &HomeId,
+    nonce: &[u8; PROOF_NONCE_LEN],
+    authority: &str,
+    signature: &Signature,
+) -> bool {
+    PublicKey::from_bytes(*home.as_bytes())
+        .ok()
+        .is_some_and(|key| {
+            key.verify(&home_proof_payload(home, nonce, authority), signature)
+                .is_ok()
+        })
+}
 
 /// The name of the home key file in a data folder.
 pub const HOME_KEY_FILE: &str = "home.key";
@@ -107,6 +186,18 @@ impl Home {
     /// The home id: the public half of the key.
     pub fn id(&self) -> HomeId {
         HomeId::from(self.keys.public())
+    }
+
+    /// The proof of this home for a client's `nonce` and the `authority` it
+    /// dialed (see the [module](self) docs).
+    pub fn prove(&self, nonce: &[u8; PROOF_NONCE_LEN], authority: &str) -> Signature {
+        self.keys
+            .sign(&home_proof_payload(&self.id(), nonce, authority))
+    }
+
+    /// A second handle on the key, for the bus that answers proofs.
+    pub(crate) fn keys(&self) -> Keypair {
+        self.keys.clone()
     }
 }
 

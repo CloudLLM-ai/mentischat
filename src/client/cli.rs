@@ -828,6 +828,9 @@ async fn execute(command: Command) -> Result<(), ClientError> {
         } => {
             let identity = Keys::new(&root, &agent, harness).existing()?;
             let daemon = connect(&endpoint, &identity)?;
+            let dir = identity.dir();
+            daemon.attach_pins(super::HomePins::new(dir.parent().unwrap_or(dir)));
+            daemon.ensure_bound().await?;
             println!("{}", daemon.socket_url("/notify", &agent)?);
             Ok(())
         }

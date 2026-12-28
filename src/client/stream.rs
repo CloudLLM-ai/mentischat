@@ -412,6 +412,7 @@ impl ClientStream {
         agent: &str,
         session: Option<&str>,
     ) -> Result<Self, ClientError> {
+        daemon.ensure_bound().await?;
         let url_str = daemon.socket_url_with("/ws", agent, session, Some(wanted_caps(daemon)))?;
         let ws = dial(daemon, url_str).await?;
         Ok(Self::from_socket(ws, agent))

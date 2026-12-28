@@ -370,6 +370,19 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+    let public_host = match mentischat::config::public_host(|var| std::env::var(var).ok()) {
+        Ok(host) => host,
+        Err(e) => {
+            eprintln!("mentischat: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if remote.is_some() && public_host.is_none() {
+        tracing::warn!(
+            "MENTISCHAT_PUBLIC_HOST is not set: the remote listener answers for any Host; \
+             set it to the host[:port] clients use"
+        );
+    }
     // Incompatible settings are refused here, before the store is opened.
     if remote.is_some() && unsigned {
         eprintln!(
@@ -457,8 +470,13 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         Ok(Bus::with_empty_state(&data_dir, retention))
     };
     let bus = match opened.map(|bus| {
-        bus.with_home(home.id())
-            .with_accept_v1_remote(accept_v1_remote)
+        let bus = bus
+            .with_home_key(&home)
+            .with_accept_v1_remote(accept_v1_remote);
+        match &public_host {
+            Some(host) => bus.with_public_host(host.clone()),
+            None => bus,
+        }
     }) {
         Ok(bus) if unsigned => {
             tracing::warn!(

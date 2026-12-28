@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 
 use super::{Bus, MailErr};
 use crate::home::Origin;
-use crate::signed::{verify_bound, Binding, BindingError, HomeId, PublicKey, Signature};
+use crate::signed::{verify_bound, Binding, BindingError, HomeId, Keypair, PublicKey, Signature};
 
 /// The home id and the v1 policy of a bus.
 pub(super) struct HomePolicy {
@@ -20,6 +20,12 @@ pub(super) struct HomePolicy {
     id: Option<HomeId>,
     /// Whether v1 payloads are accepted from the remote listener.
     accept_v1_remote: bool,
+    /// The home key, when the daemon gave it ([`Bus::with_home_key`]): it
+    /// answers home proofs.
+    keys: Option<Keypair>,
+    /// The authority (`host[:port]`) the remote listener answers for, when
+    /// configured ([`Bus::with_public_host`]).
+    public_host: Option<String>,
     /// Agents already warned about for sending v1 over the remote listener.
     warned: Mutex<HashSet<String>>,
 }
@@ -29,6 +35,8 @@ impl Default for HomePolicy {
         Self {
             id: None,
             accept_v1_remote: true,
+            keys: None,
+            public_host: None,
             warned: Mutex::new(HashSet::new()),
         }
     }
@@ -45,6 +53,46 @@ impl Bus {
         let _ = crate::home::remember_home(&self.data_dir, home);
         self.home.id = Some(home);
         self
+    }
+
+    /// [`with_home`](Self::with_home) for `home`, whose key also lets the bus
+    /// prove the identity ([`prove_home`](Self::prove_home)): what a daemon
+    /// uses, so clients can check the id it advertises.
+    pub fn with_home_key(mut self, home: &crate::home::Home) -> Self {
+        self.home.keys = Some(home.keys());
+        self.with_home(home.id())
+    }
+
+    /// The proof of this daemon's home identity for a client's `nonce` and
+    /// the `authority` it dialed (see [`crate::home`]); `None` for a bus that
+    /// was given a home id without its key.
+    pub fn prove_home(
+        &self,
+        nonce: &[u8; crate::home::PROOF_NONCE_LEN],
+        authority: &str,
+    ) -> Option<Signature> {
+        let keys = self.home.keys.as_ref()?;
+        let id = self.home.id?;
+        Some(keys.sign(&crate::home::home_proof_payload(&id, nonce, authority)))
+    }
+
+    /// Set the authority (`host[:port]`, as clients dial it) this daemon's
+    /// remote listener answers for: a request over it whose `Host` is another
+    /// name is refused. Unset, any `Host` is accepted, as before.
+    pub fn with_public_host(mut self, host: impl Into<String>) -> Self {
+        self.home.public_host = Some(host.into().to_ascii_lowercase());
+        self
+    }
+
+    /// The configured public authority, lowercase, if any.
+    pub fn public_host(&self) -> Option<&str> {
+        self.home.public_host.as_deref()
+    }
+
+    /// Whether the remote listener accepts v1 payloads and request
+    /// signatures (see [`with_accept_v1_remote`](Self::with_accept_v1_remote)).
+    pub fn accept_v1_remote(&self) -> bool {
+        self.home.accept_v1_remote
     }
 
     /// Every home id signatures this bus stored may name: those in the data

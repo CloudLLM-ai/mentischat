@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use mentischat::bus::Bus;
-use mentischat::remote::authorization;
+use mentischat::remote::authorization_for;
 use mentischat::signed::{direct_payload_for, register_key_payload_for, Binding, HomeId, Keypair};
 
 const HOST: &str = "chat.example.com";
@@ -68,9 +68,10 @@ impl<'a> Call<'a> {
         self
     }
     /// Sign as `agent` at `ts` with `nonce`.
-    fn signed(self, agent: &str, keys: &Keypair, ts: u64, nonce: u8) -> Self {
+    fn signed(self, agent: &str, keys: &Keypair, home: HomeId, (ts, nonce): (u64, u8)) -> Self {
         let body = self.body.as_ref().map(Value::to_string).unwrap_or_default();
-        let value = authorization(
+        let value = authorization_for(
+            Binding::V2(home),
             agent,
             keys,
             (HOST, self.method, self.target),
@@ -136,14 +137,14 @@ async fn enroll(s: &Server, vega: &Keypair, binding: Binding) {
 
 /// A direct message from vega to orion, signed for `binding`, authorized as
 /// vega; returns the request so its exact bytes can be sent elsewhere.
-fn direct<'a>(vega: &Keypair, binding: Binding, nonce: u8) -> Call<'a> {
+fn direct<'a>(vega: &Keypair, binding: Binding, to: HomeId, nonce: u8) -> Call<'a> {
     let sig = vega.sign(&direct_payload_for(binding, "vega", "orion", 1, "hello"));
     call("POST", "/messages")
         .body(json!({
             "from": "vega", "to": "orion", "body": "hello",
             "counter": 1, "signature": sig.to_hex(),
         }))
-        .signed("vega", vega, now_ms(), nonce)
+        .signed("vega", vega, to, (now_ms(), nonce))
 }
 
 async fn home_of(s: &Server) -> HomeId {
@@ -169,15 +170,12 @@ async fn a_request_made_for_one_server_is_refused_by_another() {
     enroll(&a, &vega, Binding::V2(home_a)).await;
     enroll(&b, &vega, Binding::V2(home_b)).await;
 
-    let for_a = direct(&vega, Binding::V2(home_a), 1);
-    let (bytes_headers, bytes_body) = (for_a.headers.clone(), for_a.body.clone());
+    let for_a = direct(&vega, Binding::V2(home_a), home_a, 1);
     let (status, v) = send(&a, for_a).await;
     assert!(status < 300, "A accepts what is made for A: {status} {v}");
-    // The exact bytes, at B.
-    let mut again = call("POST", "/messages");
-    again.body = bytes_body;
-    again.headers = bytes_headers;
-    let (status, v) = send(&b, again).await;
+    // The same message body and message signature, carried by a request
+    // that is itself signed for B: the message layer refuses it.
+    let (status, v) = send(&b, direct(&vega, Binding::V2(home_a), home_b, 2)).await;
     assert_eq!(
         (status, v["error"].as_str()),
         (401, Some("invalid_signature"))
@@ -192,12 +190,12 @@ async fn v1_over_the_remote_listener_follows_the_setting() {
         let home = home_of(s).await;
         enroll(s, &vega, Binding::V2(home)).await;
     }
-    let (status, v) = send(&on, direct(&vega, Binding::V1, 2)).await;
+    let (status, v) = send(&on, direct(&vega, Binding::V1, home_of(&on).await, 2)).await;
     assert!(
         status < 300,
         "v1 is accepted while the setting is on: {status} {v}"
     );
-    let (status, v) = send(&off, direct(&vega, Binding::V1, 3)).await;
+    let (status, v) = send(&off, direct(&vega, Binding::V1, home_of(&off).await, 3)).await;
     assert_eq!(
         (status, v["error"].as_str()),
         (401, Some("signature_outdated"))

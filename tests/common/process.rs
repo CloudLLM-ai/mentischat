@@ -45,6 +45,7 @@ pub fn isolated_command(mut cmd: Command, data_dir: &Path) -> Command {
         "MENTISCHAT_OBSERVE",
         "MENTISCHAT_UNSIGNED",
         "MENTISCHAT_ACCEPT_V1_REMOTE",
+        "MENTISCHAT_PUBLIC_HOST",
         "MENTISCHAT_JOURNAL",
         "MENTISCHAT_JOURNAL_BATCH",
         "MENTISCHAT_JOURNAL_FLUSH_MS",

@@ -9,7 +9,9 @@
 //! ```
 //!
 //! `<server>` is the client's [`Daemon::base_url`](super::Daemon::base_url)
-//! in lowercase. Later contacts must present the same id: a different one,
+//! in its normal form (see [`normalize_server`]): lowercase scheme and host,
+//! no default port, no trailing slash, so spellings of one server share one
+//! pin. Later contacts must present the same id: a different one,
 //! or none at all after pinning, is [`ClientError::HomeChanged`] and the
 //! client signs nothing for that server. See [`crate::home`] for what an
 //! operator or a client does after a lost `home.key`.
@@ -23,6 +25,31 @@ use crate::signed::{Binding, HomeId};
 
 /// The name of the pin file in the client folder.
 pub const KNOWN_HOMES_FILE: &str = "known_homes";
+
+/// The pin key of `server`: scheme and host in lowercase, the port only when
+/// it is not the scheme's default, no path, query or trailing slash. A string
+/// that is not a URL is only lowercased and stripped of trailing slashes.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::client::normalize_server;
+///
+/// assert_eq!(normalize_server("HTTPS://Chat.Example.com:443/"), "https://chat.example.com");
+/// assert_eq!(normalize_server("https://chat.example.com"), "https://chat.example.com");
+/// assert_eq!(normalize_server("https://chat.example.com:9481/"), "https://chat.example.com:9481");
+/// assert_eq!(normalize_server("http://127.0.0.1:80"), "http://127.0.0.1");
+/// ```
+pub fn normalize_server(server: &str) -> String {
+    match reqwest::Url::parse(server.trim()) {
+        Ok(url) if url.host_str().is_some() => {
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{}://{host}{port}", url.scheme().to_ascii_lowercase())
+        }
+        _ => server.trim().trim_end_matches('/').to_ascii_lowercase(),
+    }
+}
 
 /// The pin file of one client folder.
 ///
@@ -78,10 +105,12 @@ impl HomePins {
                 )))
             }
         };
-        let server = server.to_ascii_lowercase();
+        let server = normalize_server(server);
         Ok(text.lines().find_map(|line| {
             let (name, id) = line.split_once(' ')?;
-            (name == server).then(|| id.trim().parse().ok()).flatten()
+            (normalize_server(name) == server)
+                .then(|| id.trim().parse().ok())
+                .flatten()
         }))
     }
 
@@ -95,7 +124,7 @@ impl HomePins {
     /// the pinned one, or none; [`ClientError::Storage`] when the file cannot
     /// be read or written.
     pub fn check(&self, server: &str, advertised: Option<HomeId>) -> Result<Binding, ClientError> {
-        let server = server.to_ascii_lowercase();
+        let server = normalize_server(server);
         match (self.pinned(&server)?, advertised) {
             (Some(pinned), Some(shown)) if pinned == shown => Ok(Binding::V2(shown)),
             (Some(pinned), shown) => Err(ClientError::HomeChanged {

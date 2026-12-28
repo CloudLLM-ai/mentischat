@@ -37,7 +37,7 @@ pub use http::{Daemon, Endpoint};
 pub use identity::{
     default_client_dir, harness_dir, harnesses_holding, has_identity, Identity, SessionLock,
 };
-pub use pins::{HomePins, KNOWN_HOMES_FILE};
+pub use pins::{normalize_server, HomePins, KNOWN_HOMES_FILE};
 pub use proxy::{channel_event, ChannelMode, CHANNEL_CAPABILITY, CHANNEL_METHOD};
 pub use session::{Client, Received, UpdatePolicy};
 pub use stream::{Arrival, ClientStream, PulledBatch, StreamEvent};
@@ -95,6 +95,21 @@ pub enum ClientError {
         /// The highest message id the ack covered.
         up_to: u64,
     },
+    /// The server advertises a home id but could not prove it holds that
+    /// home's key (`GET /home/proof` is missing or its signature does not
+    /// verify for this client's nonce and the host it dialed), so the client
+    /// pins and signs nothing for it. See [`crate::home`].
+    HomeUnproven {
+        /// The server.
+        server: String,
+    },
+    /// `MENTISCHAT_REQUIRE_V2=1` (or [`Daemon::with_require_v2`](http::Daemon::with_require_v2))
+    /// asks for a server that advertises a home id, and this one does not
+    /// (it predates v2 signed payloads).
+    HomeRequired {
+        /// The server.
+        server: String,
+    },
     /// The server presents another home id than the one this client pinned
     /// for it (or none, after pinning one), so the client signs nothing for
     /// it. See [`HomePins`] and [`crate::home`] for the recovery.
@@ -150,6 +165,14 @@ impl fmt::Display for ClientError {
                 "server {server} presents home id {}, pinned {pinned} in {}; if the server's identity was reset on purpose, check the new fingerprint with its operator and delete that server's line from the file",
                 presented.as_deref().unwrap_or("(none)"),
                 path.display()
+            ),
+            Self::HomeUnproven { server } => write!(
+                f,
+                "server {server} advertises a home id but did not prove it holds that home's key; nothing was pinned or signed"
+            ),
+            Self::HomeRequired { server } => write!(
+                f,
+                "server {server} advertises no home id and MENTISCHAT_REQUIRE_V2 asks for one; it needs MentisChat 0.7 or later"
             ),
             Self::AckUnconfirmed { up_to } => write!(
                 f,

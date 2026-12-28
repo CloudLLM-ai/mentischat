@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
 use super::ClientError;
-use crate::signed::Keypair;
+use crate::signed::{Binding, HomeId, Keypair};
 
 /// Longest the client waits for a reply: a blocking pull parks up to 30 s.
 const REPLY_LIMIT: Duration = Duration::from_secs(45);
@@ -68,6 +68,32 @@ pub struct Daemon {
     signer: Option<Arc<Signer>>,
     /// The local Unix socket to try before TCP; only for a local daemon.
     socket: Option<Arc<Path>>,
+    /// What every clone of this daemon learns once: the pin file and the
+    /// home binding.
+    shared: Arc<Shared>,
+}
+
+/// The home state shared by the clones of a [`Daemon`].
+struct Shared {
+    /// The pin file of the client folder, set by the client that owns it.
+    pins: std::sync::OnceLock<super::HomePins>,
+    /// How this daemon is signed for, learned (and proved) on first use.
+    binding: tokio::sync::OnceCell<Binding>,
+    /// Refuse a server that advertises no home even when nothing is pinned.
+    require_v2: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    /// Fresh state; `MENTISCHAT_REQUIRE_V2=1` turns the requirement on.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pins: std::sync::OnceLock::new(),
+            binding: tokio::sync::OnceCell::new(),
+            require_v2: std::sync::atomic::AtomicBool::new(
+                std::env::var("MENTISCHAT_REQUIRE_V2").is_ok_and(|v| v == "1"),
+            ),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -104,6 +130,7 @@ impl Daemon {
             kind: Kind::Local(addr),
             signer: None,
             socket: None,
+            shared: Shared::new(),
         }
     }
 
@@ -236,6 +263,7 @@ impl Daemon {
             })),
             signer: None,
             socket: None,
+            shared: Shared::new(),
         })
     }
 
@@ -337,8 +365,13 @@ impl Daemon {
             (Kind::Remote(r), Some(signer)) => {
                 let nonce = crate::invite::random_id()
                     .map_err(|e| ClientError::Transport(format!("no random bytes: {e}")))?;
-                let signed =
-                    crate::remote::signed_query(&signer.keys, &r.host, &target, (now_ms(), nonce));
+                let signed = crate::remote::signed_query_for(
+                    self.signing_binding(),
+                    &signer.keys,
+                    &r.host,
+                    &target,
+                    (now_ms(), nonce),
+                );
                 let scheme = if r.base.starts_with("https") {
                     "wss"
                 } else {
@@ -347,6 +380,143 @@ impl Daemon {
                 Ok(format!("{scheme}://{}{signed}", r.host))
             }
             (Kind::Remote(_), None) => Err(ClientError::Usage("not signing".into())),
+        }
+    }
+
+    async fn timed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        sign: bool,
+    ) -> Result<(u16, Value), ClientError> {
+        tokio::time::timeout(REPLY_LIMIT, self.exchange(method, path, body, sign))
+            .await
+            .map_err(|_| ClientError::Transport("timed out".into()))?
+    }
+
+    /// Give this daemon (and every clone of it) the pin file of the client
+    /// folder it is used from; the first one given stays. Until then
+    /// [`binding`](Self::binding) refuses and requests are signed v1.
+    pub fn attach_pins(&self, pins: super::HomePins) {
+        let _ = self.shared.pins.set(pins);
+    }
+
+    /// Require a home even from a server nothing is pinned for: a server
+    /// that advertises none is then refused with
+    /// [`ClientError::HomeRequired`]. `MENTISCHAT_REQUIRE_V2=1` sets it for
+    /// every daemon made after it; this overrides it for this one.
+    pub fn with_require_v2(self, require: bool) -> Self {
+        self.shared
+            .require_v2
+            .store(require, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// The authority (`host[:port]`) the daemon is dialed at, as its `Host`
+    /// header shows it.
+    fn authority(&self) -> String {
+        match &self.kind {
+            Kind::Local(addr) => addr.to_string(),
+            Kind::Remote(r) => r.host.clone(),
+        }
+    }
+
+    /// The form this daemon is signed for once its binding is known: v2 for
+    /// its home, v1 before that (or when it has none).
+    fn signing_binding(&self) -> Binding {
+        self.shared.binding.get().copied().unwrap_or(Binding::V1)
+    }
+
+    /// Learn, prove and pin this daemon's home if that has not happened yet
+    /// (a no-op for a daemon with no pin file).
+    ///
+    /// # Errors
+    ///
+    /// As [`binding`](Self::binding).
+    pub async fn ensure_bound(&self) -> Result<(), ClientError> {
+        if self.shared.pins.get().is_some() {
+            self.binding().await?;
+        }
+        Ok(())
+    }
+
+    /// How this daemon is signed for: v2, bound to its home id, when
+    /// `GET /health` advertises `signed_v2` and a `home` and the daemon proves
+    /// it holds that home's key (`GET /home/proof`, see [`crate::home`]); v1
+    /// for a daemon that advertises no home and has none pinned. The home is
+    /// pinned in the client folder's `known_homes` on first contact and
+    /// proved again, and compared with the pin, on every first use per
+    /// process. Learned once and shared by the clones of this daemon.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::HomeUnproven`] when the proof is missing or wrong;
+    /// [`ClientError::HomeChanged`] when the home differs from the pinned one
+    /// or is no longer advertised; [`ClientError::HomeRequired`] when v2 is
+    /// required and no home is advertised; [`ClientError::Usage`] without a
+    /// pin file; [`ClientError::Transport`] when the daemon cannot be reached.
+    pub async fn binding(&self) -> Result<Binding, ClientError> {
+        self.shared
+            .binding
+            .get_or_try_init(|| self.learn_binding())
+            .await
+            .copied()
+    }
+
+    async fn learn_binding(&self) -> Result<Binding, ClientError> {
+        let pins = self
+            .shared
+            .pins
+            .get()
+            .ok_or_else(|| ClientError::Usage("this daemon has no home pin file".into()))?;
+        // A daemon that answers `/health` with an error advertises nothing.
+        let health = match self.timed("GET", "/health", None, false).await? {
+            (200..=299, health) => health,
+            _ => Value::Null,
+        };
+        let v2 = health["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == crate::FEATURE_SIGNED_V2));
+        let advertised = health["home"]
+            .as_str()
+            .filter(|_| v2)
+            .and_then(|h| h.parse::<HomeId>().ok());
+        let server = self.base_url();
+        if let Some(home) = advertised {
+            self.prove_home(&server, home).await?;
+        } else if self
+            .shared
+            .require_v2
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && pins.pinned(&server)?.is_none()
+        {
+            return Err(ClientError::HomeRequired { server });
+        }
+        pins.check(&server, advertised)
+    }
+
+    /// Ask the daemon to prove it holds the key of `home`, and check it.
+    async fn prove_home(&self, server: &str, home: HomeId) -> Result<(), ClientError> {
+        let unproven = || ClientError::HomeUnproven {
+            server: server.to_string(),
+        };
+        let nonce = crate::invite::random_id()
+            .map_err(|e| ClientError::Transport(format!("no random bytes: {e}")))?;
+        let path = format!("/home/proof?nonce={}", crate::signed::hex_encode(&nonce));
+        let (status, body) = self.timed("GET", &path, None, false).await?;
+        let sig = body["sig"]
+            .as_str()
+            .and_then(|s| s.parse::<crate::signed::Signature>().ok());
+        match sig {
+            Some(sig)
+                if (200..300).contains(&status)
+                    && body["home"].as_str() == Some(&home.to_hex())
+                    && crate::home::verify_home_proof(&home, &nonce, &self.authority(), &sig) =>
+            {
+                Ok(())
+            }
+            _ => Err(unproven()),
         }
     }
 
@@ -363,9 +533,10 @@ impl Daemon {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
-        let (status, value) = tokio::time::timeout(REPLY_LIMIT, self.exchange(method, path, body))
-            .await
-            .map_err(|_| ClientError::Transport("timed out".into()))??;
+        if self.signer.is_some() {
+            self.ensure_bound().await?;
+        }
+        let (status, value) = self.timed(method, path, body, true).await?;
         if (200..300).contains(&status) {
             return Ok(value);
         }
@@ -386,6 +557,7 @@ impl Daemon {
         method: &str,
         path: &str,
         body: Option<&Value>,
+        sign: bool,
     ) -> Result<(u16, Value), ClientError> {
         let payload = body.map(Value::to_string).unwrap_or_default();
         match &self.kind {
@@ -402,7 +574,7 @@ impl Daemon {
                 }
             }
             Kind::Remote(remote) => {
-                self.exchange_remote(remote, method, path, payload.into_bytes())
+                self.exchange_remote(remote, method, path, payload.into_bytes(), sign)
                     .await
             }
         }
@@ -414,6 +586,7 @@ impl Daemon {
         method: &str,
         path: &str,
         payload: Vec<u8>,
+        sign: bool,
     ) -> Result<(u16, Value), ClientError> {
         let transport = |e: reqwest::Error| ClientError::Transport(describe(&e));
         let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -421,12 +594,13 @@ impl Daemon {
         let mut request = remote
             .http
             .request(method.clone(), format!("{}{path}", remote.base));
-        if let Some(signer) = &self.signer {
+        if let (Some(signer), true) = (&self.signer, sign) {
             let nonce = crate::invite::random_id()
                 .map_err(|e| ClientError::Transport(format!("no random bytes: {e}")))?;
             request = request.header(
                 reqwest::header::AUTHORIZATION,
-                crate::remote::authorization(
+                crate::remote::authorization_for(
+                    self.signing_binding(),
                     &signer.agent,
                     &signer.keys,
                     (&remote.host, method.as_str(), path),

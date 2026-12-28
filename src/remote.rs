@@ -52,12 +52,16 @@ use sha2::{Digest, Sha256};
 
 use crate::bus::Bus;
 use crate::names::AgentName;
-use crate::signed::{hex_decode, hex_encode, Keypair, PublicKey, Signature};
+use crate::signed::{
+    hex_decode, hex_encode, verify_bound, Binding, BindingError, Keypair, PublicKey, Signature,
+};
 
 /// The `Authorization` scheme.
 pub const AUTH_SCHEME: &str = "MentisChat";
 /// Domain tag of a request signature, so it is valid for nothing else.
 const DOMAIN: &[u8] = b"mentischat-http/v1\0";
+/// Domain tag of a request signature that names the destination home.
+const DOMAIN_V2: &[u8] = b"mentischat-http/v2\0";
 /// How far a request's timestamp may be from the server's clock.
 pub const WINDOW_MS: u64 = 60_000;
 /// Nonces remembered for the window; past this the server answers `429`.
@@ -114,7 +118,47 @@ pub fn signing_payload(
     nonce: &[u8; 16],
     body: &[u8],
 ) -> Vec<u8> {
-    let mut out = DOMAIN.to_vec();
+    payload_for(Binding::V1, host, method, target, ts_ms, nonce, body)
+}
+
+/// [`signing_payload`] in the form `binding` names: [`Binding::V1`] is the
+/// same bytes; [`Binding::V2`] starts `mentischat-http/v2\0`, then the
+/// 32-byte home id of the daemon the request is for, then the same fields, so
+/// a request signed for one daemon is valid at that daemon only.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::remote::{payload_for, signing_payload};
+/// use mentischat::signed::{Binding, HomeId};
+///
+/// let (a, b) = (HomeId::from_bytes([1; 32]), HomeId::from_bytes([2; 32]));
+/// let args = ("chat.example.com", "GET", "/inboxes/a", 1, [0u8; 16]);
+/// let v1 = payload_for(Binding::V1, args.0, args.1, args.2, args.3, &args.4, b"");
+/// assert_eq!(v1, signing_payload(args.0, args.1, args.2, args.3, &args.4, b""));
+/// let for_a = payload_for(Binding::V2(a), args.0, args.1, args.2, args.3, &args.4, b"");
+/// let for_b = payload_for(Binding::V2(b), args.0, args.1, args.2, args.3, &args.4, b"");
+/// assert!(for_a.starts_with(b"mentischat-http/v2\0"));
+/// assert_ne!(for_a, for_b);
+/// assert_ne!(for_a, v1);
+/// ```
+pub fn payload_for(
+    binding: Binding,
+    host: &str,
+    method: &str,
+    target: &str,
+    ts_ms: u64,
+    nonce: &[u8; 16],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = match binding {
+        Binding::V1 => DOMAIN.to_vec(),
+        Binding::V2(home) => {
+            let mut out = DOMAIN_V2.to_vec();
+            out.extend_from_slice(home.as_bytes());
+            out
+        }
+    };
     put(&mut out, host.to_ascii_lowercase().as_bytes());
     put(&mut out, method.as_bytes());
     put(&mut out, target.as_bytes());
@@ -124,15 +168,31 @@ pub fn signing_payload(
     out
 }
 
-/// The `Authorization` header value that signs a request as `agent`.
+/// The `Authorization` header value that signs a request as `agent` in the
+/// v1 form (see [`authorization_for`]).
 pub fn authorization(
+    agent: &str,
+    keys: &Keypair,
+    request: (&str, &str, &str),
+    body: &[u8],
+    stamp: (u64, [u8; 16]),
+) -> String {
+    authorization_for(Binding::V1, agent, keys, request, body, stamp)
+}
+
+/// The `Authorization` header value that signs a request as `agent` in the
+/// form `binding` names (see [`payload_for`]).
+pub fn authorization_for(
+    binding: Binding,
     agent: &str,
     keys: &Keypair,
     (host, method, target): (&str, &str, &str),
     body: &[u8],
     (ts_ms, nonce): (u64, [u8; 16]),
 ) -> String {
-    let sig = keys.sign(&signing_payload(host, method, target, ts_ms, &nonce, body));
+    let sig = keys.sign(&payload_for(
+        binding, host, method, target, ts_ms, &nonce, body,
+    ));
     format!(
         "{AUTH_SCHEME} agent={agent} ts={ts_ms} nonce={} sig={}",
         hex_encode(&nonce),
@@ -147,9 +207,22 @@ pub fn signed_query(
     agent_keys: &Keypair,
     host: &str,
     target: &str,
+    stamp: (u64, [u8; 16]),
+) -> String {
+    signed_query_for(Binding::V1, agent_keys, host, target, stamp)
+}
+
+/// [`signed_query`] in the form `binding` names (see [`payload_for`]).
+pub fn signed_query_for(
+    binding: Binding,
+    agent_keys: &Keypair,
+    host: &str,
+    target: &str,
     (ts_ms, nonce): (u64, [u8; 16]),
 ) -> String {
-    let sig = agent_keys.sign(&signing_payload(host, "GET", target, ts_ms, &nonce, b""));
+    let sig = agent_keys.sign(&payload_for(
+        binding, host, "GET", target, ts_ms, &nonce, b"",
+    ));
     let joiner = if target.contains('?') { '&' } else { '?' };
     format!(
         "{target}{joiner}mc_ts={ts_ms}&mc_nonce={}&mc_sig={}",
@@ -423,7 +496,7 @@ enum Access {
 fn classify(method: &Method, path: &str) -> Access {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method.as_str(), segments.as_slice()) {
-        ("GET", ["health"] | ["skill"] | ["home"]) => Access::Public,
+        ("GET", ["health"] | ["skill"] | ["home"] | ["home", "proof"]) => Access::Public,
         ("POST", ["agents"]) => Access::Open,
         ("GET", ["agents"]) => Access::Anyone,
         ("PUT", ["agents", _, "key"]) => Access::Open,
@@ -767,6 +840,13 @@ async fn guard_scoped(
         .or_else(|| parts.uri.host())
         .unwrap_or_default()
         .to_string();
+    if guard
+        .bus
+        .public_host()
+        .is_some_and(|own| !own.eq_ignore_ascii_case(&host))
+    {
+        return fail(&guard, ip, now, "not this server's host");
+    }
     let header_creds = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -803,16 +883,29 @@ async fn guard_scoped(
     let Some(key) = key else {
         return fail(&guard, ip, now, "unknown agent or no key bound");
     };
-    let payload = signing_payload(
-        &host,
-        parts.method.as_str(),
-        &target,
-        creds.ts_ms,
-        &creds.nonce,
-        &bytes,
+    let signed = verify_bound(
+        &key,
+        &creds.sig,
+        guard.bus.home(),
+        guard.bus.accept_v1_remote(),
+        |binding| {
+            payload_for(
+                binding,
+                &host,
+                parts.method.as_str(),
+                &target,
+                creds.ts_ms,
+                &creds.nonce,
+                &bytes,
+            )
+        },
     );
-    if key.verify(&payload, &creds.sig).is_err() {
-        return fail(&guard, ip, now, "bad signature");
+    match signed {
+        Ok(_) => {}
+        Err(BindingError::V1Refused) => {
+            return fail(&guard, ip, now, "request signature v1 is not accepted");
+        }
+        Err(BindingError::Bad) => return fail(&guard, ip, now, "bad signature"),
     }
     if !guard.fresh(creds.nonce, now) {
         return fail(&guard, ip, now, "replayed or too many requests");

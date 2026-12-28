@@ -113,6 +113,9 @@ test('unread room posts are counted for the operator, and marked read together',
   assert.deepEqual(said, [['no', false]], 'a room that failed is said');
   await readrooms();
   assert.deepEqual(said[1], ['All rooms marked read', undefined]);
+  const sent = posts.length;
+  await Promise.all([readrooms(), readrooms()]);
+  assert.equal(posts.length, sent + 2, 'a second click while the first runs sends nothing');
 
   state.overview.rooms = [room('quiet', 0)];
   context.showTotals(state.overview);

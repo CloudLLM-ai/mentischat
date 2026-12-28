@@ -652,13 +652,20 @@ function closeAgentModal() {
 
 // Mark every room read for the operator. The daemon stops at each room's newest
 // post, so what arrives afterwards stays unread.
+// A second click while the first is under way does nothing.
 async function markRoomsRead() {
-  const rooms = state.overview.rooms.filter(roomUnread);
-  const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: Number.MAX_SAFE_INTEGER })));
-  const failed = done.find(d => d.status === 'rejected');
-  if (failed) toast(failed.reason.message, false);
-  else toast('All rooms marked read');
-  await refreshOverview(true);
+  if (state.markingRead) return;
+  state.markingRead = true;
+  try {
+    const rooms = state.overview.rooms.filter(roomUnread);
+    const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: Number.MAX_SAFE_INTEGER })));
+    const failed = done.find(d => d.status === 'rejected');
+    if (failed) toast(failed.reason.message, false);
+    else toast('All rooms marked read');
+    await refreshOverview(true);
+  } finally {
+    state.markingRead = false;
+  }
 }
 
 function renderRooms() {

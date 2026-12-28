@@ -111,7 +111,11 @@ impl Dashboard {
             self.activity.paste(text);
             return;
         }
-        if self.overlay.is_some() || self.log_popup.is_some() || self.removal.is_some() {
+        if self.confirm_quit
+            || self.overlay.is_some()
+            || self.log_popup.is_some()
+            || self.removal.is_some()
+        {
             return;
         }
         if self.composing() && self.room_prompt.is_none() && self.env_edit.is_none() {

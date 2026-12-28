@@ -341,8 +341,10 @@ fn keys_scroll_focus_and_quit() {
     dash.on_key(KeyCode::Tab, none);
     assert_eq!(dash.focus(), Focus::Agents);
 
-    assert!(dash.on_key(KeyCode::Char('q'), none));
-    assert!(dash.on_key(KeyCode::Esc, none));
+    assert!(!dash.on_key(KeyCode::Char('q'), none));
+    assert!(dash.on_key(KeyCode::Char('y'), none));
+    assert!(!dash.on_key(KeyCode::Esc, none));
+    assert!(dash.on_key(KeyCode::Char('y'), none));
     assert!(dash.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(!dash.on_key(KeyCode::Char('c'), none));
 }

@@ -1,13 +1,17 @@
-// Run with node --test tests/world_operator.mjs. The Operator of the dashboard's World view
-// (src/dashboard_static/world/operator.js) is an eccentric conductor: a white-tie tailcoat cut
-// short at the front with two long tails behind, and wild white hair.
+// Run with node --test tests/world_operator.mjs. The Conductor of the dashboard's World view (the
+// operator's figure, src/dashboard_static/world/operator.js) is a concert conductor in white tie: a
+// white bow tie and waistcoat, a dark grey tailcoat cut short at the front with two long tails
+// behind, grey trousers, and a full white mane.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { OPERATOR_HAIR, OPERATOR_INKS, OPERATOR_PICTURES } from '../src/dashboard_static/world/operator.js';
+import {
+  CONDUCTOR, OPERATOR_BOW_TIE, OPERATOR_COAT, OPERATOR_HAIR, OPERATOR_INKS, OPERATOR_LAPEL, OPERATOR_PICTURES,
+  OPERATOR_TROUSERS, OPERATOR_WAISTCOAT, worldName,
+} from '../src/dashboard_static/world/operator.js';
 
 const ARMS = ['down', 'up'], VIEWS = ['front', 'side', 'back'];
-const COAT = 'tTu', TROUSERS = 'pPq', SHOE = 'B';
+const COAT = OPERATOR_COAT, TROUSERS = OPERATOR_TROUSERS, SHOE = 'B';
 const pictures = ARMS.flatMap(arm => VIEWS.flatMap(view => OPERATOR_PICTURES[arm][view].map((rows, pose) => ({ arm, view, pose, rows }))));
 const colour = new Map(OPERATOR_INKS);
 
@@ -73,7 +77,7 @@ test('the tailcoat is cut short in front and its tails hang behind to the knees'
       const middle = pixels(rows.slice(WAIST), COAT).filter(([x]) => x >= 15 && x <= 26);
       assert.deepEqual(middle, [], `${name}: no coat over the trousers in front`);
       assert.ok(pixels(rows.slice(WAIST), COAT).length >= 8, `${name}: the tails peek out at the sides`);
-      assert.ok(pixels(rows.slice(WAIST - 3, WAIST), '12').length > 0, `${name}: the white waistcoat under the cut`);
+      assert.ok(pixels(rows.slice(WAIST - 3, WAIST), OPERATOR_WAISTCOAT).length > 0, `${name}: the white waistcoat under the cut`);
     } else {
       assert.ok(lastRow(rows, COAT) >= knees, `${name}: the tails reach the back of the knees`);
     }
@@ -102,14 +106,72 @@ test('the tailcoat is cut short in front and its tails hang behind to the knees'
   }
 });
 
-test('the bow tie, the gold and the baton still mark the Operator', () => {
+test('the mane is big: wide past the shoulders, down to the collar, and white', () => {
+  for (const { arm, view, pose, rows } of pictures) {
+    const name = `${arm} ${view} ${pose}`, hair = pixels(rows, OPERATOR_HAIR);
+    assert.ok(hair.length > 500, `${name}: a full mane (${hair.length})`);
+    const light = hair.filter(([x, y]) => 'hH'.includes(rows[y][x])).length;
+    assert.ok(light > hair.length * 0.6, `${name}: mostly white`);
+    // The shoulders of the coat (arms down), and how far the hair reaches past them and down.
+    const shoulders = pixels(OPERATOR_PICTURES.down[view][pose], COAT).filter(([, y]) => y <= WAIST - 6);
+    const width = Math.max(...hair.map(([x]) => x)) - Math.min(...hair.map(([x]) => x)) + 1;
+    if (view !== 'side') {
+      const shoulderWidth = Math.max(...shoulders.map(([x]) => x)) - Math.min(...shoulders.map(([x]) => x)) + 1;
+      assert.ok(width >= 34 && width > shoulderWidth + 10, `${name}: the mane flares wider than the shoulders (${width})`);
+    } else {
+      assert.ok(width >= 26, `${name}: the mane sweeps far back (${width})`);
+    }
+    // Swept back and down: seen from the side or the back, hair lies below the top of the coat.
+    const collar = firstRow(OPERATOR_PICTURES.down[view][0], COAT);
+    if (view !== 'front') assert.ok(hair.some(([, y]) => y >= collar + 1), `${name}: hair over the collar`);
+  }
+  // In the back view the hair lies over the collar in the middle, in front of the coat.
+  for (const rows of OPERATOR_PICTURES.down.back) {
+    const collar = firstRow(rows, COAT);
+    assert.ok(pixels(rows.slice(collar, collar + 3), OPERATOR_HAIR).some(([x]) => x >= 18 && x <= 23), 'over the collar at the back');
+  }
+});
+
+test('he wears white tie: white bow tie, white waistcoat with buttons, grey tails and trousers', () => {
+  const grey = c => { const r = c >> 16, g = (c >> 8) & 255, b = c & 255; return Math.max(r, g, b) - Math.min(r, g, b) <= 24; };
+  for (const letter of OPERATOR_BOW_TIE[0] + OPERATOR_WAISTCOAT.slice(0, 1)) assert.ok(luma(colour.get(letter)) > 0.9, `${letter} is white`);
+  for (const letter of COAT + TROUSERS) assert.ok(grey(colour.get(letter)), `${letter} is grey, not navy or black`);
+  assert.ok(luma(colour.get('T')) < 0.4, 'the tailcoat is a dark grey');
+  assert.ok(luma(colour.get('p')) > luma(colour.get('T')), 'the trousers are lighter than the coat');
+  assert.ok(luma(colour.get(OPERATOR_LAPEL)) < luma(colour.get('u')), 'satin lapels darker than the coat');
   for (const { arm, view, pose, rows } of pictures) {
     const name = `${arm} ${view} ${pose}`;
-    if (view === 'front') {
-      assert.ok(pixels(rows, '@').length > 0, `${name}: bow tie`);
-      assert.ok(pixels(rows, '1').length > 10, `${name}: white shirt front`);
-    }
-    if (view === 'front') assert.ok(pixels(rows, '6').length > 0, `${name}: gold button`);
+    if (view !== 'front') continue;
+    // The bow: two white wings either side of a knot, outlined, right under the chin.
+    const knot = pixels(rows, '@'), wings = pixels(rows, OPERATOR_BOW_TIE[0]);
+    assert.equal(knot.length, 2, `${name}: the knot`);
+    const [ky] = [knot[0][1]], chin = lastRow(rows.slice(0, ky), 'sSd');
+    assert.ok(ky - chin <= 3, `${name}: under the chin`);
+    assert.ok(wings.filter(([x]) => x < 20).length >= 4 && wings.filter(([x]) => x > 21).length >= 4, `${name}: both wings`);
+    assert.equal(rows[ky - 1][20] + rows[ky + 1][20], 'OO', `${name}: the knot pinches the bow`);
+    // The waistcoat buttons: a short column down the middle, one row apart.
+    const buttons = pixels(rows, 'b');
+    assert.ok(buttons.length >= 3 && buttons.every(([x]) => x === buttons[0][0]), `${name}: a column of buttons`);
+    assert.ok(buttons.every(([, y], i) => i === 0 || y - buttons[i - 1][1] === 2), `${name}: evenly spaced`);
+    assert.ok(pixels(rows, OPERATOR_WAISTCOAT.slice(0, 2)).length >= 15, `${name}: the white waistcoat`);
+    assert.ok(pixels(rows, OPERATOR_LAPEL).length >= 12, `${name}: the lapels`);
+  }
+});
+
+test('the baton and the gold still mark the Conductor', () => {
+  for (const { arm, view, pose, rows } of pictures) {
+    const name = `${arm} ${view} ${pose}`;
+    if (view === 'front') assert.ok(pixels(rows, '1').length > 6, `${name}: white shirt front and cuffs`);
     if (arm === 'up') assert.ok(pixels(rows, '8').length > 6 && pixels(rows, '6').length > 0, `${name}: the baton with its gold grip`);
   }
+});
+
+test('the World calls the operator the Conductor, and nobody else', () => {
+  assert.equal(CONDUCTOR, 'Conductor');
+  assert.equal(worldName('Operator', 'Operator'), 'Conductor');
+  assert.equal(worldName('operator', 'Operator'), 'Conductor', 'any case');
+  assert.equal(worldName('Maestro', 'maestro'), 'Conductor', 'whatever the operator is named');
+  assert.equal(worldName('Alpha', 'Operator'), 'Alpha');
+  assert.equal(worldName('Operator', null), 'Operator', 'no operator known');
+  assert.equal(worldName('Operators', 'Operator'), 'Operators');
 });

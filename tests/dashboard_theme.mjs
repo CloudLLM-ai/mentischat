@@ -257,6 +257,31 @@ test('Mark all read clears only the rooms and the posts the Rooms table showed',
   assert.match(shown().page, />fresh<\/span> <span class="badge badge-yellow">1 unread</, 'the refresh after it draws them');
 });
 
+test('a room whose automatic read is still on its way is not taken as read', async () => {
+  const {context, daemon, overview, reply, next, read, said, actions} = roomsPage({lobby: [1, 2, 3], ops: [4]});
+  // The operator opened lobby, which told the daemon it was shown, and came
+  // back to Rooms before the daemon answered.
+  context.markShown('lobby', [{id: 1}, {id: 2}, {id: 3}]);
+  const opened = await next('/rooms/lobby/read');
+  const click = actions.readrooms();
+  const lobby = await next('/rooms/lobby/read'), ops = await next('/rooms/ops/read');
+  assert.equal(lobby.upTo, 3);
+  // The automatic read fails late, and so does this one for lobby.
+  read(opened, 'Failed to fetch');
+  read(ops);
+  read(lobby, 'room is paused');
+  reply(await next('/overview'), 200, overview());
+  await click;
+  assert.deepEqual(said, [['Not marked read: lobby (room is paused). 1 room marked.', false, true]]);
+
+  const again = actions.readrooms();
+  read(await next('/rooms/lobby/read'));
+  reply(await next('/overview'), 200, overview());
+  await again;
+  assert.deepEqual(said[1], ['All rooms marked read']);
+  assert.equal(daemon.get('lobby').read, 3);
+});
+
 test('a room lists the operator first as You, without a count, and does not count it', () => {
   const { app, context, state } = page();
   const member = (agent, role, unread) => ({agent, role, unread});

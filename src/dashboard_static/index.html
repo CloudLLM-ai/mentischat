@@ -159,7 +159,11 @@ const state = {
   envOpen: false,
   envDrafts: {},
   openCards: new Set(),
-  openFolds: new Set(), readUpTo: new Map(),
+  openFolds: new Set(),
+  // How far each room (by lower-case name) has been asked to be marked read
+  // for the operator, so a room on screen is not asked twice; and how far the
+  // daemon has said it is, which alone lets Mark all read skip a room.
+  readUpTo: new Map(), readDone: new Map(),
   // What Mark all read clears: the rooms the Rooms table last drew with unread
   // posts, each with the newest message id it showed (`{ room, upTo }`).
   readCutoffs: [],
@@ -653,23 +657,32 @@ function closeAgentModal() {
   modalReturn = null;
 }
 
+// The daemon has marked `room` read for the operator up to `upTo`.
+function noteRead(room, upTo) {
+  const key = lower(room);
+  state.readDone.set(key, Math.max(state.readDone.get(key) || 0, upTo));
+  state.readUpTo.set(key, Math.max(state.readUpTo.get(key) || 0, upTo));
+}
+
 // Mark every room read for the operator, each up to the newest post the Rooms
 // table showed for it (`state.readCutoffs`, taken from `newest` in the
 // overview it drew): posts and rooms the table did not show stay unread, such
 // as those a poll took in without drawing it while the operator typed, and so
 // does what arrives after the click; ids only grow, so a room deleted and made
-// again keeps its posts. The rooms that fail are named with how many were
-// marked; the next click tries only the rooms still unread. A second click
-// while the first is under way does nothing.
+// again keeps its posts. A room is skipped only when the daemon has said it
+// is read that far; one whose read is still on its way is asked again. The
+// rooms that fail are named with how many were marked; the next click tries
+// only the rooms still unread. A second click while the first is under way
+// does nothing.
 async function markRoomsRead() {
   if (state.markingRead) return;
   state.markingRead = true;
   try {
-    const rooms = state.readCutoffs.filter(r => r.upTo > (state.readUpTo.get(lower(r.room)) || 0));
+    const rooms = state.readCutoffs.filter(r => r.upTo > (state.readDone.get(lower(r.room)) || 0));
     const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: r.upTo })));
     const failed = new Map();
     rooms.forEach((r, i) => {
-      if (done[i].status === 'fulfilled') return state.readUpTo.set(lower(r.room), Math.max(state.readUpTo.get(lower(r.room)) || 0, r.upTo));
+      if (done[i].status === 'fulfilled') return noteRead(r.room, r.upTo);
       const why = done[i].reason.message;
       failed.set(why, [...(failed.get(why) || []), r.room]);
     });
@@ -942,7 +955,11 @@ function markShown(room, messages) {
   const key = lower(room), before = state.readUpTo.get(key) || 0;
   if (newest <= before) return;
   state.readUpTo.set(key, newest);
-  post(`/rooms/${enc(room)}/read`, { upTo: newest }).catch(() => state.readUpTo.set(key, before));
+  // Only the daemon's answer counts as read; a failure lets the room be asked
+  // again, unless something since has asked further.
+  post(`/rooms/${enc(room)}/read`, { upTo: newest }).then(() => noteRead(room, newest), () => {
+    if (state.readUpTo.get(key) === newest) state.readUpTo.set(key, Math.max(before, state.readDone.get(key) || 0));
+  });
 }
 
 function drawChat(r, st, held = null) {

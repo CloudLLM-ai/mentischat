@@ -361,40 +361,87 @@ async fn wrong_current_pins_on_the_pin_change_route_are_limited() {
 }
 
 /// Failed logins from an IPv6 client are counted against it alone: an IPv4
-/// client is not limited by them.
+/// client is not limited by them, and neither is the local listener.
 #[tokio::test]
 async fn failed_logins_from_an_ipv6_client_do_not_limit_an_ipv4_one() {
     let dir = tempfile::tempdir().unwrap();
     let bus = Arc::new(Bus::new(&dir.path().join("dash")).unwrap());
-    let app = mentischat::build_router_with(
-        bus.clone(),
-        DashboardConfig {
-            pin: Some("424242".into()),
-            dir: Some(dir.path().join("dash")),
-            operator: None,
-            secure_cookies: false,
-            ..Default::default()
-        },
+    let config = DashboardConfig {
+        pin: Some("424242".into()),
+        dir: Some(dir.path().join("dash")),
+        operator: None,
+        secure_cookies: false,
+        ..Default::default()
+    };
+    let local = mentischat::build_router_with(bus.clone(), config.clone());
+    let remote = mentischat::build_remote_router(bus, HOST.parse().unwrap(), Some(config));
+    let login_from = |app: axum::Router, peer: &str, pin: &str| {
+        let mut req = login_form(pin);
+        let peer: std::net::IpAddr = peer.parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::new(peer, 40000)));
+        async move { send(&app, req).await }
+    };
+    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
+        assert_eq!(
+            login_from(remote.clone(), "2001:db8::1", "0000")
+                .await
+                .status,
+            303
+        );
+    }
+    assert_eq!(
+        login_from(remote.clone(), "2001:db8::1", "424242")
+            .await
+            .location(),
+        "/dashboard/login?error=1"
     );
+    // Another remote client and the local listener are not affected.
+    assert!(login_from(remote.clone(), "192.0.2.7", "424242")
+        .await
+        .cookie()
+        .is_some());
+    assert_eq!(
+        login_from(local.clone(), "127.0.0.1", "424242")
+            .await
+            .location(),
+        "/dashboard"
+    );
+}
+
+/// The remote listener's budget is not shared: a client that has used its
+/// misses cannot lock the others out, however many other clients fail too,
+/// until the global ceiling; the local sign-in stays open throughout.
+#[tokio::test]
+async fn one_remote_address_cannot_lock_out_the_operator() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(&dir.path().join("dash")).unwrap());
+    let config = DashboardConfig {
+        pin: Some("424242".into()),
+        dir: Some(dir.path().join("dash")),
+        ..Default::default()
+    };
+    let remote = mentischat::build_remote_router(bus, HOST.parse().unwrap(), Some(config));
     let login_from = |peer: &str, pin: &str| {
         let mut req = login_form(pin);
         let peer: std::net::IpAddr = peer.parse().unwrap();
         req.extensions_mut()
             .insert(axum::extract::ConnectInfo(SocketAddr::new(peer, 40000)));
-        send(&app, req)
+        send(&remote, req)
     };
-    for _ in 0..PIN_ATTEMPTS_PER_CLIENT {
-        assert_eq!(login_from("::1", "0000").await.status, 303);
+    // Address A uses up its misses; addresses C and D add more, so the total
+    // is past the old shared budget of 6 an hour.
+    for _ in 0..30 {
+        login_from("198.51.100.9", "0000").await;
     }
-    assert_eq!(
-        login_from("::1", "424242").await.location(),
-        "/dashboard/login?error=1"
-    );
-    // Another IPv4 client is not affected.
-    assert_eq!(
-        login_from("127.0.0.1", "424242").await.location(),
-        "/dashboard?failedAttempts=5"
-    );
+    for other in ["198.51.100.10", "198.51.100.11", "198.51.100.12"] {
+        login_from(other, "0000").await;
+    }
+    assert!(login_from("198.51.100.9", "424242")
+        .await
+        .cookie()
+        .is_none());
+    assert!(login_from("203.0.113.5", "424242").await.cookie().is_some());
 }
 
 /// Posts must come from the dashboard's own page: the right `Origin` (or

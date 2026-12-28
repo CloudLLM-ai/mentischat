@@ -715,32 +715,51 @@ Login, setup-code and current-PIN checks share the same limits. The next
 successful login reports the number of failed checks since the previous login.
 Blocked requests never test the PIN.
 
-- Five failures from an IPv4 address or IPv6 /64 in a rolling day trigger a
-  five-minute wait. Further failures double the wait while those misses remain
-  in the window, up to a day.
-- Across all clients, six failures in a rolling hour or 24 in a rolling day
-  stop checks until a slot opens. The local listener has its own budget.
-- **After 96 remote failures since the last good sign-in, sign in locally** at
-  `http://127.0.0.1:9480/dashboard` (adjust the port if needed). This clears
-  remote lockouts. Use the local listener directly, even if a proxy on the
-  same host serves the remote port. Never proxy the local listener publicly.
+- Failed attempts on the remote listener are counted **per client address**
+  (an IPv4 address or IPv6 /64), so one address that has used its budget
+  does not lock out another, the operator's included. Five failures from an
+  address in a rolling day trigger a five-minute wait there; further failures
+  double the wait while those misses remain in the window, up to a day (about
+  13 guesses a day from one address). An address that has failed 24 times
+  since the last good sign-in waits for a local sign-in. At most 128 addresses
+  are remembered; a new one evicts the one with the fewest failures, whose
+  failures still count in the next point.
+- **After 96 remote failures from all addresses together since the last good
+  sign-in, sign in locally** at `http://127.0.0.1:9480/dashboard` (adjust the
+  port if needed). This clears every remote lockout. One address stops at 24,
+  so it cannot reach 96 alone; a guesser with many addresses stops at 96. Use
+  the local listener directly, even if a proxy on the same host serves the
+  remote port. Never proxy the local listener publicly.
+- The local listener cannot tell its clients apart (any process on the host
+  reaches it, from any `127.0.0.0/8` source), so it has one budget and no
+  lockout: five free failures, then a wait of 30 seconds doubling to a
+  ceiling of 15 minutes, until the next correct PIN. A process hammering
+  loopback can slow the local sign-in, never lock it out for a day, and is
+  held to about 100 guesses a day.
+- **Behind a TLS proxy** on the same or another host, every remote client
+  reaches the daemon from the proxy's address, so they share one address's
+  budget: 24 failures lock the remote dashboard for all of them until a local
+  sign-in, and the daemon does not trust `X-Forwarded-For`. The 96 total is
+  then the same bound. Prefer the proxy's own rate limits, or serve the
+  remote port with its own TLS (`MENTISCHAT_TLS_CERT` and `MENTISCHAT_TLS_KEY`).
 - With a uniformly random six-digit PIN, at most 96 distinct remote guesses
   between successful logins give at most 96/1,000,000 = **0.0096%** chance
-  of success per interval. Repeated intervals increase exposure. Use a longer
-  random PIN for an Internet-facing dashboard and protect the data folder
-  against offline guessing.
+  of success per interval; the local listener adds about 100 guesses a day
+  (0.01% a day). Repeated intervals increase exposure. Use a longer random
+  PIN for an Internet-facing dashboard and protect the data folder against
+  offline guessing.
 
 A lockout answers `POST /dashboard/api/pin` with `403 wrong_pin`, the same as a
 wrong PIN (0.6.0 answered `429 rate_limited`). The sign-in and first-time setup
 forms answer a miss and a lockout with their usual redirect (0.6.0 answered
-`429` with `Retry-After`). A local sign-in clears the remote history. Because the
-budgets are shared, anyone who can reach the remote port can keep the remote
-dashboard locked for its owner with 24 requests a day: for an Internet-facing
-dashboard use a random PIN of 12 or more characters, or do not enable it. A fixed
+`429` with `Retry-After`). A local sign-in clears the remote history. An attacker needs
+many addresses to lock the remote dashboard for its owner (96 failures in all),
+and the owner can always sign in locally: for an Internet-facing dashboard use a
+random PIN of 12 or more characters, or do not enable it. A fixed
 `MENTISCHAT_DASHBOARD_PIN` outside 6 to 128 characters is refused at start on
 every setup; run `mentischat check-config` before restarting an upgraded daemon.
 
-Restarting preserves both budgets in `<data dir>/dashboard.attempts` (atomic
+Restarting preserves every budget in `<data dir>/dashboard.attempts` (atomic
 replacement, mode `0600`). A damaged file locks local checks for one hour
 and remote checks until local login. If the daemon cannot save an attempt,
 check disk space and data folder permissions. Lockouts appear in warning logs.

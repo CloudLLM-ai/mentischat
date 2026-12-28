@@ -23,10 +23,12 @@
 //! and always behind a PIN (see [`pin`]): `MENTISCHAT_DASHBOARD_PIN`, or the
 //! one set on the dashboard the first time it is opened, which the settings
 //! page can change. Logging in answers with an `HttpOnly`, `SameSite=Strict`
-//! session cookie, kept in memory for [`SESSION_TTL`]. Wrong PINs are rate
-//! limited per client and in total. Six failures per rolling hour or 24 per
-//! day block the listener. After 96 remote failures only a successful local
-//! login restores remote access. Changing the PIN ends every other session.
+//! session cookie, kept in memory for [`SESSION_TTL`]. Wrong PINs are counted
+//! per client address on the remote listener, so one address that has used its
+//! misses does not lock out another; 96 remote failures in all, since the last
+//! good sign-in, stop the remote listener until a successful local login. The
+//! local listener answers misses with a short, capped backoff and is never
+//! locked out for good. Changing the PIN ends every other session.
 //!
 //! The address the copied agent prompt and a new invite point at is the
 //! configured URL or the listener's bound address, never the request's `Host`
@@ -89,8 +91,6 @@ pub const CSRF_HEADER: &str = "x-mentischat-dashboard";
 pub const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 /// Five misses within a rolling day start exponential client backoff.
 pub const PIN_ATTEMPTS_PER_CLIENT: usize = 5;
-/// Combined failures allowed in a rolling hour on each listener.
-pub const PIN_ATTEMPTS_TOTAL: usize = 6;
 /// Initial client lockout, doubled for each further miss within a day.
 pub const LIMIT_WINDOW: Duration = Duration::from_secs(300);
 /// Most sessions kept at once; the oldest goes first.

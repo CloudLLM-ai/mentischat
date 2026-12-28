@@ -195,7 +195,7 @@ test('on an island too small for them all, every one starts on open ground, and 
 });
 
 test('placing is not held up by the graph, which is built a step a call, and not at all for nobody', () => {
-  const it = island(30), strollers = new Strollers();
+  const it = island(48), strollers = new Strollers();
   // Nobody out: no graph is made.
   strollers.place([], it.around, it.solid, it.cars);
   for (let i = 0; i < 5; i++) strollers.work(Infinity);
@@ -211,7 +211,7 @@ test('placing is not held up by the graph, which is built a step a call, and not
   assert.ok(strollers.paths && calls > 10, `${calls} calls`);
   // The island changes while the next graph is still being built, and again: nothing is built at
   // once, and the graph that comes is of the last island.
-  const other = island(15);
+  const other = island(30);
   strollers.place(names(2000), other.around, other.solid, other.cars);
   strollers.work(0);
   assert.equal(strollers.paths, null);
@@ -219,7 +219,13 @@ test('placing is not held up by the graph, which is built a step a call, and not
   assert.equal(strollers.paths, null);
   while (!strollers.paths) strollers.work(0);
   assert.ok(strollers.list.every(w => strollers.free(w.x, w.z)));
-  assert.ok(strollers.paths.areaAt(...[strollers.list[0].x, strollers.list[0].z]) >= -1);
+  assert.equal(strollers.paths.n, graphOf(walkable(it.around, it.solid), it.around).n, 'the graph of the last island');
+  // Placing the same again, with nobody new, counts nobody again.
+  const before = strollers.cells.count.slice();
+  strollers.cells.count.fill(7);
+  strollers.place(names(2000), it.around, it.solid, it.cars);
+  assert.ok(strollers.cells.count.every(c => c === 7));
+  strollers.cells.count.set(before);
 });
 
 test('the walkers waiting for a way are served in turn: the last gets one in bounded frames while the others keep finding none', () => {

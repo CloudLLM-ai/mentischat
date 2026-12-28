@@ -248,15 +248,18 @@ export class Strollers {
       if ((changed || fleet) && !this.recheck(w, changed, now)) moved.add(w);
       kept.set(key, w);
     }
+    // Those gone make for nowhere.
+    for (const [key, w] of this.byKey) if (!kept.has(key)) this.goals.drop(w);
     this.byKey = kept;
+    this.list = keys.map(key => kept.get(key));
+    // With nobody to place, that is all.
+    if (!moved.size && kept.size === keys.length) return this.list;
     const { cells } = this;
     cells.count.fill(0);
     this.round = [];
-    this.goals = new Goals();
     let onRing = 0;
     for (const w of kept.values()) {
       if (moved.has(w)) continue;
-      this.goals.set(w, w.gx, w.gz);
       this.take(w);
       onRing += this.atRing(w.x, w.z);
     }
@@ -294,9 +297,11 @@ export class Strollers {
 
   /** Count `w`, where it is and where it is going, as standing there. */
   take(w) {
+    const going = w.tx !== w.x || w.tz !== w.z, near = ROUND_BASIN + FIGURE;
     this.cells.add(w.x, w.z);
-    if (w.tx !== w.x || w.tz !== w.z) this.cells.add(w.tx, w.tz);
-    for (const [x, z] of [[w.x, w.z], [w.tx, w.tz]]) if (Math.hypot(x, z) < ROUND_BASIN + FIGURE) this.round.push([x, z]);
+    if (going) this.cells.add(w.tx, w.tz);
+    if (Math.hypot(w.x, w.z) < near) this.round.push([w.x, w.z]);
+    if (going && Math.hypot(w.tx, w.tz) < near) this.round.push([w.tx, w.tz]);
   }
 
   /** After the island or its cars changed: whether `w` may stay where it is. One crossing a road

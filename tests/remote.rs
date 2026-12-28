@@ -1200,3 +1200,66 @@ async fn remote_allowlist_routes_medium_bodies_percent_decode_and_query_creds_ru
     let (status, v) = send(&s, call("GET", &qs_rest)).await;
     assert_eq!((status, v["error"].as_str()), (401, Some("unauthorized")));
 }
+
+/// An agent changes its own role through the remote router: the route is the
+/// agent's own (HTTP signature of the named agent), and the role itself is
+/// signed by the name's key. Another agent's HTTP signature is refused, and a
+/// role signed by another key fails.
+#[tokio::test]
+async fn an_agent_sets_its_own_role_through_the_remote_listener() {
+    use mentischat::signed::set_role_payload;
+    let s = server();
+    let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    enroll(&s, "alice", &alice).await;
+    enroll(&s, "bob", &bob).await;
+    let ts = now_ms();
+    let body = |keys: &Keypair, counter: u64, role: &str| {
+        json!({
+            "role": role, "counter": counter,
+            "signature": keys.sign(&set_role_payload("alice", counter, role)).to_hex(),
+        })
+    };
+
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/role")
+            .body(body(&alice, 5, "lead"))
+            .signed("alice", &alice, ts, 1),
+    )
+    .await;
+    assert_eq!((status, v["role"].as_str()), (200, Some("lead")), "{v}");
+
+    // Bob's HTTP signature does not speak for alice's path.
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/role")
+            .body(body(&bob, 6, "member"))
+            .signed("bob", &bob, ts, 2),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+    // No signature at all.
+    let (status, _) = send(
+        &s,
+        call("PUT", "/agents/alice/role").body(body(&alice, 6, "member")),
+    )
+    .await;
+    assert_eq!(status, 401);
+    // Alice's request, but the role signed by bob's key.
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/role")
+            .body(body(&bob, 7, "member"))
+            .signed("alice", &alice, ts, 3),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (401, Some("invalid_signature")),
+        "{v}"
+    );
+}

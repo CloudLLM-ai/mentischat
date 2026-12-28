@@ -505,7 +505,7 @@ fn classify(method: &Method, path: &str) -> Access {
         ("GET", ["agents", _, "key" | "whois"]) => Access::Anyone,
         ("DELETE", ["agents", _])
         | ("POST", ["agents", _, "key", "rotate"])
-        | ("PUT", ["agents", _, "keypackages"]) => Access::PathAgent,
+        | ("PUT", ["agents", _, "keypackages"] | ["agents", _, "role"]) => Access::PathAgent,
         ("POST", ["agents", _, "keypackages", "take"]) => Access::Anyone,
         ("POST", ["messages"] | ["messages", "batch"]) => Access::BodyFrom,
         ("GET", ["inboxes", _] | ["history", _]) | ("POST", ["inboxes", _, "ack"]) => {

@@ -306,6 +306,23 @@ test('a room whose automatic read is still on its way is not taken as read', asy
   assert.equal(daemon.get('lobby').read, 3);
 });
 
+test('a room the automatic read marked is not said to have failed when the click\'s own read fails', async () => {
+  const {context, daemon, overview, reply, next, read, said, actions} = roomsPage({lobby: [1, 2, 3], ops: [4]});
+  context.markShown('lobby', [{id: 1}, {id: 2}, {id: 3}]);
+  const opened = await next('/rooms/lobby/read');
+  const click = actions.readrooms();
+  const lobby = await next('/rooms/lobby/read'), ops = await next('/rooms/ops/read');
+  // The automatic read works; then the click's own read of lobby fails.
+  read(opened);
+  await new Promise(r => setImmediate(r));
+  read(lobby, 'Failed to fetch');
+  read(ops);
+  reply(await next('/overview'), 200, overview());
+  await click;
+  assert.equal(daemon.get('lobby').read, 3);
+  assert.deepEqual(said, [['All rooms marked read']], 'lobby is read up to what the table showed');
+});
+
 test('a room lists the operator first as You, without a count, and does not count it', () => {
   const { app, context, state } = page();
   const member = (agent, role, unread) => ({agent, role, unread});

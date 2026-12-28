@@ -685,6 +685,9 @@ async function markRoomsRead() {
     const failed = new Map();
     rooms.forEach((r, i) => {
       if (done[i].status === 'fulfilled') return noteRead(r.room, r.upTo);
+      // Another read may have done it meanwhile, such as the one sent when
+      // the room was opened: then the room is marked, whatever this one said.
+      if ((state.readDone.get(lower(r.room)) || 0) >= r.upTo) return;
       const why = done[i].reason.message;
       failed.set(why, [...(failed.get(why) || []), r.room]);
     });

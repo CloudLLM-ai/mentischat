@@ -30,6 +30,192 @@ use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, VerifyingKe
 /// raw content) is never valid here.
 const DOMAIN_PREFIX: &str = "mentischat/";
 
+/// The identity of a daemon (its *home*): the 32-byte Ed25519 public key of
+/// the `home.key` in its data folder. A v2 payload names it, so the
+/// signature is valid on that daemon only.
+///
+/// It is written as 64 lowercase hex characters, like a [`PublicKey`]; unlike
+/// one it is never used to verify anything here, so any 32 bytes parse.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::{HomeId, Keypair};
+///
+/// let home = HomeId::from(Keypair::from_seed([5; 32]).public());
+/// assert_eq!(home.to_hex().parse::<HomeId>(), Ok(home));
+/// assert_eq!(home.fingerprint().len(), 39);
+/// assert!("abc".parse::<HomeId>().is_err());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HomeId([u8; 32]);
+
+impl HomeId {
+    /// The home id with these raw bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw 32 bytes, as a v2 payload carries them.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hex, 64 characters.
+    pub fn to_hex(&self) -> String {
+        hex_encode(&self.0)
+    }
+
+    /// The short fingerprint people compare, computed as for a
+    /// [`PublicKey::fingerprint`]: eight groups of four hex digits.
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.0)
+    }
+}
+
+impl From<PublicKey> for HomeId {
+    fn from(key: PublicKey) -> Self {
+        Self(key.0)
+    }
+}
+
+impl fmt::Debug for HomeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HomeId({})", self.to_hex())
+    }
+}
+
+impl fmt::Display for HomeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for HomeId {
+    type Err = ParseKeyError;
+
+    /// Parse 64 hex digits (either case).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        hex_decode::<32>(s).map(Self)
+    }
+}
+
+/// Which form of payload a signature covers.
+///
+/// - [`Binding::V1`]: `mentischat/<op>/v1\0` and the fields. Valid on any
+///   daemon that binds the signer's name to the same key.
+/// - [`Binding::V2`]: `mentischat/<op>/v2\0`, the 32-byte [`HomeId`] of the
+///   daemon the request is for, then exactly the v1 fields. Valid on that
+///   daemon only.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::{reclaim_payload, reclaim_payload_for, Binding, HomeId};
+///
+/// let home = HomeId::from_bytes([9; 32]);
+/// let v1 = reclaim_payload("Vega", 7);
+/// let v2 = reclaim_payload_for(Binding::V2(home), "Vega", 7);
+/// assert_eq!(reclaim_payload_for(Binding::V1, "Vega", 7), v1);
+/// assert!(v2.starts_with(b"mentischat/reclaim/v2\0"));
+/// // After the tag and the home id come exactly the v1 fields.
+/// let tag = b"mentischat/reclaim/v1\0".len();
+/// assert_eq!(&v2[tag..tag + 32], home.as_bytes());
+/// assert_eq!(&v2[tag + 32..], &v1[tag..]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Binding {
+    /// The first form, which names no daemon.
+    V1,
+    /// Bound to the daemon with this home id.
+    V2(HomeId),
+}
+
+impl Binding {
+    /// The home id a v2 binding names, `None` for v1.
+    pub fn home(self) -> Option<HomeId> {
+        match self {
+            Self::V1 => None,
+            Self::V2(home) => Some(home),
+        }
+    }
+
+    /// The binding a stored record describes: v2 over `home` when it records
+    /// one, else v1.
+    pub fn from_home(home: Option<HomeId>) -> Self {
+        home.map_or(Self::V1, Self::V2)
+    }
+}
+
+/// Why [`verify_bound`] refused a signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingError {
+    /// It verifies neither as v2 for the home nor as v1.
+    Bad,
+    /// It verifies only as v1, which the caller does not accept here.
+    V1Refused,
+}
+
+impl fmt::Display for BindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bad => "Ed25519 signature verification failed",
+            Self::V1Refused => "a v1 signed payload, where only v2 is accepted",
+        })
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+/// Check `signature` by `key` over the payload `build` makes: first as v2
+/// for `home` (when there is one), then as v1. Returns the binding that held.
+///
+/// v1 is tried only after v2 fails, so a v2 signature costs one verification.
+/// A v1 signature that holds while `allow_v1` is false is
+/// [`BindingError::V1Refused`], so the caller can tell an outdated client
+/// from a bad signature. A v2 signature for any other home never holds.
+///
+/// # Errors
+///
+/// [`BindingError`].
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::{
+///     direct_payload_for, verify_bound, Binding, BindingError, HomeId, Keypair,
+/// };
+///
+/// let keys = Keypair::from_seed([1; 32]);
+/// let (a, b) = (HomeId::from_bytes([1; 32]), HomeId::from_bytes([2; 32]));
+/// let build = |binding| direct_payload_for(binding, "vega", "orion", 1, "hi");
+/// let for_a = keys.sign(&build(Binding::V2(a)));
+/// let v1 = keys.sign(&build(Binding::V1));
+/// let key = keys.public();
+/// assert_eq!(verify_bound(&key, &for_a, Some(a), false, build), Ok(Binding::V2(a)));
+/// assert_eq!(verify_bound(&key, &for_a, Some(b), true, build), Err(BindingError::Bad));
+/// assert_eq!(verify_bound(&key, &v1, Some(b), true, build), Ok(Binding::V1));
+/// assert_eq!(verify_bound(&key, &v1, Some(b), false, build), Err(BindingError::V1Refused));
+/// ```
+pub fn verify_bound(
+    key: &PublicKey,
+    signature: &Signature,
+    home: Option<HomeId>,
+    allow_v1: bool,
+    build: impl Fn(Binding) -> Vec<u8>,
+) -> Result<Binding, BindingError> {
+    if let Some(home) = home {
+        if key.verify(&build(Binding::V2(home)), signature).is_ok() {
+            return Ok(Binding::V2(home));
+        }
+    }
+    match key.verify(&build(Binding::V1), signature) {
+        Ok(()) if allow_v1 => Ok(Binding::V1),
+        Ok(()) => Err(BindingError::V1Refused),
+        Err(BadSignature) => Err(BindingError::Bad),
+    }
+}
+
 /// First token of a signed-room message body.
 pub const ENVELOPE_TAG: &str = "mentischat-signed/1";
 
@@ -213,16 +399,21 @@ impl PublicKey {
     /// assert_ne!(print, Keypair::from_seed([2; 32]).public().fingerprint());
     /// ```
     pub fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.0);
-        let hex = hex_encode(&digest[..16]);
-        let (groups, _) = hex.as_bytes().as_chunks::<4>();
-        groups
-            .iter()
-            .map(|g| String::from_utf8_lossy(g).into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
+        fingerprint_of(&self.0)
     }
+}
+
+/// The first 16 bytes of SHA-256 of `bytes`, as eight groups of four hex digits.
+fn fingerprint_of(bytes: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let hex = hex_encode(&digest[..16]);
+    let (groups, _) = hex.as_bytes().as_chunks::<4>();
+    groups
+        .iter()
+        .map(|g| String::from_utf8_lossy(g).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl fmt::Debug for PublicKey {
@@ -625,7 +816,34 @@ impl SignedOp {
     /// assert!(b.starts_with(&a));
     /// ```
     pub fn payload(&self, room: &str, signer: &str, counter: u64) -> Vec<u8> {
-        let mut out = header(self.kind(), room, signer, counter, self.fields_len());
+        self.payload_for(Binding::V1, room, signer, counter)
+    }
+
+    /// [`payload`](Self::payload) in the form `binding` names: v1 is exactly
+    /// that payload; v2 carries the tag `mentischat/<op>/v2\0` and the 32-byte
+    /// home id before the same fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::signed::{Binding, HomeId, SignedOp};
+    ///
+    /// let op = SignedOp::Join;
+    /// let home = HomeId::from_bytes([3; 32]);
+    /// assert_eq!(op.payload_for(Binding::V1, "r", "a", 1), op.payload("r", "a", 1));
+    /// let v2 = op.payload_for(Binding::V2(home), "r", "a", 1);
+    /// assert!(v2.starts_with(b"mentischat/join/v2\0"));
+    /// assert_ne!(v2, op.payload_for(Binding::V2(HomeId::from_bytes([4; 32])), "r", "a", 1));
+    /// ```
+    pub fn payload_for(&self, binding: Binding, room: &str, signer: &str, counter: u64) -> Vec<u8> {
+        let mut out = header(
+            binding,
+            self.kind(),
+            room,
+            signer,
+            counter,
+            self.fields_len(),
+        );
         match self {
             Self::Create {
                 description,
@@ -735,7 +953,12 @@ impl SignedOp {
 /// room empty, so the payload is the same wherever it is replayed (the bind
 /// is idempotent).
 pub fn register_key_payload(signer: &str, key: &PublicKey) -> Vec<u8> {
-    let mut out = header(OpKind::RegisterKey, "", signer, 0, 32);
+    register_key_payload_for(Binding::V1, signer, key)
+}
+
+/// [`register_key_payload`] in the form `binding` names (see [`Binding`]).
+pub fn register_key_payload_for(binding: Binding, signer: &str, key: &PublicKey) -> Vec<u8> {
+    let mut out = header(binding, OpKind::RegisterKey, "", signer, 0, 32);
     out.extend_from_slice(key.as_bytes());
     out
 }
@@ -756,7 +979,12 @@ pub fn register_key_payload(signer: &str, key: &PublicKey) -> Vec<u8> {
 /// assert_ne!(reclaim_payload("vega", 7), reclaim_payload("vega", 8));
 /// ```
 pub fn reclaim_payload(signer: &str, counter: u64) -> Vec<u8> {
-    header(OpKind::Reclaim, "", signer, counter, 0)
+    reclaim_payload_for(Binding::V1, signer, counter)
+}
+
+/// [`reclaim_payload`] in the form `binding` names (see [`Binding`]).
+pub fn reclaim_payload_for(binding: Binding, signer: &str, counter: u64) -> Vec<u8> {
+    header(binding, OpKind::Reclaim, "", signer, counter, 0)
 }
 
 /// The bytes signed to take the roster name `signer` off the roster with
@@ -774,7 +1002,12 @@ pub fn reclaim_payload(signer: &str, counter: u64) -> Vec<u8> {
 /// assert_ne!(deregister_payload("vega", 7), reclaim_payload("vega", 7));
 /// ```
 pub fn deregister_payload(signer: &str, counter: u64) -> Vec<u8> {
-    header(OpKind::Deregister, "", signer, counter, 0)
+    deregister_payload_for(Binding::V1, signer, counter)
+}
+
+/// [`deregister_payload`] in the form `binding` names (see [`Binding`]).
+pub fn deregister_payload_for(binding: Binding, signer: &str, counter: u64) -> Vec<u8> {
+    header(binding, OpKind::Deregister, "", signer, counter, 0)
 }
 
 /// The bytes the key bound to `signer` signs to replace itself with
@@ -793,7 +1026,17 @@ pub fn deregister_payload(signer: &str, counter: u64) -> Vec<u8> {
 /// assert!(payload.ends_with(new.as_bytes()));
 /// ```
 pub fn rotate_key_payload(signer: &str, counter: u64, new_key: &PublicKey) -> Vec<u8> {
-    let mut out = header(OpKind::RotateKey, "", signer, counter, 32);
+    rotate_key_payload_for(Binding::V1, signer, counter, new_key)
+}
+
+/// [`rotate_key_payload`] in the form `binding` names (see [`Binding`]).
+pub fn rotate_key_payload_for(
+    binding: Binding,
+    signer: &str,
+    counter: u64,
+    new_key: &PublicKey,
+) -> Vec<u8> {
+    let mut out = header(binding, OpKind::RotateKey, "", signer, counter, 32);
     out.extend_from_slice(new_key.as_bytes());
     out
 }
@@ -820,9 +1063,27 @@ pub fn key_packages_payload(
     packages: &[Vec<u8>],
     last_resort: Option<&[u8]>,
 ) -> Vec<u8> {
+    key_packages_payload_for(Binding::V1, signer, counter, packages, last_resort)
+}
+
+/// [`key_packages_payload`] in the form `binding` names (see [`Binding`]).
+pub fn key_packages_payload_for(
+    binding: Binding,
+    signer: &str,
+    counter: u64,
+    packages: &[Vec<u8>],
+    last_resort: Option<&[u8]>,
+) -> Vec<u8> {
     // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
     let extra = packages.iter().map(|p| p.len() + 4).sum::<usize>() + 4;
-    let mut out = header(OpKind::PublishKeyPackages, "", signer, counter, extra);
+    let mut out = header(
+        binding,
+        OpKind::PublishKeyPackages,
+        "",
+        signer,
+        counter,
+        extra,
+    );
     out.extend_from_slice(&(packages.len() as u32).to_be_bytes());
     for package in packages {
         put(&mut out, package);
@@ -885,8 +1146,20 @@ pub fn mls_commit_epoch(body: &str) -> Option<u64> {
 /// assert_ne!(p, direct_payload("vega", "lyra", 7, "hi"));
 /// ```
 pub fn direct_payload(signer: &str, to: &str, counter: u64, body: &str) -> Vec<u8> {
+    direct_payload_for(Binding::V1, signer, to, counter, body)
+}
+
+/// [`direct_payload`] in the form `binding` names (see [`Binding`]).
+pub fn direct_payload_for(
+    binding: Binding,
+    signer: &str,
+    to: &str,
+    counter: u64,
+    body: &str,
+) -> Vec<u8> {
     // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
     let mut out = header(
+        binding,
         OpKind::Direct,
         "",
         signer,
@@ -901,8 +1174,19 @@ pub fn direct_payload(signer: &str, to: &str, counter: u64, body: &str) -> Vec<u
 /// The `send` payload for a borrowed body: [`SignedOp::payload`] without
 /// copying the body into a `SignedOp` first.
 pub fn send_payload(room: &str, signer: &str, counter: u64, body: &str) -> Vec<u8> {
+    send_payload_for(Binding::V1, room, signer, counter, body)
+}
+
+/// [`send_payload`] in the form `binding` names (see [`Binding`]).
+pub fn send_payload_for(
+    binding: Binding,
+    room: &str,
+    signer: &str,
+    counter: u64,
+    body: &str,
+) -> Vec<u8> {
     // Equivalent mutant: `extra` is only a Vec::with_capacity hint (`+` -> `*` keeps output identical).
-    let mut out = header(OpKind::Send, room, signer, counter, body.len() + 4);
+    let mut out = header(binding, OpKind::Send, room, signer, counter, body.len() + 4);
     put(&mut out, body.as_bytes());
     out
 }
@@ -925,11 +1209,46 @@ pub fn domain_tag(kind: OpKind) -> String {
     format!("{DOMAIN_PREFIX}{}/v1\0", kind.as_str().replace('_', "-"))
 }
 
+/// The tag a payload of `kind` starts with in the form `binding` names:
+/// [`domain_tag`] for v1, `mentischat/<op>/v2\0` for v2 (the home id follows
+/// the tag; it is not part of it).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::{domain_tag_for, Binding, HomeId, OpKind};
+///
+/// assert_eq!(domain_tag_for(Binding::V1, OpKind::Send), "mentischat/send/v1\0");
+/// let v2 = Binding::V2(HomeId::from_bytes([0; 32]));
+/// assert_eq!(domain_tag_for(v2, OpKind::RotateKey), "mentischat/rotate-key/v2\0");
+/// ```
+pub fn domain_tag_for(binding: Binding, kind: OpKind) -> String {
+    let version = match binding {
+        Binding::V1 => 1,
+        Binding::V2(_) => 2,
+    };
+    format!(
+        "{DOMAIN_PREFIX}{}/v{version}\0",
+        kind.as_str().replace('_', "-")
+    )
+}
+
 /// The common prefix of every payload; `extra` is the capacity to reserve
-/// for what the caller appends.
-fn header(kind: OpKind, room: &str, signer: &str, counter: u64, extra: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48 + 64 + room.len() + signer.len() + extra);
-    out.extend_from_slice(domain_tag(kind).as_bytes());
+/// for what the caller appends. A v2 header puts the home id between the tag
+/// and the room.
+fn header(
+    binding: Binding,
+    kind: OpKind,
+    room: &str,
+    signer: &str,
+    counter: u64,
+    extra: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48 + 96 + room.len() + signer.len() + extra);
+    out.extend_from_slice(domain_tag_for(binding, kind).as_bytes());
+    if let Binding::V2(home) = binding {
+        out.extend_from_slice(home.as_bytes());
+    }
     put(&mut out, room.to_ascii_lowercase().as_bytes());
     put(&mut out, signer.to_ascii_lowercase().as_bytes());
     out.extend_from_slice(&counter.to_be_bytes());
@@ -1070,5 +1389,57 @@ impl<'a> Envelope<'a> {
             &send_payload(room, from, self.counter, self.body),
             &self.signature,
         )
+    }
+
+    /// [`verify`](Self::verify) for a message stored by the daemon whose
+    /// home id is `home` (when the reader knows it): the signature holds as a
+    /// v2 `send` for that home, or as a v1 one. Returns which.
+    ///
+    /// # Errors
+    ///
+    /// [`BadSignature`] when it holds as neither.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::signed::{send_payload_for, Binding, Envelope, HomeId, Keypair};
+    ///
+    /// let kp = Keypair::from_seed([3; 32]);
+    /// let home = HomeId::from_bytes([7; 32]);
+    /// let sig = kp.sign(&send_payload_for(Binding::V2(home), "r", "a", 9, "hi"));
+    /// let text = Envelope::encode(9, &kp.public(), &sig, "hi");
+    /// let env = Envelope::parse(&text).unwrap();
+    /// assert_eq!(env.verify_in(Some(home), "r", "a"), Ok(Binding::V2(home)));
+    /// assert!(env.verify_in(None, "r", "a").is_err());
+    /// assert!(env.verify("r", "a").is_err());
+    /// ```
+    pub fn verify_in(
+        &self,
+        home: Option<HomeId>,
+        room: &str,
+        from: &str,
+    ) -> Result<Binding, BadSignature> {
+        verify_bound(&self.key, &self.signature, home, true, |binding| {
+            send_payload_for(binding, room, from, self.counter, self.body)
+        })
+        .map_err(|_| BadSignature)
+    }
+
+    /// [`verify_direct`](Self::verify_direct) for a message stored by the
+    /// daemon whose home id is `home`: v2 for that home, or v1. Returns which.
+    ///
+    /// # Errors
+    ///
+    /// [`BadSignature`] when it holds as neither.
+    pub fn verify_direct_in(
+        &self,
+        home: Option<HomeId>,
+        from: &str,
+        to: &str,
+    ) -> Result<Binding, BadSignature> {
+        verify_bound(&self.key, &self.signature, home, true, |binding| {
+            direct_payload_for(binding, from, to, self.counter, self.body)
+        })
+        .map_err(|_| BadSignature)
     }
 }

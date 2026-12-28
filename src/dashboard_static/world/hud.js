@@ -54,7 +54,7 @@ export function buildHud(root, handlers) {
   d.follow = el('select', { class: 'w3d-select', 'aria-label': 'Follow an agent' });
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
-  d.speak = button('Speak', 'Speak as the Operator (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
+  d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
   d.log = button('Chat', 'Open or close the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true });
   d.sound = button('♪ Off', 'Chiptune blips on new messages', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
@@ -116,14 +116,14 @@ export function buildHud(root, handlers) {
     el('dl', { class: 'w3d-help-keys' },
       ...[
         ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'],
-        ['Arrows, WASD', 'walk the Operator (the person in a tuxedo); walk into a door to enter'],
+        ['Arrows, WASD', 'walk the Conductor (the person in white tie and tails: you); walk into a door to enter'],
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
-        ['Enter', 'speak as the Operator (in a hall, or /broadcast on the island); while following an agent: its card'],
+        ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
-        ['R', 'the replies to the Operator: answers to a /broadcast, direct messages to it and messages that name it'],
+        ['R', 'the replies to the Conductor: answers to a /broadcast, direct messages to you and messages that name you'],
         ['M', 'chiptune blips on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('dl', { class: 'w3d-help-touch' },
@@ -151,14 +151,14 @@ export function buildHud(root, handlers) {
   d.live = el('div', { class: 'w3d-sr', 'aria-live': 'polite' });
   d.status = el('div', { class: 'w3d-status', hidden: true });
 
-  // The Replies tray (replies.js): what answered the Operator lands here, with a count of the new.
+  // The Replies tray (replies.js): what answered the Conductor (the operator) lands here, with a count of the new.
   d.repliesCount = el('span', { class: 'w3d-replies-count', hidden: true });
-  d.repliesBtn = button('✉ Replies', 'Replies to the Operator (R)', () => handlers.replies(), { class: 'w3d-btn w3d-replies-btn', 'aria-expanded': 'false', 'aria-controls': 'w3d-tray' });
+  d.repliesBtn = button('✉ Replies', 'Replies to the Conductor (R)', () => handlers.replies(), { class: 'w3d-btn w3d-replies-btn', 'aria-expanded': 'false', 'aria-controls': 'w3d-tray' });
   d.repliesBtn.append(d.repliesCount);
-  d.trayEmpty = el('p', { class: 'w3d-tray-empty', text: 'Nothing yet. After a /broadcast, the answers fly back here; so do direct messages to the Operator and messages that name it.' });
+  d.trayEmpty = el('p', { class: 'w3d-tray-empty', text: 'Nothing yet. After a /broadcast, the answers fly back here; so do direct messages to you and messages that name you.' });
   d.trayList = el('ol', { class: 'w3d-tray-list', 'aria-label': 'Replies, newest first' });
   d.trayRead = el('div', { class: 'w3d-tray-read', hidden: true });
-  d.tray = el('section', { id: 'w3d-tray', class: 'w3d-tray', hidden: true, role: 'dialog', 'aria-label': 'Replies to the Operator', 'aria-modal': 'false' },
+  d.tray = el('section', { id: 'w3d-tray', class: 'w3d-tray', hidden: true, role: 'dialog', 'aria-label': 'Replies to the Conductor', 'aria-modal': 'false' },
     el('div', { class: 'w3d-chat-head' }, el('h2', { class: 'w3d-chat-title', text: 'Replies' }), button('✕', 'Close the replies (Esc)', () => handlers.replies(false))),
     d.trayEmpty, d.trayList, d.trayRead);
   d.envelopes = el('div', { class: 'w3d-envelopes', 'aria-hidden': 'true' });

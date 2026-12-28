@@ -4,28 +4,41 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
+import { describeAgent } from '../src/dashboard_static/world/agentmenu.js';
+import { avatarFor } from '../src/dashboard_static/world/avatar.js';
 import { buildingFor } from '../src/dashboard_static/world/buildings.js';
-import { planIsland } from '../src/dashboard_static/world/layout.js';
+import { TILE } from '../src/dashboard_static/world/geo.js';
+import { buildIsland, carAt } from '../src/dashboard_static/world/island.js';
+import { planIsland, FIGURE } from '../src/dashboard_static/world/layout.js';
 import { Strollers } from '../src/dashboard_static/world/stroll.js';
-import { createWorld, homeRoom, lower, reduce } from '../src/dashboard_static/world/state.js';
+import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashboard_static/world/state.js';
 
 const source = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => source.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const View = new Function('homeRoom', 'lower', 'STROLL_MS',
-  `return class { ${method('placeAgents')} ${method('indoors')} ${method('stroll')} };`)(homeRoom, lower, 2);
+const LIFTED = ['placeAgents', 'indoors', 'stroll'];
+const View = new Function('homeRoom', 'lower', 'drainEffects', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS',
+  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, avatarFor, describeAgent, () => [1, 1, 1], 2);
 
-/** A view of the island of `world`, placed; a sprite is just who it shows. */
-function island(world) {
+/** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
+ * scene has the island's greenery and cars, as `buildIsland` makes them. */
+function island(world, built = false) {
   const laid = planIsland([...world.rooms.values()]);
   const plots = [...world.rooms.keys()].sort().map(key => {
     const room = world.rooms.get(key);
     return { ...laid.plots.get(key), key, building: buildingFor({ name: room.name, agents: room.members.length }) };
   });
+  const scene = { setSprites() {}, moveSprite() {}, setSpriteFlags() {}, setSpriteHeading() {}, commitSprites() {}, fx: [], addFx(fx) { this.fx.push(fx); } };
+  if (built) {
+    const ground = buildIsland({ ...laid, plots, radius: laid.radius });
+    scene.roadCars = ground.cars;
+    scene.solid = [...ground.ponds, ...ground.plants.map(p => [p.x, p.z, (p.kind.startsWith('bush') ? 6 : 8) * p.scale])].map(v => v.map(a => a / TILE));
+  }
   const view = Object.assign(new View(), {
     world, mode: 'island', plots, plotIndex: new Map(plots.map((p, i) => [p.key, i])), plan: laid, radius: laid.radius,
-    op: { x: 0, z: 1 }, opHeading: 0, spots: new Map(), stats: {}, dom: { counts: {} }, strollers: new Strollers(),
-    scene: { setSprites() {}, moveSprite() {}, setSpriteFlags() {}, setSpriteHeading() {}, commitSprites() {} },
-    armFlag: () => 0, fillFollowList() {},
+    op: { x: 0, z: 1 }, opHeading: 0, spots: new Map(), inside: new Map(), stats: {}, strollers: new Strollers(), scene, time: 0, clock: 0,
+    dom: { counts: {}, follow: {}, cardStatus: { textContent: '' } }, card: null, blips: { on: false }, toasts: [],
+    orbit: { goal: { zoom: 40 }, flyTo(to) { this.to = to; } },
+    armFlag: () => 0, fillFollowList() {}, announce() {}, toast(text) { this.toasts.push(text); }, noticeBroadcast() {}, onBubble() {},
     spriteFor: (agent, x, z, heading, extra = 0) => ({ key: agent.key, x, z, flags: (agent.listening ? 1 : 0) | extra }),
   });
   view.placeAgents();
@@ -116,5 +129,54 @@ test('an agent going indoors or coming out moves no other', () => {
   const after = places(view);
   assert.deepEqual([after.deneb, after.rigel], [before.deneb, before.rigel]);
   assert.ok(after.altair);
+});
+
+
+/** Whether a car reaches a figure at `(x, z)`, in tiles, at `now` on the island's clock. */
+function struck(cars, x, z, now) {
+  const half = (FIGURE / 2) * TILE;
+  return cars.some(car => {
+    const at = carAt(car, now), cos = Math.abs(Math.cos(at.turn)), sin = Math.abs(Math.sin(at.turn));
+    return Math.hypot(Math.max(Math.abs(x * TILE - at.x) - 10.6 * cos - 5 * sin, 0), Math.max(Math.abs(z * TILE - at.z) - 10.6 * sin - 5 * cos, 0)) < half;
+  });
+}
+
+test('the island clock the cars go by stands still with the walkers: with motion off, in a hall, and after', () => {
+  // Fifteen empty rooms, so there are roads and cars, and the four agents out.
+  const world = worldOf(Array.from({ length: 15 }, (_, i) => [`room-${i}`, []]));
+  const view = island(world, true), cars = view.scene.roadCars;
+  const frame = () => { view.stroll(0.05); view.scene.clock = view.clock; };
+  const walkers = () => view.strollers.list;
+  const safe = when => {
+    for (const w of walkers()) assert.ok(!struck(cars, w.x, w.z, view.scene.clock), `${w.key} at ${w.x}, ${w.z} under a car ${when}`);
+  };
+  // Walk until one is on a road.
+  let crossing = null;
+  for (let i = 0; i < 20000 && !crossing; i++) {
+    frame();
+    safe('walking');
+    crossing = walkers().find(w => w.cross) ?? null;
+  }
+  assert.ok(crossing, 'nobody crossed a road');
+  frame();
+  const was = () => walkers().map(w => [w.x, w.z]);
+  for (const pause of [() => { view.reduced = true; }, () => { view.mode = 'hall'; }]) {
+    const clock = view.clock, at = was();
+    pause();
+    // The paused frames themselves, cars drawn by the same clock.
+    for (let i = 0; i < 200; i++) {
+      frame();
+      assert.equal(view.clock, clock);
+      safe('while paused');
+    }
+    assert.deepEqual(was(), at);
+    [view.reduced, view.mode] = [false, 'island'];
+    // The first frame back and on: the crossing goes on from where it was, and no car reaches it.
+    for (let i = 0; i < 400; i++) {
+      frame();
+      safe('after the pause');
+    }
+    assert.ok(view.clock > clock);
+  }
 });
 

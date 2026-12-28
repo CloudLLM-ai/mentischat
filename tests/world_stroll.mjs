@@ -302,6 +302,18 @@ test('a crossing that a changed fleet of cars would meet turns back, or else lea
   assert.ok(!v.cross && again.free(v.x, v.z) && !onRoad(it, v.x, v.z), where(v));
 });
 
+test('a pause in the middle of a road changes nothing: the clock the cars go by stands still with the walkers', () => {
+  const it = island(30), strollers = new Strollers();
+  strollers.place(names(6), it.around, it.solid, it.cars);
+  const { w, now } = midCrossing(it, strollers);
+  // However long motion is off or a hall open, neither the walkers nor the clock move; after,
+  // the crossing goes on from the same moment, and no car reaches it, the first step included.
+  const was = [w.x, w.z];
+  assert.ok(!struck(it, w.x, w.z, now), 'under a car as it stands');
+  walk(strollers, 20, (o, at) => assert.ok(!struck(it, o.x, o.z, at), `${where(o)}: under a car at ${at}`), now);
+  assert.notDeepEqual([w.x, w.z], was);
+});
+
 test('the same names on the same island walk the same way', () => {
   const it = island(5);
   const once = () => {

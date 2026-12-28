@@ -207,6 +207,9 @@ export class WorldScene {
     this.pixels = new Uint8Array(PICK_SIZE * PICK_SIZE * 4);
     this.size = { width: 1, height: 1 };
     this.disposables = [];
+    /** The island's clock, in seconds, set by the view each frame: what moves on the island goes
+     * by it, and it stands still while motion is off. */
+    this.clock = 0;
     this.u = {
       uPx: { value: 1 }, uTime: { value: 0 }, uHover: { value: new THREE.Vector2(-1, -1) }, uFocus: { value: -1 }, uMarked: { value: new THREE.Vector2(-1, -1) },
       uSnap: { value: 1 }, uReduced: { value: 0 }, uScreen: { value: new THREE.Vector2(1, 1) },
@@ -550,7 +553,7 @@ export class WorldScene {
       this.island.add(mesh);
       return [{ list, mesh }];
     });
-    this.driveCars(this.u.uReduced.value ? 0 : this.u.uTime.value);
+    this.driveCars(this.clock);
   }
 
   driveCars(t) {
@@ -701,9 +704,10 @@ export class WorldScene {
 
   // ── Drawing ──────────────────────────────────────────────────────────────
 
-  /** What moves by itself: the mark, boats, gulls, cars and the parts of buildings. */
+  /** What moves by itself: the mark, boats, gulls, cars and the parts of buildings, by the
+   * island's clock. */
   animate() {
-    const t = this.u.uReduced.value ? 0 : this.u.uTime.value, shore = coastAt(0, this.radius);
+    const t = this.clock, shore = coastAt(0, this.radius);
     this.mark.position.y = (20 + Math.round(Math.sin(t * 1.2) * 2)) * art;
     this.mark.rotation.y = Math.PI / 4 + Math.sin(t * 0.35) * 0.9;
     this.driveCars(t);

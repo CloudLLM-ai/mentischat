@@ -138,6 +138,9 @@ class WorldView {
     this.replayTimer = null;   // the play button's timer while the replay plays by itself
     this.replaySpeed = 1;
     this.time = 0;
+    /** The island's clock, in seconds: the cars and those strolling go by it, and it stands still
+     * while motion is off or a hall is open, so that neither moves without the other. */
+    this.clock = 0;
     this.frames = [];
     this.stats = { fps: 0, frameMs: 0, rooms: 0, agents: 0, sprites: 0 };
     this.blips = new Blips();
@@ -602,8 +605,8 @@ class WorldView {
       }
       const around = { ...this.plan, plots: this.plots, radius: this.radius };
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
-      this.solid = s.solid;
-      const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, s.roadCars, this.time);
+      [this.solid, this.cars] = [s.solid, s.roadCars];
+      const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, this.cars, this.clock);
       loose.forEach((a, i) => {
         const walker = walkers[i];
         walker.awake = a.listening;
@@ -641,13 +644,15 @@ class WorldView {
   /** Those in no room who are listening stroll about, unless motion is off. */
   stroll(dt) {
     if (this.mode !== 'island') return;
-    // A changed island's greenery is built over a few frames: place again when it arrives.
-    if (this.scene.solid !== this.solid) this.placeAgents();
-    this.strollers.work(STROLL_MS, this.time, this.op);
+    // A changed island's greenery and cars are built over a few frames: place again when they
+    // arrive.
+    if (this.scene.solid !== this.solid || this.scene.roadCars !== this.cars) this.placeAgents();
+    if (!this.reduced) this.clock += dt;
+    this.strollers.work(STROLL_MS, this.clock, this.op);
     let moved = false;
     for (const walker of this.strollers.list) {
       if (this.reduced) walker.walking = false;
-      else this.strollers.step(walker, dt, this.op, this.time);
+      else this.strollers.step(walker, dt, this.op, this.clock);
       const i = walker.sprite, sp = this.spriteAt[i], flags = (sp.flags & ~32) | (walker.walking ? 32 : 0);
       if (sp.flags !== flags) {
         sp.flags = flags;
@@ -1029,6 +1034,7 @@ class WorldView {
     this.fadeLook(now);
     if (this.shapeDirty) this.rebuild();
     this.stroll(dt);
+    s.clock = this.clock;
     this.walk(dt);
     if (this.followed && this.mode === 'island') {
       const p = this.spritePos(this.followed, 0);

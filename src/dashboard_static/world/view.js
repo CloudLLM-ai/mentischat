@@ -602,6 +602,7 @@ class WorldView {
   placeAgents() {
     const s = this.scene;
     if (!s) return;
+    this.placedNow = true;
     const w = this.world;
     const list = [];
     this.inside = new Map();
@@ -621,6 +622,8 @@ class WorldView {
       const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, this.cars, this.clock);
       loose.forEach((a, i) => {
         const walker = walkers[i];
+        // Of a big crowd come at once, some are only put in the next frames.
+        if (!walker) return;
         walker.awake = a.listening;
         walker.walking &&= a.listening && !this.reduced;
         walker.sprite = list.length;
@@ -685,7 +688,11 @@ class WorldView {
     // A changed island's greenery and cars are built over a few frames: those standing in the way
     // of what arrives are placed again in the frame it is first drawn in.
     this.scene.buildGround(Math.max(0, Math.min(BUILD_MS, left() - STROLL_MS)));
-    if (this.scene.solid !== this.solid || this.scene.roadCars !== this.cars) this.placeAgents();
+    // Of a big crowd come at once, those not out yet are put a few milliseconds' worth a frame,
+    // unless this frame has placed already.
+    const waiting = this.strollers.waiting && !this.placedNow;
+    if (this.scene.solid !== this.solid || this.scene.roadCars !== this.cars || waiting) this.placeAgents();
+    this.placedNow = false;
     if (!this.reduced) this.clock += dt;
     this.strollers.work(Math.max(0, Math.min(STROLL_MS, left())), this.clock, this.op, !this.reduced);
     let moved = false;

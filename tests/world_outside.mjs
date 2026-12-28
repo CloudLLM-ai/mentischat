@@ -285,6 +285,9 @@ test('with motion off, a crowd of agents in no room all stand on open ground, on
     } }, 0);
     const view = island(world, true);
     view.reduced = true;
+    // Those of the crowd not out at once come over the next frames.
+    for (let i = 0; i < 1000 && view.strollers.waiting; i++) view.stroll(0.1);
+    assert.equal(view.strollers.waiting, 0);
     const at = view.spriteAt.filter(sp => sp.key !== 'operator').map(sp => [sp.x, sp.z]);
     assert.equal(at.length, 2000);
     for (let i = 0; i < 30; i++) view.stroll(0.1);

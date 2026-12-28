@@ -7,13 +7,15 @@
 //
 // No frame does unbounded work here. A newcomer is put at once on a free cell of a coarse grid
 // whose cells count who stands on them, so placing one costs about the same however many are
-// out, and with every cell taken it shares the open ground nearest. Who stands where is counted
-// again, when anyone has walked since, before anyone is put anywhere. The graph walked on is
-// built a few milliseconds a frame; until it is there nobody sets off, and one that then turns
-// out to stand where the island cannot be walked from is moved, once, before it ever walks.
-// Those who want a way are served in turn from a queue for as long as the frame allows, a
-// walker that found none going to the back. Nobody is moved for a better place while it is
-// asleep or motion is off: only when its ground is taken.
+// out, and with every cell taken it shares the open ground nearest. A placing puts newcomers
+// for a few milliseconds, at least one; the rest of a big crowd are put by the next placings,
+// a frame or two later, and are not out till then. Who stands where is counted again, when
+// anyone has walked since, before anyone is put anywhere. The graph walked on is built a few
+// milliseconds a frame; until it is there nobody sets off, and one that then turns out to stand
+// where the island cannot be walked from is moved, once, before it ever walks. Those who want a
+// way are served in turn from a queue for as long as the frame allows, a walker that found none
+// going to the back. Nobody is moved for a better place while it is asleep or motion is off:
+// only when its ground is taken.
 import { TILE } from './geo.js';
 import { carAt } from './island.js';
 import { FIGURE, OPERATOR_START, ROUND_BASIN, seedOf, scatter, walkable } from './layout.js';
@@ -48,9 +50,18 @@ const MARGIN = 4, LEAST = 6;
 /** Room kept between a car and a figure on a road, and a car's half length and width, in art
  * units. */
 const CAR_CLEAR = (FIGURE / 2) * TILE + 2, CAR_LONG = 10.6, CAR_WIDE = 5;
+/** The milliseconds one placing spends putting newcomers, at least one; those left over are put
+ * by the next. */
+const PLACE_MS = 3;
 /** How many stand round the fountain's basin, a figure apart. */
 const RING_PLACES = Math.floor((2 * Math.PI * ROUND_BASIN) / (FIGURE + 0.05));
 const NONE = [];
+
+/** The greatest common divisor of two positive integers. */
+function gcd(a, b) {
+  while (b) [a, b] = [b, a % b];
+  return a;
+}
 
 /** Whether the straight way from `(x, z)` to `(u, v)` is `free` all along. */
 function clearLine(free, x, z, u, v) {
@@ -76,6 +87,11 @@ class Cells {
     this.count = new Uint16Array(this.n * this.n);
     /** How many have been found free. */
     this.opens = 0;
+    // A stride that shares no factor with the number of cells, so that `scan` visits each once.
+    const size = this.n * this.n;
+    let stride = Math.round(size * 0.618) | 1;
+    while (gcd(stride, size) !== 1) stride += 2;
+    this.stride = stride;
   }
 
   x(c) {
@@ -94,14 +110,12 @@ class Cells {
     return this.ok[c] === 1;
   }
 
-  /** Every open cell, in an order of their own: worked out once, when first wanted. */
-  opened() {
-    if (!this.every) {
-      const list = [];
-      for (let c = 0; c < this.n * this.n; c++) if (this.open(c)) list.push(c);
-      this.every = list.map(c => [scatter(Math.imul(c + 1, 0x9e3779b1)), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c);
-    }
-    return this.every;
+  /** The `i`th cell, for `i` from 0 to the number of cells, in an order that visits each once and
+   * goes all over the island: a search over the whole island that stops anywhere has still looked
+   * everywhere a little. Nothing is listed or sorted. */
+  scan(i) {
+    const size = this.n * this.n;
+    return (i % size) * this.stride % size;
   }
 
   /** Count, by `by`, a figure at `(x, z)` on each cell it reaches. */
@@ -189,11 +203,12 @@ class Goals {
  * tiles and radians; the rest of it is this class's own.
  *
  * Its life, once a frame: `place` when who is out or the island changes (cheap: a newcomer
- * stands at once on a free place), then `work` with the frame's share of time, which builds the
- * graph of a changed island bit by bit and then finds ways for those waiting for one, in turn;
- * then `step` for each walker. Until the graph is ready nobody sets off. `now`, given to `place`,
- * `work` and `step`, is the island's clock in seconds, the one the cars go by (`carAt`): it must
- * stand still whenever the walkers do (motion off, a hall open), so a car never moves onto one.
+ * stands at once on a free place; while `waiting` says some are left over, place again next
+ * frame), then `work` with the frame's share of time, which builds the graph of a changed island
+ * bit by bit and then finds ways for those waiting for one, in turn; then `step` for each
+ * walker. Until the graph is ready nobody sets off. `now`, given to `place`, `work` and `step`,
+ * is the island's clock in seconds, the one the cars go by (`carAt`): it must stand still
+ * whenever the walkers do (motion off, a hall open), so a car never moves onto one.
  */
 export class Strollers {
   constructor() {
@@ -216,6 +231,9 @@ export class Strollers {
     /** Those waiting for a way, served from `head`. */
     this.queue = [];
     this.head = 0;
+    /** The milliseconds one placing spends putting newcomers, and how many it left over. */
+    this.placeMs = PLACE_MS;
+    this.waiting = 0;
     /** Where those round the fountain stand, and where each is making for. */
     this.round = [];
     this.onRing = 0;
@@ -225,13 +243,16 @@ export class Strollers {
   }
 
   /**
-   * The walkers for `keys`, in that order, on the island `around` (as `walkable` takes it) with
-   * `solid`, among `cars` (as `buildIsland` gives them) at `now`. Those already out stay where
-   * they are while that is still open; one crossing a road goes on, or back, only while that
-   * way is still open and clear of the cars, and is otherwise moved, like one whose ground is
-   * taken, to the nearest free place. The others get places spread over the island, each in an
-   * area that goes by its name, never on anything a figure may not stand on: on an island too
-   * small for all of them, those placed last stand together on open ground.
+   * The walkers for `keys`, in that order (null for one not out yet), on the island `around` (as
+   * `walkable` takes it) with `solid`, among `cars` (as `buildIsland` gives them) at `now`.
+   * Those already out stay where they are while that is still open; one crossing a road goes
+   * on, or back, only while that way is still open and clear of the cars, and is otherwise
+   * moved, like one whose ground is taken, to the nearest free place. The others get places
+   * spread over the island, each in an area that goes by its name, never on anything a figure
+   * may not stand on: on an island too small for all of them, those placed last stand together
+   * on open ground. Newcomers are put for `placeMs` milliseconds, one at least; the others, as
+   * many as `waiting` says, are not out yet (null), and are put by the next placings, which
+   * nobody already out notices.
    */
   place(keys, around, solid = NONE, cars = NONE, now = 0) {
     const ground = `${around.stage}|${around.radius}|${(around.plots ?? []).map(p => `${p.x}:${p.z}`).join()}`;
@@ -257,7 +278,8 @@ export class Strollers {
     // Those gone make for nowhere.
     for (const [key, w] of this.byKey) if (!kept.has(key)) this.goals.drop(w);
     this.byKey = kept;
-    this.list = keys.map(key => kept.get(key));
+    this.list = [...kept.values()];
+    this.waiting = 0;
     // With nobody to place, that is all.
     if (!moved.size && kept.size === keys.length) return this.list;
     for (const w of moved) w.lost = true;
@@ -265,14 +287,22 @@ export class Strollers {
     if (moved.size) this.stale = true;
     this.occupied();
     const batch = Strollers.batch();
+    // Newcomers while the time lasts, one at least; the rest next time.
+    const until = performance.now() + this.placeMs;
+    let put = 0;
     for (const key of keys) {
       let w = kept.get(key);
       if (w && !moved.has(w)) continue;
+      if (!w && put && performance.now() >= until) {
+        this.waiting++;
+        continue;
+      }
       if (w) {
         // Its ground is gone: the nearest free place, looked at again once the graph is there.
         this.settle(w, w.x, w.z, batch);
         [w.cross, w.path, w.fresh, w.lost] = [false, null, true, false];
       } else {
+        put++;
         w = {
           key, x: 0, z: 0, tx: 0, tz: 0, ox: 0, oz: 0, cross: false, path: null, at: 0, gx: 0, gz: 0, home: [0, 0],
           wait: 0, waited: 0, walked: 0, stretch: STRETCH[0], rolls: 0, heading: 0, walking: false, queued: false, fresh: true,
@@ -292,13 +322,14 @@ export class Strollers {
       if (this.paths) this.enqueue(w);
       this.take(w);
     }
-    this.list = keys.map(key => kept.get(key));
-    return this.list;
+    const out = keys.map(key => kept.get(key) ?? null);
+    this.list = out.filter(Boolean);
+    return out;
   }
 
   /** What one placing has found full, and how far its searches over the whole island have gone. */
   static batch() {
-    return { full: [false, false, false, false], from: [0, 0], turn: 0 };
+    return { full: [false, false, false, false], from: [0, 0], turn: 0, none: false };
   }
 
   /** Make `cells`, `round` and `onRing` count who stands where now, unless nobody has moved since
@@ -386,9 +417,9 @@ export class Strollers {
       }
       // Over the whole island, in an order of its own, from where the last such search ended:
       // what was taken then is still taken.
-      const every = cells.opened();
-      while (batch.from[k - 1] < every.length && !tries[k](every[batch.from[k - 1]])) batch.from[k - 1]++;
-      if (batch.from[k - 1] < every.length) at = every[batch.from[k - 1]];
+      const size = cells.n * cells.n;
+      while (batch.from[k - 1] < size && !tries[k](cells.scan(batch.from[k - 1]))) batch.from[k - 1]++;
+      if (batch.from[k - 1] < size) at = cells.scan(batch.from[k - 1]);
       else batch.full[k] = true;
     }
     if (better && at < 0) return false;
@@ -418,8 +449,15 @@ export class Strollers {
         if (cells.open(c) && (best < 0 || count[c] < count[best])) best = c;
       }
     }
-    const every = cells.opened();
-    return best >= 0 || !every.length ? best : every[batch.turn++ % every.length];
+    if (best >= 0 || batch.none) return best;
+    // Every open cell in turn: with none at all, nobody more looks in this placing.
+    const size = n * n;
+    for (let i = 0; i < size; i++) {
+      const c = cells.scan(batch.turn++);
+      if (cells.open(c)) return c;
+    }
+    batch.none = true;
+    return -1;
   }
 
   /** A free place round the fountain, a figure from anyone there, nearest to `angle` (0 to 1)

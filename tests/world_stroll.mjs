@@ -26,6 +26,14 @@ function island(n) {
 }
 
 const names = count => Array.from({ length: count }, (_, i) => `walker-${i}`);
+
+/** Place `keys` as the view does, a frame at a time, till none is left waiting: the walkers. */
+function placeAll(strollers, keys, ...rest) {
+  let list = strollers.place(keys, ...rest);
+  for (let frames = 0; strollers.waiting && frames < 1e4; frames++) list = strollers.place(keys, ...rest);
+  assert.equal(strollers.waiting, 0);
+  return list;
+}
 /** Half a figure's width, in art units. A leg is probed every tenth of a tile, so it may graze a
  * corner by less than one unit. */
 const HALF = (FIGURE / 2) * TILE, GRAZE = 1;
@@ -177,7 +185,7 @@ test('on an island too small for them all, every one starts on open ground, and 
     const it = island(n);
     for (const count of [300, 2000]) {
       // With motion off nobody steps: where they are placed is where they stay.
-      const strollers = new Strollers(), list = strollers.place(names(count), it.around, it.solid, it.cars);
+      const strollers = new Strollers(), list = placeAll(strollers, names(count), it.around, it.solid, it.cars);
       for (const w of list) {
         assert.equal(shut(it, w.x, w.z), null, `${n} rooms, ${count}: ${where(w)}`);
         assert.ok(!onRoad(it, w.x, w.z) && strollers.free(w.x, w.z), `${n} rooms, ${count}: ${where(w)} not on open ground`);
@@ -202,7 +210,7 @@ test('placing is not held up by the graph, which is built a step a call, and not
   assert.equal(strollers.paths, null);
   assert.equal(strollers.making, null);
   // A crowd at once: each is placed straight away, on open ground, before any graph.
-  const list = strollers.place(names(2000), it.around, it.solid, it.cars);
+  const list = placeAll(strollers, names(2000), it.around, it.solid, it.cars);
   assert.equal(strollers.paths, null);
   assert.ok(list.every(w => strollers.free(w.x, w.z)));
   // With no time to spare, the graph still comes, a little each call.
@@ -212,7 +220,7 @@ test('placing is not held up by the graph, which is built a step a call, and not
   // The island changes while the next graph is still being built, and again: nothing is built at
   // once, and the graph that comes is of the last island.
   const other = island(30);
-  strollers.place(names(2000), other.around, other.solid, other.cars);
+  placeAll(strollers, names(2000), other.around, other.solid, other.cars);
   strollers.work(0);
   assert.equal(strollers.paths, null);
   strollers.place(names(2000), it.around, it.solid, it.cars);
@@ -283,6 +291,34 @@ test('one placed later never stands on another: who stands where is counted agai
     strollers.move(w, o.x, o.z, true);
     clear(w, 'after the island changed');
   }
+});
+
+test('a crowd too big to place in one frame is put over the next ones, and nobody already out moves for those who come later', () => {
+  const it = island(48), strollers = new Strollers(), keys = names(300);
+  // No time at all for placing: one newcomer a placing.
+  strollers.placeMs = 0;
+  let list = strollers.place(keys, it.around, it.solid, it.cars), frames = 1;
+  assert.equal(list.filter(Boolean).length, 1);
+  assert.equal(strollers.waiting, 299);
+  for (; strollers.waiting && frames < 1000; frames++) {
+    strollers.work(0, 0, OPERATOR_START);
+    const out = list.filter(Boolean), at = out.map(w => [w.x, w.z]);
+    list = strollers.place(keys, it.around, it.solid, it.cars);
+    out.forEach((w, i) => assert.deepEqual([w.x, w.z], at[i], `${w.key} moved for one come later`));
+    assert.equal(strollers.list.length, list.filter(Boolean).length);
+  }
+  assert.equal(frames, 300);
+  assert.ok(list.every(Boolean));
+  // All of them as if put at once: on open ground, none on another, a third at most round the
+  // fountain, and once the island can be walked, none in a pocket.
+  strollers.work(Infinity);
+  const { paths } = strollers;
+  assert.ok(list.filter(w => strollers.atRing(w.x, w.z)).length <= 100);
+  list.forEach((a, i) => {
+    assert.equal(shut(it, a.x, a.z) ?? (onRoad(it, a.x, a.z) ? 'a road' : null), null, where(a));
+    assert.equal(paths.area[paths.near(a.x, a.z, () => true)], paths.largest, `${where(a)} in a pocket`);
+    for (const b of list.slice(0, i)) assert.ok(Math.hypot(a.x - b.x, a.z - b.z) >= FIGURE - 1e-6, `${where(a)} on ${where(b)}`);
+  });
 });
 
 test('the walkers waiting for a way are served in turn: the last gets one in bounded frames while the others keep finding none', () => {

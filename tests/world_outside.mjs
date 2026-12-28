@@ -15,7 +15,7 @@ import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashb
 
 const source = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => source.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const LIFTED = ['placeAgents', 'indoors', 'stroll'];
+const LIFTED = ['placeAgents', 'doorOf', 'rehome', 'indoors', 'spritePos', 'stroll', 'setFollow', 'playEffects', 'showCardStatus'];
 const View = new Function('homeRoom', 'lower', 'drainEffects', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS',
   `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, avatarFor, describeAgent, () => [1, 1, 1], 2);
 
@@ -64,8 +64,8 @@ test('only agents in no room are drawn, with the Operator', () => {
   // Those inside, one of them in a sealed room, start from a door.
   assert.deepEqual([...view.inside.keys()].sort(), ['rigel', 'vega']);
   for (const name of ['vega', 'rigel']) {
-    assert.ok(view.inside.get(name).every(Number.isFinite));
-    assert.deepEqual(view.spots.get(name), view.inside.get(name));
+    assert.ok(view.inside.get(name).at.every(Number.isFinite));
+    assert.deepEqual(view.spots.get(name), view.inside.get(name).at);
     assert.ok(view.indoors(name), name);
   }
   assert.equal(view.indoors('deneb'), null);
@@ -83,9 +83,55 @@ test('joining a first room takes an agent off the island, and leaving the last p
   assert.ok(now().includes('deneb'), 'in none');
 });
 
-test('the card and Follow say where an agent inside is', () => {
-  assert.match(source, /home && `inside #\$\{home\}`/);
-  assert.match(source, /this\.toast\(`\$\{a\.name\} is inside #\$\{home\}\.`\)/);
+test('Follow, the sparks and the card agree on the building an agent is inside, as it speaks and leaves', () => {
+  const world = worldOf([['alpha', ['Vega', 'Rigel']], ['beta', ['Vega']]]);
+  const view = island(world);
+  const door = room => { const p = view.plots[view.plotIndex.get(room)]; return [p.x, p.z + p.building.ground.z1]; };
+  /** Where the camera makes for, where a spark from Vega starts, and what its card says. */
+  const seen = () => {
+    view.setFollow('vega');
+    reduce(world, { type: 'message', data: { kind: 'room', room: 'alpha', from: 'Vega', id: ++id, body: 'hi' } }, id);
+    view.scene.fx = [];
+    view.playEffects();
+    const spark = view.scene.fx.find(fx => fx.kind === 0);
+    return { camera: [view.orbit.to.x, view.orbit.to.z], spark: [spark.from[0], spark.from[2]], card: view.dom.cardStatus.textContent };
+  };
+  let id = 0;
+  view.card = { key: 'vega', name: 'Vega', view: 'menu', info: null };
+  view.showCardStatus();
+  assert.match(view.dom.cardStatus.textContent, /inside #alpha$/);
+  // Its first room by name, until it speaks in the other.
+  let now = seen();
+  assert.deepEqual(now.camera, door('alpha'));
+  assert.deepEqual(now.spark, door('alpha'));
+  assert.match(now.card, /inside #alpha$/);
+  view.toasts = [];
+  // It speaks in beta: it is inside beta now, with no new placing of the island.
+  reduce(world, { type: 'message', data: { kind: 'room', room: 'beta', from: 'Vega', id: ++id, body: 'over here' } }, id);
+  const placed = view.placeAgents;
+  view.placeAgents = () => assert.fail('placed again for a message');
+  view.playEffects();
+  view.placeAgents = placed;
+  assert.match(view.dom.cardStatus.textContent, /inside #beta$/, 'the open card follows');
+  assert.deepEqual(view.inside.get('vega').at.filter((_, i) => i !== 1), door('beta'));
+  view.setFollow('vega');
+  assert.deepEqual([view.orbit.to.x, view.orbit.to.z], door('beta'));
+  assert.deepEqual(view.toasts, ['Vega is inside #beta.']);
+  assert.deepEqual(view.spritePos('vega', 0).filter((_, i) => i !== 1), door('beta'));
+  // It leaves beta: back inside alpha, and the open card says so.
+  reduce(world, { type: 'leave', data: { room: 'beta', agent: 'Vega' } }, ++id);
+  view.placeAgents();
+  assert.match(view.dom.cardStatus.textContent, /inside #alpha$/);
+  now = seen();
+  assert.deepEqual(now.camera, door('alpha'));
+  assert.deepEqual(now.spark, door('alpha'));
+  // And alpha: out on the island, and the card says nothing of a room.
+  reduce(world, { type: 'leave', data: { room: 'alpha', agent: 'Vega' } }, ++id);
+  view.placeAgents();
+  assert.doesNotMatch(view.dom.cardStatus.textContent, /inside/);
+  assert.equal(view.indoors('vega'), null);
+  const sprite = view.spriteAt.find(sp => sp.key === 'vega');
+  assert.deepEqual(view.spots.get('vega'), [sprite.x, 0, sprite.z]);
 });
 
 /** Where each drawn agent is, the Operator apart. */
@@ -180,3 +226,21 @@ test('the island clock the cars go by stands still with the walkers: with motion
   }
 });
 
+test('with motion off, a crowd of agents in no room all stand on open ground, on an island of none or one room', () => {
+  for (const rooms of [[], [['lobby', ['Operator']]]]) {
+    const world = worldOf(rooms);
+    reduce(world, { type: 'snapshot', data: {
+      operator: 'Operator', agents: Array.from({ length: 2000 }, (_, i) => ({ agent: `agent-${i}`, listening: i % 3 > 0 })),
+      rooms: rooms.map(([room, members], lot) => ({ room, members, lot })),
+    } }, 0);
+    const view = island(world, true);
+    view.reduced = true;
+    const at = view.spriteAt.filter(sp => sp.key !== 'operator').map(sp => [sp.x, sp.z]);
+    assert.equal(at.length, 2000);
+    for (let i = 0; i < 30; i++) view.stroll(0.1);
+    for (const [k, sp] of view.spriteAt.filter(sp => sp.key !== 'operator').entries()) {
+      assert.deepEqual([sp.x, sp.z], at[k]);
+      assert.ok(view.strollers.free(sp.x, sp.z), `${sp.key} at ${sp.x}, ${sp.z}`);
+    }
+  }
+});

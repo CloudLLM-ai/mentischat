@@ -108,6 +108,9 @@ class WorldView {
     this.plotIndex = new Map();
     this.spriteOf = new Map();
     this.spriteAt = [];
+    /** Those inside a building on the island, who are not drawn: the room each is in and where
+     * what starts from it starts, its door, `{ room, at: [x, y, z] }`. Follow, sparks, planes
+     * and the card all go by this. */
     this.inside = new Map();
     this.opSprite = -1;
     // Where each agent stood when last placed (kept after it goes, for its fade-out), and the
@@ -591,7 +594,6 @@ class WorldView {
     if (!s) return;
     const w = this.world;
     const list = [];
-    /** Agents inside their building, who are not drawn: where each would start from. */
     this.inside = new Map();
     if (this.mode === 'island') {
       const loose = [];
@@ -600,7 +602,7 @@ class WorldView {
         // In a room it is inside that building: not drawn, and what starts from it starts at
         // the door.
         const plot = this.plots[this.plotIndex.get(homeRoom(a))];
-        if (plot) this.inside.set(a.key, [plot.x, 0, plot.z + plot.building.ground.z1]);
+        if (plot) this.inside.set(a.key, this.doorOf(plot));
         else loose.push(a);
       }
       const around = { ...this.plan, plots: this.plots, radius: this.radius };
@@ -631,7 +633,7 @@ class WorldView {
     this.spriteAt = list;
     this.spriteOf = new Map(list.map((sp, i) => [sp.key, i]));
     for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
-    for (const [key, door] of this.inside) this.spots.set(key, door);
+    for (const [key, home] of this.inside) this.spots.set(key, home.at);
     this.opSprite = operator ? list.length - 1 : -1;
     s.setSprites(list);
     this.stats.rooms = w.rooms.size;
@@ -639,6 +641,26 @@ class WorldView {
     this.stats.sprites = list.length;
     this.dom.counts.textContent = `${w.rooms.size} rooms · ${w.agents.size} agents`;
     this.fillFollowList();
+    // Who is in which room may have changed.
+    this.showCardStatus();
+  }
+
+  /** Where one inside the building of `plot` is: the room, and its door. */
+  doorOf(plot) {
+    return { room: plot.key, at: [plot.x, 0, plot.z + plot.building.ground.z1] };
+  }
+
+  /** `name` spoke in a room: one inside a building is now inside that of the room it spoke in, if
+   * it is a member, and its Follow, sparks, planes and card go with it. Nothing else moves. */
+  rehome(name) {
+    const key = lower(name), was = this.inside.get(key);
+    if (this.mode !== 'island' || !was) return;
+    const a = this.world.agents.get(key), plot = a && this.plots[this.plotIndex.get(homeRoom(a))];
+    if (!plot || plot.key === was.room) return;
+    const home = this.doorOf(plot);
+    this.inside.set(key, home);
+    this.spots.set(key, home.at);
+    if (this.card?.key === key) this.showCardStatus();
   }
 
   /** Those in no room who are listening stroll about, unless motion is off. */
@@ -867,16 +889,16 @@ class WorldView {
 
   /** The name of the room `name` is inside, on the island, else null. */
   indoors(name) {
-    const key = lower(name);
-    if (this.mode !== 'island' || !this.inside.has(key)) return null;
-    return this.world.rooms.get(homeRoom(this.world.agents.get(key)))?.name ?? null;
+    const home = this.mode === 'island' ? this.inside.get(lower(name)) : null;
+    return home ? this.world.rooms.get(home.room)?.name ?? null : null;
   }
 
+  /** Where `name` is drawn, `lift` tiles up; for one inside a building, its door. */
   spritePos(name, lift = 1.6) {
     const i = this.spriteOf.get(lower(name));
     if (i === undefined) {
-      const door = this.inside.get(lower(name));
-      return door ? [door[0], lift, door[2]] : null;
+      const home = this.inside.get(lower(name));
+      return home ? [home.at[0], lift, home.at[2]] : null;
     }
     const sp = this.spriteAt[i];
     const a = this.scene.sprites.arrays.aPlace;
@@ -893,6 +915,8 @@ class WorldView {
       if (e.type === 'gone' || (e.type === 'leave' && this.mode === 'hall' && e.room === this.hall)) { this.fadeOut(e.agent, now, quick); continue; }
       if (this.mode !== 'island') continue;
       if (e.type === 'spark') {
+        // One inside a building is inside the one it last spoke in.
+        this.rehome(e.from);
         const i = this.plotIndex.get(e.room);
         if (i === undefined) continue;
         const p = this.plots[i];
@@ -1816,6 +1840,16 @@ class WorldView {
     return (this.overview.body?.agents || []).find(x => lower(x.name) === lower(name)) ?? null;
   }
 
+  /** The open card's line of how its agent is, and which room it is inside. */
+  showCardStatus() {
+    const c = this.card;
+    if (!c) return;
+    const a = this.world.agents.get(c.key) ?? { name: c.name };
+    const about = describeAgent(c.info, { ...a, operator: !!a.operator || lower(c.name) === lower(this.world.operator) });
+    const home = this.indoors(c.key);
+    this.dom.cardStatus.textContent = [about.status, about.waiting, home && `inside #${home}`].filter(Boolean).join(' · ');
+  }
+
   drawCard(keepFocus = false) {
     const c = this.card, d = this.dom;
     if (!c) return;
@@ -1826,8 +1860,7 @@ class WorldView {
     paintAvatar(d.cardPortrait, c.name, operator, 56);
     d.cardName.textContent = c.name + (operator ? ' (the Operator: you)' : '');
     d.cardRuns.textContent = about.runs;
-    const home = this.indoors(c.key);
-    d.cardStatus.textContent = [about.status, about.waiting, home && `inside #${home}`].filter(Boolean).join(' · ');
+    this.showCardStatus();
     d.cardKey.textContent = `key ${about.key}`;
     const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     const body = [];

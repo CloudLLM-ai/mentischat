@@ -1883,10 +1883,16 @@ function redraw() {
   if (held) all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
 }
 
+// Overview fetches are numbered as they start. One that answers after a later
+// one has (a poll begun before a write, behind the refresh after it) is
+// dropped before it touches the state or the page.
+let overviewAsked = 0, overviewShown = 0;
 async function refreshOverview(force) {
-  const seq = renderSeq;
+  const seq = renderSeq, asked = ++overviewAsked;
   try {
     const o = await api('/overview');
+    if (asked < overviewShown) return;
+    overviewShown = asked;
     state.overview = o;
     state.takeovers = MentisAgents.noteTakeovers(state.takeovers, o.agents, Date.now());
     state.previews = o.dashboard.previews;
@@ -1898,6 +1904,8 @@ async function refreshOverview(force) {
     // Do not redraw a page the user is typing into, or one they left.
     if (seq === renderSeq && !SELF_DRAWN.includes(state.view) && (force || (!typing() && !(state.view === 'settings' && state.envOpen)))) redraw();
   } catch (e) {
+    if (asked < overviewShown) return;
+    overviewShown = asked;
     if (!['activity', 'logs', 'stats', 'world'].includes(state.view)) app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
 }

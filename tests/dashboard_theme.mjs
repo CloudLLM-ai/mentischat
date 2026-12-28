@@ -124,6 +124,81 @@ test('unread room posts are counted for the operator, and marked read together',
   assert.doesNotMatch(el('app').innerHTML, /Mark all read|unread/);
 });
 
+// The page against a daemon in memory whose answers the test hands out, in any
+// order: each room holds message ids and the operator's read position, and a
+// read moves that position to `upTo` or the room's newest, whichever is less,
+// as `Room::mark_read` does.
+function roomsPage(rooms) {
+  const els = new Map(), asked = [], said = [];
+  const el = id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id);
+  const daemon = new Map(Object.entries(rooms).map(([name, ids]) => [name, {ids: [...ids], read: 0}]));
+  const entry = (name, r) => ({
+    room: name, signed: true, public: true, messages: r.ids.length, invited: [], banned: [],
+    newest: Math.max(0, ...r.ids),
+    members: [{agent: 'Vega', role: 'admin', unread: 7}, {agent: 'Boss', role: 'operator', unread: r.ids.filter(id => id > r.read).length}],
+  });
+  const overview = () => ({
+    dashboard: {operator: {name: 'Boss'}, version: '0', previews: false}, agentsTotal: 1, unread: 0, you: {name: 'Boss', direct: 0},
+    agents: [], signaturesRequired: true, rooms: [...daemon].map(([name, r]) => entry(name, r)),
+  });
+  const context = vm.createContext({
+    document: {getElementById: el, addEventListener() {}, querySelector: () => null, querySelectorAll: () => []},
+    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    localStorage: {getItem: () => null, setItem() {}}, MentisAgents: {noteTakeovers: () => new Map()},
+    fetch: (path, opts) => new Promise(resolve => asked.push({path, upTo: opts.body && JSON.parse(opts.body).upTo, resolve})),
+  });
+  vm.runInContext(script, context);
+  asked.length = 0; // what the page asks for as it loads is never answered
+  context.toast = (...args) => said.push(args);
+  const state = vm.runInContext('state', context);
+  state.view = 'rooms';
+  state.overview = overview();
+  const reply = (req, status, body) => req.resolve({ok: status === 200, status, text: async () => JSON.stringify(body)});
+  // The request for `path` the page has made and not had answered, once it is made.
+  const next = async path => {
+    for (let i = 0; i < 100; i++) {
+      const at = asked.findIndex(r => r.path === '/dashboard/api' + path);
+      if (at >= 0) return asked.splice(at, 1)[0];
+      await new Promise(r => setImmediate(r));
+    }
+    throw new Error(`no request for ${path}; waiting: ${asked.map(r => r.path)}`);
+  };
+  // The daemon answers a read now, against what its rooms hold now.
+  const read = (req, fail) => {
+    if (fail) return reply(req, 409, {message: fail});
+    const r = daemon.get(decodeURIComponent(req.path.split('/')[4]));
+    r.read = Math.max(r.read, Math.min(req.upTo, Math.max(0, ...r.ids)));
+    reply(req, 200, {ok: true});
+  };
+  const shown = () => ({count: el('rooms-count'), page: el('app').innerHTML});
+  return {context, state, daemon, overview, reply, next, read, said, shown, actions: vm.runInContext('ACTIONS', context)};
+}
+
+test('an overview poll that answers after the refresh following Mark all read is dropped', async () => {
+  const {context, state, overview, reply, next, read, shown, actions} = roomsPage({lobby: [1, 2, 3], ops: [4]});
+  const before = overview();
+  const poll = context.refreshOverview();
+  const old = await next('/overview');
+  const click = actions.readrooms();
+  read(await next('/rooms/lobby/read'));
+  read(await next('/rooms/ops/read'));
+  reply(await next('/overview'), 200, overview());
+  await click;
+  assert.equal(shown().count.hidden, true);
+  reply(old, 200, before);
+  await poll;
+  assert.equal(shown().count.hidden, true, 'the older poll does not bring the count back');
+  assert.ok(state.overview.rooms.every(r => r.members[1].unread === 0));
+  assert.doesNotMatch(shown().page, /unread|Mark all read/);
+
+  const failing = context.refreshOverview(), fresh = context.refreshOverview();
+  const [first, second] = [await next('/overview'), await next('/overview')];
+  reply(second, 200, overview());
+  reply(first, 500, {message: 'daemon busy'});
+  await Promise.all([failing, fresh]);
+  assert.doesNotMatch(shown().page, /daemon busy/, 'nor does its error');
+});
+
 test('a room lists the operator first as You, without a count, and does not count it', () => {
   const { app, context, state } = page();
   const member = (agent, role, unread) => ({agent, role, unread});

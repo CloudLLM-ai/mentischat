@@ -681,10 +681,11 @@ test('a card row has one value beside its label, so a number stays with its deta
 
 test('the header shows the MentisChat version from an overview, and hides it before one', async () => {
   const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'));
-  const logoutForm = nav.indexOf('</form>');
-  assert.ok(logoutForm > 0 && nav.indexOf('id="version"') > logoutForm, 'the label sits to the right of Log out');
+  const brand = nav.slice(nav.indexOf('<span class="brand">'), nav.indexOf('nav-toggle'));
+  assert.match(brand, /<span class="brand-text"><span>Mentis<b>Chat<\/b><\/span><small id="version" class="muted" hidden title="MentisChat version"><\/small><\/span><\/span>/, 'the label sits under the wordmark');
+  assert.ok(nav.indexOf('id="version"') < nav.indexOf('id="nav-links"'), 'the label comes before the nav links');
   assert.equal(nav.indexOf('id="version"'), nav.lastIndexOf('id="version"'));
-  assert.match(nav.slice(logoutForm), /<small id="version" class="muted" hidden title="MentisChat version"><\/small>/);
+  assert.match(theme, /\.brand-text \{[^}]*flex-direction: column/, 'the label stacks under the wordmark, from the shared theme');
   assert.match(theme, /#version \{[^}]*white-space: nowrap/, 'the label never wraps, from the shared theme');
   assert.doesNotMatch(html, /<style/, 'the page keeps the shared theme');
   assert.doesNotMatch(script, /\$\('version'\)\.innerHTML/);
@@ -722,4 +723,22 @@ test('the header shows the MentisChat version from an overview, and hides it bef
   assert.equal(version.hidden, false);
   assert.equal(version.textContent, 'v0.6.1');
   assert.equal(version.innerHTML, '', 'the version is text, not HTML');
+});
+
+test('Log out is the last control in the sidebar, with a pixel exit door left of its words', () => {
+  const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'));
+  const logout = nav.indexOf('<form id="logout"');
+  assert.ok(logout > nav.indexOf('class="retro-dock"'), 'Log out comes after CRT and Motion');
+  assert.ok(logout > nav.indexOf('id="signing"'), 'Log out comes after the signing badge');
+  const tail = nav.slice(logout);
+  assert.match(tail, /^<form id="logout" method="POST" action="\/dashboard\/logout" hidden>/, 'the same POST form, hidden until signed in');
+  assert.doesNotMatch(tail.slice(tail.indexOf('</form>') + 7), /<(button|form|a|input|select|div)\b/, 'nothing follows it');
+  const button = tail.slice(tail.indexOf('<button'), tail.indexOf('</button>'));
+  assert.match(button, /type="submit"/);
+  assert.match(button, /^<button[^>]*><svg class="exit-door"[^>]*aria-hidden="true"[^>]*>.*<\/svg>Log out$/s, 'the door is drawn left of the words and hidden from readers');
+  const svg = button.slice(button.indexOf('<svg'), button.indexOf('>', button.indexOf('<svg')));
+  assert.match(svg, /shape-rendering="crispEdges"/, 'drawn on a pixel grid');
+  assert.match(svg, /fill="currentColor"/, 'the door follows the button colour');
+  assert.doesNotMatch(nav, /\sstyle="/, 'the sidebar takes its look from the shared theme');
+  assert.match(theme, /#logout\[hidden\] \{ display: none; \}/);
 });

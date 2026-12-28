@@ -144,7 +144,10 @@ nav { position: sticky; top: 0; z-index: 100; display: flex; flex-wrap: wrap; al
 .brand { display: flex; align-items: center; gap: 9px; color: var(--text); font-family: var(--px-sm); font-size: 1.25rem; font-weight: 700; white-space: nowrap; text-shadow: 2px 2px 0 var(--ink); }
 .brand b { color: var(--brand); }
 .brand .mark { flex: none; }
-.brand small { font-family: var(--px-sm); font-size: 0.88rem; font-weight: 400; color: var(--text-2); }
+/* The wordmark, with the running MentisChat version under it as a quiet subtitle on every screen. */
+.brand-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+#version { font-family: var(--px-sm); font-size: 0.75rem; font-weight: 400; line-height: 1; letter-spacing: 0.04em; color: var(--text-3); text-shadow: none; white-space: nowrap; }
+#version[hidden] { display: none; }
 .nav-links { display: flex; flex-wrap: wrap; }
 .nav-links a { position: relative; display: flex; align-items: center; min-height: var(--tap); padding: 6px 12px 6px 26px; font-family: var(--px-sm); font-size: 0.93rem; font-weight: 700; color: var(--text-2); white-space: nowrap; }
 .nav-links a:hover { color: var(--amber); }
@@ -156,15 +159,17 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
 }
 .nav-links a:hover::before, .nav-links a:focus-visible::before, tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:first-child::before { animation: point 0.6s steps(1) infinite; }
 .nav-links:hover a.active:not(:hover)::before { opacity: 0.35; }
-/* The running MentisChat version, right of Log out on every screen. */
-#version { align-self: center; flex: none; font-family: var(--px-sm); font-size: 0.88rem; font-weight: 400; line-height: 1; color: var(--text-3); white-space: nowrap; }
-#version[hidden] { display: none; }
 .hud { display: none; }
 .hud div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .hud dt { font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
 .hud dd { font-family: var(--px); font-size: 0.88rem; color: var(--text); text-shadow: 2px 2px 0 var(--ink); }
 .nav-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
-.nav-status form { display: inline; }
+/* Log out, the last control: a pixel exit door left of the words. */
+#logout[hidden] { display: none; }
+.logout-btn { gap: 9px; }
+.exit-door { flex: none; width: 18px; height: 14px; }
+/* An empty restart pill takes no gap, so the signing badge lines up with the buttons under it. */
+#restart-pill:empty { display: none; }
 
 .retro-dock { display: flex; gap: 8px; }
 .retro-toggle {
@@ -189,7 +194,6 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
   body:not(.title-screen) { padding-left: 244px; }
   body:not(.title-screen) nav { position: fixed; left: 0; top: 0; bottom: 0; width: 244px; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 16px; padding: 22px 6px 18px 20px; overflow-y: auto; background: none; border: 0; box-shadow: none; }
   body:not(.title-screen) .brand { padding-left: 4px; font-size: 1.4rem; }
-  body:not(.title-screen) .brand small { margin-left: auto; }
   body:not(.title-screen) .nav-links { flex-direction: column; padding: 12px 10px; margin-right: 8px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
   body:not(.title-screen) .nav-links a { padding: 9px 4px 9px 36px; }
   body:not(.title-screen) .nav-links a::before { left: 3px; }
@@ -197,6 +201,8 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
   body:not(.title-screen) .nav-status { margin: auto 8px 0 0; }
   body:not(.title-screen) .retro-dock { margin: 0 8px 0 0; }
   body:not(.title-screen) .retro-toggle { flex: 1; }
+  body:not(.title-screen) #logout { margin: 0 8px 0 0; }
+  body:not(.title-screen) .logout-btn { width: 100%; }
   /* The help strip shows at the foot of the window, only while it has something to say. */
   body:not(.title-screen) .help-line { display: flex; align-items: center; position: fixed; bottom: 14px; left: 268px; z-index: 90; max-width: min(760px, calc(100vw - 292px)); min-height: 44px; padding: 7px 16px; }
   body:not(.title-screen) .help-line:has(#help-text:empty) { display: none; }
@@ -210,7 +216,7 @@ nav .nav-toggle { display: none; }
   .nav-links, #signing, #logout, .retro-dock { display: none; }
   body.nav-open .nav-links { display: grid; grid-template-columns: 1fr 1fr; order: 3; width: 100%; }
   body.nav-open #signing { display: inline; }
-  body.nav-open #logout:not([hidden]) { display: inline; }
+  body.nav-open #logout:not([hidden]) { display: block; order: 5; margin-left: auto; }
   body.nav-open .nav-status, body.nav-open .retro-dock { order: 4; margin: 0; }
   body.nav-open .retro-dock { display: flex; }
   .nav-status { margin-left: 0; }
@@ -218,6 +224,8 @@ nav .nav-toggle { display: none; }
 }
 @media (max-width: 600px) {
   nav { position: static; gap: 6px 10px; padding: 8px 10px; }
+  body.nav-open #logout:not([hidden]) { width: 100%; margin-left: 0; }
+  body.nav-open .logout-btn { width: 100%; }
   #app { padding: 14px 10px 40px; }
   .card, .panel { padding: 14px 12px; }
   h1 { font-size: 1.35rem; }

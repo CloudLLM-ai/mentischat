@@ -10,8 +10,6 @@ import { sea, plaza, mark, plantModels, islandSteps, boat, gull, wing, carModel,
 import { coastAt } from './layout.js';
 import { robotAtlas, ART, OPERATOR_ART } from './robots.js';
 
-/** The milliseconds a frame spends building a changed island. */
-const BUILD_MS = 6;
 /** Buildings drawn together in one mesh. */
 const CHUNK = 25;
 /** Side, in device pixels, of the square around the pointer that is picked. */
@@ -507,7 +505,8 @@ export class WorldScene {
     if (!this.ground) this.buildGround(Infinity);
   }
 
-  /** Carry on with a pending island for `ms`, and show it when it is done. */
+  /** Carry on with a pending island for `ms` (one step at least), and show it when it is done:
+   * the view does so each frame, before it places anyone on it. */
   buildGround(ms) {
     if (!this.building) return;
     const until = performance.now() + ms;
@@ -757,7 +756,6 @@ export class WorldScene {
     } else {
       // What has finished rising goes back into its chunk.
       if (this.settling) this.buildChunks();
-      this.buildGround(BUILD_MS);
       const hover = this.u.uHover.value.x, focus = this.u.uFocus.value;
       this.u.uMarked.value.set(this.list[hover]?.slot ?? -1, this.list[focus]?.slot ?? -1);
       this.animate();

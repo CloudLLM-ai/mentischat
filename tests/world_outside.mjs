@@ -14,10 +14,10 @@ import { Strollers } from '../src/dashboard_static/world/stroll.js';
 import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashboard_static/world/state.js';
 
 const source = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
-const method = name => source.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
+const method = name => source.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
 const LIFTED = ['onEvent', 'placeAgents', 'doorOf', 'rehome', 'indoors', 'spritePos', 'stroll', 'setFollow', 'playEffects', 'showCardStatus'];
-const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS',
-  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, reduce, avatarFor, describeAgent, () => [1, 1, 1], 2);
+const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS', 'BUILD_MS', 'FRAME_MS',
+  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, reduce, avatarFor, describeAgent, () => [1, 1, 1], 2, 6, 8);
 
 /** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
  * scene has the island's greenery and cars, as `buildIsland` makes them. */
@@ -27,7 +27,13 @@ function island(world, built = false) {
     const room = world.rooms.get(key);
     return { ...laid.plots.get(key), key, building: buildingFor({ name: room.name, agents: room.members.length }) };
   });
-  const scene = { setSprites() {}, moveSprite() {}, setSpriteFlags() {}, setSpriteHeading() {}, commitSprites() {}, fx: [], addFx(fx) { this.fx.push(fx); } };
+  const scene = {
+    setSprites() {}, moveSprite() {}, setSpriteFlags() {}, setSpriteHeading() {}, commitSprites() {}, fx: [], addFx(fx) { this.fx.push(fx); },
+    // A changed island, when one is given, is done the next time it is built on.
+    buildGround() {
+      if (this.next) [this.solid, this.roadCars, this.next] = [this.next.solid, this.next.roadCars, null];
+    },
+  };
   if (built) {
     const ground = buildIsland({ ...laid, plots, radius: laid.radius });
     scene.roadCars = ground.cars;
@@ -201,6 +207,26 @@ test('an agent going indoors or coming out moves no other', () => {
   assert.ok(after.altair);
 });
 
+
+test('in the frame a changed island\'s greenery is done, those it lands on are drawn off it', () => {
+  const world = worldOf(Array.from({ length: 15 }, (_, i) => [`room-${i}`, []]));
+  const view = island(world, true);
+  run(view, 5);
+  // A bush comes up on each of two strollers.
+  const [a, b] = view.strollers.list, bushes = [a, b].map(w => [w.x, w.z, 0.6]);
+  const solid = [...view.scene.solid, ...bushes];
+  view.scene.next = { solid, roadCars: view.scene.roadCars };
+  const blocked = (x, z) => bushes.some(([p, q, r]) => Math.hypot(x - p, z - q) < r + FIGURE / 2);
+  assert.ok(blocked(a.x, a.z) && blocked(b.x, b.z));
+  view.stroll(0.05);
+  // The bushes are there now, and the sprites drawn this frame stand clear of them.
+  assert.equal(view.scene.solid, solid);
+  assert.equal(view.strollers.solid, solid);
+  for (const sp of view.spriteAt.filter(sp => sp.key !== 'operator')) {
+    assert.ok(!blocked(sp.x, sp.z), `${sp.key} drawn in a bush at ${sp.x}, ${sp.z}`);
+    assert.ok(view.strollers.free(sp.x, sp.z), `${sp.key} at ${sp.x}, ${sp.z}`);
+  }
+});
 
 /** Whether a car reaches a figure at `(x, z)`, in tiles, at `now` on the island's clock. */
 function struck(cars, x, z, now) {

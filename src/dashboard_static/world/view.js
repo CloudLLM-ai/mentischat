@@ -24,8 +24,13 @@ import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
 
-/** The milliseconds a frame spends on the graph the strollers walk on. */
+/** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
+/** The milliseconds a frame spends at most building a changed island. */
+const BUILD_MS = 6;
+/** The milliseconds a frame's work on the island comes to, at most, as far as it can be put off:
+ * what a changed island takes to build, its placing and the strollers' ways. */
+const FRAME_MS = 8;
 const MAX_LABELS = 40;
 const WALK_SPEED = 7;
 /** A stage this narrow or narrower opens no conversation by itself. */
@@ -669,15 +674,20 @@ class WorldView {
     if (this.card?.key === key) this.showCardStatus();
   }
 
-  /** Those in no room who are listening stroll about, unless motion is off; the island's clock,
-   * which the cars go by too, goes on only then, and only while the island is shown. */
-  stroll(dt) {
+  /** The island's frame, `dt` seconds on, the frame begun at `since` (`performance.now()`): a
+   * changed island goes on being built, and whatever of it is done is in place before anyone is
+   * drawn on it; those in no room who are listening stroll about, unless motion is off. The
+   * island's clock, which the cars go by too, goes on only then, and only while the island is
+   * shown. */
+  stroll(dt, since = performance.now()) {
     if (this.mode !== 'island') return;
-    // A changed island's greenery and cars are built over a few frames: place again when they
-    // arrive.
+    const left = () => FRAME_MS - (performance.now() - since);
+    // A changed island's greenery and cars are built over a few frames: those standing in the way
+    // of what arrives are placed again in the frame it is first drawn in.
+    this.scene.buildGround(Math.max(0, Math.min(BUILD_MS, left() - STROLL_MS)));
     if (this.scene.solid !== this.solid || this.scene.roadCars !== this.cars) this.placeAgents();
     if (!this.reduced) this.clock += dt;
-    this.strollers.work(STROLL_MS, this.clock, this.op);
+    this.strollers.work(Math.max(0, Math.min(STROLL_MS, left())), this.clock, this.op);
     let moved = false;
     for (const walker of this.strollers.list) {
       if (this.reduced) walker.walking = false;
@@ -1059,10 +1069,10 @@ class WorldView {
     const dt = Math.min(0.1, Math.max(0, (now - this.last) / 1000));
     this.last = now;
     this.time += dt;
-    const s = this.scene, u = s.u;
+    const s = this.scene, u = s.u, since = performance.now();
     this.fadeLook(now);
     if (this.shapeDirty) this.rebuild();
-    this.stroll(dt);
+    this.stroll(dt, since);
     s.clock = this.clock;
     this.walk(dt);
     if (this.followed && this.mode === 'island') {

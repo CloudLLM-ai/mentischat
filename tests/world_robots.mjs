@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from '../src/dashboard_static/world/operator.js';
 import { avatarFor, avatarCell } from '../src/dashboard_static/world/avatar.js';
-import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt, PIXEL, FAR_PIXEL, figureTexel } from '../src/dashboard_static/world/robots.js';
+import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, PROP_ROWS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt, PIXEL, FAR_PIXEL, figureTexel } from '../src/dashboard_static/world/robots.js';
 import { FOV } from '../src/dashboard_static/world/camera.js';
 
 const all = [];
@@ -44,7 +44,7 @@ test('the walk has two steps that differ from standing', () => {
 test('the atlas holds every cell, with halos round the lights', () => {
   const atlas = robotAtlas();
   assert.equal(atlas.width, VIEWS.length * POSES * CELL.w);
-  assert.equal(atlas.height, KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h);
+  assert.equal(atlas.height, PROP_ROWS.length * KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h);
   assert.equal(atlas.data.length, atlas.width * atlas.height * 4);
   const front = cellFor('front', 0, 0);
   assert.ok(front.some((v, i) => i % 4 === 1 && v > 0), 'eyes and lamp glow');

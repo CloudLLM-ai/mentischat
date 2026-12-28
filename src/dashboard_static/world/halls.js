@@ -1,6 +1,13 @@
-// A room's hall, seen from a corner above: four walls with what stands against them, a table
-// with a chair and an open laptop for each agent, furnished by the type of the room's building.
+// A room's hall, seen from a corner above: four walls with what stands against them, tables with
+// a chair and an open laptop for each agent, furnished by the type of the room's building.
 // Pure data as geometry in art units (geo.js), no DOM and no three.js.
+//
+// A room of up to `TABLE_SEATS` agents sits round one table that grows with them. A bigger one
+// sits at several tables of `TABLE_SEATS`, in rows across the hall with aisles between them and
+// round them, the hall as big as they need. The head table, where the room's leaders sit, is the
+// one nearest the door, in the middle of the front row. Who sits where (`seatHall`) holds as
+// agents come and go: nobody moves for a newcomer, and only those whose table is gone, or a
+// leader going to the head table, change places.
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
@@ -105,37 +112,135 @@ const PIECES = {
   },
 };
 
+/** The most agents at one table. Ten is a round banquet table: its agents sit a robot and a half
+ * apart, and a table's group stays small enough to be told from the next. */
+export const TABLE_SEATS = 10;
+
 /** The table's radius for `seats` agents, in art units. */
 const tableOf = seats => 20 + seats * 4.5;
+/** How far a table's chairs and agents reach from its middle, and the aisle between two tables'
+ * chairs, in art units. */
+const RING = 22, AISLE = 36;
+/** Room left free from the walls to the chairs nearest them: beside and behind the tables for
+ * what stands against the walls and an aisle; before them for the mat, the door and an aisle. */
+const SIDE = 50, FRONT = 74;
 
-/** How a hall of `seats` agents measures, in tiles: `half` from the middle to its walls,
- * `table` the table's radius, `chair` how far from the middle its agents sit and `height` their
- * seat's. */
-export function hallSize(seats) {
-  const table = tableOf(seats);
-  return { half: Math.max(HALF, table + 44) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE };
+/** The order the tables of a row of `n` fill: from the middle out, the left first. */
+function middleOut(n) {
+  const mid = (n - 1) / 2;
+  return Array.from({ length: n }, (_, i) => i).sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid) || a - b);
 }
 
-/** The way seat `i` of `seats` lies from the middle of the table: an angle from the x axis. */
-export const seatAngle = (i, seats) => Math.PI / 2 + (i / Math.max(1, seats)) * Math.PI * 2;
+/**
+ * How a hall of `seats` agents measures, in tiles: `half` from the middle to its walls, `table`
+ * each table's radius, `chair` how far from a table's middle its agents sit and `height` their
+ * seat's; `tables` lists the middle `{ x, z }` of each table, the head table first, and `cap` how
+ * many sit at one (with one table, all of them).
+ */
+export function hallSize(seats) {
+  const count = Math.max(0, seats | 0), n = Math.max(1, Math.ceil(count / TABLE_SEATS));
+  if (n === 1) {
+    const table = tableOf(count);
+    return { half: Math.max(HALF, table + 44) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables: [{ x: 0, z: 0 }], cap: Math.max(1, count) };
+  }
+  const table = tableOf(TABLE_SEATS), ring = table + RING, pitch = ring * 2 + AISLE;
+  const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols);
+  const wide = cols * pitch - AISLE, deep = rows * pitch - AISLE;
+  const half = Math.max(HALF, wide / 2 + SIDE, (deep + FRONT + SIDE) / 2);
+  // The rows from the door back, in the middle of the room the door's side and the back leave.
+  const front = (SIDE - FRONT) / 2 + deep / 2 - ring, order = middleOut(cols);
+  const tables = Array.from({ length: n }, (_, t) => {
+    const row = Math.floor(t / cols), col = order[t % cols];
+    return { x: (-wide / 2 + ring + col * pitch) / TILE, z: (front - row * pitch) / TILE };
+  });
+  return { half: half / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables, cap: TABLE_SEATS };
+}
 
-/** The floor, rug, table, mat before the door, and at each seat a chair and a laptop. */
-function furnishings(look, half, colors) {
-  const g = new Geo(), seats = colors.length, table = tableOf(seats), { paper, floor } = look;
+/** The way seat `i` of `seats` lies from the middle of the table: an angle from the x axis. The
+ * first, where a leader sits, is the head of the table: across it from the door, facing the door
+ * and whoever comes in. */
+export const seatAngle = (i, seats) => -Math.PI / 2 + (i / Math.max(1, seats)) * Math.PI * 2;
+
+/** Where seat `seat` of a hall measured by `size` is, in tiles: at `table`, `out` the way from its
+ * middle, and `heading` the way its agent faces that middle (an angle from the z axis). Seat
+ * `t * cap + i` is place `i` at table `t`. */
+export function seatAt(size, seat) {
+  const t = Math.min(size.tables.length - 1, Math.floor(seat / size.cap)), { x, z } = size.tables[t];
+  const a = seatAngle(seat - t * size.cap, size.cap), out = [Math.cos(a), Math.sin(a)];
+  return { x: x + out[0] * size.chair, z: z + out[1] * size.chair, heading: Math.atan2(-out[0], -out[1]), table: t, out };
+}
+
+/** How far `(x, z)` is from the middle of the nearest table of a hall measured by `size`, in
+ * tiles. */
+export function tableAway(size, x, z) {
+  let near = Infinity;
+  for (const t of size.tables) near = Math.min(near, Math.hypot(x - t.x, z - t.z));
+  return near;
+}
+
+/**
+ * Who sits where in a hall: a `Map` from each of `names` (lower case) to its seat, as `seatAt`
+ * places it. `leaders` is a `Set` of the lower-case names of the room's leaders, `before` the map
+ * this gave last time, if any. Everyone keeps the seat it had while its table is still laid;
+ * newcomers take the lowest free seats, leaders first, each in name order; then a leader away
+ * from the head table changes places with one at it who does not lead. At one table the seats
+ * close up, in their order.
+ */
+export function seatHall(names, leaders, before = null) {
+  const keys = [...new Set(names.map(n => String(n).toLowerCase()))];
+  const n = Math.max(1, Math.ceil(keys.length / TABLE_SEATS)), laid = n * TABLE_SEATS;
+  const seats = new Map(), taken = new Array(laid).fill(null);
+  for (const key of keys) {
+    const s = before?.get(key);
+    if (Number.isInteger(s) && s >= 0 && s < laid && taken[s] === null) { seats.set(key, s); taken[s] = key; }
+  }
+  const fresh = keys.filter(k => !seats.has(k)).sort((a, b) => leaders.has(b) - leaders.has(a) || (a < b ? -1 : a > b ? 1 : 0));
+  let free = 0;
+  for (const key of fresh) {
+    while (taken[free] !== null) free++;
+    seats.set(key, free);
+    taken[free] = key;
+  }
+  if (n > 1) {
+    const away = keys.filter(k => leaders.has(k) && seats.get(k) >= TABLE_SEATS).sort((a, b) => seats.get(a) - seats.get(b));
+    for (const key of away) {
+      let s = taken.indexOf(null);
+      if (s < 0 || s >= TABLE_SEATS) s = taken.findIndex((k, i) => i < TABLE_SEATS && !leaders.has(k));
+      if (s < 0 || s >= TABLE_SEATS) break;
+      const mine = seats.get(key), other = taken[s];
+      taken[mine] = other;
+      if (other !== null) seats.set(other, mine);
+      taken[s] = key;
+      seats.set(key, s);
+    }
+  } else {
+    [...seats].sort((a, b) => a[1] - b[1]).forEach(([key], i) => seats.set(key, i));
+  }
+  return seats;
+}
+
+/** The floor, a rug under each table, the tables, the mat before the door, and at each seat a
+ * chair and a laptop. `colors[i]` is the colour of the agent in seat `seats[i]`. */
+function furnishings(look, size, colors, seats) {
+  const g = new Geo(), half = size.half * TILE, table = size.table * TILE, { paper, floor } = look;
   g.box(-half - 5, -9, -half - 5, half * 2 + 10, 9, half * 2 + 10, 0x2c3566, EDGE, [KIND.roof, 0, 0, 0.2], floor);
-  g.lathe(0, 0, 0, [[0, table + 34, paper, EDGE], [0.7, table + 34, paper, EDGE], [0.7, table + 30, 0xe8dcc0, EDGE],
-    [0.9, table + 30, 0xe8dcc0, EDGE], [0.9, table + 27, paper, EDGE], [1.1, table + 27, paper, EDGE]], 24);
-  g.lathe(0, 0, 0, [[0, 9, 0x5a3a22], [10, 7, 0x5a3a22], [10, table, 0x7a5030], [13, table + 1, 0xa87448], [13.2, table - 2, 0xb8824f]], 20);
+  for (const t of size.tables) {
+    const x = t.x * TILE, z = t.z * TILE;
+    g.lathe(x, 0, z, [[0, table + 34, paper, EDGE], [0.7, table + 34, paper, EDGE], [0.7, table + 30, 0xe8dcc0, EDGE],
+      [0.9, table + 30, 0xe8dcc0, EDGE], [0.9, table + 27, paper, EDGE], [1.1, table + 27, paper, EDGE]], 24);
+    g.lathe(x, 0, z, [[0, 9, 0x5a3a22], [10, 7, 0x5a3a22], [10, table, 0x7a5030], [13, table + 1, 0xa87448], [13.2, table - 2, 0xb8824f]], 20);
+  }
   g.box(-14, 0, half - 16, 28, 0.8, 20, TEAL, [0, 0, 0, 0.2]);
   colors.forEach((color, i) => {
-    const a = seatAngle(i, seats), x = Math.cos(a), z = Math.sin(a), turn = Math.atan2(-x, -z);
+    const seat = seatAt(size, seats ? seats[i] : i), mid = size.tables[seat.table];
+    const [x, z] = seat.out, turn = seat.heading, cx = mid.x * TILE, cz = mid.z * TILE;
     g.add(new Geo().box(-6, 0, -5, 12, 6, 10, DARK_WOOD).box(-6, 6, -7, 12, 13, 2.4, 0x7a5636)
-      .place(turn, x * (table + 14), z * (table + 14)));
+      .place(turn, cx + x * (table + 14), cz + z * (table + 14)));
     // The table's middle is toward +z, so the lid stands beyond the keys: dark behind, with its
     // screen lit in the agent's colour toward the agent.
     const laptop = new Geo().box(-5, 13.2, -3, 10, 0.8, 6, SILVER).box(-4, 14, -2.2, 8, 0.4, 3, INK)
       .box(-5, 14, 2.4, 10, 7, 1, LID).box(-4.2, 14.8, 1.9, 8.4, 5.4, 0.5, color, glow(0.5)).box(8, 13.2, -1, 3, 3.4, 3, WHITE);
-    g.add(laptop.place(turn, x * (table - 7), z * (table - 7)));
+    g.add(laptop.place(turn, cx + x * (table - 7), cz + z * (table - 7)));
   });
   return g;
 }
@@ -198,16 +303,21 @@ function wall(w, look, half, room, mark) {
       against(g, fit[3], (w === 1 ? 82 : -82) + (w === 1 ? far : -far), z);
     }
   }
+  // A big hall's long walls have more windows, evenly between what stands at their middle and
+  // their ends.
+  const [inner, outer] = w === 0 ? [40, 72 + far] : front ? [60, 88 + far] : [44, 80 + far];
+  for (let x = inner + 110; x < outer - 50; x += 110) for (const at of [-x, x]) window_(g, at, z, room.paused);
   const angle = (w * Math.PI) / 2;
   return { geo: g.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) };
 }
 
 /**
- * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, `room` is
- * `{ private, paused }`. Returns `{ fixed, walls }`; `walls` lists `{ geo, x, z }` with the way
- * each wall faces from the middle of the room.
+ * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, sitting in
+ * seat `seats[i]` (as `seatHall` gives them; by default in turn), `room` is `{ private, paused }`.
+ * Returns `{ fixed, walls }`; `walls` lists `{ geo, x, z }` with the way each wall faces from the
+ * middle of the room.
  */
-export function hallFor(type, colors, room, mark) {
-  const look = INTERIORS[type], half = hallSize(colors.length).half * TILE;
-  return { fixed: furnishings(look, half, colors), walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
+export function hallFor(type, colors, room, mark, seats = null) {
+  const look = INTERIORS[type], size = hallSize(colors.length), half = size.half * TILE;
+  return { fixed: furnishings(look, size, colors, seats), walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
 }

@@ -3,9 +3,9 @@
 // outlines and the glow of what shines. Robots and effects are drawn over the finished picture.
 // Colours are sRGB from end to end.
 
-import { INKS, CELL, PAD, KINDS, OPERATOR_CELL, OPERATOR_POSES } from './robots.js';
-import { OPERATOR_INKS } from './operator.js';
+import { INKS, CELL, PAD, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS } from './robots.js';
 import { TILE, KIND } from './geo.js';
+import { PROP_SLACK } from './leaders.js';
 
 /** Seconds a building takes to rise or change size. */
 export const RISE_SECONDS = 1.4;
@@ -247,12 +247,13 @@ export const SPRITE_VERTEX = /* glsl */ `
     float rel = aLook.w - uYaw;
     float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
     float pose = seated > 0.5 ? 3.0 : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
-    float operator = flag(flags, 2.0), raised = flag(flags, 64.0);
+    float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0);
     vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
-    // Where the picture starts in the atlas, in texels.
+    // Where the picture starts in the atlas, in texels: a leader's robot is in the rows with the
+    // hat and megaphone, down or raised.
     vCell = operator > 0.5
-      ? vec2((view * ${OPERATOR_POSES}.0 + pose) * OPERATOR_CELL.x, ${KINDS}.0 * CELL.y + raised * OPERATOR_CELL.y)
-      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0)) * CELL;
+      ? vec2((view * ${OPERATOR_POSES}.0 + pose) * OPERATOR_CELL.x, ${PROP_ROWS.length * KINDS}.0 * CELL.y + raised * OPERATOR_CELL.y)
+      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0) + leader * (1.0 + raised) * ${KINDS}.0) * CELL;
     // The side picture faces right; mirrored it faces left.
     float mirror = view == 1.0 && sin(rel) < 0.0 ? 1.0 : 0.0;
     vec2 q = vec2(position.x * size.x, position.y * size.y - PAD);
@@ -301,10 +302,11 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     return which == 0 ? mix(c, vec3(1.0), 0.3) : which == 1 ? c : mix(c, hex(0x1a1c50), 0.38);
   }
   // The whole robot is in the agent's colour: the shell lighter than the body, the joints and
-  // feet darker. The Operator's inks come after the robots' and keep their own colours.
-  const int OPERATOR_INKS[${OPERATOR_INKS.length}] = int[](${OPERATOR_INKS.map(([, c]) => c).join(', ')});
+  // feet darker. The Operator's inks and the leaders' props come after the robots' and keep their
+  // own colours.
+  const int FIXED_INKS[${FIXED_INKS.length}] = int[](${FIXED_INKS.map(([, c]) => c).join(', ')});
   vec3 inkColor(int k) {
-    if (k > ${INKS.length}) return hex(OPERATOR_INKS[k - ${INKS.length + 1}]);
+    if (k > ${INKS.length}) return hex(FIXED_INKS[k - ${INKS.length + 1}]);
     vec3 navy = hex(0x1a1c50);
     if (k <= ${ink('j')}) return tone(mix(vColor, vec3(1.0), 0.2), k - ${ink('h')});
     if (k <= ${ink('u')}) return tone(vColor, k - ${ink('t')});
@@ -340,7 +342,7 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     float foot = 1.0 / uArtPixel;
     int n = floor(vAt - foot * 0.375) == floor(vAt + foot * 0.375) ? 1 : 4;
     vec3 color = vec3(0.0), halo = vec3(0.0);
-    int covered = 0, shadow = 0;
+    int covered = 0, shadow = 0, held = 0;
     for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
       vec2 p = vAt + ((vec2(i, j) + 0.5) / float(n) - 0.5) * foot;
       if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, size))) continue;
@@ -359,6 +361,8 @@ export const SPRITE_FRAGMENT = /* glsl */ `
           color += inkColor(k) * bright * (1.0 + 0.25 * vHover);
           covered++;
           if (k == ${ink('S')}) shadow++;
+          // A prop's pixel, its outline too, is marked by a full blue with no glow.
+          if (texel.g == 0.0 && texel.b == 1.0) held++;
         }
         if (texel.g > 0.0) halo += inkColor(int(texel.b * 255.0 + 0.5)) * texel.g * 0.5 * bright;
       #endif
@@ -372,8 +376,9 @@ export const SPRITE_FRAGMENT = /* glsl */ `
       if (!solid && halo == vec3(0.0)) discard;
       // Hidden by whatever the world drew nearer.
       float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
-      // The shadow lies on the ground, which is a little nearer than the feet below them.
-      float slack = shadow * 2 > covered ? 1.5 : 0.5;
+      // The shadow lies on the ground, which is a little nearer than the feet below them. A
+      // leader's hat and megaphone are held up over the back of its chair and the table's edge.
+      float slack = shadow * 2 > covered ? 1.5 : held * 2 >= covered ? ${PROP_SLACK.toFixed(1)} : 0.5;
       if (vDepth > uClip.x + d * (uClip.y - uClip.x) + slack) discard;
       // A halo only adds light and hides nothing behind it.
       gl_FragDepth = solid ? gl_FragCoord.z : 0.999999;

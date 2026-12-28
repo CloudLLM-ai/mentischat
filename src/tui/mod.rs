@@ -47,6 +47,7 @@ pub use badge::{avatar_color, nearest_256, sender_spans, ColorSupport};
 pub use mail::{execute_mail_action, MailAction, MailOutcome, MailPane};
 mod log_buffer;
 mod painter;
+mod quit;
 pub mod rooms;
 mod terminal;
 
@@ -500,6 +501,8 @@ pub struct Dashboard {
     /// the last answer did.
     agent_remover: Option<agents::AgentRemover>,
     removal: Option<agents::Removal>,
+    /// The quit question is open and takes every key.
+    confirm_quit: bool,
     agent_status: Option<(bool, String)>,
     room_handler: Option<RoomActionHandler>,
     read_handler: Option<RoomReadHandler>,
@@ -727,6 +730,7 @@ impl Dashboard {
             agent_key: None,
             agent_remover: None,
             removal: None,
+            confirm_quit: false,
             agent_status: None,
             room_handler: None,
             read_handler: None,
@@ -956,6 +960,7 @@ impl Dashboard {
         if let Some(editor) = &self.editor {
             editor.draw(f);
         }
+        self.draw_quit_question(f);
     }
 
     fn is_copy_selected(&self, target: &CopyTarget) -> bool {
@@ -2641,7 +2646,9 @@ impl Dashboard {
             ]
         };
         let needs_restart = self.config.needs_restart();
-        let pane_hints: Vec<[Span; 2]> = if self.removal.is_some() {
+        let pane_hints: Vec<[Span; 2]> = if self.confirm_quit {
+            vec![hint("y", "quit"), hint("n/Esc", "cancel")]
+        } else if self.removal.is_some() {
             vec![hint("y", "remove"), hint("n/Esc", "cancel")]
         } else if self.log_popup.is_some() {
             vec![
@@ -2710,6 +2717,7 @@ impl Dashboard {
             && self.log_popup.is_none()
             && self.room_prompt.is_none()
             && self.removal.is_none()
+            && !self.confirm_quit
         {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
@@ -3718,8 +3726,12 @@ impl Dashboard {
     /// clicking a visible log row opens its full popup; clicking `[×]` or
     /// outside the popup closes it; a left click on an agent-table column
     /// header sorts by that column (again to reverse); scroll wheel scrolls
-    /// the popup or pane.
+    /// the popup or pane. Nothing is clicked or scrolled while the quit
+    /// question is open.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        if self.confirm_quit {
+            return;
+        }
         if self.removal.is_some() {
             if kind == MouseEventKind::Down(MouseButton::Left) {
                 self.click_removal(column, row);
@@ -3950,9 +3962,13 @@ impl Dashboard {
         }
     }
 
-    /// Applies one key press. Returns `true` when the user asked to quit
-    /// (`q`, `Esc` when no overlay is open, `Ctrl-C`, or confirmed restart `R`).
+    /// Applies one key press. Returns `true` when the view should end: `y` to
+    /// the quit question (which `q`, or `Esc` with nothing left to close,
+    /// asks), `Ctrl-C` at once, or a confirmed restart `R`.
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if self.confirm_quit {
+            return self.answer_quit(code, mods);
+        }
         if self.removal.is_some() {
             if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
                 return true;
@@ -4022,7 +4038,7 @@ impl Dashboard {
                 };
                 self.refilter_logs();
             }
-            KeyCode::Char('q') => return true,
+            KeyCode::Char('q') => self.confirm_quit = true,
             KeyCode::Esc => {
                 if self.show_env {
                     self.show_env = false;
@@ -4031,7 +4047,7 @@ impl Dashboard {
                     }
                     return false;
                 }
-                return true;
+                self.confirm_quit = true;
             }
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Char('1') => {

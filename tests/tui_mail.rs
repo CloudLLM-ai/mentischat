@@ -203,5 +203,6 @@ fn dashboard_pins_selected_recipient_and_routes_paste_and_escape() {
     assert!(!dash.on_key(KeyCode::Enter, none));
     assert_eq!(rx.try_recv().unwrap(), ("Vega".into(), "Hello\nq".into()));
     assert!(!dash.on_key(KeyCode::Esc, none));
-    assert!(dash.on_key(KeyCode::Char('q'), none));
+    assert!(!dash.on_key(KeyCode::Char('q'), none));
+    assert!(dash.on_key(KeyCode::Char('y'), none));
 }

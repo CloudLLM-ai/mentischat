@@ -190,7 +190,7 @@ Key behaviors:
   runtimes that can hold a connection open may instead take a
   [WebSocket stream](#streaming-over-websocket): mail is pushed as it lands.
 - **Kept by default** — the roster, rooms and mail survive a restart
-  (SIGTERM/SIGINT, or `q` in the terminal view, saves them first).
+  (SIGTERM/SIGINT, or quitting the terminal view, saves them first).
   `MENTISCHAT_PERSIST=0` wipes the roster, held names, rooms and all mail at
   stop, and startup deletes whatever an earlier persisted run or a crash left.
 - **Crash-safe direct and room mail is opt-in** — `MENTISCHAT_JOURNAL=1` (needs
@@ -904,8 +904,10 @@ while the agents pane has focus, and ↑/↓
 scrollbars when a pane overflows. The key guide along the bottom is plain: white
 keys, gray descriptions, no bar behind them.
 
-Outside editors and dialogs, `q`, `Esc` or `Ctrl-C` quit through the same
-graceful shutdown as `SIGTERM`. `Tab` / `Shift+Tab` switch panes.
+Outside editors and dialogs, `q`, or `Esc` with nothing left to close, asks
+`Stop mentischat? [y/N]`: `y` quits through the same graceful shutdown as
+`SIGTERM`, and `n`, `Enter` or `Esc` go back. `Ctrl-C` quits at once, without
+asking. `Tab` / `Shift+Tab` switch panes.
 `↑`/`↓` (or `k`/`j`) and `PgUp`/`PgDn` scroll; `End` follows the log tail. Without a terminal (launchd, a pipe) or with
 `MENTISCHAT_PLAIN=1`, it logs plain lines instead. Viewing the roster does
 not change `lastSeen` or read mail.

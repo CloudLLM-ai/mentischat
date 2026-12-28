@@ -123,7 +123,7 @@ function roomsPage(rooms) {
     r.read = Math.max(r.read, Math.min(req.upTo, Math.max(0, ...r.ids)));
     reply(req, 200, {ok: true});
   };
-  const shown = () => ({count: el('rooms-count'), page: el('app').innerHTML});
+  const shown = () => ({count: el('rooms-count'), page: el('app').innerHTML, note: el('refresh-note')});
   // The operator types into a field of the page (or stops), so a poll does not redraw it.
   const typeInto = (on = true) => {
     el('app').contains = () => on;
@@ -196,7 +196,7 @@ test('an overview poll that answers after the refresh following Mark all read is
 });
 
 test('a partial failure names the rooms and the count marked, and a retry sends only the rooms still unread', async () => {
-  const {state, next, read, said, actions} = roomsPage({alpha: [1], beta: [2], gamma: [3]});
+  const {context, state, overview, reply, next, read, said, shown, actions} = roomsPage({alpha: [1], beta: [2], gamma: [3]});
   const click = actions.readrooms();
   const [alpha, beta, gamma] = [await next('/rooms/alpha/read'), await next('/rooms/beta/read'), await next('/rooms/gamma/read')];
   read(alpha, 'room is paused');
@@ -207,6 +207,11 @@ test('a partial failure names the rooms and the count marked, and a retry sends 
   refresh.resolve({ok: false, status: 500, text: async () => '{"message":"down"}'});
   await click;
   assert.deepEqual(said, [['Not marked read: alpha, gamma (room is paused). 1 room marked.', false, true]]);
+  // The failed refresh leaves the list, and its button, on the page, and says so quietly.
+  assert.match(shown().page, /data-act="readrooms"[^>]*>Mark all read</, 'the button to retry is still there');
+  assert.doesNotMatch(shown().page, /notice-err/);
+  assert.equal(shown().note.hidden, false);
+  assert.match(shown().note.innerHTML, /Could not refresh: down\./);
 
   const again = actions.readrooms();
   const sent = [await next('/rooms/alpha/read'), await next('/rooms/gamma/read')];
@@ -225,6 +230,23 @@ test('a partial failure names the rooms and the count marked, and a retry sends 
   await Promise.all([one, two]);
   assert.deepEqual(said[2], ['All rooms marked read']);
 
+  // A refresh that works takes the warning away.
+  const poll = context.refreshOverview();
+  reply(await next('/overview'), 200, overview());
+  await poll;
+  assert.equal(shown().note.hidden, true);
+  assert.equal(shown().note.innerHTML, '');
+});
+
+test('a failed refresh shows the error in place of the page only when there is no page to show', async () => {
+  assert.match(html, /<div id="refresh-note"[^>]*role="status"/, 'the warning is announced politely');
+  const {context, state, next, reply, shown} = roomsPage({lobby: [1]});
+  state.overview = null;
+  const poll = context.refreshOverview();
+  reply(await next('/overview'), 500, {message: 'daemon down'});
+  await poll;
+  assert.match(shown().page, /notice-err">✗ daemon down</);
+  assert.notEqual(shown().note.hidden, false, 'and no warning beside it');
 });
 
 test('Mark all read clears only the rooms and the posts the Rooms table showed', async () => {

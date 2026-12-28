@@ -175,6 +175,7 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
 
 .alerts { max-width: 1480px; margin: 18px auto 0; padding: 0 24px; }
 .alerts .notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0; font-weight: 700; }
+.refresh-note .notice { font-weight: 400; }
 #app { padding: 22px 24px 48px; max-width: 1480px; margin: 0 auto; min-width: 0; }
 #app:focus { outline: 0; }
 .skip { position: fixed; left: 12px; top: -80px; z-index: 3000; padding: 10px 16px; background: var(--amber); color: var(--amber-ink); font-weight: 700; }

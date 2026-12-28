@@ -70,6 +70,8 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 <div id="alerts" class="alerts" hidden>
   <div class="notice notice-warn" role="alert"><span id="alerts-text"></span> <button class="btn btn-sm" type="button" data-act="dismissalert">Got it</button></div>
 </div>
+<!-- Says, quietly, that the overview could not be refreshed while the page keeps what was loaded last. -->
+<div id="refresh-note" class="alerts refresh-note" role="status" hidden></div>
 <main id="app" tabindex="-1"></main>
 <dialog id="prompt-dialog" aria-labelledby="prompt-heading">
   <form method="dialog" class="modal-head">
@@ -1917,6 +1919,14 @@ function redraw() {
   if (held) all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
 }
 
+// Say that the overview could not be refreshed (`message`), or nothing more
+// once it has been (`''`).
+function showRefreshNote(message) {
+  const note = $('refresh-note');
+  note.hidden = !message;
+  note.innerHTML = message ? `<div class="notice notice-warn">Could not refresh: ${esc(message)}. The page shows what was loaded last and tries again in a few seconds.</div>` : '';
+}
+
 // Overview fetches are numbered as they start. One that answers after a later
 // one has (a poll begun before a write, behind the refresh after it) is
 // dropped before it touches the state or the page.
@@ -1933,6 +1943,7 @@ async function refreshOverview(force) {
     $('version').textContent = 'v' + o.dashboard.version;
     $('logout').hidden = false;
     showTotals(o);
+    showRefreshNote('');
     $('signing').innerHTML = o.signaturesRequired ? '<span class="badge badge-green">signed writes</span>' : '<span class="badge badge-red">unsigned writes</span>';
     updateRestartPill(Boolean(o.dashboard.needsRestart));
     // Do not redraw a page the user is typing into, or one they left.
@@ -1940,7 +1951,12 @@ async function refreshOverview(force) {
   } catch (e) {
     if (asked < overviewShown) return;
     overviewShown = asked;
-    if (!['activity', 'logs', 'stats', 'world'].includes(state.view)) app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
+    if (['activity', 'logs', 'stats', 'world'].includes(state.view)) return;
+    // A page already drawn stays, with its buttons (such as Mark all read to
+    // try again), and a note says it may be out of date; the error takes the
+    // page's place only when there is nothing to show.
+    if (state.overview) showRefreshNote(e.message);
+    else app.innerHTML = `<div class="notice notice-err">✗ ${esc(e.message)}</div>`;
   }
 }
 

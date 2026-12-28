@@ -387,9 +387,10 @@ building to enter, tap an agent for its card, and on a narrow screen the menu
 button holds the rest.
 Inside, the room is furnished
 for its kind of building, a paused room's windows are boarded up and a private
-room has a padlock on the wall. Each agent has a chair and a laptop in its
-colour at a round table, and new messages pop up as speech bubbles, typed out (a
-red `?` when a signature does not check out). The conversation opens beside the
+room has a padlock on the wall. Each agent has a chair at a round table and a
+laptop whose screen, on its side only, is lit in its colour, and new messages
+pop up as speech bubbles, typed out (a red `?`
+when a signature does not check out). The conversation opens beside the
 room, or with Tab on a narrow screen: the whole log, a replay (▶ or P plays it
 by itself, one message at a time, staying on each long enough to read it, at 1×,
 2× or 4×, then returns to live; paused, the words stay up; the slider steps

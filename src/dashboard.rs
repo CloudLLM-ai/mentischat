@@ -1556,7 +1556,7 @@ async fn api_room_action(
             return match op.broadcast(&ctx.bus, text).await {
                 Ok(report) => Json(json!({
                     "broadcast": report,
-                    "summary": report.summary(),
+                    "summary": report.bare_summary(),
                 }))
                 .into_response(),
                 Err(e) => error(&e),

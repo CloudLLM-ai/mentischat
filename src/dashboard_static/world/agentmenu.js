@@ -12,10 +12,8 @@
 const lower = s => String(s ?? '').toLowerCase();
 const enc = s => encodeURIComponent(String(s));
 const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
-const listRooms = names => {
-  const tags = names.map(n => '#' + n);
-  return tags.length < 2 ? tags.join('') : `${tags.slice(0, -1).join(', ')} and ${tags[tags.length - 1]}`;
-};
+/** "The room x", or "The rooms x, y and z". */
+const listRooms = names => names.length < 2 ? `The room ${names.join('')}` : `The rooms ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 
 /** Why Kick all left a room alone, from the daemon's reason code (the same words as the Agents page). */
 const SKIP_REASONS = {
@@ -77,7 +75,7 @@ export function confirmCopy(id, info, room = null) {
   const who = info?.name ?? 'this agent';
   const queued = typeof info?.queued === 'number' ? info.queued : null;
   const mail = queued === null ? 'Its waiting messages are discarded.' : queued === 1 ? 'Its 1 waiting message is discarded.' : `Its ${queued} waiting messages are discarded.`;
-  const where = room ? `#${room.name}` : 'the room';
+  const where = room ? `the room ${room.name}` : 'the room';
   switch (id) {
     case 'kick':
       return { title: `Kick ${who} from ${where}?`, body: [`${who} leaves ${where} and the room is told. It can join again unless the room is private.`], button: 'Kick' };
@@ -140,7 +138,7 @@ export function actionRequest(id, agent, room = null, text = '', operator = null
 
 /** The toast after action `id` on `name` succeeded with the daemon's `reply`. */
 export function resultText(id, name, room, reply) {
-  const where = room ? `#${room.name}` : 'the room';
+  const where = room ? `the room ${room.name}` : 'the room';
   switch (id) {
     case 'whisper': return `Whispered to ${name}.`;
     case 'kick': return `${name} was kicked from ${where}.`;
@@ -151,7 +149,7 @@ export function resultText(id, name, room, reply) {
     case 'kick-all': {
       const kicked = Array.isArray(reply?.kicked) ? reply.kicked.length : 0;
       const skipped = Array.isArray(reply?.skipped) ? reply.skipped : [];
-      const why = skipped.map(s => `#${s?.room} (${skipReason(s?.reason)})`).join(', ');
+      const why = skipped.map(s => `${s?.room} (${skipReason(s?.reason)})`).join(', ');
       return `${name} was kicked from ${plural(kicked, 'room')}${skipped.length ? `; skipped ${why}` : ''}.`;
     }
     case 'deregister': return `${name} was deregistered.`;

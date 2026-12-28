@@ -89,7 +89,7 @@ test('Kick all promises only the rooms the operator can act in and names the enc
   assert.equal(k.title, 'Kick Orion from every room the operator can act in?');
   const said = k.paragraphs.join(' ');
   assert.match(said, /removed from 2 of its 4 rooms/);
-  assert.match(said, /#vault and #safe are end-to-end encrypted/);
+  assert.match(said, /The rooms vault and safe are end-to-end encrypted/);
   assert.doesNotMatch(said, /garden/);
   assert.doesNotMatch(said, /every room it is in|each room is told/);
   assert.equal(k.button, 'Kick from eligible rooms');
@@ -100,10 +100,10 @@ test('Kick all promises only the rooms the operator can act in and names the enc
 });
 
 test('after Kick all the toast names the rooms it skipped and why', () => {
-  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: ['lobby', 'ops'], skipped: [] }), 'Orion kicked from 2 rooms: #lobby, #ops');
+  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: ['lobby', 'ops'], skipped: [] }), 'Orion kicked from 2 rooms: lobby, ops');
   assert.equal(A.kickAllResult({ agent: 'Orion', kicked: ['lobby'], skipped: [{ room: 'vault', reason: 'secure_room' }, { room: 'old', reason: 'not_an_admin' }] }),
-    'Orion kicked from 1 room: #lobby. Skipped #vault (end-to-end encrypted), #old (the operator is not an admin there)');
-  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: [], skipped: [{ room: 'x', reason: 'weird_code' }] }), 'Orion kicked from 0 rooms. Skipped #x (weird_code)');
+    'Orion kicked from 1 room: lobby. Skipped vault (end-to-end encrypted), old (the operator is not an admin there)');
+  assert.equal(A.kickAllResult({ agent: 'Orion', kicked: [], skipped: [{ room: 'x', reason: 'weird_code' }] }), 'Orion kicked from 0 rooms. Skipped x (weird_code)');
   // The page uses it.
   assert.match(html, /MentisAgents\.kickAllResult\(r\)/);
   assert.match(html, /every room the operator can act in/);

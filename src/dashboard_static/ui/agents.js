@@ -85,10 +85,8 @@
 
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const lower = v => String(v == null ? '' : v).toLowerCase();
-  const listRooms = names => {
-    const tags = names.map(n => '#' + n);
-    return tags.length < 2 ? tags.join('') : `${tags.slice(0, -1).join(', ')} and ${tags[tags.length - 1]}`;
-  };
+  // "The room x", or "The rooms x, y and z".
+  const listRooms = names => names.length < 2 ? `The room ${names.join('')}` : `The rooms ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 
   // Why Kick all left a room alone, from the daemon's reason code.
   const SKIP_REASONS = {
@@ -158,8 +156,8 @@
     const kicked = Array.isArray(r.kicked) ? r.kicked : [];
     const skipped = Array.isArray(r.skipped) ? r.skipped : [];
     let text = `${r.agent} kicked from ${plural(kicked.length, 'room')}`;
-    if (kicked.length) text += ': ' + kicked.map(k => '#' + k).join(', ');
-    if (skipped.length) text += '. Skipped ' + skipped.map(s => `#${s.room} (${skipReason(s.reason)})`).join(', ');
+    if (kicked.length) text += ': ' + kicked.join(', ');
+    if (skipped.length) text += '. Skipped ' + skipped.map(s => `${s.room} (${skipReason(s.reason)})`).join(', ');
     return text;
   }
 

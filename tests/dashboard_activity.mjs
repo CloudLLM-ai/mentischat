@@ -68,7 +68,7 @@ test('the whole text is handed over as text, with every line and space, and name
   assert.equal(v.note, '');
   assert.doesNotMatch(v.head, /<b>indented/, 'the body is not in the markup');
   assert.match(v.head, /Ve&lt;ga/);
-  assert.match(v.head, /#lobby/);
+  assert.match(v.head, /<span class="room">lobby<\/span>/);
   assert.match(v.head, /#41/);
   assert.match(v.head, /signed, verified/);
   assert.match(v.head, /data-act="closemsg"/);
@@ -121,4 +121,17 @@ test('a row opens its message, keeps it open while the feed redraws, and a secon
   run('ACTIONS.openmsg({ dataset: { seq: "7" } })');
   assert.equal(state.openMsg, null);
   assert.equal(node('msg-detail').hidden, true);
+});
+
+test('a room is found by its name, with or without a hash', () => {
+  const { context, state } = page();
+  const shown = filter => {
+    state.filter = filter;
+    state.kind = 'all';
+    return context.matches(SENT);
+  };
+  for (const filter of ['lobby', '#lobby', 'LOB', '#lob', 'vega']) assert.ok(shown(filter), filter);
+  for (const filter of ['ops', '#ops', '#']) assert.ok(!shown(filter), filter);
+  state.filter = '#';
+  assert.ok(!context.matches({ ...SENT, room: undefined, to: 'Nova' }), 'a hash alone finds no direct message');
 });

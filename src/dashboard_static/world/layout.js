@@ -107,7 +107,6 @@ const TO_EYE = [Math.sin(0.6), Math.cos(0.6)], SHADOW = 1 / Math.tan(0.85), HIDE
  * `height`) hides it from the first view.
  */
 export function walkable({ plots = [], ways = [], lamps = [], stage = 0, radius = 0 }, solid = []) {
-  // A car overhangs the edge of a narrow road: keep half a kerb beside each.
   const closed = keptOff([], lamps), half = FOOTER / TILE;
   for (const p of plots) closed.push([p.x - half, p.z - half, p.x + half, p.z + half]);
   for (const [x, z, r] of solid) closed.push([x - r, z - r, x + r, z + r]);

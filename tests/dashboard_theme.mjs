@@ -193,6 +193,8 @@ test('an overview poll that answers after the refresh following Mark all read is
   reply(first, 500, {message: 'daemon busy'});
   await Promise.all([failing, fresh]);
   assert.doesNotMatch(shown().page, /daemon busy/, 'nor does its error');
+  assert.equal(shown().note.hidden, true, 'not even as a note');
+  assert.equal(shown().note.innerHTML, '');
 });
 
 test('a partial failure names the rooms and the count marked, and a retry sends only the rooms still unread', async () => {

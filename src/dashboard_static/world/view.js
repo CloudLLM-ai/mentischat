@@ -13,7 +13,7 @@ import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
 import { planIsland, hallStep, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
-import { hallFor, hallSize, seatAngle } from './halls.js';
+import { hallFor, hallSize, seatAt, seatHall, tableAway } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
@@ -637,15 +637,16 @@ class WorldView {
       });
     } else {
       const room = w.rooms.get(this.hall);
-      const seated = this.seated(room);
-      const size = hallSize(seated.length);
-      seated.forEach((name, i) => {
+      const plan = room ? this.seating(room) : null;
+      // Someone came or went, or was promoted: the chairs and laptops are laid again.
+      if (plan && plan !== this.hallPlan) this.buildHall(room);
+      for (const name of plan?.names ?? []) {
         const a = w.agents.get(lower(name));
-        if (!a) return;
-        const ang = seatAngle(i, seated.length), x = Math.cos(ang) * size.chair, z = Math.sin(ang) * size.chair;
-        // Seated, facing the table.
-        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening || a.awake ? 0 : 16) | lead(a), size.height));
-      });
+        if (!a) continue;
+        // Seated at its table, facing its middle.
+        const seat = seatAt(plan.size, plan.seats.get(lower(name)));
+        list.push(this.spriteFor(a, seat.x, seat.z, seat.heading, 8 | (a.listening || a.awake ? 0 : 16) | lead(a), plan.size.height));
+      }
     }
     const operator = w.operator ? w.agents.get(lower(w.operator)) : null;
     if (operator) list.push(this.spriteFor(operator, this.op.x, this.op.z, this.opHeading, this.armFlag()));
@@ -725,9 +726,23 @@ class WorldView {
     if (moved) this.scene.commitSprites();
   }
 
-  /** The agents at a hall's table, in the order of their seats. */
+  /** The agents who sit in a hall: its room's members but the Operator. */
   seated(room) {
-    return (room?.members || []).filter(m => !this.world.agents.get(lower(m))?.operator).sort((x, y) => (lower(x) < lower(y) ? -1 : 1));
+    return (room?.members || []).filter(m => !this.world.agents.get(lower(m))?.operator);
+  }
+
+  /** Who sits where in the hall of `room`, as `{ names, seats, size }`: `seats` as `seatHall`
+   * gives it, `size` as `hallSize`. Kept for each room while the page is open, so that nobody
+   * moves when someone comes, goes or is promoted, but those it concerns; worked out again only
+   * when the room's members or leaders change. */
+  seating(room) {
+    const names = this.seated(room), leaders = leaderKeys(this.world, room.key);
+    const key = [names.map(lower).join('|'), [...leaders].join('|')].join('\n');
+    const was = this.seatings?.get(room.key);
+    if (was?.key === key) return was;
+    const plan = { key, names, seats: seatHall(names, leaders, was?.seats), size: hallSize(names.length) };
+    (this.seatings ??= new Map()).set(room.key, plan);
+    return plan;
   }
 
   fillRoomList() {
@@ -769,7 +784,7 @@ class WorldView {
     this.stopPlay();
     this.scrubAt = null;
     this.dIndex = -1;
-    this.hallHalf = hallSize(this.seated(room).length).half;
+    this.hallHalf = this.seating(room).size.half;
     this.op = { x: 0, z: this.hallHalf - 1.6 };
     this.opHeading = Math.PI;
     this.buildHall(room);
@@ -794,11 +809,12 @@ class WorldView {
   }
 
   buildHall(room) {
-    const s = this.scene, seated = this.seated(room);
-    this.hallHalf = hallSize(seated.length).half;
+    const s = this.scene, plan = this.seating(room);
+    this.hallPlan = plan;
+    this.hallHalf = plan.size.half;
     s.setMode('hall');
-    const colors = seated.map(name => avatarFor(name, false).rgb);
-    s.setHall(hallFor(typeFor(room.name, false), colors, room, s.logo));
+    const colors = plan.names.map(name => avatarFor(name, false).rgb);
+    s.setHall(hallFor(typeFor(room.name, false), colors, room, s.logo, plan.names.map(name => plan.seats.get(lower(name)))));
   }
 
   /** The island's camera goes with the Operator. A hall is framed whole and stays, unless the
@@ -1205,14 +1221,15 @@ class WorldView {
   }
 
   walkHall(next) {
-    const H = this.hallHalf, room = this.world.rooms.get(this.hall);
+    const H = this.hallHalf;
     const step = hallStep(next.x, next.z, H);
     if (step === 'leave') { this.held.clear(); this.leaveRoom(); return; }
     if (step === 'blocked') return;
-    const { chair } = hallSize(this.seated(room).length), away = Math.hypot(next.x, next.z);
-    if (away < chair + 0.4) return;
+    // The tables of the hall as laid stand in the way; the aisles between them are walked.
+    const size = this.hallPlan.size, away = tableAway(size, next.x, next.z);
+    if (away < size.chair + 0.4) return;
     this.op = next;
-    const near = away < chair + 1.6;
+    const near = away < size.chair + 1.6;
     this.dom.hint.hidden = !near;
     if (near) this.dom.hint.textContent = 'A: speak at the table';
   }

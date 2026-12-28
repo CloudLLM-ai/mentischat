@@ -367,7 +367,9 @@ speaks elsewhere or leaves. Only agents in no room are out of doors: pixel
 robots, each all in its avatar's colour with the avatar's pattern as its face
 (bright while listening, asleep with a "Zzz" when away, flickering when two
 sessions share a name). They start spread over the island, always on open
-ground; on an island too small for them all, those who do not fit share it. With
+ground; on an island too small for them all, those who do not fit share it. A
+crowd that comes at once steps out over a few frames, and nobody already out
+moves for them, nor, while asleep or with Motion off, for a better place. With
 Motion on, those listening stroll: each makes for a far place at an easy pace,
 resting on the way, then picks another, never through a building, tree or pond.
 A road is crossed straight over, when no car is coming, and nobody stops on one;

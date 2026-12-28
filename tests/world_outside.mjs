@@ -15,9 +15,9 @@ import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashb
 
 const source = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => source.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const LIFTED = ['placeAgents', 'doorOf', 'rehome', 'indoors', 'spritePos', 'stroll', 'setFollow', 'playEffects', 'showCardStatus'];
-const View = new Function('homeRoom', 'lower', 'drainEffects', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS',
-  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, avatarFor, describeAgent, () => [1, 1, 1], 2);
+const LIFTED = ['onEvent', 'placeAgents', 'doorOf', 'rehome', 'indoors', 'spritePos', 'stroll', 'setFollow', 'playEffects', 'showCardStatus'];
+const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS',
+  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, reduce, avatarFor, describeAgent, () => [1, 1, 1], 2);
 
 /** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
  * scene has the island's greenery and cars, as `buildIsland` makes them. */
@@ -38,7 +38,7 @@ function island(world, built = false) {
     op: { x: 0, z: 1 }, opHeading: 0, spots: new Map(), inside: new Map(), stats: {}, strollers: new Strollers(), scene, time: 0, clock: 0,
     dom: { counts: {}, follow: {}, cardStatus: { textContent: '' } }, card: null, blips: { on: false }, toasts: [],
     orbit: { goal: { zoom: 40 }, flyTo(to) { this.to = to; } },
-    armFlag: () => 0, fillFollowList() {}, announce() {}, toast(text) { this.toasts.push(text); }, noticeBroadcast() {}, onBubble() {},
+    armFlag: () => 0, fillFollowList() {}, noticeReply() {}, announce() {}, toast(text) { this.toasts.push(text); }, noticeBroadcast() {}, onBubble() {},
     spriteFor: (agent, x, z, heading, extra = 0) => ({ key: agent.key, x, z, flags: (agent.listening ? 1 : 0) | extra }),
   });
   view.placeAgents();
@@ -90,7 +90,7 @@ test('Follow, the sparks and the card agree on the building an agent is inside, 
   /** Where the camera makes for, where a spark from Vega starts, and what its card says. */
   const seen = () => {
     view.setFollow('vega');
-    reduce(world, { type: 'message', data: { kind: 'room', room: 'alpha', from: 'Vega', id: ++id, body: 'hi' } }, id);
+    view.onEvent({ type: 'message', data: { kind: 'room', room: 'alpha', from: 'Vega', id: ++id, body: 'hi' } }, false);
     view.scene.fx = [];
     view.playEffects();
     const spark = view.scene.fx.find(fx => fx.kind === 0);
@@ -107,9 +107,9 @@ test('Follow, the sparks and the card agree on the building an agent is inside, 
   assert.match(now.card, /inside #alpha$/);
   view.toasts = [];
   // It speaks in beta: it is inside beta now, with no new placing of the island.
-  reduce(world, { type: 'message', data: { kind: 'room', room: 'beta', from: 'Vega', id: ++id, body: 'over here' } }, id);
   const placed = view.placeAgents;
   view.placeAgents = () => assert.fail('placed again for a message');
+  view.onEvent({ type: 'message', data: { kind: 'room', room: 'beta', from: 'Vega', id: ++id, body: 'over here' } }, false);
   view.playEffects();
   view.placeAgents = placed;
   assert.match(view.dom.cardStatus.textContent, /inside #beta$/, 'the open card follows');
@@ -132,6 +132,30 @@ test('Follow, the sparks and the card agree on the building an agent is inside, 
   assert.equal(view.indoors('vega'), null);
   const sprite = view.spriteAt.find(sp => sp.key === 'vega');
   assert.deepEqual(view.spots.get('vega'), [sprite.x, 0, sprite.z]);
+});
+
+test('an agent that speaks in another room is inside it at once, however many messages come before the next frame', () => {
+  const world = worldOf([['alpha', ['Vega', 'Rigel']], ['beta', ['Vega']]]);
+  const view = island(world);
+  const door = room => { const p = view.plots[view.plotIndex.get(room)]; return [p.x, p.z + p.building.ground.z1]; };
+  view.card = { key: 'vega', name: 'Vega', view: 'menu', info: null };
+  view.showCardStatus();
+  let id = 0;
+  const say = (from, room) => view.onEvent({ type: 'message', data: { kind: 'room', room, from, id: ++id, body: 'hi' } }, false);
+  // Vega speaks in beta; then, with no frame drawn, Rigel speaks so often in alpha that the
+  // effects of Vega's message are dropped from the queue before they are played.
+  say('Vega', 'beta');
+  for (let i = 0; i < 1000; i++) say('Rigel', 'alpha');
+  view.playEffects();
+  assert.ok(!view.scene.fx.some(fx => fx.from[0] === door('beta')[0] && fx.from[2] === door('beta')[1]), 'the spark from beta was kept');
+  assert.match(view.dom.cardStatus.textContent, /inside #beta$/, 'the open card');
+  assert.deepEqual(view.inside.get('vega').at.filter((_, i) => i !== 1), door('beta'));
+  view.setFollow('vega');
+  assert.deepEqual([view.orbit.to.x, view.orbit.to.z], door('beta'), 'Follow');
+  assert.deepEqual(view.spritePos('vega', 0).filter((_, i) => i !== 1), door('beta'));
+  // A replayed message does not move it.
+  view.onEvent({ type: 'message', data: { kind: 'room', room: 'alpha', from: 'Vega', id: ++id, body: 'old' } }, true);
+  assert.deepEqual(view.inside.get('vega').at.filter((_, i) => i !== 1), door('beta'));
 });
 
 /** Where each drawn agent is, the Operator apart. */

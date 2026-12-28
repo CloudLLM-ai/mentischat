@@ -273,7 +273,12 @@ class WorldView {
     // A `resync` only marks the model stale: the stream sends a fresh snapshot right after it.
     reduce(this.world, event, performance.now(), replay);
     if (this.world.shape !== this.seenShape) this.shapeDirty = true;
-    if (event.type === 'message') this.noticeReply(event.data || {}, replay);
+    if (event.type !== 'message') return;
+    const d = event.data || {};
+    // One inside a building is inside the one it last spoke in: from now, not from when the
+    // effects of its message are played, which a busy stream may drop first.
+    if (!replay && d.room != null && d.from != null) this.rehome(d.from);
+    this.noticeReply(d, replay);
   }
 
   // ── Replies to the Operator ──────────────────────────────────────────────
@@ -650,8 +655,9 @@ class WorldView {
     return { room: plot.key, at: [plot.x, 0, plot.z + plot.building.ground.z1] };
   }
 
-  /** `name` spoke in a room: one inside a building is now inside that of the room it spoke in, if
-   * it is a member, and its Follow, sparks, planes and card go with it. Nothing else moves. */
+  /** `name` spoke in a room, as the message is taken in: one inside a building is now inside that
+   * of the room it spoke in, if it is a member, and its Follow, sparks, planes and card go with
+   * it. Nothing else moves. */
   rehome(name) {
     const key = lower(name), was = this.inside.get(key);
     if (this.mode !== 'island' || !was) return;
@@ -916,8 +922,6 @@ class WorldView {
       if (e.type === 'gone' || (e.type === 'leave' && this.mode === 'hall' && e.room === this.hall)) { this.fadeOut(e.agent, now, quick); continue; }
       if (this.mode !== 'island') continue;
       if (e.type === 'spark') {
-        // One inside a building is inside the one it last spoke in.
-        this.rehome(e.from);
         const i = this.plotIndex.get(e.room);
         if (i === undefined) continue;
         const p = this.plots[i];

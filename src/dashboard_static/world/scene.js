@@ -8,7 +8,7 @@ import { TILE } from './geo.js';
 import { LOOKS, drawingFor } from './looks.js';
 import { sea, plaza, mark, plantModels, islandSteps, boat, gull, wing, carModel, carAt, CAR_COLORS, PLANT_KINDS } from './island.js';
 import { coastAt } from './layout.js';
-import { robotAtlas, ART, OPERATOR_ART } from './robots.js';
+import { robotAtlas, ART, OPERATOR_ART, FAR_PIXEL, figureTexel } from './robots.js';
 
 /** Buildings drawn together in one mesh. */
 const CHUNK = 25;
@@ -209,7 +209,7 @@ export class WorldScene {
      * by it, and it stands still while motion is off or a hall is open. */
     this.clock = 0;
     this.u = {
-      uPx: { value: 1 }, uTime: { value: 0 }, uHover: { value: new THREE.Vector2(-1, -1) }, uFocus: { value: -1 }, uMarked: { value: new THREE.Vector2(-1, -1) },
+      uPx: { value: 1 }, uArtPixel: { value: 1 }, uTime: { value: 0 }, uHover: { value: new THREE.Vector2(-1, -1) }, uFocus: { value: -1 }, uMarked: { value: new THREE.Vector2(-1, -1) },
       uSnap: { value: 1 }, uReduced: { value: 0 }, uScreen: { value: new THREE.Vector2(1, 1) },
       uBuildings: { value: null }, uRobots: { value: null }, uDepth: { value: null },
       uClip: { value: new THREE.Vector2(1, 2) }, uYaw: { value: 0 }, uFine: { value: new THREE.Vector2(1, 1) },
@@ -669,6 +669,7 @@ export class WorldScene {
     u.uClip.value.set(camera.near, camera.far);
     u.uYaw.value = now.yaw;
     u.uPx.value = u.uFine.value.y / tall;
+    u.uArtPixel.value = figureTexel(u.uPx.value, this.mode === 'hall' ? 0 : FAR_PIXEL);
     this.post.uniforms.uDeep.value = (camera.far - camera.near) * TILE;
   }
 
@@ -681,13 +682,11 @@ export class WorldScene {
     return { x: (p.x * 0.5 + 0.5) * this.size.width, y: (0.5 - p.y * 0.5) * this.size.height, depth };
   }
 
-  /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn: its
-   * height follows the sizing in SPRITE_VERTEX. */
+  /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn: its art
+   * pixel is the one SPRITE_VERTEX draws with. */
   figureTop(x, y, z, operator, seated) {
-    const perUnit = this.u.uPx.value;
-    const texel = Math.max(1, Math.round((0.6 / TILE) * perUnit));
     const tall = operator ? OPERATOR_ART.h : ART.h - (seated ? 10 : 0);
-    const height = (tall * texel) / perUnit;
+    const height = (tall * this.u.uArtPixel.value) / this.u.uPx.value;
     const up = this.camera.matrixWorld.elements;
     return [x + up[4] * height, y + up[5] * height, z + up[6] * height];
   }

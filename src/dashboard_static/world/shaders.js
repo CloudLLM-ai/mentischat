@@ -218,7 +218,7 @@ const ROBOT_SHAPE = /* glsl */ `
   const vec2 CELL = vec2(${CELL.w}.0, ${CELL.h}.0);
   const vec2 OPERATOR_CELL = vec2(${OPERATOR_CELL.w}.0, ${OPERATOR_CELL.h}.0);
   const float PAD = ${PAD}.0;
-  const float PIXEL = 0.6 / ${TILE}.0;    // one art pixel, in world units
+  uniform float uArtPixel;              // screen pixels to one art pixel of a figure
 `;
 
 export const SPRITE_VERTEX = /* glsl */ `
@@ -243,11 +243,6 @@ export const SPRITE_VERTEX = /* glsl */ `
     // upright and its pixels are even wherever it stands.
     vec4 feet = viewMatrix * vec4(aPlace.xyz, 1.0);
     float depth = max(-feet.z, 0.01);
-    float perUnit = uPx;
-    // Screen pixels to one of the picture's, a whole number and never less than one: from afar
-    // a robot is drawn larger beside its building than its size says, so a crowd still reads.
-    float texel = PIXEL * perUnit;
-    texel = max(1.0, floor(texel + 0.5));
     // Which side shows: the way it heads against the way the camera looks.
     float rel = aLook.w - uYaw;
     float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
@@ -271,7 +266,7 @@ export const SPRITE_VERTEX = /* glsl */ `
     vColor = aColor;
     vHover = abs(aPlace.w - uHover.y) < 0.5 ? 1.0 : 0.0;
     vPick = (1u << 29) | uint(aPlace.w);
-    gl_Position = projectionMatrix * vec4(feet.xy + q * texel / perUnit, feet.z, 1.0);
+    gl_Position = projectionMatrix * vec4(feet.xy + q * uArtPixel / uPx, feet.z, 1.0);
     #ifndef PICK
       // The feet on a whole pixel of the screen.
       vec4 base = projectionMatrix * feet;
@@ -328,45 +323,61 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     float flags = vLook.y;
     float listening = flag(flags, 1.0), operator = flag(flags, 2.0), shared = flag(flags, 4.0), slumped = flag(flags, 16.0);
     vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
-    ivec2 cell = ivec2(vCell), at = ivec2(clamp(floor(vAt), vec2(0.0), size - 1.0));
-    vec4 texel = texelFetch(uRobots, cell + at, 0);
-    int k = int(texel.r * 255.0 + 0.5);
-    // The face: the screen lights the pixels of the agent's avatar pattern.
-    int face = int(texel.a * 255.0 + 0.5);
-    if (face > 0 && ((int(vLook.x) / 16) >> (face - 1) & 1) == 1) k = ${ink('E')};
-    #ifdef PICK
-      if (k == 0 || k == ${ink('S')}) discard;
-      outColor = vec4(uvec4(vPick, vPick >> 8, vPick >> 16, vPick >> 24) & 255u) / 255.0;
-    #else
-      // Hidden by whatever the world drew nearer.
-      float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
-      // The shadow lies on the ground, which is a little nearer than the feet below them.
-      float slack = k == ${ink('S')} ? 1.5 : 0.5;
-      if (vDepth > uClip.x + d * (uClip.y - uClip.x) + slack) discard;
-
+    ivec2 cell = ivec2(vCell);
+    #ifndef PICK
       // Listening agents are bright; the others dim; shared names flicker.
       float t = ambient();
       float bright = listening > 0.5 || operator > 0.5 ? 1.0 : 0.8;
       if (shared > 0.5 && step(0.6, fract(t * 3.0 + vLook.z)) > 0.5) bright *= 0.55;
       if (slumped > 0.5) bright *= 0.9;
-      vec3 color = vec3(0.0);
-      float solid = 0.0;
-      if (k > 0) {
-        color = inkColor(k) * bright * (1.0 + 0.25 * vHover);
-        solid = 1.0;
-      }
-      if (listening < 0.5 && operator < 0.5) {
-        // Asleep: a "z" drifting up and away.
-        float rise = fract(t * 0.35 + vLook.z);
-        float z = glyph(Z, (vec2(vAt.x, CELL.y - vAt.y) - vec2(CELL.x * 0.5 + 6.0, CELL.y - PAD - 10.0 + rise * 6.0)) / 10.0);
-        if (z > 0.5 && rise < 0.8) { color = vec3(0.86, 0.9, 1.0); solid = 1.0; }
-      }
-      float halo = texel.g * 0.5 * bright;
-      if (halo > 0.0) color += inkColor(int(texel.b * 255.0 + 0.5)) * halo;
-      if (solid < 0.5 && halo <= 0.0) discard;
+      // Asleep: a "z" drifting up and away.
+      float rise = fract(t * 0.35 + vLook.z);
+      bool asleep = listening < 0.5 && operator < 0.5 && rise < 0.8;
+    #endif
+    // A screen pixel's footprint on the picture, in texels. A figure is seldom a whole number of
+    // screen pixels to a texel, so a pixel shows the mean of what is under it, taken at 4x4 points
+    // of its footprint, or at one where they all fall in the same texel.
+    float foot = 1.0 / uArtPixel;
+    int n = floor(vAt - foot * 0.375) == floor(vAt + foot * 0.375) ? 1 : 4;
+    vec3 color = vec3(0.0), halo = vec3(0.0);
+    int covered = 0, shadow = 0;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+      vec2 p = vAt + ((vec2(i, j) + 0.5) / float(n) - 0.5) * foot;
+      if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, size))) continue;
+      vec4 texel = texelFetch(uRobots, cell + ivec2(p), 0);
+      int k = int(texel.r * 255.0 + 0.5);
+      // The face: the screen lights the pixels of the agent's avatar pattern.
+      int face = int(texel.a * 255.0 + 0.5);
+      if (face > 0 && ((int(vLook.x) / 16) >> (face - 1) & 1) == 1) k = ${ink('E')};
+      #ifdef PICK
+        if (k > 0 && k != ${ink('S')}) covered++;
+      #else
+        if (asleep && glyph(Z, (vec2(p.x, CELL.y - p.y) - vec2(CELL.x * 0.5 + 6.0, CELL.y - PAD - 10.0 + rise * 6.0)) / 10.0) > 0.5) {
+          color += vec3(0.86, 0.9, 1.0);
+          covered++;
+        } else if (k > 0) {
+          color += inkColor(k) * bright * (1.0 + 0.25 * vHover);
+          covered++;
+          if (k == ${ink('S')}) shadow++;
+        }
+        if (texel.g > 0.0) halo += inkColor(int(texel.b * 255.0 + 0.5)) * texel.g * 0.5 * bright;
+      #endif
+    }
+    // A hard edge: a pixel is the figure's where the figure covers half of it or more.
+    bool solid = covered * 2 >= n * n;
+    #ifdef PICK
+      if (!solid) discard;
+      outColor = vec4(uvec4(vPick, vPick >> 8, vPick >> 16, vPick >> 24) & 255u) / 255.0;
+    #else
+      if (!solid && halo == vec3(0.0)) discard;
+      // Hidden by whatever the world drew nearer.
+      float d = texelFetch(uDepth, ivec2(gl_FragCoord.xy / uFine * vec2(textureSize(uDepth, 0))), 0).r;
+      // The shadow lies on the ground, which is a little nearer than the feet below them.
+      float slack = shadow * 2 > covered ? 1.5 : 0.5;
+      if (vDepth > uClip.x + d * (uClip.y - uClip.x) + slack) discard;
       // A halo only adds light and hides nothing behind it.
-      gl_FragDepth = solid > 0.5 ? gl_FragCoord.z : 0.999999;
-      outColor = vec4(color, solid);
+      gl_FragDepth = solid ? gl_FragCoord.z : 0.999999;
+      outColor = vec4((solid ? color / float(covered) : vec3(0.0)) + halo / float(n * n), solid ? 1.0 : 0.0);
     #endif
   }
 `;

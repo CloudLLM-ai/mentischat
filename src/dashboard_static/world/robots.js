@@ -14,6 +14,7 @@
 // The Operator is not a robot: its pictures are in operator.js, in cells of their own at the foot
 // of the same atlas.
 
+import { TILE } from './geo.js';
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from './operator.js';
 
 export const INKS = 'hHjtTupPqVvEWABMOS';
@@ -104,6 +105,14 @@ export function finer(rows) {
 export const ART = { w: 24, h: 42 };
 export const PAD = 7;
 export const CELL = { w: ART.w + PAD * 2, h: ART.h + PAD * 2 };
+/** One art pixel of a figure, robot or Operator, in world units. */
+export const PIXEL = 0.6 / TILE;
+/** On the island, the fewest screen pixels an art pixel eases to from afar, so that a figure can
+ * still be seen. */
+export const FAR_PIXEL = 0.65;
+/** Screen pixels to one art pixel of a figure where one world unit is `perUnit` of them: its true
+ * size, easing with no step to no fewer than `least` from afar. `least` is 0 in a hall. */
+export const figureTexel = (perUnit, least) => ((PIXEL * perUnit) ** 4 + least ** 4) ** 0.25;
 /** How far each light's halo reaches past it, in pixels. The face has none: a glow would blur
  * its pattern. */
 const HALOS = { A: 7 };

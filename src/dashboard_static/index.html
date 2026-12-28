@@ -34,11 +34,11 @@
 0 214 0 214 101 -93 c55 -52 125 -116 156 -143 l55 -49 44 44 44 45 -172 160
 c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
-</svg><span>Mentis<b>Chat</b></span> <small id="version"></small></span>
+</svg><span>Mentis<b>Chat</b></span></span>
   <button type="button" class="btn nav-toggle" data-act="navtoggle" aria-expanded="false" aria-controls="nav-links">Menu</button>
   <div class="nav-links" id="nav-links">
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
-    <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the operator">World</a>
+    <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the Conductor">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
     <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms<span class="nav-count" id="rooms-count" hidden></span></a>
     <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail<span class="nav-count" id="mail-count" hidden></span></a>
@@ -59,6 +59,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <form id="logout" method="POST" action="/dashboard/logout" hidden>
       <button class="btn btn-sm" type="submit" title="End this session on the daemon">Log out</button>
     </form>
+    <small id="version" class="muted" hidden title="MentisChat version"></small>
   </div>
   <div class="retro-dock" role="group" aria-label="Display options">
     <button type="button" class="retro-toggle" data-display="crt" title="Turn the CRT scanlines on or off"><span class="lamp" aria-hidden="true"></span>CRT</button>
@@ -1943,7 +1944,10 @@ async function refreshOverview(force) {
     state.overview = o;
     state.takeovers = MentisAgents.noteTakeovers(state.takeovers, o.agents, Date.now());
     state.previews = o.dashboard.previews;
-    $('version').textContent = 'v' + o.dashboard.version;
+    if (o.dashboard.version) {
+      $('version').textContent = 'v' + o.dashboard.version;
+      $('version').hidden = false;
+    }
     $('logout').hidden = false;
     showTotals(o);
     showRefreshNote('');

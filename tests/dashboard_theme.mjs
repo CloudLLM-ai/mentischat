@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
+const theme = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 
 function page(storage = new Map()) {
@@ -676,4 +677,49 @@ test('a card row has one value beside its label, so a number stays with its deta
   state.overview.rooms = [{room: 'app-team', public: true, signed: true, members: [{agent: 'Vega', role: 'admin'}], invited: ['Orion'], banned: [], messages: 0}];
   context.renderRooms();
   assert.match(app.innerHTML, /data-label="Members" class="n"><span>1 <span class="muted">\+1 invited<\/span><\/span><\/td>/);
+});
+
+test('the header shows the MentisChat version from an overview, and hides it before one', async () => {
+  const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'));
+  const logoutForm = nav.indexOf('</form>');
+  assert.ok(logoutForm > 0 && nav.indexOf('id="version"') > logoutForm, 'the label sits to the right of Log out');
+  assert.equal(nav.indexOf('id="version"'), nav.lastIndexOf('id="version"'));
+  assert.match(nav.slice(logoutForm), /<small id="version" class="muted" hidden title="MentisChat version"><\/small>/);
+  assert.match(theme, /#version \{[^}]*white-space: nowrap/, 'the label never wraps, from the shared theme');
+  assert.doesNotMatch(html, /<style/, 'the page keeps the shared theme');
+  assert.doesNotMatch(script, /\$\('version'\)\.innerHTML/);
+
+  const els = new Map();
+  const stub = () => ({hidden: true, textContent: '', innerHTML: '', addEventListener() {}, querySelectorAll() { return []; }});
+  const el = id => els.get(id) ?? els.set(id, stub()).get(id);
+  let serveOverview = false;
+  const context = vm.createContext({
+    document: {getElementById: el, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; }},
+    window: {addEventListener() {}}, location: {hash: '', search: ''}, setInterval() {},
+    fetch: async (url) => {
+      if (serveOverview && String(url).includes('/overview')) {
+        return {ok: true, status: 200, text: async () => JSON.stringify({
+          dashboard: {version: '0.6.1', previews: false, needsRestart: false},
+          rooms: [], agents: [], agentsTotal: 0, unread: 0,
+          you: {name: 'Operator', direct: 0}, signaturesRequired: true,
+        })};
+      }
+      return new Promise(() => {});
+    },
+    URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
+    MentisAgents: {noteTakeovers: () => new Map()},
+    history: {replaceState() {}},
+  });
+  vm.runInContext(script, context);
+  const version = el('version');
+  version.hidden = true;
+  version.textContent = '';
+  assert.equal(version.hidden, true);
+  assert.equal(version.textContent, '');
+  vm.runInContext('state', context).view = 'world';
+  serveOverview = true;
+  await context.refreshOverview(true);
+  assert.equal(version.hidden, false);
+  assert.equal(version.textContent, 'v0.6.1');
+  assert.equal(version.innerHTML, '', 'the version is text, not HTML');
 });

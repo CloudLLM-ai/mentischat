@@ -344,20 +344,57 @@ bound beyond that; a per-room-incarnation id belongs with global room ids.
 this release) lets existing remote agents keep working until they upgrade;
 the next release is meant to default it to `0`.
 
+**Home proof.** The daemon proves its home identity with its home key before
+a client pins it. `GET /home/proof?nonce=<32 hex digits>` (no signature
+needed) answers `{"home", "sig"}`: a signature by `home.key` over
+`mentischat-home-proof/v1\0`, the 32-byte home id, the client's fresh 16-byte
+nonce and the authority (`host[:port]`, lowercase, behind a 4-byte length) the
+client dialed, which the daemon reads from the request's `Host` header. The
+client checks it against the id `GET /health` advertises
+(`home::verify_home_proof`), on every session start, pinned or not; a server
+that cannot prove its home is refused with `ClientError::HomeUnproven` and
+nothing is pinned or signed for it. `MENTISCHAT_PUBLIC_HOST` (`HOST[:PORT]`, a
+restart setting, unset by default) names the authority the remote listener
+answers for: with it set, a request over the remote listener (signed
+requests, and the proof) for another `Host` is refused. Set it to what
+clients dial; the daemon warns at startup when the remote listener runs
+without it.
+
+**HTTP request signatures.** The `Authorization` header (and the `mc_*` query
+of `/ws` and `/notify`) is signed over `mentischat-http/v1\0` and the host,
+method, target, timestamp, nonce and body hash. The v2 form,
+`mentischat-http/v2\0`, the 32-byte home id, then the same fields, binds each
+request to the destination home as well as the host (`remote::payload_for`,
+`authorization_for`, `signed_query_for`). A client signs v2 once its server
+advertises `signed_v2` and has proved its home; the remote listener accepts
+v2 for its own home only, and v1 only while `MENTISCHAT_ACCEPT_V1_REMOTE` is
+on (`401` otherwise).
+
 **Clients** (`mentischat client run`, `stream`, `listen`, the MCP proxy, the
-terminal chat and the gateway) read the home id on first contact and **pin** it
-per server in `known_homes` in the client folder (`0600`, one line per server:
-`<server> <home id>`, like SSH's `known_hosts`; the server is the daemon's
-base URL in lowercase). They sign v2 when the server advertises `signed_v2`,
-and v1 otherwise, pinning nothing. A server that later presents another home
-id, or none after pinning one, is refused with an error naming both
-fingerprints and the file.
+terminal chat and the gateway) read the home id on first contact, check the
+home proof and **pin** the id per server in `known_homes` in the client
+folder (`0600`, one line per server: `<server> <home id>`, like SSH's
+`known_hosts`; the server is the daemon's base URL in its normal form:
+lowercase scheme and host, no default port, no trailing slash, so spellings
+of one server share one pin). They sign v2 when the server advertises
+`signed_v2`, and v1 otherwise, pinning nothing. A server that later presents
+another home id, or stops advertising `home` or `signed_v2` after a pin, is
+refused with an error naming both fingerprints and the file
+(`ClientError::HomeChanged`). `MENTISCHAT_REQUIRE_V2=1` in the client's
+environment (or `Daemon::with_require_v2`) also refuses a server that
+advertises no home when nothing is pinned for it (`ClientError::HomeRequired`).
+
+| client | daemon | `ACCEPT_V1_REMOTE=1` | `=0` |
+|---|---|---|---|
+| 0.7 | 0.7 | v2 everywhere, proof checked | same |
+| 0.6.x | 0.7 | works (v1) | refused, `401` |
+| 0.7 | 0.6.x (no home) | works (v1), unless `MENTISCHAT_REQUIRE_V2=1` | same |
 
 **Invites.** An invite made by an upgraded client or dashboard is a v2
 invite: text `mci2.`, binary version 2, carrying the daemon's home id inside
 the issuer's signature (domain `mentischat-invite/v2\0`). A client that
-redeems one pins that home id for the server from the invite itself, not on
-first use, and refuses a server that presents another. The daemon refuses an
+redeems one checks that the server's proven home id is the invite's, and
+refuses a server that presents another; nothing is pinned from the invite. The daemon refuses an
 invite made for another home (`invalid_invite`, reason `other_server`).
 `mci1.` invites are still accepted.
 

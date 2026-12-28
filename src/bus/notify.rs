@@ -34,8 +34,11 @@ use crate::names::AgentName;
 /// never message bodies.
 ///
 /// Counts what `check_inbox` would return now plus the mail an open stream has
-/// leased and the agent has not acknowledged, direct and room. Mail the agent
-/// sent itself is never counted.
+/// leased and the agent has not acknowledged. A direct lease counts until it
+/// is acknowledged; a room lease only during the membership it was leased
+/// under, so leaving, the room's deletion and a rejoin do not revive it. The
+/// leases of one membership are counted from one snapshot of it: all or none.
+/// Mail the agent sent itself is never counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailDigest {
     /// Waiting messages, direct and room together, leased mail included.

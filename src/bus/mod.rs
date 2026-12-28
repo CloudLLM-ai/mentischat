@@ -1873,8 +1873,10 @@ impl Bus {
     /// instead of marking it read, for a caller that must not lose mail when
     /// the reply never arrives (an HTTP client on a flaky link).
     ///
-    /// The mail stays unread: it counts in the roster's `queued`, shows in
-    /// `history` as the recipient's unread mail and is not journaled as read.
+    /// The mail stays unread: it counts in the roster's `queued` (a room post
+    /// only during the membership it was leased under: leaving, the room's
+    /// deletion and a rejoin end it for good), shows in `history` as the
+    /// recipient's unread mail and is not journaled as read.
     /// The page carries a [`PullLease`] naming the id to acknowledge with
     /// [`ack_pull`](Self::ack_pull) and how long the lease lasts (`lease_ms`,
     /// 1 to [`MAX_PULL_LEASE_MS`]). Until then at most one page is out: a

@@ -60,7 +60,9 @@ use std::path::Path;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::signed::{register_key_payload, rotate_key_payload, PublicKey, Signature};
+use crate::signed::{
+    register_key_payload_for, rotate_key_payload_for, verify_stored, HomeId, PublicKey, Signature,
+};
 
 /// The registry's file name under the daemon's data directory.
 pub const KEY_REGISTRY_FILE: &str = "keys.jsonl";
@@ -125,18 +127,14 @@ pub(super) struct Rotation {
 }
 
 impl Rotation {
-    /// Whether both signatures hold for `name`.
-    pub(super) fn verifies(&self, name: &str) -> bool {
-        self.old
-            .verify(
-                &rotate_key_payload(name, self.counter, &self.new),
-                &self.signature,
-            )
-            .is_ok()
-            && self
-                .new
-                .verify(&register_key_payload(name, &self.new), &self.proof)
-                .is_ok()
+    /// Whether both signatures hold for `name`, as v1 or as v2 for any of
+    /// `homes` (the homes the daemon has used: see [`crate::home`]).
+    pub(super) fn verifies(&self, name: &str, homes: &[HomeId]) -> bool {
+        verify_stored(&self.old, &self.signature, homes, |b| {
+            rotate_key_payload_for(b, name, self.counter, &self.new)
+        }) && verify_stored(&self.new, &self.proof, homes, |b| {
+            register_key_payload_for(b, name, &self.new)
+        })
     }
 }
 
@@ -174,6 +172,8 @@ struct Inner {
     /// Folded name -> the verified rotations behind its current key.
     lineage: HashMap<String, Chain>,
     sink: Sink,
+    /// The homes stored signatures may name.
+    homes: Vec<HomeId>,
 }
 
 /// The on-disk key registry, with its bindings in memory for lookups.
@@ -204,8 +204,8 @@ impl KeyRing {
     /// # Errors
     ///
     /// Any filesystem error creating, reading or rewriting the file.
-    pub fn open(path: &Path) -> io::Result<(Self, KeyRegistryLoad)> {
-        let (ring, load) = Self::open_staged(path)?;
+    pub fn open(path: &Path, homes: Vec<HomeId>) -> io::Result<(Self, KeyRegistryLoad)> {
+        let (ring, load) = Self::open_staged(path, homes)?;
         ring.commit_staged()?;
         Ok((ring, load))
     }
@@ -218,7 +218,7 @@ impl KeyRing {
     /// # Errors
     ///
     /// As [`open`](Self::open), for what is read.
-    pub fn open_staged(path: &Path) -> io::Result<(Self, KeyRegistryLoad)> {
+    pub fn open_staged(path: &Path, homes: Vec<HomeId>) -> io::Result<(Self, KeyRegistryLoad)> {
         if let Some(dir) = path.parent() {
             crate::private::ensure_private_dir(dir)?;
         }
@@ -226,6 +226,7 @@ impl KeyRing {
             entries: HashMap::new(),
             lineage: HashMap::new(),
             sink: Sink::Staged,
+            homes,
         };
         let mut load = KeyRegistryLoad::default();
         if let Some(file) = crate::private::open_secret(path)? {
@@ -518,9 +519,9 @@ fn apply(inner: &mut Inner, line: &str) -> bool {
                 return false;
             };
             if crate::names::AgentName::parse(&agent).is_err()
-                || key
-                    .verify(&register_key_payload(&agent, &key), &proof)
-                    .is_err()
+                || !verify_stored(&key, &proof, &inner.homes, |b| {
+                    register_key_payload_for(b, &agent, &key)
+                })
             {
                 return false;
             }
@@ -584,7 +585,9 @@ fn apply(inner: &mut Inner, line: &str) -> bool {
             let folded = fold(&agent);
             let base = match inner.entries.get(&folded) {
                 Some((_, b))
-                    if b.key == old && counter > b.counter && rotation.verifies(&agent) =>
+                    if b.key == old
+                        && counter > b.counter
+                        && rotation.verifies(&agent, &inner.homes) =>
                 {
                     b.proof
                 }

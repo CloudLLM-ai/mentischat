@@ -56,6 +56,11 @@ impl HomeId {
         Self(bytes)
     }
 
+    /// [`from_bytes`](Self::from_bytes) in a `const` context.
+    pub const fn from_bytes_const(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The raw 32 bytes, as a v2 payload carries them.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -214,6 +219,35 @@ pub fn verify_bound(
         Ok(()) => Err(BindingError::V1Refused),
         Err(BadSignature) => Err(BindingError::Bad),
     }
+}
+
+/// Whether `signature` by `key` is valid over the payload `build` makes as
+/// v1, or as v2 for any of `homes`: the check a daemon makes when it reads
+/// back what it stored, where the home that signed may be an earlier one.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::{reclaim_payload_for, verify_stored, Binding, HomeId, Keypair};
+///
+/// let keys = Keypair::from_seed([1; 32]);
+/// let (a, b) = (HomeId::from_bytes([1; 32]), HomeId::from_bytes([2; 32]));
+/// let build = |binding| reclaim_payload_for(binding, "vega", 3);
+/// let sig = keys.sign(&build(Binding::V2(a)));
+/// assert!(verify_stored(&keys.public(), &sig, &[b, a], build));
+/// assert!(!verify_stored(&keys.public(), &sig, &[b], build));
+/// assert!(!verify_stored(&keys.public(), &sig, &[], build));
+/// ```
+pub fn verify_stored(
+    key: &PublicKey,
+    signature: &Signature,
+    homes: &[HomeId],
+    build: impl Fn(Binding) -> Vec<u8>,
+) -> bool {
+    key.verify(&build(Binding::V1), signature).is_ok()
+        || homes
+            .iter()
+            .any(|&home| key.verify(&build(Binding::V2(home)), signature).is_ok())
 }
 
 /// First token of a signed-room message body.

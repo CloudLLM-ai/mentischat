@@ -423,7 +423,7 @@ enum Access {
 fn classify(method: &Method, path: &str) -> Access {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method.as_str(), segments.as_slice()) {
-        ("GET", ["health"] | ["skill"]) => Access::Public,
+        ("GET", ["health"] | ["skill"] | ["home"]) => Access::Public,
         ("POST", ["agents"]) => Access::Open,
         ("GET", ["agents"]) => Access::Anyone,
         ("PUT", ["agents", _, "key"]) => Access::Open,
@@ -658,8 +658,22 @@ fn unauthorized(reason: &str) -> Response {
     deny(StatusCode::UNAUTHORIZED, "unauthorized", reason)
 }
 
-/// The middleware of the remote router: see the module docs.
+/// The middleware of the remote router: see the module docs. Everything it
+/// lets through runs in the [`Origin::Remote`](crate::home::Origin) scope, so
+/// the bus knows the request came over the remote listener.
 pub async fn guard(
+    state: State<Arc<Guard>>,
+    peer: ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    crate::home::Origin::Remote
+        .scope(guard_scoped(state, peer, request, next))
+        .await
+}
+
+/// [`guard`] inside the remote scope.
+async fn guard_scoped(
     State(guard): State<Arc<Guard>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,

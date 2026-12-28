@@ -1798,6 +1798,7 @@ impl Store {
         &self,
         consume_snapshot: bool,
         now_ms: u64,
+        homes: &[crate::signed::HomeId],
     ) -> Result<Option<State>, StoreError> {
         let conn = self.conn.lock();
         let stored_next_id: u64 = conn
@@ -1831,7 +1832,7 @@ impl Store {
             if consume_snapshot {
                 conn.execute("DELETE FROM state_snapshot WHERE id = 1", [])?;
             }
-            return Ok(Some(snapshot::rebuild(parsed)));
+            return Ok(Some(snapshot::rebuild(parsed, homes)));
         }
 
         // Crash-recovery path: rebuild from live `agents` and `rooms` tables.
@@ -1886,7 +1887,7 @@ impl Store {
             operator_keys: stored_keys,
             set_aside: Vec::new(),
         };
-        Ok(Some(snapshot::rebuild(snap)))
+        Ok(Some(snapshot::rebuild(snap, homes)))
     }
 
     /// Clear transient runtime tables (`state_snapshot`, `agents`, `rooms`)

@@ -667,6 +667,8 @@ pub(super) struct State {
     /// append-only. Loaded before any room is replayed, so the signed `adopt`
     /// of a past operator still replays; saved in the store's metadata.
     pub operator_keys: RwLock<Vec<crate::signed::PublicKey>>,
+    /// The home ids signatures stored in this state may name (see [`crate::home`]).
+    pub homes: Vec<crate::signed::HomeId>,
     /// Rooms a restore could not verify (and why), kept for the store to set
     /// aside: a room that fails verification is never silently lost with the
     /// next save. Drained by the bus when it attaches the store.
@@ -740,6 +742,7 @@ impl State {
             residents: RwLock::default(),
             operator: std::sync::OnceLock::new(),
             operator_keys: RwLock::default(),
+            homes: Vec::new(),
             quarantine: Mutex::default(),
             restore_dirty: Mutex::default(),
             operator_install: Mutex::new(()),

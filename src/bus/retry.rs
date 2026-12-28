@@ -121,17 +121,21 @@ impl Bus {
                 let public = agent.inner.lock().key.ok_or_else(|| MailErr::KeyRequired {
                     agent: from.to_string(),
                 })?;
-                let payload = match dest {
-                    Destination::Direct(to) => {
-                        crate::signed::direct_payload(from.as_str(), to.as_str(), counter, &body)
-                    }
-                    Destination::Room(room) => {
-                        SignedOp::Send { body }.payload(room.as_str(), from.as_str(), counter)
-                    }
-                };
-                public
-                    .verify(&payload, &signature)
-                    .map_err(|_| MailErr::InvalidSignature)?;
+                self.verify_request(from.as_str(), &public, &signature, |b| match dest {
+                    Destination::Direct(to) => crate::signed::direct_payload_for(
+                        b,
+                        from.as_str(),
+                        to.as_str(),
+                        counter,
+                        &body,
+                    ),
+                    Destination::Room(room) => SignedOp::Send { body: body.clone() }.payload_for(
+                        b,
+                        room.as_str(),
+                        from.as_str(),
+                        counter,
+                    ),
+                })?;
             }
             if record.digest != attempt.digest {
                 return Err(MailErr::IdempotencyConflict);

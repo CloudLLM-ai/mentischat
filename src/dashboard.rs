@@ -1994,8 +1994,10 @@ async fn shown_checked(bus: &Bus, m: &Message) -> Value {
         .and_then(|r| RoomName::parse(r).ok())
         .is_some_and(|room| matches!(bus.room_signed(&room), Ok(Some(true))));
     shown(m, |e| match m.room.as_deref() {
-        Some(room) => room_signed || (key == Some(e.key) && e.verify(room, &m.from).is_ok()),
-        None => key == Some(e.key) && e.verify_direct(&m.from, &m.to).is_ok(),
+        Some(room) => {
+            room_signed || (key == Some(e.key) && e.verify_in(bus.home(), room, &m.from).is_ok())
+        }
+        None => key == Some(e.key) && e.verify_direct_in(bus.home(), &m.from, &m.to).is_ok(),
     })
 }
 
@@ -2089,7 +2091,7 @@ pub(crate) async fn operator_mail(
         .map(|m| {
             shown(m, |e| {
                 keys.get(&m.from).copied().flatten() == Some(e.key)
-                    && e.verify_direct(&m.from, &m.to).is_ok()
+                    && e.verify_direct_in(bus.home(), &m.from, &m.to).is_ok()
             })
         })
         .collect();

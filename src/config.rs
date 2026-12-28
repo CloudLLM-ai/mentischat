@@ -230,6 +230,9 @@ pub enum EnvKey {
     /// Also serve the web dashboard on the remote listener (`0` or `1`).
     #[serde(rename = "MENTISCHAT_REMOTE_DASHBOARD")]
     RemoteDashboard,
+    /// Accept v1 signed payloads over the remote listener (`0` or `1`, default `1`).
+    #[serde(rename = "MENTISCHAT_ACCEPT_V1_REMOTE")]
+    AcceptV1Remote,
     /// Durable direct-mail journal so mail survives a crash (`0` or `1`).
     #[serde(rename = "MENTISCHAT_JOURNAL")]
     Journal,
@@ -285,6 +288,7 @@ impl EnvKey {
         Self::TlsKey,
         Self::RemotePlaintext,
         Self::RemoteDashboard,
+        Self::AcceptV1Remote,
         Self::Journal,
         Self::JournalBatch,
         Self::JournalFlushMs,
@@ -317,6 +321,7 @@ impl EnvKey {
             Self::TlsKey => "MENTISCHAT_TLS_KEY",
             Self::RemotePlaintext => "MENTISCHAT_REMOTE_PLAINTEXT",
             Self::RemoteDashboard => "MENTISCHAT_REMOTE_DASHBOARD",
+            Self::AcceptV1Remote => "MENTISCHAT_ACCEPT_V1_REMOTE",
             Self::Journal => "MENTISCHAT_JOURNAL",
             Self::JournalBatch => "MENTISCHAT_JOURNAL_BATCH",
             Self::JournalFlushMs => "MENTISCHAT_JOURNAL_FLUSH_MS",
@@ -346,6 +351,7 @@ impl EnvKey {
             | Self::TlsKey
             | Self::RemotePlaintext
             | Self::RemoteDashboard
+            | Self::AcceptV1Remote
             | Self::Journal
             | Self::JournalBatch
             | Self::JournalFlushMs
@@ -366,6 +372,7 @@ impl EnvKey {
             | Self::Unsigned
             | Self::RemotePlaintext
             | Self::RemoteDashboard
+            | Self::AcceptV1Remote
             | Self::Journal => ValueKind::Bool,
             Self::ListenPort => ValueKind::Port,
             Self::Dir | Self::TlsCert | Self::TlsKey => ValueKind::Path,
@@ -404,6 +411,7 @@ impl EnvKey {
             Self::TlsKey => "(unset)",
             Self::RemotePlaintext => "0",
             Self::RemoteDashboard => "0",
+            Self::AcceptV1Remote => "1",
             Self::Journal => "0",
             Self::JournalBatch => "256",
             Self::JournalFlushMs => "50",
@@ -438,6 +446,7 @@ impl EnvKey {
             Self::TlsKey => "PEM private key for the remote listener",
             Self::RemotePlaintext => "Serve remote listener without TLS behind a proxy (0/1)",
             Self::RemoteDashboard => "Serve the web dashboard on the remote listener (0/1)",
+            Self::AcceptV1Remote => "Accept v1 signed payloads over the remote listener (1, until agents upgrade; 0 requires v2)",
             Self::Journal => "Journal direct mail so it survives a crash (1; needs persistence)",
             Self::JournalBatch => "Journal ops per commit (a positive number)",
             Self::JournalFlushMs => "Journal flush interval in milliseconds",
@@ -606,6 +615,33 @@ pub fn unsigned_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<bool, S
     }
 }
 
+/// Whether the remote listener accepts v1 signed payloads:
+/// `MENTISCHAT_ACCEPT_V1_REMOTE` (`0` or `1`), on when unset.
+///
+/// # Errors
+///
+/// A message naming the variable (the value is cut to 32 characters).
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::config::accept_v1_remote_flag;
+///
+/// assert_eq!(accept_v1_remote_flag(|_| None), Ok(true));
+/// assert_eq!(accept_v1_remote_flag(|_| Some("0".into())), Ok(false));
+/// assert!(accept_v1_remote_flag(|_| Some("yes".into())).is_err());
+/// ```
+pub fn accept_v1_remote_flag<F: Fn(&str) -> Option<String>>(lookup: F) -> Result<bool, String> {
+    match lookup("MENTISCHAT_ACCEPT_V1_REMOTE").as_deref() {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(format!(
+            "MENTISCHAT_ACCEPT_V1_REMOTE must be 0 or 1, not {:?}",
+            other.chars().take(32).collect::<String>()
+        )),
+    }
+}
+
 /// The journal settings: `None` unless `MENTISCHAT_JOURNAL=1`.
 /// `MENTISCHAT_JOURNAL_BATCH` (ops per commit), `MENTISCHAT_JOURNAL_FLUSH_MS`
 /// and `MENTISCHAT_JOURNAL_SYNC` (`off`, `normal`, `full`) override the
@@ -718,6 +754,7 @@ fn validate_single(key: EnvKey, value: Option<&str>) -> Result<Option<String>, C
         | EnvKey::Unsigned
         | EnvKey::RemotePlaintext
         | EnvKey::RemoteDashboard
+        | EnvKey::AcceptV1Remote
         | EnvKey::Journal => match val.as_str() {
             "0" | "1" => Ok(Some(val)),
             _ => Err(ConfigError::InvalidValue {
@@ -1127,6 +1164,7 @@ impl RuntimeConfig {
         let remote =
             remote_config(lookup).map_err(|e| ConfigError::InvalidRestartConfig(e.to_string()))?;
         let unsigned = unsigned_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
+        accept_v1_remote_flag(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         journal_config(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         crate::local::check_settings(lookup).map_err(ConfigError::InvalidRestartConfig)?;
         if remote.is_some() && unsigned {

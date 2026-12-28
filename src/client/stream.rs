@@ -34,7 +34,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::commands::{self, Parsed, RoomCommand};
 use super::{Client, ClientError, Daemon, UpdatePolicy};
-use crate::signed::Envelope;
+use crate::signed::{Binding, Envelope};
 
 /// Maximum time to wait for a single send receipt over an open `/ws` socket.
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -557,7 +557,7 @@ impl ClientStream {
         key: &str,
     ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
-            let (counter, sig) = client.sign_room_send_frame(room, text);
+            let (counter, sig) = client.sign_room_send_frame(room, text).await?;
             let frame = json!({
                 "type": "send", "idempotency_key":key,
                 "room": room,
@@ -618,7 +618,7 @@ impl ClientStream {
         key: &str,
     ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
-            let (counter, sig) = client.sign_direct_frame(to, body);
+            let (counter, sig) = client.sign_direct_frame(to, body).await?;
             let frame = json!({
                 "type": "send", "idempotency_key":key,
                 "to": to,
@@ -1590,6 +1590,7 @@ impl StreamKeyCache {
     /// never stops the items around it.
     pub(crate) async fn stage(&mut self, client: &Client, messages: Vec<Value>) -> Staged {
         let mut staged = Staged::default();
+        let home = client.binding().await.ok().and_then(Binding::home);
         for mut message in messages {
             let Some(id) = message.is_object().then(|| msg_id(&message)).flatten() else {
                 staged.malformed += 1;
@@ -1605,7 +1606,7 @@ impl StreamKeyCache {
             let env_hex = env.key.to_hex();
             let (signed, expected) = match message["room"].as_str() {
                 Some(room) => {
-                    let ok = env.verify(room, &from).is_ok();
+                    let ok = env.verify_in(home, room, &from).is_ok();
                     let mut exp = self.pinned(client, room, &from, false).await;
                     if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.pinned(client, room, &from, true).await;
@@ -1614,7 +1615,7 @@ impl StreamKeyCache {
                 }
                 None => {
                     let to = message["to"].as_str().unwrap_or_default();
-                    let ok = env.verify_direct(&from, to).is_ok();
+                    let ok = env.verify_direct_in(home, &from, to).is_ok();
                     let mut exp = self.bound(client, &from, false).await;
                     if ok && !exp.matches(&env_hex) && exp != KeyLookup::Unavailable {
                         exp = self.bound(client, &from, true).await;

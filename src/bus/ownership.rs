@@ -14,7 +14,7 @@
 use super::model::KeyProof;
 use super::MailErr;
 use crate::names::AgentName;
-use crate::signed::PublicKey;
+use crate::signed::{Binding, PublicKey};
 
 /// What a proof shows, given the key the name's registration has (or had)
 /// bound.
@@ -38,10 +38,11 @@ pub(super) enum Ownership {
 /// `stale_counter` (with the key's highest counter) when its counter is not
 /// above it.
 pub(super) fn ownership(
+    bus: &super::Bus,
     name: &AgentName,
     bound: Option<(PublicKey, u64)>,
     proof: Option<KeyProof>,
-    payload: fn(&str, u64) -> Vec<u8>,
+    payload: fn(Binding, &str, u64) -> Vec<u8>,
 ) -> Result<Ownership, MailErr> {
     let Some((key, last)) = bound else {
         return Ok(Ownership::Keyless);
@@ -49,8 +50,9 @@ pub(super) fn ownership(
     let Some(proof) = proof else {
         return Ok(Ownership::Unproven);
     };
-    key.verify(&payload(name.as_str(), proof.counter), &proof.signature)
-        .map_err(|_| MailErr::InvalidSignature)?;
+    bus.verify_request(name.as_str(), &key, &proof.signature, |b| {
+        payload(b, name.as_str(), proof.counter)
+    })?;
     if proof.counter <= last {
         return Err(MailErr::StaleCounter {
             room: String::new(),

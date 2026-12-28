@@ -117,9 +117,10 @@ pub async fn upgrade(
         Ok(session) => session,
         Err(e) => return e.into_response(),
     };
+    let origin = crate::home::Origin::current();
     ws.max_message_size(MAX_CLIENT_FRAME_BYTES)
         .max_frame_size(MAX_CLIENT_FRAME_BYTES)
-        .on_upgrade(move |socket| run(bus, session, socket))
+        .on_upgrade(move |socket| origin.scope(run(bus, session, socket)))
         .into_response()
 }
 

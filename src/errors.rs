@@ -211,6 +211,10 @@ pub enum MailboxError {
     /// A signed operation whose signature does not verify under the key the
     /// signer is bound to, or a field of it that does not parse.
     InvalidSignature,
+    /// A signed operation made in the first (v1) form, which this daemon does
+    /// not accept over its remote listener (`MENTISCHAT_ACCEPT_V1_REMOTE` is
+    /// off): the client must upgrade and sign v2.
+    SignatureOutdated,
     /// A public key that is not 64 hex digits of a valid Ed25519 point.
     InvalidKey,
     /// The agent has no public key registered, so it cannot act in or be
@@ -321,6 +325,7 @@ impl MailboxError {
             Self::SignatureRequired { .. } | Self::UnsignedSend { .. } => "signature_required",
             Self::ProofRequired { .. } => "proof_required",
             Self::InvalidSignature => "invalid_signature",
+            Self::SignatureOutdated => "signature_outdated",
             Self::InvalidKey => "invalid_key",
             Self::KeyRequired { .. } => "key_required",
             Self::KeyConflict { .. } => "key_conflict",
@@ -354,7 +359,8 @@ impl MailboxError {
             Self::SignatureRequired { .. }
             | Self::UnsignedSend { .. }
             | Self::ProofRequired { .. }
-            | Self::InvalidSignature => StatusCode::UNAUTHORIZED,
+            | Self::InvalidSignature
+            | Self::SignatureOutdated => StatusCode::UNAUTHORIZED,
             Self::Unregistered { .. }
             | Self::RoomNotFound { .. }
             | Self::NoKeyPackage { .. }
@@ -398,6 +404,7 @@ impl MailboxError {
             | Self::InvalidDescription
             | Self::InvalidCursor
             | Self::InvalidSignature
+            | Self::SignatureOutdated
             | Self::InvalidKey
             | Self::InvalidLimit => json!({ "error": self.code() }),
             Self::NameTaken {

@@ -34,8 +34,8 @@ use super::identity::write_private;
 use super::{ClientError, Daemon, Identity};
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::signed::{
-    deregister_payload, hex_decode_vec, hex_encode, key_packages_payload, reclaim_payload,
-    register_key_payload, PublicKey, Signature, SignedOp,
+    deregister_payload_for, hex_decode_vec, hex_encode, key_packages_payload_for,
+    reclaim_payload_for, register_key_payload_for, Binding, HomeId, PublicKey, Signature, SignedOp,
 };
 
 /// The one ciphersuite: X25519 HPKE, AES-128-GCM, SHA-256, Ed25519.
@@ -179,6 +179,8 @@ pub struct Client {
     credential: CredentialWithKey,
     rooms: BTreeMap<String, RoomLog>,
     last_counter: u64,
+    /// How this client signs for its daemon, learned on first use.
+    binding: tokio::sync::OnceCell<Binding>,
 }
 
 impl std::fmt::Debug for Client {
@@ -260,7 +262,42 @@ impl Client {
             retries: saved.retries,
             rooms: saved.rooms,
             last_counter: micros_now(),
+            binding: tokio::sync::OnceCell::new(),
         })
+    }
+
+    /// How this client signs for its daemon: v2, bound to the daemon's home
+    /// id, when `GET /health` advertises `signed_v2` and a `home`; v1
+    /// otherwise. The first contact pins the home id in the client folder's
+    /// `known_homes` (see [`HomePins`](super::HomePins)); later contacts must
+    /// present the same one. Learned once per client.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::HomeChanged`] when the daemon presents another home id
+    /// than the pinned one; otherwise as [`Daemon::call`].
+    pub async fn binding(&self) -> Result<Binding, ClientError> {
+        self.binding
+            .get_or_try_init(|| async {
+                // A daemon that answers `/health` with an error advertises nothing.
+                let health = match self.daemon.call("GET", "/health", None).await {
+                    Ok(health) => health,
+                    Err(ClientError::Daemon { .. }) => Value::Null,
+                    Err(e) => return Err(e),
+                };
+                let v2 = health["features"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|v| v == crate::FEATURE_SIGNED_V2));
+                let advertised = health["home"]
+                    .as_str()
+                    .filter(|_| v2)
+                    .and_then(|h| h.parse::<HomeId>().ok());
+                let dir = self.identity.dir();
+                let pins = super::HomePins::new(dir.parent().unwrap_or(dir));
+                pins.check(&self.daemon.base_url(), advertised)
+            })
+            .await
+            .copied()
     }
 
     /// The agent name.
@@ -393,7 +430,7 @@ impl Client {
             .flatten()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        self.call_proven(reclaim_payload, |counter, signature| {
+        self.call_proven(reclaim_payload_for, |counter, signature| {
             let body: serde_json::Map<String, Value> = fields
                 .iter()
                 .cloned()
@@ -419,7 +456,7 @@ impl Client {
     /// the name is bound to another key.
     pub async fn deregister(&mut self) -> Result<Value, ClientError> {
         let agent = query_escape(self.agent());
-        self.call_proven(deregister_payload, |counter, signature| {
+        self.call_proven(deregister_payload_for, |counter, signature| {
             let path = format!(
                 "/agents/{agent}?counter={counter}&signature={}",
                 signature.to_hex()
@@ -434,15 +471,16 @@ impl Client {
     /// once with a higher counter if the daemon says the counter fell behind.
     async fn call_proven(
         &mut self,
-        payload: fn(&str, u64) -> Vec<u8>,
+        payload: fn(Binding, &str, u64) -> Vec<u8>,
         request: impl Fn(u64, &Signature) -> (&'static str, String, Option<Value>),
     ) -> Result<Value, ClientError> {
+        let binding = self.binding().await?;
         for attempt in 0..2 {
             let counter = self.next_counter();
             let signature = self
                 .identity
                 .keypair()
-                .sign(&payload(self.agent(), counter));
+                .sign(&payload(binding, self.agent(), counter));
             let (method, path, body) = request(counter, &signature);
             match self.daemon.call(method, &path, body.as_ref()).await {
                 Err(ClientError::Daemon { code, body, .. })
@@ -481,10 +519,11 @@ impl Client {
     /// when the outcome is unknown.
     pub async fn bind_key(&mut self) -> Result<(), ClientError> {
         let key = self.identity.public();
-        let sig = self
-            .identity
-            .keypair()
-            .sign(&register_key_payload(self.agent(), &key));
+        let binding = self.binding().await?;
+        let sig =
+            self.identity
+                .keypair()
+                .sign(&register_key_payload_for(binding, self.agent(), &key));
         let body = json!({ "public_key": key.to_hex(), "signature": sig.to_hex() });
         let path = format!("/agents/{}/key", self.agent());
         self.daemon.call("PUT", &path, Some(&body)).await?;
@@ -533,7 +572,9 @@ impl Client {
             .tls_serialize_detached()
             .map_err(mls("serialize key package"))?;
         let counter = self.next_counter();
-        let sig = self.identity.keypair().sign(&key_packages_payload(
+        let binding = self.binding().await?;
+        let sig = self.identity.keypair().sign(&key_packages_payload_for(
+            binding,
             self.agent(),
             counter,
             &packages,
@@ -563,8 +604,9 @@ impl Client {
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
+            let binding = self.binding().await?;
             let counter = self.next_counter();
-            let payload = op.payload(room, self.agent(), counter);
+            let payload = op.payload_for(binding, room, self.agent(), counter);
             let sig = self.identity.keypair().sign(&payload);
             let mut body = json!({
                 "op": op.kind().as_str(), "agent": self.agent(), "room": room,
@@ -1123,28 +1165,42 @@ impl Client {
     }
 
     /// Sign a direct message payload for delivery over `/ws`.
-    pub(crate) fn sign_direct_frame(&mut self, to: &str, body: &str) -> (u64, String) {
+    pub(crate) async fn sign_direct_frame(
+        &mut self,
+        to: &str,
+        body: &str,
+    ) -> Result<(u64, String), ClientError> {
+        let binding = self.binding().await?;
         let counter = self.next_counter();
-        let sig = self.identity.keypair().sign(&crate::signed::direct_payload(
-            self.agent(),
-            to,
-            counter,
-            body,
-        ));
-        (counter, sig.to_hex())
+        let sig = self
+            .identity
+            .keypair()
+            .sign(&crate::signed::direct_payload_for(
+                binding,
+                self.agent(),
+                to,
+                counter,
+                body,
+            ));
+        Ok((counter, sig.to_hex()))
     }
 
     /// Sign a plain signed-room send payload for delivery over `/ws`.
-    pub(crate) fn sign_room_send_frame(&mut self, room: &str, text: &str) -> (u64, String) {
+    pub(crate) async fn sign_room_send_frame(
+        &mut self,
+        room: &str,
+        text: &str,
+    ) -> Result<(u64, String), ClientError> {
+        let binding = self.binding().await?;
         let counter = self.next_counter();
         let op = SignedOp::Send {
             body: text.to_string(),
         };
-        let sig = self
-            .identity
-            .keypair()
-            .sign(&op.payload(room, self.agent(), counter));
-        (counter, sig.to_hex())
+        let sig =
+            self.identity
+                .keypair()
+                .sign(&op.payload_for(binding, room, self.agent(), counter));
+        Ok((counter, sig.to_hex()))
     }
 
     /// Post a direct message already signed at `counter` over REST: the
@@ -1199,13 +1255,18 @@ impl Client {
         key: &str,
     ) -> Result<Value, ClientError> {
         for attempt in 0..2 {
+            let binding = self.binding().await?;
             let counter = self.next_counter();
-            let sig = self.identity.keypair().sign(&crate::signed::direct_payload(
-                self.agent(),
-                to,
-                counter,
-                body,
-            ));
+            let sig = self
+                .identity
+                .keypair()
+                .sign(&crate::signed::direct_payload_for(
+                    binding,
+                    self.agent(),
+                    to,
+                    counter,
+                    body,
+                ));
             let request = json!({
                 "from": self.agent(), "to": to, "body": body, "idempotency_key":key,
                 "counter": counter, "signature": sig.to_hex(),

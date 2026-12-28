@@ -350,6 +350,14 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let accept_v1_remote =
+        match mentischat::config::accept_v1_remote_flag(|var| std::env::var(var).ok()) {
+            Ok(accept) => accept,
+            Err(e) => {
+                eprintln!("mentischat: {e}");
+                return ExitCode::from(2);
+            }
+        };
     // Incompatible settings are refused here, before the store is opened.
     if remote.is_some() && unsigned {
         eprintln!(
@@ -415,6 +423,16 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // The daemon's own identity, before the bus reads what it stored: stored
+    // signatures that name an earlier home verify through `homes.log`.
+    let home = match mentischat::home::Home::open(&data_dir) {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("mentischat: the home key file cannot be used: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
     // With port 0 the OS picked the port, so report the one actually bound.
     let bound_addr = listener.local_addr().unwrap_or(bind_addr);
 
@@ -426,7 +444,10 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
     } else {
         Ok(Bus::with_empty_state(&data_dir, retention))
     };
-    let bus = match opened {
+    let bus = match opened.map(|bus| {
+        bus.with_home(home.id())
+            .with_accept_v1_remote(accept_v1_remote)
+    }) {
         Ok(bus) if unsigned => {
             tracing::warn!(
                 "MENTISCHAT_UNSIGNED=1: plain sends and rooms are accepted, so any local process can write as any name"

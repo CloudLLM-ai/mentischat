@@ -406,6 +406,7 @@ fn accepted_and_refused(key: &str) -> (&'static str, Option<&'static str>) {
         "MENTISCHAT_REMOTE_ADDR"
         | "MENTISCHAT_REMOTE_PLAINTEXT"
         | "MENTISCHAT_REMOTE_DASHBOARD" => ("", None),
+        "MENTISCHAT_ACCEPT_V1_REMOTE" => ("0", Some("maybe")),
         "MENTISCHAT_JOURNAL" => ("1", Some("yes")),
         "MENTISCHAT_JOURNAL_BATCH" => ("64", Some("0")),
         "MENTISCHAT_JOURNAL_FLUSH_MS" => ("20", Some("fast")),

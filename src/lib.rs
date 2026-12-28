@@ -40,6 +40,12 @@ pub const FEATURE_IDEMPOTENCY: &str = "idempotency";
 /// the list has no `features` at all, and the client treats that as "none".
 pub const FEATURES: &[&str] = &[FEATURE_IDEMPOTENCY];
 
+/// The name of the `signed_v2` feature: the daemon has a home id and accepts
+/// v2 signed payloads, which bind every signature to it (see [`home`]). It is
+/// listed in `GET /health` `features` only when the daemon has a home, so it
+/// is not part of [`FEATURES`].
+pub const FEATURE_SIGNED_V2: &str = "signed_v2";
+
 pub mod avatar;
 pub mod broadcast;
 pub mod bus;
@@ -50,6 +56,7 @@ pub mod dashboard;
 pub mod directory;
 pub mod errors;
 pub mod gateway_link;
+pub mod home;
 pub mod instructions;
 pub mod invite;
 pub mod local;

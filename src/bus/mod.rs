@@ -41,7 +41,7 @@ use tokio::time::Instant;
 
 use crate::errors::TakenReason;
 use crate::names::{AgentName, RoomName};
-use crate::signed::{deregister_payload, reclaim_payload};
+use crate::signed::{deregister_payload_for, reclaim_payload_for};
 
 mod clock;
 mod convos;
@@ -49,6 +49,7 @@ mod db;
 mod delivery;
 mod gate;
 mod health;
+mod home;
 mod journal;
 mod keyring;
 mod lease;
@@ -111,7 +112,9 @@ pub use signed::{
     MAX_WELCOME_BYTES, PUBLIC_JOINS_PER_KEY, PUBLIC_JOINS_PER_MINUTE, PUBLIC_SENDS_PER_MINUTE,
     RATE_WINDOW_MS, TAKES_PER_MINUTE, TAKES_PER_REQUESTER,
 };
-pub use signed_persist::{verify_signed_record, verify_signed_record_with, RecordSummary};
+pub use signed_persist::{
+    verify_signed_record, verify_signed_record_in, verify_signed_record_with, RecordSummary,
+};
 pub use snapshot::{remove_snapshot, SnapshotError};
 pub use stream::{AckReport, Push, PushFrame, StreamSession};
 pub use traffic::{
@@ -246,6 +249,8 @@ pub struct Bus {
     /// What a staged start (see [`with_staged_store`](Self::with_staged_store))
     /// still has to consume once the daemon is ready.
     startup: parking_lot::Mutex<Startup>,
+    /// This daemon's identity and its v1 policy, see [`home`].
+    home: home::HomePolicy,
 }
 
 /// The consuming steps of a staged start that [`Bus::commit_startup`] has not
@@ -331,6 +336,7 @@ impl Bus {
             joined: std::sync::OnceLock::new(),
             welcome: crate::welcome::WelcomeStats::default(),
             startup: parking_lot::Mutex::new(Startup::Done),
+            home: home::HomePolicy::default(),
         }
     }
 
@@ -607,7 +613,7 @@ impl Bus {
                 parsed.operator_keys.push(hex);
             }
         }
-        self.adopt_restored(snapshot::rebuild(parsed));
+        self.adopt_restored(snapshot::rebuild(parsed, &self.known_homes()));
         Ok(())
     }
 
@@ -675,7 +681,9 @@ impl Bus {
             // not verify must not exist only in the file about to go.
             self.quarantine_failed_rooms(&store, now)?;
             store.sync_live_entities(&self.state, now)?;
-        } else if let Some(restored) = store.restore_state(consume_snapshot, now)? {
+        } else if let Some(restored) =
+            store.restore_state(consume_snapshot, now, &self.known_homes())?
+        {
             self.adopt_restored(restored);
             // Rooms that failed verification are set aside whole before
             // anything can save over them.
@@ -992,7 +1000,7 @@ impl Bus {
     ///
     /// The registry cannot be created, read or compacted.
     pub fn with_key_registry(mut self, path: &Path) -> std::io::Result<(Self, KeyRegistryLoad)> {
-        let (ring, load) = keyring::KeyRing::open(path)?;
+        let (ring, load) = keyring::KeyRing::open(path, self.known_homes())?;
         self.state.keyring = Some(ring);
         Ok((self, load))
     }
@@ -1009,7 +1017,7 @@ impl Bus {
         mut self,
         path: &Path,
     ) -> std::io::Result<(Self, KeyRegistryLoad)> {
-        let (ring, load) = keyring::KeyRing::open_staged(path)?;
+        let (ring, load) = keyring::KeyRing::open_staged(path, self.known_homes())?;
         self.state.keyring = Some(ring);
         Ok((self, load))
     }
@@ -1274,7 +1282,7 @@ impl Bus {
                     let st = agent.inner.lock();
                     st.key.map(|k| (k, st.key_counter))
                 };
-                let owned = ownership(name, bound, opts.proof, reclaim_payload)?;
+                let owned = ownership(self, name, bound, opts.proof, reclaim_payload_for)?;
                 if let Ownership::Proven(counter) = owned {
                     let outcome = refresh_agent(&agent, counter, now, meta)?;
                     if let Some(ring) = &state.keyring {
@@ -1302,10 +1310,11 @@ impl Bus {
             (_, Some(bound)) => {
                 let owned = if opts.reclaim {
                     ownership(
+                        self,
                         name,
                         Some((bound.key, bound.counter)),
                         opts.proof,
-                        reclaim_payload,
+                        reclaim_payload_for,
                     )?
                 } else {
                     Ownership::Unproven
@@ -1324,7 +1333,7 @@ impl Bus {
             (Some(h), None) => {
                 let owned = if opts.reclaim {
                     let bound = h.key.map(|k| (k.key, k.counter));
-                    ownership(name, bound, opts.proof, reclaim_payload)?
+                    ownership(self, name, bound, opts.proof, reclaim_payload_for)?
                 } else {
                     Ownership::Unproven
                 };
@@ -1434,7 +1443,7 @@ impl Bus {
     /// [`Retention::name_hold`].
     ///
     /// A name whose registration bound a key leaves only with `proof`, a
-    /// signature by that key over [`deregister_payload`] at a counter above
+    /// signature by that key over [`deregister_payload`](crate::signed::deregister_payload) at a counter above
     /// every one the key has used; the hold then keeps that counter. A
     /// keyless name needs no proof and ignores one.
     ///
@@ -1469,7 +1478,7 @@ impl Bus {
                 let st = agent.inner.lock();
                 (st.key, st.key.map(|k| (k, st.key_counter)))
             };
-            let (fate, guard) = match ownership(name, bound, proof, deregister_payload)? {
+            let (fate, guard) = match ownership(self, name, bound, proof, deregister_payload_for)? {
                 Ownership::Keyless => (
                     NameFate::Hold,
                     RemoveGuard {
@@ -1731,11 +1740,9 @@ impl Bus {
             .ok_or_else(|| MailErr::KeyRequired {
                 agent: sender.name.to_string(),
             })?;
-        key.verify(
-            &crate::signed::direct_payload(from.as_str(), to.as_str(), counter, &body),
-            signature,
-        )
-        .map_err(|_| MailErr::InvalidSignature)?;
+        self.verify_request(from.as_str(), &key, signature, |b| {
+            crate::signed::direct_payload_for(b, from.as_str(), to.as_str(), counter, &body)
+        })?;
         {
             let mut st = sender.inner.lock();
             if counter <= st.direct_counter {

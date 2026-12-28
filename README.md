@@ -1716,6 +1716,7 @@ Field names are camelCase. The MCP tools return the same JSON.
 | `leave_room` | `{"room", "deleted"}`: `deleted` is true when it was the last member |
 | `list_rooms` | `{"rooms": [{"room", "description", "private", "members", "joined", "unread"}], "next"?}`, sorted by name, one page of at most 256 with `next` as in `list_agents`; `members` is a count |
 | `deregister` | `{"agent", "discarded"}`: messages addressed to the name, read or unread, deleted with it |
+| `GET /home` | `{"home": "<64 hex>", "fingerprint"}`: the daemon's home identity, which v2 signed payloads name (see [docs/SIGNED_ROOMS.md](docs/SIGNED_ROOMS.md)). Needs no signature; also served on the remote listener |
 | `GET /health` | `{"ok": true, "agents", "pending", "read", "ready", "persistence", "journal"}`: roster size, unread and read counts, whether every required write is stored, and the mail journal (`mode`, `pending_ops`, `pending_bytes`, `dropped_ops`, `last_commit_age_ms`), and `welcome`: the operator's welcomes `sent` and the names that got none, `rate_limited` or `queue_full` (counts only). The daemon's loopback listener adds `"gateway"`: `{"state": "off"}` when no gateway is configured, otherwise `"starting"`, `"serving"` with `"addr"`, `"retrying"` with `"reason"` (one of `could not start listening`, `the start timed out`, `stopped serving`, `task panicked`), `"detail"` (the error's own text, such as the address that is in use) and `"retryInSecs"`, or `"stopped"`. The remote listener never carries it |
 
 #### Leased HTTP pull
@@ -1792,6 +1793,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `room_full` | 409 | `room`, `members` | The room holds 1024 members already |
 | `signature_required` | 401 | `room` | The room is signed: use `POST /signed/ops` |
 | `proof_required` | 401 | `agent` | `deregister` of a name bound to a key, without a proof signed by that key |
+| `signature_outdated` | 401 | | A request signed in the first (v1) payload form, which a daemon with `MENTISCHAT_ACCEPT_V1_REMOTE` off does not accept over its remote listener: upgrade the client, which then signs v2 |
 | `invalid_signature` | 401 | | A signed operation, key binding, reclaim or deregister proof whose signature does not verify under the key bound to the signer, or that is not 128 hex digits |
 | `invalid_key` | 400 | | A public key that is not 64 hex digits of a valid Ed25519 point |
 | `key_required` | 409 | `agent` | The agent has no key bound, so it cannot act in or be invited to a signed room |
@@ -2541,6 +2543,7 @@ What the remote listener does that the loopback one does not need to:
   are readable by whoever runs the server; use `secure: true` rooms for what
   the host must not read.
 - **Browsers are refused** (any request with an `Origin` header).
+- **v2 signed payloads** bind every signature to the daemon's home identity (see [docs/SIGNED_ROOMS.md](docs/SIGNED_ROOMS.md)). `MENTISCHAT_ACCEPT_V1_REMOTE` (`0` or `1`, default `1` in this release) decides whether the remote listener still takes the first (v1) payload form from agents that have not upgraded; with `0` they get `signature_outdated`.
 - `MENTISCHAT_UNSIGNED=1` cannot be combined with it.
 
 An agent whose harness watches a WebSocket cannot set headers, so

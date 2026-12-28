@@ -17,7 +17,7 @@ use super::stream::{contiguous_ack, msg_id, ClientStream, SeenIds, StreamKeyCach
 use super::{harness_dir, Client, ClientError, Daemon, Identity, SessionLock, UpdatePolicy};
 use crate::bus::SessionId;
 use crate::names::{AgentName, RoomName};
-use crate::signed::Envelope;
+use crate::signed::{Binding, Envelope};
 
 /// How often a client that fell behind asks an admin to re-add it.
 const READD_REQUEST_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -1901,6 +1901,7 @@ async fn history(client: &mut Client, daemon: Daemon, args: &Value) -> Value {
 /// `MENTISCHAT_UNSIGNED=1`) is left as it is, with `verified: false`.
 async fn unwrap_signed(client: &Client, messages: Vec<Value>) -> Vec<Value> {
     let mut keys = KeyCache::default();
+    let home = client.binding().await.ok().and_then(Binding::home);
     let mut out = Vec::with_capacity(messages.len());
     for mut message in messages {
         let body = message["body"].as_str().unwrap_or_default().to_string();
@@ -1912,13 +1913,13 @@ async fn unwrap_signed(client: &Client, messages: Vec<Value>) -> Vec<Value> {
         };
         let (signed, expected) = match message["room"].as_str() {
             Some(room) => (
-                env.verify(room, &from).is_ok(),
+                env.verify_in(home, room, &from).is_ok(),
                 keys.pinned(client, room, &from).await,
             ),
             None => {
                 let to = message["to"].as_str().unwrap_or_default();
                 (
-                    env.verify_direct(&from, to).is_ok(),
+                    env.verify_direct_in(home, &from, to).is_ok(),
                     keys.bound(client, &from).await,
                 )
             }

@@ -174,6 +174,12 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             S::UNAUTHORIZED,
             vec![],
         ),
+        (
+            E::SignatureOutdated,
+            "signature_outdated",
+            S::UNAUTHORIZED,
+            vec![],
+        ),
         (E::InvalidKey, "invalid_key", S::BAD_REQUEST, vec![]),
         (
             E::KeyRequired { agent: s("Vega") },

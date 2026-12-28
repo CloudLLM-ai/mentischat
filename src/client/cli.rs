@@ -1015,7 +1015,9 @@ async fn rotate(keys: &Keys<'_>, endpoint: &Endpoint) -> Result<(), ClientError>
     keys.existing()?;
     let (mut identity, _lock) = Identity::open_locked(dir, agent)?;
     let daemon = connect(endpoint, &identity)?;
-    let groups = Client::open(Identity::open(dir, agent)?, daemon.clone())?.live_secure_rooms();
+    let probe = Client::open(Identity::open(dir, agent)?, daemon.clone())?;
+    let groups = probe.live_secure_rooms();
+    let binding = probe.binding().await?;
     if let Some(room) = groups.first() {
         return Err(ClientError::Usage(format!(
             "{agent} is in the end-to-end encrypted room {room}, whose group knows this key; \
@@ -1041,11 +1043,15 @@ async fn rotate(keys: &Keys<'_>, endpoint: &Endpoint) -> Result<(), ClientError>
         "counter": counter,
         "signature": identity
             .keypair()
-            .sign(&crate::signed::rotate_key_payload(agent, counter, &new))
+            .sign(&crate::signed::rotate_key_payload_for(
+                binding, agent, counter, &new,
+            ))
             .to_hex(),
         "proof": next
             .keypair()
-            .sign(&crate::signed::register_key_payload(agent, &new))
+            .sign(&crate::signed::register_key_payload_for(
+                binding, agent, &new,
+            ))
             .to_hex(),
     });
     match daemon

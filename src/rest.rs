@@ -63,6 +63,7 @@ pub fn router(bus: Ctx) -> Router {
         .route("/notify", get(crate::notify::upgrade))
         .route("/skill", get(skill))
         .route("/health", get(health))
+        .route("/home", get(home))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(bus)
@@ -431,7 +432,9 @@ async fn signed_room(
 }
 
 /// `GET /health` — `{ ok, agents, pending, read, ready, persistence, journal, version, features }`;
-/// `features` lists what this daemon honours beyond 0.5 (see [`crate::FEATURES`]);
+/// `features` lists what this daemon honours beyond 0.5 (see [`crate::FEATURES`],
+/// and `signed_v2` when it has a home id), and `home` is that id (see
+/// [`crate::home`]);
 /// counts and a failure class only. `journal` is the mail journal's
 /// [`JournalHealth`](crate::bus::JournalHealth): `mode` (`off`, `unsynced`,
 /// `normal`, `full`), `pending_ops`, `pending_bytes`, `dropped_ops` and
@@ -445,6 +448,10 @@ async fn signed_room(
 async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLink>>>) -> Reply {
     let stats = bus.stats().await?;
     let persistence = bus.persistence_health();
+    let mut features = crate::FEATURES.to_vec();
+    if bus.signed_v2() {
+        features.push(crate::FEATURE_SIGNED_V2);
+    }
     let mut body = json!({
         "ok": true,
         "agents": stats.agents,
@@ -455,12 +462,27 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "journal": bus.journal_health(),
         "welcome": bus.welcome_stats().snapshot(),
         "version": env!("CARGO_PKG_VERSION"),
-        "features": crate::FEATURES,
+        "features": features,
     });
+    if let Some(home) = bus.home() {
+        body["home"] = json!(home.to_hex());
+    }
     if let Some(Extension(link)) = gateway {
         body["gateway"] = link.state().to_json(std::time::SystemTime::now());
     }
     Ok(Json(body))
+}
+
+/// `GET /home`: this daemon's identity, `{"home": "<64 hex>", "fingerprint":
+/// "<eight groups of four hex digits>"}`, for a client to pin on first
+/// contact (see [`crate::home`]). Needs no signature. A bus without a home id
+/// answers `not_found`.
+async fn home(State(bus): State<Ctx>) -> Reply {
+    let home = bus.home().ok_or(MailboxError::NotFound)?;
+    Ok(Json(json!({
+        "home": home.to_hex(),
+        "fingerprint": home.fingerprint(),
+    })))
 }
 
 /// Unknown REST path.

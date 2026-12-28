@@ -277,8 +277,11 @@ pub async fn upgrade(
         offered: offered.filter(|_| hello.as_ref().is_some_and(|h| h.get("ring").is_some())),
         on: std::sync::atomic::AtomicBool::new(false),
     };
+    // The socket task is spawned by the upgrade, outside this request's
+    // scope: carry the origin into it.
+    let origin = crate::home::Origin::current();
     ws.max_message_size(MAX_BATCH_BODY_BYTES)
-        .on_upgrade(move |socket| run(bus, agent, session, hello, ring, socket))
+        .on_upgrade(move |socket| origin.scope(run(bus, agent, session, hello, ring, socket)))
         .into_response()
 }
 

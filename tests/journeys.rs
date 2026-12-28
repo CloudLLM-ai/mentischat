@@ -77,7 +77,7 @@ use common::process::{command, Running, BIN};
 use futures_util::{SinkExt, StreamExt};
 use mentischat::client::gateway::{self, GatewayConfig};
 use mentischat::client::{Client, Daemon, Identity, UpdatePolicy};
-use mentischat::signed::{direct_payload, Envelope, Keypair, PublicKey};
+use mentischat::signed::{direct_payload, Binding, Envelope, HomeId, Keypair, PublicKey};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -544,6 +544,8 @@ struct Agent {
     session: Session,
     /// The sender's key, which a received message must be signed by.
     sender_key: PublicKey,
+    /// The daemon's home id, which its v2 signatures name.
+    home: Option<HomeId>,
 }
 
 impl Agent {
@@ -557,6 +559,7 @@ impl Agent {
             transport,
             session: Session::Closed,
             sender_key: sender.public_key(),
+            home: sender.binding().await.ok().and_then(Binding::home),
         }
     }
 
@@ -709,8 +712,8 @@ impl Agent {
         let from = message["from"].as_str().expect("from");
         let envelope = Envelope::parse(text).expect("a signed envelope");
         let signed = match message["room"].as_str() {
-            Some(room) => envelope.verify(room, from),
-            None => envelope.verify_direct(from, RECEIVER),
+            Some(room) => envelope.verify_in(self.home, room, from),
+            None => envelope.verify_direct_in(self.home, from, RECEIVER),
         };
         let mut shown = message.clone();
         shown["body"] = json!(envelope.body);

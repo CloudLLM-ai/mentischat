@@ -203,6 +203,51 @@ fn test_the_daemon_requires_signatures_unless_told_otherwise() {
     assert_eq!(status.code(), Some(2));
 }
 
+/// The daemon makes a private `home.key` on first start and serves its id
+/// unauthenticated (`GET /home`, and `home` and `signed_v2` in `/health`); the
+/// id is the same after a restart. If the key file is lost the daemon makes a
+/// new one, and what it stored under the old id (key bindings) still loads.
+#[test]
+fn test_the_daemon_has_a_home_id_that_survives_restarts_and_a_lost_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let home_of = |addr: SocketAddr| -> String {
+        let (status, body) = http(addr, "GET", "/home", None);
+        assert_eq!(status, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let (_, health) = http(addr, "GET", "/health", None);
+        let h: serde_json::Value = serde_json::from_str(&health).expect("json");
+        assert_eq!(h["home"], v["home"], "{health}");
+        assert!(h["features"].to_string().contains("signed_v2"), "{health}");
+        v["home"].as_str().expect("home").to_string()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = Running::start(command(dir.path()));
+    let id = home_of(first.addr);
+    assert_eq!(id.len(), 64);
+    enroll(first.addr, "Vega", &keys(1));
+    assert_eq!(first.terminate().code(), Some(0));
+    let key_file = dir.path().join(mentischat::home::HOME_KEY_FILE);
+    let mode = std::fs::metadata(&key_file)
+        .expect("home.key")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let second = Running::start(command(dir.path()));
+    assert_eq!(home_of(second.addr), id, "same key, same id");
+    assert_eq!(second.terminate().code(), Some(0));
+
+    std::fs::remove_file(&key_file).expect("lose the key");
+    let third = Running::start(command(dir.path()));
+    assert_ne!(home_of(third.addr), id, "a new key is a new id");
+    let (status, body) = http(third.addr, "GET", "/agents/Vega/key", None);
+    assert_eq!(
+        status, 200,
+        "the binding made under the old id still loads: {body}"
+    );
+    assert!(body.contains(&keys(1).public().to_hex()), "{body}");
+}
+
 /// Binding the port is the single-instance lock: a second daemon on the same
 /// port exits non-zero naming the address, and the first keeps serving and
 /// keeps its data.

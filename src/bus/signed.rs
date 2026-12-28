@@ -27,7 +27,7 @@ use super::{
 };
 use crate::invite::{InviteError, SignedInvite};
 use crate::names::{AgentName, RoomName};
-use crate::signed::{register_key_payload, Envelope, PublicKey, Signature, SignedOp};
+use crate::signed::{register_key_payload_for, Envelope, PublicKey, Signature, SignedOp};
 
 /// Most distinct keys a signed room remembers a counter for: the live members
 /// and invitations plus the departed, so a rejoin cannot replay old counters.
@@ -1106,7 +1106,7 @@ pub enum SignedOutcome {
 
 impl Bus {
     /// Bind `key` to `agent` (trust on first use). `signature` signs
-    /// [`register_key_payload`], proving the caller holds the key.
+    /// [`register_key_payload`](crate::signed::register_key_payload), proving the caller holds the key.
     ///
     /// With a key registry attached ([`Bus::with_key_registry`]) the binding
     /// is recorded there before it applies, and a name the registry already
@@ -1125,8 +1125,9 @@ impl Bus {
         signature: &Signature,
     ) -> Result<KeyBinding, MailErr> {
         let (state, found) = self.active(agent)?;
-        key.verify(&register_key_payload(agent.as_str(), &key), signature)
-            .map_err(|_| MailErr::InvalidSignature)?;
+        self.verify_request(agent.as_str(), &key, signature, |b| {
+            register_key_payload_for(b, agent.as_str(), &key)
+        })?;
         let conflict = || MailErr::KeyConflict {
             agent: found.name.to_string(),
         };
@@ -1220,7 +1221,7 @@ impl Bus {
     /// current key's signature over
     /// [`rotate_key_payload`](crate::signed::rotate_key_payload) at `counter`,
     /// strictly above every counter the key has signed for its name; `proof` is
-    /// the new key's signature over [`register_key_payload`], proving
+    /// the new key's signature over [`register_key_payload`](crate::signed::register_key_payload), proving
     /// possession.
     ///
     /// The key registry records the rotation before it applies. Then every
@@ -1272,9 +1273,12 @@ impl Bus {
             signature: *signature,
             proof: *proof,
         };
-        if !rotation.verifies(agent.as_str()) {
-            return Err(MailErr::InvalidSignature);
-        }
+        self.verify_request(agent.as_str(), &old, signature, |b| {
+            crate::signed::rotate_key_payload_for(b, agent.as_str(), counter, &new_key)
+        })?;
+        self.verify_request(agent.as_str(), &new_key, proof, |b| {
+            register_key_payload_for(b, agent.as_str(), &new_key)
+        })?;
         if counter <= last {
             return Err(MailErr::StaleCounter {
                 room: String::new(),
@@ -1381,11 +1385,10 @@ impl Bus {
         let key = agent.inner.lock().key.ok_or_else(|| MailErr::KeyRequired {
             agent: agent.name.to_string(),
         })?;
-        let payload = req
-            .op
-            .payload(req.room.as_str(), req.agent.as_str(), req.counter);
-        key.verify(&payload, &req.signature)
-            .map_err(|_| MailErr::InvalidSignature)?;
+        self.verify_request(req.agent.as_str(), &key, &req.signature, |b| {
+            req.op
+                .payload_for(b, req.room.as_str(), req.agent.as_str(), req.counter)
+        })?;
         let (room, counter) = (&req.room, req.counter);
         // The journal record, built for every operation but a plain message
         // (only Commits among sends are journaled), so ordinary sends copy nothing.
@@ -1760,11 +1763,10 @@ impl Bus {
                 unreachable!("a run holds sends only")
             };
             let prepared = (|| {
-                let payload = req
-                    .op
-                    .payload(req.room.as_str(), req.agent.as_str(), req.counter);
-                key.verify(&payload, &req.signature)
-                    .map_err(|_| MailErr::InvalidSignature)?;
+                self.verify_request(req.agent.as_str(), &key, &req.signature, |b| {
+                    req.op
+                        .payload_for(b, req.room.as_str(), req.agent.as_str(), req.counter)
+                })?;
                 validate_body(body)?;
                 let envelope = Envelope::encode(req.counter, &key, &req.signature, body);
                 let json_len = super::log::json_len(&envelope);
@@ -1881,14 +1883,15 @@ impl Bus {
         let key = found.inner.lock().key.ok_or_else(|| MailErr::KeyRequired {
             agent: found.name.to_string(),
         })?;
-        let payload = crate::signed::key_packages_payload(
-            agent.as_str(),
-            counter,
-            &packages,
-            last_resort.as_deref(),
-        );
-        key.verify(&payload, signature)
-            .map_err(|_| MailErr::InvalidSignature)?;
+        self.verify_request(agent.as_str(), &key, signature, |b| {
+            crate::signed::key_packages_payload_for(
+                b,
+                agent.as_str(),
+                counter,
+                &packages,
+                last_resort.as_deref(),
+            )
+        })?;
         let mut st = found.inner.lock();
         if counter <= st.key_counter {
             return Err(MailErr::StaleCounter {
@@ -3053,7 +3056,7 @@ fn not_a_signed_room(room: &RoomName) -> MailErr {
 mod tests {
     use super::*;
     use crate::bus::Bus;
-    use crate::signed::{rotate_key_payload, Keypair};
+    use crate::signed::{register_key_payload, rotate_key_payload, Keypair};
 
     #[tokio::test]
     async fn retired_room_releases_pending_invite_slots() {

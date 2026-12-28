@@ -31,7 +31,7 @@ use super::{
     MAX_ROSTER, MAX_TOTAL_MESSAGES,
 };
 use crate::names::{AgentName, Provider, RoomName};
-use crate::signed::{hex_decode_vec, hex_encode, register_key_payload, PublicKey, Signature};
+use crate::signed::{hex_decode_vec, hex_encode, register_key_payload_for, PublicKey, Signature};
 
 /// File name of the snapshot inside the data directory.
 const SNAPSHOT_FILE: &str = "snapshot.json";
@@ -280,7 +280,7 @@ pub(super) fn restore(data_dir: &Path) -> Result<Option<State>, SnapshotError> {
     let snapshot = parse(&bytes)?;
     // The file stays until the state it holds has a new home: removing it
     // here would lose everything if the SQLite store then failed to open.
-    Ok(Some(rebuild(snapshot)))
+    Ok(Some(rebuild(snapshot, &crate::home::known_homes(data_dir))))
 }
 
 /// Decode snapshot JSON, refusing another layout version.
@@ -519,8 +519,9 @@ impl Restore {
 /// validity) is applied again, skipping what does not fit and logging one
 /// warning. Mail addressed to an agent that is not on the roster is dropped:
 /// it would have been discarded with the agent.
-pub(super) fn rebuild(snapshot: Snapshot) -> State {
-    let state = State::new();
+pub(super) fn rebuild(snapshot: Snapshot, homes: &[crate::signed::HomeId]) -> State {
+    let mut state = State::new();
+    state.homes = homes.to_vec();
     let mut restore = Restore::default();
     state.sent_by_gone.store(snapshot.messages_sent, Relaxed);
     // Before any room is replayed: a past operator's `adopt` must verify.
@@ -569,7 +570,7 @@ fn restore_holds(state: &State, holds: Vec<HoldRec>) {
     for rec in holds.into_iter().take(MAX_ROSTER as usize) {
         let key = match rec.bound {
             None => None,
-            Some(bound) => match verified_key(&rec.key, &bound) {
+            Some(bound) => match verified_key(&rec.key, &bound, &state.homes) {
                 Some((key, proof)) => Some(HeldKey {
                     key,
                     proof,
@@ -590,12 +591,17 @@ fn restore_holds(state: &State, holds: Vec<HoldRec>) {
 }
 
 /// The key and proof in `rec`, if the proof binds that key to `name`.
-fn verified_key(name: &str, rec: &KeyRec) -> Option<(PublicKey, Signature)> {
+fn verified_key(
+    name: &str,
+    rec: &KeyRec,
+    homes: &[crate::signed::HomeId],
+) -> Option<(PublicKey, Signature)> {
     let key = rec.public_key.parse::<PublicKey>().ok()?;
     let proof = rec.signature.parse::<Signature>().ok()?;
-    key.verify(&register_key_payload(name, &key), &proof)
-        .ok()
-        .map(|()| (key, proof))
+    crate::signed::verify_stored(&key, &proof, homes, |b| {
+        register_key_payload_for(b, name, &key)
+    })
+    .then_some((key, proof))
 }
 
 /// File the direct messages, then queue each recipient's read ones in the
@@ -746,7 +752,14 @@ fn restore_agents(state: &State, agents: Vec<AgentRec>) -> usize {
             rec.registered_ms,
             rec.last_seen_ms,
         );
-        skipped += restore_keys(&agent, key_rec, key_counter, packages, last_resort);
+        skipped += restore_keys(
+            &agent,
+            key_rec,
+            key_counter,
+            packages,
+            last_resort,
+            &state.homes,
+        );
         agent.inner.lock().direct_counter = direct_counter;
         state.add_agent(key, Arc::new(agent));
     }
@@ -762,11 +775,12 @@ fn restore_keys(
     key_counter: u64,
     packages: Vec<String>,
     last_resort: Option<String>,
+    homes: &[crate::signed::HomeId],
 ) -> usize {
     let mut skipped = 0;
     let mut st = agent.inner.lock();
     if let Some(rec) = key {
-        match verified_key(&agent.name, &rec) {
+        match verified_key(&agent.name, &rec, homes) {
             Some((k, proof)) => {
                 st.key = Some(k);
                 st.key_proof = Some(proof);
@@ -905,7 +919,7 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
                 .map(|m| (m.from.as_str(), m.body.as_str()))
                 .collect();
             let operators = state.operator_keys.read().clone();
-            match replay(&key, saved, &retained, &operators) {
+            match replay(&key, saved, &retained, &operators, &state.homes) {
                 Ok(replayed) => Some(replayed),
                 Err(why) => {
                     tracing::error!(room = %rec.name, why, "a signed room failed verification; it is set aside, not restored");
@@ -1280,7 +1294,7 @@ impl Bus {
     /// assert!(Bus::from_snapshot_bytes(b"not json").is_err());
     /// ```
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        let state = rebuild(parse(bytes)?);
+        let state = rebuild(parse(bytes)?, &[]);
         Ok(Self {
             state,
             retention: parking_lot::RwLock::new(Retention::default()),
@@ -1298,6 +1312,7 @@ impl Bus {
             joined: std::sync::OnceLock::new(),
             welcome: crate::welcome::WelcomeStats::default(),
             startup: parking_lot::Mutex::new(super::Startup::Done),
+            home: super::home::HomePolicy::default(),
         })
     }
 

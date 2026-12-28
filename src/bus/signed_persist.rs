@@ -32,8 +32,8 @@ use super::signed::{SignedState, MAX_WATERMARKS};
 use super::{validate_description, MAX_BODY_BYTES, MAX_ROOM_MEMBERS};
 use crate::names::AgentName;
 use crate::signed::{
-    hex_decode, hex_decode_vec, hex_encode, mls_commit_epoch, Envelope, OpKind, PublicKey,
-    Signature, SignedOp,
+    hex_decode, hex_decode_vec, hex_encode, mls_commit_epoch, verify_stored, Envelope, HomeId,
+    OpKind, PublicKey, Signature, SignedOp,
 };
 
 /// The `kind` of [`OpRec::dropped`].
@@ -406,6 +406,7 @@ pub(super) fn replay(
     rec: &SignedRec,
     retained: &[(&str, &str)],
     operators: &[PublicKey],
+    homes: &[HomeId],
 ) -> Result<Replayed, &'static str> {
     if rec.journal.len() > MAX_JOURNAL {
         return Err("journal too long");
@@ -429,7 +430,7 @@ pub(super) fn replay(
             match record.kind.as_str() {
                 DROPPED => replay_dropped(&mut state, record)?,
                 _ => {
-                    let new = replay_rotated(&mut state, record)?;
+                    let new = replay_rotated(&mut state, record, homes)?;
                     seen_keys.insert(new);
                 }
             }
@@ -441,9 +442,11 @@ pub(super) fn replay(
         }
         let (op, key, signature) = record.decode().ok_or("malformed record")?;
         let agent = AgentName::parse(&record.agent).map_err(|_| "bad agent name")?;
-        let payload = op.payload(room, agent.as_str(), record.counter);
-        key.verify(&payload, &signature)
-            .map_err(|_| "signature does not verify")?;
+        if !verify_stored(&key, &signature, homes, |b| {
+            op.payload_for(b, room, agent.as_str(), record.counter)
+        }) {
+            return Err("signature does not verify");
+        }
         if state
             .watermarks
             .get(&key)
@@ -485,7 +488,7 @@ pub(super) fn replay(
     if state.pins.is_empty() {
         return Err("room has no members");
     }
-    verify_retained(room, retained, &seen_keys, &mut state)?;
+    verify_retained(room, retained, &seen_keys, homes, &mut state)?;
     merge_saved_watermarks(&mut state, &rec.watermarks)?;
     state.replaying = false;
     let public = state.public;
@@ -500,7 +503,11 @@ pub(super) fn replay(
 /// key must be pinned for the agent as a member or invitee, or banned with its
 /// name; each of those moves to the new key. Counters are the agent's own
 /// sequence, not the room's, so no watermark moves. Returns the new key.
-fn replay_rotated(state: &mut SignedState, record: &OpRec) -> Result<PublicKey, &'static str> {
+fn replay_rotated(
+    state: &mut SignedState,
+    record: &OpRec,
+    homes: &[HomeId],
+) -> Result<PublicKey, &'static str> {
     let clean = record.description.is_none()
         && record.public.is_none()
         && record.invitee.is_none()
@@ -520,11 +527,11 @@ fn replay_rotated(state: &mut SignedState, record: &OpRec) -> Result<PublicKey, 
     if !clean {
         return Err("malformed rotate record");
     }
-    old.verify(
-        &crate::signed::rotate_key_payload(agent.as_str(), record.counter, &new),
-        &signature,
-    )
-    .map_err(|_| "signature does not verify")?;
+    if !verify_stored(&old, &signature, homes, |b| {
+        crate::signed::rotate_key_payload_for(b, agent.as_str(), record.counter, &new)
+    }) {
+        return Err("signature does not verify");
+    }
     let name = agent.folded();
     let mut moved = false;
     if state.pins.get(&name) == Some(&old) {
@@ -705,6 +712,7 @@ fn verify_retained(
     room: &str,
     retained: &[(&str, &str)],
     known: &HashSet<PublicKey>,
+    homes: &[HomeId],
     state: &mut SignedState,
 ) -> Result<(), &'static str> {
     for (from, body) in retained {
@@ -712,8 +720,11 @@ fn verify_retained(
         if !known.contains(&env.key) {
             return Err("retained message by an unknown key");
         }
-        env.verify(room, from)
-            .map_err(|_| "retained message signature does not verify")?;
+        if !verify_stored(&env.key, &env.signature, homes, |b| {
+            crate::signed::send_payload_for(b, room, from, env.counter, env.body)
+        }) {
+            return Err("retained message signature does not verify");
+        }
         let mark = state.watermarks.entry(env.key).or_insert(env.counter);
         *mark = (*mark).max(env.counter);
     }
@@ -810,6 +821,22 @@ pub fn verify_signed_record_with(
     json: &[u8],
     operators: &[PublicKey],
 ) -> Result<RecordSummary, &'static str> {
+    verify_signed_record_in(room, json, operators, &[])
+}
+
+/// [`verify_signed_record_with`] for records signed in the v2 form too: a
+/// signature may name any of `homes` (the daemon's `homes.log`, see
+/// [`crate::home`]).
+///
+/// # Errors
+///
+/// As [`verify_signed_record`].
+pub fn verify_signed_record_in(
+    room: &str,
+    json: &[u8],
+    operators: &[PublicKey],
+    homes: &[HomeId],
+) -> Result<RecordSummary, &'static str> {
     let input: RecordInput = serde_json::from_slice(json).map_err(|_| "not a signed record")?;
     let rec = SignedRec {
         journal: input.journal,
@@ -820,7 +847,13 @@ pub fn verify_signed_record_with(
         .iter()
         .map(|(f, b)| (f.as_str(), b.as_str()))
         .collect();
-    let replayed = replay(&room.to_ascii_lowercase(), &rec, &retained, operators)?;
+    let replayed = replay(
+        &room.to_ascii_lowercase(),
+        &rec,
+        &retained,
+        operators,
+        homes,
+    )?;
     let state = replayed.state;
     let mut members: Vec<String> = state.pins.keys().cloned().collect();
     members.sort_unstable();

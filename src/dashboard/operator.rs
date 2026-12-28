@@ -24,8 +24,8 @@ use crate::errors::MailboxError;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::names::{AgentName, Provider, RoomName};
 use crate::signed::{
-    deregister_payload, direct_payload, hex_decode, hex_encode, reclaim_payload,
-    register_key_payload, Keypair, PublicKey, SignedOp,
+    deregister_payload_for, direct_payload_for, hex_decode, hex_encode, reclaim_payload_for,
+    register_key_payload_for, Keypair, PublicKey, SignedOp,
 };
 
 /// The operator's name when `MENTISCHAT_OPERATOR` is unset.
@@ -219,9 +219,11 @@ impl Operator {
                 *counter = micros_now().max(*counter + 1);
                 let proof = KeyProof {
                     counter: *counter,
-                    signature: self
-                        .keys
-                        .sign(&deregister_payload(self.name.as_str(), *counter)),
+                    signature: self.keys.sign(&deregister_payload_for(
+                        bus.binding(),
+                        self.name.as_str(),
+                        *counter,
+                    )),
                 };
                 bus.deregister_with(&self.name, Some(proof)).await?;
                 bus.keep_resident(&self.name);
@@ -244,9 +246,11 @@ impl Operator {
                 reclaim: true,
                 proof: Some(KeyProof {
                     counter: *counter,
-                    signature: self
-                        .keys
-                        .sign(&reclaim_payload(self.name.as_str(), *counter)),
+                    signature: self.keys.sign(&reclaim_payload_for(
+                        bus.binding(),
+                        self.name.as_str(),
+                        *counter,
+                    )),
                 }),
                 ..Registration::default()
             };
@@ -255,9 +259,11 @@ impl Operator {
                 return Ok(true);
             }
         }
-        let proof = self
-            .keys
-            .sign(&register_key_payload(self.name.as_str(), &mine));
+        let proof = self.keys.sign(&register_key_payload_for(
+            bus.binding(),
+            self.name.as_str(),
+            &mine,
+        ));
         bus.register_key(&self.name, mine, &proof).await?;
         Ok(true)
     }
@@ -317,9 +323,12 @@ impl Operator {
                 agent: self.name.clone(),
                 room: room.clone(),
                 counter: *counter,
-                signature: self
-                    .keys
-                    .sign(&op.payload(room.as_str(), self.name.as_str(), *counter)),
+                signature: self.keys.sign(&op.payload_for(
+                    bus.binding(),
+                    room.as_str(),
+                    self.name.as_str(),
+                    *counter,
+                )),
                 op: op.clone(),
             };
             match bus.signed_op(request).await {
@@ -347,7 +356,8 @@ impl Operator {
         self.ensure(bus, &mut counter).await?;
         for attempt in 0..2 {
             *counter = micros_now().max(*counter + 1);
-            let signature = self.keys.sign(&direct_payload(
+            let signature = self.keys.sign(&direct_payload_for(
+                bus.binding(),
                 self.name.as_str(),
                 to.as_str(),
                 *counter,

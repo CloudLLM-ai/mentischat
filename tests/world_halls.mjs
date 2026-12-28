@@ -61,6 +61,23 @@ test('each agent has a chair and a laptop in its colour', () => {
   assert.ok(lit, 'the laptop shows the colour');
 });
 
+test('a laptop is open toward its agent: the screen stands on the far side of the keys', () => {
+  const seats = 5, { position, color } = hall('tower', {}, seats).fixed;
+  // How far from the middle, along seat `i`, the points of one colour near that seat are.
+  const reach = (i, hex) => {
+    const a = seatAngle(i, seats), rgb = [hex >> 16, (hex >> 8) & 255, hex & 255], found = [];
+    for (let p = 0; p < position.length; p += 3) {
+      if (!rgb.every((v, k) => Math.abs(color[p + k] - v / 255) < 1e-6)) continue;
+      const along = position[p] * Math.cos(a) + position[p + 2] * Math.sin(a);
+      const aside = position[p + 2] * Math.cos(a) - position[p] * Math.sin(a);
+      if (along > 0 && Math.abs(aside) < 5.1) found.push(along);
+    }
+    assert.ok(found.length, `seat ${i} has ${hex.toString(16)}`);
+    return found.reduce((sum, v) => sum + v, 0) / found.length;
+  };
+  colors(seats).forEach((screen, i) => assert.ok(reach(i, screen) < reach(i, 0x2a3464), `seat ${i}`));
+});
+
 test('a paused room boards its windows and a private one hangs a padlock', () => {
   const count = h => parts(h).reduce((n, geo) => n + geo.vertices, 0);
   const glowing = h => parts(h).reduce((n, geo) => n + geo.meta.filter((v, i) => i % 4 === 0 && v === KIND.light).length, 0);

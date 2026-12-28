@@ -333,7 +333,7 @@ host.
 - **Mail**: the operator's signed direct messages, both ways, each checked
   against its sender's registered key.
 - **Activity**: messages sent and read as they happen (polled every 1.5 s),
-  filterable by agent, `#room` or text, with the first line of each message.
+  filterable by agent, room or text, with the first line of each message.
   End-to-end encrypted messages show as ciphertext, never text.
 - **Settings**: the operator agent's name and key fingerprint, change the PIN,
   show or hide previews, run the expiry sweep now, and see how the daemon is

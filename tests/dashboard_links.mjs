@@ -49,7 +49,7 @@ test('the open message offers its room or the mail', () => {
   const { context } = page();
   const room = context.messageView({ event: { kind: 'sent', from: 'Vega', room: 'lobby', id: 41, signed: true }, message: { id: '41', from: 'Vega', room: 'lobby', text: 'x', signed: true, verified: true } }, 'Operator');
   assert.equal(room.href, '#rooms/lobby/41');
-  assert.match(room.head, /href="#rooms\/lobby\/41"[^>]*>Open in #lobby</);
+  assert.match(room.head, /href="#rooms\/lobby\/41"[^>]*>Open in lobby</);
   const mail = context.messageView({ event: { kind: 'sent', from: 'Vega', to: 'Operator', id: 42, signed: true } }, 'Operator');
   assert.match(mail.head, /href="#mail\/Vega\/42"[^>]*>Open in Mail</);
   const other = context.messageView({ event: { kind: 'sent', from: 'Vega', to: 'Rigel', id: 43 } }, 'Operator');

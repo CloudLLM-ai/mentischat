@@ -65,12 +65,12 @@ test('destructive actions ask first, in the card, naming the agent and what cann
   for (const c of [dereg, del]) {
     assert.ok(c.body.join(' ').includes('It also leaves every room it is in, end-to-end encrypted rooms included (Kick all skips those)'), c.title);
   }
-  assert.equal(confirmCopy('kick', { name: 'Rigel' }, lobby).title, 'Kick Rigel from #Lobby?');
-  assert.equal(confirmCopy('ban', { name: 'Rigel' }, lobby).title, 'Ban Rigel from #Lobby?');
+  assert.equal(confirmCopy('kick', { name: 'Rigel' }, lobby).title, 'Kick Rigel from the room Lobby?');
+  assert.equal(confirmCopy('ban', { name: 'Rigel' }, lobby).title, 'Ban Rigel from the room Lobby?');
   const kick = confirmCopy('kick-all', { name: 'Rigel', rooms: 3, encrypted: ['vault'] });
   assert.equal(kick.title, 'Kick Rigel from every room the operator can act in?');
   assert.ok(kick.body.join(' ').includes('removed from 2 of its 3 rooms'));
-  assert.ok(kick.body.join(' ').includes('#vault is end-to-end encrypted'));
+  assert.ok(kick.body.join(' ').includes('The room vault is end-to-end encrypted'));
   assert.ok(!kick.body.join(' ').includes('each room is told'));
   assert.ok(confirmCopy('kick-all', { name: 'Rigel' }).body.join(' ').includes('encrypted rooms are skipped'));
   assert.equal(confirmCopy('whisper', { name: 'Rigel' }), null, 'not destructive');
@@ -93,15 +93,15 @@ test('each action builds the request of the existing dashboard routes', () => {
 });
 
 test('the toast says what happened, and why not when it failed', () => {
-  assert.equal(resultText('kick', 'Rigel', lobby, {}), 'Rigel was kicked from #Lobby.');
+  assert.equal(resultText('kick', 'Rigel', lobby, {}), 'Rigel was kicked from the room Lobby.');
   assert.equal(resultText('kick-all', 'Rigel', null, { kicked: ['a', 'b'], skipped: [{ room: 'c', reason: 'secure_room' }] }),
-    'Rigel was kicked from 2 rooms; skipped #c (end-to-end encrypted).');
+    'Rigel was kicked from 2 rooms; skipped c (end-to-end encrypted).');
   assert.equal(resultText('kick-all', 'Rigel', null, { kicked: ['a'], skipped: [] }), 'Rigel was kicked from 1 room.');
   assert.equal(resultText('disconnect', 'Rigel', null, { streams: 2 }), 'Rigel was disconnected: 2 streams closed.');
   assert.equal(resultText('deregister', 'Rigel', null, {}), 'Rigel was deregistered.');
   assert.equal(resultText('delete', 'Rigel', null, {}), 'Rigel was deleted; the name is free.');
   assert.equal(resultText('whisper', 'Rigel', null, {}), 'Whispered to Rigel.');
-  assert.equal(resultText('promote', 'Rigel', lobby, {}), 'Rigel is now an admin of #Lobby.');
+  assert.equal(resultText('promote', 'Rigel', lobby, {}), 'Rigel is now an admin of the room Lobby.');
   assert.equal(failureText('ban', 'Rigel', { message: 'not an admin' }), 'Could not ban Rigel: not an admin');
   assert.equal(failureText('kick-all', 'Rigel', { code: 'unknown_agent' }), 'Could not kick Rigel from its rooms: unknown_agent');
 });

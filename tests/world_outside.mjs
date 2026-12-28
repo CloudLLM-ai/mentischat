@@ -21,7 +21,7 @@ const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatar
 
 /** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
  * scene has the island's greenery and cars, as `buildIsland` makes them. */
-function island(world, built = false) {
+function island(world, built = false, hurried = false) {
   const laid = planIsland([...world.rooms.values()]);
   const plots = [...world.rooms.keys()].sort().map(key => {
     const room = world.rooms.get(key);
@@ -47,6 +47,9 @@ function island(world, built = false) {
     armFlag: () => 0, fillFollowList() {}, noticeReply() {}, announce() {}, toast(text) { this.toasts.push(text); }, noticeBroadcast() {}, onBubble() {},
     spriteFor: (agent, x, z, heading, extra = 0) => ({ key: agent.key, x, z, flags: (agent.listening ? 1 : 0) | extra }),
   });
+  // Everyone is put out in one placing, however slow the machine, unless a test is about the
+  // crowd that comes over several frames.
+  if (!hurried) view.strollers.placeMs = Infinity;
   view.placeAgents();
   return view;
 }
@@ -105,12 +108,12 @@ test('Follow, the sparks and the card agree on the building an agent is inside, 
   let id = 0;
   view.card = { key: 'vega', name: 'Vega', view: 'menu', info: null };
   view.showCardStatus();
-  assert.match(view.dom.cardStatus.textContent, /inside #alpha$/);
+  assert.match(view.dom.cardStatus.textContent, /inside the room alpha$/);
   // Its first room by name, until it speaks in the other.
   let now = seen();
   assert.deepEqual(now.camera, door('alpha'));
   assert.deepEqual(now.spark, door('alpha'));
-  assert.match(now.card, /inside #alpha$/);
+  assert.match(now.card, /inside the room alpha$/);
   view.toasts = [];
   // It speaks in beta: it is inside beta now, with no new placing of the island.
   const placed = view.placeAgents;
@@ -118,16 +121,16 @@ test('Follow, the sparks and the card agree on the building an agent is inside, 
   view.onEvent({ type: 'message', data: { kind: 'room', room: 'beta', from: 'Vega', id: ++id, body: 'over here' } }, false);
   view.playEffects();
   view.placeAgents = placed;
-  assert.match(view.dom.cardStatus.textContent, /inside #beta$/, 'the open card follows');
+  assert.match(view.dom.cardStatus.textContent, /inside the room beta$/, 'the open card follows');
   assert.deepEqual(view.inside.get('vega').at.filter((_, i) => i !== 1), door('beta'));
   view.setFollow('vega');
   assert.deepEqual([view.orbit.to.x, view.orbit.to.z], door('beta'));
-  assert.deepEqual(view.toasts, ['Vega is inside #beta.']);
+  assert.deepEqual(view.toasts, ['Vega is inside the room beta.']);
   assert.deepEqual(view.spritePos('vega', 0).filter((_, i) => i !== 1), door('beta'));
   // It leaves beta: back inside alpha, and the open card says so.
   reduce(world, { type: 'leave', data: { room: 'beta', agent: 'Vega' } }, ++id);
   view.placeAgents();
-  assert.match(view.dom.cardStatus.textContent, /inside #alpha$/);
+  assert.match(view.dom.cardStatus.textContent, /inside the room alpha$/);
   now = seen();
   assert.deepEqual(now.camera, door('alpha'));
   assert.deepEqual(now.spark, door('alpha'));
@@ -154,7 +157,7 @@ test('an agent that speaks in another room is inside it at once, however many me
   for (let i = 0; i < 1000; i++) say('Rigel', 'alpha');
   view.playEffects();
   assert.ok(!view.scene.fx.some(fx => fx.from[0] === door('beta')[0] && fx.from[2] === door('beta')[1]), 'the spark from beta was kept');
-  assert.match(view.dom.cardStatus.textContent, /inside #beta$/, 'the open card');
+  assert.match(view.dom.cardStatus.textContent, /inside the room beta$/, 'the open card');
   assert.deepEqual(view.inside.get('vega').at.filter((_, i) => i !== 1), door('beta'));
   view.setFollow('vega');
   assert.deepEqual([view.orbit.to.x, view.orbit.to.z], door('beta'), 'Follow');
@@ -283,10 +286,10 @@ test('with motion off, a crowd of agents in no room all stand on open ground, on
       operator: 'Operator', agents: Array.from({ length: 2000 }, (_, i) => ({ agent: `agent-${i}`, listening: i % 3 > 0 })),
       rooms: rooms.map(([room, members], lot) => ({ room, members, lot })),
     } }, 0);
-    const view = island(world, true);
+    const view = island(world, true, true);
     view.reduced = true;
-    // Those of the crowd not out at once come over the next frames.
-    for (let i = 0; i < 1000 && view.strollers.waiting; i++) view.stroll(0.1);
+    // Those of the crowd not out at once come over the next frames, one a frame at least.
+    for (let i = 0; i < 2000 && view.strollers.waiting; i++) view.stroll(0.1);
     assert.equal(view.strollers.waiting, 0);
     const at = view.spriteAt.filter(sp => sp.key !== 'operator').map(sp => [sp.x, sp.z]);
     assert.equal(at.length, 2000);

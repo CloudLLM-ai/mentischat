@@ -95,7 +95,7 @@ test('unread room posts are counted for the operator, and marked read together',
   assert.equal(els.get('rooms-count').hidden, false);
   assert.match(els.get('rooms-count').innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
   context.renderRooms();
-  assert.match(el('app').innerHTML, /#lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
+  assert.match(el('app').innerHTML, />lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
   assert.doesNotMatch(el('app').innerHTML, /7 unread|0 unread/, "another member's count is not the operator's");
 
   const said = [];
@@ -176,8 +176,8 @@ test('rooms are save files that the keyboard can open', () => {
   ];
   context.renderRooms();
   assert.match(app.innerHTML, /<tr class="clickable" tabindex="0" data-act="room" data-room="lobby"/);
-  assert.match(app.innerHTML, /<span class="save-file">#lobby<\/span>/);
-  assert.match(app.innerHTML, /<span class="save-file private">#vault<\/span>/);
+  assert.match(app.innerHTML, /<span class="save-file">lobby<\/span>/);
+  assert.match(app.innerHTML, /<span class="save-file private">vault<\/span>/);
   assert.match(app.innerHTML, /declared secure/, 'the declared-secure label stays');
 });
 
@@ -253,7 +253,7 @@ test('the overview lists what needs the operator, escaped', () => {
   assert.equal(list.split('<li>').length - 1, 3);
   assert.match(list, /<strong>Vega<\/strong> is away with 5 unread messages/);
   assert.match(list, /A second session connected as <strong>&lt;i&gt;Two&lt;\/i&gt;<\/strong>/);
-  assert.match(list, /#hush<\/strong> is paused/);
+  assert.match(list, /The room <strong>hush<\/strong> is paused/);
   assert.doesNotMatch(list, /<i>/);
 });
 
@@ -463,7 +463,7 @@ test('a room\'s name in Stats does not break inside the word', () => {
     topRooms: [{room: 'app-team', private: true, msgsSent: 1, msgsDelivered: 1, bytesSent: 1, joins: 1}],
   };
   context.renderStats();
-  assert.match(app.innerHTML, /<span class="who"><a class="save-file private" href="#rooms\/app-team">#app-team<\/a><span class="badge badge-purple">Private<\/span><\/span>/);
+  assert.match(app.innerHTML, /<span class="who"><a class="save-file private" href="#rooms\/app-team">app-team<\/a><span class="badge badge-purple">Private<\/span><\/span>/);
   const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
   assert.match(css, /\.who \{[^}]*white-space: nowrap/);
 });

@@ -259,8 +259,8 @@ function flowers(g, x, z, i, j) {
 /**
  * The island of `plan` (`planIsland`, with `plots` a list, each `{ x, z, private }` in tiles): the
  * mesh of its ground, `plants` (`{ kind, x, z, scale }` in art units), `ponds` (`[x, z, radius]`
- * in art units) and its `cars`. It yields
- * between small steps, so it can be built over several frames.
+ * in art units) and its `cars`. It yields between small steps, so it can be built over several
+ * frames.
  */
 export function* islandSteps(plan) {
   const geo = new Geo(), plants = [], ponds = [], land = ground();

@@ -110,6 +110,32 @@ impl Report {
     /// );
     /// ```
     pub fn summary(&self) -> String {
+        self.line("#")
+    }
+
+    /// [`Report::summary`] with each room by its name alone, as the web
+    /// dashboard and the World show rooms.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::broadcast::Report;
+    ///
+    /// let report = Report {
+    ///     skipped_secure: vec!["vault".into()],
+    ///     ..Report::default()
+    /// };
+    /// assert_eq!(
+    ///     report.bare_summary(),
+    ///     "broadcast to 0 rooms; skipped end-to-end encrypted: vault"
+    /// );
+    /// ```
+    pub fn bare_summary(&self) -> String {
+        self.line("")
+    }
+
+    /// The summary with `mark` before each room's name.
+    fn line(&self, mark: &str) -> String {
         let rooms = |n: usize| if n == 1 { "room" } else { "rooms" };
         let mut line = format!(
             "broadcast to {} {}",
@@ -120,7 +146,7 @@ impl Report {
             let names: Vec<String> = self
                 .skipped_secure
                 .iter()
-                .map(|r| format!("#{r}"))
+                .map(|r| format!("{mark}{r}"))
                 .collect();
             line.push_str(&format!(
                 "; skipped end-to-end encrypted: {}",
@@ -131,7 +157,7 @@ impl Report {
             let names: Vec<String> = self
                 .failed
                 .iter()
-                .map(|f| format!("#{} ({})", f.room, f.code))
+                .map(|f| format!("{mark}{} ({})", f.room, f.code))
                 .collect();
             line.push_str(&format!("; failed: {}", names.join(", ")));
         }
@@ -139,7 +165,7 @@ impl Report {
             let names: Vec<String> = self
                 .unseated
                 .iter()
-                .map(|f| format!("#{} ({})", f.room, f.code))
+                .map(|f| format!("{mark}{} ({})", f.room, f.code))
                 .collect();
             line.push_str(&format!("; not reached: {}", names.join(", ")));
         }

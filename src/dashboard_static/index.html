@@ -241,7 +241,7 @@ function roomAdminButtons(r) {
   return menu('Manage', (r.paused
     ? menuItem(`data-act="roomact" data-op="resume" data-room="${n}"`, 'Resume', 'Members can post and join again')
     : menuItem(`data-act="roomact" data-op="pause" data-room="${n}"`, 'Pause', 'Only admins can post, and nobody can join'))
-    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete #${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true), '#' + r.room);
+    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete the room ${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true), r.room);
 }
 const lower = s => String(s || '').toLowerCase();
 // A button that opens a short list of actions, each saying what it does.
@@ -469,7 +469,7 @@ function attention(o) {
     if (state.takeovers.get(a.name)?.until > Date.now()) return [row(`A second session connected as ${n} and cut off the first`, go('watch', a.name, 'Traffic'))];
     if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, go('message', a.name, 'Message'))];
     return [];
-  }), o.rooms.filter(r => r.paused).map(r => row(`<strong>#${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
+  }), o.rooms.filter(r => r.paused).map(r => row(`The room <strong>${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
 
 function renderOverview() {
@@ -673,15 +673,15 @@ function renderRooms() {
         <button class="btn btn-primary" type="submit">Create</button><button class="btn" type="button" data-act="newroom">Cancel</button>
       </div>
       <p class="muted">You create it as ${esc(me() || 'the operator')} and are its first admin.</p></form>`
-    + (unseated.length ? `<div class="notice notice-err">The operator has no seat in ${unseated.length} room(s), so /broadcast does not reach them: ${esc(unseated.map(u => '#' + u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '')
+    + (unseated.length ? `<div class="notice notice-err">The operator has no seat in ${unseated.length} room(s), so /broadcast does not reach them: ${esc(unseated.map(u => u.room + ' (' + u.reason.replace('_', ' ') + ')').join(', '))}. A full room is seated when space opens.</div>` : '')
     + (rooms.length ? `<div class="table-wrap"><table class="rooms-table">
     <thead><tr><th>Room</th><th>Access</th><th class="n">Members</th><th class="wide">Admins</th><th class="n wide">Messages</th>${bans ? '<th class="n">Bans</th>' : ''}<th>Your role</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>${rooms.map(r => {
       const st = standing(r), unread = roomUnread(r);
       const admins = esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '—';
       return `
-      <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open #${esc(r.room)}: read and post, members, invitations and bans">
-        <td><span class="save-file${r.public ? '' : ' private'}">#${esc(r.room)}</span>${unread ? ` <span class="badge badge-yellow">${num(unread)} unread</span>` : ''}${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
+      <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open ${esc(r.room)}: read and post, members, invitations and bans">
+        <td><span class="save-file${r.public ? '' : ' private'}">${esc(r.room)}</span>${unread ? ` <span class="badge badge-yellow">${num(unread)} unread</span>` : ''}${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
         <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
         <td data-label="Members" class="n"><span>${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</span></td>
         <td data-label="Admins" class="wide">${admins}</td>
@@ -695,7 +695,7 @@ function renderRooms() {
     const room = String(f.get('room')).trim();
     try {
       await post('/rooms', { room, description: f.get('description'), public: f.get('public') === '1' });
-      toast(`#${room} created`);
+      toast(`Created the room ${room}`);
       state.newRoom = false;
       ev.target.reset();
       await refreshOverview(true);
@@ -706,7 +706,7 @@ function renderRooms() {
 
 function renderRoom() {
   const r = state.overview.rooms.find(x => lower(x.room) === lower(state.room));
-  if (!r) { app.innerHTML = `<a class="back-link" href="#rooms">← Rooms</a><div class="card empty">#${esc(state.room)} is gone.</div>`; return; }
+  if (!r) { app.innerHTML = `<a class="back-link" href="#rooms">← Rooms</a><div class="card empty">The room ${esc(state.room)} is gone.</div>`; return; }
   const held = heldScroll('chat-log', lower(r.room));
   const st = standing(r);
   const admin = st === 'admin';
@@ -717,7 +717,7 @@ function renderRoom() {
     const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
     const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
     const actions = !manage || god ? '' : menu('Manage', (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make admin', 'It can invite, kick, ban and pause'))
-      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from #${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
     return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong><small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
@@ -735,11 +735,11 @@ function renderRoom() {
   // Which folded parts are open outlives a redraw.
   const fold = part => { const key = lower(r.room) + ':' + part; return ` data-fold="${esc(key)}"${state.openFolds.has(key) ? ' open' : ''}`; };
   app.innerHTML = `
-    ${pageHead('#' + esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
+    ${pageHead(esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
       <button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>
       <a class="btn" href="${esc(worldHref(r.room))}" title="Open the 3D World inside this room's hall">View in World</a>
-      <button class="btn" data-act="watch" data-name="#${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
-      ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave #${esc(r.room)}?">Leave</button>` : ''}
+      <button class="btn" data-act="watch" data-name="${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
+      ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave the room ${esc(r.room)}?">Leave</button>` : ''}
       ${manage ? roomAdminButtons(r) : ''}` })}
     ${st === 'admin' || st === 'member' ? '' : `<div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'} spread"><span>${standingText}</span>${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}</div>`}
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
@@ -822,7 +822,7 @@ async function roomOp(op, agent, extra, inRoom) {
       const key = lower(room);
       if (state.drafts[key] === extra.text) delete state.drafts[key];
       if (lower(state.room || '') === key && $('chat-text')?.value === extra.text) $('chat-text').value = '';
-    } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} #${room}`));
+    } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} the room ${room}`));
     await refreshOverview(true);
     loadChat(false);
     return true;
@@ -940,7 +940,7 @@ function drawChat(r, st, held = null) {
   }
   slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
-      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message #${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
+      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message ${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
       <button class="btn btn-primary" type="submit">Send</button></form>
       <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = held ?? logEl.scrollHeight;
@@ -1092,13 +1092,14 @@ function matches(e) {
   if (state.kind !== 'all' && e.kind !== state.kind) return false;
   const f = state.filter.trim().toLowerCase();
   if (!f) return true;
-  const room = e.room ? '#' + e.room.toLowerCase() : '';
-  return [e.from, e.to, e.reader].some(n => n && n.toLowerCase() === f) || room === f
-    || (f.length > 1 && [e.from, e.to, e.reader, room, e.preview].some(v => v && v.toLowerCase().includes(f)));
+  // A room is found by its name, with or without a '#'.
+  const room = e.room ? e.room.toLowerCase() : '', name = f.replace(/^#/, '');
+  return [e.from, e.to, e.reader].some(n => n && n.toLowerCase() === f) || (!!room && room === name)
+    || (f.length > 1 && ([e.from, e.to, e.reader, e.preview].some(v => v && v.toLowerCase().includes(f)) || (!!name && room.includes(name))));
 }
 
 function eventRow(e, fresh) {
-  const where = e.room ? `<span class="room">#${esc(e.room)}</span>` : esc(e.to || '');
+  const where = e.room ? `<span class="room">${esc(e.room)}</span>` : esc(e.to || '');
   const what = e.kind === 'sent'
     ? `<span class="who">${esc(e.from)}</span> → ${where}`
     : `<span class="who">${esc(e.reader)}</span> read ${esc(e.from)}'s message${e.room ? ' in ' + where : ''}`;
@@ -1181,10 +1182,10 @@ function messageView(open, operator) {
   const sealBadge = seal === 'signed, verified' ? 'badge-green' : seal === 'signed' ? 'badge-gray' : 'badge-red';
   const href = messageHref({ id, room, from, to }, operator);
   const head = `<div class="msg-detail-head">
-      <strong>${esc(from)}</strong> → ${room ? `<span class="room">#${esc(room)}</span>` : esc(to || '')}
+      <strong>${esc(from)}</strong> → ${room ? `<span class="room">${esc(room)}</span>` : esc(to || '')}
       ${e.kind === 'read' ? `<span class="muted">(read by ${esc(e.reader)})</span>` : ''}
       <span class="grow"></span>
-      ${href ? `<a class="btn btn-sm" href="${esc(href)}" title="${room ? 'Open the room with this message marked' : 'Open the mail with this message marked'}">${room ? `Open in #${esc(room)}` : 'Open in Mail'}</a>` : ''}
+      ${href ? `<a class="btn btn-sm" href="${esc(href)}" title="${room ? 'Open the room with this message marked' : 'Open the mail with this message marked'}">${room ? `Open in ${esc(room)}` : 'Open in Mail'}</a>` : ''}
       <button class="btn btn-sm" type="button" data-act="closemsg" title="Close (Esc)">Close</button>
     </div>
     <dl class="msg-detail-meta">
@@ -1207,7 +1208,7 @@ function renderActivity() {
   app.innerHTML = `
     ${pageHead('Activity', 'Messages sent and read while this page is open.')}
     <div class="toolbar">
-      <input id="filter" type="search" placeholder="An agent, #room or text" value="${esc(state.filter)}" aria-label="Filter activity">
+      <input id="filter" type="search" placeholder="An agent, room or text" value="${esc(state.filter)}" aria-label="Filter activity">
       <select id="kind" aria-label="Kind">
         <option value="all">Sent and read</option><option value="sent">Sent</option><option value="read">Read</option>
       </select>
@@ -1413,7 +1414,7 @@ function renderStats() {
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
     <tr>
-      <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">#${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
+      <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
       <td class="n mono">${r.msgsSent}</td>
       <td class="n mono">${r.msgsDelivered}</td>
       <td class="n mono">${bytes(r.bytesSent)}</td>
@@ -1432,7 +1433,7 @@ function renderStats() {
       <td class="mono muted">${esc(clock(new Date(ev.tsMs).toISOString()))}</td>
       <td>${esc(ev.kind.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()))}</td>
       <td>${ev.actor ? esc(ev.actor) : '<span class="muted">—</span>'}</td>
-      <td>${ev.room ? '#' + esc(ev.room) : '<span class="muted">—</span>'}</td>
+      <td>${ev.room ? esc(ev.room) : '<span class="muted">—</span>'}</td>
       <td class="muted">${ev.detail ? esc(ev.detail) : ''}</td>
     </tr>`).join('');
   app.innerHTML = `

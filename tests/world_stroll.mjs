@@ -103,6 +103,9 @@ function graphOf(free, around) {
   return step.value;
 }
 
+/** A car standing still at `(x, z)`, in tiles. */
+const parked = (x, z) => ({ x: x * TILE, z: z * TILE, dx: 1, dz: 0, length: 1e-6, lane: 0, offset: 0, color: 0 });
+
 /** Where `w` is, as a test's message. */
 const where = w => `${w.key} at ${w.x.toFixed(2)}, ${w.z.toFixed(2)}`;
 
@@ -249,6 +252,54 @@ test('one that goes away mid-crossing gets to the other side, then stays', () =>
   const stayed = [crossing.x, crossing.z];
   for (let i = 0; i < 100; i++) strollers.step(crossing, 0.1, OPERATOR_START, (now += 0.1));
   assert.deepEqual([crossing.x, crossing.z], stayed);
+});
+
+test('a crossing through what a changed island puts in its way turns back, or else leaves the road', () => {
+  const it = island(15), strollers = new Strollers();
+  strollers.place(names(6), it.around, it.solid, it.cars);
+  const { w, now } = midCrossing(it, strollers);
+  const back = [w.ox, w.oz], ahead = [w.tx, w.tz];
+  // A bush comes up on the road a little ahead of it; the far side stays open.
+  const len = Math.hypot(ahead[0] - w.x, ahead[1] - w.z), bush = [w.x + ((ahead[0] - w.x) / len) * 0.8, w.z + ((ahead[1] - w.z) / len) * 0.8, 0.15];
+  const changed = { ...it, solid: [...it.solid, bush] };
+  assert.ok(walkable(changed.around, changed.solid)(...ahead), 'the far side is open');
+  strollers.place(names(6), changed.around, changed.solid, it.cars, now);
+  assert.ok(w.cross, 'it goes back over the road');
+  assert.deepEqual([w.tx, w.tz], back);
+  walk(strollers, 30, (o, at) => {
+    assert.equal(shut(changed, o.x, o.z), null, where(o));
+    assert.ok(!struck(it, o.x, o.z, at), `${where(o)}: under a car`);
+  }, now);
+  // With bushes both ways it is moved off the road to the nearest open ground.
+  const again = new Strollers();
+  again.place(names(6), it.around, it.solid, it.cars);
+  const { w: v, now: then } = midCrossing(it, again);
+  const toward = (p, by) => { const l = Math.hypot(p[0] - v.x, p[1] - v.z); return [v.x + ((p[0] - v.x) / l) * by, v.z + ((p[1] - v.z) / l) * by, 0.15]; };
+  const shut2 = { ...it, solid: [...it.solid, toward([v.tx, v.tz], 0.8), toward([v.ox, v.oz], 0.8)] };
+  again.place(names(6), shut2.around, shut2.solid, it.cars, then);
+  assert.ok(!v.cross && again.free(v.x, v.z) && !onRoad(it, v.x, v.z), where(v));
+  assert.equal(shut(shut2, v.x, v.z), null, where(v));
+});
+
+test('a crossing that a changed fleet of cars would meet turns back, or else leaves the road', () => {
+  const it = island(15), strollers = new Strollers();
+  strollers.place(names(6), it.around, it.solid, it.cars);
+  const { w, now } = midCrossing(it, strollers);
+  const back = [w.ox, w.oz], ahead = [w.tx, w.tz];
+  // The same island, but a car now stands on the road a little ahead.
+  const car = parked(w.x + (ahead[0] - w.x) * 0.6, w.z + (ahead[1] - w.z) * 0.6), cars = [car];
+  strollers.place(names(6), it.around, it.solid, cars, now);
+  assert.ok(w.cross);
+  assert.deepEqual([w.tx, w.tz], back, 'it goes back');
+  // The car stands where no lane runs: only the one that was crossing is watched.
+  walk(strollers, 20, (o, at) => assert.ok(o !== w || !struck({ cars }, o.x, o.z, at), `${where(o)}: under the car`), now);
+  // A car on it: it is moved off the road.
+  const again = new Strollers();
+  again.place(names(6), it.around, it.solid, it.cars);
+  const { w: v, now: then } = midCrossing(it, again);
+  const on = [parked(v.x, v.z)];
+  again.place(names(6), it.around, it.solid, on, then);
+  assert.ok(!v.cross && again.free(v.x, v.z) && !onRoad(it, v.x, v.z), where(v));
 });
 
 test('the same names on the same island walk the same way', () => {

@@ -245,7 +245,7 @@ export class Strollers {
     for (const key of keys) {
       const w = this.byKey.get(key);
       if (!w) continue;
-      if ((changed || fleet) && !this.recheck(w, changed)) moved.add(w);
+      if ((changed || fleet) && !this.recheck(w, changed, now)) moved.add(w);
       kept.set(key, w);
     }
     this.byKey = kept;
@@ -299,16 +299,32 @@ export class Strollers {
     for (const [x, z] of [[w.x, w.z], [w.tx, w.tz]]) if (Math.hypot(x, z) < ROUND_BASIN + FIGURE) this.round.push([x, z]);
   }
 
-  /** After the island changed (`ground`, not only its cars): whether `w` may stay where it is.
-   * One on a road finishes crossing it if the far side is still open; any other stays while its
-   * ground is open, and looks for a new way. */
-  recheck(w, ground) {
+  /** After the island or its cars changed: whether `w` may stay where it is. One crossing a road
+   * goes on, or else back, if that way is open on the island as it is now and clear of the cars
+   * from `now`; one on the ground stays if that is still open (`ground` says whether the ground
+   * changed, not only the cars) and looks for a new way. */
+  recheck(w, ground, now) {
+    if (w.cross) {
+      if (!this.way(w.x, w.z, w.tx, w.tz, now)) {
+        if (!this.way(w.x, w.z, w.ox, w.oz, now)) return false;
+        // Back where it came from, and from there another way.
+        [w.tx, w.tz, w.ox, w.oz, w.path] = [w.ox, w.oz, w.tx, w.tz, null];
+      }
+      if (ground) w.path = null;
+      return true;
+    }
     if (!ground) return true;
-    const crossing = w.cross && this.free(w.tx, w.tz);
-    if (!crossing && !this.free(w.x, w.z)) return false;
-    if (!crossing) this.halt(w);
+    if (!this.free(w.x, w.z)) return false;
+    this.halt(w);
     w.path = null;
     return true;
+  }
+
+  /** Whether one at `(x, z)` may walk straight to `(u, v)`, setting off at `now`: over open
+   * ground or road all the way, to open ground, and with no car coming near. */
+  way(x, z, u, v, now) {
+    const { free } = this, on = (a, b) => free(a, b) || free.road(a, b);
+    return free(u, v) && on(x, z) && clearLine(on, x, z, u, v) && this.clearRoad(x, z, u, v, now);
   }
 
   /** Put `w` on a free place near `(u, v)`: with `spread`, first one with room round it, in the

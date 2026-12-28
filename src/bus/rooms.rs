@@ -510,6 +510,16 @@ impl Room {
         false
     }
 
+    /// Whether `me` is still in the membership `member_gen`: a post leased
+    /// under an earlier one is no longer its mail.
+    pub(super) fn is_current(&self, me: &Agent, member_gen: u64) -> bool {
+        self.inner
+            .lock()
+            .members
+            .get(Key::fold(&me.name).as_str())
+            .is_some_and(|m| m.gen == member_gen)
+    }
+
     /// Take back what a stream or pull had leased from this room under
     /// `member_gen` and not yet acknowledged: `ids` ascending. If `me` left
     /// and rejoined since (`member.gen != member_gen`), the stale lease is

@@ -147,9 +147,10 @@ impl State {
     /// [`MailDigest`] of the mail waiting for `agent`; `None` when it has
     /// left.
     ///
-    /// Locks the agent, copies what it needs, and releases it before looking
-    /// at any room (a room's lock is taken after an agent's, never held
-    /// across another).
+    /// Locks the agent, copies what it needs (asking the rooms of leased posts
+    /// whether they still count), and releases it before reading any room's
+    /// mail (a room's lock is taken after an agent's, never held across
+    /// another).
     fn digest(&self, agent: &Arc<Agent>) -> Option<MailDigest> {
         let (direct, leased, rooms) = {
             let st = agent.inner.lock();
@@ -162,9 +163,11 @@ impl State {
             // acknowledged, so it is still waiting for the agent: without it
             // a watcher beside a stream (every client since 0.3.0) never
             // sees the mail the stream took and never wakes anyone.
+            // A room post of a membership that has ended is not.
             let leased: Vec<(u64, Arc<str>, Option<Arc<str>>)> = st
                 .leased
                 .iter()
+                .filter(|l| l.is_waiting(agent))
                 .map(|l| {
                     (
                         l.msg.id,

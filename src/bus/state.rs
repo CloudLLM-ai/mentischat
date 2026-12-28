@@ -181,6 +181,17 @@ pub(super) struct Leased {
     pub expires_ms: Option<u64>,
 }
 
+impl Leased {
+    /// Whether the message is still unread mail of `agent`, the lease's owner:
+    /// direct mail is, and a room post while the membership it was leased
+    /// under lasts. Takes the room's lock.
+    pub(super) fn is_waiting(&self, agent: &Agent) -> bool {
+        self.room
+            .as_ref()
+            .is_none_or(|room| room.is_current(agent, self.member_gen))
+    }
+}
+
 impl AgentState {
     /// Direct messages leased: still unread, so still counted against the
     /// recipient's queue.

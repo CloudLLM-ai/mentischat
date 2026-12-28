@@ -348,3 +348,45 @@ async fn test_live_old_stream_after_leave_and_rejoin_does_not_block_new_membersh
     drop(stream);
     assert!(plain(&bus).await.messages.is_empty());
 }
+
+/// What `b` has waiting: the roster's count, and the `/notify` digest's count
+/// and rooms.
+async fn waiting(bus: &Bus) -> (i64, usize, Vec<String>) {
+    let roster = bus.list_agents().await.unwrap();
+    let queued = roster.agents.iter().find(|a| a.name == "B").unwrap().queued;
+    let watcher = bus.open_notify(&name("b")).unwrap();
+    let digest = bus.notify_digest(&watcher).unwrap();
+    (queued, digest.unread, digest.rooms)
+}
+
+/// A room post a stream took and never acknowledged is not unread once its
+/// reader has left the room: it cannot come back. Direct mail still is.
+#[tokio::test]
+async fn test_leased_room_post_is_not_unread_after_leaving() {
+    let (_d, bus, _clock) = setup().await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    post(&bus, "p1").await;
+    bus.send(&name("a"), &name("b"), "d1".into()).await.unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 2);
+    assert_eq!(waiting(&bus).await, (2, 2, vec!["r".to_string()]));
+
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (1, 1, vec![]));
+
+    // A new membership does not bring the old one's post back either.
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (1, 1, vec![]));
+}
+
+/// The same when the room is deleted, and for a post an HTTP pull leased.
+#[tokio::test]
+async fn test_leased_room_post_is_not_unread_after_its_room_is_gone() {
+    let (_d, bus, _clock) = setup().await;
+    post(&bus, "p1").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+    assert_eq!(waiting(&bus).await, (1, 1, vec!["r".to_string()]));
+
+    bus.leave_room(&name("a"), &room("r")).await.unwrap();
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (0, 0, vec![]));
+}

@@ -38,6 +38,7 @@
   - fix(dashboard): keep local controls off the remote listener even behind a loopback proxy. Tests: local_controls_stay_local_behind_a_loopback_proxy.
   - fix(remote): decode query identities consistently with handlers and reject repeated identity or authentication fields. Tests: remote::tests::query_identity_is_unique_after_form_decoding and signed_query_preserves_raw_target_and_rejects_duplicate_fields.
   - fix(bus): release pending invitation slots on room retirement and look up agents after dropping the room lock. Tests: retired_room_releases_pending_invite_slots.
+  - fix(bus): a room post that a stream or an HTTP pull took and had not acknowledged no longer counts as unread once its reader has left the room or the room was deleted. The agents table, list_agents and the `/notify` digest showed unread mail for an agent in no rooms, beside a total of 0, until its stream ended. Tests: tests/lease_ack_binding.rs.
   - fix(dashboard): advertise the HTTPS server in remote invites just as in agent prompts. Tests: tests/dashboard_prompt_remote.rs.
   - fix(dashboard): send a fresh snapshot immediately after the shared live tap falls behind. Tests: tap_lag_publishes_snapshot_and_rebases.
   - fix(client): keep the staged key after an uncertain rotation so a retry can finish it. Tests: rotation_reconciles_uncertain_commit_and_discards_refusal.

@@ -9,6 +9,7 @@ import { LOOKS, drawingFor } from './looks.js';
 import { sea, plaza, mark, plantModels, islandSteps, boat, gull, wing, carModel, carAt, CAR_COLORS, PLANT_KINDS } from './island.js';
 import { coastAt } from './layout.js';
 import { robotAtlas, ART, OPERATOR_ART, FAR_PIXEL, figureTexel } from './robots.js';
+import { HAT_RISE } from './leaders.js';
 
 /** Buildings drawn together in one mesh. */
 const CHUNK = 25;
@@ -682,10 +683,10 @@ export class WorldScene {
     return { x: (p.x * 0.5 + 0.5) * this.size.width, y: (0.5 - p.y * 0.5) * this.size.height, depth };
   }
 
-  /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn: its art
-   * pixel is the one SPRITE_VERTEX draws with. */
-  figureTop(x, y, z, operator, seated) {
-    const tall = operator ? OPERATOR_ART.h : ART.h - (seated ? 10 : 0);
+  /** The point at the top of a robot standing or seated at `(x, y, z)`, as it is drawn, over a
+   * leader's hat with `hat`: its art pixel is the one SPRITE_VERTEX draws with. */
+  figureTop(x, y, z, operator, seated, hat = false) {
+    const tall = (operator ? OPERATOR_ART.h : ART.h - (seated ? 10 : 0)) + (hat ? HAT_RISE : 0);
     const height = (tall * this.u.uArtPixel.value) / this.u.uPx.value;
     const up = this.camera.matrixWorld.elements;
     return [x + up[4] * height, y + up[5] * height, z + up[6] * height];

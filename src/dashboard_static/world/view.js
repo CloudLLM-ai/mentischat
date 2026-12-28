@@ -25,6 +25,7 @@ import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
+import { leaderKeys, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -608,6 +609,9 @@ class WorldView {
     const w = this.world;
     const list = [];
     this.inside = new Map();
+    // A room's leaders wear the hat and carry the megaphone; in a hall, raised while they speak.
+    const leads = leaderKeys(w, this.mode === 'island' ? null : this.hall);
+    const lead = a => (leads.has(a.key) ? LEADER : 0);
     if (this.mode === 'island') {
       const loose = [];
       for (const a of w.agents.values()) {
@@ -629,7 +633,7 @@ class WorldView {
         walker.awake = a.listening || a.awake;
         walker.walking &&= (a.listening || a.awake) && !this.reduced;
         walker.sprite = list.length;
-        list.push(this.spriteFor(a, walker.x, walker.z, walker.heading, walker.walking ? 32 : 0));
+        list.push(this.spriteFor(a, walker.x, walker.z, walker.heading, (walker.walking ? 32 : 0) | lead(a)));
       });
     } else {
       const room = w.rooms.get(this.hall);
@@ -640,7 +644,7 @@ class WorldView {
         if (!a) return;
         const ang = seatAngle(i, seated.length), x = Math.cos(ang) * size.chair, z = Math.sin(ang) * size.chair;
         // Seated, facing the table.
-        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening || a.awake ? 0 : 16), size.height));
+        list.push(this.spriteFor(a, x, z, Math.atan2(-x, -z), 8 | (a.listening || a.awake ? 0 : 16) | lead(a), size.height));
       });
     }
     const operator = w.operator ? w.agents.get(lower(w.operator)) : null;
@@ -650,6 +654,8 @@ class WorldView {
     for (const sp of list) this.spots.set(sp.key, [sp.x, sp.y ?? 0, sp.z]);
     for (const [key, home] of this.inside) this.spots.set(key, home.at);
     this.opSprite = operator ? list.length - 1 : -1;
+    this.leaderSprites = list.flatMap((sp, i) => (sp.flags & LEADER ? [i] : []));
+    this.raiseMegaphones(performance.now(), list);
     s.setSprites(list);
     this.stats.rooms = w.rooms.size;
     this.stats.agents = w.agents.size;
@@ -1083,6 +1089,7 @@ class WorldView {
     if (this.shapeDirty) this.rebuild();
     this.stroll(dt, since);
     s.clock = this.clock;
+    this.raiseMegaphones(now);
     this.walk(dt);
     if (this.followed && this.mode === 'island') {
       const p = this.spritePos(this.followed, 0);
@@ -1126,6 +1133,22 @@ class WorldView {
   }
 
   // ── Walking the Operator ─────────────────────────────────────────────────
+
+  /** A leader in a hall holds its megaphone up exactly while a bubble of its own shows, as the
+   * Conductor raises his arms; on the island, which has no bubbles, it stays down. `list` is the
+   * sprites being placed, else those drawn, whose changed flags are sent to the scene. */
+  raiseMegaphones(now, list) {
+    const sprites = list ?? this.spriteAt;
+    let changed = false;
+    for (const i of this.leaderSprites ?? []) {
+      const sp = sprites[i], up = this.mode === 'hall' && this.bubbles.speaking(sp.key, now);
+      const flags = up ? sp.flags | RAISED : sp.flags & ~RAISED;
+      if (flags === sp.flags) continue;
+      sp.flags = flags;
+      if (!list) { this.scene.setSpriteFlags(i, flags); changed = true; }
+    }
+    if (changed) this.scene.commitSprites();
+  }
 
   armFlag() {
     return armUp(this.mode, this.bubbles, this.world.operator, performance.now(), this.broadcastAt) ? OP_ARM_UP : 0;
@@ -1258,8 +1281,8 @@ class WorldView {
       // Over the head of the robot as it is drawn.
       const mine = lower(b.from) === lower(this.world.operator) && this.opSprite >= 0;
       const feet = mine ? [this.op.x, 0, this.op.z] : this.spritePos(b.from, 0);
-      const seated = !mine && (this.spriteAt[this.spriteOf.get(lower(b.from))]?.flags & 8) !== 0;
-      const head = feet ? s.figureTop(...feet, mine, seated) : [0, 2.6, this.hallHalf - 1];
+      const flags = mine ? 0 : this.spriteAt[this.spriteOf.get(lower(b.from))]?.flags ?? 0;
+      const head = feet ? s.figureTop(...feet, mine, (flags & 8) !== 0, (flags & LEADER) !== 0) : [0, 2.6, this.hallHalf - 1];
       const at = s.project(...head);
       if (!at) { node.hidden = true; continue; }
       node.hidden = false;
@@ -1481,7 +1504,7 @@ class WorldView {
     const place = this.scene.sprites.arrays.aPlace;
     for (const [key, i] of this.spriteOf) {
       const sp = this.spriteAt[i], x = place[i * 4], z = place[i * 4 + 2], y = sp.y ?? 0;
-      const foot = this.scene.project(x, y, z), top = this.scene.project(...this.scene.figureTop(x, y, z, (sp.flags & 2) !== 0, (sp.flags & 8) !== 0));
+      const foot = this.scene.project(x, y, z), top = this.scene.project(...this.scene.figureTop(x, y, z, (sp.flags & 2) !== 0, (sp.flags & 8) !== 0, (sp.flags & LEADER) !== 0));
       if (!foot || !top) continue;
       const away = Math.hypot((foot.x + top.x) / 2 - at.x, (foot.y + top.y) / 2 - at.y);
       if (away < within) [best, within] = [key, away];

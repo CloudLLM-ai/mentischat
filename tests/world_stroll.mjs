@@ -7,7 +7,7 @@ import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 import { buildIsland, carAt } from '../src/dashboard_static/world/island.js';
 import { along, coastAt, planIsland, walkable, FIGURE, FOOTER, OPERATOR_START, SQUARE } from '../src/dashboard_static/world/layout.js';
-import { buildPaths } from '../src/dashboard_static/world/paths.js';
+import { pathSteps } from '../src/dashboard_static/world/paths.js';
 import { Strollers, STROLL_SPEED } from '../src/dashboard_static/world/stroll.js';
 
 /** The island of `n` rooms, its greenery and cars, and what a figure walks round, in tiles;
@@ -66,15 +66,45 @@ function struck({ cars }, x, z, now) {
   });
 }
 
-/** Walk those of `strollers` for `seconds`, calling `each` after every step of one. */
-function walk(strollers, seconds, each = () => {}) {
+/** Walk those of `strollers` for `seconds` of the island's clock from `from`, as the view does a
+ * frame at a time, calling `each` after every step of one. */
+function walk(strollers, seconds, each = () => {}, from = 0) {
   for (let step = 1; step <= seconds * 10; step++) {
+    const now = from + step / 10;
+    strollers.work(Infinity, now, OPERATOR_START);
     for (const w of strollers.list) {
-      strollers.step(w, 0.1, OPERATOR_START, step / 10);
-      each(w, step / 10);
+      strollers.step(w, 0.1, OPERATOR_START, now);
+      each(w, now);
     }
   }
 }
+
+/** Walk `strollers` from `now` until one of them is half way over a road away from the
+ * fountain's square, at most `seconds`: that one and the clock then, or fail. */
+function midCrossing(it, strollers, now = 0, seconds = 600) {
+  for (let i = 0; i < seconds * 10; i++) {
+    now += 0.1;
+    strollers.work(Infinity, now, OPERATOR_START);
+    for (const w of strollers.list) {
+      strollers.step(w, 0.1, OPERATOR_START, now);
+      const square = SQUARE / TILE + 1, out = Math.max(Math.abs(w.x), Math.abs(w.z), Math.abs(w.ox), Math.abs(w.oz)) > square
+        && Math.min(Math.max(Math.abs(w.x), Math.abs(w.z)), Math.max(Math.abs(w.tx), Math.abs(w.tz)), Math.max(Math.abs(w.ox), Math.abs(w.oz))) > square;
+      if (w.cross && out && onRoad(it, w.x, w.z) && Math.hypot(w.tx - w.x, w.tz - w.z) > 1.2) return { w, now };
+    }
+  }
+  assert.fail(`nobody was half way over a road in ${seconds} s`);
+}
+
+/** The graph of `free` on the island `around`, built at once. */
+function graphOf(free, around) {
+  const steps = pathSteps(free, around.radius, around.stage);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** Where `w` is, as a test's message. */
+const where = w => `${w.key} at ${w.x.toFixed(2)}, ${w.z.toFixed(2)}`;
 
 test('over a long walk they cross the island, never through anything, never resting on a road, and no car reaches them', () => {
   for (const n of [5, 9, 15, 30, 48]) {
@@ -83,7 +113,7 @@ test('over a long walk they cross the island, never through anything, never rest
     const quarters = list.map(() => new Set());
     let walking = 0, crossings = 0, on = new Set();
     walk(strollers, 900, (w, now) => {
-      const i = list.indexOf(w), at = `${n} rooms: ${w.key} at ${[w.x, w.z]}`;
+      const i = list.indexOf(w), at = `${n} rooms: ${where(w)}`;
       quarters[i].add((w.x > 0) + 2 * (w.z > 0));
       walking += w.walking;
       if (w.cross && !on.has(w)) crossings++;
@@ -102,6 +132,8 @@ test('over a long walk they cross the island, never through anything, never rest
 test('many out keep their own destinations and walk at the pace of a stroll', () => {
   const it = island(15), strollers = new Strollers();
   const list = strollers.place(names(40), it.around, it.solid, it.cars);
+  // Once the graph is there and each has been looked at, nobody jumps.
+  strollers.work(Infinity);
   const was = list.map(w => [w.x, w.z]);
   walk(strollers, 60, (w, now) => {
     const i = list.indexOf(w);
@@ -114,35 +146,103 @@ test('many out keep their own destinations and walk at the pace of a stroll', ()
   });
 });
 
-test('they start spread over the island, few of them round the fountain and none in a pocket', () => {
+test('they start spread over the island, few of them round the fountain and, once it can be walked, none in a pocket', () => {
   for (const n of [5, 15, 30]) {
     const it = island(n);
     for (const count of [6, 20]) {
       const strollers = new Strollers(), list = strollers.place(names(count), it.around, it.solid, it.cars);
       const atRing = list.filter(w => strollers.atRing(w.x, w.z)).length;
       assert.ok(atRing <= Math.floor(count / 3), `${n}, ${count}: ${atRing} round the fountain`);
-      const { paths } = strollers;
-      list.forEach((a, i) => {
+      const check = () => list.forEach((a, i) => {
         assert.equal(shut(it, a.x, a.z) ?? (onRoad(it, a.x, a.z) ? 'a road' : null), null, `${n}: ${a.key} starts on it`);
-        const node = paths.near(a.x, a.z, () => true);
-        assert.equal(paths.area[node], paths.largest, `${n}: ${a.key} starts in a pocket`);
-        for (const b of list.slice(0, i)) assert.ok(Math.hypot(a.x - b.x, a.z - b.z) >= FIGURE - 1e-6);
+        for (const b of list.slice(0, i)) assert.ok(Math.hypot(a.x - b.x, a.z - b.z) >= FIGURE - 1e-6, `${a.key} on ${b.key}`);
       });
+      check();
+      // The graph comes over the next frames; then each is looked at, and none is in a pocket.
+      strollers.work(Infinity);
+      check();
+      const { paths } = strollers;
+      for (const a of list) assert.equal(paths.area[paths.near(a.x, a.z, () => true)], paths.largest, `${n}: ${a.key} starts in a pocket`);
       const far = list.map(w => Math.hypot(w.x, w.z)).sort((a, b) => a - b);
       assert.ok(far[Math.floor(count / 2)] > 4, `${n}, ${count}: half within ${far[Math.floor(count / 2)]} of the middle`);
     }
   }
 });
 
+test('on an island too small for them all, every one starts on open ground, and those who do not fit share it evenly', () => {
+  for (const n of [0, 1]) {
+    const it = island(n);
+    for (const count of [300, 2000]) {
+      // With motion off nobody steps: where they are placed is where they stay.
+      const strollers = new Strollers(), list = strollers.place(names(count), it.around, it.solid, it.cars);
+      for (const w of list) {
+        assert.equal(shut(it, w.x, w.z), null, `${n} rooms, ${count}: ${where(w)}`);
+        assert.ok(!onRoad(it, w.x, w.z) && strollers.free(w.x, w.z), `${n} rooms, ${count}: ${where(w)} not on open ground`);
+      }
+      // However many there are, they are shared out: no spot has many more than another.
+      const spots = new Map();
+      for (const w of list) spots.set(`${w.x.toFixed(3)},${w.z.toFixed(3)}`, (spots.get(`${w.x.toFixed(3)},${w.z.toFixed(3)}`) ?? 0) + 1);
+      const most = Math.max(...spots.values());
+      assert.ok(most <= 2 * Math.ceil(count / spots.size) + 1, `${n} rooms, ${count}: ${most} on one spot of ${spots.size}`);
+      // Once the graph is there and each has been looked at, still all on open ground.
+      strollers.work(Infinity);
+      for (const w of list) assert.equal(shut(it, w.x, w.z), null, `${n} rooms, ${count}: ${where(w)} after the look`);
+    }
+  }
+});
+
+test('placing is not held up by the graph, which is built a step a call, and not at all for nobody', () => {
+  const it = island(30), strollers = new Strollers();
+  // Nobody out: no graph is made.
+  strollers.place([], it.around, it.solid, it.cars);
+  for (let i = 0; i < 5; i++) strollers.work(Infinity);
+  assert.equal(strollers.paths, null);
+  assert.equal(strollers.making, null);
+  // A crowd at once: each is placed straight away, on open ground, before any graph.
+  const list = strollers.place(names(2000), it.around, it.solid, it.cars);
+  assert.equal(strollers.paths, null);
+  assert.ok(list.every(w => strollers.free(w.x, w.z)));
+  // With no time to spare, the graph still comes, a little each call.
+  let calls = 0;
+  while (!strollers.paths && calls < 1e5) [calls] = [calls + 1, strollers.work(0)];
+  assert.ok(strollers.paths && calls > 10, `${calls} calls`);
+  // The island changes while the next graph is still being built, and again: nothing is built at
+  // once, and the graph that comes is of the last island.
+  const other = island(15);
+  strollers.place(names(2000), other.around, other.solid, other.cars);
+  strollers.work(0);
+  assert.equal(strollers.paths, null);
+  strollers.place(names(2000), it.around, it.solid, it.cars);
+  assert.equal(strollers.paths, null);
+  while (!strollers.paths) strollers.work(0);
+  assert.ok(strollers.list.every(w => strollers.free(w.x, w.z)));
+  assert.ok(strollers.paths.areaAt(...[strollers.list[0].x, strollers.list[0].z]) >= -1);
+});
+
+test('the walkers waiting for a way are served in turn: the last gets one in bounded frames while the others keep finding none', () => {
+  const it = island(15);
+  /** Those of the first 49 never find a way. */
+  class Stuck extends Strollers {
+    setOut(w, op) {
+      return w.key === 'walker-49' ? super.setOut(w, op) : (w.path = null, false);
+    }
+  }
+  const strollers = new Stuck(), list = strollers.place(names(50), it.around, it.solid, it.cars);
+  for (const w of list) w.wait = 0;
+  let now = 0;
+  // One way looked for a frame, the least `work` does.
+  for (let frame = 0; frame < 200 && !list[49].path; frame++) {
+    now += 1 / 60;
+    strollers.work(0, now, OPERATOR_START);
+    for (const w of list) strollers.step(w, 1 / 60, OPERATOR_START, now);
+  }
+  assert.ok(list[49].path, 'the last never got a way');
+});
+
 test('one that goes away mid-crossing gets to the other side, then stays', () => {
   const it = island(15), strollers = new Strollers();
-  const list = strollers.place(names(6), it.around, it.solid, it.cars);
-  let crossing = null, now = 0;
-  while (!crossing) {
-    now += 0.1;
-    for (const w of list) strollers.step(w, 0.1, OPERATOR_START, now);
-    crossing = list.find(w => w.cross && onRoad(it, w.x, w.z)) ?? null;
-  }
+  strollers.place(names(6), it.around, it.solid, it.cars);
+  let { w: crossing, now } = midCrossing(it, strollers);
   crossing.awake = false;
   for (let i = 0; i < 100; i++) strollers.step(crossing, 0.1, OPERATOR_START, (now += 0.1));
   assert.ok(!crossing.walking && !onRoad(it, crossing.x, crossing.z));
@@ -181,8 +281,7 @@ test('a changed island moves only those whose ground it takes', () => {
 });
 
 test('a crossing in the graph runs along x or z', () => {
-  const it = island(30), free = walkable(it.around, it.solid);
-  const paths = buildPaths(free, it.around.radius, it.around.stage);
+  const it = island(30), paths = graphOf(walkable(it.around, it.solid), it.around);
   let many = 0;
   for (const area of paths.areas) {
     for (const node of area) {

@@ -3,8 +3,10 @@
 // between two of them, and the ring of places round the fountain once there are roads.
 import { FIGURE, ROUND_BASIN } from './layout.js';
 
-/** How far apart the points are, and the longest road crossed in one go, in tiles. */
-export const STEP = 0.35, CROSSING = 4.8;
+/** How far apart the points are, in tiles. */
+export const STEP = 0.35;
+/** The longest road crossed in one go, in tiles. */
+const CROSSING = 4.8;
 const CLOSED = 0, OPEN = 1, ROAD = 2;
 /** How many points one can be joined to. */
 const JOINS = 6;
@@ -20,18 +22,12 @@ export function* pathSteps(free, radius, stage) {
   return paths;
 }
 
-/** The graph of `pathSteps`, built at once. */
-export function buildPaths(free, radius, stage) {
-  const steps = pathSteps(free, radius, stage);
-  let step = steps.next();
-  while (!step.done) step = steps.next();
-  return step.value;
-}
-
 /** How many rows of points, or points, are worked through in one step. */
 const ROWS = 12, POINTS = 4000;
 
-export class Paths {
+/** The graph: `kind` of each point of the grid, `joins`, `area` and `areas` (see `join` and
+ * `label`), and the points round the fountain after those of the grid. */
+class Paths {
   constructor(free, radius) {
     const half = Math.ceil(((radius + 2) * 1.12) / STEP), n = half * 2 + 1;
     this.half = half;
@@ -197,37 +193,15 @@ export class Paths {
     }
   }
 
-  /** Whether there is open ground straight from point `node` for `steps` points in `ways` of
-   * the eight directions: somewhere to walk to. */
-  roomy(node, steps, ways) {
-    const { n, kind } = this;
-    let open = 0;
-    for (let i = -1; i <= 1; i++) {
-      for (let j = -1; j <= 1; j++) {
-        if (!i && !j) continue;
-        const by = j * n + i;
-        let at = node, s = 0;
-        while (s < steps && kind[at + by] === OPEN) [at, s] = [at + by, s + 1];
-        if (s === steps && ++open >= ways) return true;
-      }
-    }
-    return false;
+  /** The area of point `node`, or -1 for none. */
+  areaOf(node) {
+    return node < 0 ? -1 : this.area[node];
   }
 
-  /** The first point of the grid round `(x, z)`, ring by ring out to `far` tiles, that `good`
-   * takes, or -1. */
-  search(x, z, far, good) {
-    const { half, n } = this, clamp = v => Math.max(1 - half, Math.min(half - 1, Math.round(v / STEP))) + half;
-    const ci = clamp(x), cj = clamp(z);
-    for (let r = 0; r <= far / STEP; r++) {
-      for (let k = -r; k <= r; k++) {
-        for (const [i, j] of [[ci + k, cj - r], [ci + k, cj + r], [ci - r, cj + k], [ci + r, cj + k]]) {
-          if (i < 0 || j < 0 || i >= n || j >= n) continue;
-          if (this.kind[j * n + i] === OPEN && good(j * n + i)) return j * n + i;
-        }
-      }
-    }
-    return -1;
+  /** The area of the point of the grid at `(x, z)`, or -1 where that is not open ground. */
+  areaAt(x, z) {
+    const { half, n } = this, i = Math.round(x / STEP) + half, j = Math.round(z / STEP) + half;
+    return i < 0 || j < 0 || i >= n || j >= n ? -1 : this.area[j * n + i];
   }
 
   /** The nearest point to `(x, z)` that a straight open way reaches, or -1. */

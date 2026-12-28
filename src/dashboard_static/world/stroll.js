@@ -1,40 +1,57 @@
 // Those in no room, out on the island: where each is, and its stroll. One that is listening
-// picks a far place anywhere it can walk to, goes there in straight legs, rests on the way and
-// picks another; one that is away stays where it is, asleep. A road is only crossed, straight
-// over, and only while no car will come near. Each keeps its place from one placing to the
-// next, which is why this holds state: nobody jumps when an agent joins a room or when motion
-// is switched off.
+// picks a far place it can walk to, goes there in straight legs, rests on the way and picks
+// another; one that is away stays where it is, asleep. A road is only crossed, straight over,
+// and only while no car will come near. Each keeps its place from one placing to the next,
+// which is why this holds state: nobody jumps when an agent joins a room or when motion is
+// switched off.
+//
+// No frame does unbounded work here. A newcomer is put at once on a free cell of a coarse grid
+// whose cells count who stands on them, so placing one costs about the same however many are
+// out, and with every cell taken it shares the open ground nearest. The graph walked on is
+// built a few milliseconds a frame; until it is there nobody sets off, and one that then turns
+// out to stand where the island cannot be walked from is moved, once, before it ever walks.
+// Those who want a way are served in turn from a queue for as long as the frame allows, a
+// walker that found none going to the back.
 import { TILE } from './geo.js';
 import { carAt } from './island.js';
 import { FIGURE, OPERATOR_START, ROUND_BASIN, seedOf, scatter, walkable } from './layout.js';
-import { STEP, buildPaths, pathSteps } from './paths.js';
+import { STEP, pathSteps } from './paths.js';
 
 /** The pace of a stroll, in tiles a second. */
 export const STROLL_SPEED = 1.2;
 /** The shortest and longest rest, in seconds, and how far is walked between two, in tiles. */
-export const REST = [1.5, 4];
-const STRETCH = [2, 4.5];
-/** The longest straight leg, in tiles, and how far off a place to make for should be. */
-const LEG = 6, FAR = 8;
+const REST = [1.5, 4], STRETCH = [2, 4.5];
+/** The longest straight leg, and how far off a place to make for should be, in tiles; how many
+ * places are tried, and for how many of them that matters. */
+const LEG = 6, FAR = 8, TRIES = 8, PICKY = 5;
 /** How long to wait after finding nowhere to go, how often to look again at a road, and how
  * long to wait there before going another way, in seconds. */
 const STUCK = 1, LOOK = 0.3, PATIENCE = 12;
 /** How closely a leg is checked, in tiles, and a crossing, in seconds. */
 const PROBE = 0.1, TICK = 0.1;
-/** How far apart they start while there is ground for it, so that each has somewhere to go,
- * and how long a way, in points of the graph and in how many of eight directions, makes a place
- * one to walk from. */
-const ELBOW = 2, STEP_OUT = 4, WAYS_OUT = 3;
+/** The cells newcomers are put on are every third point of the graph, a little more than a
+ * figure apart. */
+const CELL = 3 * STEP;
+/** How far round the point its name gives, in cells, a newcomer looks for a place before taking
+ * any on the island, and how far round it one stands with others once the island is full. */
+const NEAR = 4, CROWD = 2;
+/** Where on a full cell, in points of the graph, each more stands, so that they are told apart. */
+const SHIFTS = [[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]];
+/** How long a way, in points of the graph and in how many of eight directions, makes a place one
+ * to walk from. */
+const STEP_OUT = 4, WAYS_OUT = 3;
 /** The built part of the island reaches this far past its outermost building, in tiles, and is
  * at least this far across each way. */
 const MARGIN = 4, LEAST = 6;
 /** Room kept between a car and a figure on a road, and a car's half length and width, in art
  * units. */
 const CAR_CLEAR = (FIGURE / 2) * TILE + 2, CAR_LONG = 10.6, CAR_WIDE = 5;
+/** How many stand round the fountain's basin, a figure apart. */
+const RING_PLACES = Math.floor((2 * Math.PI * ROUND_BASIN) / (FIGURE + 0.05));
 const NONE = [];
 
-/** Whether the straight way from `(x, z)` to `(u, v)` is free all along. */
-export function clearLine(free, x, z, u, v) {
+/** Whether the straight way from `(x, z)` to `(u, v)` is `free` all along. */
+function clearLine(free, x, z, u, v) {
   const steps = Math.ceil(Math.hypot(u - x, v - z) / PROBE);
   for (let i = 1; i <= steps; i++) {
     if (!free(x + ((u - x) * i) / steps, z + ((v - z) * i) / steps)) return false;
@@ -42,129 +59,426 @@ export function clearLine(free, x, z, u, v) {
   return true;
 }
 
+/**
+ * The places a newcomer may be put, over an island of `radius` tiles: cell `c` is the point
+ * `x(c)`, `z(c)`, which `free` (as `walkable` returns it) says whether a figure may stand on,
+ * and `count[c]` is how many figures stand within a figure's width of it.
+ */
+class Cells {
+  constructor(free, radius) {
+    this.half = Math.ceil((radius + 3) / CELL);
+    this.n = this.half * 2 + 1;
+    this.free = free;
+    /** Whether each is free: -1 till asked. */
+    this.ok = new Int8Array(this.n * this.n).fill(-1);
+    this.count = new Uint16Array(this.n * this.n);
+    /** How many have been found free. */
+    this.opens = 0;
+  }
+
+  x(c) {
+    return ((c % this.n) - this.half) * CELL;
+  }
+
+  z(c) {
+    return (Math.floor(c / this.n) - this.half) * CELL;
+  }
+
+  open(c) {
+    if (this.ok[c] < 0) {
+      this.ok[c] = this.free(this.x(c), this.z(c)) ? 1 : 0;
+      this.opens += this.ok[c];
+    }
+    return this.ok[c] === 1;
+  }
+
+  /** Every open cell, in an order of their own: worked out once, when first wanted. */
+  opened() {
+    if (!this.every) {
+      const list = [];
+      for (let c = 0; c < this.n * this.n; c++) if (this.open(c)) list.push(c);
+      this.every = list.map(c => [scatter(Math.imul(c + 1, 0x9e3779b1)), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+    }
+    return this.every;
+  }
+
+  /** Count, by `by`, a figure at `(x, z)` on each cell it reaches. */
+  add(x, z, by = 1) {
+    const { half, n } = this, i = Math.round(x / CELL) + half, j = Math.round(z / CELL) + half;
+    for (let b = j - 1; b <= j + 1; b++) {
+      for (let a = i - 1; a <= i + 1; a++) {
+        if (a < 0 || b < 0 || a >= n || b >= n) continue;
+        const c = b * n + a;
+        if (Math.hypot(this.x(c) - x, this.z(c) - z) < FIGURE) this.count[c] = Math.max(0, this.count[c] + by);
+      }
+    }
+  }
+
+  /** Whether no figure reaches `c` or any cell beside it. */
+  alone(c) {
+    const { n, count } = this, i = c % n, j = Math.floor(c / n);
+    for (let b = Math.max(0, j - 1); b <= Math.min(n - 1, j + 1); b++) {
+      for (let a = Math.max(0, i - 1); a <= Math.min(n - 1, i + 1); a++) if (count[b * n + a]) return false;
+    }
+    return true;
+  }
+
+  /** The first cell round `(u, v)`, square by square out to `far` cells, that `good` takes, or
+   * -1. */
+  seek(u, v, far, good) {
+    const { half, n } = this, clamp = t => Math.max(0, Math.min(n - 1, Math.round(t / CELL) + half));
+    const ci = clamp(u), cj = clamp(v);
+    if (good(cj * n + ci)) return cj * n + ci;
+    // No further than the farthest side of the grid.
+    const most = Math.min(far, Math.max(ci, cj, n - 1 - ci, n - 1 - cj));
+    for (let r = 1; r <= most; r++) {
+      // The four sides of the square, each from one corner up to the next.
+      for (let side = 0; side < 4; side++) {
+        for (let k = -r; k < r; k++) {
+          const i = side === 0 ? ci + k : side === 1 ? ci + r : side === 2 ? ci - k : ci - r;
+          const j = side === 0 ? cj - r : side === 1 ? cj + k : side === 2 ? cj + r : cj - k;
+          if (i >= 0 && j >= 0 && i < n && j < n && good(j * n + i)) return j * n + i;
+        }
+      }
+    }
+    return -1;
+  }
+}
+
+/** Where each walker is making for, by squares a figure wide, to find who makes for a place. */
+class Goals {
+  constructor() {
+    this.at = new Map();
+  }
+
+  key(x, z) {
+    return (Math.floor(x / FIGURE) + 4096) * 8192 + Math.floor(z / FIGURE) + 4096;
+  }
+
+  /** `w` makes for `(x, z)` now. */
+  set(w, x, z) {
+    this.drop(w);
+    [w.gx, w.gz] = [x, z];
+    const key = this.key(x, z);
+    if (!this.at.has(key)) this.at.set(key, []);
+    this.at.get(key).push(w);
+  }
+
+  drop(w) {
+    const list = this.at.get(this.key(w.gx, w.gz)), i = list ? list.indexOf(w) : -1;
+    if (i >= 0) list.splice(i, 1);
+  }
+
+  /** Whether any but `w` makes for somewhere within a figure's width of `(x, z)`. */
+  taken(x, z, w) {
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        for (const o of this.at.get(this.key(x + i * FIGURE, z + j * FIGURE)) ?? NONE) {
+          if (o !== w && Math.hypot(x - o.gx, z - o.gz) < FIGURE) return true;
+        }
+      }
+    }
+    return false;
+  }
+}
+
+/**
+ * The walkers of those in no room. Each walker is `{ key, x, z, heading, walking, ... }`, in
+ * tiles and radians; the rest of it is this class's own.
+ *
+ * Its life, once a frame: `place` when who is out or the island changes (cheap: a newcomer
+ * stands at once on a free place), then `work` with the frame's share of time, which builds the
+ * graph of a changed island bit by bit and then finds ways for those waiting for one, in turn;
+ * then `step` for each walker. Until the graph is ready nobody sets off. `now`, given to `place`,
+ * `work` and `step`, is the island's clock in seconds, the one the cars go by (`carAt`): it must
+ * stand still whenever the walkers do (motion off, a hall open), so a car never moves onto one.
+ */
 export class Strollers {
   constructor() {
     this.byKey = new Map();
     /** In the order they were last given. */
     this.list = [];
+    /** Whether a figure may be at a place, as `walkable` gives it, and the cells for newcomers. */
     this.free = null;
+    this.cells = null;
+    /** The graph of the island once built, and its steps while it is being built. */
     this.paths = null;
-    /** The graph of a changed island, while it is being built. */
     this.making = null;
+    /** The radius and stage the graph is built for. */
+    this.shape = [0, 0];
     this.cars = NONE;
-    /** The clock at the last search. */
-    this.searched = 0;
     this.ground = null;
     this.solid = null;
     /** How far the built part reaches from the middle, each way. */
     this.reach = LEAST;
+    /** Those waiting for a way, served from `head`. */
+    this.queue = [];
+    this.head = 0;
+    /** Where those round the fountain stand, and where each is making for. */
+    this.round = [];
+    this.goals = new Goals();
   }
 
-  /** The walkers for `keys`, in that order, on the island `around` (as `walkable` takes it)
-   * with `solid`, among `cars` (as `buildIsland` gives them). Those already out stay where
-   * they are while that is still open; the others get places spread over the island, each in an
-   * area that goes by its name. */
-  place(keys, around, solid = NONE, cars = NONE) {
-    this.cars = cars;
+  /**
+   * The walkers for `keys`, in that order, on the island `around` (as `walkable` takes it) with
+   * `solid`, among `cars` (as `buildIsland` gives them) at `now`. Those already out stay where
+   * they are while that is still open; one crossing a road goes on, or back, only while that
+   * way is still open and clear of the cars, and is otherwise moved, like one whose ground is
+   * taken, to the nearest free place. The others get places spread over the island, each in an
+   * area that goes by its name, never on anything a figure may not stand on: on an island too
+   * small for all of them, those placed last stand together on open ground.
+   */
+  place(keys, around, solid = NONE, cars = NONE, now = 0) {
     const ground = `${around.stage}|${around.radius}|${(around.plots ?? []).map(p => `${p.x}:${p.z}`).join()}`;
-    const changed = ground !== this.ground || solid !== this.solid;
+    const changed = ground !== this.ground || solid !== this.solid, fleet = cars !== this.cars;
+    this.cars = cars;
     if (changed) {
       [this.ground, this.solid] = [ground, solid];
       this.free = walkable(around, solid);
-      // The first graph is built at once; that of a changed island over the next frames.
-      this.making = this.paths ? pathSteps(this.free, around.radius ?? 0, around.stage ?? 0) : null;
-      this.paths = this.making ? null : buildPaths(this.free, around.radius ?? 0, around.stage ?? 0);
+      this.cells = new Cells(this.free, around.radius ?? 0);
+      // The graph of the new island is built in `work`, over the next frames.
+      [this.paths, this.making, this.shape] = [null, null, [around.radius ?? 0, around.stage ?? 0]];
       const built = (around.plots ?? []).reduce((far, p) => Math.max(far, Math.abs(p.x) + MARGIN, Math.abs(p.z) + MARGIN), 0);
       this.reach = Math.max(LEAST, built || (around.radius ?? 0) * 0.6);
     }
-    const kept = new Map();
+    const kept = new Map(), moved = new Set();
     for (const key of keys) {
       const w = this.byKey.get(key);
       if (!w) continue;
-      if (changed) {
-        // One on a road finishes crossing it; any other stays, and looks for a new way.
-        const crossing = w.cross && this.free(w.tx, w.tz);
-        if (!crossing && !this.free(w.x, w.z)) continue;
-        if (!crossing) this.halt(w);
-        w.path = null;
-      }
+      if ((changed || fleet) && !this.recheck(w, changed)) moved.add(w);
       kept.set(key, w);
     }
     this.byKey = kept;
-    const taken = [...kept.values()];
+    const { cells } = this;
+    cells.count.fill(0);
+    this.round = [];
+    this.goals = new Goals();
+    let onRing = 0;
+    for (const w of kept.values()) {
+      if (moved.has(w)) continue;
+      this.goals.set(w, w.gx, w.gz);
+      this.take(w);
+      onRing += this.atRing(w.x, w.z);
+    }
+    const batch = { full: [false, false, false, false], from: [0, 0], turn: 0 };
     for (const key of keys) {
-      if (kept.has(key)) continue;
-      // A newcomer needs the graph now.
-      this.work(Infinity);
-      const w = {
-        key, x: 0, z: 0, tx: 0, tz: 0, ox: 0, oz: 0, cross: false, since: 0, gone: 0, path: null, at: 0, gx: 0, gz: 0,
-        wait: 0, waited: 0, walked: 0, stretch: STRETCH[0], rolls: 0, heading: 0, walking: false,
-      };
-      const onRing = taken.filter(o => this.atRing(o.x, o.z)).length;
-      // A third of them at most are round the fountain, or the one of a very few.
-      this.settle(w, taken, onRing < Math.max(1, Math.floor(keys.length / 3)));
-      w.wait = REST[1] * this.roll(w);
-      kept.set(key, w);
-      taken.push(w);
+      let w = kept.get(key);
+      if (w && !moved.has(w)) continue;
+      if (w) {
+        // Its ground is gone: the nearest free place, looked at again once the graph is there.
+        this.settle(w, w.x, w.z, batch);
+        [w.cross, w.path, w.fresh] = [false, null, true];
+      } else {
+        w = {
+          key, x: 0, z: 0, tx: 0, tz: 0, ox: 0, oz: 0, cross: false, path: null, at: 0, gx: 0, gz: 0, home: [0, 0],
+          wait: 0, waited: 0, walked: 0, stretch: STRETCH[0], rolls: 0, heading: 0, walking: false, queued: false, fresh: true,
+        };
+        const own = [this.roll(w), this.roll(w)], wantsRing = this.roll(w) < 0.25;
+        w.home = [(own[0] * 2 - 1) * this.reach, (own[1] * 2 - 1) * this.reach];
+        // A third of them at most are round the fountain, or the one of a very few.
+        const ring = wantsRing && onRing < Math.max(1, Math.floor(keys.length / 3));
+        this.settle(w, ...w.home, batch, { ring, angle: own[0], spread: true });
+        w.heading = Math.atan2(w.x, w.z);
+        w.wait = REST[1] * this.roll(w);
+        kept.set(key, w);
+      }
+      // With the graph there it is looked at in turn, to see that it can walk from there; without,
+      // when the graph is.
+      if (this.paths) this.enqueue(w);
+      this.take(w);
+      onRing += this.atRing(w.x, w.z);
     }
     this.list = keys.map(key => kept.get(key));
     return this.list;
   }
 
-  /** Carry on for `ms` with the graph of a changed island. */
-  work(ms) {
-    if (!this.making) return;
+  /** Count `w`, where it is and where it is going, as standing there. */
+  take(w) {
+    this.cells.add(w.x, w.z);
+    if (w.tx !== w.x || w.tz !== w.z) this.cells.add(w.tx, w.tz);
+    for (const [x, z] of [[w.x, w.z], [w.tx, w.tz]]) if (Math.hypot(x, z) < ROUND_BASIN + FIGURE) this.round.push([x, z]);
+  }
+
+  /** After the island changed (`ground`, not only its cars): whether `w` may stay where it is.
+   * One on a road finishes crossing it if the far side is still open; any other stays while its
+   * ground is open, and looks for a new way. */
+  recheck(w, ground) {
+    if (!ground) return true;
+    const crossing = w.cross && this.free(w.tx, w.tz);
+    if (!crossing && !this.free(w.x, w.z)) return false;
+    if (!crossing) this.halt(w);
+    w.path = null;
+    return true;
+  }
+
+  /** Put `w` on a free place near `(u, v)`: with `spread`, first one with room round it, in the
+   * built part and in view, from which the island can be walked; then open ground off the plaza
+   * from which it can be walked; then, unless `better`, any free place; and with `ring`, first by
+   * the fountain from its own `angle` (0 to 1). Each is looked for near `(u, v)` first and then
+   * over the whole island. With no free place left it stands where the fewest already are near
+   * `(u, v)`, on open ground, and with no open ground at all on the island where the Operator
+   * starts. `batch` notes, for one placing, what is full. Returns whether it was put anywhere:
+   * with `better` it is left where it is if there is no place the island can be walked from. */
+  settle(w, u, v, batch, { ring = false, angle = 0, spread = false, better = false } = {}) {
+    const { cells, paths, reach } = this, { count } = cells;
+    const walks = c => !paths || paths.areaAt(cells.x(c), cells.z(c)) === paths.largest;
+    const plain = c => {
+      const x = cells.x(c), z = cells.z(c);
+      return !this.atRing(x, z) && Math.hypot(x - OPERATOR_START.x, z - OPERATOR_START.z) >= FIGURE;
+    };
+    const roomy = c => count[c] === 0 && cells.open(c) && cells.alone(c) && plain(c)
+      && Math.max(Math.abs(cells.x(c)), Math.abs(cells.z(c))) <= reach && walks(c)
+      && this.roomy(cells.x(c), cells.z(c)) && !this.free.hidden(cells.x(c), cells.z(c));
+    const tries = [spread && roomy, c => count[c] === 0 && cells.open(c) && plain(c) && walks(c), !better && (c => count[c] === 0 && cells.open(c))];
+    // Round the fountain; once that is full, nobody more is put there in this placing.
+    const round = () => {
+      const spot = batch.full[3] ? null : this.ringSpot(angle);
+      batch.full[3] = !spot;
+      return spot;
+    };
+    let at = -1, spot = ring ? round() : null;
+    for (let k = 0; k < tries.length && !spot && at < 0; k++) {
+      if (!tries[k] || batch.full[k]) continue;
+      at = cells.seek(u, v, NEAR, tries[k]);
+      if (at >= 0) continue;
+      if (!k) {
+        // Nowhere near has room round it: the island is getting full.
+        batch.full[k] = true;
+        continue;
+      }
+      // Over the whole island, in an order of its own, from where the last such search ended:
+      // what was taken then is still taken.
+      const every = cells.opened();
+      while (batch.from[k - 1] < every.length && !tries[k](every[batch.from[k - 1]])) batch.from[k - 1]++;
+      if (batch.from[k - 1] < every.length) at = every[batch.from[k - 1]];
+      else batch.full[k] = true;
+    }
+    if (better && at < 0) return false;
+    if (at < 0 && !spot) spot = round();
+    if (at < 0 && !spot) at = this.crowd(u, v, batch);
+    if (at >= 0) {
+      // On a cell where others stand already, a little to one side, where that is free too.
+      const x = cells.x(at), z = cells.z(at), sides = SHIFTS.filter(([i, j]) => this.free(x + i * STEP, z + j * STEP));
+      const [i, j] = sides[count[at] % sides.length];
+      spot = [x + i * STEP, z + j * STEP];
+    }
+    [w.x, w.z] = spot ?? [OPERATOR_START.x, OPERATOR_START.z];
+    [w.tx, w.tz] = [w.x, w.z];
+    this.goals.set(w, w.x, w.z);
+    return true;
+  }
+
+  /** On a full island, the open cell near `(u, v)` with the fewest on it, or, with none near, the
+   * next of all the open cells in turn; -1 with none at all. */
+  crowd(u, v, batch) {
+    const { cells } = this, { n, half, count } = cells;
+    const ci = Math.round(u / CELL) + half, cj = Math.round(v / CELL) + half;
+    let best = -1;
+    for (let j = Math.max(0, cj - CROWD); j <= Math.min(n - 1, cj + CROWD); j++) {
+      for (let i = Math.max(0, ci - CROWD); i <= Math.min(n - 1, ci + CROWD); i++) {
+        const c = j * n + i;
+        if (cells.open(c) && (best < 0 || count[c] < count[best])) best = c;
+      }
+    }
+    const every = cells.opened();
+    return best >= 0 || !every.length ? best : every[batch.turn++ % every.length];
+  }
+
+  /** A free place round the fountain, a figure from anyone there, nearest to `angle` (0 to 1)
+   * either way, or null. */
+  ringSpot(angle) {
+    const from = Math.round(angle * RING_PLACES);
+    for (let i = 0; i < RING_PLACES; i++) {
+      const a = ((from + (i % 2 ? (i + 1) / 2 : -i / 2)) / RING_PLACES) * Math.PI * 2;
+      const x = Math.cos(a) * ROUND_BASIN, z = Math.sin(a) * ROUND_BASIN;
+      if (!this.free(x, z) || Math.hypot(x - OPERATOR_START.x, z - OPERATOR_START.z) < FIGURE) continue;
+      if (this.round.some(([p, q]) => Math.hypot(x - p, z - q) < FIGURE)) continue;
+      if (this.paths && this.paths.areaOf(this.paths.near(x, z, (...line) => clearLine(this.free, ...line))) !== this.paths.largest) continue;
+      return [x, z];
+    }
+    return null;
+  }
+
+  /** Whether there is open ground straight from `(x, z)` for `STEP_OUT` points of the graph in
+   * `WAYS_OUT` of the eight directions: somewhere to walk to. */
+  roomy(x, z) {
+    let open = 0;
+    for (let i = -1; i <= 1; i++) {
+      for (let j = -1; j <= 1; j++) {
+        if (!i && !j) continue;
+        let s = 1;
+        while (s <= STEP_OUT && this.free(x + i * s * STEP, z + j * s * STEP)) s++;
+        if (s > STEP_OUT && ++open >= WAYS_OUT) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Spend about `ms` milliseconds: on the graph of a changed island while it is not ready, and
+   * then on ways for those waiting, in turn, at least one a call. `now` is the island's clock,
+   * in seconds, and `op` where the Operator stands, which nobody makes for.
+   */
+  work(ms, now = 0, op = null) {
     const until = performance.now() + ms;
-    let step = this.making.next();
-    while (!step.done && performance.now() < until) step = this.making.next();
-    if (step.done) [this.paths, this.making] = [step.value, null];
+    if (!this.paths) {
+      // Nobody out, no graph.
+      if (!this.list.length) return;
+      this.making ??= pathSteps(this.free, ...this.shape);
+      let step = this.making.next();
+      while (!step.done && performance.now() < until) step = this.making.next();
+      if (!step.done) return;
+      [this.paths, this.making] = [step.value, null];
+      // Each placed before it is looked at in turn: can it walk the island from there?
+      for (const w of this.list) if (w.fresh) this.enqueue(w);
+    }
+    for (let served = 0; this.head < this.queue.length && (!served || performance.now() < until); served++) {
+      const w = this.queue[this.head++];
+      w.queued = false;
+      if (this.byKey.get(w.key) === w) this.serve(w, op, now);
+    }
+    if (this.head > 64 && this.head * 2 > this.queue.length) [this.queue, this.head] = [this.queue.slice(this.head), 0];
+  }
+
+  /** Wait in the queue for a way, unless already waiting. */
+  enqueue(w) {
+    if (w.queued) return;
+    w.queued = true;
+    this.queue.push(w);
+  }
+
+  /** `w`'s turn in the queue: one just placed is moved if it stands where the island cannot be
+   * walked from and there is a better place; one ready to go is given a way, or waits and goes to
+   * the back. */
+  serve(w, op, now) {
+    if (w.fresh) {
+      w.fresh = false;
+      if (this.paths.areaOf(this.start(w)) !== this.paths.largest) this.move(w, ...w.home, true);
+    }
+    if (w.awake === false || w.wait > 0 || w.walking || (w.path && w.at < w.path.length - 1)) return;
+    if (!this.setOut(w, op)) {
+      w.wait = STUCK;
+      return;
+    }
+    this.next(w, op, now);
+  }
+
+  /** The point of the graph `w` can walk to straight from where it stands, or -1. */
+  start(w) {
+    return this.paths.near(w.x, w.z, (...line) => clearLine(this.free, ...line));
+  }
+
+  /** Put `w`, standing, on a free place near `(u, v)`; with `better` only on open ground from
+   * which the island can be walked, and not at all if there is none. */
+  move(w, u, v, better = false) {
+    this.cells.add(w.x, w.z, -1);
+    if (this.settle(w, u, v, { full: [false, false, false, false], from: [0, 0], turn: 0 }, { spread: better, better })) [w.cross, w.path] = [false, null];
+    this.cells.add(w.x, w.z);
   }
 
   /** Whether `(x, z)` is on the plaza's pavement, round the fountain. */
   atRing(x, z) {
     return Math.hypot(x, z) < ROUND_BASIN + FIGURE / 2;
-  }
-
-  /** Give `w` a place to start, apart from those `taken`. It is one of the few round the
-   * fountain only if `mayRing` and its name says so, or no other ground is left. */
-  settle(w, taken, mayRing) {
-    const { paths } = this;
-    const apart = (x, z, gap) => taken.every(o => Math.hypot(x - o.x, z - o.z) >= gap && Math.hypot(x - o.tx, z - o.tz) >= gap);
-    const own = [this.roll(w), this.roll(w)], wantsRing = this.roll(w) < 0.25;
-    // Nobody starts in a pocket while the largest area, from which the island can be walked,
-    // has room.
-    const open = (x, z) => !this.atRing(x, z) && Math.hypot(x - OPERATOR_START.x, z - OPERATOR_START.z) >= FIGURE;
-    const ring = () => {
-      for (let i = 0; i < 64; i++) {
-        // From its own angle, either way in turn.
-        const a = (own[0] + (i % 2 ? i + 1 : -i) / 128) * Math.PI * 2;
-        const x = Math.cos(a) * ROUND_BASIN, z = Math.sin(a) * ROUND_BASIN;
-        if (!this.free(x, z) || !apart(x, z, FIGURE)) continue;
-        const node = paths.near(x, z, (...way) => clearLine(this.free, ...way));
-        if (node >= 0 && paths.area[node] === paths.largest) return [x, z];
-      }
-      return null;
-    };
-    // The nearest to the point its name gives, in the built part: first with room round it and
-    // in view, then any free place.
-    const [u, v] = [(own[0] * 2 - 1) * this.reach, (own[1] * 2 - 1) * this.reach];
-    const near = (far, gap, good) => {
-      const node = paths.search(u, v, far, at => {
-        const x = paths.x(at), z = paths.z(at);
-        return open(x, z) && apart(x, z, gap) && good(at, x, z);
-      });
-      return node < 0 ? null : [paths.x(node), paths.z(node)];
-    };
-    const large = at => paths.area[at] === paths.largest;
-    const spot = (mayRing && wantsRing && ring())
-      || near(this.reach, ELBOW, (at, x, z) => large(at) && Math.max(Math.abs(x), Math.abs(z)) <= this.reach
-        && paths.roomy(at, STEP_OUT, WAYS_OUT) && !this.free.hidden(x, z))
-      || near(this.reach * 3, FIGURE, large)
-      || near(this.reach * 3, FIGURE, () => true)
-      || ring();
-    // With the land full there is no free place left: it stands where its name puts it.
-    [w.x, w.z] = spot ?? [u, v];
-    [w.tx, w.tz, w.gx, w.gz, w.heading] = [w.x, w.z, w.x, w.z, Math.atan2(w.x, w.z)];
   }
 
   /** The next of `w`'s own numbers, 0 to 1: the same for the same name and turn. */
@@ -177,23 +491,21 @@ export class Strollers {
     [w.tx, w.tz, w.cross] = [w.x, w.z, false];
   }
 
-  /** Move `w`, one of those placed, on by `dt` seconds. `op` is where the Operator stands, and
-   * `now` the clock the cars go by. One that is away only finishes crossing a road. */
+  /** Move `w`, one of those placed, on by `dt` seconds of the island's clock, which then reads
+   * `now`. `op` is where the Operator stands. One that is away only finishes crossing a road. */
   step(w, dt, op, now = 0) {
     if (w.awake === false && !w.cross) {
       w.walking = false;
       return;
     }
-    const left = Math.hypot(w.tx - w.x, w.tz - w.z);
-    w.walking = left > 0;
+    const to = Math.hypot(w.tx - w.x, w.tz - w.z);
+    w.walking = to > 0;
     if (!w.walking) {
       if ((w.wait -= dt) <= 0) this.next(w, op, now);
       return;
     }
-    if (w.cross) this.watch(w, now);
-    const to = Math.hypot(w.tx - w.x, w.tz - w.z), pace = STROLL_SPEED * dt;
+    const pace = STROLL_SPEED * dt;
     w.walked += Math.min(pace, to);
-    w.gone += dt;
     w.heading = Math.atan2(w.tx - w.x, w.tz - w.z);
     if (pace < to) {
       w.x += ((w.tx - w.x) / to) * pace;
@@ -215,17 +527,11 @@ export class Strollers {
     w.walked = 0;
   }
 
-  /** Start `w`'s next leg, towards the place it is making for or a new one. */
+  /** Start `w`'s next leg towards the place it is making for; with none, it joins the queue. */
   next(w, op, now) {
-    if (!this.paths) return;
     if (!w.path || w.at >= w.path.length - 1) {
-      // One search to a frame: the others look again in the next.
-      if (now && now === this.searched) return;
-      this.searched = now;
-      if (!this.setOut(w, op)) {
-        w.wait = STUCK;
-        return;
-      }
+      this.enqueue(w);
+      return;
     }
     const { path } = w, { paths } = this;
     let to = w.at + 1;
@@ -237,7 +543,7 @@ export class Strollers {
         if ((w.waited += LOOK) > PATIENCE) [w.path, w.waited] = [null, 0];
         return;
       }
-      [w.ox, w.oz, w.cross, w.since, w.gone, w.waited] = [w.x, w.z, true, now, 0, 0];
+      [w.ox, w.oz, w.cross, w.waited] = [w.x, w.z, true, 0];
     } else {
       // As far along the way as one straight open leg reaches.
       while (to + 1 < path.length && !paths.crosses(path[to], path[to + 1])) {
@@ -249,32 +555,31 @@ export class Strollers {
     [w.at, w.tx, w.tz] = [to, paths.x(path[to]), paths.z(path[to])];
   }
 
-  /** Give `w` a place to make for, far off where there is one, and the way there. */
+  /** Give `w` a place to make for, far off and in another quarter of the island where there is
+   * one, and the way there. One that can reach no point of the graph from where it stands is first moved to the
+   * nearest place that can. */
   setOut(w, op) {
-    const { paths } = this, clear = (a, b, c, d) => clearLine(this.free, a, b, c, d);
-    const start = paths.near(w.x, w.z, clear);
+    const { paths } = this;
+    let start = this.start(w);
     w.path = null;
-    if (start < 0) return false;
+    if (start < 0) {
+      this.move(w, w.x, w.z);
+      start = this.start(w);
+      if (start < 0) return false;
+    }
     const area = paths.areas[paths.area[start]];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < TRIES; i++) {
       const goal = area[Math.floor(this.roll(w) * area.length)], x = paths.x(goal), z = paths.z(goal);
-      if (i < 5 && (Math.hypot(x - w.x, z - w.z) < FAR || this.free.hidden(x, z))) continue;
+      // At first only a place in view, far off and in another quarter of the island.
+      const across = (x > 0) !== (w.x > 0) || (z > 0) !== (w.z > 0);
+      if (i < PICKY && (Math.hypot(x - w.x, z - w.z) < FAR || !across || this.free.hidden(x, z))) continue;
       if (op && Math.hypot(x - op.x, z - op.z) < FIGURE) continue;
-      if (this.list.some(o => o !== w && Math.hypot(x - o.gx, z - o.gz) < FIGURE)) continue;
-      [w.path, w.at, w.gx, w.gz] = [paths.route(start, goal), -1, x, z];
+      if (this.goals.taken(x, z, w)) continue;
+      [w.path, w.at] = [paths.route(start, goal), -1];
+      this.goals.set(w, x, z);
       return true;
     }
     return false;
-  }
-
-  /** After a pause in the middle of a road (motion off, or a look into a hall) the cars are
-   * not where they were reckoned: go back if the way on is no longer clear and the way back is. */
-  watch(w, now) {
-    if (Math.abs(now - w.since - w.gone) < 0.25) return;
-    if (!this.clearRoad(w.x, w.z, w.tx, w.tz, now) && this.clearRoad(w.x, w.z, w.ox, w.oz, now)) {
-      [w.tx, w.tz, w.ox, w.oz, w.path] = [w.ox, w.oz, w.tx, w.tz, null];
-    }
-    [w.since, w.gone] = [now, 0];
   }
 
   /** Whether no car comes near one walking from `(x, z)` to `(u, v)`, setting off at `now`. */

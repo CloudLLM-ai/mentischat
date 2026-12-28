@@ -603,7 +603,7 @@ class WorldView {
       const around = { ...this.plan, plots: this.plots, radius: this.radius };
       loose.sort((x, y) => (x.key < y.key ? -1 : 1));
       this.solid = s.solid;
-      const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, s.roadCars);
+      const walkers = this.strollers.place(loose.map(a => a.key), around, this.solid, s.roadCars, this.time);
       loose.forEach((a, i) => {
         const walker = walkers[i];
         walker.awake = a.listening;
@@ -643,7 +643,7 @@ class WorldView {
     if (this.mode !== 'island') return;
     // A changed island's greenery is built over a few frames: place again when it arrives.
     if (this.scene.solid !== this.solid) this.placeAgents();
-    this.strollers.work(STROLL_MS);
+    this.strollers.work(STROLL_MS, this.time, this.op);
     let moved = false;
     for (const walker of this.strollers.list) {
       if (this.reduced) walker.walking = false;

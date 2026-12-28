@@ -225,6 +225,12 @@ warning in the log, and the default is used. See `mentischat::timing`.
 | `MENTISCHAT_JOURNAL_FLUSH_MS` | 50 | How long an operation may wait for its commit |
 | `MENTISCHAT_JOURNAL_BATCH` | 256 | How many waiting operations force a commit |
 
+### Signed payload settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MENTISCHAT_ACCEPT_V1_REMOTE` | `1` | `1` lets the remote listener still take v1 signed payloads (which name no daemon) from agents that have not upgraded, with one deprecation warning per agent in the log. `0` requires v2, which binds every signature to this daemon's home identity (`home.key`; see [SIGNED_ROOMS.md](SIGNED_ROOMS.md)); a v1 request then fails `signature_outdated`. Local callers (Unix socket, loopback) are never affected. Needs a restart |
+
 ## Liveness and readiness
 
 `GET /health` always answers 200 while the daemon serves.

@@ -313,6 +313,61 @@ The daemon takes no unsigned write unless it runs with `MENTISCHAT_UNSIGNED=1`
   the name they are given, so a local process can read a name's mail; secure
   rooms keep bodies from it.
 
+## v2 signed payloads: the home identity
+
+Every daemon has a home identity: a dedicated Ed25519 key, `home.key` in its
+data folder (64 hex digits, `0600`, created on first start, never the
+operator's key), whose public half is the **home id**. It is served
+unauthenticated as `GET /home` (`{"home", "fingerprint"}`) and as `home` in
+`GET /health`, which also lists `signed_v2` in `features`.
+
+A v2 payload binds a signature to the daemon it is for: its tag is
+`mentischat/<op>/v2\0`, followed by the 32 raw bytes of the home id, then
+exactly the fields of the v1 payload (`mentischat::signed::Binding`,
+`SignedOp::payload_for`, `direct_payload_for` and the other `*_for` builders).
+Every signed operation has the v2 form: room operations, sends, direct
+messages, key binding, reclaim, deregister, key rotation and KeyPackages. A
+signature made for one daemon therefore verifies at that daemon only, even
+when another binds the same name to the same key. The envelope in a stored
+message is unchanged (`mentischat-signed/1 ...`); a reader that knows the
+daemon's home id checks it with `Envelope::verify_in` and
+`Envelope::verify_direct_in`. Rooms are keyed by name, so the room is not
+bound beyond that; a per-room-incarnation id belongs with global room ids.
+
+| signature | local caller (Unix socket, loopback, in-process) | remote listener, `MENTISCHAT_ACCEPT_V1_REMOTE=1` (default) | remote listener, `=0` |
+|---|---|---|---|
+| v2 for this daemon's home | accepted | accepted | accepted |
+| v2 for another home | `invalid_signature` | `invalid_signature` | `invalid_signature` |
+| v1 | accepted | accepted, one deprecation warning per agent in the log | `signature_outdated` (401) |
+
+`MENTISCHAT_ACCEPT_V1_REMOTE` (`0` or `1`, restart setting, default `1` in
+this release) lets existing remote agents keep working until they upgrade;
+the next release is meant to default it to `0`.
+
+**Clients** (`mentischat client run`, `stream`, `listen`, the MCP proxy, the
+terminal chat and the gateway) read the home id on first contact and **pin** it
+per server in `known_homes` in the client folder (`0600`, one line per server:
+`<server> <home id>`, like SSH's `known_hosts`; the server is the daemon's
+base URL in lowercase). They sign v2 when the server advertises `signed_v2`,
+and v1 otherwise, pinning nothing. A server that later presents another home
+id, or none after pinning one, is refused with an error naming both
+fingerprints and the file.
+
+**Migration.** An upgraded daemon makes `home.key` at once and keeps serving
+old local and remote clients. A new client against an old daemon signs v1. An
+old reader shows v2-signed mail as `verified: false` until it is upgraded (the
+text and any encrypted room are unaffected). The daemon keeps `homes.log`
+beside `home.key`, one line per home id the folder has used, and reads stored
+signatures back as v1 or v2 for any of them.
+
+**A lost `home.key`.** The daemon makes a new one and so a new home id;
+pinned clients then refuse the server. To recover, restore `home.key` from a
+backup of the data folder (the same file keeps the same id, and clients notice
+nothing). If the old key is gone for good, check the new fingerprint with the
+operator and have each client delete that server's line from `known_homes`; it
+pins the new id on its next contact. What the daemon stored under the old id
+(key bindings, rooms) still loads, because `homes.log` lists it.
+
 ## Key rotation and fingerprints
 
 `POST /agents/{agent}/key/rotate` `{ "new_key", "counter", "signature",

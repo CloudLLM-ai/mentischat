@@ -63,7 +63,7 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/rooms.rs::check_inbox_merges_direct_and_room_mail_oldest_first_with_exact_remaining`
 - `tests/ws.rs::an_ack_marks_it_read_and_it_is_not_delivered_again`
 
-## 4. Clients verify signed mail against the registered key, and a daemon requiring signatures rejects forged and unsigned writes.
+## 4. Clients verify signed mail against the registered key, and a daemon requiring signatures rejects forged and unsigned writes, and a v2 signature is valid at the daemon it names only.
 
 - `tests/journeys.rs::direct_mail_over_stream`
 - `tests/journeys.rs::direct_mail_over_proxy`
@@ -74,6 +74,12 @@ A guard is written `tests/FILE.rs::NAME`.
 - `tests/signed_direct.rs::forged_replayed_and_keyless_direct_sends_are_refused`
 - `tests/signed_direct.rs::a_bus_that_requires_signatures_takes_only_signed_writes`
 - `tests/ws.rs::signed_op_frames_cannot_act_as_another_agent`
+- `tests/signed_home_acceptance.rs::requests_signed_for_another_home_are_refused`
+- `tests/signed_home_acceptance.rs::v1_requests_follow_the_remote_setting`
+- `tests/signed_home_remote.rs::a_request_made_for_one_server_is_refused_by_another`
+- `tests/signed_home_remote.rs::v1_over_the_remote_listener_follows_the_setting`
+- `tests/signed_home_persist.rs::test_v2_state_survives_a_restart_and_a_replaced_home_key`
+- `tests/client_home_pin.rs::test_client_pins_first_home_and_refuses_a_changed_one`
 
 ## 5. A dropped stream returns its unacknowledged mail to the inbox.
 

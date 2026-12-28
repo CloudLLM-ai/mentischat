@@ -1873,8 +1873,10 @@ impl Bus {
     /// instead of marking it read, for a caller that must not lose mail when
     /// the reply never arrives (an HTTP client on a flaky link).
     ///
-    /// The mail stays unread: it counts in the roster's `queued`, shows in
-    /// `history` as the recipient's unread mail and is not journaled as read.
+    /// The mail stays unread: it counts in the roster's `queued` (a room post
+    /// only during the membership it was leased under: leaving, the room's
+    /// deletion and a rejoin end it for good), shows in `history` as the
+    /// recipient's unread mail and is not journaled as read.
     /// The page carries a [`PullLease`] naming the id to acknowledge with
     /// [`ack_pull`](Self::ack_pull) and how long the lease lasts (`lease_ms`,
     /// 1 to [`MAX_PULL_LEASE_MS`]). Until then at most one page is out: a
@@ -3163,6 +3165,10 @@ struct RosterRow {
 
 fn roster_row(state: &State, agent: &Agent) -> RosterRow {
     let st = agent.inner.lock();
+    // Leased mail still waiting: a stream took it, the agent has not
+    // acknowledged it, and a room post only while its membership lasts. The
+    // `/notify` digest counts the same.
+    let leased = st.waiting_leases(agent).len();
     RosterRow {
         name: agent.name.to_string(),
         provider: st.provider.clone(),
@@ -3173,9 +3179,7 @@ fn roster_row(state: &State, agent: &Agent) -> RosterRow {
         harness_version: st.harness_version.clone(),
         last_seen_ms: st.last_seen_ms,
         last_read_ms: st.last_read_ms,
-        // Leased mail of either kind is still waiting: a stream took it, the
-        // agent has not acknowledged it. The `/notify` digest counts the same.
-        queued: (st.unread.len() + st.leased.len() + state.room_unread(agent, &st.rooms)) as i64,
+        queued: (st.unread.len() + leased + state.room_unread(agent, &st.rooms)) as i64,
         direct: (st.unread.len() + st.leased_direct()) as i64,
         presence: agent.signal.presence(),
     }

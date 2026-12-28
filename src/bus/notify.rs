@@ -34,8 +34,11 @@ use crate::names::AgentName;
 /// never message bodies.
 ///
 /// Counts what `check_inbox` would return now plus the mail an open stream has
-/// leased and the agent has not acknowledged, direct and room. Mail the agent
-/// sent itself is never counted.
+/// leased and the agent has not acknowledged. A direct lease counts until it
+/// is acknowledged; a room lease only during the membership it was leased
+/// under, so leaving, the room's deletion and a rejoin do not revive it. The
+/// leases of one membership are counted from one snapshot of it: all or none.
+/// Mail the agent sent itself is never counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailDigest {
     /// Waiting messages, direct and room together, leased mail included.
@@ -147,9 +150,10 @@ impl State {
     /// [`MailDigest`] of the mail waiting for `agent`; `None` when it has
     /// left.
     ///
-    /// Locks the agent, copies what it needs, and releases it before looking
-    /// at any room (a room's lock is taken after an agent's, never held
-    /// across another).
+    /// Locks the agent, copies what it needs (asking the rooms of leased posts
+    /// whether they still count), and releases it before reading any room's
+    /// mail (a room's lock is taken after an agent's, never held across
+    /// another).
     fn digest(&self, agent: &Arc<Agent>) -> Option<MailDigest> {
         let (direct, leased, rooms) = {
             let st = agent.inner.lock();
@@ -162,9 +166,10 @@ impl State {
             // acknowledged, so it is still waiting for the agent: without it
             // a watcher beside a stream (every client since 0.3.0) never
             // sees the mail the stream took and never wakes anyone.
+            // A room post of a membership that has ended is not.
             let leased: Vec<(u64, Arc<str>, Option<Arc<str>>)> = st
-                .leased
-                .iter()
+                .waiting_leases(agent)
+                .into_iter()
                 .map(|l| {
                     (
                         l.msg.id,
@@ -221,5 +226,127 @@ impl State {
             }
         }
         Some(digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::bus::state::{Key, LEASE_CHECK_HOOK};
+    use crate::bus::{Bus, StreamSession};
+    use crate::names::{AgentName, RoomName};
+
+    fn who(s: &str) -> AgentName {
+        AgentName::parse(s).expect("name")
+    }
+
+    /// A bus where `b`, in room `r`, has had two posts of `a` leased by a
+    /// stream and acknowledged neither.
+    async fn two_leased_posts() -> (tempfile::TempDir, Arc<Bus>, StreamSession) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bus = Arc::new(Bus::new(&dir.path().join("mail")).expect("bus"));
+        let r = RoomName::parse("r").expect("room");
+        for n in ["a", "b"] {
+            bus.register(&who(n)).await.expect("register");
+        }
+        bus.create_room(&who("a"), &r, false, None)
+            .await
+            .expect("create");
+        bus.join_room(&who("b"), &r).await.expect("join");
+        let stream = bus.open_stream(&who("b")).expect("stream");
+        for body in ["p1", "p2"] {
+            bus.send_room(&who("a"), &r, body.into())
+                .await
+                .expect("post");
+        }
+        let pushed = bus.stream_push(&stream).expect("push").expect("mail");
+        assert_eq!(pushed.messages.len(), 2);
+        // The caller keeps the stream: it holds the lease for the test's length.
+        (dir, bus, stream)
+    }
+
+    /// Arm the seam: when the counting pass has read the room's answer for the
+    /// first lease, `b` leaves the room on another thread, and the pass waits
+    /// until the room has dropped the member. The thread's last step takes
+    /// `b`'s lock, which the pass holds, so it finishes after the pass.
+    fn leave_during_the_count(
+        bus: &Arc<Bus>,
+    ) -> Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (bus, out) = (bus.clone(), slot.clone());
+        LEASE_CHECK_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let r = RoomName::parse("r").expect("room");
+                // Not `active`: it takes b's lock, which the pass holds.
+                let state = bus.open().expect("open");
+                let room = state.live_room(&r).expect("room");
+                let leaver = {
+                    let (bus, r) = (bus.clone(), r.clone());
+                    std::thread::spawn(move || {
+                        let state = bus.open().expect("open");
+                        let agent = state.agent("b", Key::fold("b").as_str()).expect("agent");
+                        state.leave_room(&agent, &r).expect("leave");
+                    })
+                };
+                // The pass holds b's lock while it waits here, so a leaver
+                // that panics or blocks must fail the test, not hang it: the
+                // panic unwinds out of the hook and releases the lock.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while room
+                    .inner
+                    .lock()
+                    .members
+                    .get(Key::fold("b").as_str())
+                    .is_some()
+                {
+                    assert!(!leaver.is_finished(), "the leaver ended without leaving");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the leaver did not remove b from the room in time"
+                    );
+                    std::thread::yield_now();
+                }
+                *out.lock().expect("slot") = Some(leaver);
+            }));
+        });
+        slot
+    }
+
+    /// A leave that lands between two leased posts of one membership, while
+    /// the digest is counting, cannot split them: both count or neither.
+    #[tokio::test]
+    async fn test_a_leave_during_the_digest_does_not_split_a_membership() {
+        let (_d, bus, _stream) = two_leased_posts().await;
+        let slot = leave_during_the_count(&bus);
+        let watcher = bus.open_notify(&who("b")).expect("watch");
+        let digest = bus.notify_digest(&watcher).expect("digest");
+        assert!(
+            digest.unread == 0 || digest.unread == 2,
+            "a partial snapshot of one membership: {}",
+            digest.unread
+        );
+        let leaver = slot.lock().expect("slot").take().expect("hook ran");
+        leaver.join().expect("leaver");
+        assert_eq!(bus.notify_digest(&watcher).expect("digest").unread, 0);
+    }
+
+    /// The same for the roster's `queued`.
+    #[tokio::test]
+    async fn test_a_leave_during_the_roster_does_not_split_a_membership() {
+        let (_d, bus, _stream) = two_leased_posts().await;
+        let slot = leave_during_the_count(&bus);
+        let roster = bus.list_agents().await.expect("roster");
+        let queued = roster
+            .agents
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("b"))
+            .map(|a| a.queued);
+        assert!(
+            matches!(queued, Some(0 | 2)),
+            "a partial snapshot: {queued:?}"
+        );
+        let leaver = slot.lock().expect("slot").take().expect("hook ran");
+        leaver.join().expect("leaver");
     }
 }

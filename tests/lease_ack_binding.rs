@@ -348,3 +348,136 @@ async fn test_live_old_stream_after_leave_and_rejoin_does_not_block_new_membersh
     drop(stream);
     assert!(plain(&bus).await.messages.is_empty());
 }
+
+/// What `b` has waiting: the roster's count, and the `/notify` digest's count
+/// and rooms.
+async fn waiting(bus: &Bus) -> (i64, usize, Vec<String>) {
+    let roster = bus.list_agents().await.unwrap();
+    let queued = roster.agents.iter().find(|a| a.name == "B").unwrap().queued;
+    let watcher = bus.open_notify(&name("b")).unwrap();
+    let digest = bus.notify_digest(&watcher).unwrap();
+    (queued, digest.unread, digest.rooms)
+}
+
+/// A room post a stream took and never acknowledged is not unread once its
+/// reader has left the room: it cannot come back. Direct mail still is.
+#[tokio::test]
+async fn test_leased_room_post_is_not_unread_after_leaving() {
+    let (_d, bus, _clock) = setup().await;
+    let stream = bus.open_stream(&name("b")).unwrap();
+    post(&bus, "p1").await;
+    bus.send(&name("a"), &name("b"), "d1".into()).await.unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 2);
+    assert_eq!(waiting(&bus).await, (2, 2, vec!["r".to_string()]));
+
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (1, 1, vec![]));
+
+    // A new membership does not bring the old one's post back either.
+    bus.join_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (1, 1, vec![]));
+}
+
+/// The same when the room is deleted, and for a post an HTTP pull leased.
+#[tokio::test]
+async fn test_leased_room_post_is_not_unread_after_its_room_is_gone() {
+    let (_d, bus, _clock) = setup().await;
+    post(&bus, "p1").await;
+    assert_eq!(bodies(&lease_one(&bus).await), ["p1"]);
+    assert_eq!(waiting(&bus).await, (1, 1, vec!["r".to_string()]));
+
+    bus.leave_room(&name("a"), &room("r")).await.unwrap();
+    bus.leave_room(&name("b"), &room("r")).await.unwrap();
+    assert_eq!(waiting(&bus).await, (0, 0, vec![]));
+}
+
+/// What `bob` has waiting, in full: the roster's `queued` and the `/notify`
+/// digest's count, rooms, senders and newest id.
+async fn waiting_of_bob(bus: &Bus) -> (i64, mentischat::bus::MailDigest) {
+    let roster = bus.list_agents().await.unwrap();
+    let queued = roster
+        .agents
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("bob"))
+        .unwrap()
+        .queued;
+    let watcher = bus.open_notify(&name("bob")).unwrap();
+    (queued, bus.notify_digest(&watcher).unwrap())
+}
+
+/// An admin deletes a signed room while `bob`, who holds a stream lease of its
+/// post, is still seated. The name is then recreated: the old post does not
+/// come back through the new room, and only mail of the new room counts, in
+/// the roster, the digest's count, rooms and senders, and its newest id.
+#[tokio::test]
+async fn test_leased_room_post_does_not_survive_an_admin_deletion_and_recreation() {
+    use mentischat::signed::{register_key_payload, Keypair, SignedOp};
+
+    let (_d, bus, _clock) = bus_with_clock("ack_admin_delete", Retention::default());
+    let keys = [Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32])];
+    for (who, k) in ["alice", "bob"].into_iter().zip(&keys) {
+        register(&bus, &[who]).await;
+        let key = k.public();
+        let sig = k.sign(&register_key_payload(who, &key));
+        bus.register_key(&name(who), key, &sig).await.unwrap();
+    }
+    let op = |who: &'static str, k: &Keypair, counter: u64, op: SignedOp| {
+        let bus = bus.clone();
+        let signature = k.sign(&op.payload("r", who, counter));
+        async move {
+            bus.signed_op(mentischat::bus::SignedRequest {
+                agent: name(who),
+                room: room("r"),
+                counter,
+                op,
+                signature,
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let create = || SignedOp::Create {
+        description: String::new(),
+        public: true,
+    };
+    let say = |body: &str| SignedOp::Send { body: body.into() };
+
+    op("alice", &keys[0], 1, create()).await;
+    op("bob", &keys[1], 1, SignedOp::Join).await;
+    let stream = bus.open_stream(&name("bob")).unwrap();
+    op("alice", &keys[0], 2, say("old")).await;
+    let pushed = bus.stream_push(&stream).unwrap().unwrap();
+    assert_eq!(pushed.messages.len(), 1);
+    let old_id: u64 = pushed.messages[0].id.parse().unwrap();
+    let (queued, digest) = waiting_of_bob(&bus).await;
+    assert_eq!((queued, digest.unread), (1, 1));
+
+    // Bob is still seated when the admin deletes the room.
+    op("alice", &keys[0], 3, SignedOp::DeleteRoom).await;
+    let (queued, digest) = waiting_of_bob(&bus).await;
+    assert_eq!((queued, digest.unread, digest.newest), (0, 0, 0));
+    assert!(digest.rooms.is_empty() && digest.from.is_empty());
+
+    // The name is recreated and Bob joins it: still nothing of the old room.
+    op("alice", &keys[0], 4, create()).await;
+    op("bob", &keys[1], 2, SignedOp::Join).await;
+    let (queued, digest) = waiting_of_bob(&bus).await;
+    assert_eq!((queued, digest.unread, digest.newest), (0, 0, 0));
+
+    op("alice", &keys[0], 5, say("new")).await;
+    let (queued, digest) = waiting_of_bob(&bus).await;
+    assert_eq!((queued, digest.unread), (1, 1));
+    assert_eq!(digest.rooms, ["r"]);
+    assert_eq!(digest.from.len(), 1);
+    assert!(digest.from[0].eq_ignore_ascii_case("alice"));
+    assert!(digest.newest > old_id);
+    let page = plain_as(&bus, "bob").await;
+    // A signed post carries its envelope before the body.
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.messages[0].body.ends_with("\nnew"));
+    assert_eq!(page.messages[0].id.parse::<u64>().unwrap(), digest.newest);
+}
+
+async fn plain_as(bus: &Bus, who: &str) -> InboxPage {
+    bus.check_inbox(&name(who), 0).await.unwrap()
+}

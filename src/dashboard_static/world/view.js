@@ -1,7 +1,8 @@
 // The World view: the chat drawn as a 32-bit role-playing game. The island ("god mode") has a
 // building per room and a sprite per agent; a room's hall has its members around a table with
-// speech bubbles; the Operator (a person in a tuxedo) walks about and speaks through the
-// dashboard's existing signed endpoints.
+// speech bubbles; the Conductor (the operator, a person in white tie and tails) walks about and
+// speaks through the dashboard's existing signed endpoints. The World calls the operator the
+// Conductor in everything it shows; its agent name and the requests stay the operator's.
 //
 // Data comes from feed.js (live stream, or the polled APIs), goes through state.js, and is
 // drawn by scene.js. Everything that comes from the chat (names, texts) reaches the page
@@ -23,6 +24,7 @@ import { Strollers } from './stroll.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult } from './agentmenu.js';
+import { CONDUCTOR, worldName } from './operator.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -366,7 +368,7 @@ class WorldView {
     const n = Math.max(0, this.replies.unseen - this.flights.length);
     d.repliesCount.hidden = n === 0;
     d.repliesCount.textContent = n > 99 ? '99+' : String(n);
-    d.repliesBtn.setAttribute('aria-label', `Replies to the Operator${n ? `, ${n} new` : ''} (R)`);
+    d.repliesBtn.setAttribute('aria-label', `Replies to the Conductor${n ? `, ${n} new` : ''} (R)`);
     if (!this.trayOpen || this.trayReading) return;
     const items = this.replies.items;
     const focused = d.trayList.contains(document.activeElement) ? document.activeElement.dataset.id : null;
@@ -376,7 +378,7 @@ class WorldView {
       el('button', { type: 'button', class: 'w3d-tray-item', 'data-id': item.id ?? '', title: 'Read the whole message', onclick: () => this.readReply(item) },
         el('span', { class: 'w3d-tray-who', text: item.from }),
         el('span', { class: 'w3d-tray-when', text: clock(item.ts ?? item.at) }),
-        el('span', { class: 'w3d-tray-where', text: item.room ?? 'direct to the Operator' }),
+        el('span', { class: 'w3d-tray-where', text: item.room ?? 'direct to you' }),
         el('span', { class: 'w3d-tray-line', text: this.replyLine(item) })))));
     if (focused != null) [...d.trayList.querySelectorAll('button')].find(x => x.dataset.id === focused)?.focus({ preventScroll: true });
   }
@@ -419,7 +421,7 @@ class WorldView {
     d.trayRead.replaceChildren(
       el('div', { class: 'w3d-tray-actions' }, back, enter, page),
       el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: item.from }),
-        el('span', { class: 'w3d-d-when', text: `${item.room ?? `to ${item.to ?? 'the Operator'}`} · ${clock(item.ts ?? item.at)}` })),
+        el('span', { class: 'w3d-d-when', text: `${item.room ?? `to ${item.to == null || lower(item.to) === lower(this.world.operator) ? 'you' : item.to}`} · ${clock(item.ts ?? item.at)}` })),
       text, note);
     back.focus({ preventScroll: true });
     if (item.id == null) { note.textContent = 'This message has no id to fetch it by.'; return; }
@@ -1278,7 +1280,7 @@ class WorldView {
   makeBubble(b) {
     const text = el('span', { class: 'w3d-bubble-text' });
     const node = el('button', { type: 'button', class: `w3d-bubble w3d-bubble-${b.kind}`, tabindex: '-1' },
-      el('span', { class: 'w3d-bubble-name', text: b.from }), text);
+      el('span', { class: 'w3d-bubble-name', text: b.kind === 'operator' ? CONDUCTOR : worldName(b.from, this.world.operator) }), text);
     // Kept from the press: in some browsers a click does not say what made it.
     let pressed = '';
     node.addEventListener('pointerdown', e => { pressed = e.pointerType; });
@@ -1355,7 +1357,7 @@ class WorldView {
       const a = sp && this.world.agents.get(sp.key);
       if (!a) { tip.hidden = true; return; }
       const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.name ?? r).slice(0, 6).join(', ');
-      tip.append(el('strong', { text: a.name + (a.operator ? ' (operator)' : '') }),
+      tip.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
         el('div', { text: [a.listening || a.operator ? 'listening' : 'away (asleep)', a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
         el('div', { class: 'w3d-tip-muted', text: rooms || 'in no room' }));
     } else { tip.hidden = true; return; }
@@ -1659,7 +1661,7 @@ class WorldView {
     if (!m.verified) text.append(el('span', { class: 'w3d-unverified', text: '? signature did not check out — ' }));
     text.append(document.createTextNode(m.body ?? '(no text)'));
     const line = el('li', { class: 'w3d-chat-line' }, portrait, el('div', { class: 'w3d-d-body' },
-      el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: m.from + (operator ? ' (operator)' : '') }),
+      el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: operator ? CONDUCTOR : m.from }),
         el('span', { class: 'w3d-d-when', text: clock(m.ts ?? '') })), text));
     if (at === this.dIndex) line.setAttribute('aria-current', 'true');
     if (this.scrubAt !== null && at > this.scrubAt) line.classList.add('w3d-chat-later');
@@ -1880,7 +1882,7 @@ class WorldView {
     const room = this.cardRoom();
     const about = describeAgent(c.info, { ...a, operator });
     paintAvatar(d.cardPortrait, c.name, operator, 56);
-    d.cardName.textContent = c.name + (operator ? ' (the Operator: you)' : '');
+    d.cardName.textContent = operator ? `${CONDUCTOR} (you)` : c.name;
     d.cardRuns.textContent = about.runs;
     this.showCardStatus();
     d.cardKey.textContent = `key ${about.key}`;
@@ -1889,7 +1891,7 @@ class WorldView {
     const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });
     if (c.view === 'menu') {
       const list = agentActions({ name: c.name, operator }, { operator: this.world.operator, room });
-      const menu = el('div', { class: 'w3d-card-menu', role: 'menu', 'aria-label': `Actions on ${c.name}` },
+      const menu = el('div', { class: 'w3d-card-menu', role: 'menu', 'aria-label': `Actions on ${operator ? CONDUCTOR : c.name}` },
         ...list.map(x => {
           const b = btn(x.label + (x.confirm ? '…' : ''), x.id, () => this.cardAction(x.id), x.confirm ? 'w3d-danger' : '');
           b.setAttribute('role', 'menuitem');
@@ -1960,7 +1962,7 @@ class WorldView {
   // ── Speaking ─────────────────────────────────────────────────────────────
 
   labelSay(room) {
-    const d = this.dom, who = this.world.operator ?? 'Operator';
+    const d = this.dom, who = CONDUCTOR;
     d.sayLabel.textContent = room ? `${who} to ${room.name}` : `${who} to every room (/broadcast)`;
     d.sayInput.placeholder = room ? 'Say something, or /kick NAME, /pause, /broadcast TEXT' : 'Type a broadcast; it rings in every room';
   }
@@ -1990,7 +1992,7 @@ class WorldView {
     if (cmd.kind === 'error') { this.toast(cmd.message, false); return; }
     const via = [...this.world.rooms.values()].find(r => !r.secure && r.members.some(m => lower(m) === lower(this.world.operator)))?.name ?? null;
     const req = requestFor(cmd, room?.name ?? null, via);
-    if (!req) { this.toast('There is no room the Operator can post in.', false); return; }
+    if (!req) { this.toast('There is no room the Conductor can post in.', false); return; }
     if (this.sending) return;
     this.sending = true;
     // Noted before the request, so a reply quicker than the answer still counts.

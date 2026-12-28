@@ -89,6 +89,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(super) static DEREG_HOOK: std::cell::RefCell<Option<DeregHook>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static LEASE_CHECK_HOOK: std::cell::RefCell<Option<DeregHook>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static BIND_HOOK: std::cell::RefCell<Option<BindHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -181,14 +183,41 @@ pub(super) struct Leased {
     pub expires_ms: Option<u64>,
 }
 
-impl Leased {
-    /// Whether the message is still unread mail of `agent`, the lease's owner:
-    /// direct mail is, and a room post while the membership it was leased
-    /// under lasts. Takes the room's lock.
-    pub(super) fn is_waiting(&self, agent: &Agent) -> bool {
-        self.room
-            .as_ref()
-            .is_none_or(|room| room.is_current(agent, self.member_gen))
+/// What each room said about the agent's membership during one counting pass:
+/// the room (by identity, so a recreated name is another room) and the
+/// generation `agent` holds in it now.
+type Memberships = Vec<(*const Room, Option<u64>)>;
+
+impl AgentState {
+    /// The leases that are still unread mail of `agent`, the owner of this
+    /// state: direct mail always, and a room post only while the membership it
+    /// was leased under lasts. Leaving, the room's deletion and a rejoin
+    /// (another generation) all end it for good.
+    ///
+    /// Asks each distinct room once, so every lease of one membership gets the
+    /// same answer even when a leave lands in the middle of the pass: both
+    /// are counted or neither. Takes a room's lock, one at a time, which is
+    /// the codebase's order (the caller holds `agent`'s, never a room's).
+    pub(super) fn waiting_leases(&self, agent: &Agent) -> Vec<&Leased> {
+        let mut seen: Memberships = Vec::new();
+        self.leased
+            .iter()
+            .filter(|l| {
+                let Some(room) = l.room.as_ref() else {
+                    return true;
+                };
+                let id = Arc::as_ptr(room);
+                let now = match seen.iter().find(|(r, _)| *r == id) {
+                    Some((_, now)) => *now,
+                    None => {
+                        let now = room.current_gen(agent);
+                        seen.push((id, now));
+                        now
+                    }
+                };
+                now == Some(l.member_gen)
+            })
+            .collect()
     }
 }
 

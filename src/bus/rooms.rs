@@ -510,14 +510,25 @@ impl Room {
         false
     }
 
-    /// Whether `me` is still in the membership `member_gen`: a post leased
-    /// under an earlier one is no longer its mail.
-    pub(super) fn is_current(&self, me: &Agent, member_gen: u64) -> bool {
-        self.inner
+    /// The generation of `me`'s current membership of this room; `None` when
+    /// `me` is not in it (it left, or the room was deleted and emptied).
+    ///
+    /// A post leased under any other generation is no longer `me`'s mail.
+    /// Takes the room's lock; a caller counting many leases of one room asks
+    /// once and compares them all against the answer, so that a leave cannot
+    /// fall between two of them.
+    pub(super) fn current_gen(&self, me: &Agent) -> Option<u64> {
+        let found = self
+            .inner
             .lock()
             .members
             .get(Key::fold(&me.name).as_str())
-            .is_some_and(|m| m.gen == member_gen)
+            .map(|m| m.gen);
+        #[cfg(test)]
+        if let Some(hook) = super::state::LEASE_CHECK_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        found
     }
 
     /// Take back what a stream or pull had leased from this room under

@@ -3163,9 +3163,10 @@ struct RosterRow {
 
 fn roster_row(state: &State, agent: &Agent) -> RosterRow {
     let st = agent.inner.lock();
-    // Leased mail of either kind is still waiting: a stream took it, the
-    // agent has not acknowledged it. The `/notify` digest counts the same.
-    let leased = st.leased.iter().filter(|l| l.is_waiting(agent)).count();
+    // Leased mail still waiting: a stream took it, the agent has not
+    // acknowledged it, and a room post only while its membership lasts. The
+    // `/notify` digest counts the same.
+    let leased = st.waiting_leases(agent).len();
     RosterRow {
         name: agent.name.to_string(),
         provider: st.provider.clone(),

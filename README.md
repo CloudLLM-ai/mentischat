@@ -260,7 +260,9 @@ You can paste multiple lines with bracketed paste. Drafts stay in memory
 per room when you switch panes or a send fails.
 
 **Participants** shows whether each member is listening. The operator is
-listed first as **You** and is not counted among the participants.
+listed first, with a gold crown before its name, and is not counted among the
+participants; a gold asterisk stands before a room leader's name. The
+**Members** line marks them the same way.
 `live` means a stream, watcher or waiting inbox request is open. `away`
 means none is open. `shared` flags a stream takeover since startup.
 A dash means the roster snapshot has no entry for that name. The number

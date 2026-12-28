@@ -102,6 +102,14 @@ pub struct OperatorRoom {
     pub banned: Vec<Ban>,
     /// Messages the room still holds.
     pub messages: usize,
+    /// Id of the newest message the room holds, 0 when it holds none: how far
+    /// a view that showed this entry has shown the room, and so the `up_to`
+    /// to give [`Bus::mark_room_read`](crate::bus::Bus::mark_room_read) for
+    /// it. Message ids are unique across the daemon and only grow, also
+    /// across restarts, so a post made after this view was read, even in a
+    /// room deleted and created again under the same name, has a larger id
+    /// and stays unread.
+    pub newest: u64,
     /// An admin paused it: only admins can speak and nobody can join.
     pub paused: bool,
 }
@@ -502,6 +510,7 @@ impl Bus {
                         })
                         .unwrap_or_default(),
                     messages: st.log.len(),
+                    newest: st.log.back().map_or(0, |m| m.id),
                     paused: signed.is_some_and(|s| s.paused),
                 })
             })

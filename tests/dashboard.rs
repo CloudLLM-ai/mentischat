@@ -810,6 +810,105 @@ async fn a_shown_room_is_marked_read_and_a_fetch_marks_nothing() {
     assert_eq!(r.status, 404, "{}", r.body);
 }
 
+/// The overview gives each room's newest message id, the cutoff Mark all read
+/// sends: a post made after the overview was read stays unread, and so do the
+/// posts of a room deleted and created again under the same name.
+#[tokio::test]
+async fn the_overview_gives_each_rooms_newest_id_and_later_posts_survive_it() {
+    let (_d, bus, app) = app_with(Some("424242"));
+    let cookie = login(&app).await;
+    let overview = || async {
+        send(&app, get("/dashboard/api/overview", Some(&cookie)))
+            .await
+            .json()
+    };
+    let create = || {
+        act(
+            &app,
+            &cookie,
+            "/rooms",
+            json!({ "room": "ops", "public": true }),
+        )
+    };
+    let r = create().await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        room_of(&overview().await, "ops")["newest"],
+        0,
+        "an empty room"
+    );
+    let vega = Keypair::from_seed([1; 32]);
+    common::register(&bus, &["Vega"]).await;
+    bus.register_key(
+        &common::name("Vega"),
+        vega.public(),
+        &vega.sign(&register_key_payload("Vega", &vega.public())),
+    )
+    .await
+    .unwrap();
+    let say = |counter: u64, op: SignedOp| SignedRequest {
+        agent: common::name("Vega"),
+        room: common::room("ops"),
+        counter,
+        signature: vega.sign(&op.payload("ops", "Vega", counter)),
+        op,
+    };
+    let post = |counter: u64, text: &str| {
+        let body = text.to_string();
+        let request = say(counter, SignedOp::Send { body });
+        async { bus.signed_op(request).await.unwrap() }
+    };
+    let unread = |o: &Value| {
+        room_of(o, "ops")["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["agent"] == "Operator")
+            .unwrap()["unread"]
+            .as_u64()
+            .unwrap()
+    };
+    bus.signed_op(say(10, SignedOp::Join)).await.unwrap();
+    post(11, "one").await;
+    post(12, "two").await;
+
+    let shown = overview().await;
+    let newest = room_of(&shown, "ops")["newest"].as_u64().unwrap();
+    let page = bus
+        .room_history(&common::name("Vega"), &common::room("ops"), None)
+        .await
+        .unwrap();
+    let two: u64 = page.messages.last().unwrap().id.parse().unwrap();
+    assert_eq!(newest, two, "the newest message the room holds");
+    assert_eq!(unread(&shown), 2);
+
+    post(13, "three").await;
+    let r = act(&app, &cookie, "/rooms/ops/read", json!({ "upTo": newest })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        unread(&overview().await),
+        1,
+        "the post after the cutoff stays unread"
+    );
+
+    let r = act(&app, &cookie, "/rooms/ops/delete", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = create().await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    bus.signed_op(say(20, SignedOp::Join)).await.unwrap();
+    post(21, "four").await;
+    let again = overview().await;
+    assert!(room_of(&again, "ops")["newest"].as_u64().unwrap() > newest);
+    assert_eq!(unread(&again), 1);
+    let r = act(&app, &cookie, "/rooms/ops/read", json!({ "upTo": newest })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        unread(&overview().await),
+        1,
+        "an old cutoff does not reach the new room's posts"
+    );
+}
+
 /// The operator agent runs rooms from the dashboard under the room rules:
 /// it creates a room and is its admin, promotes, demotes, kicks, bans (with
 /// the key) and unbans, invites into a private room, posts signed messages

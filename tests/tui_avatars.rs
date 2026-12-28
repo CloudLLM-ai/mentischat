@@ -60,6 +60,7 @@ fn chat(support: ColorSupport) -> Dashboard {
         invited: vec![],
         banned: vec![],
         messages: NAMES.len(),
+        newest: 0,
         paused: false,
     };
     let msgs = NAMES
@@ -142,6 +143,7 @@ fn test_case_variants_share_one_badge() {
         invited: vec![],
         banned: vec![],
         messages: 1,
+        newest: 0,
         paused: false,
     };
     dash.update_rooms(

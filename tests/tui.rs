@@ -1165,6 +1165,7 @@ fn sample_rooms() -> Vec<OperatorRoom> {
             invited: vec![],
             banned: vec![],
             messages: 2,
+            newest: 0,
             paused: false,
         },
         OperatorRoom {
@@ -1194,6 +1195,7 @@ fn sample_rooms() -> Vec<OperatorRoom> {
                 public_key: None,
             }],
             messages: 2,
+            newest: 0,
             paused: false,
         },
     ]
@@ -1768,6 +1770,7 @@ fn non_admin_private_room_shows_view_only_and_clear_error() {
         invited: vec![],
         banned: vec![],
         messages: 0,
+        newest: 0,
         paused: false,
     };
     dash.update_rooms(vec![frostwire], None);
@@ -2698,6 +2701,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         invited: Vec::new(),
         banned: Vec::new(),
         messages: 0,
+        newest: 0,
     };
     let unsigned_room = OperatorRoom {
         room: "legacy".into(),
@@ -2711,6 +2715,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         invited: Vec::new(),
         banned: Vec::new(),
         messages: 0,
+        newest: 0,
     };
     let adminless_room = OperatorRoom {
         room: "orphan".into(),
@@ -2729,6 +2734,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         invited: Vec::new(),
         banned: Vec::new(),
         messages: 0,
+        newest: 0,
     };
     dash.update_rooms(
         vec![enc_room.clone(), unsigned_room, adminless_room],
@@ -3156,6 +3162,7 @@ fn join_room(name: &str, public: bool) -> OperatorRoom {
         invited: vec![],
         banned: vec![],
         messages: 0,
+        newest: 0,
         paused: false,
     }
 }

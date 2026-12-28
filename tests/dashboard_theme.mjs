@@ -93,9 +93,9 @@ function roomsPage(rooms) {
     dashboard: {operator: {name: 'Boss'}, version: '0', previews: false}, agentsTotal: 1, unread: 0, you: {name: 'Boss', direct: 0},
     agents: [], signaturesRequired: true, rooms: [...daemon].map(([name, r]) => entry(name, r)),
   });
+  const document = {getElementById: el, addEventListener() {}, querySelector: () => null, querySelectorAll: () => []};
   const context = vm.createContext({
-    document: {getElementById: el, addEventListener() {}, querySelector: () => null, querySelectorAll: () => []},
-    window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
+    document, window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
     localStorage: {getItem: () => null, setItem() {}}, MentisAgents: {noteTakeovers: () => new Map()},
     fetch: (path, opts) => new Promise(resolve => asked.push({path, upTo: opts.body && JSON.parse(opts.body).upTo, resolve})),
   });
@@ -105,6 +105,7 @@ function roomsPage(rooms) {
   const state = vm.runInContext('state', context);
   state.view = 'rooms';
   state.overview = overview();
+  context.renderRooms(); // the Rooms page is on screen
   const reply = (req, status, body) => req.resolve({ok: status === 200, status, text: async () => JSON.stringify(body)});
   // The request for `path` the page has made and not had answered, once it is made.
   const next = async path => {
@@ -123,7 +124,13 @@ function roomsPage(rooms) {
     reply(req, 200, {ok: true});
   };
   const shown = () => ({count: el('rooms-count'), page: el('app').innerHTML});
-  return {context, state, daemon, overview, reply, next, read, said, shown, actions: vm.runInContext('ACTIONS', context)};
+  // The operator types into a field of the page (or stops), so a poll does not redraw it.
+  const typeInto = (on = true) => {
+    el('app').contains = () => on;
+    document.activeElement = on ? {tagName: 'INPUT', type: 'text', id: 'room-name', getAttribute: () => null, closest: () => null} : null;
+  };
+  const waiting = () => asked.map(r => r.path);
+  return {context, state, daemon, overview, reply, next, read, said, shown, typeInto, waiting, actions: vm.runInContext('ACTIONS', context)};
 }
 
 test('unread room posts are counted for the operator, and nothing at zero', () => {
@@ -217,6 +224,37 @@ test('a partial failure names the rooms and the count marked, and a retry sends 
   (await next('/overview')).resolve({ok: false, status: 500, text: async () => '{}'});
   await Promise.all([one, two]);
   assert.deepEqual(said[2], ['All rooms marked read']);
+
+});
+
+test('Mark all read clears only the rooms and the posts the Rooms table showed', async () => {
+  const {context, state, daemon, overview, reply, next, read, said, shown, typeInto, waiting, actions} = roomsPage({lobby: [1, 2, 3], ops: [4], quiet: []});
+  // The operator is typing a new room's name, so a poll takes in new posts and
+  // a new room without drawing the table again.
+  typeInto();
+  daemon.get('lobby').ids.push(5);
+  daemon.get('quiet').ids.push(6);
+  daemon.set('fresh', {ids: [7], read: 0});
+  const poll = context.refreshOverview();
+  reply(await next('/overview'), 200, overview());
+  await poll;
+  assert.equal(state.overview.rooms.length, 4, 'the poll was taken in');
+  assert.doesNotMatch(shown().page, /fresh|quiet<\/span> <span class="badge/, 'but the table was not drawn again');
+
+  typeInto(false);
+  const click = actions.readrooms();
+  const lobby = await next('/rooms/lobby/read'), ops = await next('/rooms/ops/read');
+  assert.deepEqual([lobby.upTo, ops.upTo], [3, 4], 'the newest ids the table showed');
+  read(lobby);
+  read(ops);
+  const refresh = await next('/overview');
+  assert.deepEqual(waiting(), [], 'nothing for a room the table showed without unread posts, or did not show');
+  reply(refresh, 200, overview());
+  await click;
+  assert.deepEqual(said, [['All rooms marked read']]);
+  const unread = Object.fromEntries(state.overview.rooms.map(r => [r.room, r.members[1].unread]));
+  assert.deepEqual(unread, {lobby: 1, ops: 0, quiet: 1, fresh: 1});
+  assert.match(shown().page, />fresh<\/span> <span class="badge badge-yellow">1 unread</, 'the refresh after it draws them');
 });
 
 test('a room lists the operator first as You, without a count, and does not count it', () => {

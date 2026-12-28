@@ -160,6 +160,9 @@ const state = {
   envDrafts: {},
   openCards: new Set(),
   openFolds: new Set(), readUpTo: new Map(),
+  // What Mark all read clears: the rooms the Rooms table last drew with unread
+  // posts, each with the newest message id it showed (`{ room, upTo }`).
+  readCutoffs: [],
   newRoom: false,
   takeovers: new Map(),
   drafts: Object.create(null),
@@ -650,18 +653,19 @@ function closeAgentModal() {
   modalReturn = null;
 }
 
-// Mark every room read for the operator, each up to the newest post the page
-// showed for it (`newest` in the overview): what arrives after the click stays
-// unread, and ids only grow, so a room deleted and made again keeps its posts.
-// The rooms that fail are named with how many were marked; the next click
-// tries only the rooms still unread. A second click while the first is under
-// way does nothing.
+// Mark every room read for the operator, each up to the newest post the Rooms
+// table showed for it (`state.readCutoffs`, taken from `newest` in the
+// overview it drew): posts and rooms the table did not show stay unread, such
+// as those a poll took in without drawing it while the operator typed, and so
+// does what arrives after the click; ids only grow, so a room deleted and made
+// again keeps its posts. The rooms that fail are named with how many were
+// marked; the next click tries only the rooms still unread. A second click
+// while the first is under way does nothing.
 async function markRoomsRead() {
   if (state.markingRead) return;
   state.markingRead = true;
   try {
-    const rooms = state.overview.rooms.filter(r => roomUnread(r) && Number(r.newest) > (state.readUpTo.get(lower(r.room)) || 0))
-      .map(r => ({ room: r.room, upTo: Number(r.newest) }));
+    const rooms = state.readCutoffs.filter(r => r.upTo > (state.readUpTo.get(lower(r.room)) || 0));
     const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: r.upTo })));
     const failed = new Map();
     rooms.forEach((r, i) => {
@@ -681,7 +685,10 @@ async function markRoomsRead() {
 function renderRooms() {
   const rooms = state.overview.rooms;
   const bans = rooms.some(r => r.banned.length), unseated = state.overview.unseated || [];
-  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `${rooms.some(roomUnread) ? '<button class="btn" type="button" data-act="readrooms" title="Mark the posts in every room read for you">Mark all read</button>' : ''}<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
+  // Mark all read clears what this table shows, even after a poll that was
+  // not drawn because the operator was typing.
+  state.readCutoffs = rooms.filter(roomUnread).map(r => ({ room: r.room, upTo: Number(r.newest) }));
+  app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `${state.readCutoffs.length ? '<button class="btn" type="button" data-act="readrooms" title="Mark the posts in every room read for you">Mark all read</button>' : ''}<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
     + `<form id="create-room" class="card" ${state.newRoom ? '' : 'hidden'}><h2 class="card-title">New room</h2>
       <div class="fields">
         <label>Name<input type="text" id="room-name" name="room" required maxlength="64" autocomplete="off"></label>

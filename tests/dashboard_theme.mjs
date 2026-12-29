@@ -366,6 +366,22 @@ test('a room lists the operator first as You, without a count, and does not coun
   assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
+test('a room marks a lead beside its room role, and gives no other member a badge', () => {
+  const { app, context, state } = page();
+  state.overview.agents.push({name: 'Heron', role: 'lead', queued: 0, rooms: 1}, {name: 'Rigel', role: 'member', queued: 0, rooms: 1});
+  state.overview.rooms = [{
+    room: 'lobby', signed: true, encrypted: false, public: true, messages: 1, invited: [], banned: [],
+    members: [{agent: 'Heron', role: 'participant'}, {agent: 'Rigel', role: 'admin'}, {agent: 'Gone', role: 'participant'}],
+  }];
+  state.room = 'lobby';
+  const drawn = [];
+  Object.defineProperty(app, 'innerHTML', {get: () => drawn[0] ?? '', set: html => drawn.push(html), configurable: true});
+  context.renderRoom();
+  const row = name => app.innerHTML.split('<li>').find(li => li.includes(`<strong>${name}</strong>`)).split('</li>')[0];
+  assert.match(row('Heron'), /<span class="badge badge-yellow"[^>]*>lead<\/span><small[^>]*>Participant/);
+  for (const name of ['Rigel', 'Gone']) assert.doesNotMatch(row(name), /class="badge/, name);
+});
+
 test('the party or the table, remembered by the browser', () => {
   const { app, context, storage } = page();
   context.renderOverview();

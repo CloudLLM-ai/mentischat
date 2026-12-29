@@ -1569,10 +1569,10 @@ function renderStats() {
     <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
     <div>
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<div class="table-wrap"><table><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<div class="table-wrap"><table><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
     <div>
@@ -1634,9 +1634,9 @@ function drawEnvSection() {
         : '<span class="badge badge-blue">restart</span>';
     return `<tr class="${rowCls}">
       <td><code>${esc(e.key)}</code><div class="env-desc">${esc(e.description)}</div></td>
-      <td>${badge}</td>
-      <td>${envInputControl(e)}</td>
-      <td class="muted mono">${esc(e.default)}</td>
+      <td data-label="Effect">${badge}</td>
+      <td data-label="Value">${envInputControl(e)}</td>
+      <td data-label="Default" class="muted mono">${esc(e.default)}</td>
       <td class="actions">
         <button class="btn btn-sm btn-primary" type="button" data-act="envapply" data-key="${esc(e.key)}">Apply</button>
         <button class="btn btn-sm" type="button" data-act="envreset" data-key="${esc(e.key)}">Default</button>
@@ -1654,7 +1654,7 @@ function drawEnvSection() {
       <span><span class="badge badge-yellow">restart*</span> changed (restart pending)</span>
     </div>
     ${restartBanner}
-    <div class="table-wrap"><table>
+    <div class="table-wrap"><table class="env-table">
       <thead><tr><th>Variable</th><th>Effect</th><th>Value</th><th>Default</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>`;

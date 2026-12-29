@@ -122,9 +122,10 @@ kbd { padding: 0 5px; font-size: var(--small); color: var(--text); background: v
 .card > label select { width: 100%; }
 .world-dn { margin-top: 12px; }
 .people { list-style: none; margin-bottom: 14px; }
-.people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; border-bottom: 1px solid var(--line); }
+.people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .people small { display: block; font-size: var(--small); color: var(--text-2); }
 .people .who { white-space: normal; }
+.people .badge { margin: 0 0 3px 3px; }
 /* A room: the chat first, its people beside it, rare settings folded. */
 .room-cols { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start; }
 @media (max-width: 1100px) { .room-cols { grid-template-columns: minmax(0, 1fr); } }

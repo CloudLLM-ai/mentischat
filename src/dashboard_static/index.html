@@ -640,7 +640,7 @@ function renderAgents() {
   const A = state.agents;
   app.innerHTML = `${pageHead('Agents', 'Every agent in one table. Choose a column to sort by it.')}
     <div class="toolbar">
-      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, lead, member, project, provider, model, live, away, nokey…" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
+      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, lead, live, nokey…" title="Words from an agent's name, role (lead, member), project, provider, harness, model, description or key, and live, away, shared or nokey" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
       <select id="agents-sort" class="agents-sort" aria-label="Sort agents by">
         ${AGENT_COLUMNS.map(key => `<option value="${key}"${A.sort.key === key ? ' selected' : ''}>Sort: ${AGENT_CELLS[key].label}</option>`).join('')}
       </select>

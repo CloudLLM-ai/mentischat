@@ -118,11 +118,11 @@ function roomsPage(rooms) {
     throw new Error(`no request for ${path}; waiting: ${asked.map(r => r.path)}`);
   };
   // The daemon answers a read now, against what its rooms hold now.
-  const read = (req, fail) => {
+  const read = (req, fail, warnings) => {
     if (fail) return reply(req, 409, {message: fail});
     const r = daemon.get(decodeURIComponent(req.path.split('/')[4]));
     r.read = Math.max(r.read, Math.min(req.upTo, Math.max(0, ...r.ids)));
-    reply(req, 200, {ok: true});
+    reply(req, 200, warnings ? {ok: true, warnings} : {ok: true});
   };
   const shown = () => ({count: el('rooms-count'), page: el('app').innerHTML, note: el('refresh-note')});
   // The operator types into a field of the page (or stops), so a poll does not redraw it.
@@ -299,6 +299,27 @@ test('a room whose automatic read is still on its way is not taken as read', asy
   await click;
   assert.deepEqual(said, [['Not marked read: lobby (room is paused). 1 room marked.', false, true]]);
 
+  const again = actions.readrooms();
+  read(await next('/rooms/lobby/read'));
+  reply(await next('/overview'), 200, overview());
+  await again;
+  assert.deepEqual(said[1], ['All rooms marked read']);
+  assert.equal(daemon.get('lobby').read, 3);
+});
+
+test('a read the daemon could not save is said so and asked again, which retries the save', async () => {
+  const {daemon, overview, reply, next, read, said, actions} = roomsPage({lobby: [1, 2, 3], ops: [4]});
+  const click = actions.readrooms();
+  const lobby = await next('/rooms/lobby/read'), ops = await next('/rooms/ops/read');
+  read(lobby, null, ['ack_not_committed: the acknowledgement could not be saved to disk']);
+  read(ops);
+  reply(await next('/overview'), 200, overview());
+  await click;
+  assert.equal(said.length, 1);
+  assert.match(said[0][0], /^Marked read, but not saved to disk: lobby\./);
+  assert.equal(said[0][1], false);
+
+  // Not taken as done: the next click asks for lobby again (ops is done) and the save works.
   const again = actions.readrooms();
   read(await next('/rooms/lobby/read'));
   reply(await next('/overview'), 200, overview());

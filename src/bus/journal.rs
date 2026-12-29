@@ -409,6 +409,12 @@ impl Journal {
         self.config.sync == JournalSync::Full || pending.len() >= self.config.batch_max_ops
     }
 
+    /// Whether anything is waiting to be committed: queued ops, or a resync
+    /// owed after ops were dropped.
+    pub(super) fn has_unflushed(&self) -> bool {
+        self.owes_resync() || !self.pending.lock().is_empty()
+    }
+
     /// Take up to one batch off the front of the queue.
     pub(super) fn take_batch(&self) -> Vec<Op> {
         let mut pending = self.pending.lock();
@@ -796,9 +802,35 @@ impl Bus {
 
     /// A member's read position in `room` moved without mail handed out. A
     /// failed commit stays queued, is reported by health and retried.
-    pub(super) fn journal_position(&self, room: &crate::names::RoomName) {
-        if self.journal.is_some() {
-            let _ = self.journal_push(vec![Op::Room(room.folded(), None)]);
+    ///
+    /// # Errors
+    ///
+    /// Under `Full` sync, the failed commit's class (the position stays
+    /// queued).
+    pub(super) fn journal_position(&self, room: &crate::names::RoomName) -> Result<(), StoreFault> {
+        if self.journal.is_none() {
+            return Ok(());
+        }
+        self.journal_push(vec![Op::Room(room.folded(), None)])
+    }
+
+    /// Retry a commit an earlier read mark left queued, for a mark that
+    /// changed nothing and so queues nothing of its own: without this a
+    /// caller told "not saved" could ask again, be told "done", and lose the
+    /// mark to a crash. Only under `Full` sync (the other modes retry on
+    /// their own timer and promise nothing per call).
+    ///
+    /// # Errors
+    ///
+    /// The failed commit's class, as [`journal_position`](Self::journal_position).
+    pub(super) fn journal_retry_pending(&self) -> Result<(), StoreFault> {
+        match &self.journal {
+            Some(journal)
+                if journal.config.sync == JournalSync::Full && journal.has_unflushed() =>
+            {
+                self.flush_journal_gated(true).map(|_| ())
+            }
+            _ => Ok(()),
         }
     }
 

@@ -856,7 +856,11 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
                                     return;
                                 };
                                 // A room the operator is not in has nothing to mark.
-                                let _ = read_bus.mark_room_read(op.name(), &room, up_to);
+                                if let Ok(mark) = read_bus.mark_room_read(op.name(), &room, up_to) {
+                                    if !mark.is_durable() {
+                                        tracing::warn!(%room, "the read mark could not be saved to disk");
+                                    }
+                                }
                             })
                             .with_mail_handler(move |action| {
                                 let op = mail_operator

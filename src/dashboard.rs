@@ -2063,9 +2063,20 @@ async fn api_room_read(
         return error(&e);
     }
     match ctx.bus.mark_room_read(op.name(), &room, body.up_to) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(mark) => Json(with_warnings(json!({ "ok": true }), &mark)).into_response(),
         Err(e) => error(&e),
     }
+}
+
+/// `reply` with the read mark's durability warnings added as `warnings`, only
+/// when there are any (the shape an inbox page has): the page shows them and
+/// asks again, which retries the commit.
+fn with_warnings(mut reply: Value, mark: &crate::bus::ReadMark) -> Value {
+    let warnings = mark.warnings();
+    if !warnings.is_empty() {
+        reply["warnings"] = json!(warnings);
+    }
+    reply
 }
 
 #[derive(Deserialize)]
@@ -2214,7 +2225,7 @@ pub(crate) async fn operator_mail(
     before: Option<i64>,
 ) -> Result<Value, MailboxError> {
     op.present(bus).await?;
-    bus.read_direct_mail(op.name()).await?;
+    let mark = bus.read_direct_mail(op.name()).await?;
     let page = bus.history(op.name(), None, before).await?;
     let mut keys: HashMap<String, Option<PublicKey>> = HashMap::new();
     for m in &page.messages {
@@ -2236,5 +2247,8 @@ pub(crate) async fn operator_mail(
             })
         })
         .collect();
-    Ok(json!({ "agent": op.name().as_str(), "messages": messages, "next": page.next }))
+    Ok(with_warnings(
+        json!({ "agent": op.name().as_str(), "messages": messages, "next": page.next }),
+        &mark,
+    ))
 }

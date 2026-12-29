@@ -857,6 +857,103 @@ async fn a_shown_room_is_marked_read_and_a_fetch_marks_nothing() {
     assert_eq!(r.status, 404, "{}", r.body);
 }
 
+/// Under the journal's `sync=full` a read the journal refused to commit is
+/// reported to the page (`warnings`, like an inbox page) for both reads, and
+/// the same read asked again once the store works is committed and reports
+/// nothing.
+#[tokio::test]
+async fn a_read_the_journal_refused_is_reported_and_retried() {
+    use mentischat::bus::{JournalConfig, JournalSync, StoreFault, STORE_FILE};
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("dash"))
+            .unwrap()
+            .with_signatures_required()
+            .with_store(&dir.path().join(STORE_FILE))
+            .unwrap()
+            .with_journal(JournalConfig {
+                sync: JournalSync::Full,
+                ..JournalConfig::default()
+            })
+            .unwrap(),
+    );
+    let app = router_over(&bus, dir.path(), Some("424242"));
+    let cookie = login(&app).await;
+    let r = act(
+        &app,
+        &cookie,
+        "/rooms",
+        json!({ "room": "ops", "public": true }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let vega = Keypair::from_seed([1; 32]);
+    common::register(&bus, &["Vega"]).await;
+    bus.register_key(
+        &common::name("Vega"),
+        vega.public(),
+        &vega.sign(&register_key_payload("Vega", &vega.public())),
+    )
+    .await
+    .unwrap();
+    let say = |counter: u64, op: SignedOp| SignedRequest {
+        agent: common::name("Vega"),
+        room: common::room("ops"),
+        counter,
+        signature: vega.sign(&op.payload("ops", "Vega", counter)),
+        op,
+    };
+    bus.signed_op(say(10, SignedOp::Join)).await.unwrap();
+    bus.signed_op(say(11, SignedOp::Send { body: "one".into() }))
+        .await
+        .unwrap();
+    let body = "pong";
+    bus.send_signed(
+        &common::name("Vega"),
+        &common::name("operator"),
+        body.into(),
+        12,
+        &vega.sign(&direct_payload("Vega", "operator", 12, body)),
+    )
+    .await
+    .unwrap();
+    let newest = room_of(
+        &send(&app, get("/dashboard/api/overview", Some(&cookie)))
+            .await
+            .json(),
+        "ops",
+    )["newest"]
+        .as_u64()
+        .unwrap();
+
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let read = || act(&app, &cookie, "/rooms/ops/read", json!({ "upTo": newest }));
+    let refused = read().await;
+    assert_eq!(refused.status, 200, "{}", refused.body);
+    assert_eq!(refused.json()["ok"], true);
+    assert!(
+        refused.json()["warnings"][0]
+            .as_str()
+            .is_some_and(|w| w.starts_with("ack_not_committed")),
+        "{}",
+        refused.body
+    );
+    let mail = send(&app, get("/dashboard/api/mail", Some(&cookie)))
+        .await
+        .json();
+    assert!(mail["warnings"].is_array(), "{mail}");
+
+    bus.inject_store_fault(None);
+    // The same mark, unchanged, retries the commit the refusal left queued.
+    let saved = read().await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert!(saved.json().get("warnings").is_none(), "{}", saved.body);
+    let mail = send(&app, get("/dashboard/api/mail", Some(&cookie)))
+        .await
+        .json();
+    assert!(mail.get("warnings").is_none(), "{mail}");
+}
+
 /// The overview gives each room's newest message id, the cutoff Mark all read
 /// sends: a post made after the overview was read stays unread, and so do the
 /// posts of a room deleted and created again under the same name.

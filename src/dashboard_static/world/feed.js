@@ -330,6 +330,8 @@ export class Feed {
     if (globalThis.document?.hidden || !this.showsLatest() || upTo <= before) return;
     this.roomRead.set(key, upTo);
     Promise.resolve(this.api(`/rooms/${encodeURIComponent(room)}/read`, { method: 'POST', body: JSON.stringify({ upTo }) }))
+      // A mark the daemon read but could not save is asked again, which retries the save.
+      .then(reply => { if (reply?.warnings?.length) this.roomRead.set(key, before); })
       .catch(() => this.roomRead.set(key, before));
   }
 

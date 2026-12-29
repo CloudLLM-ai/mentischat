@@ -7,7 +7,7 @@ use std::time::Duration;
 mod common;
 
 use common::bus_with_clock;
-use mentischat::bus::{Bus, JournalConfig, Retention, STORE_FILE};
+use mentischat::bus::{Bus, JournalConfig, JournalSync, Retention, StoreFault, STORE_FILE};
 use mentischat::names::{AgentName, RoomName};
 
 fn name(raw: &str) -> AgentName {
@@ -227,4 +227,97 @@ async fn a_mark_leaves_later_leases_to_come_back() {
     drop(stream);
 
     assert_eq!(unread(&bus, &boss).await, ["two", "three"]);
+}
+
+/// A journaled bus whose commits are promised on disk (`sync=full`).
+fn full_bus(dir: &std::path::Path) -> Arc<Bus> {
+    Arc::new(
+        Bus::new(dir)
+            .unwrap()
+            .with_store(&dir.join(STORE_FILE))
+            .unwrap()
+            .with_journal(JournalConfig {
+                sync: JournalSync::Full,
+                ..JournalConfig::default()
+            })
+            .unwrap(),
+    )
+}
+
+/// A room mark the journal refused to commit says so, and asking for the same
+/// mark again once the store works commits it: a crash after that does not
+/// bring the posts back. Before, the second call changed nothing, reported
+/// success and left the mark queued.
+#[tokio::test]
+async fn a_refused_room_mark_is_reported_and_retried_by_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = full_bus(dir.path());
+    let (boss, vega, room) = party(&bus).await;
+    let shown = post(&bus, &vega, &room, "one").await;
+    post(&bus, &vega, &room, "two").await;
+
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let refused = bus.mark_room_read(&boss, &room, shown).unwrap();
+    assert!(!refused.is_durable());
+    assert_eq!(refused.warnings(), [mentischat::bus::ACK_NOT_COMMITTED]);
+    // Still refused: the retry reports it again instead of claiming success.
+    assert!(!bus
+        .mark_room_read(&boss, &room, shown)
+        .unwrap()
+        .is_durable());
+
+    bus.inject_store_fault(None);
+    let saved = bus.mark_room_read(&boss, &room, shown).unwrap();
+    assert!(saved.is_durable());
+    assert!(saved.warnings().is_empty());
+    assert_eq!(bus.journal_stats().unwrap().pending_ops, 0);
+
+    // A crash: no close, so only what the journal committed survives.
+    drop(bus);
+    let bus = full_bus(dir.path());
+    assert_eq!(unread(&bus, &boss).await, ["two"]);
+}
+
+/// A mark that nothing changed, with nothing waiting to be committed, is
+/// durable and asks the store for nothing.
+#[tokio::test]
+async fn an_unchanged_mark_with_nothing_pending_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = full_bus(dir.path());
+    let (boss, vega, room) = party(&bus).await;
+    let shown = post(&bus, &vega, &room, "one").await;
+    assert!(bus
+        .mark_room_read(&boss, &room, shown)
+        .unwrap()
+        .is_durable());
+
+    bus.inject_store_fault(Some(StoreFault::Write));
+    assert!(
+        bus.mark_room_read(&boss, &room, shown)
+            .unwrap()
+            .is_durable(),
+        "nothing was pending, so nothing could be refused"
+    );
+}
+
+/// Reading direct mail reports a refused commit and, asked again, retries it.
+#[tokio::test]
+async fn refused_direct_mail_reads_are_reported_and_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = full_bus(dir.path());
+    let (boss, vega, _room) = party(&bus).await;
+    bus.send(&vega, &boss, "direct".into()).await.unwrap();
+
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let refused = bus.read_direct_mail(&boss).await.unwrap();
+    assert!(!refused.is_durable());
+    assert_eq!(refused.warnings(), [mentischat::bus::ACK_NOT_COMMITTED]);
+
+    bus.inject_store_fault(None);
+    let saved = bus.read_direct_mail(&boss).await.unwrap();
+    assert!(saved.is_durable());
+    assert_eq!(bus.journal_stats().unwrap().pending_ops, 0);
+    drop(bus);
+    let bus = full_bus(dir.path());
+    assert!(unread(&bus, &boss).await.is_empty());
 }

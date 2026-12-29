@@ -190,6 +190,9 @@ const state = {
   // What Mark all read clears: the rooms the Rooms table last drew with unread
   // posts, each with the newest message id it showed (`{ room, upTo }`).
   readCutoffs: [],
+  // Rooms the daemon read in memory but could not save to disk (`lower name -> { room, upTo }`):
+  // Mark all read keeps offering them, as asking again retries the save.
+  readUnsaved: new Map(),
   newRoom: false,
   takeovers: new Map(),
   drafts: Object.create(null),
@@ -690,10 +693,22 @@ function closeAgentModal() {
 }
 
 // The daemon has marked `room` read for the operator up to `upTo`.
+// Whether the daemon answered a read mark with a durability warning: the room
+// is read in memory but the mark is not on disk, so it is not noted as done and
+// the next ask retries the save.
+const unsaved = reply => Boolean(reply && Array.isArray(reply.warnings) && reply.warnings.length);
+
 function noteRead(room, upTo) {
   const key = lower(room);
   state.readDone.set(key, Math.max(state.readDone.get(key) || 0, upTo));
   state.readUpTo.set(key, Math.max(state.readUpTo.get(key) || 0, upTo));
+  const owed = state.readUnsaved.get(key);
+  if (owed && owed.upTo <= upTo) state.readUnsaved.delete(key);
+}
+
+// The daemon read `room` up to `upTo` in memory but could not save that.
+function noteUnsaved(room, upTo) {
+  state.readUnsaved.set(lower(room), { room, upTo });
 }
 
 // Mark every room read for the operator, each up to the newest post the Rooms
@@ -712,9 +727,12 @@ async function markRoomsRead() {
   try {
     const rooms = state.readCutoffs.filter(r => r.upTo > (state.readDone.get(lower(r.room)) || 0));
     const done = await Promise.allSettled(rooms.map(r => post(`/rooms/${enc(r.room)}/read`, { upTo: r.upTo })));
-    const failed = new Map();
+    const failed = new Map(), notSaved = [];
     rooms.forEach((r, i) => {
-      if (done[i].status === 'fulfilled') return noteRead(r.room, r.upTo);
+      if (done[i].status === 'fulfilled') {
+        if (unsaved(done[i].value)) { noteUnsaved(r.room, r.upTo); return notSaved.push(r.room); }
+        return noteRead(r.room, r.upTo);
+      }
       // Another read may have done it meanwhile, such as the one sent when
       // the room was opened: then the room is marked, whatever this one said.
       if ((state.readDone.get(lower(r.room)) || 0) >= r.upTo) return;
@@ -723,6 +741,7 @@ async function markRoomsRead() {
     });
     const marked = rooms.length - [...failed.values()].flat().length;
     if (failed.size) toast(`Not marked read: ${[...failed].map(([why, names]) => `${names.join(', ')} (${why})`).join('; ')}. ${marked ? `${num(marked)} room${marked === 1 ? '' : 's'} marked.` : 'None marked.'}`, false, true);
+    else if (notSaved.length) toast(`Marked read, but not saved to disk: ${notSaved.join(', ')}. They come back as unread if the daemon stops now; click again to retry.`, false, true);
     else toast('All rooms marked read');
     await refreshOverview(true);
   } finally {
@@ -736,6 +755,11 @@ function renderRooms() {
   // Mark all read clears what this table shows, even after a poll that was
   // not drawn because the operator was typing.
   state.readCutoffs = rooms.filter(roomUnread).map(r => ({ room: r.room, upTo: Number(r.newest) }));
+  // A room read here whose save failed shows no unread, yet still needs the ask.
+  for (const [key, owed] of state.readUnsaved) {
+    if (!rooms.some(r => lower(r.room) === key)) { state.readUnsaved.delete(key); continue; } // the room is gone
+    if (!state.readCutoffs.some(r => lower(r.room) === lower(owed.room))) state.readCutoffs.push(owed);
+  }
   app.innerHTML = pageHead('Rooms', 'Open a room to read and post in it.', { actions: `${state.readCutoffs.length ? '<button class="btn" type="button" data-act="readrooms" title="Mark the posts in every room read for you">Mark all read</button>' : ''}<button class="btn btn-primary" type="button" data-act="newroom" aria-expanded="${!!state.newRoom}" aria-controls="create-room">New room</button>` })
     + `<form id="create-room" class="card" ${state.newRoom ? '' : 'hidden'}><h2 class="card-title">New room</h2>
       <div class="fields">
@@ -995,9 +1019,16 @@ function markShown(room, messages) {
   state.readUpTo.set(key, newest);
   // Only the daemon's answer counts as read; a failure lets the room be asked
   // again, unless something since has asked further.
-  post(`/rooms/${enc(room)}/read`, { upTo: newest }).then(() => noteRead(room, newest), () => {
+  const askAgain = () => {
     if (state.readUpTo.get(key) === newest) state.readUpTo.set(key, Math.max(before, state.readDone.get(key) || 0));
-  });
+  };
+  post(`/rooms/${enc(room)}/read`, { upTo: newest }).then(reply => {
+    if (!unsaved(reply)) return noteRead(room, newest);
+    // Read here, not saved: say so, and ask again with the next poll.
+    askAgain();
+    noteUnsaved(room, newest);
+    toast(`${room} is marked read but not saved to disk; it comes back as unread if the daemon stops now.`, false);
+  }, askAgain);
 }
 
 function drawChat(r, st, held = null) {

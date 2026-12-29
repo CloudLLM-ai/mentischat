@@ -193,6 +193,52 @@ impl Taken {
     }
 }
 
+/// What a read mark ([`Bus::mark_room_read`], [`Bus::read_direct_mail`])
+/// reports about its durability, like the `warnings` of an inbox page.
+///
+/// The mark is applied in memory either way. Under the journal's `sync=full`
+/// mode the caller is promised the mark is on disk, and
+/// [`is_durable`](Self::is_durable) is `false` when the commit was refused:
+/// the mark stays queued and a crash before a later flush brings the mail
+/// back as unread. Asking again with the same mark retries that commit.
+///
+/// # Examples
+///
+/// ```rust
+/// use mentischat::bus::ReadMark;
+///
+/// assert!(ReadMark::default().is_durable());
+/// assert!(ReadMark::default().warnings().is_empty());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadMark {
+    uncommitted: bool,
+}
+
+impl ReadMark {
+    /// A mark whose commit `refused` or not.
+    pub(crate) fn new(refused: bool) -> Self {
+        Self {
+            uncommitted: refused,
+        }
+    }
+
+    /// `false` when the journal refused to commit the mark (`sync=full`).
+    pub fn is_durable(&self) -> bool {
+        !self.uncommitted
+    }
+
+    /// The warnings to show the caller: [`ACK_NOT_COMMITTED`] when the commit
+    /// was refused, none otherwise.
+    pub fn warnings(&self) -> Vec<String> {
+        if self.uncommitted {
+            vec![model::ACK_NOT_COMMITTED.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// How a pull hands mail out: marks it read, or leases it until acknowledged.
 #[derive(Debug, Clone, Copy)]
 enum Delivery {
@@ -2585,6 +2631,11 @@ impl Bus {
     /// newest one it was shown. Nothing is handed out: later posts and direct
     /// mail stay unread, and an id at or behind what was read changes nothing.
     ///
+    /// Under the journal's `sync=full` the reply says whether the mark was
+    /// committed ([`ReadMark`]); a mark that changes nothing still retries a
+    /// commit an earlier call left pending, so asking again after a warning
+    /// is how a caller gets it saved.
+    ///
     /// # Errors
     ///
     /// `unregistered`; `room_not_found`; `not_a_member`; `shutting_down`.
@@ -2593,7 +2644,7 @@ impl Bus {
         agent: &AgentName,
         room: &RoomName,
         up_to: u64,
-    ) -> Result<(), MailErr> {
+    ) -> Result<ReadMark, MailErr> {
         // Entered before `closed` is looked at (as every writer does), and
         // held to the end: either close waits for this mark and has it in
         // its snapshot, or the mark sees the bus closed and changes nothing.
@@ -2624,20 +2675,27 @@ impl Bus {
         };
         held.settle_marked(&found, mark.member_gen, mark.through);
         drop(held);
-        if mark.moved {
-            self.journal_position(room);
-        }
-        Ok(())
+        let committed = if mark.moved {
+            self.journal_position(room)
+        } else {
+            self.journal_retry_pending()
+        };
+        Ok(ReadMark::new(committed.is_err()))
     }
 
     /// Mark all of `agent`'s waiting direct mail read, leaving its room posts
-    /// unread: what a view that shows only direct mail has shown.
+    /// unread: what a view that shows only direct mail has shown. The reply
+    /// says whether the marks were committed ([`ReadMark`]); a call with
+    /// nothing to read still retries a commit an earlier one left pending.
     ///
     /// # Errors
     ///
     /// `unregistered`; `inbox_leased` while a session holds the name's inbox;
     /// `shutting_down`.
-    pub async fn read_direct_mail(&self, agent: &AgentName) -> Result<(), MailErr> {
+    pub async fn read_direct_mail(&self, agent: &AgentName) -> Result<ReadMark, MailErr> {
+        // Whether any page's commit was refused: the one thing that carries
+        // from a page to the next.
+        let mut uncommitted = false;
         loop {
             // Held so close sees these read marks in its snapshot. Entered
             // and checked afresh for every page: a close that lands between
@@ -2653,11 +2711,14 @@ impl Bus {
                 Pulled::Leased(retry_after_ms) => {
                     return Err(lease::leased(&found.name, retry_after_ms))
                 }
-                Pulled::Nothing => return Ok(()),
+                Pulled::Nothing => {
+                    let pending = self.journal_retry_pending().is_err();
+                    return Ok(ReadMark::new(uncommitted || pending));
+                }
                 Pulled::Batch(batch) => {
-                    self.record_read(&found, &batch.messages, now);
+                    uncommitted |= self.record_read(&found, &batch.messages, now);
                     if batch.remaining == 0 {
-                        return Ok(());
+                        return Ok(ReadMark::new(uncommitted));
                     }
                 }
             }

@@ -5,7 +5,7 @@
 //
 // Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
 // with `{ agent }`. Agent-wide actions are the Agents page's:
-// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make lead and No
+// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Promote to Leader and No
 // longer lead are `POST /dashboard/api/agents/{name}/role` (roleaction.js). A whisper is a
 // signed direct message, `POST /dashboard/api/direct` with `{ to, text }`. None of them is ever
 // offered for, or sent about, the Operator itself.
@@ -37,7 +37,7 @@ export const ACTIONS = {
   whisper: { label: 'Whisper', scope: 'direct', confirm: false },
   kick: { label: 'Kick from this room', scope: 'room', confirm: true },
   ban: { label: 'Ban from this room', scope: 'room', confirm: true },
-  promote: { label: 'Promote to admin', scope: 'room', confirm: false },
+  promote: { label: 'Make ChatRoom Admin', scope: 'room', confirm: false },
   demote: { label: 'Demote from admin', scope: 'room', confirm: false },
   lead: { label: LEAD_ACTIONS.lead.label, scope: 'agent', confirm: false },
   unlead: { label: LEAD_ACTIONS.unlead.label, scope: 'agent', confirm: false },

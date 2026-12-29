@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 import { leaderKeys } from '../src/dashboard_static/world/leaders.js';
 import { LEAD_ACTIONS, leadActionId, leadRequest, leadResultText } from '../src/dashboard_static/world/roleaction.js';
-import { actionRequest, agentActions, describeAgent, failureText, resultText } from '../src/dashboard_static/world/agentmenu.js';
+import { ACTIONS, actionRequest, agentActions, describeAgent, failureText, resultText } from '../src/dashboard_static/world/agentmenu.js';
 import { HELP, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
 import { overviewToSnapshot } from '../src/dashboard_static/world/feed.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -65,13 +65,13 @@ test('the polled overview carries the role too', () => {
   assert.deepEqual(s.agents.map(a => a.lead), [true, false]);
 });
 
-test('the lead action is defined once: Make lead for a plain agent, No longer lead for a lead', () => {
+test('the lead action is defined once: Promote to Leader for a plain agent, No longer lead for a lead', () => {
   assert.equal(leadActionId(false), 'lead');
   assert.equal(leadActionId(true), 'unlead');
   assert.deepEqual(leadRequest('lead', 'Vega'), { path: '/agents/Vega/role', body: { role: 'lead' } });
   assert.deepEqual(leadRequest('unlead', 'war room'), { path: '/agents/war%20room/role', body: { role: 'member' } });
   assert.equal(leadRequest('kick', 'Vega'), null);
-  assert.equal(LEAD_ACTIONS.lead.label, 'Make lead');
+  assert.equal(LEAD_ACTIONS.lead.label, 'Promote to Leader');
   assert.equal(LEAD_ACTIONS.unlead.label, 'No longer lead');
   assert.match(leadResultText('lead', 'Vega'), /now a lead/);
 });
@@ -134,4 +134,12 @@ test('the dashboard pages offer it: the Agents page, the Overview cards, and the
 test('the dashboard serves the shared module and the notes of the roles are in the docs', () => {
   const rust = read('../src/dashboard/world.rs');
   assert.match(rust, /world_asset!\("roleaction\.js"/);
+});
+
+test('the buttons say Make ChatRoom Admin and Promote to Leader on every page', () => {
+  assert.equal(ACTIONS.promote.label, 'Make ChatRoom Admin');
+  assert.equal(ACTIONS.lead.label, 'Promote to Leader');
+  const html = read('../src/dashboard_static/index.html');
+  assert.match(html, /act\('promote', 'Make ChatRoom Admin'/);
+  assert.doesNotMatch(html, /'Make admin'|'Make lead'/);
 });

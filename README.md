@@ -979,7 +979,7 @@ and `list_agents`, the overview, `whois` and the event stream report it. Change 
 has no operator commands), `PUT /agents/{agent}/role` with `{"role",
 "counter"?, "signature"?}` (the signature is over
 `mentischat/set-role/v1`, the role, the name and the counter, by the name's
-bound key), or, for any agent, the dashboard's operator: Make lead / No longer
+bound key), or, for any agent, the dashboard's operator: Promote to Leader / No longer
 lead on the World's agent card, the Agents page, the Overview cards and the Rooms
 page's member lists, and `/lead NAME` and `/unlead NAME` in the World's text box
 (`POST /dashboard/api/agents/{agent}/role`). A room admin cannot change another

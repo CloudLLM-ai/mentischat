@@ -38,6 +38,13 @@ impl Gate {
         self.shards[thread_index() % SHARDS].0.read()
     }
 
+    /// Whether the shard the calling thread enters is held right now: a test
+    /// asks it from inside an operation to see that it is in the gate.
+    #[cfg(test)]
+    pub(super) fn is_entered_here(&self) -> bool {
+        self.shards[thread_index() % SHARDS].0.is_locked()
+    }
+
     /// Wait until every operation that entered before this call has left. The
     /// caller sets its `closed` flag first, so operations that enter later
     /// see it and do nothing.

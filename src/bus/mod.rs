@@ -60,6 +60,8 @@ mod notify;
 mod operator;
 mod ownership;
 mod park;
+#[cfg(test)]
+mod read_gate;
 mod retry;
 pub(crate) use retry::Destination;
 mod role;
@@ -2592,7 +2594,13 @@ impl Bus {
         room: &RoomName,
         up_to: u64,
     ) -> Result<(), MailErr> {
+        // Entered before `closed` is looked at (as every writer does), and
+        // held to the end: either close waits for this mark and has it in
+        // its snapshot, or the mark sees the bus closed and changes nothing.
+        let _gate = self.send_gate.enter();
         let (state, agent) = self.active(agent)?;
+        #[cfg(test)]
+        read_gate::checkpoint();
         let found =
             state
                 .rooms
@@ -2600,8 +2608,6 @@ impl Bus {
                 .ok_or_else(|| MailErr::RoomNotFound {
                     room: room.to_string(),
                 })?;
-        // Held so close sees the new position in its snapshot.
-        let _gate = self.send_gate.enter();
         match found.mark_read(&agent, up_to) {
             Some(moved) => {
                 if moved {
@@ -2626,11 +2632,15 @@ impl Bus {
     /// `unregistered`; `inbox_leased` while a session holds the name's inbox;
     /// `shutting_down`.
     pub async fn read_direct_mail(&self, agent: &AgentName) -> Result<(), MailErr> {
-        let state = self.open()?;
-        let found = state.agent(agent.as_str(), Key::fold(agent.as_str()).as_str())?;
         loop {
-            // Held so close sees these read marks in its snapshot.
+            // Held so close sees these read marks in its snapshot. Entered
+            // and checked afresh for every page: a close that lands between
+            // two pages stops the rest instead of reading past its snapshot.
             let _gate = self.send_gate.enter();
+            let state = self.open()?;
+            #[cfg(test)]
+            read_gate::checkpoint();
+            let found = state.agent(agent.as_str(), Key::fold(agent.as_str()).as_str())?;
             let now = self.now_ms();
             match state.pull_direct(&found, now, Page::limited(None)) {
                 Pulled::Gone => return Err(state.unregistered(agent.as_str())),

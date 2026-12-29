@@ -1,0 +1,185 @@
+//! Test seam and tests for the shutdown gate on the read-mark paths
+//! ([`Bus::mark_room_read`] and [`Bus::read_direct_mail`]): a read mark made
+//! while [`Bus::close`] runs is either in the snapshot close writes or
+//! refused, never applied after it.
+
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use super::Bus;
+use crate::names::{AgentName, RoomName};
+
+thread_local! {
+    static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+/// Run the installed hook, if any: called by the read paths once they hold the
+/// gate and have found the bus open, before they change anything.
+pub(super) fn checkpoint() {
+    // Taken out while it runs so a hook that reaches back in does not loop.
+    if let Some(mut hook) = HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+    }
+}
+
+fn set_hook(hook: impl FnMut() + 'static) {
+    HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn who(raw: &str) -> AgentName {
+    AgentName::parse(raw).expect("name")
+}
+
+/// Boss and Vega in `lobby`, over a bus that snapshots to its directory.
+async fn party() -> (tempfile::TempDir, Arc<Bus>, RoomName) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bus = Arc::new(Bus::new(dir.path()).expect("bus"));
+    let room = RoomName::parse("lobby").expect("room");
+    for n in ["Boss", "Vega"] {
+        bus.register(&who(n)).await.expect("register");
+    }
+    bus.create_room(&who("Vega"), &room, false, None)
+        .await
+        .expect("create");
+    bus.join_room(&who("Boss"), &room).await.expect("join");
+    (dir, bus, room)
+}
+
+/// Start `close` on another thread and return once the bus is marked closed,
+/// which is as far as it gets while an operation holds the gate.
+fn close_in_background(bus: &Arc<Bus>) -> std::thread::JoinHandle<()> {
+    let closer = {
+        let bus = bus.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(bus.close());
+        })
+    };
+    while !bus.state.closed.load(Ordering::Relaxed) {
+        assert!(!closer.is_finished(), "close ended without closing");
+        std::thread::yield_now();
+    }
+    closer
+}
+
+/// Bodies `name` finds unread after a restart from the directory's snapshot.
+async fn unread_after_restart(dir: &std::path::Path, name: &str) -> Vec<String> {
+    let bus = Bus::new(dir).expect("restart");
+    let page = bus
+        .check_inbox_limit(&who(name), 0, Some(256))
+        .await
+        .expect("inbox");
+    page.messages.iter().map(|m| m.body.to_string()).collect()
+}
+
+/// A room read mark holds the gate when it looks at the bus, so a close that
+/// starts then waits for it.
+#[tokio::test]
+async fn a_room_read_mark_is_in_the_gate_when_it_checks_the_bus() {
+    let (_dir, bus, room) = party().await;
+    let id: u64 = bus
+        .send_room(&who("Vega"), &room, "one".into())
+        .await
+        .expect("post")
+        .id
+        .parse()
+        .expect("id");
+    let watched = bus.clone();
+    set_hook(move || assert!(watched.send_gate.is_entered_here(), "not in the gate"));
+
+    bus.mark_room_read(&who("Boss"), &room, id).expect("mark");
+}
+
+/// A close that starts while a room is being marked read waits for the mark,
+/// so the snapshot holds it and a restart does not bring the post back.
+#[tokio::test]
+async fn a_room_read_mark_made_while_closing_is_in_the_snapshot() {
+    let (dir, bus, room) = party().await;
+    let id: u64 = bus
+        .send_room(&who("Vega"), &room, "one".into())
+        .await
+        .expect("post")
+        .id
+        .parse()
+        .expect("id");
+    let closer = Arc::new(std::sync::Mutex::new(None));
+    let (hooked, slot) = (bus.clone(), closer.clone());
+    set_hook(move || {
+        *slot.lock().expect("slot") = Some(close_in_background(&hooked));
+    });
+
+    bus.mark_room_read(&who("Boss"), &room, id).expect("mark");
+    closer
+        .lock()
+        .expect("slot")
+        .take()
+        .expect("hook ran")
+        .join()
+        .expect("close");
+    drop(bus);
+
+    assert!(unread_after_restart(dir.path(), "Boss").await.is_empty());
+}
+
+/// A mark that finds the bus already closed is refused and changes nothing.
+#[tokio::test]
+async fn a_room_read_mark_after_close_is_refused() {
+    let (dir, bus, room) = party().await;
+    let id: u64 = bus
+        .send_room(&who("Vega"), &room, "one".into())
+        .await
+        .expect("post")
+        .id
+        .parse()
+        .expect("id");
+    bus.close().await;
+
+    let refused = bus.mark_room_read(&who("Boss"), &room, id).unwrap_err();
+    assert_eq!(refused.code(), "shutting_down");
+    drop(bus);
+    assert_eq!(unread_after_restart(dir.path(), "Boss").await, ["one"]);
+}
+
+/// A close that lands between two pages of direct mail stops the read: it
+/// reports `shutting_down` and what the later pages held stays unread in the
+/// snapshot, instead of being read past it.
+#[tokio::test]
+async fn reading_direct_mail_stops_at_a_close_between_pages() {
+    let (dir, bus, _room) = party().await;
+    for n in 0..80 {
+        bus.send(&who("Vega"), &who("Boss"), format!("direct {n}"))
+            .await
+            .expect("send");
+    }
+    let closer = Arc::new(std::sync::Mutex::new(None));
+    let (hooked, slot) = (bus.clone(), closer.clone());
+    let mut first = true;
+    set_hook(move || {
+        if std::mem::take(&mut first) {
+            *slot.lock().expect("slot") = Some(close_in_background(&hooked));
+        }
+    });
+
+    let result = bus.read_direct_mail(&who("Boss")).await;
+    closer
+        .lock()
+        .expect("slot")
+        .take()
+        .expect("hook ran")
+        .join()
+        .expect("close");
+    drop(bus);
+
+    assert_eq!(result.unwrap_err().code(), "shutting_down");
+    let unread = unread_after_restart(dir.path(), "Boss").await;
+    assert!(
+        !unread.is_empty() && unread.len() < 80,
+        "the first page was read and the rest was not: {}",
+        unread.len()
+    );
+}

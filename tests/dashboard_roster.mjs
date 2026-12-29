@@ -96,6 +96,22 @@ test('the Overview table folds wake, last read and key, and an open one survives
   assert.equal(fold('Rigel')[1], '', 'only the one that was opened');
 });
 
+test('the Overview table shows two lines of a description, and all of it with the Details open', () => {
+  const {context, state} = overview();
+  const text = 'Plans, reviews and hands out work. '.repeat(6).trim();
+  const cell = context.agentCells({...state.overview.agents[0], description: text}, ['about']);
+  assert.ok(cell.includes(`<small class="about muted">${text}</small>`), 'the whole text is in the page');
+  const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
+  assert.match(css, /\.overview-table \.about \{[^}]*-webkit-line-clamp: 2/);
+  assert.match(css, /\.overview-table tr:has\(details\.more\[open\]\) \.about \{ display: block/);
+});
+
+test('a column hidden on a narrow screen is told under the name', () => {
+  const {context, state} = overview();
+  const cell = context.agentCells({...state.overview.agents[0], rooms: 1}, vm.runInContext('OVERVIEW_COLUMNS', context)).split('</td>')[0];
+  assert.match(cell, /<span class="under-name">DiarioBitcoin · openai · 1 room<\/span>/);
+});
+
 test('the cards, the Overview table and the Agents page share one Message button and Manage menu', () => {
   const {app, state, context} = overview();
   const agent = state.overview.agents[0], buttons = context.agentButtons(agent);

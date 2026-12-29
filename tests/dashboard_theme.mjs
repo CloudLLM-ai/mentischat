@@ -692,8 +692,8 @@ test('table columns are on the left; only buttons and a phone card\'s values are
   assert.deepEqual(right, [
     '.plot .y', // a chart's axis, not a table
     '.actions',
-    '.rooms-table td[data-label]',
     '.agents-table td[data-label]',
+    '.rooms-table td[data-label]',
   ]);
   assert.doesNotMatch(html, /text-align:\s*(right|end)|align="right"/);
 });

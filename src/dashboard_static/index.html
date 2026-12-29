@@ -483,7 +483,7 @@ const AGENT_CELLS = {
   provider: { label: 'Provider', cls: 'wide', cell: a => a.provider ? esc(a.provider) : dash },
   harness: { label: 'Harness / model', cls: 'runs', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
   listening: { label: 'Status', cell: a => listenBadge(a.presence) },
-  rooms: { label: 'Rooms', cls: 'n', cell: a => a.rooms },
+  rooms: { label: 'Rooms', cls: 'n wide', cell: a => a.rooms, under: a => `${a.rooms} room${a.rooms === 1 ? '' : 's'}` },
   unread: { label: 'Unread', cls: 'n', title: 'Direct and room messages waiting', has: a => a.queued, cell: a => `<span>${unreadCount(a)}</span>` },
   seen: { label: 'Last seen', cell: a => ago(a.seenSecsAgo) },
   key: { label: 'Key', cls: 'wide', cell: a => fp(a.fingerprint) },
@@ -506,8 +506,8 @@ function agentCells(a, keys) {
 }
 // On a screen too narrow for the `wide` columns, what they hold goes under the name.
 function underName(a, keys) {
-  const lines = keys.filter(key => AGENT_CELLS[key].cls === 'wide').map(key => AGENT_CELLS[key].cell(a)).filter(html => html !== dash);
-  return lines.length ? `<span class="under-name">${lines.join('<br>')}</span>` : '';
+  const lines = keys.map(key => AGENT_CELLS[key]).filter(c => c.cls?.includes('wide')).map(c => (c.under || c.cell)(a)).filter(html => html !== dash);
+  return lines.length ? `<span class="under-name">${lines.join(' · ')}</span>` : '';
 }
 
 // The buttons of an agent wherever one is listed (the Agents page, the Overview's cards and its

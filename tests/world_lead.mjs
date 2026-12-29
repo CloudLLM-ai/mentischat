@@ -68,14 +68,14 @@ test('the polled overview carries the role too', () => {
   assert.deepEqual(s.agents.map(a => a.lead), [true, false]);
 });
 
-test('the lead action is defined once: Promote to Leader for a plain agent, No longer lead for a lead', () => {
+test('the lead action is defined once: Make lead for a plain agent, Make member for a lead', () => {
   assert.equal(leadActionId(false), 'lead');
   assert.equal(leadActionId(true), 'unlead');
   assert.deepEqual(leadRequest('lead', 'Vega'), { path: '/agents/Vega/role', body: { role: 'lead' } });
   assert.deepEqual(leadRequest('unlead', 'war room'), { path: '/agents/war%20room/role', body: { role: 'member' } });
   assert.equal(leadRequest('kick', 'Vega'), null);
-  assert.equal(LEAD_ACTIONS.lead.label, 'Promote to Leader');
-  assert.equal(LEAD_ACTIONS.unlead.label, 'No longer lead');
+  assert.equal(LEAD_ACTIONS.lead.label, 'Make lead');
+  assert.equal(LEAD_ACTIONS.unlead.label, 'Make member');
   assert.match(leadResultText('lead', 'Vega'), /now a lead/);
 });
 
@@ -125,13 +125,11 @@ test('/lead NAME and /unlead NAME parse, are in /help, work on the island, and c
 test('the dashboard pages offer it: the Agents page, the Overview cards, and the Rooms page member lists', () => {
   const html = read('../src/dashboard_static/index.html');
   assert.match(html, /import\('\/dashboard\/assets\/world\/roleaction\.js'\)/, 'one shared definition');
-  // The Agents page menu and the room member menu both build the item with leadItem.
-  assert.ok(html.includes("menu('Manage', ["), 'the Agents page menu');
-  assert.match(html, /function agentRow\(a\)[\s\S]*?leadItem\(a\)/);
+  // The agents' menu and the room member menu both build the item with leadItem.
+  assert.match(html, /function agentButtons\(a\)[\s\S]*?menu\('Manage', \[[\s\S]*?leadItem\(a\)/);
   assert.match(html, /function renderRoom\(\)[\s\S]*?leadItem\(known\)/);
-  assert.match(html, /function partyMember\(a\)[\s\S]*?data-act="agentlead"/);
   assert.match(html, /agentlead\(el, ev\)/, 'the click is handled');
-  assert.match(html, /function leadBadge\(a\)/, 'a lead is marked');
+  assert.match(html, /const roleBadge = a =>/, 'a lead is marked');
 });
 
 test('the dashboard serves the shared module and the notes of the roles are in the docs', () => {
@@ -139,10 +137,11 @@ test('the dashboard serves the shared module and the notes of the roles are in t
   assert.match(rust, /world_asset!\("roleaction\.js"/);
 });
 
-test('the buttons say Make ChatRoom Admin and Promote to Leader on every page', () => {
+test('the buttons say Make ChatRoom Admin, Make lead and Make member on every page', () => {
   assert.equal(ACTIONS.promote.label, 'Make ChatRoom Admin');
-  assert.equal(ACTIONS.lead.label, 'Promote to Leader');
+  assert.equal(ACTIONS.lead.label, 'Make lead');
+  assert.equal(ACTIONS.unlead.label, 'Make member');
   const html = read('../src/dashboard_static/index.html');
   assert.match(html, /act\('promote', 'Make ChatRoom Admin'/);
-  assert.doesNotMatch(html, /'Make admin'|'Make lead'/);
+  assert.doesNotMatch(html, /'Make admin'|'Make lead'|'Make member'/, 'the page takes the words from roleaction.js');
 });

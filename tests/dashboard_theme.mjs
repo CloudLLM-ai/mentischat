@@ -4,9 +4,11 @@
 // party/table switch and the one-time notice of wrong PINs after a sign-in.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
 const theme = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
@@ -16,7 +18,7 @@ function page(storage = new Map()) {
   const context = vm.createContext({
     document: {getElementById: () => app, addEventListener() {}},
     window: {addEventListener() {}}, location: {}, setInterval() {},
-    fetch: () => new Promise(() => {}), URLSearchParams,
+    fetch: () => new Promise(() => {}), URLSearchParams, MentisAgents,
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
   });
   vm.runInContext(script, context);
@@ -43,7 +45,7 @@ test('the overview shows the agents as a party, each with its portrait', () => {
   assert.match(vega, /&lt;b&gt;bold&lt;\/b&gt;/, 'the description is escaped');
   assert.match(vega, /Unread<\/dt><dd>5<\/dd>/, 'a card shows the number alone');
   vm.runInContext('ACTIONS', context).layout({ dataset: { layout: 'table' } });
-  assert.match(app.innerHTML, /<td>5 <small class="muted">2 direct, 3 in rooms<\/small><\/td>/);
+  assert.match(app.innerHTML, /<td data-label="Unread" class="n has"><span>5 <small class="muted">2 direct, 3 in rooms<\/small><\/span><\/td>/);
 });
 
 test('the operator is You: a tile and a line for its direct mail, and no count without it', () => {
@@ -97,7 +99,7 @@ function roomsPage(rooms) {
   const document = {getElementById: el, addEventListener() {}, querySelector: () => null, querySelectorAll: () => []};
   const context = vm.createContext({
     document, window: {addEventListener() {}}, location: {}, setInterval() {}, URLSearchParams,
-    localStorage: {getItem: () => null, setItem() {}}, MentisAgents: {noteTakeovers: () => new Map()},
+    localStorage: {getItem: () => null, setItem() {}}, MentisAgents,
     fetch: (path, opts) => new Promise(resolve => asked.push({path, upTo: opts.body && JSON.parse(opts.body).upTo, resolve})),
   });
   vm.runInContext(script, context);
@@ -364,6 +366,22 @@ test('a room lists the operator first as You, without a count, and does not coun
   assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
+test('a room marks a lead beside its room role, and gives no other member a badge', () => {
+  const { app, context, state } = page();
+  state.overview.agents.push({name: 'Heron', role: 'lead', queued: 0, rooms: 1}, {name: 'Rigel', role: 'member', queued: 0, rooms: 1});
+  state.overview.rooms = [{
+    room: 'lobby', signed: true, encrypted: false, public: true, messages: 1, invited: [], banned: [],
+    members: [{agent: 'Heron', role: 'participant'}, {agent: 'Rigel', role: 'admin'}, {agent: 'Gone', role: 'participant'}],
+  }];
+  state.room = 'lobby';
+  const drawn = [];
+  Object.defineProperty(app, 'innerHTML', {get: () => drawn[0] ?? '', set: html => drawn.push(html), configurable: true});
+  context.renderRoom();
+  const row = name => app.innerHTML.split('<li>').find(li => li.includes(`<strong>${name}</strong>`)).split('</li>')[0];
+  assert.match(row('Heron'), /<span class="badge badge-yellow"[^>]*>lead<\/span><small[^>]*>Participant/);
+  for (const name of ['Rigel', 'Gone']) assert.doesNotMatch(row(name), /class="badge/, name);
+});
+
 test('the party or the table, remembered by the browser', () => {
   const { app, context, storage } = page();
   context.renderOverview();
@@ -420,7 +438,7 @@ test('the notice is shown and the parameter leaves the address bar', () => {
   let replaced = null;
   const context = vm.createContext({
     document: {getElementById: el, addEventListener() {}},
-    window: {addEventListener() {}}, setInterval() {}, fetch: () => new Promise(() => {}), URLSearchParams,
+    window: {addEventListener() {}}, setInterval() {}, fetch: () => new Promise(() => {}), URLSearchParams, MentisAgents,
     location: { search: '?failedAttempts=3', pathname: '/dashboard', hash: '#rooms' },
     history: { replaceState: (_s, _t, url) => { replaced = url; } },
   });
@@ -674,8 +692,8 @@ test('table columns are on the left; only buttons and a phone card\'s values are
   assert.deepEqual(right, [
     '.plot .y', // a chart's axis, not a table
     '.actions',
-    '.rooms-table td[data-label]',
     '.agents-table td[data-label]',
+    '.rooms-table td[data-label]',
   ]);
   assert.doesNotMatch(html, /text-align:\s*(right|end)|align="right"/);
 });
@@ -693,8 +711,8 @@ test('a room\'s name in Stats does not break inside the word', () => {
 });
 
 test('a card row has one value beside its label, so a number stays with its detail', () => {
-  assert.match(html, /data-label="Unread"[^>]*><span>\$\{unreadCount\(a\)\}<\/span><\/td>/);
   const { app, context, state } = page();
+  assert.match(context.agentCells(state.overview.agents[0], ['unread']), /^<td data-label="Unread"[^>]*><span>5 <small[^>]*>2 direct, 3 in rooms<\/small><\/span><\/td>$/);
   state.overview.rooms = [{room: 'app-team', public: true, signed: true, members: [{agent: 'Vega', role: 'admin'}], invited: ['Orion'], banned: [], messages: 0}];
   context.renderRooms();
   assert.match(app.innerHTML, /data-label="Members" class="n"><span>1 <span class="muted">\+1 invited<\/span><\/span><\/td>/);
@@ -729,7 +747,7 @@ test('the header shows the MentisChat version from an overview, and hides it bef
       return new Promise(() => {});
     },
     URLSearchParams, localStorage: {getItem: () => null, setItem() {}},
-    MentisAgents: {noteTakeovers: () => new Map()},
+    MentisAgents,
     history: {replaceState() {}},
   });
   vm.runInContext(script, context);

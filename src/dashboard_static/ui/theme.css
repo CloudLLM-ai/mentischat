@@ -122,9 +122,10 @@ kbd { padding: 0 5px; font-size: var(--small); color: var(--text); background: v
 .card > label select { width: 100%; }
 .world-dn { margin-top: 12px; }
 .people { list-style: none; margin-bottom: 14px; }
-.people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; border-bottom: 1px solid var(--line); }
+.people li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .people small { display: block; font-size: var(--small); color: var(--text-2); }
 .people .who { white-space: normal; }
+.people .badge { margin: 0 0 3px 3px; }
 /* A room: the chat first, its people beside it, rare settings folded. */
 .room-cols { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start; }
 @media (max-width: 1100px) { .room-cols { grid-template-columns: minmax(0, 1fr); } }
@@ -235,16 +236,15 @@ nav .nav-toggle { display: none; }
 /* ── Page furniture ───────────────────────────────────────────────────── */
 .back-link { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-family: var(--px-sm); font-size: 0.93rem; color: var(--text-2); }
 /* The top of every page: title, one line, and the page's actions on the right. */
-.page-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 20px; align-items: center; margin-bottom: 20px; }
-.page-head h1 { margin: 0; }
-.page-head .back-link { grid-column: 1; justify-self: start; }
+/* The buttons stand beside the title while its whole line fits there, and below it otherwise. The
+   text under the title adds no width of its own, so a long one wraps instead. */
+.page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 20px; }
+.page-text { flex: 1 1 auto; min-width: min(100%, 280px); max-width: 100%; display: grid; gap: 6px; }
+.page-head h1 { margin: 0; min-width: 0; overflow-wrap: break-word; }
+.page-head .back-link { justify-self: start; }
 .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.page-sub { grid-column: 1; margin: 0; color: var(--text-2); }
-.page-actions { grid-column: 2; grid-row: 1 / span 3; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: flex-end; }
-@media (max-width: 600px) {
-  .page-head { grid-template-columns: minmax(0, 1fr); }
-  .page-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }
-}
+.page-sub { width: 0; min-width: 100%; margin: 0; color: var(--text-2); }
+.page-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .section-label { font-family: var(--px-sm); font-size: 0.93rem; font-weight: 700; color: var(--blue); margin: 16px 0 10px; text-shadow: none; }
 .two-col { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .two-col.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
@@ -300,6 +300,8 @@ tr.clickable:focus-visible { outline-offset: -3px; }
 .empty { padding: 24px; text-align: center; color: var(--text-2); }
 .who { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .who .avatar { flex: none; }
+/* What stands under a name or a badge starts its own line. */
+.route, .dir-role, .about { display: block; margin-top: 2px; font-size: var(--small); overflow-wrap: anywhere; }
 .fp { font-family: var(--mono); font-size: var(--small); color: var(--brand-hi); white-space: nowrap; }
 /* Save files: a memory card in front of each room. */
 .save-file { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
@@ -311,7 +313,8 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 /* ── Party: the agents, each with its portrait ────────────────────────── */
 .party { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 22px; }
 .party > .empty { grid-column: 1 / -1; }
-.party-member { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-content: start; gap: 10px 14px; padding: 14px; color: var(--text); }
+.party-member { display: flex; flex-direction: column; gap: 10px; padding: 14px; color: var(--text); }
+.party-head { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 14px; }
 .party-member:hover, .party-member:focus-within { border-color: var(--amber); }
 .portrait { display: block; flex: none; width: 56px; height: 56px; padding: 3px; border: 2px solid var(--silver); border-radius: 3px; box-shadow: 0 0 0 2px var(--ink); background: linear-gradient(180deg, #3a54b4, #0b123c); }
 .portrait svg { display: block; width: 100%; height: 100%; }
@@ -319,12 +322,13 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .party-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .party-name { font-family: var(--font); font-size: 1.1rem; text-shadow: none; overflow-wrap: anywhere; }
 .party-id { font-size: 0.95rem; color: var(--text-2); overflow-wrap: anywhere; }
-.party-desc, .party-runs { grid-column: 1 / -1; margin: 0; font-size: 0.95rem; overflow-wrap: anywhere; }
+.party-desc, .party-runs { margin: 0; font-size: 0.95rem; overflow-wrap: anywhere; }
 .party-runs { color: var(--text-2); }
-.party-stats { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 14px; padding-top: 10px; border-top: 2px dashed var(--edge-mid); }
+/* The numbers and the buttons stand at the bottom, level across a row of cards. */
+.party-stats { margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 14px; padding-top: 10px; border-top: 2px dashed var(--edge-mid); }
 .party-stats div { min-width: 0; }
 .party-stats dt { font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
-.party-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.party-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .more { flex: 1 1 auto; }
 .more summary { min-height: var(--tap); display: flex; align-items: center; justify-content: flex-end; cursor: pointer; color: var(--text-2); }
 .more summary::after { content: ""; width: 8px; height: 8px; margin-left: 9px; border: solid var(--amber); border-width: 0 2px 2px 0; transform: rotate(45deg) translate(-2px, -2px); }
@@ -347,7 +351,7 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .menu > summary::-webkit-details-marker { display: none; }
 .menu > summary::after { content: ""; border: 5px solid transparent; border-top-color: currentColor; margin: 5px 0 0 2px; }
 .menu[open] > summary { --face: var(--amber); --lit: #ffe9a8; --shade: #c48e00; color: var(--amber-ink); }
-.menu-list { position: fixed; z-index: 500; width: 300px; max-width: calc(100vw - 16px); padding: 6px; text-align: left; white-space: normal; background: var(--panel); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
+.menu-list { position: fixed; z-index: 500; width: 300px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; padding: 6px; text-align: left; white-space: normal; background: var(--panel); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
 .menu-item { display: grid; gap: 1px; width: 100%; min-height: 48px; padding: 8px 12px; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .menu-item span { font-size: var(--small); color: var(--text-2); }
 .menu-item.danger strong { color: var(--coral); }
@@ -543,16 +547,6 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 .sort-btn:hover, .sort-btn:focus-visible { color: var(--amber); }
 .agents-table td.actions { width: 1%; }
 .agents-sort, .under-name { display: none; }
-/* Narrower than this the whole table does not fit: the buttons stay in sight. */
-@media (min-width: 601px) and (max-width: 1439px) {
-  .agents-table .wide, .rooms-table .wide { display: none; }
-  .rooms-table .under-name { display: block; }
-  .rooms-table td:first-child { min-width: 200px; }
-  .agents-table .under-name { display: block; font-size: var(--small); color: var(--text-2); }
-  .agents-table .row-actions { flex-direction: column; align-items: stretch; gap: 6px; }
-  .agents-table .row-actions .menu > summary { width: 100%; }
-  .agents-sort { display: block; }
-}
 .row-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .row-actions .btn { margin: 0; }
 .arrow { display: inline-block; margin-left: 7px; border: 5px solid transparent; }
@@ -561,8 +555,62 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 .agents-table th { padding-top: 2px; padding-bottom: 2px; }
 .agents-table td, .agents-table th { padding-left: 6px; padding-right: 6px; }
 .agents-table .fp { font-size: var(--small); }
-@media (max-width: 600px) {
-  .agents-sort { display: block; flex: 1 1 100%; }
+/* A long name wraps rather than push the buttons out of sight. */
+.agents-table .who { white-space: normal; }
+.agents-table .who strong { overflow-wrap: anywhere; }
+.agents-table .badge { margin-right: 0; }
+.overview-table { font-size: 0.93rem; }
+/* In Stats a long name wraps between its parts, and the badge or provider goes under it. */
+.count-table .who { flex-wrap: wrap; gap: 2px 8px; white-space: normal; }
+.count-table .who strong { max-width: calc(100% - 32px); }
+.count-table .save-file { overflow-wrap: break-word; }
+@media (min-width: 1200px) {
+  .agents-table td.agent-name { min-width: 190px; }
+  .agents-table th, .agents-table .sort-btn { white-space: normal; text-align: left; }
+  .agents-table .row-actions { flex-direction: column; align-items: stretch; gap: 6px; }
+  .agents-table .row-actions .menu > summary { width: 100%; }
+  .agents-table td.runs { white-space: nowrap; }
+  .agents-table td.n small { display: block; min-width: 84px; white-space: normal; }
+  .overview-table td.details { width: 96px; }
+  .overview-table .more summary { justify-content: flex-start; }
+  .overview-table .more .kv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .overview-table .more .kv dd { margin-bottom: 6px; }
+  /* Two lines of the description, and all of it while the row's Details are open. */
+  .overview-table .about { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+  .overview-table tr:has(details.more[open]) .about { display: block; overflow: visible; }
+}
+/* Narrower than this the whole table does not fit: the buttons stay in sight. */
+@media (min-width: 1200px) and (max-width: 1439px) {
+  .agents-table .wide { display: none; }
+  .agents-table .under-name { display: block; font-size: var(--small); color: var(--text-2); }
+}
+@media (min-width: 821px) and (max-width: 1439px) {
+  .rooms-table .wide { display: none; }
+  .rooms-table .under-name { display: block; }
+  .rooms-table td:first-child { min-width: 200px; }
+  .agents-sort { display: block; }
+}
+/* Narrower still, each agent is a card. */
+@media (max-width: 1199px) {
+  .agents-table, .agents-table tr, .agents-table td { display: block; }
+  .agents-table thead { display: none; }
+  .table-wrap:has(.agents-table) { overflow: visible; border: 0; background: none; box-shadow: none; }
+  .agents-table tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; margin-bottom: 12px; }
+  .agents-table tr { display: flex; flex-direction: column; padding: 12px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim); }
+  .agents-table tr:has(> th) { grid-column: 1 / -1; padding: 0; background: none; border: 0; box-shadow: none; }
+  .agents-table th[scope="rowgroup"] { padding: 6px 0; background: none; border: 0; }
+  .agents-table td { padding: 4px 0; border: 0; white-space: normal; }
+  .agents-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .agents-table td.details { display: block; text-align: left; }
+  .agents-table td.actions { width: auto; margin-top: auto; padding-top: 10px; }
+  .agents-table .statuses { justify-content: flex-end; }
+  .row-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .row-actions .menu, .row-actions .menu > summary { width: 100%; }
+  .agents-table td[data-label]:not(.details)::before { content: attr(data-label); flex: none; text-align: left; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
+}
+/* And each room. */
+@media (max-width: 820px) {
+  .agents-sort { display: block; }
   .rooms-table, .rooms-table tbody, .rooms-table tr, .rooms-table td { display: block; }
   .rooms-table thead { display: none; }
   .rooms-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }
@@ -571,18 +619,22 @@ a.stat-link:focus-visible { outline-offset: -3px; }
   .rooms-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
   .rooms-table td[data-label]::before { content: attr(data-label); flex: none; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
   .rooms-table td.actions { width: auto; }
+  .count-table td, .count-table th { padding-left: 6px; padding-right: 6px; }
+}
+@media (max-width: 600px) {
+  .agents-sort { flex: 1 1 100%; }
+  .count-table small { display: block; white-space: normal; }
+  .env-table, .env-table tbody, .env-table tr, .env-table td { display: block; }
+  .env-table thead { display: none; }
+  .env-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }
+  .env-table td { padding: 5px 0; border: 0; }
+  .env-table tr[class] > td { background: none; box-shadow: none; }
+  .env-row-live { box-shadow: inset 4px 0 0 var(--green); }
+  .env-row-restart { box-shadow: inset 4px 0 0 var(--blue); }
+  .env-row-pending { box-shadow: inset 4px 0 0 var(--amber); background: rgba(255, 200, 60, 0.07); }
+  .env-table td[data-label] { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+  .env-table td[data-label]::before { content: attr(data-label); flex: none; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
   .chat { height: 62vh; }
-  .agents-table, .agents-table tbody, .agents-table tr, .agents-table td { display: block; }
-  .agents-table thead { display: none; }
-  .table-wrap:has(.agents-table) { overflow: visible; border: 0; background: none; box-shadow: none; }
-  .agents-table tr { margin-bottom: 12px; padding: 12px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim); }
-  .agents-table td { padding: 4px 0; border: 0; white-space: normal; }
-  .agents-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
-  .agents-table td.actions { width: auto; padding-top: 10px; }
-  .agents-table .statuses { justify-content: flex-end; }
-  .row-actions { display: grid; grid-template-columns: 1fr 1fr; }
-  .row-actions .menu, .row-actions .menu > summary { width: 100%; }
-  .agents-table td[data-label]::before { content: attr(data-label); flex: none; text-align: left; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
 }
 .modal-confirm { max-width: 520px; }
 .modal-text { white-space: normal; font-family: var(--font); font-size: 1.05rem; }

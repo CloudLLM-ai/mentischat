@@ -794,6 +794,7 @@ are served without a session and revalidated with an `ETag`
 | `GET /dashboard/api/rooms/{room}/messages?before=` | The room's messages, for a room the operator is in |
 | `POST /dashboard/api/rooms/{room}/read` `{"upTo"}` | Mark the room read for the operator up to message `upTo` |
 | `POST /dashboard/api/direct` `{"to", "text"}` | A signed direct message from the operator |
+| `POST /dashboard/api/direct/all` `{"text"}` | The same message to every registered agent except the operator, each as a signed direct message: `{"sent": [name], "failed": [{"agent", "code"}]}`. An agent that cannot take it does not stop the rest |
 | `GET /dashboard/api/mail?before=` | The operator's direct mail |
 | `POST /dashboard/api/pin` `{"current", "new"}` | Change a PIN set on the dashboard |
 | `POST /dashboard/api/previews` `{"on": bool}` | Show or hide message text |

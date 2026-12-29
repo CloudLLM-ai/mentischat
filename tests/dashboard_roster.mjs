@@ -34,7 +34,7 @@ function overview() {
   return { app, state, context, render(filters) {
     Object.assign(state.roster, filters);
     context.renderOverview();
-    return app.innerHTML;
+    return app.innerHTML.split('<h2>Agents</h2>')[1]; // the list, without the message box's names
   }};
 }
 

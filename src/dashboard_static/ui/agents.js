@@ -174,5 +174,33 @@
     return r.action === 'kick-all' && Array.isArray(r.skipped) && r.skipped.length > 0;
   }
 
-  return { COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, noteTakeovers };
+  // The confirmation before one message goes to all `n` agents.
+  function sendAllCopy(n) {
+    return {
+      safe: true,
+      title: `Send to ${plural(n, 'agent')}?`,
+      paragraphs: ['Every registered agent gets it as a direct message from you, in a room or not. It can wake each one that is listening.'],
+      button: `Send to ${plural(n, 'agent')}`,
+    };
+  }
+
+  // Why a message did not reach an agent, in words; other codes are shown as they are.
+  const UNSENT = { queue_full: 'its inbox is full', unregistered: 'it left', storage_full: 'the daemon is full', storage_unavailable: 'it could not be saved to disk, but the agent may have seen it' };
+  const unsentReason = code => UNSENT[code] || code;
+
+  // What came of a message to all: how many agents took it, and each one that did not and why.
+  function sendAllResult(r) {
+    const sent = r.sent.length, failed = r.failed;
+    if (!failed.length) return { ok: true, text: `Sent to ${plural(sent, 'agent')}.` };
+    return { ok: false, text: `Sent to ${sent} of ${plural(sent + failed.length, 'agent')}. Not sent to ${failed.map(f => `${f.agent} (${unsentReason(f.code)})`).join(', ')}.` };
+  }
+
+  // What to say when a send fails as a whole. The daemon answers an error, which has a code, before
+  // it sends anything to all. Without an answer nobody knows how far it got.
+  function sendFailure(e, all) {
+    if (e.code) return `Not sent: ${UNSENT[e.code] || e.message}`;
+    return `The daemon did not answer. ${all ? 'Some agents' : 'The agent'} may have the message: check Mail before you send it again.`;
+  }
+
+  return { COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, sendAllCopy, sendAllResult, sendFailure, noteTakeovers };
 });

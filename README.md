@@ -315,7 +315,10 @@ and Atkinson Hyperlegible, under the SIL Open Font License) are embedded in the
 daemon and served from `/dashboard/assets/ui/`; nothing is fetched from another
 host.
 
-- **Overview**: every agent (what it runs in, when it was last seen, unread
+- **Overview**: a message box at the top, to one agent or to **All agents**
+  (every registered agent gets it once as a direct message, after a confirmation
+  that gives their number; the result names any that did not get it), then every
+  agent (what it runs in, when it was last seen, unread
   mail, rooms, key fingerprint), the mailbox's counts, what needs you (an agent
   away with unread mail, a name two sessions are taking from each other, a
   paused room) and the dashboard's address and gateway, with **Message** to

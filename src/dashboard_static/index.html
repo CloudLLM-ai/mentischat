@@ -477,16 +477,17 @@ const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];
 const dash = '<span class="muted">—</span>';
 const AGENT_CELLS = {
   name: { label: 'Name', cls: 'agent-name', cell: (a, keys) => `<span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<small class="route muted">Route · ${esc(a.name)}</small>` : ''}${underName(a, keys)}` },
+  about: { label: 'Name', cls: 'agent-name', cell: (a, keys) => `${AGENT_CELLS.name.cell(a, keys)}${a.description ? `<small class="about muted">${esc(a.description)}</small>` : ''}` },
   role: { label: 'Role', cell: a => `<span>${roleBadge(a)}${a.directory?.role ? `<small class="dir-role muted" title="Its role in the local directory">${esc(a.directory.role)}</small>` : ''}</span>` },
   project: { label: 'Project', cls: 'wide', cell: a => a.directory?.project ? esc(a.directory.project) : dash },
   provider: { label: 'Provider', cls: 'wide', cell: a => a.provider ? esc(a.provider) : dash },
-  harness: { label: 'Harness / model', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
-  description: { label: 'Description', cls: 'wide', cell: a => a.description ? `<span class="muted">${esc(a.description)}</span>` : dash },
+  harness: { label: 'Harness / model', cls: 'runs', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
   listening: { label: 'Status', cell: a => listenBadge(a.presence) },
   rooms: { label: 'Rooms', cls: 'n', cell: a => a.rooms },
   unread: { label: 'Unread', cls: 'n', title: 'Direct and room messages waiting', has: a => a.queued, cell: a => `<span>${unreadCount(a)}</span>` },
   seen: { label: 'Last seen', cell: a => ago(a.seenSecsAgo) },
   key: { label: 'Key', cls: 'wide', cell: a => fp(a.fingerprint) },
+  details: { label: 'Details', cls: 'details', title: 'Last read, wake evidence and key', cell: a => agentDetails(a) },
 };
 // The head of a table with the columns `keys`; `sort` (`{ key, dir }`) makes each a sort button.
 function agentHeads(keys, sort) {
@@ -500,13 +501,22 @@ function agentHeads(keys, sort) {
 function agentCells(a, keys) {
   return keys.map(key => {
     const { label, cls, has, cell } = AGENT_CELLS[key], classes = [cls, has && has(a) ? 'has' : ''].filter(Boolean).join(' ');
-    return `<td${key === 'name' ? '' : ` data-label="${label}"`}${classes ? ` class="${classes}"` : ''}>${cell(a, keys)}</td>`;
+    return `<td${cls === 'agent-name' ? '' : ` data-label="${label}"`}${classes ? ` class="${classes}"` : ''}>${cell(a, keys)}</td>`;
   }).join('');
 }
 // On a screen too narrow for the `wide` columns, what they hold goes under the name.
 function underName(a, keys) {
   const lines = keys.filter(key => AGENT_CELLS[key].cls === 'wide').map(key => AGENT_CELLS[key].cell(a)).filter(html => html !== dash);
   return lines.length ? `<span class="under-name">${lines.join('<br>')}</span>` : '';
+}
+
+// What the operator seldom needs, folded, on a card and in the Overview's table. Which agents'
+// details are open (state.openCards) outlives a redraw.
+function agentDetails(a) {
+  return `<details class="more" data-card="${esc(a.name)}"${state.openCards.has(a.name) ? ' open' : ''}><summary aria-label="Details of ${esc(agentLabel(a))}">Details</summary><dl class="kv">
+          <dt>Last read</dt><dd>${lastReadCell(a)}</dd>
+          <dt title="Strongest wake evidence observed; not proof of processing">Wake</dt><dd>${wakeLabel(a.presence) || dash}</dd>
+          <dt>Key</dt><dd>${fp(a.fingerprint)}</dd>${a.directory ? `<dt>Route</dt><dd>${esc(a.name)}</dd>` : ''}</dl></details>`;
 }
 
 function partyMember(a) {
@@ -530,10 +540,7 @@ function partyMember(a) {
         <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
         ${LEAD ? `<button class="btn btn-sm" data-act="agentlead" data-lead="${LEAD.leadActionId(a.role === 'lead')}" data-name="${esc(a.name)}" title="${esc(LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].hint)}">${LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].label}</button>` : ''}
-        <details class="more" data-card="${esc(a.name)}"${state.openCards.has(a.name) ? ' open' : ''}><summary>Details</summary><dl class="kv">
-          <dt>Last read</dt><dd>${lastReadCell(a)}</dd>
-          <dt title="Strongest wake evidence observed; not proof of processing">Wake</dt><dd>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</dd>
-          <dt>Key</dt><dd>${fp(a.fingerprint)}</dd>${a.directory ? `<dt>Route</dt><dd>${esc(a.name)}</dd>` : ''}</dl></details>
+        ${agentDetails(a)}
       </div>
     </article>`;
 }
@@ -553,29 +560,26 @@ function attention(o) {
   }), o.rooms.filter(r => r.paused).map(r => row(`The room <strong>${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
 
-const OVERVIEW_COLUMNS = ['name', 'role', 'project', 'provider', 'harness', 'description', 'seen', 'listening', 'unread', 'rooms'];
+const OVERVIEW_COLUMNS = ['about', 'role', 'project', 'provider', 'harness', 'listening', 'rooms', 'unread', 'seen', 'details'];
 function renderOverview() {
   const o = state.overview;
   const {controls, groups} = rosterView(o.agents, state.roster);
   const layout = partyLayout();
   const row = a => `
     <tr>${agentCells(a, OVERVIEW_COLUMNS)}
-      <td>${wakeLabel(a.presence) || dash}</td>
-      <td>${lastReadCell(a)}</td>
-      <td>${fp(a.fingerprint)}</td>
-      <td class="actions">
+      <td class="actions"><div class="row-actions">
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}">Traffic</button>
         <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>
-      </td>
+      </div></td>
     </tr>`;
   let agents;
   if (layout === 'table') {
-    agents = `<div class="table-wrap"><table>
-      <thead><tr>${agentHeads(OVERVIEW_COLUMNS).replace(/<th><span class="visually-hidden">/, `<th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Last confirmed read">Last read</th><th>Key</th>$&`)}</tr></thead>
+    agents = `<div class="table-wrap"><table class="agents-table overview-table">
+      <thead><tr>${agentHeads(OVERVIEW_COLUMNS)}</tr></thead>
       ${groups.map(([heading, members]) => {
-        const header = heading ? `<tr><th scope="rowgroup" colspan="${OVERVIEW_COLUMNS.length + 4}">${esc(heading)} · ${members.length}</th></tr>` : '';
+        const header = heading ? `<tr><th scope="rowgroup" colspan="${OVERVIEW_COLUMNS.length + 1}">${esc(heading)} · ${members.length}</th></tr>` : '';
         return `<tbody>${header}${members.map(row).join('')}</tbody>`;
-      }).join('') || `<tbody><tr><td colspan="${OVERVIEW_COLUMNS.length + 4}">No agents match these filters.</td></tr></tbody>`}</table></div>`;
+      }).join('') || `<tbody><tr><td colspan="${OVERVIEW_COLUMNS.length + 1}">No agents match these filters.</td></tr></tbody>`}</table></div>`;
   } else {
     agents = groups.map(([heading, members]) =>
       (heading ? `<h3 class="section-label">${esc(heading)} · ${members.length}</h3>` : '')

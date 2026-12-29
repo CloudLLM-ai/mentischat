@@ -11,11 +11,13 @@ const html = readFileSync(new URL('../src/dashboard_static/index.html', import.m
 const script = html.split('<script>')[1].split('</script>')[0];
 
 function overview() {
+  const storage = new Map();
   const app = { addEventListener() {}, querySelectorAll() { return []; } };
   const context = vm.createContext({
     document: {getElementById: () => app, addEventListener() {}},
     window: {addEventListener() {}}, location: {}, setInterval() {},
     fetch: () => new Promise(() => {}), MentisAgents,
+    localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v)},
   });
   vm.runInContext(script, context);
   const state = vm.runInContext('state', context);
@@ -29,7 +31,7 @@ function overview() {
       {name: 'Worker'},
     ],
   };
-  return { state, context, render(filters) {
+  return { app, state, context, render(filters) {
     Object.assign(state.roster, filters);
     context.renderOverview();
     return app.innerHTML;
@@ -76,6 +78,22 @@ test('every row of both agent tables shows LEAD or MEMBER in a column of its own
     assert.doesNotMatch(context.agentCells(lead, keys).split('</td>')[0], /badge/, 'no badge in the name cell');
   }
   assert.match(context.agentHeads(vm.runInContext('AGENT_COLUMNS', context), {key: 'role', dir: 'asc'}), /aria-sort="ascending"><button[^>]*data-key="role"/);
+});
+
+test('the Overview table folds wake, last read and key, and an open one survives a redraw', () => {
+  const {app, state, context} = overview();
+  vm.runInContext('ACTIONS', context).layout({dataset: {layout: 'table'}});
+  const heads = [...app.innerHTML.matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map(m => m[1]);
+  assert.ok(heads.includes('Harness / model') && heads.includes('Details'));
+  for (const gone of ['Harness', 'Model', 'Wake', 'Last read', 'Key']) assert.ok(!heads.includes(gone), gone);
+  const fold = name => app.innerHTML.match(new RegExp(`<details class="more" data-card="${name}"([^>]*)>([\\s\\S]*?)</details>`));
+  assert.equal(fold('Vega')[1], '');
+  assert.match(fold('Vega')[0], /<summary aria-label="Details of GPT-Vega/);
+  for (const label of ['Last read', 'Wake', 'Key']) assert.match(fold('Vega')[2], new RegExp(`<dt[^>]*>${label}</dt>`));
+  state.openCards.add('Vega');
+  context.renderOverview();
+  assert.equal(fold('Vega')[1], ' open');
+  assert.equal(fold('Rigel')[1], '', 'only the one that was opened');
 });
 
 test('escape all local directory labels in headers, options and rows', () => {

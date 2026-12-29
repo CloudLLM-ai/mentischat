@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { adminKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
 import { LEAD_ACTIONS, leadActionId, leadRequest, leadResultText } from '../src/dashboard_static/world/roleaction.js';
 import { ACTIONS, actionRequest, agentActions, describeAgent, failureText, resultText } from '../src/dashboard_static/world/agentmenu.js';
 import { HELP, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
@@ -33,9 +33,11 @@ function world() {
   return w;
 }
 
-test('a lead that is a member of the room leads it though it is not an admin; an admin still does', () => {
+test('a lead that is a member of the room leads it (the hat) though it is not an admin; an admin wears the badge', () => {
   const w = world();
   assert.deepEqual([...leaderKeys(w, 'lobby')].sort(), ['heron', 'vega']);
+  assert.deepEqual([...leadKeys(w, 'lobby')], ['heron']);
+  assert.deepEqual([...adminKeys(w, 'lobby')], ['vega']);
 });
 
 test('a lead that is not in the room leads nothing there, and the Operator is never one', () => {
@@ -44,6 +46,7 @@ test('a lead that is not in the room leads nothing there, and the Operator is ne
   assert.ok(!leaderKeys(w, 'lobby').has('operator'));
   assert.ok(!leaderKeys(w, null).has('operator'));
   assert.ok(!leaderKeys(w, null).has('drifter'), 'a lead with no room has nobody to lead');
+  assert.ok(!leadKeys(w, 'lobby').has('operator') && !adminKeys(w, 'lobby').has('operator'), 'neither hat nor badge');
 });
 
 test('on the island a lead leads if it is in any room', () => {
@@ -55,9 +58,9 @@ test('the world learns a role live: an agent event that carries lead changes the
   const before = w.shape;
   reduce(w, { type: 'agent', data: { agent: 'Rigel', lead: true, change: 'updated' } }, 1);
   assert.ok(w.shape > before, 'the sprite is drawn again');
-  assert.ok(leaderKeys(w, 'lobby').has('rigel'));
+  assert.ok(leaderKeys(w, 'lobby').has('rigel') && leadKeys(w, 'lobby').has('rigel'));
   reduce(w, { type: 'agent', data: { agent: 'Rigel', lead: false, change: 'updated' } }, 2);
-  assert.ok(!leaderKeys(w, 'lobby').has('rigel'));
+  assert.ok(!leaderKeys(w, 'lobby').has('rigel') && !leadKeys(w, 'lobby').has('rigel'));
 });
 
 test('the polled overview carries the role too', () => {

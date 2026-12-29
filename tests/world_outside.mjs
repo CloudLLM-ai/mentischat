@@ -9,7 +9,7 @@ import { avatarFor } from '../src/dashboard_static/world/avatar.js';
 import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 import { buildIsland, carAt } from '../src/dashboard_static/world/island.js';
-import { leaderKeys, LEADER, RAISED } from '../src/dashboard_static/world/leaders.js';
+import { adminKeys, leadKeys, leaderKeys, BADGE, LEADER, RAISED } from '../src/dashboard_static/world/leaders.js';
 import { planIsland, FIGURE } from '../src/dashboard_static/world/layout.js';
 import { Strollers } from '../src/dashboard_static/world/stroll.js';
 import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashboard_static/world/state.js';
@@ -17,8 +17,8 @@ import { createWorld, drainEffects, homeRoom, lower, reduce } from '../src/dashb
 const source = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => source.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
 const LIFTED = ['onEvent', 'placeAgents', 'raiseMegaphones', 'doorOf', 'rehome', 'indoors', 'spritePos', 'stroll', 'setFollow', 'playEffects', 'showCardStatus'];
-const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS', 'BUILD_MS', 'FRAME_MS', 'leaderKeys', 'LEADER', 'RAISED',
-  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, reduce, avatarFor, describeAgent, () => [1, 1, 1], 2, 6, 8, leaderKeys, LEADER, RAISED);
+const View = new Function('homeRoom', 'lower', 'drainEffects', 'reduce', 'avatarFor', 'describeAgent', 'rgb', 'STROLL_MS', 'BUILD_MS', 'FRAME_MS', 'leaderKeys', 'leadKeys', 'adminKeys', 'LEADER', 'BADGE', 'RAISED',
+  `return class { ${LIFTED.map(method).join(' ')} };`)(homeRoom, lower, drainEffects, reduce, avatarFor, describeAgent, () => [1, 1, 1], 2, 6, 8, leaderKeys, leadKeys, adminKeys, LEADER, BADGE, RAISED);
 
 /** A view of the island of `world`, placed; a sprite is just who it shows. With `built`, the
  * scene has the island's greenery and cars, as `buildIsland` makes them. */
@@ -81,17 +81,17 @@ test('only agents in no room are drawn, with the Operator', () => {
   assert.equal(view.indoors('deneb'), null);
 });
 
-test('on the island a leader is indoors with its room: nobody drawn out there wears the hat, nor the Conductor', () => {
+test('on the island a leader is indoors with its room: nobody drawn out there wears the hat or the badge, nor the Conductor', () => {
   const world = worldOf([['lobby', ['Operator', 'Vega', 'Deneb'], { admins: ['Operator', 'Vega'] }]]);
   const view = island(world);
   assert.deepEqual(drawn(view), ['altair', 'operator', 'rigel']);
-  assert.ok(view.spriteAt.every(sp => (sp.flags & LEADER) === 0));
+  assert.ok(view.spriteAt.every(sp => (sp.flags & (LEADER | BADGE)) === 0));
   assert.deepEqual(view.leaderSprites, []);
   // Out of its last room it leads nothing, and walks bareheaded.
   reduce(world, { type: 'leave', data: { room: 'lobby', agent: 'Vega' } }, 1);
   const out = island(world);
   assert.ok(drawn(out).includes('vega'));
-  assert.ok(out.spriteAt.every(sp => (sp.flags & LEADER) === 0));
+  assert.ok(out.spriteAt.every(sp => (sp.flags & (LEADER | BADGE)) === 0));
 });
 
 test('joining a first room takes an agent off the island, and leaving the last puts it back', () => {

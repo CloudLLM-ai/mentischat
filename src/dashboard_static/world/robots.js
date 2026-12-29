@@ -8,18 +8,20 @@
 // There are three shapes, round, screen and one-eyed; the name picks one, and how it is topped.
 //
 // Inks: h H j shell, t T u body in the agent's colour, p P q joints (each light, mid, dark),
-// V visor, v its shine, E eye or lit face pixel, W glint, A lamp, B foot, M badge, O outline,
-// S shadow on the ground.
+// V visor, v its shine, E eye or lit face pixel, W glint, A lamp, B foot, M chest emblem,
+// O outline, S shadow on the ground.
 //
-// A room's leader is the same robot in a top hat, holding a megaphone (leaders.js): the atlas has
-// every robot three times, plain, a leader with the megaphone down and one with it up.
+// A lead is the same robot in a top hat, holding a megaphone, and a room admin the same robot with
+// a police badge on its chest (leaders.js); one that is both has all three. The atlas has every
+// robot three times, plain, a lead with the megaphone down and one with it up, in a block of
+// columns; beside it a second block has the same robots with the badge.
 //
 // The Operator is not a robot: its pictures are in operator.js, in cells of their own at the foot
 // of the same atlas.
 
 import { TILE } from './geo.js';
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from './operator.js';
-import { HAT, HAT_LEFT, HEAD_LINE, PROPS, PROP_INKS, RAISED_ARM } from './leaders.js';
+import { BADGE_PROPS, HAT, HAT_LEFT, HEAD_LINE, PROPS, PROP_INKS, RAISED_ARM } from './leaders.js';
 
 export const INKS = 'hHjtTupPqVvEWABMOS';
 /** The inks of fixed colour, numbered on from the robots': the Operator's, then the props'. */
@@ -32,7 +34,7 @@ const ROUND_HEAD = {
 };
 /** What stands on the head: the name picks one of four. */
 const TOPS = [['.....A.....', '.....q.....'], ['..A.....A..', '..q.....q..'], ['...........', '...AAAAA...'], ['.......A...', '......qq...']];
-/** Under a leader's hat the head is bare. */
+/** Under a lead's hat the head is bare; an admin with only the badge keeps its own top. */
 const BARE = ['...........', '...........'];
 const ROUND_BODY = {
   front: ['....pPq....', '.ttTTTTTuu.', 'pPtTTMMTuPq', 'pPtTTMMTuPq', 'PqtTTTTTuqq', 'hj.uTTTu.hj'],
@@ -76,12 +78,12 @@ export const VIEWS = ['front', 'side', 'back'];
 export const POSES = 4;
 /** The robots of each view and pose: every shape with every top. */
 export const KINDS = SHAPES.length * TOPS.length;
-/** Each robot plain, then as a leader with the megaphone down, then up: the atlas's rows of
+/** Each robot plain, then as a lead with the megaphone down, then up: the atlas's rows of
  * robots, `KINDS` each. */
 export const PROP_ROWS = [null, 'down', 'up'];
 
 /** The rows of one picture before it is made finer; `prop` is null, or `down` or `up` for a
- * leader, whose head is bare under its hat and whose arm is raised with the megaphone. */
+ * lead, whose head is bare under its hat and whose arm is raised with the megaphone. */
 export function rowsFor(view, pose, kind, prop = null) {
   const shape = SHAPES[Math.floor(kind / TOPS.length)];
   const top = prop ? BARE : TOPS[kind % TOPS.length];
@@ -166,10 +168,13 @@ function shadow(ink, size) {
  * lights the pixel. A picture stands on the cell's bottom
  * border, so a seated one is as far down as a standing one.
  */
-/** The blue of a hat's or megaphone's pixel: the sprite shader shows these over a chair's back. */
+/** The blue of a hat's or megaphone's pixel: the sprite shader shows these over a chair's back.
+ * The badge is worn on the body and is not marked: where a table's edge hides the chest it hides
+ * the badge too. */
 export const PROP_MARK = 255;
 
-export function cellFor(view, pose, kind, prop = null) {
+/** One cell; `prop` as `rowsFor` takes it, and `badge` true for a room admin's police badge. */
+export function cellFor(view, pose, kind, prop = null, badge = false) {
   const art = finer(rowsFor(view, pose, kind, prop)), top = CELL.h - PAD - art.length;
   const data = new Uint8Array(CELL.w * CELL.h * 4);
   const inside = (x, y) => x >= 0 && y >= 0 && x < CELL.w && y < CELL.h;
@@ -225,18 +230,19 @@ export function cellFor(view, pose, kind, prop = null) {
     }
   });
 
-  // A leader's hat on its head and megaphone in its hand, over all the rest.
-  if (prop) {
-    for (const [rows, left, high] of [[HAT, HAT_LEFT, HEAD_LINE + 1 - HAT.length], ...PROPS[prop][view]]) {
-      rows.forEach((row, y) => {
-        for (let x = 0; x < row.length; x++) {
-          if (row[x] === '.' || !inside(PAD + left + x, top + high + y)) continue;
-          const at = ((top + high + y) * CELL.w + PAD + left + x) * 4;
-          // A prop's pixel says so in its blue, where the glow (none) keeps its ink.
-          data.set([propInk(row[x]), 0, PROP_MARK, 0], at);
-        }
-      });
+  // An admin's badge on its chest, over the body's emblem; unmarked, as the body is.
+  const draw = (rows, left, high, mark) => rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) {
+      if (row[x] === '.' || !inside(PAD + left + x, top + high + y)) continue;
+      data.set([propInk(row[x]), 0, mark, 0], ((top + high + y) * CELL.w + PAD + left + x) * 4);
     }
+  });
+  if (badge) for (const [rows, left, high] of BADGE_PROPS[view]) draw(rows, left, high, 0);
+
+  // A lead's hat on its head and megaphone in its hand, over all the rest.
+  if (prop) {
+    // A prop's pixel says so in its blue, where the glow (none) keeps its ink.
+    for (const [rows, left, high] of [[HAT, HAT_LEFT, HEAD_LINE + 1 - HAT.length], ...PROPS[prop][view]]) draw(rows, left, high, PROP_MARK);
   }
   return data;
 }
@@ -262,16 +268,21 @@ export function operatorCell(arm, view, pose) {
   return data;
 }
 
+/** Where the second block of the atlas starts, in texels from its left: the robots with the
+ * badge, beside those without. The atlas grows across, not down, so it stays as tall as before. */
+export const BADGE_LEFT = VIEWS.length * Math.max(POSES * CELL.w, OPERATOR_POSES * OPERATOR_CELL.w);
+
 /** Where the Operator's cell starts in the atlas, in texels: a row for each arm under the
- * robots, its views by their poses across. */
+ * robots, its views by their poses across. It wears no badge, so it is in the first block only. */
 export function operatorAt(arm, view, pose) {
   return { x: (view * OPERATOR_POSES + pose) * OPERATOR_CELL.w, y: PROP_ROWS.length * KINDS * CELL.h + arm * OPERATOR_CELL.h };
 }
 
-/** Every cell in one picture: across, the views by their poses; down, the robot kinds plain, as
- * leaders with the megaphone down and up, then the Operator's two arms. */
+/** Every cell in one picture: across, the views by their poses, without the badge and then
+ * (from `BADGE_LEFT`) with it; down, the robot kinds plain, as leads with the megaphone down and
+ * up, then the Operator's two arms. */
 export function robotAtlas() {
-  const width = VIEWS.length * Math.max(POSES * CELL.w, OPERATOR_POSES * OPERATOR_CELL.w);
+  const width = BADGE_LEFT * 2;
   const height = PROP_ROWS.length * KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h;
   const data = new Uint8Array(width * height * 4);
   const put = (cell, size, left, top) => {
@@ -280,7 +291,9 @@ export function robotAtlas() {
   VIEWS.forEach((view, v) => {
     for (let pose = 0; pose < POSES; pose++) {
       PROP_ROWS.forEach((prop, r) => {
-        for (let kind = 0; kind < KINDS; kind++) put(cellFor(view, pose, kind, prop), CELL, (v * POSES + pose) * CELL.w, (r * KINDS + kind) * CELL.h);
+        for (let kind = 0; kind < KINDS; kind++) {
+          for (const badge of [false, true]) put(cellFor(view, pose, kind, prop, badge), CELL, (badge ? BADGE_LEFT : 0) + (v * POSES + pose) * CELL.w, (r * KINDS + kind) * CELL.h);
+        }
       });
     }
     ARMS.forEach((arm, a) => {

@@ -43,7 +43,8 @@ test('the walk has two steps that differ from standing', () => {
 
 test('the atlas holds every cell, with halos round the lights', () => {
   const atlas = robotAtlas();
-  assert.equal(atlas.width, VIEWS.length * POSES * CELL.w);
+  // Two blocks across, without and with an admin's badge.
+  assert.equal(atlas.width, 2 * VIEWS.length * POSES * CELL.w);
   assert.equal(atlas.height, PROP_ROWS.length * KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h);
   assert.equal(atlas.data.length, atlas.width * atlas.height * 4);
   const front = cellFor('front', 0, 0);

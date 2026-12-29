@@ -1,32 +1,38 @@
-// A room's leaders in the World view: who they are, and the top hat and megaphone that mark them
-// out from the other robots. Pure: no DOM, no WebGL, so tests/world_leaders.mjs runs it under node.
+// A room's leaders in the World view: who they are, and what marks them out from the other
+// robots. Pure: no DOM, no WebGL, so tests/world_leaders.mjs runs it under node.
 //
-// A leader is an admin of a room (the TUI stars them), or an agent that is a lead: it announced
-// itself so with `role: lead` at register (or `set_role`), or the Operator marked it. In a hall
-// the admins of that room, and the leads that are members of it, lead it; on the island one leads
-// if it is an admin of any room it is in, or a lead in any room. The Operator is never one: the
-// Conductor has his own look.
+// Two kinds of leader, each with its own mark. A lead (it announced itself so with `role: lead`
+// at register or `set_role`, or the Operator marked it) wears a tall black top hat and holds a
+// megaphone. A room admin (the TUI stars them) wears a police badge on its chest. An agent that is
+// both wears all three; one that is only an admin keeps its own head, with just the badge. In a
+// hall the leads that are members of that room, and its admins, are marked; on the island a lead
+// in any room it is a member of, and an admin of any room it is in. The Operator is never either:
+// the Conductor has his own look.
 //
-// A leader wears a tall black top hat with a gold band where its antenna would be, and holds a
-// brass megaphone up at its shoulder, the bell tipped up and out beside its head, where a chair's back or a
-// table's edge does not hide it. While a bubble of its own is up it brings the megaphone down to
-// its mouth, pointing out, as the Conductor raises his arms.
+// The hat has a gold band where the antenna would be; the brass megaphone is held up at the
+// shoulder, the bell tipped up and out beside the head, where a chair's back or a table's edge
+// does not hide it. While a bubble of its own is up a lead brings the megaphone down to its
+// mouth, pointing out, as the Conductor raises his arms. The badge is a small gold star on the
+// chest, under the face and clear of the megaphone's arm; seen from the side a sliver of it shows
+// at the chest's edge, from the back none.
 //
-// The props are drawn at the atlas's own size, outlined, over the robot's finished picture, in
+// The marks are drawn at the atlas's own size, outlined, over the robot's finished picture, in
 // ink letters of their own whose colours are fixed (as the Conductor's are); `O` is the robots'
 // outline and `p P q` their joints, in the agent's colour.
 
-/** The sprite flag of a leader. A leader whose megaphone is up has the Conductor's raised flag
- * too, 64. */
+/** The sprite flag of a lead, in the hat with the megaphone. A lead whose megaphone is up has the
+ * Conductor's raised flag too, 64. A room admin's robot has `BADGE`, 256; one that is both has
+ * both. */
 export const LEADER = 128;
 export const RAISED = 64;
+export const BADGE = 256;
 
 /** How much nearer than a leader's feet (world units, tiles) something may stand and still not
  * hide its hat and megaphone: its chair's back and the table's edge, not a wall or a building. */
 export const PROP_SLACK = 1;
 
 /** The props' own inks: the hat's black, its sheen and brim, the band's gold and shade, the
- * megaphone's brass, light to dark. */
+ * megaphone's brass, light to dark. The badge is in the band's gold and the megaphone's brass. */
 export const PROP_INKS = [
   ['K', 0x24212e],
   ['k', 0x4a4560],
@@ -132,23 +138,67 @@ function mirror(rows) {
   return rows.map(r => [...r].reverse().join(''));
 }
 
-/**
- * The keys (lower case) of those who lead in what is shown: in the hall of room `hall` (a key)
- * its admins; on the island (`hall` null) every agent that is an admin of a room it is in. `world`
- * is the World's model (state.js): `rooms` by key with `admins` and `members`, `agents` by key,
- * the Operator marked `operator`.
- */
-export function leaderKeys(world, hall) {
+/** The badge on the chest: a gold five-pointed star, its points' far sides darker, a glint on its
+ * top point and left arm. `BADGE_PROPS` puts it in each view's picture, `[rows, x, y]` as `PROPS`
+ * does: in front on the middle of the chest, over the body's own emblem, under the face's screen
+ * and left of the arm that holds the megaphone; from the side its edge, a gold sliver at the
+ * chest's edge toward the viewer; from the back nothing. */
+export const BADGE_PICTURE = [
+  '...O...',
+  '..OYO..',
+  'OOOYOOO',
+  'OYYGGgO',
+  '.OGGgO.',
+  '.OgOgO.',
+  '.OO.OO.',
+];
+const BADGE_SIDE = [
+  'OO.',
+  'YgO',
+  'GgO',
+  'gO.',
+  'O..',
+];
+export const BADGE_PROPS = {
+  front: [[BADGE_PICTURE, 9, 21]],
+  side: [[BADGE_SIDE, 16, 22]],
+  back: [],
+};
+
+/** Who of the room shown is marked, and how: `pick(room, key, agent)` says it of a member. */
+function marked(world, hall, pick) {
   const out = new Set();
   const lower = s => String(s).toLowerCase();
   const rooms = hall == null ? [...world.rooms.values()] : [world.rooms.get(hall)].filter(Boolean);
   for (const room of rooms) {
-    const members = new Set((room.members || []).map(lower));
-    // A room admin leads its room; an agent that announced itself as a lead (its role, set at
-    // register or by the Operator) leads every room it is a member of.
-    const eligible = key => members.has(key) && !world.agents.get(key)?.operator && key !== lower(world.operator ?? '');
-    for (const admin of room.admins || []) if (eligible(lower(admin))) out.add(lower(admin));
-    for (const name of room.members || []) if (world.agents.get(lower(name))?.lead && eligible(lower(name))) out.add(lower(name));
+    const admins = new Set((room.admins || []).map(lower));
+    for (const name of room.members || []) {
+      const key = lower(name), agent = world.agents.get(key);
+      if (agent?.operator || key === lower(world.operator ?? '')) continue;
+      if (pick(admins.has(key), agent)) out.add(key);
+    }
   }
   return out;
+}
+
+/**
+ * The keys (lower case) of the leads that wear the hat and megaphone: in the hall of room `hall`
+ * (a key) each lead that is a member of it; on the island (`hall` null) each lead that is a member
+ * of any room. `world` is the World's model (state.js): `rooms` by key with `admins` and
+ * `members`, `agents` by key with `lead`, the Operator marked `operator`; it is never one.
+ */
+export function leadKeys(world, hall) {
+  return marked(world, hall, (_, agent) => !!agent?.lead);
+}
+
+/** The keys (lower case) of the room admins that wear the police badge: in a hall the admins of
+ * that room that are in it; on the island (`hall` null) every agent that is an admin of a room it
+ * is in. Never the Operator. */
+export function adminKeys(world, hall) {
+  return marked(world, hall, admin => admin);
+}
+
+/** Every leader of what is shown, lead or admin or both: they sit at the head table. */
+export function leaderKeys(world, hall) {
+  return new Set([...leadKeys(world, hall), ...adminKeys(world, hall)]);
 }

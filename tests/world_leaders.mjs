@@ -1,12 +1,13 @@
 // Run with node --test tests/world_leaders.mjs. A room's leaders in the dashboard's World view
-// (src/dashboard_static/world/leaders.js): who leads, and the top hat and megaphone their robots
-// wear (robots.js), the megaphone raised while they speak (view.js).
+// (src/dashboard_static/world/leaders.js): who leads, the top hat and megaphone a lead's robot
+// wears and the police badge a room admin's wears (robots.js), the megaphone raised while it
+// speaks (view.js).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { HAT, HAT_RISE, LEADER, PROP_INKS, PROP_SLACK, RAISED, leaderKeys } from '../src/dashboard_static/world/leaders.js';
-import { CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, PAD, POSES, PROP_MARK, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
+import { BADGE, HAT, HAT_RISE, LEADER, PROP_INKS, PROP_SLACK, RAISED, adminKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { BADGE_LEFT, CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, OPERATOR_CELL, OPERATOR_POSES, PAD, POSES, PROP_MARK, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
 import { OPERATOR_INKS } from '../src/dashboard_static/world/operator.js';
 import { BubbleQueue } from '../src/dashboard_static/world/bubbles.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -49,24 +50,41 @@ const topOf = (view, pose, kind, prop) => CELL.h - PAD - finer(rowsFor(view, pos
 const everyCell = [];
 for (const prop of ['down', 'up']) for (const view of VIEWS) for (let pose = 0; pose < POSES; pose++) for (let kind = 0; kind < KINDS; kind++) everyCell.push({ prop, view, pose, kind });
 
-test('a leader is an admin of the room shown, or on the island of a room it is in, and never the Operator', () => {
+test('a room admin wears the badge and a lead the hat: in the room shown, on the island in any room it is in, never the Operator', () => {
   const world = createWorld();
   reduce(world, { type: 'snapshot', data: {
     operator: 'Operator',
-    agents: ['Vega', 'Rigel', 'Deneb', 'Altair', 'Operator'].map(agent => ({ agent, listening: true })),
+    agents: [
+      ...['Vega', 'Rigel', 'Deneb', 'Altair'].map(agent => ({ agent, listening: true })),
+      { agent: 'Heron', listening: true, lead: true },
+      { agent: 'Ibis', listening: true, lead: true },
+      { agent: 'Operator', listening: true, lead: true },
+    ],
     rooms: [
-      { room: 'lobby', lot: 0, members: ['Vega', 'Rigel', 'Operator'], admins: ['Vega', 'Operator'] },
+      { room: 'lobby', lot: 0, members: ['Vega', 'Rigel', 'Heron', 'Ibis', 'Operator'], admins: ['Vega', 'Ibis', 'Operator'] },
       { room: 'lab', lot: 1, members: ['Deneb', 'Rigel'], admins: ['Deneb', 'Altair'] },
     ],
   } }, 0);
-  assert.deepEqual([...leaderKeys(world, 'lobby')], ['vega']);
-  // Altair is listed but not in the room: it leads nothing there.
-  assert.deepEqual([...leaderKeys(world, 'lab')], ['deneb']);
-  assert.deepEqual([...leaderKeys(world, null)].sort(), ['deneb', 'vega']);
-  assert.deepEqual([...leaderKeys(world, 'gone')], []);
+  const sorted = set => [...set].sort();
+  // In the lobby: Vega is an admin only, Heron a lead only, Ibis both.
+  assert.deepEqual(sorted(adminKeys(world, 'lobby')), ['ibis', 'vega']);
+  assert.deepEqual(sorted(leadKeys(world, 'lobby')), ['heron', 'ibis']);
+  assert.deepEqual(sorted(leaderKeys(world, 'lobby')), ['heron', 'ibis', 'vega'], 'leaderKeys is both together');
+  // Altair is listed but not in the room: it is admin of nothing there.
+  assert.deepEqual(sorted(adminKeys(world, 'lab')), ['deneb']);
+  assert.deepEqual(sorted(leadKeys(world, 'lab')), [], 'the leads are in the lobby, not the lab');
+  // On the island: an admin of any room it is in, a lead in any room.
+  assert.deepEqual(sorted(adminKeys(world, null)), ['deneb', 'ibis', 'vega']);
+  assert.deepEqual(sorted(leadKeys(world, null)), ['heron', 'ibis']);
+  for (const where of ['lobby', 'lab', null, 'gone']) {
+    assert.ok(!adminKeys(world, where).has('operator') && !leadKeys(world, where).has('operator'), `${where}: never the Operator`);
+  }
+  assert.deepEqual(sorted(leaderKeys(world, 'gone')), []);
   // A leader who leaves is no longer one.
   reduce(world, { type: 'leave', data: { room: 'lobby', agent: 'Vega' } }, 1);
-  assert.deepEqual([...leaderKeys(world, 'lobby')], []);
+  reduce(world, { type: 'leave', data: { room: 'lobby', agent: 'Ibis' } }, 1);
+  assert.deepEqual(sorted(adminKeys(world, 'lobby')), []);
+  assert.deepEqual(sorted(leadKeys(world, 'lobby')), ['heron']);
 });
 
 test('the props have inks of their own: a black hat, a gold band, a brass megaphone', () => {
@@ -195,6 +213,135 @@ test('a hat\'s and a megaphone\'s pixels are marked, and show over a chair\'s ba
   assert.match(shader, /held \* 2 >= covered \? \$\{PROP_SLACK\.toFixed\(1\)\}/);
   assert.equal(PROP_MARK, 255);
   assert.ok(PROP_SLACK >= 0.5 && PROP_SLACK <= 1.5, 'over a chair, short of a wall');
+});
+
+// ── The police badge a room admin wears ───────────────────────────────────
+
+const OUTLINE = INKS.indexOf('O') + 1;
+/** The pixels, `[x, y, ink]`, where a cell with the badge differs from the same cell without. */
+function badgeOf(view, pose, kind, prop = null) {
+  const on = cellFor(view, pose, kind, prop, true), off = cellFor(view, pose, kind, prop), out = [];
+  for (let i = 0; i < on.length; i += 4) {
+    if (on[i] !== off[i] || on[i + 2] !== off[i + 2]) out.push([(i / 4) % CELL.w, Math.floor(i / 4 / CELL.w), on[i]]);
+  }
+  return out;
+}
+const width = list => Math.max(...list.map(([x]) => x)) - Math.min(...list.map(([x]) => x)) + 1;
+const badgeCells = [];
+for (const prop of PROP_ROWS) for (let pose = 0; pose < POSES; pose++) for (let kind = 0; kind < KINDS; kind++) badgeCells.push({ prop, pose, kind });
+
+test('a room admin\'s robot wears a police badge on its chest, under the face and clear of the megaphone, never on its back', () => {
+  for (const { prop, pose, kind } of badgeCells) {
+    const what = `${prop} ${pose} ${kind}`, top = topOf('front', pose, kind, prop);
+    const front = badgeOf('front', pose, kind, prop), plain = cellFor('front', pose, kind, prop);
+    // Gold, outlined, as wide as a hand: 5 to 8 pixels.
+    const gold = front.filter(([, , k]) => k > INKS.length);
+    assert.ok(gold.length >= 10, `${what}: ${gold.length} gold pixels`);
+    assert.ok(width(front) >= 5 && width(front) <= 8, `${what}: ${width(front)} wide`);
+    // On the chest: below the face's screen, within the body (the plain picture is there), no
+    // lower than the hips.
+    for (const [x, y] of front) {
+      assert.ok(y >= top + FACE_TOP + 12 + 1 && y <= top + 30, `${what}: row ${y - top} on the chest`);
+      const at = (y * CELL.w + x) * 4;
+      assert.ok(plain[at] !== 0 && plain[at] !== INKS.indexOf('S') + 1, `${what}: ${x - PAD},${y - top} on the body`);
+      // Not over the raised arm or the megaphone: those stay as they were.
+      assert.ok(!(plain[at + 2] === PROP_MARK && plain[at + 1] === 0), `${what}: ${x - PAD},${y - top} clear of the props`);
+    }
+    // A side view shows a sliver of it at the chest's edge, narrower; the back none.
+    const side = badgeOf('side', pose, kind, prop);
+    assert.ok(side.length > 0 && width(side) < width(front), `${what}: a sliver from the side`);
+    for (const [x, y] of side) assert.ok(y >= top + FACE_TOP + 12 + 1 && y <= top + 30, `${what}: side on the chest`);
+    assert.equal(badgeOf('back', pose, kind, prop).length, 0, `${what}: none on the back`);
+  }
+});
+
+test('the badge is a gold star with a darker edge and a light glint, outlined, and the same on every robot', () => {
+  const letters = PROP_INKS.map(([l]) => l), inkOf = k => (k === OUTLINE ? 'O' : letters[k - INKS.length - 1 - OPERATOR_INKS.length]);
+  const first = badgeOf('front', 0, 0).map(([x, y, k]) => [x - PAD, y - topOf('front', 0, 0, null), k]);
+  const counts = {};
+  for (const [, , k] of first) counts[inkOf(k)] = (counts[inkOf(k)] ?? 0) + 1;
+  assert.ok(counts.O > 0, 'outlined in the robots\' ink');
+  assert.ok(counts.G >= Math.max(counts.g ?? 0, counts.Y ?? 0), `mostly gold: ${JSON.stringify(counts)}`);
+  assert.ok(counts.Y > 0, 'a light glint');
+  assert.ok((counts.g ?? 0) + (counts.n ?? 0) > 0, 'a darker edge');
+  for (const [, , k] of first) assert.ok(k === OUTLINE || k > INKS.length + OPERATOR_INKS.length, 'only the outline and the props\' fixed inks');
+  // Every shape, standing or seated, wears it at the same place of its picture.
+  for (const { prop, pose, kind } of badgeCells) {
+    const top = topOf('front', pose, kind, prop);
+    const gold = badgeOf('front', pose, kind, prop).filter(([, , k]) => k !== OUTLINE).map(([x, y, k]) => [x - PAD, y - top, k]);
+    assert.deepEqual(gold, first.filter(([, , k]) => k !== OUTLINE), `${prop} ${pose} ${kind}`);
+  }
+});
+
+test('a badge is worn on the body: unmarked, so a table\'s edge hides it as it hides the chest', () => {
+  for (const { prop, pose, kind } of badgeCells) {
+    for (const view of VIEWS) {
+      const cell = cellFor(view, pose, kind, prop, true);
+      for (const [x, y] of badgeOf(view, pose, kind, prop)) {
+        const at = (y * CELL.w + x) * 4;
+        assert.ok(!(cell[at + 2] === PROP_MARK && cell[at + 1] === 0), `${prop} ${view} ${pose} ${kind}: ${x},${y}`);
+      }
+    }
+  }
+});
+
+test('an admin keeps its own head; only a hat wearer is bare under the hat', () => {
+  const lamp = INKS.indexOf('A') + 1;
+  for (const view of VIEWS) {
+    for (let pose = 0; pose < POSES; pose++) {
+      for (let kind = 0; kind < KINDS; kind++) {
+        const top = topOf(view, pose, kind, null);
+        const admin = cellFor(view, pose, kind, null, true), plain = cellFor(view, pose, kind);
+        // Everything from the top of the cell down through the face is the plain robot's.
+        const head = (top + FACE_TOP + 12) * CELL.w * 4;
+        assert.deepEqual(admin.subarray(0, head), plain.subarray(0, head), `${view} ${pose} ${kind}`);
+        assert.deepEqual(rowsFor(view, pose, kind, null).slice(0, 2), rowsFor(view, pose, kind).slice(0, 2));
+        // A lead's head is bare, with or without the badge: no antenna lamp.
+        for (const prop of ['down', 'up']) {
+          assert.deepEqual(rowsFor(view, pose, kind, prop).slice(0, 2), ['...........', '...........']);
+          const both = cellFor(view, pose, kind, prop, true);
+          for (let i = 0; i < both.length; i += 4) assert.notEqual(both[i], lamp, `${prop} ${view} ${pose} ${kind}: no lamp`);
+        }
+      }
+    }
+  }
+  // Some robots have a lamp on the head, and an admin's keeps it.
+  assert.ok([...cellFor('front', 0, 0, null, true)].some((v, i) => i % 4 === 0 && v === lamp));
+});
+
+test('the badge is a second block of the atlas beside the first: as tall as before, picked by the flag 256', () => {
+  const atlas = robotAtlas();
+  const block = VIEWS.length * Math.max(POSES * CELL.w, OPERATOR_POSES * OPERATOR_CELL.w);
+  console.log(`robot atlas ${atlas.width} x ${atlas.height}`);
+  assert.equal(BADGE_LEFT, block);
+  assert.equal(atlas.width, block * 2);
+  assert.equal(atlas.height, PROP_ROWS.length * KINDS * CELL.h + 2 * OPERATOR_CELL.h, 'no taller than before');
+  assert.ok(atlas.width <= 4096 && atlas.height <= 4096, 'fits a phone\'s GPU');
+  for (const [r, prop] of PROP_ROWS.entries()) {
+    for (const [v, view] of VIEWS.entries()) {
+      for (const [kind, pose] of [[0, 0], [7, 1], [11, 3]]) {
+        const cell = cellFor(view, pose, kind, prop, true), x = BADGE_LEFT + (v * POSES + pose) * CELL.w, y = (r * KINDS + kind) * CELL.h;
+        for (let j = 0; j < CELL.h; j++) {
+          const from = ((y + j) * atlas.width + x) * 4;
+          assert.deepEqual(atlas.data.subarray(from, from + CELL.w * 4), cell.subarray(j * CELL.w * 4, (j + 1) * CELL.w * 4), `${prop} ${view} ${kind}`);
+        }
+      }
+    }
+  }
+  // The Operator wears no badge: beside its cells the atlas is empty.
+  for (let y = PROP_ROWS.length * KINDS * CELL.h; y < atlas.height; y++) {
+    const from = (y * atlas.width + BADGE_LEFT) * 4;
+    assert.ok(atlas.data.subarray(from, from + BADGE_LEFT * 4).every(v => v === 0), `row ${y}`);
+  }
+  // The flags are bits of a float: 256 is one of its own, and every mix of them is exact.
+  const flags = [1, 2, 4, 8, 16, 32, 64, 128, BADGE];
+  assert.equal(BADGE, 256);
+  assert.equal(flags.reduce((a, b) => a | b), 511);
+  const flag = (f, bit) => Math.floor(Math.fround(f) / bit) % 2;
+  for (let f = 0; f < 512; f++) for (const bit of flags) assert.equal(flag(f, bit), (f & bit) ? 1 : 0);
+  const shader = readFileSync(new URL('../src/dashboard_static/world/shaders.js', import.meta.url), 'utf8');
+  assert.match(shader, /badge = flag\(flags, 256\.0\)/);
+  assert.match(shader, /badge \* \$\{BADGE_LEFT\}\.0/);
 });
 
 // The view's own raising of the megaphones (view.js imports three.js, so the method is lifted

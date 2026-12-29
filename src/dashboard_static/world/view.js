@@ -26,7 +26,7 @@ import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { leadResultText } from './roleaction.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
-import { leaderKeys, LEADER, RAISED } from './leaders.js';
+import { adminKeys, leadKeys, leaderKeys, BADGE, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -610,9 +610,11 @@ class WorldView {
     const w = this.world;
     const list = [];
     this.inside = new Map();
-    // A room's leaders wear the hat and carry the megaphone; in a hall, raised while they speak.
-    const leads = leaderKeys(w, this.mode === 'island' ? null : this.hall);
-    const lead = a => (leads.has(a.key) ? LEADER : 0);
+    // A room's leads wear the hat and carry the megaphone, in a hall raised while they speak; its
+    // admins wear the police badge. One that is both wears all three.
+    const shown = this.mode === 'island' ? null : this.hall;
+    const leads = leadKeys(w, shown), admins = adminKeys(w, shown);
+    const lead = a => (leads.has(a.key) ? LEADER : 0) | (admins.has(a.key) ? BADGE : 0);
     if (this.mode === 'island') {
       const loose = [];
       for (const a of w.agents.values()) {
@@ -1151,8 +1153,9 @@ class WorldView {
 
   // ── Walking the Operator ─────────────────────────────────────────────────
 
-  /** A leader in a hall holds its megaphone up exactly while a bubble of its own shows, as the
-   * Conductor raises his arms; on the island, which has no bubbles, it stays down. `list` is the
+  /** A lead in a hall (a hat wearer; an admin with only the badge has no megaphone) holds its
+   * megaphone up exactly while a bubble of its own shows, as the Conductor raises his arms; on the
+   * island, which has no bubbles, it stays down. `list` is the
    * sprites being placed, else those drawn, whose changed flags are sent to the scene. */
   raiseMegaphones(now, list) {
     const sprites = list ?? this.spriteAt;

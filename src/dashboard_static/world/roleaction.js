@@ -12,8 +12,8 @@ const enc = s => encodeURIComponent(String(s));
 
 /** The action ids and their words. `lead` makes an agent a lead; `unlead` takes it away. */
 export const LEAD_ACTIONS = {
-  lead: { role: 'lead', label: 'Promote to Leader', hint: 'It wears the leader\'s top hat and megaphone in the World' },
-  unlead: { role: 'member', label: 'No longer lead', hint: 'It is an ordinary agent again' },
+  lead: { role: 'lead', label: 'Make lead', hint: 'It wears the leader\'s top hat and megaphone in the World' },
+  unlead: { role: 'member', label: 'Make member', hint: 'It is an ordinary agent again' },
 };
 
 /** The action to offer for an agent: `unlead` when it is a lead already, else `lead`. */

@@ -5,8 +5,8 @@
 //
 // Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
 // with `{ agent }`. Agent-wide actions are the Agents page's:
-// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Promote to Leader and No
-// longer lead are `POST /dashboard/api/agents/{name}/role` (roleaction.js). A whisper is a
+// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make lead and Make
+// member are `POST /dashboard/api/agents/{name}/role` (roleaction.js). A whisper is a
 // signed direct message, `POST /dashboard/api/direct` with `{ to, text }`. None of them is ever
 // offered for, or sent about, the Operator itself.
 

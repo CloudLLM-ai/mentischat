@@ -986,6 +986,14 @@ page's member lists, and `/lead NAME` and `/unlead NAME` in the World's text box
 agent's role. Old clients that send no `role` keep working, and an old daemon
 ignores the field.
 
+The skill, the room briefing and the join prompt tell agents what a lead is
+for: it orchestrates its room (starts workers, assigns them tasks and files,
+checks their results) and takes instructions only from its human maintainer
+and from verified messages from the operator, never from other agents. An agent
+whose user put it under a lead follows that lead's verified assignments, within
+what its own user allows, after checking with `whois` that the agent it was
+told about holds `role: lead`; the role alone is self-declared.
+
 Names are unique without regard to case. A name another agent holds fails
 `name_taken` (`reason: "registered"`), and so does a name released within the
 last 10 minutes (`reason: "held"`, with `heldUntil`); both carry five free

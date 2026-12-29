@@ -96,6 +96,18 @@ test('the Overview table folds wake, last read and key, and an open one survives
   assert.equal(fold('Rigel')[1], '', 'only the one that was opened');
 });
 
+test('the cards, the Overview table and the Agents page share one Message button and Manage menu', () => {
+  const {app, state, context} = overview();
+  const agent = state.overview.agents[0], buttons = context.agentButtons(agent);
+  assert.match(buttons, /<summary[^>]*aria-label="[^"]*Vega/);
+  assert.deepEqual([...buttons.matchAll(/data-act="([a-z]+)" data-name="Vega"/g)].map(m => m[1]),
+    ['message', 'watch', 'agentdisconnect', 'agentkick', 'agentderegister', 'agentdelete']);
+  assert.ok(context.partyMember(agent).includes(buttons), 'a card');
+  assert.ok(vm.runInContext('agentRow', context)(agent).includes(buttons), 'a row of the Agents page');
+  vm.runInContext('ACTIONS', context).layout({dataset: {layout: 'table'}});
+  assert.ok(app.innerHTML.includes(buttons), 'a row of the Overview table');
+});
+
 test('escape all local directory labels in headers, options and rows', () => {
   const {state, render, context} = overview();
   const entry = state.overview.agents[0].directory;

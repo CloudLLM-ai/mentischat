@@ -125,11 +125,9 @@ test('/lead NAME and /unlead NAME parse, are in /help, work on the island, and c
 test('the dashboard pages offer it: the Agents page, the Overview cards, and the Rooms page member lists', () => {
   const html = read('../src/dashboard_static/index.html');
   assert.match(html, /import\('\/dashboard\/assets\/world\/roleaction\.js'\)/, 'one shared definition');
-  // The Agents page menu and the room member menu both build the item with leadItem.
-  assert.ok(html.includes("menu('Manage', ["), 'the Agents page menu');
-  assert.match(html, /function agentRow\(a\)[\s\S]*?leadItem\(a\)/);
+  // The agents' menu and the room member menu both build the item with leadItem.
+  assert.match(html, /function agentButtons\(a\)[\s\S]*?menu\('Manage', \[[\s\S]*?leadItem\(a\)/);
   assert.match(html, /function renderRoom\(\)[\s\S]*?leadItem\(known\)/);
-  assert.match(html, /function partyMember\(a\)[\s\S]*?data-act="agentlead"/);
   assert.match(html, /agentlead\(el, ev\)/, 'the click is handled');
   assert.match(html, /const roleBadge = a =>/, 'a lead is marked');
 });

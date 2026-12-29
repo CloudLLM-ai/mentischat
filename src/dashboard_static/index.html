@@ -510,6 +510,21 @@ function underName(a, keys) {
   return lines.length ? `<span class="under-name">${lines.join('<br>')}</span>` : '';
 }
 
+// The buttons of an agent wherever one is listed (the Agents page, the Overview's cards and its
+// table): Message, and a Manage menu of everything else.
+function agentButtons(a) {
+  const n = esc(a.name);
+  const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
+  return `<button class="btn btn-sm" data-act="message" data-name="${n}" title="Write a signed direct message to this agent">Message</button>` + menu('Manage', [
+    act('watch', 'Traffic', 'Follow its messages in Activity'),
+    leadItem(a),
+    act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
+    act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
+    act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
+    act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
+  ].join(''), a.name);
+}
+
 // What the operator seldom needs, folded, on a card and in the Overview's table. Which agents'
 // details are open (state.openCards) outlives a redraw.
 function agentDetails(a) {
@@ -524,11 +539,10 @@ function partyMember(a) {
     .map(x => x.filter(Boolean).join(' ')).filter(Boolean).map(esc).join(' · ');
   return `
     <article class="party-member" aria-label="${esc(agentLabel(a))}">
-      ${portrait(a.name)}
-      <div class="party-info">
+      <div class="party-head">${portrait(a.name)}<div class="party-info">
         <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${roleBadge(a)}${listenBadge(a.presence)}</div>
         <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No project, role or provider</span>'}</span>
-      </div>
+      </div></div>
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
       ${runs ? `<p class="party-runs">${runs}</p>` : ''}
       <dl class="party-stats">
@@ -537,9 +551,7 @@ function partyMember(a) {
         <div><dt>Seen</dt><dd>${ago(a.seenSecsAgo)}</dd></div>
       </dl>
       <div class="party-actions">
-        <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}" title="Write a signed direct message to this agent">Message</button>
-        <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}" title="Follow this agent's traffic in Activity">Traffic</button>
-        ${LEAD ? `<button class="btn btn-sm" data-act="agentlead" data-lead="${LEAD.leadActionId(a.role === 'lead')}" data-name="${esc(a.name)}" title="${esc(LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].hint)}">${LEAD.LEAD_ACTIONS[LEAD.leadActionId(a.role === 'lead')].label}</button>` : ''}
+        ${agentButtons(a)}
         ${agentDetails(a)}
       </div>
     </article>`;
@@ -567,10 +579,7 @@ function renderOverview() {
   const layout = partyLayout();
   const row = a => `
     <tr>${agentCells(a, OVERVIEW_COLUMNS)}
-      <td class="actions"><div class="row-actions">
-        <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}">Traffic</button>
-        <button class="btn btn-sm" data-act="message" data-name="${esc(a.name)}">Message</button>
-      </div></td>
+      <td class="actions"><div class="row-actions">${agentButtons(a)}</div></td>
     </tr>`;
   let agents;
   if (layout === 'table') {
@@ -644,18 +653,7 @@ function renderAgents() {
   drawAgentsTable();
 }
 
-function agentRow(a) {
-  const n = esc(a.name);
-  const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
-  const manage = `<button class="btn btn-sm" data-act="message" data-name="${n}">Message</button>` + menu('Manage', [
-    leadItem(a),
-    act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
-    act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
-    act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
-    act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
-  ].join(''), a.name);
-  return `<tr>${agentCells(a, AGENT_COLUMNS)}<td class="actions"><div class="row-actions">${manage}</div></td></tr>`;
-}
+const agentRow = a => `<tr>${agentCells(a, AGENT_COLUMNS)}<td class="actions"><div class="row-actions">${agentButtons(a)}</div></td></tr>`;
 
 function drawAgentsTable() {
   const A = state.agents, slot = $('agents-table');

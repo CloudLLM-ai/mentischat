@@ -313,7 +313,8 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 /* ── Party: the agents, each with its portrait ────────────────────────── */
 .party { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 22px; }
 .party > .empty { grid-column: 1 / -1; }
-.party-member { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-content: start; gap: 10px 14px; padding: 14px; color: var(--text); }
+.party-member { display: flex; flex-direction: column; gap: 10px; padding: 14px; color: var(--text); }
+.party-head { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 14px; }
 .party-member:hover, .party-member:focus-within { border-color: var(--amber); }
 .portrait { display: block; flex: none; width: 56px; height: 56px; padding: 3px; border: 2px solid var(--silver); border-radius: 3px; box-shadow: 0 0 0 2px var(--ink); background: linear-gradient(180deg, #3a54b4, #0b123c); }
 .portrait svg { display: block; width: 100%; height: 100%; }
@@ -321,12 +322,13 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .party-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .party-name { font-family: var(--font); font-size: 1.1rem; text-shadow: none; overflow-wrap: anywhere; }
 .party-id { font-size: 0.95rem; color: var(--text-2); overflow-wrap: anywhere; }
-.party-desc, .party-runs { grid-column: 1 / -1; margin: 0; font-size: 0.95rem; overflow-wrap: anywhere; }
+.party-desc, .party-runs { margin: 0; font-size: 0.95rem; overflow-wrap: anywhere; }
 .party-runs { color: var(--text-2); }
-.party-stats { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 14px; padding-top: 10px; border-top: 2px dashed var(--edge-mid); }
+/* The numbers and the buttons stand at the bottom, level across a row of cards. */
+.party-stats { margin-top: auto; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 14px; padding-top: 10px; border-top: 2px dashed var(--edge-mid); }
 .party-stats div { min-width: 0; }
 .party-stats dt { font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
-.party-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.party-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .more { flex: 1 1 auto; }
 .more summary { min-height: var(--tap); display: flex; align-items: center; justify-content: flex-end; cursor: pointer; color: var(--text-2); }
 .more summary::after { content: ""; width: 8px; height: 8px; margin-left: 9px; border: solid var(--amber); border-width: 0 2px 2px 0; transform: rotate(45deg) translate(-2px, -2px); }
@@ -349,7 +351,7 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .menu > summary::-webkit-details-marker { display: none; }
 .menu > summary::after { content: ""; border: 5px solid transparent; border-top-color: currentColor; margin: 5px 0 0 2px; }
 .menu[open] > summary { --face: var(--amber); --lit: #ffe9a8; --shade: #c48e00; color: var(--amber-ink); }
-.menu-list { position: fixed; z-index: 500; width: 300px; max-width: calc(100vw - 16px); padding: 6px; text-align: left; white-space: normal; background: var(--panel); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
+.menu-list { position: fixed; z-index: 500; width: 300px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; padding: 6px; text-align: left; white-space: normal; background: var(--panel); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
 .menu-item { display: grid; gap: 1px; width: 100%; min-height: 48px; padding: 8px 12px; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .menu-item span { font-size: var(--small); color: var(--text-2); }
 .menu-item.danger strong { color: var(--coral); }
@@ -565,7 +567,7 @@ a.stat-link:focus-visible { outline-offset: -3px; }
   .agents-table .row-actions .menu > summary { width: 100%; }
   .agents-table td.runs { white-space: nowrap; }
   .overview-table td.details { width: 96px; }
-  .overview-table td.agent-name { min-width: 136px; }
+  .overview-table td.agent-name { min-width: 124px; }
   .overview-table .more summary { justify-content: flex-start; }
   .overview-table .more .kv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .overview-table .more .kv dd { margin-bottom: 6px; }

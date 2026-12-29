@@ -466,20 +466,42 @@ impl Room {
     }
 }
 
+/// What [`Room::mark_read`] did for a member: whether its position moved, and
+/// the membership and the newest message the mark covers, which the caller
+/// uses to settle the member's outstanding leases that the mark reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RoomMark {
+    /// The member's read position moved, so it is worth journaling.
+    pub moved: bool,
+    /// The member's membership generation the mark applied to.
+    pub member_gen: u64,
+    /// The newest message the mark reads, never past the room's newest post.
+    pub through: u64,
+}
+
 impl Room {
     /// Mark every message up to `up_to` read for the member `me`, handing none
-    /// out, so later posts stay unread. `true` when its position moved; `None`
-    /// when it is not a member.
-    pub(super) fn mark_read(&self, me: &Agent, up_to: u64) -> Option<bool> {
+    /// out, so later posts stay unread. `None` when it is not a member.
+    ///
+    /// The caller holds `me`'s lock (the codebase's order: agent before room)
+    /// and settles, in the same hold, the leases the mark covers (see
+    /// [`AgentState::settle_marked`](super::state::AgentState::settle_marked)):
+    /// a lease left behind would wind the cursor back through the mark.
+    pub(super) fn mark_read(&self, me: &Agent, up_to: u64) -> Option<RoomMark> {
         let mut guard = self.inner.lock();
         let st = &mut *guard;
         let key = Key::fold(&me.name);
         let member = st.members.get(key.as_str())?;
-        let id = up_to.min(st.head());
-        if id <= member.cursor && id <= member.acknowledged {
-            return Some(false);
+        let member_gen = member.gen;
+        let through = up_to.min(st.head());
+        if through <= member.cursor && through <= member.acknowledged {
+            return Some(RoomMark {
+                moved: false,
+                member_gen,
+                through,
+            });
         }
-        let cursor = member.cursor.max(id);
+        let cursor = member.cursor.max(through);
         let left = st.unread_count(member, cursor);
         let settled = (st.appended - member.own).saturating_sub(left as u64);
         let member = st
@@ -487,9 +509,13 @@ impl Room {
             .get_mut(key.as_str())
             .expect("the member was just found");
         member.cursor = cursor;
-        member.acknowledged = member.acknowledged.max(id);
+        member.acknowledged = member.acknowledged.max(through);
         member.settled = settled;
-        Some(true)
+        Some(RoomMark {
+            moved: true,
+            member_gen,
+            through,
+        })
     }
 
     /// Advance the durable position only once a lease from the same membership

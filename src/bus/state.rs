@@ -222,6 +222,27 @@ impl AgentState {
 }
 
 impl AgentState {
+    /// Forget the room leases of one membership (`member_gen`) of `room` with
+    /// an id up to `through`: an explicit read mark has read them, so they must
+    /// not be handed back (and wind the member's cursor behind the mark) when
+    /// their stream ends or their pull lease lapses. Leases of either kind
+    /// are settled; later ones, other rooms and other memberships stay.
+    ///
+    /// The caller holds this agent's lock and has just applied the mark to the
+    /// room under that same hold, so nothing hands a lease back in between.
+    pub(super) fn settle_marked(&mut self, room: &Arc<Room>, member_gen: u64, through: u64) {
+        let marked = |l: &Leased| {
+            l.msg.id <= through
+                && l.member_gen == member_gen
+                && l.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room))
+        };
+        if !self.leased.iter().any(marked) {
+            return;
+        }
+        self.leased.retain(|l| !marked(l));
+        self.leased_bytes = self.leased.iter().map(|l| l.msg.page_len()).sum();
+    }
+
     /// Direct messages leased: still unread, so still counted against the
     /// recipient's queue.
     pub(super) fn leased_direct(&self) -> usize {

@@ -2,8 +2,12 @@
 //! the room posts beside it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use mentischat::bus::{Bus, JournalConfig, STORE_FILE};
+mod common;
+
+use common::bus_with_clock;
+use mentischat::bus::{Bus, JournalConfig, Retention, STORE_FILE};
 use mentischat::names::{AgentName, RoomName};
 
 fn name(raw: &str) -> AgentName {
@@ -123,4 +127,104 @@ async fn reading_direct_mail_leaves_room_posts_unread() {
     assert_eq!(unread(&bus, &boss).await, ["to the room"]);
     let history = bus.history(&boss, None, None).await.unwrap();
     assert!(history.messages.iter().all(|m| m.read_at.is_some()));
+}
+
+const LEASE_MS: u32 = 30_000;
+
+/// A bus on a hand-advanced clock with Boss and Vega in `lobby`.
+async fn leased_party(tag: &str) -> (tempfile::TempDir, Arc<Bus>, common::ManualClock, RoomName) {
+    let (dir, bus, clock) = bus_with_clock(tag, Retention::default());
+    let (_, _, room) = party(&bus).await;
+    (dir, bus, clock, room)
+}
+
+/// Three posts in `lobby`, oldest first, as `(id, body)`.
+async fn three_posts(bus: &Bus, room: &RoomName) -> Vec<(u64, &'static str)> {
+    let vega = name("Vega");
+    let mut posts = Vec::new();
+    for body in ["one", "two", "three"] {
+        posts.push((post(bus, &vega, room, body).await, body));
+    }
+    posts
+}
+
+/// A read mark through part of what a stream has pushed and not had
+/// acknowledged keeps that part read when the stream ends: only the posts
+/// after the mark come back.
+#[tokio::test]
+async fn a_partial_mark_survives_the_end_of_a_stream() {
+    let (_d, bus, _clock, room) = leased_party("mark_stream_partial").await;
+    let boss = name("Boss");
+    let stream = bus.open_stream(&boss).unwrap();
+    let posts = three_posts(&bus, &room).await;
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 3);
+
+    bus.mark_room_read(&boss, &room, posts[1].0).unwrap();
+    drop(stream);
+
+    assert_eq!(unread(&bus, &boss).await, ["three"]);
+}
+
+/// A mark through everything a stream has pushed leaves nothing to come back.
+#[tokio::test]
+async fn a_full_mark_survives_the_end_of_a_stream() {
+    let (_d, bus, _clock, room) = leased_party("mark_stream_full").await;
+    let boss = name("Boss");
+    let stream = bus.open_stream(&boss).unwrap();
+    let posts = three_posts(&bus, &room).await;
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 3);
+
+    bus.mark_room_read(&boss, &room, posts[2].0).unwrap();
+    drop(stream);
+
+    assert!(unread(&bus, &boss).await.is_empty());
+}
+
+/// The same for a leased HTTP pull whose lease lapses: the marked part stays
+/// read, the rest is delivered again.
+#[tokio::test]
+async fn a_partial_mark_survives_a_lapsed_pull_lease() {
+    let (_d, bus, clock, room) = leased_party("mark_pull_partial").await;
+    let boss = name("Boss");
+    let posts = three_posts(&bus, &room).await;
+    let page = bus
+        .check_inbox_leased(&boss, 0, None, None, LEASE_MS)
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 3);
+
+    bus.mark_room_read(&boss, &room, posts[1].0).unwrap();
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+
+    assert_eq!(unread(&bus, &boss).await, ["three"]);
+}
+
+/// A full mark settles a leased pull page whole: nothing returns when it lapses.
+#[tokio::test]
+async fn a_full_mark_survives_a_lapsed_pull_lease() {
+    let (_d, bus, clock, room) = leased_party("mark_pull_full").await;
+    let boss = name("Boss");
+    let posts = three_posts(&bus, &room).await;
+    bus.check_inbox_leased(&boss, 0, None, None, LEASE_MS)
+        .await
+        .unwrap();
+
+    bus.mark_room_read(&boss, &room, posts[2].0).unwrap();
+    clock.advance(Duration::from_millis(u64::from(LEASE_MS)));
+
+    assert!(unread(&bus, &boss).await.is_empty());
+}
+
+/// Posts leased after the mark are not touched by it: they still come back.
+#[tokio::test]
+async fn a_mark_leaves_later_leases_to_come_back() {
+    let (_d, bus, _clock, room) = leased_party("mark_later_leases").await;
+    let boss = name("Boss");
+    let posts = three_posts(&bus, &room).await;
+    bus.mark_room_read(&boss, &room, posts[0].0).unwrap();
+    let stream = bus.open_stream(&boss).unwrap();
+    assert_eq!(bus.stream_push(&stream).unwrap().unwrap().messages.len(), 2);
+    drop(stream);
+
+    assert_eq!(unread(&bus, &boss).await, ["two", "three"]);
 }

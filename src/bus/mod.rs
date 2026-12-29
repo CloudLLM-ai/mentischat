@@ -2608,20 +2608,26 @@ impl Bus {
                 .ok_or_else(|| MailErr::RoomNotFound {
                     room: room.to_string(),
                 })?;
-        match found.mark_read(&agent, up_to) {
-            Some(moved) => {
-                if moved {
-                    self.journal_position(room);
-                }
-                Ok(())
-            }
-            None => Err(rooms::not_in_room(
+        // The agent's lock is held across the mark and the settling of the
+        // leases it covers (agent before room, as everywhere), so no stream
+        // end or lapse can hand one back in between. The journal is written
+        // after it is released.
+        let mut held = agent.inner.lock();
+        let Some(mark) = found.mark_read(&agent, up_to) else {
+            drop(held);
+            return Err(rooms::not_in_room(
                 &found,
                 &found.inner.lock(),
                 &agent,
                 room,
-            )),
+            ));
+        };
+        held.settle_marked(&found, mark.member_gen, mark.through);
+        drop(held);
+        if mark.moved {
+            self.journal_position(room);
         }
+        Ok(())
     }
 
     /// Mark all of `agent`'s waiting direct mail read, leaving its room posts

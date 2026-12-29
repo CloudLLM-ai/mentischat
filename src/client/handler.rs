@@ -739,7 +739,7 @@ pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
         if tool["name"] == "join_room" {
             tool["inputSchema"]["properties"]["invite"] = json!({
                 "type": "string",
-                "description": "An invite token (mci1.…) an admin gave you: joins the room it names, even a private one you were not invited to by name. It works once. With it, room is optional.",
+                "description": "An invite token (mci1.… or mci2.…) an admin gave you: joins the room it names, even a private one you were not invited to by name. It works once. With it, room is optional.",
             });
             drop_required(tool, "room");
         }

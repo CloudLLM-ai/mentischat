@@ -169,7 +169,7 @@ async fn test_old_client_is_served_while_v1_is_accepted() {
 }
 
 /// An invite that names another home than the one the server proves is
-/// refused, and pins nothing for the claimed home.
+/// refused, and pins nothing at all: the pin file is not even created.
 #[tokio::test]
 async fn test_an_invite_for_another_home_pins_nothing() {
     use mentischat::invite::{random_id, Invite};
@@ -204,5 +204,9 @@ async fn test_an_invite_for_another_home_pins_nothing() {
         .expect_err("other server");
     assert!(matches!(err, ClientError::Usage(_)), "{err}");
     let pins = mentischat::client::HomePins::new(&clients);
+    assert_eq!(pins.pinned(&url(addr)).expect("read"), None);
+    assert!(!pins.path().exists());
+    // A valid invite for the proved home then pins it as normal contact does.
+    assert_eq!(client.binding().await.expect("bind").home(), Some(home));
     assert_eq!(pins.pinned(&url(addr)).expect("read"), Some(home));
 }

@@ -8,7 +8,7 @@
 use crate::bus::Bus;
 use crate::dashboard::{act_with_notice, invite_ttl, operator::Operator};
 use crate::errors::MailboxError;
-use crate::invite::{SignedInvite, TOKEN_PREFIX};
+use crate::invite::SignedInvite;
 use crate::names::{AgentName, RoomName};
 use crate::signed::{hex_decode, PublicKey, SignedOp};
 
@@ -56,7 +56,7 @@ pub enum RoomAction {
     RevokeToken {
         /// Target room.
         room: String,
-        /// Signed `mci1.` invite or its 32-digit hexadecimal invite id.
+        /// Signed `mci1.` or `mci2.` invite or its 32-digit hexadecimal invite id.
         token: String,
     },
     /// Invite a registered, keyed agent by name (`SignedOp::Invite`).
@@ -66,7 +66,7 @@ pub enum RoomAction {
         /// Registered agent name to invite.
         agent: String,
     },
-    /// Mint a one-time `mci1.…` invite token for a room (bearer when `agent`
+    /// Mint a one-time `mci1.…` or `mci2.…` invite token for a room (bearer when `agent`
     /// is `None`, or bound to `agent`'s public key when `Some`).
     CreateInviteToken {
         /// Target room name.
@@ -169,7 +169,7 @@ pub enum RoomActionOutcome {
     InviteToken {
         /// Operator-facing summary.
         message: String,
-        /// The `mci1.…` invite token string.
+        /// The `mci1.…` or `mci2.…` invite token string.
         token: String,
     },
 }
@@ -366,19 +366,7 @@ pub async fn execute_room_action(
         RoomAction::RevokeToken { room, token } => {
             let room = RoomName::parse(&room).map_err(|e| e.to_string())?;
             check_not_encrypted(bus, &room)?;
-            let token = token.trim();
-            let id = if token.starts_with(TOKEN_PREFIX) {
-                let signed = token.parse::<SignedInvite>().map_err(|e| e.to_string())?;
-                signed.verify().map_err(|e| e.to_string())?;
-                if !signed.invite.room.eq_ignore_ascii_case(room.as_str()) {
-                    return Err(format!("invite is for a different room than #{room}"));
-                }
-                signed.invite.id
-            } else {
-                hex_decode(token).map_err(|_| {
-                    "expected an invite token or a 32-digit hex invite id".to_string()
-                })?
-            };
+            let id = revoke_id(&room, &token)?;
             operator
                 .act(bus, &room, SignedOp::RevokeInvite { id })
                 .await
@@ -556,5 +544,61 @@ fn check_not_encrypted(bus: &Bus, room: &RoomName) -> Result<(), String> {
         }
         Some(false) => Ok(()),
         None => Err(format!("room '{room}' not found")),
+    }
+}
+
+/// The invite id a Revoke names: a signed `mci1.` or `mci2.` token for `room`
+/// (checked for a good issuer signature and the right room), or a 32-digit
+/// hexadecimal id.
+fn revoke_id(room: &RoomName, token: &str) -> Result<[u8; crate::invite::ID_LEN], String> {
+    let token = token.trim();
+    if SignedInvite::has_token_prefix(token) {
+        let signed = token.parse::<SignedInvite>().map_err(|e| e.to_string())?;
+        signed.verify().map_err(|e| e.to_string())?;
+        if !signed.invite.room.eq_ignore_ascii_case(room.as_str()) {
+            return Err(format!("invite is for a different room than #{room}"));
+        }
+        return Ok(signed.invite.id);
+    }
+    hex_decode(token)
+        .map_err(|_| "expected an invite token or a 32-digit hex invite id".to_string())
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+    use crate::invite::Invite;
+    use crate::signed::{HomeId, Keypair};
+
+    fn invite(room: &str, home: Option<HomeId>) -> (SignedInvite, Keypair) {
+        let keys = Keypair::from_seed([7; 32]);
+        let invite = Invite {
+            id: [9; 16],
+            room: room.to_string(),
+            issuer: "operator".to_string(),
+            issuer_key: keys.public(),
+            audience: None,
+            expires_ms: None,
+            home,
+        };
+        (invite.sign(&keys), keys)
+    }
+
+    /// Revoke accepts a home-bound `mci2.` token as well as `mci1.` and a raw
+    /// id, and refuses a token for another room.
+    #[test]
+    fn test_revoke_accepts_both_token_versions_and_raw_ids() {
+        let room = RoomName::parse("ops").expect("room");
+        let (v1, _) = invite("ops", None);
+        let (v2, _) = invite("ops", Some(HomeId::from_bytes([3; 32])));
+        assert!(v2.to_token().starts_with("mci2."));
+        assert_eq!(revoke_id(&room, &v1.to_token()).expect("v1"), [9; 16]);
+        assert_eq!(revoke_id(&room, &v2.to_token()).expect("v2"), [9; 16]);
+        assert_eq!(
+            revoke_id(&room, &crate::signed::hex_encode(&[9u8; 16])).expect("raw"),
+            [9; 16]
+        );
+        let (other, _) = invite("other", Some(HomeId::from_bytes([3; 32])));
+        assert!(revoke_id(&room, &other.to_token()).is_err());
     }
 }

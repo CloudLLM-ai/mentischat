@@ -262,6 +262,25 @@ impl fmt::Display for SignedInvite {
     }
 }
 
+impl SignedInvite {
+    /// Whether `text` starts like an invite token (`mci1.` or `mci2.`), as
+    /// opposed to a raw invite id; says nothing about whether it parses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::invite::SignedInvite;
+    ///
+    /// assert!(SignedInvite::has_token_prefix("mci1.abc"));
+    /// assert!(SignedInvite::has_token_prefix(" mci2.abc"));
+    /// assert!(!SignedInvite::has_token_prefix("00112233445566778899aabbccddeeff"));
+    /// ```
+    pub fn has_token_prefix(text: &str) -> bool {
+        let text = text.trim();
+        text.starts_with(TOKEN_PREFIX) || text.starts_with(TOKEN_PREFIX_V2)
+    }
+}
+
 impl FromStr for SignedInvite {
     type Err = InviteError;
 

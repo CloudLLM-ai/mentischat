@@ -412,6 +412,9 @@ impl ClientStream {
         agent: &str,
         session: Option<&str>,
     ) -> Result<Self, ClientError> {
+        // A new connection learns (and proves) the daemon's home afresh: it
+        // may have been upgraded or given another home since the last one.
+        daemon.reset_binding();
         daemon.ensure_bound().await?;
         let url_str = daemon.socket_url_with("/ws", agent, session, Some(wanted_caps(daemon)))?;
         let ws = dial(daemon, url_str).await?;

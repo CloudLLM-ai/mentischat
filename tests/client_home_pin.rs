@@ -19,6 +19,11 @@ struct Fake {
     proof_key: Option<Keypair>,
     /// Advertise the home id without the `signed_v2` feature.
     hide_feature: bool,
+    /// Answer `/health` with this error status instead of the health body.
+    health_status: Option<u16>,
+    /// Answer every other path (not `/health`, not `/home/proof`) with this
+    /// status and error code.
+    other_error: Option<(u16, &'static str)>,
 }
 
 impl Fake {
@@ -28,6 +33,7 @@ impl Fake {
             home: Some(HomeId::from(keys.public())),
             proof_key: Some(keys.clone()),
             hide_feature: false,
+            ..Self::default()
         }
     }
 
@@ -37,6 +43,7 @@ impl Fake {
             home: Some(home),
             proof_key: Some(keys.clone()),
             hide_feature: false,
+            ..Self::default()
         }
     }
 
@@ -83,8 +90,19 @@ async fn serve(fake: Arc<Mutex<Fake>>) -> std::net::SocketAddr {
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", r#"{"error":"not_found"}"#.to_string()),
                 }
+            } else if request.contains("/health") {
+                match fake.health_status {
+                    Some(503) => (
+                        "503 Service Unavailable",
+                        r#"{"error":"unavailable"}"#.to_string(),
+                    ),
+                    _ => ("200 OK", fake.health()),
+                }
             } else {
-                ("200 OK", fake.health())
+                match fake.other_error {
+                    Some((401, code)) => ("401 Unauthorized", format!(r#"{{"error":"{code}"}}"#)),
+                    _ => ("200 OK", "{}".to_string()),
+                }
             };
             let reply = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -307,4 +325,98 @@ async fn test_stream_refuses_an_unproven_home() {
         .err()
         .expect("refused");
     assert!(matches!(err, ClientError::HomeUnproven { .. }), "{err}");
+}
+
+/// An invite for another server's home is refused before any pin is written,
+/// and so is one whose signature was damaged: the pin file does not appear.
+#[tokio::test]
+async fn test_a_failed_invite_pins_nothing() {
+    use mentischat::invite::{Invite, SignedInvite};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (ka, kb) = (keys(1), keys(2));
+    let addr = serve(Arc::new(Mutex::new(Fake::honest(&ka)))).await;
+    let issuer = keys(9);
+    let make = |home: HomeId| {
+        Invite {
+            id: [5; 16],
+            room: "ops".into(),
+            issuer: "operator".into(),
+            issuer_key: issuer.public(),
+            audience: None,
+            expires_ms: None,
+            home: Some(home),
+        }
+        .sign(&issuer)
+    };
+    let other = make(HomeId::from(kb.public()));
+    let mut c = client(dir.path(), addr);
+    let err = c
+        .redeem_invite(&other.to_token())
+        .await
+        .expect_err("another server's invite");
+    assert!(matches!(err, ClientError::Usage(_)), "{err}");
+    assert!(!HomePins::new(dir.path()).path().exists(), "pinned anyway");
+
+    let mut bytes = make(HomeId::from(ka.public())).to_bytes();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let damaged = SignedInvite::from_bytes(&bytes).expect("still parses");
+    let err = c
+        .redeem_invite(&damaged.to_token())
+        .await
+        .expect_err("damaged signature");
+    assert!(matches!(err, ClientError::Usage(_)), "{err}");
+    assert!(!HomePins::new(dir.path()).path().exists(), "pinned anyway");
+}
+
+/// A health error is passed on, not taken for a v1 server, and nothing is
+/// remembered from it; the same client then learns the real answer.
+#[tokio::test]
+async fn test_a_health_error_is_not_a_v1_decision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ka = keys(1);
+    let shown = Arc::new(Mutex::new(Fake::honest(&ka)));
+    shown.lock().expect("lock").health_status = Some(503);
+    let addr = serve(shown.clone()).await;
+    let c = client(dir.path(), addr);
+    let err = c.binding().await.expect_err("unavailable");
+    assert!(
+        matches!(err, ClientError::Daemon { status: 503, .. }),
+        "{err}"
+    );
+    shown.lock().expect("lock").health_status = None;
+    assert_eq!(
+        c.binding().await.expect("recovered"),
+        Binding::V2(HomeId::from(ka.public()))
+    );
+}
+
+/// The binding is learned again after a reset (a stream reconnect) and after
+/// the daemon refuses a signature, on the same client: a daemon that went
+/// from v1 to v2, or changed home, is noticed.
+#[tokio::test]
+async fn test_binding_is_learned_again_after_a_refusal_or_reset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (ka, kb) = (keys(1), keys(2));
+    let shown = Arc::new(Mutex::new(Fake::default()));
+    let addr = serve(shown.clone()).await;
+    let c = client(dir.path(), addr);
+    assert_eq!(c.binding().await.expect("v1"), Binding::V1);
+
+    *shown.lock().expect("lock") = Fake::honest(&ka);
+    // Still cached: nothing asked the daemon again.
+    assert_eq!(c.binding().await.expect("cached"), Binding::V1);
+    shown.lock().expect("lock").other_error = Some((401, "invalid_signature"));
+    let refused = c.daemon().call("POST", "/x", None).await;
+    assert!(refused.is_err());
+    assert_eq!(
+        c.binding().await.expect("re-probed"),
+        Binding::V2(HomeId::from(ka.public()))
+    );
+
+    // A changed home is HomeChanged on the same client once it is re-probed.
+    *shown.lock().expect("lock") = Fake::honest(&kb);
+    c.daemon().reset_binding();
+    let err = c.binding().await.expect_err("changed home");
+    assert!(matches!(err, ClientError::HomeChanged { .. }), "{err}");
 }

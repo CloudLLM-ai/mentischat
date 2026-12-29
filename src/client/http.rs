@@ -80,12 +80,21 @@ pub struct Daemon {
 struct Shared {
     /// The pin file of the client folder, set by the client that owns it.
     pins: std::sync::OnceLock<super::HomePins>,
-    /// How this daemon is signed for, learned (and proved) on first use.
-    binding: tokio::sync::OnceCell<Binding>,
+    /// How this daemon is signed for, learned (and proved) on first use and
+    /// dropped again when the connection is lost or the daemon refuses a
+    /// signature, so the next use learns it afresh.
+    binding: std::sync::Mutex<Option<Binding>>,
+    /// Held while the home is learned, so concurrent callers learn it once.
+    learning: tokio::sync::Mutex<()>,
     /// Refuse a server that advertises no home even when nothing is pinned.
     require_v2: std::sync::atomic::AtomicBool,
     /// A `MENTISCHAT_REQUIRE_V2` value that is not a yes or a no.
     bad_require_v2: Option<String>,
+}
+
+/// The refusal for an invite made for another server.
+fn wrong_home() -> ClientError {
+    ClientError::Usage("this invite is for another server (its home id differs)".into())
 }
 
 /// The `MENTISCHAT_REQUIRE_V2` setting: `1`, `true` or `yes` (any case) turn
@@ -125,7 +134,8 @@ impl Shared {
         let flag = require_v2_flag(|var| std::env::var(var).ok());
         Arc::new(Self {
             pins: std::sync::OnceLock::new(),
-            binding: tokio::sync::OnceCell::new(),
+            binding: std::sync::Mutex::new(None),
+            learning: tokio::sync::Mutex::new(()),
             require_v2: std::sync::atomic::AtomicBool::new(flag.clone().unwrap_or(true)),
             bad_require_v2: flag.err(),
         })
@@ -400,7 +410,7 @@ impl Daemon {
         match (&self.kind, &self.signer) {
             (Kind::Local(addr), _) => Ok(format!("ws://{addr}{target}")),
             (Kind::Remote(r), Some(signer)) => {
-                let Some(binding) = self.shared.binding.get().copied() else {
+                let Some(binding) = self.cached_binding() else {
                     return Err(ClientError::Usage(
                         "the daemon's home is not learned yet: call ensure_bound first".into(),
                     ));
@@ -467,7 +477,28 @@ impl Daemon {
     /// The form this daemon is signed for once its binding is known: v2 for
     /// its home, v1 before that (or when it has none).
     fn signing_binding(&self) -> Binding {
-        self.shared.binding.get().copied().unwrap_or(Binding::V1)
+        self.cached_binding().unwrap_or(Binding::V1)
+    }
+
+    /// The binding learned for the current connection, if any.
+    fn cached_binding(&self) -> Option<Binding> {
+        *self
+            .shared
+            .binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the learned binding, so the next use learns and proves the
+    /// daemon's home again. Called when the connection is lost, the daemon
+    /// refuses a signature, and when a stream reconnects: the daemon may have
+    /// been upgraded, downgraded or given another home in between.
+    pub fn reset_binding(&self) {
+        *self
+            .shared
+            .binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Learn, prove and pin this daemon's home if that has not happened yet
@@ -495,7 +526,11 @@ impl Daemon {
     /// for a daemon that advertises no home and has none pinned. The home is
     /// pinned in the client folder's `known_homes` on first contact and
     /// proved again, and compared with the pin, on every first use per
-    /// process. Learned once and shared by the clones of this daemon.
+    /// process. Learned once per connection and shared by the clones of this
+    /// daemon; a lost connection, a refused signature or
+    /// [`reset_binding`](Self::reset_binding) makes the next use learn it
+    /// again. A health answer that is an error (other than 404) is returned
+    /// as [`ClientError::Daemon`], never taken for "signs v1".
     ///
     /// # Errors
     ///
@@ -505,14 +540,47 @@ impl Daemon {
     /// required and no home is advertised; [`ClientError::Usage`] without a
     /// pin file; [`ClientError::Transport`] when the daemon cannot be reached.
     pub async fn binding(&self) -> Result<Binding, ClientError> {
-        self.shared
-            .binding
-            .get_or_try_init(|| self.learn_binding())
-            .await
-            .copied()
+        self.binding_expecting(None).await
     }
 
-    async fn learn_binding(&self) -> Result<Binding, ClientError> {
+    /// As [`binding`](Self::binding), but when `expected` is given the home
+    /// the daemon proves must be that one, checked before anything is pinned:
+    /// a daemon with another home (or none) is refused with
+    /// [`ClientError::Usage`] and the pin file is left as it was.
+    ///
+    /// # Errors
+    ///
+    /// As [`binding`](Self::binding), plus [`ClientError::Usage`] for a
+    /// different home than `expected`.
+    pub async fn binding_expecting(
+        &self,
+        expected: Option<HomeId>,
+    ) -> Result<Binding, ClientError> {
+        if let Some(known) = self.cached_binding() {
+            return Self::meets(known, expected);
+        }
+        let _learning = self.shared.learning.lock().await;
+        if let Some(known) = self.cached_binding() {
+            return Self::meets(known, expected);
+        }
+        let learned = self.learn_binding(expected).await?;
+        *self
+            .shared
+            .binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(learned);
+        Ok(learned)
+    }
+
+    /// `binding` when it is for the `expected` home (or none is expected).
+    fn meets(binding: Binding, expected: Option<HomeId>) -> Result<Binding, ClientError> {
+        match expected {
+            Some(home) if binding.home() != Some(home) => Err(wrong_home()),
+            _ => Ok(binding),
+        }
+    }
+
+    async fn learn_binding(&self, expected: Option<HomeId>) -> Result<Binding, ClientError> {
         if let Some(bad) = &self.shared.bad_require_v2 {
             return Err(ClientError::Usage(bad.clone()));
         }
@@ -521,10 +589,18 @@ impl Daemon {
             .pins
             .get()
             .ok_or_else(|| ClientError::Usage("this daemon has no home pin file".into()))?;
-        // A daemon that answers `/health` with an error advertises nothing.
+        // Only a daemon that has no `/health` (404) advertises nothing; any
+        // other failure is passed on, never taken for "this daemon signs v1".
         let health = match self.timed("GET", "/health", None, false).await? {
             (200..=299, health) => health,
-            _ => Value::Null,
+            (404, _) => Value::Null,
+            (status, body) => {
+                return Err(ClientError::Daemon {
+                    status,
+                    code: body["error"].as_str().unwrap_or("unknown").to_string(),
+                    body,
+                })
+            }
         };
         let v2 = health["features"]
             .as_array()
@@ -536,10 +612,15 @@ impl Daemon {
         let server = self.base_url();
         if let Some(home) = advertised {
             self.prove_home(&server, home).await?;
-        } else if self
-            .shared
-            .require_v2
-            .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        if expected.is_some() && expected != advertised {
+            return Err(wrong_home());
+        }
+        if advertised.is_none()
+            && self
+                .shared
+                .require_v2
+                .load(std::sync::atomic::Ordering::Relaxed)
             && pins.pinned(&server)?.is_none()
         {
             return Err(ClientError::HomeRequired { server });
@@ -587,7 +668,16 @@ impl Daemon {
         if self.signer.is_some() {
             self.ensure_bound().await?;
         }
-        let (status, value) = self.timed(method, path, body, true).await?;
+        let (status, value) = match self.timed(method, path, body, true).await {
+            Ok(reply) => reply,
+            Err(e @ ClientError::Transport(_)) => {
+                // The connection broke: the daemon may come back as another
+                // version, so learn how to sign for it again.
+                self.reset_binding();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if (200..300).contains(&status) {
             return Ok(value);
         }
@@ -596,6 +686,9 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
+        if matches!(code.as_str(), "invalid_signature" | "signature_required") {
+            self.reset_binding();
+        }
         Err(ClientError::Daemon {
             status,
             code,

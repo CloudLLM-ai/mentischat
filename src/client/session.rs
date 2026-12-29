@@ -1357,23 +1357,22 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Usage`] when `token` does not parse;
-    /// [`ClientError::Daemon`] (`room_not_found` for a forged or stale token,
+    /// [`ClientError::Usage`] when `token` does not parse, its signature is
+    /// wrong, or it is for another server than the one this client talks to
+    /// (checked before anything is pinned, so a refused invite leaves the pin
+    /// file as it was); [`ClientError::Daemon`] (`room_not_found` for a forged or stale token,
     /// `invalid_invite` with a `reason`, `banned`).
     pub async fn redeem_invite(&mut self, token: &str) -> Result<Value, ClientError> {
         let token: SignedInvite = token
             .parse()
             .map_err(|e| ClientError::Usage(format!("not an invite token: {e}")))?;
+        // Check the token itself, then that the daemon proves the home it
+        // names, before anything is written to the pin file.
+        token
+            .verify()
+            .map_err(|e| ClientError::Usage(format!("not a valid invite: {e}")))?;
         let room = token.invite.room.clone();
-        if let Some(home) = token.invite.home {
-            // The server proves its home before anything is pinned (see
-            // `binding`); the invite must name that same home.
-            if self.binding().await?.home() != Some(home) {
-                return Err(ClientError::Usage(
-                    "this invite is for another server (its home id differs)".into(),
-                ));
-            }
-        }
+        self.daemon.binding_expecting(token.invite.home).await?;
         self.post_op(
             &room,
             SignedOp::Redeem {

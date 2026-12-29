@@ -91,70 +91,148 @@ impl HomePins {
 
     /// The home id pinned for `server`, if any (the first line for it wins).
     ///
+    /// A line for `server` whose id cannot be read is damaged, and is reported
+    /// rather than skipped: ignoring it would let the server be pinned afresh
+    /// to whatever it shows next.
+    ///
     /// # Errors
     ///
-    /// [`ClientError::Storage`] when the file exists and cannot be read.
+    /// [`ClientError::Storage`] when the file exists and cannot be read, or
+    /// holds a damaged record for `server`.
     pub fn pinned(&self, server: &str) -> Result<Option<HomeId>, ClientError> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(ClientError::Storage(format!(
-                    "{}: {e}",
-                    self.path.display()
-                )))
+        self.pinned_in(&self.read()?, &normalize_server(server))
+    }
+
+    /// The whole pin file, empty when it does not exist.
+    fn read(&self) -> Result<String, ClientError> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(self.storage(e)),
+        }
+    }
+
+    fn storage(&self, e: impl std::fmt::Display) -> ClientError {
+        ClientError::Storage(format!("{}: {e}", self.path.display()))
+    }
+
+    /// The pin for the normalized `server` in `text`.
+    fn pinned_in(&self, text: &str, server: &str) -> Result<Option<HomeId>, ClientError> {
+        for line in text.lines() {
+            let Some((name, id)) = line.split_once(' ') else {
+                continue;
+            };
+            if normalize_server(name) != server {
+                continue;
             }
-        };
-        let server = normalize_server(server);
-        Ok(text.lines().find_map(|line| {
-            let (name, id) = line.split_once(' ')?;
-            (normalize_server(name) == server)
-                .then(|| id.trim().parse().ok())
-                .flatten()
-        }))
+            return match id.trim().parse() {
+                Ok(home) => Ok(Some(home)),
+                Err(_) => Err(self.storage(format!(
+                    "the pin record for {server} is damaged; fix or delete that line to pin it again"
+                ))),
+            };
+        }
+        Ok(None)
     }
 
     /// Decide how to sign for `server`, which advertises `advertised`: pin it
     /// on first contact and sign v2; sign v2 while the pin matches; sign v1
     /// for a server that never advertised a home.
     ///
+    /// The first-contact check and the write happen under a lock on
+    /// `known_homes.lock`, so clients sharing the folder cannot pin two
+    /// different ids for one server: the later one sees the earlier pin.
+    ///
     /// # Errors
     ///
     /// [`ClientError::HomeChanged`] when the server presents another id than
     /// the pinned one, or none; [`ClientError::Storage`] when the file cannot
-    /// be read or written.
+    /// be read or written, or a record for the server is damaged.
     pub fn check(&self, server: &str, advertised: Option<HomeId>) -> Result<Binding, ClientError> {
         let server = normalize_server(server);
         match (self.pinned(&server)?, advertised) {
+            (None, Some(shown)) => self.pin_first_contact(&server, shown),
+            (pinned, shown) => self.decide(&server, pinned, shown),
+        }
+    }
+
+    /// The outcome for a server with `pinned` (if any) that shows `shown`.
+    fn decide(
+        &self,
+        server: &str,
+        pinned: Option<HomeId>,
+        shown: Option<HomeId>,
+    ) -> Result<Binding, ClientError> {
+        match (pinned, shown) {
             (Some(pinned), Some(shown)) if pinned == shown => Ok(Binding::V2(shown)),
             (Some(pinned), shown) => Err(ClientError::HomeChanged {
-                server,
+                server: server.to_string(),
                 pinned: pinned.fingerprint(),
                 presented: shown.map(|h| h.fingerprint()),
                 path: self.path.clone(),
             }),
-            (None, Some(shown)) => {
-                self.pin(&server, shown)?;
-                Ok(Binding::V2(shown))
-            }
+            (None, Some(shown)) => Ok(Binding::V2(shown)),
             (None, None) => Ok(Binding::V1),
         }
     }
 
-    /// Append the pin with one `O_APPEND` write.
-    fn pin(&self, server: &str, home: HomeId) -> Result<(), ClientError> {
-        let io = |e: std::io::Error| ClientError::Storage(format!("{}: {e}", self.path.display()));
+    /// Under the folder's lock, read the file again and pin `home` unless
+    /// another client got there first; then decide against what is pinned.
+    fn pin_first_contact(&self, server: &str, home: HomeId) -> Result<Binding, ClientError> {
         if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(io)?;
+            std::fs::create_dir_all(dir).map_err(|e| self.storage(e))?;
         }
+        let lock = self.lock()?;
+        let text = self.read()?;
+        let pinned = self.pinned_in(&text, server)?;
+        if pinned.is_none() {
+            self.publish(&text, server, home)?;
+        }
+        drop(lock);
+        self.decide(server, pinned, Some(home))
+    }
+
+    /// The exclusive lock on the folder's pin lock file, released on drop.
+    fn lock(&self) -> Result<std::fs::File, ClientError> {
+        let lock_path = self.path.with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| self.storage(e))?;
+        file.lock().map_err(|e| self.storage(e))?;
+        Ok(file)
+    }
+
+    /// Replace the pin file with `text` plus the new line: a temporary file
+    /// in the same folder is written and synced, renamed over the old one,
+    /// and the folder synced, so a crash leaves the old file or the new one.
+    fn publish(&self, text: &str, server: &str, home: HomeId) -> Result<(), ClientError> {
+        let mut next = text.to_string();
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(&format!("{server} {home}\n"));
+        let tmp = self.path.with_extension("tmp");
         let mut file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(true)
+            .write(true)
             .mode(0o600)
-            .open(&self.path)
-            .map_err(io)?;
-        file.write_all(format!("{server} {home}\n").as_bytes())
-            .map_err(io)
+            .open(&tmp)
+            .map_err(|e| self.storage(e))?;
+        file.write_all(next.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| self.storage(e))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| self.storage(e))?;
+        if let Some(dir) = self.path.parent() {
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| self.storage(e))?;
+        }
+        Ok(())
     }
 }
 
@@ -180,12 +258,58 @@ mod tests {
         assert_eq!(text, format!("http://a:1 {a}\nhttp://b:1 {a}\n"));
     }
 
-    /// A malformed pin line is skipped, not trusted.
+    /// A damaged record for the server is reported, never skipped and never
+    /// pinned over; unrelated junk lines are left alone and kept.
     #[test]
-    fn test_pinned_skips_malformed_lines() {
+    fn test_pinned_reports_a_damaged_record_and_ignores_unrelated_junk() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pins = HomePins::new(dir.path());
         std::fs::write(pins.path(), "http://a:1 nothex\njunk\n").expect("write");
-        assert_eq!(pins.pinned("http://a:1").expect("read"), None);
+        assert!(matches!(
+            pins.pinned("http://a:1"),
+            Err(ClientError::Storage(_))
+        ));
+        let a = HomeId::from_bytes([1; 32]);
+        assert!(pins.check("http://a:1", Some(a)).is_err());
+        assert_eq!(pins.pinned("http://b:1").expect("other"), None);
+        pins.check("http://b:1", Some(a)).expect("pin b");
+        let text = std::fs::read_to_string(pins.path()).expect("read");
+        assert_eq!(text, format!("http://a:1 nothex\njunk\nhttp://b:1 {a}\n"));
+    }
+
+    /// A last line cut short (no newline) does not swallow the next pin.
+    #[test]
+    fn test_a_torn_last_line_does_not_join_the_next_pin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pins = HomePins::new(dir.path());
+        std::fs::write(pins.path(), "http://x:1 ab").expect("write");
+        let a = HomeId::from_bytes([1; 32]);
+        pins.check("http://b:1", Some(a)).expect("pin");
+        assert_eq!(pins.pinned("http://b:1").expect("read"), Some(a));
+    }
+
+    /// Clients racing for one folder agree on one pin: exactly one line is
+    /// written and every client that succeeds got the same id.
+    #[test]
+    fn test_racing_first_contacts_pin_one_id_and_one_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16u8)
+            .map(|n| {
+                let (path, barrier) = (dir.path().to_path_buf(), barrier.clone());
+                std::thread::spawn(move || {
+                    let pins = HomePins::new(&path);
+                    barrier.wait();
+                    pins.check("http://a:1", Some(HomeId::from_bytes([n; 32])))
+                })
+            })
+            .collect();
+        let wins: Vec<Binding> = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("thread").ok())
+            .collect();
+        assert_eq!(wins.len(), 1, "{wins:?}");
+        let text = std::fs::read_to_string(HomePins::new(dir.path()).path()).expect("read");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 }

@@ -298,3 +298,20 @@ fn every_page_shares_the_theme_and_the_display_switches() {
     assert!(LOGIN.contains(r#"name="pin""#) && LOGIN.contains(r#"action="/dashboard/login""#));
     assert!(SETUP.contains(r#"name="secret""#) && SETUP.contains(r#"action="/dashboard/setup""#));
 }
+
+/// One arrow, drawn once, marks the chosen menu item in full and what is under
+/// the pointer or the focus fainter. It stays clear of the text beside it.
+#[test]
+fn one_arrow_marks_the_chosen_item_and_fainter_what_would_be() {
+    assert_eq!(THEME.matches("--arrow:").count(), 1);
+    assert_eq!(THEME.matches("clip-path: var(--arrow)").count(), 1);
+    assert!(!THEME.contains("--hand"));
+    let marker = THEME
+        .lines()
+        .find(|line| line.contains("clip-path: var(--arrow)"))
+        .unwrap();
+    assert!(marker.contains("left: 8px;") && marker.contains("width: 12px;"));
+    assert!(THEME.contains(
+        ".nav-links a:not(.active)::before, tr.clickable > td:first-child::before { opacity: 0.45; }"
+    ));
+}

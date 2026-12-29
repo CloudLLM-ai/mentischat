@@ -39,7 +39,7 @@
     });
   }
 
-  // Menus and lists take the arrow keys: Up and Down move the hand to the
+  // Menus and lists take the arrow keys: Up and Down move the focus to the
   // previous or next item of the same list (wrapping), Home and End to the
   // first and last, and Enter opens a row that is not a link.
   const ITEMS = '.nav-links a, tr.clickable, .log-list li[tabindex]';

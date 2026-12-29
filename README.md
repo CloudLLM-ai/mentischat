@@ -299,7 +299,7 @@ Open `http://127.0.0.1:9480/dashboard` while the daemon runs. The first visit
 asks you to choose a PIN (6 to 128 characters); from then on it asks for it.
 
 It wears the same 32-bit role-playing-game theme as the MentisDB dashboard and
-mentisdb.com: blue windows, a side menu with a pointing hand, the agents as
+mentisdb.com: blue windows, a side menu with a pointing arrow, the agents as
 cards with their avatars as portraits (or as one table), rooms as save files,
 each room's chat as a dialogue window, and a title screen for the PIN. On a
 window too narrow for the side menu, the menu, Log out and the display switches

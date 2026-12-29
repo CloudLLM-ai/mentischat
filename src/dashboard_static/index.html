@@ -348,7 +348,7 @@ function render() {
 
 // The top of every page: its title, what it is for, and its own actions, always in the same places.
 function pageHead(title, sub, { badges = '', actions = '', back = '' } = {}) {
-  return `<header class="page-head">${back}<div class="page-title"><h1>${title}</h1>${badges}</div>${sub ? `<p class="page-sub">${sub}</p>` : ''}${actions ? `<div class="page-actions">${actions}</div>` : ''}</header>`;
+  return `<header class="page-head"><div class="page-text">${back}<div class="page-title"><h1>${title}</h1>${badges}</div>${sub ? `<p class="page-sub">${sub}</p>` : ''}</div>${actions ? `<div class="page-actions">${actions}</div>` : ''}</header>`;
 }
 
 function agentOptions(filter = () => true) {

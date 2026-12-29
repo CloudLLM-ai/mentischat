@@ -235,16 +235,15 @@ nav .nav-toggle { display: none; }
 /* ── Page furniture ───────────────────────────────────────────────────── */
 .back-link { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-family: var(--px-sm); font-size: 0.93rem; color: var(--text-2); }
 /* The top of every page: title, one line, and the page's actions on the right. */
-.page-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 20px; align-items: center; margin-bottom: 20px; }
-.page-head h1 { margin: 0; }
-.page-head .back-link { grid-column: 1; justify-self: start; }
+/* The buttons stand beside the title while its whole line fits there, and below it otherwise. The
+   text under the title adds no width of its own, so a long one wraps instead. */
+.page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 20px; }
+.page-text { flex: 1 1 auto; min-width: min(100%, 280px); max-width: 100%; display: grid; gap: 6px; }
+.page-head h1 { margin: 0; min-width: 0; overflow-wrap: break-word; }
+.page-head .back-link { justify-self: start; }
 .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.page-sub { grid-column: 1; margin: 0; color: var(--text-2); }
-.page-actions { grid-column: 2; grid-row: 1 / span 3; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: flex-end; }
-@media (max-width: 600px) {
-  .page-head { grid-template-columns: minmax(0, 1fr); }
-  .page-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }
-}
+.page-sub { width: 0; min-width: 100%; margin: 0; color: var(--text-2); }
+.page-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .section-label { font-family: var(--px-sm); font-size: 0.93rem; font-weight: 700; color: var(--blue); margin: 16px 0 10px; text-shadow: none; }
 .two-col { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .two-col.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }

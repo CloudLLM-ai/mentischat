@@ -13,6 +13,10 @@
   const text = v => String(v == null ? '' : v).toLowerCase();
   const display = a => (a.directory && a.directory.display) || a.name;
 
+  // The role an agent gives itself: `lead`, or `member` for every other agent (an older daemon
+  // sends none). A directory entry's role is a separate, local label.
+  const role = a => (a.role === 'lead' ? 'lead' : 'member');
+
   // Presence as a word, the way the table's badge says it.
   function status(a) {
     const p = a.presence;
@@ -40,6 +44,7 @@
   // or null when the agent has none (those sort last in either direction).
   const COLUMNS = {
     name: a => text(display(a)),
+    role, // `lead` sorts before `member`
     provider: a => text(a.provider) || null,
     harness: a => text(a.harnessName) || null,
     model: a => text(a.modelName) || null,
@@ -72,14 +77,14 @@
   }
 
   // Agents matching every space-separated word of `query`, in any of their
-  // name, directory entry, provider, harness, model, description, key
-  // fingerprint or presence ("live", "away", "shared", "nokey").
+  // name, role ("lead", "member"), directory entry, provider, harness, model,
+  // description, key fingerprint or presence ("live", "away", "shared", "nokey").
   function filterAgents(agents, query) {
     const words = text(query).split(/\s+/).filter(Boolean);
     if (!words.length) return agents.slice();
     return agents.filter(a => {
       const d = a.directory || {};
-      const hay = [a.name, d.display, d.id, d.project, d.role, a.provider, a.harnessName, a.modelName,
+      const hay = [a.name, role(a), d.display, d.id, d.project, d.role, a.provider, a.harnessName, a.modelName,
         a.description, a.fingerprint || 'nokey', status(a)].map(text).join('\n');
       return words.every(w => hay.includes(w));
     });
@@ -169,5 +174,5 @@
     return r.action === 'kick-all' && Array.isArray(r.skipped) && r.skipped.length > 0;
   }
 
-  return { COLUMNS, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, noteTakeovers };
+  return { COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, noteTakeovers };
 });

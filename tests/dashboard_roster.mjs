@@ -2,9 +2,11 @@
 // against an in-memory roster without starting a daemon or a browser.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 
@@ -13,16 +15,16 @@ function overview() {
   const context = vm.createContext({
     document: {getElementById: () => app, addEventListener() {}},
     window: {addEventListener() {}}, location: {}, setInterval() {},
-    fetch: () => new Promise(() => {}),
+    fetch: () => new Promise(() => {}), MentisAgents,
   });
   vm.runInContext(script, context);
   const state = vm.runInContext('state', context);
   state.overview = {
     dashboard: {}, rooms: [], agentsTotal: 3,
     agents: [
-      {name: 'Vega', provider: 'openai', fingerprint: 'aa',
+      {name: 'Vega', role: 'lead', provider: 'openai', fingerprint: 'aa',
        directory: {display: 'GPT-Vega', id: 'F6M2', project: 'DiarioBitcoin', role: 'maintainer'}},
-      {name: 'Rigel', provider: 'anthropic', fingerprint: 'bb',
+      {name: 'Rigel', role: 'member', provider: 'anthropic', fingerprint: 'bb',
        directory: {display: 'Claude-Rigel', id: 'X4H7', project: 'DiarioBitcoin', role: 'editor'}},
       {name: 'Worker'},
     ],
@@ -43,10 +45,37 @@ test('group, intersect filters and preserve action targets', () => {
   assert.match(first, /data-act="message" data-name="Vega"/);
   assert.match(context.agentOptions(), /value="Vega">GPT-Vega/);
   const filtered = render({group:'role', provider:'openai', project:'DiarioBitcoin'});
-  assert.match(filtered, /maintainer · 1/);
+  assert.match(filtered, /lead · 1/);
   assert.doesNotMatch(filtered, /Claude-Rigel|Worker/);
-  assert.match(render({role:'editor'}), /No agents match/);
+  assert.match(render({role:'member'}), /No agents match/, 'the openai agent is a lead');
   assert.match(render({provider:'', group:'provider'}), /anthropic · 1/);
+});
+
+test('the Overview filters and groups by the lead or member role, and keeps the directory role', () => {
+  const {render} = overview();
+  const byRole = render({group: 'role'});
+  assert.match(byRole, /lead · 1/);
+  assert.match(byRole, /member · 2/, 'an agent that sent no role is a member');
+  assert.doesNotMatch(byRole, /Unassigned · /);
+  assert.match(byRole, /<option value="lead" >lead<\/option>\s*<option value="member" >member<\/option>/);
+  assert.match(byRole, /DiarioBitcoin · maintainer · openai/, 'a card keeps the directory role');
+  const leads = render({group: '', role: 'lead'});
+  assert.match(leads, /GPT-Vega/);
+  assert.doesNotMatch(leads, /Claude-Rigel|aria-label="Worker"/);
+});
+
+test('every row of both agent tables shows LEAD or MEMBER in a column of its own', () => {
+  const {state, context} = overview();
+  const [lead, member, silent] = state.overview.agents;
+  for (const keys of ['OVERVIEW_COLUMNS', 'AGENT_COLUMNS'].map(name => vm.runInContext(name, context))) {
+    assert.equal(keys[1], 'role');
+    const cell = a => context.agentCells(a, keys).match(/<td data-label="Role">([\s\S]*?)<\/td>/)[1];
+    assert.match(cell(lead), /badge-yellow"[^>]*>lead<\/span><small[^>]*>maintainer<\/small>/, 'the directory role is under the badge');
+    assert.match(cell(member), /badge-gray"[^>]*>member<\/span><small[^>]*>editor<\/small>/);
+    assert.match(cell(silent), /badge-gray"[^>]*>member<\/span><\/span>$/, 'no directory role, no second line');
+    assert.doesNotMatch(context.agentCells(lead, keys).split('</td>')[0], /badge/, 'no badge in the name cell');
+  }
+  assert.match(context.agentHeads(vm.runInContext('AGENT_COLUMNS', context), {key: 'role', dir: 'asc'}), /aria-sort="ascending"><button[^>]*data-key="role"/);
 });
 
 test('escape all local directory labels in headers, options and rows', () => {

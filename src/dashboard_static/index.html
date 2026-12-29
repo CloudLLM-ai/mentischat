@@ -426,7 +426,7 @@ function agentLabel(a) {
 
 function rosterView(agents, filters) {
   const fields = ['project', 'provider', 'role'];
-  const field = (a, key) => (key === 'provider' ? a.provider : a.directory?.[key]) || 'Unassigned';
+  const field = (a, key) => (key === 'role' ? MentisAgents.role(a) : key === 'provider' ? a.provider : a.directory?.[key]) || 'Unassigned';
   function select(key, label, values) {
     // Keep a filter when its last worker goes offline between refreshes.
     if (filters[key] && !values.includes(filters[key])) values.push(filters[key]);
@@ -464,9 +464,49 @@ function portrait(name) {
   return `<span class="portrait" aria-hidden="true">${avatarSvg(name)}</span>`;
 }
 
-// A small "lead" mark beside a lead's name.
-function leadBadge(a) {
-  return a.role === 'lead' ? '<span class="badge badge-yellow" title="A lead: it coordinates other agents (a top hat and a megaphone in the World)">lead</span>' : '';
+// An agent's role as a badge: gold for a lead, quiet grey for a member.
+const ROLE_BADGES = {
+  lead: '<span class="badge badge-yellow" title="A lead: it coordinates other agents (a top hat and a megaphone in the World)">lead</span>',
+  member: '<span class="badge badge-gray" title="An ordinary agent">member</span>',
+};
+const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];
+
+// The columns of the agent tables (Agents, and the Overview's table), each defined once: its
+// label, the class of its cells and what a cell shows. `agentHeads` and `agentCells` draw the
+// ones a table lists.
+const dash = '<span class="muted">—</span>';
+const AGENT_CELLS = {
+  name: { label: 'Name', cls: 'agent-name', cell: (a, keys) => `<span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<small class="route muted">Route · ${esc(a.name)}</small>` : ''}${underName(a, keys)}` },
+  role: { label: 'Role', cell: a => `<span>${roleBadge(a)}${a.directory?.role ? `<small class="dir-role muted" title="Its role in the local directory">${esc(a.directory.role)}</small>` : ''}</span>` },
+  project: { label: 'Project', cls: 'wide', cell: a => a.directory?.project ? esc(a.directory.project) : dash },
+  provider: { label: 'Provider', cls: 'wide', cell: a => a.provider ? esc(a.provider) : dash },
+  harness: { label: 'Harness / model', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
+  description: { label: 'Description', cls: 'wide', cell: a => a.description ? `<span class="muted">${esc(a.description)}</span>` : dash },
+  listening: { label: 'Status', cell: a => listenBadge(a.presence) },
+  rooms: { label: 'Rooms', cls: 'n', cell: a => a.rooms },
+  unread: { label: 'Unread', cls: 'n', title: 'Direct and room messages waiting', has: a => a.queued, cell: a => `<span>${unreadCount(a)}</span>` },
+  seen: { label: 'Last seen', cell: a => ago(a.seenSecsAgo) },
+  key: { label: 'Key', cls: 'wide', cell: a => fp(a.fingerprint) },
+};
+// The head of a table with the columns `keys`; `sort` (`{ key, dir }`) makes each a sort button.
+function agentHeads(keys, sort) {
+  return keys.map(key => {
+    const { label, cls, title } = AGENT_CELLS[key], on = sort && sort.key === key;
+    const attrs = (cls ? ` class="${cls}"` : '') + (title ? ` title="${title}"` : '');
+    if (!sort) return `<th${attrs}>${label}</th>`;
+    return `<th${attrs} aria-sort="${on ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}"><button type="button" class="sort-btn" data-act="agentsort" data-key="${key}" title="Sort by ${label.toLowerCase()}">${label}${on ? `<i class="arrow ${sort.dir}" aria-hidden="true"></i>` : ''}</button></th>`;
+  }).join('') + '<th><span class="visually-hidden">Actions</span></th>';
+}
+function agentCells(a, keys) {
+  return keys.map(key => {
+    const { label, cls, has, cell } = AGENT_CELLS[key], classes = [cls, has && has(a) ? 'has' : ''].filter(Boolean).join(' ');
+    return `<td${key === 'name' ? '' : ` data-label="${label}"`}${classes ? ` class="${classes}"` : ''}>${cell(a, keys)}</td>`;
+  }).join('');
+}
+// On a screen too narrow for the `wide` columns, what they hold goes under the name.
+function underName(a, keys) {
+  const lines = keys.filter(key => AGENT_CELLS[key].cls === 'wide').map(key => AGENT_CELLS[key].cell(a)).filter(html => html !== dash);
+  return lines.length ? `<span class="under-name">${lines.join('<br>')}</span>` : '';
 }
 
 function partyMember(a) {
@@ -476,7 +516,7 @@ function partyMember(a) {
     <article class="party-member" aria-label="${esc(agentLabel(a))}">
       ${portrait(a.name)}
       <div class="party-info">
-        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${leadBadge(a)}${listenBadge(a.presence)}</div>
+        <div class="party-top"><h3 class="party-name">${esc(agentLabel(a))}</h3>${roleBadge(a)}${listenBadge(a.presence)}</div>
         <span class="party-id">${[a.directory?.project, a.directory?.role, a.provider].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No project, role or provider</span>'}</span>
       </div>
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
@@ -513,25 +553,15 @@ function attention(o) {
   }), o.rooms.filter(r => r.paused).map(r => row(`The room <strong>${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
 
+const OVERVIEW_COLUMNS = ['name', 'role', 'project', 'provider', 'harness', 'description', 'seen', 'listening', 'unread', 'rooms'];
 function renderOverview() {
   const o = state.overview;
   const {controls, groups} = rosterView(o.agents, state.roster);
   const layout = partyLayout();
   const row = a => `
-    <tr>
-      <td><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${leadBadge(a)}${a.directory ? `<span class="muted">Route · ${esc(a.name)}</span>` : ''}</td>
-      <td>${esc(a.directory?.project || '—')}</td>
-      <td>${esc(a.directory?.role || '—')}</td>
-      <td>${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
-      <td>${formatMeta(a.harnessName, a.harnessVersion)}</td>
-      <td>${formatMeta(a.modelName, a.modelVersion)}</td>
-      <td class="muted">${a.description ? esc(a.description) : '—'}</td>
-      <td>${ago(a.seenSecsAgo)}</td>
-      <td>${listenBadge(a.presence)}</td>
-      <td>${wakeLabel(a.presence) || '<span class="muted">—</span>'}</td>
-      <td>${unreadCount(a)}</td>
+    <tr>${agentCells(a, OVERVIEW_COLUMNS)}
+      <td>${wakeLabel(a.presence) || dash}</td>
       <td>${lastReadCell(a)}</td>
-      <td>${a.rooms}</td>
       <td>${fp(a.fingerprint)}</td>
       <td class="actions">
         <button class="btn btn-sm" data-act="watch" data-name="${esc(a.name)}">Traffic</button>
@@ -541,11 +571,11 @@ function renderOverview() {
   let agents;
   if (layout === 'table') {
     agents = `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Project</th><th>Role</th><th>Provider</th><th>Harness</th><th>Model</th><th>Description</th><th>Last seen</th><th>Status</th><th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Direct and room messages waiting">Unread</th><th title="Last confirmed read">Last read</th><th>Rooms</th><th>Key</th><th></th></tr></thead>
+      <thead><tr>${agentHeads(OVERVIEW_COLUMNS).replace(/<th><span class="visually-hidden">/, `<th title="Strongest wake evidence observed; not proof of processing">Wake</th><th title="Last confirmed read">Last read</th><th>Key</th>$&`)}</tr></thead>
       ${groups.map(([heading, members]) => {
-        const header = heading ? `<tr><th scope="rowgroup" colspan="15">${esc(heading)} · ${members.length}</th></tr>` : '';
+        const header = heading ? `<tr><th scope="rowgroup" colspan="${OVERVIEW_COLUMNS.length + 4}">${esc(heading)} · ${members.length}</th></tr>` : '';
         return `<tbody>${header}${members.map(row).join('')}</tbody>`;
-      }).join('') || '<tbody><tr><td colspan="15">No agents match these filters.</td></tr></tbody>'}</table></div>`;
+      }).join('') || `<tbody><tr><td colspan="${OVERVIEW_COLUMNS.length + 4}">No agents match these filters.</td></tr></tbody>`}</table></div>`;
   } else {
     agents = groups.map(([heading, members]) =>
       (heading ? `<h3 class="section-label">${esc(heading)} · ${members.length}</h3>` : '')
@@ -578,7 +608,7 @@ function renderOverview() {
         <dt>Writes</dt><dd>${o.signaturesRequired ? 'Signed only' : 'Unsigned accepted'}</dd></dl></section>
     </div>
     <h2>Agents</h2>
-    ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and roles come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
+    ${o.agents.some(a => a.directory) ? '<p class="muted">Names, IDs, projects and the role under a badge come from the local directory. Verify identity with the key fingerprint.</p>' : ''}
     ${o.agents.length ? `<div class="toolbar">${controls} ${layoutSwitch}</div>
       ${agents}` : '<div class="card empty">No agent has registered yet.</div>'}
     ${o.agentsTotal > o.agents.length ? `<p class="muted">Showing ${o.agents.length} of ${o.agentsTotal}.</p>` : ''}`;
@@ -592,19 +622,14 @@ function renderOverview() {
 
 // The Agents page: every agent in a sortable, filterable table, with the
 // operator's actions on each row (never on the operator itself).
-const AGENT_COLUMNS = [
-  ['name', 'Name'], ['provider', 'Provider'], ['harness', 'Harness / model'],
-  ['listening', 'Status'], ['rooms', 'Rooms'], ['unread', 'Unread'], ['seen', 'Last seen'], ['key', 'Key'],
-];
-// The number columns keep to one line; on a narrower screen the provider and key move under the name.
-const COLUMN_CLASS = { rooms: ' class="n"', unread: ' class="n"', provider: ' class="wide"', key: ' class="wide"' };
+const AGENT_COLUMNS = ['name', 'role', 'provider', 'harness', 'listening', 'rooms', 'unread', 'seen', 'key'];
 function renderAgents() {
   const A = state.agents;
   app.innerHTML = `${pageHead('Agents', 'Every agent in one table. Choose a column to sort by it.')}
     <div class="toolbar">
-      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, project, provider, model, live, away, nokey…" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
+      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, lead, member, project, provider, model, live, away, nokey…" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
       <select id="agents-sort" class="agents-sort" aria-label="Sort agents by">
-        ${AGENT_COLUMNS.map(([key, label]) => `<option value="${key}"${A.sort.key === key ? ' selected' : ''}>Sort: ${label}</option>`).join('')}
+        ${AGENT_COLUMNS.map(key => `<option value="${key}"${A.sort.key === key ? ' selected' : ''}>Sort: ${AGENT_CELLS[key].label}</option>`).join('')}
       </select>
       <span class="muted" id="agents-count"></span>
     </div>
@@ -625,17 +650,7 @@ function agentRow(a) {
     act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
     act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
   ].join(''), a.name);
-  return `<tr>
-    <td class="agent-name"><span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${leadBadge(a)}${a.directory ? `<span class="muted">Route · ${n}</span>` : ''}<span class="under-name">${a.provider ? `<span>${esc(a.provider)}</span><br>` : ''}${fp(a.fingerprint)}</span></td>
-    <td data-label="Provider" class="wide">${a.provider ? esc(a.provider) : '<span class="muted">—</span>'}</td>
-    <td data-label="Harness / model"><span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span></td>
-    <td data-label="Status">${listenBadge(a.presence)}</td>
-    <td data-label="Rooms" class="n">${a.rooms}</td>
-    <td data-label="Unread" class="n${a.queued ? ' has' : ''}"><span>${unreadCount(a)}</span></td>
-    <td data-label="Last seen">${ago(a.seenSecsAgo)}</td>
-    <td data-label="Key" class="wide">${fp(a.fingerprint)}</td>
-    <td class="actions"><div class="row-actions">${manage}</div></td>
-  </tr>`;
+  return `<tr>${agentCells(a, AGENT_COLUMNS)}<td class="actions"><div class="row-actions">${manage}</div></td></tr>`;
 }
 
 function drawAgentsTable() {
@@ -644,13 +659,8 @@ function drawAgentsTable() {
   const all = state.overview.agents;
   const shown = MentisAgents.sortAgents(MentisAgents.filterAgents(all, A.filter), A.sort.key, A.sort.dir);
   $('agents-count').textContent = shown.length === all.length ? `${all.length} agents` : `${shown.length} of ${all.length}`;
-  const head = AGENT_COLUMNS.map(([key, label]) => {
-    const on = A.sort.key === key;
-    return `<th${COLUMN_CLASS[key] || ''} aria-sort="${on ? (A.sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}"><button type="button" class="sort-btn" data-act="agentsort" data-key="${key}" title="Sort by ${label.toLowerCase()}">${label}${on ? `<i class="arrow ${A.sort.dir}" aria-hidden="true"></i>` : ''}</button></th>`;
-  }).join('');
-  const heads = head + '<th><span class="visually-hidden">Actions</span></th>';
   slot.innerHTML = shown.length
-    ? `<div class="table-wrap"><table class="agents-table"><thead><tr>${heads}</tr></thead><tbody>${shown.map(agentRow).join('')}</tbody></table></div>`
+    ? `<div class="table-wrap"><table class="agents-table"><thead><tr>${agentHeads(AGENT_COLUMNS, A.sort)}</tr></thead><tbody>${shown.map(agentRow).join('')}</tbody></table></div>`
     : `<div class="card empty">${all.length ? 'No agents match this filter.' : 'No agent has registered yet.'}</div>`;
 }
 

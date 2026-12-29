@@ -131,7 +131,7 @@ test('the dashboard pages offer it: the Agents page, the Overview cards, and the
   assert.match(html, /function renderRoom\(\)[\s\S]*?leadItem\(known\)/);
   assert.match(html, /function partyMember\(a\)[\s\S]*?data-act="agentlead"/);
   assert.match(html, /agentlead\(el, ev\)/, 'the click is handled');
-  assert.match(html, /function leadBadge\(a\)/, 'a lead is marked');
+  assert.match(html, /const roleBadge = a =>/, 'a lead is marked');
 });
 
 test('the dashboard serves the shared module and the notes of the roles are in the docs', () => {

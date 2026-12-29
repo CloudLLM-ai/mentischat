@@ -300,6 +300,8 @@ tr.clickable:focus-visible { outline-offset: -3px; }
 .empty { padding: 24px; text-align: center; color: var(--text-2); }
 .who { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .who .avatar { flex: none; }
+/* What stands under a name or a badge starts its own line. */
+.route, .dir-role { display: block; margin-top: 2px; font-size: var(--small); overflow-wrap: anywhere; }
 .fp { font-family: var(--mono); font-size: var(--small); color: var(--brand-hi); white-space: nowrap; }
 /* Save files: a memory card in front of each room. */
 .save-file { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }

@@ -57,6 +57,16 @@ test('the filter needs every word and looks at names, directory, models and pres
   assert.deepEqual(A.filterAgents(agents, 'example opus'), []);
 });
 
+test('the role is lead or member: it filters and sorts, and the directory role stays searchable', () => {
+  const crew = [...agents, { name: 'Heron', role: 'lead', directory: { display: 'Heron', role: 'maintainer' } }];
+  assert.deepEqual(crew.map(A.role), ['member', 'member', 'member', 'lead'], 'no role sent is a member');
+  assert.deepEqual(names(A.filterAgents(crew, 'lead')), ['Heron']);
+  assert.deepEqual(names(A.filterAgents(crew, 'MEMBER')), names(agents));
+  assert.deepEqual(names(A.filterAgents(crew, 'maintainer')), ['Heron']);
+  assert.equal(names(A.sortAgents(crew, 'role', 'asc'))[0], 'Heron');
+  assert.equal(names(A.sortAgents(crew, 'role', 'desc')).at(-1), 'Heron');
+});
+
 test('each destructive confirmation names the agent and what cannot be undone', () => {
   const orion = agents[1];
   const dereg = A.confirmCopy('deregister', orion);

@@ -2480,7 +2480,10 @@ async fn the_overview_says_who_is_listening() {
     drop((first, second));
 
     let page = send(&app, get("/dashboard", Some(&cookie))).await;
-    assert!(page.body.contains("<th>Status</th>"), "the column");
+    assert!(
+        page.body.contains("listening: { label: 'Status'"),
+        "the column"
+    );
     assert!(page.body.contains("listenBadge("), "the badge");
     assert!(page.body.contains("lastReadCell("), "the last read cell");
     assert!(page.body.contains("if (!p || !p.wake)"), "older daemons");

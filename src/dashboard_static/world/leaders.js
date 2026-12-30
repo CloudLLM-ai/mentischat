@@ -44,6 +44,7 @@ export const PROP_INKS = [
   ['k', 0x4a4560],
   ['G', 0xf4c63a],
   ['g', 0xa87a1a],
+  ['R', 0xfff9e2],
   ['Y', 0xfff0b0],
   ['y', 0xe8b43c],
   ['n', 0x9a6414],
@@ -78,69 +79,92 @@ export const HEAD_LINE = 4;
 export const HAT_RISE = HAT.length - 1 - HEAD_LINE;
 
 /** The megaphone pointing right, held level at the mouth while speaking: a narrow dark mouthpiece
- * at the left, a brass cone widening cleanly to a flared bell rim framing a dark hollow opening
- * at the right, and a distinct dark pistol grip hanging below the throat into the hand. */
+ * at the left, a long brass cone widening to a bright flared bell rim framing a dark hollow
+ * opening at the right, and a distinct dark pistol grip hanging below the cone. */
 export const SPEAKING = [
-  '......OOO.',
-  '....OOYYYO',
-  '..OOYYyKYO',
-  'OOYYYYyKYO',
-  'OkKYYYyKyO',
-  'OKKyyyyKyO',
-  'OOOnnnnKyO',
-  '..OKkOnYYO',
-  '..OKKO.OO.',
-  '.OKKO.....',
-  '.OKO......',
-  '..O.......',
+  '.........OOO.',
+  '.......OORRKO',
+  '.....OOYYRYKO',
+  '...OOYYyyRYKO',
+  'OOOYYyyyyRYKO',
+  'OkKYyyyyyRYKO',
+  'OKKyyyyynRYKO',
+  'OOOnnnnnnRYKO',
+  '...OOkKOnRYKO',
+  '....OkKOORYKO',
+  '....OkKO.RRKO',
+  '....OKKO.OOO.',
+  '...OkKO......',
+  '...OkKO......',
+  '....OO.......',
 ];
-/** The megaphone held at the shoulder while resting: the same bullhorn held lower beside the
- * shoulder with a clear widening brass cone, flared bell rim framing its dark hollow opening,
- * narrow mouthpiece and separated dark pistol grip down into the raised hand. */
+/** The megaphone held lower at the side while resting: the same long bullhorn with widening brass
+ * cone, bright flared rim, dark hollow opening and separated dark pistol grip below the cone. */
 export const HELD = [
-  '.......OOO..',
-  '.....OOYYYO.',
-  '...OOYYyKYO.',
-  '.OOYYYYyKYO.',
-  'OkKYYYYyKyO.',
-  'OKKyyyyyKyO.',
-  'OOOnnnnnKyO.',
-  '..OKkOnnYYO.',
-  '..OKKOO.OO..',
-  '.OKKO.......',
-  '.OKO........',
-  '..O.........',
-];
-
-/** Its sound going out of the bell, to the right of it while the megaphone is at the mouth. */
-const SOUND = [
-  '.O.',
-  'OYO',
-  '.YO',
-  '.YO',
-  '.YO',
-  '.YO',
-  'OYO',
-  '.O.',
+  '.........OOO.',
+  '.......OORRKO',
+  '.....OOYYRYKO',
+  '...OOYYyyRYKO',
+  'OOOYYyyyyRYKO',
+  'OkKYyyyyyRYKO',
+  'OKKyyyyynRYKO',
+  'OOOnnnnnnRYKO',
+  '...OOkKOnRYKO',
+  '....OkKOORYKO',
+  '....OkKO.RRKO',
+  '....OKKO.OOO.',
+  '...OkKO......',
+  '...OkKO......',
+  '....OO.......',
 ];
 
 /** Each prop of a view, `[rows, x, y]` with `x, y` where its top left goes in the robot's
  * picture (which is `ART` in robots.js, 24 by 42); `rows` may run past the picture into the cell's
- * border. The arm that holds the megaphone reaches up to the pistol grip: `down` holds it lower
- * at the shoulder, `up` raises it to the mouth with sound waves. The back is the front mirrored. */
-const armDown = ['.OO.', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
-const armUp = ['.OO.', 'OPqO', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
-const sideArmDown = ['..OO', '.OPq', 'OPqO', 'OqO.', '.O..'];
-const sideArmUp = ['..OO', '.OPq', 'OPqO', 'OPqO', 'OqO.', '.O..'];
+ * border. The arm reaches out from the shoulder and closes its hand over the middle of the dark
+ * pistol grip, leaving the grip visible both above (under the cone) and below the fist. `down`
+ * holds the megaphone lowered at the shoulder; `up` raises it to the mouth. Back mirrors front. */
+const armDown = [
+  '.OOOO.',
+  'OPPPqO',
+  'OPqqOO',
+  '.OO...',
+];
+const armUp = [
+  '...OOO',
+  '..OPqO',
+  '.OPqO.',
+  'OPqO..',
+  'OPqO..',
+  'OqO...',
+  '.O....',
+];
+const sideArmDown = [
+  '.OOOO..',
+  'OPPPqOO',
+  '.OOOOOO',
+];
+const sideArmUp = [
+  '....OOO',
+  '...OPqO',
+  '..OPqO.',
+  '.OPqO..',
+  'OPqO...',
+  '.OO....',
+];
+const gripHand = [
+  '.OOO.',
+  'OpPqO',
+  '.OOO.',
+];
 const ART_W = 24;
 const behind = props => props.map(([rows, x, y]) => [mirror(rows), ART_W - x - rows[0].length, y]);
 const FRONT = {
-  down: [[armDown, 18, 18], [HELD, 18, 9]],
-  up: [[armUp, 18, 17], [SPEAKING, 18, 7], [SOUND, 28, 7]],
+  down: [[armDown, 18, 21], [HELD, 18, 10], [gripHand, 21, 20]],
+  up: [[armUp, 18, 16], [SPEAKING, 18, 5], [gripHand, 21, 15]],
 };
 export const PROPS = {
-  down: { front: FRONT.down, side: [[sideArmDown, 16, 18], [HELD, 18, 9]], back: behind(FRONT.down) },
-  up: { front: FRONT.up, side: [[sideArmUp, 16, 17], [SPEAKING, 18, 7], [SOUND, 28, 7]], back: behind(FRONT.up) },
+  down: { front: FRONT.down, side: [[sideArmDown, 16, 20], [HELD, 18, 10], [gripHand, 21, 20]], back: behind(FRONT.down) },
+  up: { front: FRONT.up, side: [[sideArmUp, 16, 15], [SPEAKING, 18, 5], [gripHand, 21, 15]], back: behind(FRONT.up) },
 };
 
 /** The arm that holds the megaphone is raised: `[row, column, ink]` puts `ink` at that place of

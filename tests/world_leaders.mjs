@@ -14,7 +14,7 @@ import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
 
 const code = letter => INKS.length + 1 + FIXED_INKS.findIndex(([l], i) => l === letter && i >= OPERATOR_INKS.length);
 const colour = new Map(PROP_INKS);
-const HAT_INKS = 'Kk', BAND = 'Gg', BRASS = 'Yyn', HEADSET = 'cCm', CLIPBOARD = 'bdrl', CHIEF_INKS = HEADSET + CLIPBOARD;
+const HAT_INKS = 'Kk', BAND = 'Gg', BRASS = 'RYyn', HEADSET = 'cCm', CLIPBOARD = 'bdrl', CHIEF_INKS = HEADSET + CLIPBOARD;
 const rgb = c => [c >> 16, (c >> 8) & 255, c & 255];
 const luma = c => { const [r, g, b] = rgb(c); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; };
 
@@ -153,9 +153,12 @@ test('only a leader\'s robot wears the hat and holds the megaphone, in every vie
   }
 });
 
-test('the megaphone reads as a bullhorn: a cone widening to a framed bell rim and a dark pistol grip below', () => {
+test('the megaphone reads as a bullhorn: a long widening cone, bright flared rim, dark hollow mouth and pistol grip with closed hand', () => {
+  assert.ok(luma(colour.get('R')) > luma(colour.get('Y')), 'bell rim ink R is lighter than cone sheen Y');
   for (const [name, pic] of [['HELD', HELD], ['SPEAKING', SPEAKING]]) {
+    assert.ok(pic[0].length >= 12, `${name}: long enough to read at 1x/2x (${pic[0].length}px)`);
     const brassCols = new Map();
+    const rimRows = [];
     const darkAt = [];
     pic.forEach((row, y) => {
       for (let x = 0; x < row.length; x++) {
@@ -164,24 +167,45 @@ test('the megaphone reads as a bullhorn: a cone widening to a framed bell rim an
           span[0] = Math.min(span[0], y); span[1] = Math.max(span[1], y);
           brassCols.set(x, span);
         }
+        if (row[x] === 'R') rimRows.push(y);
         if (HAT_INKS.includes(row[x])) darkAt.push([x, y]);
       }
     });
     const xs = [...brassCols.keys()].sort((a, b) => a - b);
     const heightAt = x => brassCols.get(x)[1] - brassCols.get(x)[0] + 1;
     const throat = heightAt(xs[0]), bell = heightAt(xs.at(-1));
-    assert.ok(bell >= throat + 3, `${name}: cone widens toward bell (${throat} -> ${bell})`);
-    // Distinct pistol grip hanging below the cone under the throat.
+    assert.ok(bell >= throat + 5, `${name}: cone widens dramatically toward bell (${throat} -> ${bell})`);
+    assert.ok(rimRows.length >= 10, `${name}: bright flared rim at the mouth (${rimRows.length} px)`);
+    // Distinct pistol grip hanging below the cone.
     const coneBottom = Math.max(...xs.slice(0, 3).map(x => brassCols.get(x)[1]));
     const grip = darkAt.filter(([x, y]) => y > coneBottom && x <= xs[Math.floor(xs.length / 2)]);
-    assert.ok(grip.length >= 5, `${name}: pistol grip below the throat (${grip.length} px)`);
+    assert.ok(grip.length >= 10, `${name}: distinct dark pistol grip below the cone (${grip.length} px)`);
     // Narrow mouthpiece behind the cone widens dramatically to the bell.
     const mouthRows = darkAt.filter(([x, y]) => x < xs[0] && y <= coneBottom).map(([, y]) => y);
     const mouthH = Math.max(...mouthRows) - Math.min(...mouthRows) + 1;
-    assert.ok(bell >= mouthH + 4, `${name}: bell flares from mouthpiece (${mouthH} -> ${bell})`);
-    // Visible rim framing a dark hollow opening inside the bell (left of the rightmost brass rim).
-    const hollow = darkAt.filter(([x]) => x === xs.at(-1) - 1);
-    assert.ok(hollow.length >= 4, `${name}: dark hollow opening inside the bell rim`);
+    assert.ok(bell >= mouthH + 6, `${name}: bell flares from mouthpiece (${mouthH} -> ${bell})`);
+    // Dark hollow opening at the mouth right of the bright flared rim.
+    const hollow = darkAt.filter(([x]) => x === xs.at(-1) + 1);
+    assert.ok(hollow.length >= 8, `${name}: dark hollow opening at the bell mouth`);
+  }
+  // In the rendered cell the robot's hand closes across the middle of the dark pistol grip,
+  // leaving dark grip pixels clearly visible both above (below the cone) and below the hand.
+  const handInks = new Set(['p', 'P', 'q'].map(l => INKS.indexOf(l) + 1));
+  for (const prop of ['down', 'up']) {
+    for (const view of ['front', 'side']) {
+      const cell = cellFor(view, 0, 0, prop), top = topOf(view, 0, 0, prop);
+      const gripY = prop === 'up' ? top + 13 : top + 18;
+      const gripPixels = pixels(cell, HAT_INKS).filter(([x, y]) => x >= PAD + 21 && x <= PAD + 25 && y >= gripY);
+      const handPixels = [];
+      for (let y = gripY; y < CELL.h; y++) for (let x = PAD + 21; x <= PAD + 25; x++) {
+        const at = (y * CELL.w + x) * 4;
+        if (handInks.has(cell[at]) && cell[at + 2] === PROP_MARK) handPixels.push([x, y]);
+      }
+      assert.ok(handPixels.length >= 3, `${prop} ${view}: hand closed on the grip`);
+      const handMinY = Math.min(...rows(handPixels)), handMaxY = Math.max(...rows(handPixels));
+      assert.ok(gripPixels.some(([, y]) => y < handMinY), `${prop} ${view}: dark grip visible above the hand`);
+      assert.ok(gripPixels.some(([, y]) => y > handMaxY), `${prop} ${view}: dark grip butt visible below the hand`);
+    }
   }
 });
 
@@ -204,21 +228,21 @@ test('the hat sits on the head in place of the antenna, and fits the cell', () =
   }
 });
 
-test('the megaphone is held up beside the head, over a chair\'s back, and at the mouth while speaking', () => {
+test('the megaphone is held lowered at rest and raised to the mouth while speaking', () => {
   for (const view of VIEWS) {
     for (let pose = 0; pose < POSES; pose++) {
       for (let kind = 0; kind < KINDS; kind++) {
         const top = topOf(view, pose, kind, 'down');
         const down = pixels(cellFor(view, pose, kind, 'down'), BRASS), up = pixels(cellFor(view, pose, kind, 'up'), BRASS);
         const head = [top + FACE_TOP, top + FACE_TOP + 12];
-        // Held: none of it lower than the shoulders (the body starts at row 19 of the picture),
-        // where a chair's back would stand, and the bell up by the face.
-        assert.ok(Math.max(...rows(down)) <= top + 20, `${view} ${pose} ${kind}: held above the shoulders`);
-        assert.ok(Math.min(...rows(down)) <= head[0] + 4, `${view} ${pose} ${kind}: bell up by the face`);
-        assert.ok(mean(rows(up)) >= head[0] && mean(rows(up)) <= head[1], `${view} ${pose} ${kind}: up at the head`);
-        // Only while speaking does sound go out of the bell: brass apart from the megaphone's.
-        assert.equal(pieces(down), 1, `${view} ${pose} ${kind}: the megaphone alone while held`);
-        assert.equal(pieces(up), 2, `${view} ${pose} ${kind}: and its sound while speaking`);
+        // Lowered at the side/shoulder (still well above the seated baseline) and raised clearly
+        // to the mouth when speaking.
+        assert.ok(Math.max(...rows(down)) <= top + 24, `${view} ${pose} ${kind}: held at the side above the lap`);
+        assert.ok(mean(rows(up)) <= mean(rows(down)) - 4, `${view} ${pose} ${kind}: raised clearly higher while speaking`);
+        assert.ok(mean(rows(up)) >= head[0] && mean(rows(up)) <= head[1], `${view} ${pose} ${kind}: up at the mouth`);
+        // One continuous cone+rim in both poses (sound lines dropped to give the cone full width).
+        assert.equal(pieces(down), 1, `${view} ${pose} ${kind}: one megaphone while lowered`);
+        assert.equal(pieces(up), 1, `${view} ${pose} ${kind}: one megaphone while raised`);
       }
     }
   }

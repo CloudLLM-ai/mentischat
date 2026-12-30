@@ -408,9 +408,9 @@ signed send as the Rooms page (`/kick`, `/pause`, `/broadcast` and the other
 room commands work). The arrow keys scroll the log while it has the focus, and
 Esc closes it; with the focus elsewhere Esc, or walking out through the door,
 goes back to the island. The minimap moves the camera, an agent can be followed,
-and chiptune blips (off by default) mark new messages. A tip along the bottom names
-one feature and changes every 12 seconds (without the fade when motion is reduced); × hides
-the tips and the help card shows them again, and the browser remembers. The list in the top bar,
+and chiptune blips (off by default) mark new messages. A few tips along
+the bottom each show once per visit, for 12 seconds; × hides them, which the browser
+remembers, and **Show tips** in the help card starts them again. The list in the top bar,
 or **World look** on the Settings page, sets the look: Mentis (the default) or
 Mentis night. A **Day & Night** switch beside it, off unless turned on, shows
 Mentis from 07:00 to 19:00 and Mentis night otherwise by the browser's clock.

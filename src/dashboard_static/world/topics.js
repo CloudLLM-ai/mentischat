@@ -19,6 +19,9 @@ export const MAX_FONT_PX = 18;
 export const MIN_SCREEN_PX = 48;
 /** The panel's width at the smallest text size, when the screen is narrower. */
 export const MIN_BOARD_PX = 240;
+/** The narrowest a row may be, in text sizes: owner, bar, % and gaps take about 13 (world.css),
+ * and the title keeps the rest, at least about 9. */
+export const MIN_ROW_EM = 22;
 /** A row's height, and the heading's with the panel's padding, in text sizes (world.css). */
 const ROW_EM = 1.5, HEAD_EM = 2.1;
 
@@ -86,7 +89,7 @@ export function topicScreen(half) {
  * area's corners as projected (`{ x, y }` each, null behind the camera) and how many `rows` it
  * shows: `{ x, y, w, h, font }` (left, top, size and text size in CSS pixels), or null when the
  * screen is out of sight or too far away to read. The text fills the screen between MIN_FONT_PX
- * and MAX_FONT_PX; where it would be smaller the panel grows past the screen, up from its
+ * and MAX_FONT_PX, and is never so large that a row is narrower than MIN_ROW_EM text sizes; where it would be smaller the panel grows past the screen, up from its
  * bottom edge and out from its middle, so it stays readable.
  */
 export function boardLayout(corners, stage, rows) {
@@ -97,9 +100,9 @@ export function boardLayout(corners, stage, rows) {
   if (w0 < MIN_SCREEN_PX || h0 <= 0) return null;
   if (right < 0 || bottom < 0 || left > stage.width || top > stage.height) return null;
   const ems = HEAD_EM + Math.max(1, rows) * ROW_EM;
-  const font = Math.min(MAX_FONT_PX, h0 / ems);
+  const font = Math.min(MAX_FONT_PX, h0 / ems, w0 / MIN_ROW_EM);
   if (font >= MIN_FONT_PX) return { x: left, y: top, w: w0, h: h0, font };
-  const h = MIN_FONT_PX * ems, w = Math.max(w0, MIN_BOARD_PX), mid = (left + right) / 2;
+  const h = MIN_FONT_PX * ems, w = Math.max(w0, MIN_BOARD_PX, MIN_FONT_PX * MIN_ROW_EM), mid = (left + right) / 2;
   return { x: mid - w / 2, y: bottom - h, w, h, font: MIN_FONT_PX };
 }
 

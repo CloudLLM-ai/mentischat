@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import {
   MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_FONT_PX, MAX_FONT_PX, MIN_BOARD_PX, MIN_SCREEN_PX, TOPIC_AREA,
-  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, TopicBoard,
+  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, TopicBoard, MIN_ROW_EM,
 } from '../src/dashboard_static/world/topics.js';
 import { BIG_SCREEN, hallFor, hallSize } from '../src/dashboard_static/world/halls.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
@@ -79,6 +79,19 @@ test('the board fills the screen with text sized to its rows, between the smalle
   const fit = boardLayout(box(100, 100, 400, 200), stage, 8);
   assert.ok(fit.font >= MIN_FONT_PX && fit.font < MAX_FONT_PX);
   assert.equal(fit.h, 200);
+});
+
+test('a narrow screen sizes the text to its width too, so every row keeps room for its title', () => {
+  // The hall's default view: the screen is about as wide as tall, and four rows fit its height at a
+  // large size, but owner, bar and % would then leave the title no width at all.
+  const at = boardLayout(box(740, 240, 135, 135), stage, 4);
+  assert.ok(at.w / at.font >= MIN_ROW_EM, `${at.w}px at ${at.font}px is under ${MIN_ROW_EM} text sizes wide`);
+  assert.ok(at.font >= MIN_FONT_PX);
+  assert.equal(at.x + at.w / 2, 740 + 135 / 2, 'centred on the screen');
+  for (const [w, h, rows] of [[600, 400, 3], [400, 200, 8], [100, 40, 8], [300, 600, 1], [160, 500, 8]]) {
+    const b = boardLayout(box(100, 100, w, h), stage, rows);
+    assert.ok(b.w / b.font >= MIN_ROW_EM, `${w}x${h} with ${rows} rows: ${b.w}px at ${b.font}px`);
+  }
 });
 
 test('a small screen grows the board past it, up from its bottom, so the text stays readable', () => {
@@ -156,12 +169,13 @@ test('each frame lays the board over the projected screen, and hides it with the
   stageNode.append(bubbles);
   const board = new TopicBoard(bubbles);
   const wall = { mesh: { visible: true } };
-  // An orthographic look straight at the back wall: 20 px a tile, the hall's middle at (600, 400).
-  const scene = { size: stage, walls: [wall], project: (x, y) => ({ x: 600 + x * 20, y: 400 - y * 20 }) };
+  // An orthographic look straight at the back wall: 60 px a tile (a screen wide enough to read
+  // without growing), the hall's middle at (600, 400).
+  const scene = { size: stage, walls: [wall], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
   const room = { topics: [topic(1, { progress: 50 })] };
   board.frame(scene, 6, room, true);
   assert.equal(board.node.hidden, false);
-  assert.equal(board.node.style.width, `${Math.round(((TOPIC_AREA.right - TOPIC_AREA.left) / TILE) * 20)}px`);
+  assert.equal(board.node.style.width, `${Math.round(((TOPIC_AREA.right - TOPIC_AREA.left) / TILE) * 60)}px`);
   assert.match(board.node.className, /w3d-board-still/, 'reduced motion: the bars do not ease');
   board.frame(scene, 6, room, false);
   assert.doesNotMatch(board.node.className, /w3d-board-still/);

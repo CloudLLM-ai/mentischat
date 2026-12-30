@@ -419,7 +419,10 @@ suggests agents. The arrow
 keys scroll the log while it has the focus, and Esc closes it; with the focus
 elsewhere Esc, or walking out through the door, goes back to the island.
 The minimap moves the camera, an agent can be followed,
-and chiptune blips (off by default) mark new messages. Optional 16-bit background
+and chiptune blips (off by default, **♪** in the bar or **M**) mark new messages
+and play quiet synthesized footsteps for the Conductor that change with the
+surface underfoot (grass, sand, stone paths and plazas, wooden boards and hall
+floors, and shallow water). Optional 16-bit background
 music generated live with WebAudio plays an island theme and a theme of its own
 for each room, cross-fading as you walk in and out (**Music** in the bar or **N**,
 off on load and remembered by the browser). A few tips along

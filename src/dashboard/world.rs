@@ -80,7 +80,7 @@ macro_rules! world_asset {
 
 /// Every file of the World; any other path under [`WORLD_PATH`] is `404`.
 #[rustfmt::skip]
-pub const WORLD_ASSETS: [WorldAsset; 33] = [
+pub const WORLD_ASSETS: [WorldAsset; 34] = [
     world_asset!("world.js", "world.js", JS, false),
     world_asset!("view.js", "view.js", JS, false),
     world_asset!("scene.js", "scene.js", JS, false),
@@ -89,6 +89,7 @@ pub const WORLD_ASSETS: [WorldAsset; 33] = [
     world_asset!("roompanel.js", "roompanel.js", JS, false),
     world_asset!("hud.js", "hud.js", JS, false),
     world_asset!("music.js", "music.js", JS, false),
+    world_asset!("footsteps.js", "footsteps.js", JS, false),
     world_asset!("layout.js", "layout.js", JS, false),
     world_asset!("stroll.js", "stroll.js", JS, false),
     world_asset!("paths.js", "paths.js", JS, false),

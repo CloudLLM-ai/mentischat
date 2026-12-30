@@ -25,6 +25,7 @@ import { Strollers } from './stroll.js';
 import { RoomPanel } from './roompanel.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { WorldMusic } from './music.js';
+import { WorldFootsteps, surfaceAt } from './footsteps.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
@@ -166,6 +167,7 @@ class WorldView {
     this.stats = { fps: 0, frameMs: 0, rooms: 0, agents: 0, sprites: 0 };
     this.blips = new Blips();
     this.music = new WorldMusic({ onChange: on => this.paintMusic(on) });
+    this.footsteps = new WorldFootsteps();
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     // The dashboard's Motion switch is a data attribute of <html> (theme retro.js), stored under
     // mentis-motion; read the storage too if the page has none.
@@ -270,6 +272,7 @@ class WorldView {
     this.scene?.dispose();
     this.blips.dispose();
     this.music.dispose();
+    this.footsteps.dispose();
     this.dom?.root.remove();
     if (window.__mentisWorld === this) delete window.__mentisWorld;
   }
@@ -819,6 +822,7 @@ class WorldView {
     }
     this.roomPanel?.close();
     this.music.setPlace(room.name);
+    this.footsteps.reset();
     this.mode = 'hall';
     this.hall = key;
     this.followed = null;
@@ -911,6 +915,7 @@ class WorldView {
   leaveRoom() {
     if (this.mode !== 'hall') return;
     this.music.setPlace(null);
+    this.footsteps.reset();
     const key = this.hall;
     this.mode = 'island';
     this.hall = null;
@@ -1238,6 +1243,7 @@ class WorldView {
     const sp = this.spriteAt[this.opSprite];
     const flags = OP_FLAGS | (moving ? 32 : 0) | this.armFlag();
     if (sp.flags !== flags) { sp.flags = flags; this.scene.setSpriteFlags(this.opSprite, flags); this.spritesDirty = true; }
+    const prevX = this.op.x, prevZ = this.op.z, prevMode = this.mode;
     if (moving) {
       this.followed = null;
       const len = Math.hypot(f, side), yaw = this.orbit.now.yaw;
@@ -1249,6 +1255,10 @@ class WorldView {
       this.spritesDirty = true;
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
       this.keepInView();
+    }
+    if (this.mode === prevMode) {
+      const speed = dt > 0 ? Math.hypot(this.op.x - prevX, this.op.z - prevZ) / dt : 0;
+      this.footsteps.update(dt, speed, () => this.conductorSurface());
     }
     if (moving || this.spritesDirty) {
       this.scene.moveSprite(this.opSprite, this.op.x, 0, this.op.z);
@@ -1285,6 +1295,12 @@ class WorldView {
     const near = away < size.chair + 1.6;
     this.dom.hint.hidden = !near;
     if (near) this.dom.hint.textContent = 'A: speak at the table';
+  }
+
+  conductorSurface() {
+    if (this.mode === 'hall') return surfaceAt({ mode: 'hall', hall: this.hall }, this.op.x, this.op.z);
+    const ponds = (this.solid ?? []).filter(s => s[2] >= 1).map(([x, z, r]) => [x, z, r * (18 / 21)]);
+    return surfaceAt({ mode: 'island', ...this.plan, plots: this.plots, radius: this.radius, ponds }, this.op.x, this.op.z);
   }
 
   // ── Labels, bubbles, minimap, hover ─────────────────────────────────────
@@ -1539,8 +1555,9 @@ class WorldView {
     on(root, 'keydown', e => this.key(e));
     on(root, 'keyup', e => this.held.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key));
     on(window, 'blur', () => this.held.clear());
-    on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); this.music.setHidden(document.hidden); });
+    on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); this.music.setHidden(document.hidden); this.footsteps.setHidden(document.hidden); });
     this.music.setHidden(document.hidden);
+    this.footsteps.setHidden(document.hidden);
     const unlockMusic = e => {
       if (!this.music.pendingGesture) return;
       if (this.dom.music.contains(e.target)) return;
@@ -2153,6 +2170,7 @@ class WorldView {
 
   toggleSound() {
     const on = this.blips.toggle();
+    this.footsteps.setEnabled(on);
     this.dom.sound.textContent = on ? '♪ On' : '♪ Off';
     this.dom.sound.setAttribute('aria-pressed', String(on));
   }

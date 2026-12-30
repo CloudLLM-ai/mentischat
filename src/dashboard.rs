@@ -99,8 +99,17 @@ const MAX_SESSIONS: usize = 64;
 const MAX_ACTIVITY_PAGE: usize = 500;
 
 const INDEX_HTML: &str = include_str!("dashboard_static/index.html");
-const LOGIN_HTML: &str = include_str!("dashboard_static/login.html");
-const SETUP_HTML: &str = include_str!("dashboard_static/setup.html");
+/// The login page, with the running version under the PIN box.
+static LOGIN_HTML: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| with_version(include_str!("dashboard_static/login.html")));
+/// The first-run setup page, with the running version under the PIN box.
+static SETUP_HTML: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| with_version(include_str!("dashboard_static/setup.html")));
+
+/// `page` with its `{{VERSION}}` placeholder replaced by this build's version.
+fn with_version(page: &str) -> String {
+    page.replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+}
 
 /// How the dashboard is set up.
 #[derive(Clone, Default)]
@@ -760,14 +769,14 @@ async fn login_page(State(ctx): State<Ctx>) -> Response {
     if ctx.auth.pin.read().source() == PinSource::Unset {
         return Redirect::to("/dashboard/setup").into_response();
     }
-    Html(LOGIN_HTML).into_response()
+    Html(LOGIN_HTML.as_str()).into_response()
 }
 
 async fn setup_page(State(ctx): State<Ctx>) -> Response {
     if ctx.auth.pin.read().source() != PinSource::Unset {
         return Redirect::to("/dashboard/login").into_response();
     }
-    Html(SETUP_HTML).into_response()
+    Html(SETUP_HTML.as_str()).into_response()
 }
 
 /// A response that logs the browser in with a fresh session and sends it to

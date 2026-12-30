@@ -9,6 +9,7 @@
 // agents come and go: nobody moves for a newcomer, and only those whose table is gone, or a
 // leader going to the head table, change places.
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
+import { TOPIC_AREA } from './topics.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
 const HALF = 104, WALL = 66;
@@ -245,12 +246,23 @@ function furnishings(look, size, colors, seats) {
   return g;
 }
 
-/** The sign over the back wall: the Mentis mark on a dark screen. `mark` is `{ runs, width,
- * height }`, runs `[x, y, length]` of lit cells. */
-function sign(g, mark, z) {
-  g.box(-34, 20, z + 5, 68, 36, 2, 0x101a50).box(-32, 22, z + 7, 64, 32, 0.6, 0x16246c, glow(0.12));
-  const cell = 51 / mark.width;
-  for (const [x, y, n] of mark.runs) g.box((x - mark.width / 2) * cell, 24.5 + (mark.height - y) * cell * 0.77, z + 7.6, n * cell, cell * 0.77, 0.8, TEAL, glow(0.8));
+/** The big screen on the back wall, in art units across its face from the middle and up from the
+ * floor. The Mentis mark (and a members-only room's padlock) fill its left part; the room's
+ * active topics are shown over the rest (`TOPIC_AREA`, topics.js). */
+export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
+
+/** The big screen: the Mentis mark on a dark screen, a padlock under it in a members-only room,
+ * and the dark area the topics are laid over. `mark` is `{ runs, width, height }`, runs
+ * `[x, y, length]` of lit cells. */
+function sign(g, mark, z, locked) {
+  const { left, right, bottom, top } = BIG_SCREEN;
+  g.box(left, bottom, z + 5, right - left, top - bottom, 2, 0x101a50).box(left + 2, bottom + 2, z + 7, right - left - 4, top - bottom - 4, 0.6, 0x16246c, glow(0.12));
+  // The mark's panel, between the screen's left edge and the topics, and a rule beside it.
+  const from = left + 4, to = TOPIC_AREA.left - 3, mid = (from + to) / 2, cell = (to - from) / mark.width;
+  const base = locked ? 36 : 30;
+  for (const [x, y, n] of mark.runs) g.box(mid + (x - mark.width / 2) * cell, base + (mark.height - y) * cell * 0.77, z + 7.6, n * cell, cell * 0.77, 0.8, TEAL, glow(0.8));
+  g.box(TOPIC_AREA.left - 1.6, bottom + 4, z + 7.6, 0.6, top - bottom - 8, 0.4, TEAL, glow(0.3));
+  if (locked) padlock(g, mid, z);
 }
 
 function window_(g, x, z, paused) {
@@ -262,10 +274,10 @@ function window_(g, x, z, paused) {
   }
 }
 
-/** A members-only room hangs a padlock beside the sign. */
-function padlock(g, z) {
-  g.box(-52, 34, z + 5, 11, 9, 2.4, 0xffc83c, glow(0.45)).ring(-46.5, 43, z + 6.2, 3.8, 2, SILVER, glow(0.12), 0, 9)
-    .box(-47.5, 36.5, z + 7.4, 2, 4, 0.6, 0x2a1a00);
+/** A members-only room shows a padlock on the screen, under the mark, at `x` across it. */
+function padlock(g, x, z) {
+  g.box(x - 5.5, 19, z + 7.6, 11, 9, 2.4, 0xffc83c, glow(0.45)).ring(x, 28, z + 8.8, 3.8, 2, SILVER, glow(0.12), 0, 9)
+    .box(x - 1, 21.5, z + 10, 2, 4, 0.6, 0x2a1a00);
 }
 
 /** What stands against a wall is drawn in front of it: move pieces to the wall's face. */
@@ -288,8 +300,7 @@ function wall(w, look, half, room, mark) {
   g.box(-half - 5, WALL, z - 1, half * 2 + 10, 3, 7, WHITE, EDGE);
   const far = half - HALF;
   if (w === 0) {
-    sign(g, mark, z);
-    if (room.private) padlock(g, z);
+    sign(g, mark, z, !!room.private);
     against(g, fit[0], -72 - far, z);
     against(g, fit[1], 72 + far, z);
   } else {

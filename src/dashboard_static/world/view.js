@@ -31,6 +31,7 @@ import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
+import { TopicBoard } from './topics.js';
 import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
@@ -205,6 +206,8 @@ class WorldView {
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
     this.roomPanel = new RoomPanel(d.root, this.api);
+    // The room's active topics, over the big screen of its hall, under the bubbles.
+    this.board = new TopicBoard(d.bubbles);
     this.palette = attachPalette(d.sayInput, {
       anchor: d.say,
       context: () => {
@@ -931,6 +934,7 @@ class WorldView {
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
+    this.board.hide();
     this.feed?.focusRoom(null);
     const i = this.plotIndex.get(key);
     const p = i !== undefined ? this.plots[i] : null;
@@ -1177,7 +1181,8 @@ class WorldView {
     if (now - (this.glowAt ?? 0) > 200) { this.glowAt = now; this.updateGlow(now); }
     s.aim(this.orbit, this.mode === 'island' ? this.radius ?? 30 : this.hallHalf ?? 10);
     s.render();
-    if (this.mode === 'island') this.placeLabels(); else this.placeBubbles(now);
+    if (this.mode === 'island') this.placeLabels();
+    else { this.board.frame(s, this.hallHalf, this.world.rooms.get(this.hall) ?? null, this.reduced); this.placeBubbles(now); }
     this.moveFlights(now);
     if (now - (this.mapAt ?? 0) > 250) { this.mapAt = now; this.drawMap(); this.tick(); }
     if (this.pointer && now - (this.pickAt ?? 0) > 60) { this.pickAt = now; this.updateHover(); }

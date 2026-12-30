@@ -5,6 +5,10 @@
 //
 // Secure rooms (end-to-end encrypted) are shown as sealed vaults: the model keeps that they
 // exist and how busy they are, never a body, whatever an event carries.
+//
+// Each room also keeps its active topics (`topics`, as topics.js normalizes them), from the
+// snapshot and from `room` events (`created`, and `topics` whenever the list changes).
+import { normalizeTopics } from './topics.js';
 
 /** Messages kept per room for the dialogue window's scrollback. */
 export const LOG_CAP = 300;
@@ -34,7 +38,7 @@ export function createWorld() {
 function roomRecord(name) {
   return {
     name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
-    setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [],
+    setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [], topics: [],
   };
 }
 
@@ -129,7 +133,7 @@ function applySnapshot(world, data, now) {
     Object.assign(room, {
       private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
       lastId: Number(r.lastId) || 0, lot: lotOf(r), basePerMinute: Number(r.perMinute) || 0, baseAt: now,
-      traffic: prev ? prev.traffic : [], log: prev ? prev.log : [],
+      traffic: prev ? prev.traffic : [], log: prev ? prev.log : [], topics: normalizeTopics(r.topics),
     });
     // A room that turned secure forgets every body it had.
     if (room.secure) room.log = room.log.map(seal);
@@ -277,6 +281,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
         if (!world.rooms.has(key)) {
           const room = roomRecord(String(data.room));
           room.private = !!data.private; room.secure = !!data.secure; room.lot = lotOf(data); room.baseAt = now;
+          room.topics = normalizeTopics(data.topics);
           world.rooms.set(key, room);
           setMembers(world, room, data.members || [], data.admins || []);
         }
@@ -288,6 +293,8 @@ export function reduce(world, event, now = Date.now(), replay = false) {
       } else {
         const room = world.rooms.get(key);
         if (!room) break;
+        // A new list of topics changes the big screen only, not where anything stands.
+        if (data.change === 'topics') { room.topics = normalizeTopics(data.topics); break; }
         if (data.change === 'paused') room.paused = true;
         else if (data.change === 'resumed') room.paused = false;
         else if (data.change === 'setAside') room.setAside = true;

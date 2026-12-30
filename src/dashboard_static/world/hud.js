@@ -57,6 +57,7 @@ export function buildHud(root, handlers) {
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
   d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
   d.sound = button('♪ Off', 'Chiptune blips on new messages', () => handlers.sound(), { 'aria-pressed': 'false' });
+  d.music = button('Music Off', 'Background music (N)', () => handlers.music(), { 'aria-pressed': 'false', 'aria-keyshortcuts': 'N' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
     ...LOOK_CHOICES.map(([value, label]) => el('option', { value, text: label })));
   d.dayNight = el('input', { type: 'checkbox', class: 'w3d-day-night' });
@@ -67,7 +68,7 @@ export function buildHud(root, handlers) {
   d.helpBtn = button('?', 'Keys and help (?)', () => handlers.help());
   // What a narrow bar keeps behind one button (view.js, fitBar); a wide one shows it all.
   d.picks = el('div', { class: 'w3d-picks' }, d.rooms, d.follow);
-  d.menu = el('div', { class: 'w3d-menu' }, d.look, d.dayNightLabel, d.sound, d.helpBtn);
+  d.menu = el('div', { class: 'w3d-menu' }, d.look, d.dayNightLabel, d.sound, d.music, d.helpBtn);
   const openMenu = open => {
     d.menu.classList.toggle('w3d-menu-open', open);
     d.menuBtn.setAttribute('aria-expanded', String(open));
@@ -127,7 +128,7 @@ export function buildHud(root, handlers) {
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
         ['R', 'the replies to the Conductor: answers to a /broadcast, direct messages to you and messages that name you'],
-        ['M', 'chiptune blips on or off'], ['?', 'this card'],
+        ['M', 'chiptune blips on or off'], ['N', 'background music on or off'], ['?', 'this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('dl', { class: 'w3d-help-touch' },
       ...[

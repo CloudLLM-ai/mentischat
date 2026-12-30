@@ -409,7 +409,10 @@ that speaks as the Operator through the same signed send as the Rooms page
 keys scroll the log while it has the focus, and Esc closes it; with the focus
 elsewhere Esc, or walking out through the door, goes back to the island.
 The minimap moves the camera, an agent can be followed,
-and chiptune blips (off by default) mark new messages. A few tips along
+and chiptune blips (off by default) mark new messages. Optional 16-bit background
+music generated live with WebAudio plays an island theme and a theme of its own
+for each room, cross-fading as you walk in and out (**Music** in the bar or **N**,
+off on load and remembered by the browser). A few tips along
 the bottom each show once per visit, for 12 seconds; × hides them, which the browser
 remembers, and **Show tips** in the help card starts them again. The list in the top bar,
 or **World look** on the Settings page, sets the look: Mentis (the default) or

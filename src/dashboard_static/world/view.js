@@ -23,6 +23,7 @@ import { avatarFor } from './avatar.js';
 import { Strollers } from './stroll.js';
 import { RoomPanel } from './roompanel.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
+import { WorldMusic } from './music.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { TIPS, fits, takeTip } from './tips.js';
 import { leadResultText } from './roleaction.js';
@@ -163,6 +164,7 @@ class WorldView {
     this.frames = [];
     this.stats = { fps: 0, frameMs: 0, rooms: 0, agents: 0, sprites: 0 };
     this.blips = new Blips();
+    this.music = new WorldMusic({ onChange: on => this.paintMusic(on) });
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     // The dashboard's Motion switch is a data attribute of <html> (theme retro.js), stored under
     // mentis-motion; read the storage too if the page has none.
@@ -189,6 +191,7 @@ class WorldView {
       speak: () => this.openSay(),
       dialog: () => this.toggleDialog(),
       sound: () => this.toggleSound(),
+      music: () => this.toggleMusic(),
       help: on => this.toggleHelp(on),
       send: text => this.send(text),
       look: (choice, dayNight) => this.setLook(choice, dayNight),
@@ -246,6 +249,7 @@ class WorldView {
     this.feed?.stop();
     this.scene?.dispose();
     this.blips.dispose();
+    this.music.dispose();
     this.dom?.root.remove();
     if (window.__mentisWorld === this) delete window.__mentisWorld;
   }
@@ -794,6 +798,7 @@ class WorldView {
       return;
     }
     this.roomPanel?.close();
+    this.music.setPlace(room.name);
     this.mode = 'hall';
     this.hall = key;
     this.followed = null;
@@ -884,6 +889,7 @@ class WorldView {
 
   leaveRoom() {
     if (this.mode !== 'hall') return;
+    this.music.setPlace(null);
     const key = this.hall;
     this.mode = 'island';
     this.hall = null;
@@ -1511,7 +1517,16 @@ class WorldView {
     on(root, 'keydown', e => this.key(e));
     on(root, 'keyup', e => this.held.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key));
     on(window, 'blur', () => this.held.clear());
-    on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); });
+    on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); this.music.setHidden(document.hidden); });
+    this.music.setHidden(document.hidden);
+    const unlockMusic = e => {
+      if (!this.music.pendingGesture) return;
+      if (this.dom.music.contains(e.target)) return;
+      if (e.type === 'keydown' && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'n') return;
+      this.music.onUserGesture();
+    };
+    on(window, 'pointerdown', unlockMusic, { capture: true });
+    on(window, 'keydown', unlockMusic, { capture: true });
   }
 
   /** A click or tap at `at` on the stage that picked `hit`, which may be nothing. */
@@ -1620,6 +1635,9 @@ class WorldView {
         return;
       case 'm':
         this.toggleSound();
+        return;
+      case 'n':
+        this.toggleMusic();
         return;
       case 'r':
         e.preventDefault();
@@ -2113,6 +2131,16 @@ class WorldView {
     try { if (on) localStorage.removeItem(TIPS_KEY); else localStorage.setItem(TIPS_KEY, 'off'); } catch { /* for this visit */ }
     this.tips = on ? [...TIPS] : [];
     this.showTip();
+  }
+
+  toggleMusic() {
+    this.music.toggle();
+  }
+
+  paintMusic(on) {
+    if (!this.dom?.music) return;
+    this.dom.music.textContent = on ? 'Music On' : 'Music Off';
+    this.dom.music.setAttribute('aria-pressed', String(on));
   }
 
   /** The next tip for this place, for TIP_MS; without one the line goes. */

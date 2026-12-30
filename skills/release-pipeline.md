@@ -28,7 +28,7 @@ and load `skills/rust-engineer.md` first.
 
 | | MentisDB | MentisChat |
 |---|---|---|
-| Version | four parts `X.Y.Z.N`, Cargo has three | three parts `X.Y.Z`, Cargo the same |
+| Version | four parts `X.Y.Z.N`, Cargo has three | three parts `MAJOR.MINOR.BUILD` (see Versioning), Cargo the same |
 | Git tag | `X.Y.Z.N` | `vX.Y.Z` |
 | Changelog header | `X.Y.Z.N MON/DD/YYYY` | `X.Y.Z MON/DD/YYYY` (uppercase month) |
 | Release binaries, Docker image | yes, workflows on the tag | none; crates.io and `cargo install` only |
@@ -38,6 +38,33 @@ and load `skills/rust-engineer.md` first.
 mentisdb.com reads the first real version header of `changelog.txt` (it skips
 `UNRELEASED`), so the live version badge moves the moment the version header is
 pushed. Push it with the tag, not before.
+
+## Versioning (the maintainer's rule, from 0.7.9)
+
+A MentisChat version is `MAJOR.MINOR.BUILD`, and **every release raises it by the
+same step, whatever is in it**:
+
+- **BUILD** counts releases. It is the number of this release: the first was
+  0.1.0, and 0.7.9 is the 9th. It goes up by one at every release and never resets.
+- **MINOR** goes up by one at every release, from 0 to 50.
+- **MAJOR** goes up when MINOR would pass 50: MINOR goes back to 0. So after
+  `0.50.N` comes `1.0.N+1`.
+
+The release after `X.Y.N` is `X.(Y+1).(N+1)`, or `(X+1).0.(N+1)` when Y is 50.
+Examples: 0.7.9, then 0.8.10, 0.9.11, …, 0.50.52, then 1.0.53.
+
+- Count releases from crates.io (`versions` of the `mentischat` crate) or from the
+  `vX.Y.Z` tags; they agree. Before 0.7.9 the numbers followed semver: 0.1.0, 0.2.0,
+  0.2.1, 0.3.0, 0.4.0, 0.5.0, 0.6.0 and 0.6.1 are releases 1 to 8.
+- What a release contains (a fix, a feature, a break) does not change the step.
+  Say what it contains in the changelog and the release notes, not in the number.
+- `master` carries the number of the **next** release as soon as the one before is
+  out: right after `vX.Y.N` is tagged, bump `Cargo.toml`, `Cargo.lock` and
+  `fuzz/Cargo.lock` to the next number in one commit (`chore: next version is
+  X.Y.N`). The dashboard and `/health` show it, so a build of master never looks
+  like the last release. Only the changelog's version header waits for the tag.
+- A pull request never chooses another number. If it bumps the version, it
+  bumps to the next number under this rule, or leaves the version alone.
 
 ## Phase 0: re-anchor and scope
 
@@ -51,9 +78,10 @@ pushed. Push it with the tag, not before.
 3. Take the version from crates.io, not from local tags:
    `curl -s -A "mentischat-release" https://crates.io/api/v1/crates/mentischat`
    and read `max_version`.
-4. Decide the bump from the changelog's `UNRELEASED` block, newest entry first:
-   a security or data-integrity fix, or any wire/API break, is at least a minor
-   bump while the crate is 0.x; fixes alone are a patch.
+4. The version is already on `master` (see Versioning): check that
+   `Cargo.toml` holds the next number after crates.io's `max_version` under the
+   rule. Read the `UNRELEASED` block to describe the release (a security fix, a
+   wire or API break, features): that goes in the notes, not in the number.
 5. Generate the release packet (it is the single input for the notes and the
    post, and it proves no commit was forgotten):
    ```bash
@@ -209,8 +237,9 @@ after the crate does.
 2. While other agents push to `master`, keep the version bump and the
    changelog's version header on a `release-X.Y.Z` branch rebuilt on the
    current `origin/master` (the header moves mentisdb.com's badge, so it must
-   not reach `master` before the tag). Commit the version bump (`Cargo.toml`, `Cargo.lock`, `changelog.txt` header)
-   as `release: X.Y.Z`, then tag and push:
+   not reach `master` before the tag). The number is already on `master`
+   (see Versioning); commit the changelog's version header as `release: X.Y.Z`,
+   then tag and push:
    ```bash
    git tag -a vX.Y.Z -m "MentisChat X.Y.Z" <sha> && git push origin vX.Y.Z
    ```
@@ -246,7 +275,9 @@ after the crate does.
 8. Add the release to `AUTHORS` when there is a first-time contributor. Reply to
    and close the issues and pull requests the release fixed, crediting
    reporters.
-9. `git status --short --branch` is clean in every repo you touched. Append a
+9. Bump `master` to the next release's number (see Versioning): `Cargo.toml`,
+   `Cargo.lock` and `fuzz/Cargo.lock` in one commit, `chore: next version is X.Y.N`.
+10. `git status --short --branch` is clean in every repo you touched. Append a
    MentisDB `TaskComplete`: commits, CI run ids, release URL, crates.io version,
    blog and docs URLs, benchmark numbers, exceptions.
 
@@ -264,8 +295,10 @@ after the crate does.
 
 ## Hotfix path
 
-For a small fix on top of a release shipped the same day: skip Phases 3 and 4,
-bump the patch version, add the changelog entry, run Phase 2 and the packet
+For a small fix on top of a release shipped the same day: skip Phases 3 and 4.
+A hotfix is a release like any other, so it takes the next number under the
+Versioning rule (MINOR and BUILD both go up; there is no patch-only bump), which
+`master` already carries. Add the changelog entry, run Phase 2 and the packet
 (`scripts/release_data.py --from vX.Y.Z`), write a short notes file and a short
 post (lead with what was fixed and why, link the full release for the rest),
 and run Phase 6 in full. A hotfix is not done until crates.io, the GitHub

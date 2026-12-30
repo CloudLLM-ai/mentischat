@@ -285,3 +285,22 @@ html[data-motion="off"] .w3d-toast { transition: none; }
 }
 html[data-motion="off"] .w3d-replies-new { animation: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-replies-new { animation: none; } }
+
+/* Hall controls */
+.w3d-room {
+  box-sizing: border-box; width: min(490px, 94vw); max-height: 88dvh; overflow: auto;
+  padding: 0 16px 16px; border: 0; border-radius: 4px; color: var(--w-text);
+  background: var(--w-window); box-shadow: var(--w-rim); overflow-wrap: anywhere;
+}
+.w3d-room::backdrop { background: rgb(4 8 24 / 65%); }
+.w3d-room header, .w3d-room fieldset > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 0; }
+.w3d-room header { position: sticky; top: 0; background: var(--w-ink); padding: 10px 16px; margin: 0 -16px 10px; }
+.w3d-room h2, .w3d-room h3 { font: 16px var(--w-px-sm); color: var(--w-gold); margin: 10px 0; }
+.w3d-room h2, .w3d-room span, .w3d-room .w3d-select { flex: 1 1 135px; min-width: 0; }
+.w3d-room fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.w3d-room fieldset > div { border-top: 1px solid #5268b8; }
+.w3d-room strong, .w3d-room [role=status] { color: var(--w-brand); }
+.w3d-room input::placeholder { color: var(--w-text-2); }
+.w3d-room button:disabled { opacity: .6; }
+.w3d-small .w3d-bar:has(.w3d-log:not([hidden])) { flex-wrap: wrap; }
+.w3d-room[open] { animation: none; }

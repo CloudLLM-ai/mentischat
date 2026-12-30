@@ -21,6 +21,7 @@ import { parseInput, requestFor, HELP } from './commands.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
 import { Strollers } from './stroll.js';
+import { RoomPanel } from './roompanel.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { leadResultText } from './roleaction.js';
@@ -177,6 +178,7 @@ class WorldView {
     const d = this.dom = buildHud(this.root, {
       goTo: key => this.enterRoom(key),
       follow: key => this.setFollow(key),
+      controls: () => { this.held.clear(); this.roomPanel.open(this.hall); },
       back: () => this.leaveRoom(),
       speak: () => this.openSay(),
       dialog: () => this.toggleDialog(),
@@ -189,6 +191,7 @@ class WorldView {
       speed: () => this.cycleSpeed(),
       replies: on => this.toggleTray(on),
     });
+    this.roomPanel = new RoomPanel(d.root, this.api);
     if (!hasWebGL2()) {
       this.status('This browser has no WebGL 2, which the World needs. The Rooms page shows everything.', true);
       return;
@@ -225,6 +228,7 @@ class WorldView {
   }
 
   dispose() {
+    this.roomPanel?.close();
     this.stopPlay();
     this.stop.abort();
     cancelAnimationFrame(this.request);
@@ -281,6 +285,7 @@ class WorldView {
   onEvent(event, replay) {
     // A `resync` only marks the model stale: the stream sends a fresh snapshot right after it.
     reduce(this.world, event, performance.now(), replay);
+    this.roomPanel?.onEvent(event);
     if (this.world.shape !== this.seenShape) this.shapeDirty = true;
     if (event.type !== 'message') return;
     const d = event.data || {};
@@ -777,6 +782,7 @@ class WorldView {
       if (i !== undefined) { this.focus = i; this.orbit.flyTo({ x: this.plots[i].x, z: this.plots[i].z, zoom: 22 }); }
       return;
     }
+    this.roomPanel?.close();
     this.mode = 'hall';
     this.hall = key;
     this.followed = null;
@@ -804,10 +810,10 @@ class WorldView {
     this.feed?.focusRoom(room.name);
     this.dom.place.textContent = room.name;
     this.dom.back.hidden = false;
-    this.dom.log.hidden = false;
+    this.dom.controls.hidden = this.dom.log.hidden = false;
     this.dom.scrub.hidden = false;
     for (const n of this.labelNodes) n.hidden = true;
-    this.announce(`Entered the room ${room.name}: ${room.members.length} members. Tab opens the conversation, Enter speaks, Escape goes back.`);
+    this.announce(`Entered the room ${room.name}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
     try { history.replaceState(null, '', `#world/${encodeURIComponent(room.name)}`); } catch { /* sandboxed */ }
   }
 
@@ -891,7 +897,8 @@ class WorldView {
     this.orbit.jump({ x: this.op.x, z: this.op.z, zoom: 34 * this.narrow(), yaw: 0, pitch: 0.8 });
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
-    this.dom.log.hidden = true;
+    this.roomPanel?.close();
+    this.dom.controls.hidden = this.dom.log.hidden = true;
     this.dom.scrub.hidden = true;
     this.dom.hint.hidden = true;
     this.announce('Back on the island.');
@@ -1603,6 +1610,9 @@ class WorldView {
       case 'r':
         e.preventDefault();
         this.toggleTray();
+        return;
+      case 'g':
+        if (this.mode === 'hall' && !e.repeat) { e.preventDefault(); this.dom.controls.click(); }
         return;
       case 'p':
         if (this.mode === 'hall') { e.preventDefault(); this.togglePlay(); }

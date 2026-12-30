@@ -55,6 +55,7 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
+  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
   d.log = button('Chat', 'Open or close the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true });
   d.sound = button('♪ Off', 'Chiptune blips on new messages', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
@@ -78,7 +79,7 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', d.closeMenu);
   d.helpBtn.addEventListener('click', d.closeMenu);
   d.bar = el('div', { class: 'w3d-bar' }, d.back, d.place, d.mode, d.counts,
-    el('span', { class: 'w3d-grow' }), d.picks, d.log, d.speak, d.menuBtn, d.menu);
+    el('span', { class: 'w3d-grow' }), d.picks, d.controls, d.log, d.speak, d.menuBtn, d.menu);
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
@@ -120,6 +121,7 @@ export function buildHud(root, handlers) {
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
+        ['G', 'manage the room in a hall'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],

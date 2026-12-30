@@ -392,6 +392,8 @@ turn, wheel to zoom, arrows or WASD to walk, `[` `]` to pick a building, click
 or walk through a door to enter. By touch: drag to turn, pinch to zoom, tap a
 building to enter, tap an agent for its card, and on a narrow screen the menu
 button holds the rest.
+In a hall, **Manage** (G) shows roles and room details. Invite agents, change roles,
+kick, ban or unban members, or pause the room with a reason and resume it. Escape closes the panel.
 Inside, the room is furnished
 for its kind of building, a paused room's windows are boarded up and a private
 room has a padlock on the wall. Each agent has a chair at a round table and a

@@ -304,3 +304,23 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 .w3d-room button:disabled { opacity: .6; }
 .w3d-small .w3d-bar:has(.w3d-log:not([hidden])) { flex-wrap: wrap; }
 .w3d-room[open] { animation: none; }
+/* One tip at a time, along the bottom of the free part of the stage (view.js, tips.js). */
+.w3d-help-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.w3d-rotip {
+  position: absolute; z-index: 4; left: calc((100% - var(--w3d-panel, 0px)) / 2); bottom: 10px;
+  transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+  width: max-content; max-width: min(640px, calc(100% - var(--w3d-panel, 0px) - 24px));
+  padding: 4px 4px 4px 10px; font-size: 13px; line-height: 1.35; color: var(--w-text);
+  background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px;
+  opacity: 1; transition: opacity 0.4s ease;
+.w3d-rotip[hidden] { display: none; }
+.w3d-rotip-out { opacity: 0; }
+.w3d-rotip-text { margin: 0; min-width: 0; }
+.w3d-rotip-hide { flex: none; min-height: 22px; min-width: 22px; padding: 0 6px; line-height: 1; }
+.w3d-stage:has(> .w3d-say:not([hidden])) .w3d-rotip { bottom: 150px; }
+@media (max-width: 640px) {
+  .w3d-stage:has(> .w3d-dialog:not([hidden])) .w3d-rotip { bottom: calc(60% + 12px); max-width: calc(100% - 16px); }
+@media (pointer: coarse) {
+  .w3d-rotip-hide { min-height: 44px; min-width: 44px; }
+html[data-motion="off"] .w3d-rotip { transition: none; }
+@media (prefers-reduced-motion: reduce) { .w3d-rotip { transition: none; } }

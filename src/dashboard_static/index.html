@@ -113,6 +113,9 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 let ROLE = null;
 // A page drawn before it arrives is drawn again once it has.
 import('/dashboard/assets/world/roleaction.js').then(m => { ROLE = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+// A room's active topics are shown as the World's big screen shows them (world/topics.js).
+let TOPICS = null;
+import('/dashboard/assets/world/topics.js').then(m => { TOPICS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
 // The slash-command palette is shared with the 3D World (world/palette.js).
 let PALETTE = null, chatPalette = null, chatPaletteInput = null;
 import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; wireChatPalette(); }, () => {});
@@ -1015,6 +1018,7 @@ function renderRoom() {
     <div class="room-cols">
       <section class="card chat-card" aria-label="Chat"><div id="chat-slot"></div></section>
       <div>
+        <section class="card" aria-label="Topics"><h2 class="card-title">Topics <span class="count" id="topics-count">${topicCache.get(lower(r.room))?.list.length ?? ''}</span></h2><div id="topics-slot">${topicsSlot(r.room)}</div></section>
         <section class="card"><h2 class="card-title">Members <span class="count">${agentMembers(r).length}</span></h2><ul class="people">${memberRows}</ul>
           ${r.invited.length ? `<p class="muted">Invited: ${esc(r.invited.join(', '))}</p>` : ''}
           ${manage && groupOk ? `<form id="invite" class="fields"><label class="grow">Invite an agent<input type="text" name="agent" list="invitees" required autocomplete="off"></label>
@@ -1052,6 +1056,35 @@ function renderRoom() {
   });
   if (state.token && lower(state.token.room) === lower(r.room)) showToken(state.token);
   drawChat(r, st, held);
+  loadTopics(r.room);
+}
+
+// The active topics of each room the page has shown, by lower-case name: `{ list, at }`. Agents
+// open and update them; the operator can close any.
+const topicCache = new Map();
+function topicsSlot(room) {
+  const known = topicCache.get(lower(room));
+  return TOPICS && known ? TOPICS.topicsHtml(known.list, esc, true) : '<p class="muted">Loading topics…</p>';
+}
+function drawTopics(room) {
+  if (lower(state.room || '') !== lower(room)) return;
+  const slot = $('topics-slot'), count = $('topics-count');
+  if (slot) slot.innerHTML = topicsSlot(room);
+  if (count) count.textContent = String(topicCache.get(lower(room))?.list.length ?? '');
+}
+function keepTopics(room, list) {
+  const key = lower(room), known = topicCache.get(key);
+  const same = known && JSON.stringify(known.list) === JSON.stringify(list);
+  topicCache.set(key, { list, at: Date.now() });
+  if (!same) drawTopics(room);
+}
+// Fetched with each redraw of the room page, at most every two seconds unless `force`.
+async function loadTopics(room, force = false) {
+  const known = topicCache.get(lower(room));
+  if (!force && known && Date.now() - known.at < 2000) return;
+  let list = [];
+  try { list = (await api(`/rooms/${enc(room)}/topics`))?.topics || []; } catch (_) { /* a room gone, or a daemon without topics */ }
+  keepTopics(room, list);
 }
 
 function showToken(t) {
@@ -2029,6 +2062,15 @@ const ACTIONS = {
     roomOp(el.dataset.op, null, extra, el.dataset.room).then(() => {
       if (el.dataset.op === 'delete' && lower(state.room) === lower(el.dataset.room)) location.hash = 'rooms';
     });
+  },
+  async closetopic(el) {
+    if (el.dataset.confirm && !window.confirm(el.dataset.confirm)) return;
+    const room = state.room;
+    try {
+      const reply = await post(`/rooms/${enc(room)}/topics/${enc(el.dataset.topic)}/close`);
+      toast('topic closed');
+      keepTopics(room, reply?.topics || []);
+    } catch (e) { toast(e.message, false); loadTopics(room, true); }
   },
   pause(el) { state.paused = !state.paused; el.textContent = state.paused ? 'Resume' : 'Pause'; },
   clear() { state.feed = []; drawFeed(); },

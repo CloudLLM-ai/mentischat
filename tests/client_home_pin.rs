@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 /// answers (`None`: no proof endpoint).
 #[derive(Clone, Default)]
 struct Fake {
+    posts: usize,
     home: Option<HomeId>,
     proof_key: Option<Keypair>,
     /// Advertise the home id without the `signed_v2` feature.
@@ -84,6 +85,9 @@ async fn serve(fake: Arc<Mutex<Fake>>) -> std::net::SocketAddr {
             let mut buf = vec![0u8; 4096];
             let n = conn.read(&mut buf).await.unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if request.starts_with("POST ") {
+                fake.lock().expect("lock").posts += 1;
+            }
             let fake = fake.lock().expect("lock").clone();
             let (status, body) = if request.contains("/home/proof") {
                 match fake.proof(&request) {
@@ -419,4 +423,32 @@ async fn test_binding_is_learned_again_after_a_refusal_or_reset() {
     c.daemon().reset_binding();
     let err = c.binding().await.expect_err("changed home");
     assert!(matches!(err, ClientError::HomeChanged { .. }), "{err}");
+}
+
+/// Both remote refusal paths force fresh negotiation without replaying the write.
+#[tokio::test]
+async fn remote_upgrade_refusals_clear_v1() {
+    for code in ["unauthorized", "signature_outdated"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shown = Arc::new(Mutex::new(Fake::default()));
+        let c = client(dir.path(), serve(shown.clone()).await);
+        assert_eq!(c.binding().await.expect("old server"), Binding::V1);
+        let key = keys(1);
+        *shown.lock().expect("lock") = Fake {
+            other_error: Some((401, code)),
+            ..Fake::honest(&key)
+        };
+        let err = c
+            .daemon()
+            .call("POST", "/x", None)
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, ClientError::Daemon { code: got, .. } if got == code));
+        assert_eq!(
+            c.binding().await.expect("new proof"),
+            Binding::V2(HomeId::from(key.public())),
+            "{code}"
+        );
+        assert_eq!(shown.lock().expect("lock").posts, 1);
+    }
 }

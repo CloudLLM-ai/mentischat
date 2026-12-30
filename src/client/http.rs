@@ -686,7 +686,14 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
-        if matches!(code.as_str(), "invalid_signature" | "signature_required") {
+        // The remote listener can reject a v1 envelope before dispatch
+        // with a generic 401. Negotiate again only on the next call.
+        if (status == 401 && code == "unauthorized")
+            || matches!(
+                code.as_str(),
+                "invalid_signature" | "signature_required" | "signature_outdated"
+            )
+        {
             self.reset_binding();
         }
         Err(ClientError::Daemon {

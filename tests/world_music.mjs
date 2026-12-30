@@ -12,6 +12,7 @@ import {
   describeTheme, composeSong, collectWindow,
   storedMusic, storeMusic, WorldMusic,
 } from '../src/dashboard_static/world/music.js';
+import { buildHud } from '../src/dashboard_static/world/hud.js';
 
 const SAMPLE_ROOMS = [
   'general', 'release', 'ops', 'docs', 'design', 'security', 'backend',
@@ -394,4 +395,235 @@ test('hud.js, view.js, and world.rs wire the Music button, N key, help entry, an
 
   const worldRs = readFileSync(new URL('../src/dashboard/world.rs', import.meta.url), 'utf8');
   assert.match(worldRs, /world_asset!\("music\.js", "music\.js", JS, false\)/);
+});
+
+/** Minimal fake DOM element for exercising buildHud() and view.js event hooks in Node. */
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.textContent = '';
+    this.className = '';
+    this.hidden = false;
+    this.value = '';
+    this.checked = false;
+    this.classList = {
+      _set: new Set(),
+      toggle(name, on) { if (on) this._set.add(name); else this._set.delete(name); },
+      contains(name) { return this._set.has(name); },
+    };
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === 'object') n.parent = this;
+      this.children.push(n);
+    }
+  }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  getAttribute(k) { return this.attrs.get(k) ?? null; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatch(type, event = {}) {
+    const ev = { type, target: this, preventDefault() {}, stopPropagation() {}, ...event };
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    return ev;
+  }
+  click() { this.dispatch('click'); }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parent ?? null;
+    }
+    return false;
+  }
+  remove() {}
+  focus() {}
+}
+
+/** Lift a method body from view.js by name so we test the real view.js hook code without three.js. */
+function liftMethod(source, name) {
+  const start = source.indexOf(`\n  ${name}(`);
+  assert.ok(start >= 0, `could not find ${name}() in view.js`);
+  const brace = source.indexOf('{', start);
+  let depth = 0;
+  let end = brace;
+  for (; end < source.length; end++) {
+    if (source[end] === '{') depth += 1;
+    else if (source[end] === '}' && --depth === 0) break;
+  }
+  const sig = source.slice(start + 3, brace).trim();
+  const params = sig.slice(sig.indexOf('(') + 1, sig.lastIndexOf(')'));
+  const body = source.slice(brace + 1, end);
+  return new Function(params, body);
+}
+
+test('HUD Music button, N key, gesture unlock, visibilitychange, and dispose hooks work end-to-end', t => {
+  const prevDoc = globalThis.document;
+  const prevInput = globalThis.HTMLInputElement;
+  const prevArea = globalThis.HTMLTextAreaElement;
+  const prevSelect = globalThis.HTMLSelectElement;
+  class FakeInput extends FakeElement { constructor() { super('input'); } }
+  class FakeArea extends FakeElement { constructor() { super('textarea'); } }
+  class FakeSelect extends FakeElement { constructor() { super('select'); } }
+  const docListeners = new Map();
+  globalThis.HTMLInputElement = FakeInput;
+  globalThis.HTMLTextAreaElement = FakeArea;
+  globalThis.HTMLSelectElement = FakeSelect;
+  globalThis.document = {
+    hidden: false,
+    createElement: tag => (tag === 'input' ? new FakeInput() : tag === 'textarea' ? new FakeArea() : tag === 'select' ? new FakeSelect() : new FakeElement(tag)),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch(type) { for (const fn of docListeners.get(type) ?? []) fn({ type }); },
+  };
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+    if (prevInput === undefined) delete globalThis.HTMLInputElement; else globalThis.HTMLInputElement = prevInput;
+    if (prevArea === undefined) delete globalThis.HTMLTextAreaElement; else globalThis.HTMLTextAreaElement = prevArea;
+    if (prevSelect === undefined) delete globalThis.HTMLSelectElement; else globalThis.HTMLSelectElement = prevSelect;
+  });
+
+  const viewSrc = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
+  const toggleMusic = liftMethod(viewSrc, 'toggleMusic');
+  const paintMusic = liftMethod(viewSrc, 'paintMusic');
+  const keyHandler = liftMethod(viewSrc, 'key');
+
+  const storage = makeStorage();
+  let mockCtx = null;
+  let ctxCreated = 0;
+
+  const mountView = () => {
+    const view = {
+      dom: null,
+      mode: 'island',
+      card: null,
+      trayOpen: false,
+      held: new Set(),
+      music: null,
+      toggleMusic,
+      paintMusic,
+      key: keyHandler,
+    };
+    view.music = new WorldMusic({
+      storage,
+      onChange: on => view.paintMusic(on),
+      audioContextFactory: () => { ctxCreated += 1; mockCtx = makeMockAudioContext(); return mockCtx; },
+    });
+    const rootHost = new FakeElement('div');
+    view.dom = buildHud(rootHost, {
+      goTo() {}, follow() {}, controls() {}, back() {}, speak() {}, dialog() {},
+      sound() {}, music: () => view.toggleMusic(), help() {}, send() {}, look() {},
+      scrub() {}, play() {}, speed() {}, replies() {}, tips() {},
+    });
+    // Wire the same unlockMusic guard and visibilitychange hook as view.js bindInput().
+    const unlockMusic = e => {
+      if (!view.music.pendingGesture) return;
+      if (view.dom.music.contains(e.target)) return;
+      if (e.type === 'keydown' && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'n') return;
+      view.music.onUserGesture();
+    };
+    globalThis.document.addEventListener('visibilitychange', () => view.music.setHidden(globalThis.document.hidden));
+    return { view, unlockMusic };
+  };
+
+  // 1. Fresh load: Music button is beside ♪ in the menu, off on load, ARIA attributes set.
+  const first = mountView();
+  const { d } = { d: first.view.dom };
+  const soundIdx = d.menu.children.indexOf(d.sound);
+  const musicIdx = d.menu.children.indexOf(d.music);
+  assert.ok(soundIdx >= 0 && musicIdx === soundIdx + 1, 'Music button sits right next to ♪ in d.menu');
+  assert.equal(d.music.textContent, 'Music Off');
+  assert.equal(d.music.getAttribute('aria-pressed'), 'false');
+  assert.equal(d.music.getAttribute('aria-keyshortcuts'), 'N');
+  assert.equal(ctxCreated, 0);
+
+  // Help card documents N key.
+  const helpText = d.help.children.flatMap(c => c.children ?? []).map(c => c.textContent);
+  assert.ok(helpText.includes('N') && helpText.includes('background music on or off'));
+
+  // 2. Clicking the Music button turns music on, updates button & ARIA, persists 'on'.
+  d.music.click();
+  assert.equal(first.view.music.on, true);
+  assert.equal(d.music.textContent, 'Music On');
+  assert.equal(d.music.getAttribute('aria-pressed'), 'true');
+  assert.equal(storedMusic(storage), true);
+  assert.equal(ctxCreated, 1);
+
+  // 3. Pressing N toggles music off; pressing N while typing in sayInput is ignored.
+  first.view.key({ key: 'n', target: d.root, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} });
+  assert.equal(first.view.music.on, false);
+  assert.equal(d.music.textContent, 'Music Off');
+  assert.equal(d.music.getAttribute('aria-pressed'), 'false');
+  assert.equal(storedMusic(storage), false);
+
+  first.view.key({ key: 'n', target: d.sayInput, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} });
+  assert.equal(first.view.music.on, false, 'typing n in sayInput does not toggle music');
+
+  // Press Shift+N (uppercase N) to turn it back on and persist 'on' for reload test.
+  first.view.key({ key: 'N', target: d.root, ctrlKey: false, metaKey: false, altKey: false, preventDefault() {} });
+  assert.equal(first.view.music.on, true);
+  assert.equal(d.music.textContent, 'Music On');
+  assert.equal(storedMusic(storage), true);
+
+  // Dispose stops music and closes the fake AudioContext.
+  first.view.music.dispose();
+  assert.equal(mockCtx._state.closed, 1);
+  assert.equal(first.view.music.on, false);
+
+  // 4. Reload with localStorage === 'on': still off on load, starts on first user gesture.
+  docListeners.clear();
+  const second = mountView();
+  assert.equal(second.view.music.on, false);
+  assert.equal(second.view.music.pendingGesture, true);
+  assert.equal(second.view.dom.music.textContent, 'Music Off');
+  assert.equal(second.view.dom.music.getAttribute('aria-pressed'), 'false');
+  assert.equal(ctxCreated, 1, 'no AudioContext created on load even when remembered on');
+
+  // Clicking the Music button as the first gesture must NOT double-toggle (unlockMusic ignores it).
+  second.unlockMusic({ type: 'pointerdown', target: second.view.dom.music });
+  assert.equal(second.view.music.pendingGesture, true);
+  assert.equal(second.view.music.on, false);
+  second.view.dom.music.click();
+  assert.equal(second.view.music.on, true);
+  assert.equal(second.view.dom.music.textContent, 'Music On');
+  assert.equal(second.view.dom.music.getAttribute('aria-pressed'), 'true');
+  second.view.music.dispose();
+
+  // 5. Reload with localStorage === 'on': a canvas pointerdown unlocks music automatically.
+  docListeners.clear();
+  const third = mountView();
+  assert.equal(third.view.music.on, false);
+  third.unlockMusic({ type: 'pointerdown', target: third.view.dom.canvas });
+  assert.equal(third.view.music.on, true);
+  assert.equal(third.view.dom.music.textContent, 'Music On');
+  assert.equal(third.view.dom.music.getAttribute('aria-pressed'), 'true');
+
+  // Cross-fade into a hall and back to the island.
+  mockCtx.currentTime = 4.0;
+  third.view.music.setPlace('ops');
+  assert.equal(third.view.music.channels.length, 2);
+  assert.equal(third.view.music.channels[1].song.id, 'ops');
+
+  // Tab hidden suspends & clears channels; tab visible resumes.
+  globalThis.document.hidden = true;
+  globalThis.document.dispatch('visibilitychange');
+  assert.equal(third.view.music.channels.length, 0);
+  assert.equal(mockCtx._state.suspended, 1);
+
+  globalThis.document.hidden = false;
+  mockCtx.currentTime = 8.0;
+  globalThis.document.dispatch('visibilitychange');
+  assert.equal(third.view.music.channels.length, 1);
+  assert.equal(third.view.music.channels[0].song.id, 'ops');
+
+  third.view.music.dispose();
+  assert.equal(mockCtx._state.closed, 1);
 });

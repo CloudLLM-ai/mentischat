@@ -197,6 +197,9 @@ pub struct LiveRoom {
     /// the founder's clock for this crate's clients; `None` in a room from
     /// before rooms were signed.
     pub founded: Option<u64>,
+    /// The room's active topics, by id; always empty in an end-to-end
+    /// encrypted room.
+    pub topics: Vec<crate::topics::Topic>,
 }
 
 /// The roster and the rooms at one moment, for the event stream.
@@ -289,7 +292,7 @@ impl Bus {
             .entries()
             .into_iter()
             .filter_map(|(_, room)| {
-                let (mut seated, secure, paused, last_id, founded) = {
+                let (mut seated, secure, paused, last_id, founded, topics) = {
                     let st = room.inner.lock();
                     if st.retired {
                         return None;
@@ -314,7 +317,12 @@ impl Bus {
                         .find(|m| !m.is_dead())
                         .map_or(0, |m| m.id);
                     let founded = signed.and_then(|s| s.founded_at());
-                    (seated, secure, paused, last_id, founded)
+                    let topics = if secure {
+                        Vec::new()
+                    } else {
+                        st.topics.list.clone()
+                    };
+                    (seated, secure, paused, last_id, founded, topics)
                 };
                 seated.sort_unstable_by(|(a, _), (b, _)| {
                     Key::fold(a).as_str().cmp(Key::fold(b).as_str())
@@ -337,6 +345,7 @@ impl Bus {
                     paused,
                     last_id,
                     founded,
+                    topics,
                 })
             })
             .collect();

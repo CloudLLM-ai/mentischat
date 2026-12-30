@@ -191,6 +191,30 @@ pub enum MailboxError {
         /// How many rooms it is in.
         rooms: i64,
     },
+    /// A topic request that breaks a rule of its own (see
+    /// [`crate::topics::TopicEdit::check`]), or a topic in an end-to-end
+    /// encrypted room.
+    InvalidTopic {
+        /// Which rule: `title`, `progress`, `note`, `empty`, `topic_id` or
+        /// `secure_room`.
+        reason: crate::topics::TopicFault,
+    },
+    /// The room has [`crate::topics::MAX_TOPICS`] active topics already: close
+    /// one first.
+    TooManyTopics {
+        /// The room.
+        room: String,
+        /// How many active topics it has.
+        topics: i64,
+    },
+    /// The room has no active topic with this id (it was closed, or never
+    /// opened).
+    TopicNotFound {
+        /// The room.
+        room: String,
+        /// The id asked for.
+        topic_id: u64,
+    },
     /// The room holds [`crate::bus::MAX_ROOM_MEMBERS`] members already.
     RoomFull {
         /// The room that is full.
@@ -334,6 +358,9 @@ impl MailboxError {
             Self::RoomsFull { .. } => "rooms_full",
             Self::TooManyRooms { .. } => "too_many_rooms",
             Self::RoomFull { .. } => "room_full",
+            Self::InvalidTopic { .. } => "invalid_topic",
+            Self::TooManyTopics { .. } => "too_many_topics",
+            Self::TopicNotFound { .. } => "topic_not_found",
             Self::SignatureRequired { .. } | Self::UnsignedSend { .. } => "signature_required",
             Self::ProofRequired { .. } => "proof_required",
             Self::InvalidSignature => "invalid_signature",
@@ -368,6 +395,7 @@ impl MailboxError {
             | Self::InvalidRole
             | Self::InvalidCursor
             | Self::InvalidKey
+            | Self::InvalidTopic { .. }
             | Self::InvalidLimit => StatusCode::BAD_REQUEST,
             Self::SignatureRequired { .. }
             | Self::UnsignedSend { .. }
@@ -377,6 +405,7 @@ impl MailboxError {
             Self::Unregistered { .. }
             | Self::RoomNotFound { .. }
             | Self::NoKeyPackage { .. }
+            | Self::TopicNotFound { .. }
             | Self::NotFound => StatusCode::NOT_FOUND,
             Self::OperatorOnly
             | Self::ChiefRequired
@@ -395,6 +424,7 @@ impl MailboxError {
             | Self::RoomsFull { .. }
             | Self::TooManyRooms { .. }
             | Self::RoomFull { .. }
+            | Self::TooManyTopics { .. }
             | Self::KeyRequired { .. }
             | Self::KeyConflict { .. }
             | Self::KeyInUse { .. }
@@ -505,6 +535,15 @@ impl MailboxError {
             }
             Self::RoomFull { room, members } => {
                 json!({ "error": self.code(), "room": room, "members": members })
+            }
+            Self::InvalidTopic { reason } => {
+                json!({ "error": self.code(), "reason": reason.as_str() })
+            }
+            Self::TooManyTopics { room, topics } => {
+                json!({ "error": self.code(), "room": room, "topics": topics })
+            }
+            Self::TopicNotFound { room, topic_id } => {
+                json!({ "error": self.code(), "room": room, "topicId": topic_id })
             }
             Self::NotFound | Self::MethodNotAllowed => json!({ "error": self.code() }),
             Self::ShuttingDown => json!({ "error": self.code() }),

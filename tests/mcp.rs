@@ -109,7 +109,10 @@ async fn tools_list_shows_the_mailbox_and_room_tools_pattern_free() {
             "join_room",
             "invite",
             "leave_room",
-            "list_rooms"
+            "list_rooms",
+            "set_topic",
+            "close_topic",
+            "list_topics"
         ]
     );
     let raw = serde_json::to_string(tools).unwrap();

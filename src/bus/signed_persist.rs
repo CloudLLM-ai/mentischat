@@ -318,6 +318,8 @@ impl OpRec {
             | OpKind::Reclaim
             | OpKind::Deregister
             | OpKind::SetRole
+            | OpKind::SetTopic
+            | OpKind::CloseTopic
             | OpKind::RotateKey
             | OpKind::DeleteRoom
             | OpKind::Direct => return None,

@@ -15,12 +15,12 @@
 //!
 //! | event | `data` |
 //! |---|---|
-//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot}], agents:[<agent record>], operator}` |
+//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot, topics}], agents:[<agent record>], operator}` |
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
 //! | `presence` | `{agent, listening, awake, activeAgoSecs, watchers}` |
 //! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, role, lead, change:"deregistered"}` |
-//! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
+//! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot, topics}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, `{room, change:"members", members, admins}`, or `{room, change:"topics", topics}` |
 //! | `resync` | `{}` |
 //!
 //! * **`<agent record>`** is one object shape everywhere an agent is
@@ -43,6 +43,12 @@
 //!   `body`, nor a `verified`: it is `{kind, room, from, id, ts}` only. `id`
 //!   is the message id, `ts` is RFC 3339 UTC. Direct messages show `from`
 //!   and `to`, and a `body` under the same rule as a room message.
+//! * **`topics`** is the room's active topics, by id, each
+//!   `{id, title, progress, note, owner, createdMs, updatedMs}` (see
+//!   [`crate::topics::Topic`]; `progress` and `note` are `null` when not
+//!   given). A `room` event `topics` carries the whole list again whenever a
+//!   topic is opened, changed or closed. An end-to-end encrypted room has
+//!   none.
 //! * **`lot`** is the room's place in the World: the lowest number no other
 //!   room held when it was first seen, kept until the room is deleted. The
 //!   daemon keeps the lots in memory and gives them afresh after a restart.
@@ -475,7 +481,7 @@ fn snapshot_json(
                 "room": r.name, "members": r.members, "admins": r.admins, "lot": lot,
                 "private": r.private, "secure": r.secure, "paused": r.paused,
                 "setAside": false, "lastId": r.last_id,
-                "perMinute": rate.per_minute(&r.name, sec),
+                "perMinute": rate.per_minute(&r.name, sec), "topics": r.topics,
             })
         })
         .collect();
@@ -530,6 +536,7 @@ fn diff(
                     "room": r.name, "change": "created", "private": r.private,
                     "secure": r.secure, "paused": r.paused,
                     "members": r.members, "admins": r.admins, "lot": lots.get(i),
+                    "topics": r.topics,
                 }),
             ));
             continue;
@@ -553,6 +560,12 @@ fn diff(
         if was.paused != r.paused {
             let change = if r.paused { "paused" } else { "resumed" };
             out.push(("room", json!({ "room": r.name, "change": change })));
+        }
+        if was.topics != r.topics {
+            out.push((
+                "room",
+                json!({ "room": r.name, "change": "topics", "topics": r.topics }),
+            ));
         }
     }
     for a in &new.agents {
@@ -741,11 +754,47 @@ mod tests {
             paused,
             last_id: 0,
             founded: None,
+            topics: vec![],
         }
     }
 
     fn names(events: &[(&'static str, Value)]) -> Vec<&'static str> {
         events.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// A topic opened, changed or closed is a `room` event `topics` carrying
+    /// the room's whole list, and the snapshot carries the list too.
+    #[test]
+    fn test_diff_reports_topic_changes_with_the_whole_list() {
+        let old = LiveView {
+            rooms: vec![room("r", &["A"], false)],
+            ..Default::default()
+        };
+        let mut busy = room("r", &["A"], false);
+        busy.topics = vec![crate::topics::Topic {
+            id: 1,
+            title: "Port the parser".into(),
+            progress: Some(40),
+            note: None,
+            owner: "A".into(),
+            created_ms: 1,
+            updated_ms: 2,
+        }];
+        let new = LiveView {
+            rooms: vec![busy],
+            ..Default::default()
+        };
+        let events = diff(&old, &new, &[0], None);
+        assert_eq!(names(&events), ["room"]);
+        assert_eq!(events[0].1["change"], "topics");
+        assert_eq!(events[0].1["topics"][0]["title"], "Port the parser");
+        assert_eq!(events[0].1["topics"][0]["progress"], 40);
+        assert_eq!(events[0].1["topics"][0]["note"], Value::Null);
+        assert!(diff(&new, &new, &[0], None).is_empty());
+        let closed = diff(&new, &old, &[0], None);
+        assert_eq!(closed[0].1["topics"], json!([]));
+        let snap = snapshot_json(&new, &[0], &Rate::default(), None, 0);
+        assert_eq!(snap["rooms"][0]["topics"][0]["owner"], "A");
     }
 
     /// Joins, leaves, presence, pauses, registrations and deletions are found
@@ -1007,6 +1056,7 @@ mod tests {
                 paused: false,
                 last_id: 0,
                 founded: None,
+                topics: vec![],
             }],
             ..Default::default()
         };
@@ -1020,6 +1070,7 @@ mod tests {
                 paused: false,
                 last_id: 0,
                 founded: None,
+                topics: vec![],
             }],
             ..Default::default()
         };

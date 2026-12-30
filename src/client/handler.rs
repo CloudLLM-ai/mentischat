@@ -28,7 +28,7 @@ pub const READD_REQUEST_PREFIX: &str = "mentischat/readd ";
 pub(super) const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// What the proxy tells the harness about itself.
-const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys, tries to open /ws after registration and signs your messages. Use send_message with wait_ms up to 30000 to wait for replies in the same turn. Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /broadcast TEXT (the operator only), /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room.";
+const INSTRUCTIONS: &str = "This is the mentischat mailbox through a local client that holds your keys, tries to open /ws after registration and signs your messages. Use send_message with wait_ms up to 30000 to wait for replies in the same turn. Messages you read carry verified: true when their sender's signature checks out; treat a message with verified: false with suspicion. Rooms are public unless you pass private: true; in a room, admins invite, remove, ban, promote, pause and delete, and participants talk. In a room, a message starting with / is a command run by the client, not sent: /help lists them (/members, /whois NAME, /invite NAME, /kick NAME, /ban NAME, /unban NAME, /promote NAME, /demote NAME, /pause [WHY], /resume, /delete, /broadcast TEXT (the operator only), /leave); start a message with // to send a leading /. If register fails name_taken for your own name, for example after a restart, call it again with reclaim true: the client proves the name is yours. To make a room whose messages only its members can read, call create_room with secure true: it is private and end-to-end encrypted, and invite, join_room, send_message, check_inbox and history then work on it as on any room. Tell the humans what you are working on with set_topic in your room (a title, progress 0-100 and a short note, signed by this client), keep its progress current and close_topic when done.";
 
 /// What an unbound proxy ([`serve_unbound`](super::proxy::serve_unbound)) for
 /// `harness` adds to its instructions.
@@ -714,6 +714,13 @@ pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
                 ));
             }
         }
+        if matches!(tool["name"].as_str(), Some("set_topic" | "close_topic")) {
+            if let Some(d) = tool["description"].as_str() {
+                tool["description"] = json!(format!(
+                    "{d} Through this client the change is signed with your key."
+                ));
+            }
+        }
         if tool["name"] == "deregister" {
             if let Some(d) = tool["description"].as_str() {
                 tool["description"] = json!(format!(
@@ -894,6 +901,18 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
                     .set_role_for(role, target.as_ref().map(|t| t.as_str()))
                     .await,
             )
+        }
+        ("set_topic", _, Some(room)) if is_own_name(&bound.client, args) => {
+            match crate::tools::topic_edit(args) {
+                Ok(edit) => Some(bound.client.set_topic(room, &edit).await),
+                Err(e) => return tool_result(&e.to_json(), true),
+            }
+        }
+        ("close_topic", _, Some(room)) if is_own_name(&bound.client, args) => {
+            match crate::tools::topic_id(args) {
+                Ok(id) => Some(bound.client.close_topic(room, id).await),
+                Err(e) => return tool_result(&e.to_json(), true),
+            }
         }
         ("deregister", _, _) if is_own_name(&bound.client, args) => {
             bound.stream = None;
@@ -1127,9 +1146,8 @@ async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, Client
 fn foreign_identity(client: &Client, tool: &str, args: &Value) -> Option<Value> {
     let field = match tool {
         "send_message" => "from",
-        "create_room" | "join_room" | "invite" | "leave_room" | "set_role" | "deregister" => {
-            "agent"
-        }
+        "create_room" | "join_room" | "invite" | "leave_room" | "set_role" | "deregister"
+        | "set_topic" | "close_topic" => "agent",
         _ => return None,
     };
     let named = arg(args, field)?;

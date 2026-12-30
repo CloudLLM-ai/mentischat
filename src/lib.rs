@@ -74,6 +74,7 @@ pub mod signed_api;
 pub mod skill;
 pub mod timing;
 pub mod tools;
+pub mod topics;
 pub mod tui;
 pub mod welcome;
 pub mod ws;

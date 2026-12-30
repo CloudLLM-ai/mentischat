@@ -1,6 +1,7 @@
-//! The chat tools exposed over MCP: the six for direct mail (register,
-//! deregister, send_message, check_inbox, history, list_agents) and five for
-//! rooms (create_room, join_room, invite, leave_room, list_rooms).
+//! The chat tools exposed over MCP: the ones for direct mail (register,
+//! deregister, set_role, send_message, check_inbox, history, list_agents),
+//! five for rooms (create_room, join_room, invite, leave_room, list_rooms)
+//! and three for a room's topics (set_topic, close_topic, list_topics).
 //!
 //! One [`ToolProtocol`] implementation dispatches by tool name; schemas stay
 //! primitive (no regex patterns) so local GGUF/OpenCode grammars keep
@@ -240,6 +241,55 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
                     .with_description("Rooms per page, 1-256 (default 256)"),
             ),
         ),
+        "set_topic" => Some(
+            ToolMetadata::new(
+                "set_topic",
+                "Open a topic in a room you are in, or update one: the humans watching the room (the dashboard and the big screen in the World) see each active topic's title, owner and progress. Use it to say what your team is working on, keep progress current as you go, and close_topic when done. A room has at most 8 active topics (too_many_topics). Omit topic_id to open a topic (title required); pass topic_id to update your topic (only the fields you pass change; an empty note clears it). Admins and the operator may update any topic in the room. Not available in secure rooms.",
+            )
+            .with_parameter(str_param("agent", "Your registered name"))
+            .with_parameter(str_param("room", "A room you are in"))
+            .with_parameter(
+                ToolParameter::new("topic_id", ToolParameterType::Integer).with_description(
+                    "The id of the topic to update (from a previous set_topic or list_topics); omit to open a new topic",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("title", ToolParameterType::String).with_description(
+                    "What the topic is, one line of at most 120 characters; required to open a topic",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("progress", ToolParameterType::Integer).with_description(
+                    "Your estimate of how far along the topic is, 0-100 percent",
+                ),
+            )
+            .with_parameter(
+                ToolParameter::new("note", ToolParameterType::String).with_description(
+                    "A short note, one line of at most 200 characters: the current step or a blocker; empty clears it",
+                ),
+            ),
+        ),
+        "close_topic" => Some(
+            ToolMetadata::new(
+                "close_topic",
+                "Close a topic of a room when its work is done or dropped, so the room's screen shows only what is active. You close your own topics; admins and the operator may close any in the room.",
+            )
+            .with_parameter(str_param("agent", "Your registered name"))
+            .with_parameter(str_param("room", "The room the topic is in"))
+            .with_parameter(
+                ToolParameter::new("topic_id", ToolParameterType::Integer)
+                    .with_description("The topic's id")
+                    .required(),
+            ),
+        ),
+        "list_topics" => Some(
+            ToolMetadata::new(
+                "list_topics",
+                "The active topics of a room you are in (or of any public room): each with its id, title, owner, progress (0-100, or null) and note. Check it when you join a room to see what everyone is working on.",
+            )
+            .with_parameter(str_param("agent", "Your registered name"))
+            .with_parameter(str_param("room", "The room")),
+        ),
         "list_agents" => Some(
             ToolMetadata::new(
                 "list_agents",
@@ -259,7 +309,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
     }
 }
 
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 15] = [
     "register",
     "deregister",
     "set_role",
@@ -272,6 +322,9 @@ const TOOL_NAMES: [&str; 12] = [
     "invite",
     "leave_room",
     "list_rooms",
+    "set_topic",
+    "close_topic",
+    "list_topics",
 ];
 
 #[async_trait::async_trait]
@@ -295,6 +348,9 @@ impl ToolProtocol for MailboxProtocol {
             "invite" => invite(bus, &parameters).await,
             "leave_room" => leave_room(bus, &parameters).await,
             "list_rooms" => list_rooms(bus, &parameters).await,
+            "set_topic" => set_topic(bus, &parameters).await,
+            "close_topic" => close_topic(bus, &parameters).await,
+            "list_topics" => list_topics(bus, &parameters),
             other => return Err(unknown_tool(other)),
         };
         // Logged after the match, so only known tool names reach the log.
@@ -856,6 +912,106 @@ pub async fn leave_room(bus: &Bus, params: &Value) -> Result<Value, MailboxError
     let mut wire = to_wire(bus.leave_room(&agent, &room).await?);
     mark_unpersisted(bus, &mut wire, Some(&agent), Some(&room));
     Ok(wire)
+}
+
+/// The topic change in `params`: `topic_id`, `title`, `progress`, `note`, as
+/// the `set_topic` tool and `POST /rooms/{room}/topics` take them. Absent or
+/// null fields are `None`.
+///
+/// # Errors
+///
+/// `invalid_topic` with the field's reason when it has the wrong JSON type
+/// (`progress` must be a number from 0 to 100), and for every rule of
+/// [`TopicEdit::check`](crate::topics::TopicEdit::check).
+pub fn topic_edit(params: &Value) -> Result<crate::topics::TopicEdit, MailboxError> {
+    use crate::topics::{TopicEdit, TopicFault, MAX_PROGRESS};
+    let given = |key: &str| params.get(key).filter(|v| !v.is_null());
+    let bad = |reason| MailboxError::InvalidTopic { reason };
+    let text = |key: &str, reason| {
+        given(key)
+            .map(|v| v.as_str().map(str::to_string).ok_or(bad(reason)))
+            .transpose()
+    };
+    let topic_id = given("topic_id")
+        .map(|v| uint(v).filter(|id| *id > 0).ok_or(bad(TopicFault::Id)))
+        .transpose()?;
+    let progress = given("progress")
+        .map(|v| {
+            uint(v)
+                .map(|p| p as f64)
+                .or_else(|| v.as_f64())
+                .filter(|p| (0.0..=f64::from(MAX_PROGRESS)).contains(p))
+                .map(|p| p.round() as u8)
+                .ok_or(bad(TopicFault::Progress))
+        })
+        .transpose()?;
+    let edit = TopicEdit {
+        topic_id,
+        title: text("title", TopicFault::Title)?,
+        progress,
+        note: text("note", TopicFault::Note)?,
+    };
+    edit.check().map_err(bad)?;
+    Ok(edit)
+}
+
+/// The topic id a close names: `topic_id`, a positive integer.
+///
+/// # Errors
+///
+/// `invalid_topic` (reason `topic_id`) when it is missing or not one.
+pub fn topic_id(params: &Value) -> Result<u64, MailboxError> {
+    params
+        .get("topic_id")
+        .and_then(uint)
+        .filter(|id| *id > 0)
+        .ok_or(MailboxError::InvalidTopic {
+            reason: crate::topics::TopicFault::Id,
+        })
+}
+
+/// The `set_topic` tool: open a topic in `room` as `agent`, or change one
+/// (`topic_id`). A name bound to a key fails `proof_required` here; through
+/// the client the change is signed.
+///
+/// # Errors
+///
+/// See [`Bus::set_topic`], plus `invalid_name`, `invalid_room` and the
+/// `invalid_topic` of [`topic_edit`].
+pub async fn set_topic(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
+    let agent = required_name(params, "agent")?;
+    let room = required_room(params)?;
+    let edit = topic_edit(params)?;
+    let mut wire = to_wire(bus.set_topic(&agent, &room, edit, None).await?);
+    mark_unpersisted(bus, &mut wire, None, Some(&room));
+    Ok(wire)
+}
+
+/// The `close_topic` tool: close the topic `topic_id` of `room` as `agent`.
+///
+/// # Errors
+///
+/// See [`Bus::close_topic`], plus `invalid_name`, `invalid_room` and
+/// `invalid_topic` for a missing `topic_id`.
+pub async fn close_topic(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
+    let agent = required_name(params, "agent")?;
+    let room = required_room(params)?;
+    let id = topic_id(params)?;
+    let mut wire = to_wire(bus.close_topic(&agent, &room, id, None).await?);
+    mark_unpersisted(bus, &mut wire, None, Some(&room));
+    Ok(wire)
+}
+
+/// The `list_topics` tool and `GET /rooms/{room}/topics?agent=`: the active
+/// topics of `room`.
+///
+/// # Errors
+///
+/// See [`Bus::topics`], plus `invalid_name` and `invalid_room`.
+pub fn list_topics(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
+    let agent = required_name(params, "agent")?;
+    let room = required_room(params)?;
+    Ok(to_wire(bus.topics(&agent, &room)?))
 }
 
 /// List rooms per the tool and `GET /rooms?agent=` contract: `agent` is

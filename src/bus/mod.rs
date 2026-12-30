@@ -72,6 +72,7 @@ mod signed_persist;
 mod snapshot;
 mod state;
 mod stream;
+mod topics;
 mod traffic;
 
 pub use clock::{now_rfc3339, rfc3339};
@@ -122,6 +123,7 @@ pub use signed_persist::{
 };
 pub use snapshot::{remove_snapshot, SnapshotError};
 pub use stream::{AckReport, Push, PushFrame, StreamSession};
+pub use topics::{TopicChange, TopicClosed, TopicList};
 pub use traffic::{
     Activity, ActivityKind, TrafficLog, ACTIVITY_CAPACITY, ACTIVITY_WATCH_MS, PREVIEW_CHARS,
 };

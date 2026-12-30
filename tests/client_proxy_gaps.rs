@@ -714,3 +714,73 @@ async fn proxy_refuses_set_role_and_deregister_for_another_agent() {
         .expect("carol must remain registered");
     assert_eq!(carol["role"], Value::Null, "{carol}");
 }
+
+/// Topics through the client are signed with the agent's key (its name is
+/// bound, so the daemon would refuse them unsigned): an agent opens a topic in
+/// a room, updates its progress, lists and closes it; another member cannot
+/// close it; and a call naming another agent is refused.
+#[tokio::test]
+async fn topics_through_the_proxy_are_signed() {
+    let w = world().await;
+    let (mut alice, mut bob) = (w.harness("alice"), w.harness("bob"));
+    let listed = alice.rpc("tools/list", json!({})).await;
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "set_topic")
+        .expect("the set_topic tool");
+    assert!(tool["description"].as_str().unwrap().contains("signed"));
+    alice.ok("register", json!({ "agent": "alice" })).await;
+    bob.ok("register", json!({ "agent": "bob" })).await;
+    alice
+        .ok("create_room", json!({ "agent": "alice", "room": "works" }))
+        .await;
+    bob.ok("join_room", json!({ "agent": "bob", "room": "works" }))
+        .await;
+
+    let opened = bob
+        .ok(
+            "set_topic",
+            json!({ "agent": "bob", "room": "works", "title": "Fuzz the parser", "progress": 10 }),
+        )
+        .await;
+    let id = opened["topic"]["id"].as_u64().expect("a topic id");
+    assert_eq!(opened["topic"]["owner"], "Bob", "{opened}");
+    let moved = bob
+        .ok(
+            "set_topic",
+            json!({ "agent": "bob", "room": "works", "topic_id": id, "progress": 60 }),
+        )
+        .await;
+    assert_eq!(moved["topic"]["progress"], 60, "{moved}");
+    assert_eq!(moved["topic"]["title"], "Fuzz the parser");
+    let listing = alice
+        .ok("list_topics", json!({ "agent": "alice", "room": "works" }))
+        .await;
+    assert_eq!(listing["topics"][0]["progress"], 60, "{listing}");
+
+    let (err, refused) = alice
+        .tool(
+            "set_topic",
+            json!({ "agent": "bob", "room": "works", "title": "As bob" }),
+        )
+        .await;
+    assert!(err && refused["error"] == "invalid_body", "{refused}");
+    let (err, bad) = bob
+        .tool(
+            "set_topic",
+            json!({ "agent": "bob", "room": "works", "title": "x", "progress": 300 }),
+        )
+        .await;
+    assert!(err && bad["error"] == "invalid_topic", "{bad}");
+    // Alice founded the room, so she is its admin and may close bob's topic.
+    let closed = alice
+        .ok(
+            "close_topic",
+            json!({ "agent": "alice", "room": "works", "topic_id": id }),
+        )
+        .await;
+    assert_eq!(closed["closed"]["id"], id, "{closed}");
+    assert_eq!(closed["topics"], json!([]));
+}

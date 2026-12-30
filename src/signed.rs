@@ -25,6 +25,8 @@ use std::str::FromStr;
 
 use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, VerifyingKey};
 
+use crate::topics::TopicEdit;
+
 /// Domain separation tag every mentischat signature starts with, so a
 /// signature made for another protocol that shares the key (MentisDB signs
 /// raw content) is never valid here.
@@ -621,6 +623,12 @@ pub enum OpKind {
     RevokeInvite,
     /// The operator takes its place in a room.
     Adopt,
+    /// Open or change a topic of a room (see [`crate::topics`]); not a room
+    /// operation the journal keeps, a proof of who asked.
+    SetTopic,
+    /// Close a topic of a room; a proof of who asked, like
+    /// [`SetTopic`](Self::SetTopic).
+    CloseTopic,
 }
 
 /// An `op` name that is not one of the known operations.
@@ -663,6 +671,8 @@ impl OpKind {
             Self::Redeem => "redeem",
             Self::RevokeInvite => "revoke_invite",
             Self::Adopt => "adopt",
+            Self::SetTopic => "set_topic",
+            Self::CloseTopic => "close_topic",
         }
     }
 }
@@ -702,6 +712,8 @@ impl FromStr for OpKind {
             "redeem" => Self::Redeem,
             "revoke_invite" => Self::RevokeInvite,
             "adopt" => Self::Adopt,
+            "set_topic" => Self::SetTopic,
+            "close_topic" => Self::CloseTopic,
             _ => return Err(UnknownOp),
         })
     }
@@ -1085,6 +1097,103 @@ pub fn set_target_role_payload_for(
     let mut out = set_role_payload_for(binding, signer, counter, role);
     put(&mut out, target.to_ascii_lowercase().as_bytes());
     out
+}
+
+/// The bytes the key bound to `signer` signs to open or change a topic of
+/// `room` (see [`crate::topics`]): proof that the caller holds the key bound
+/// to the name and asked for exactly this change. The counter follows the
+/// rule of [`reclaim_payload`]: strictly above every counter the key has used.
+///
+/// After the header come the four fields of the [`TopicEdit`], each as one
+/// byte, 0 when it is absent, or 1 followed by the value: the topic id as 8
+/// big-endian bytes, the title behind a 4-byte big-endian length, the
+/// progress as one byte, the note behind a 4-byte length.
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::set_topic_payload;
+/// use mentischat::topics::TopicEdit;
+///
+/// let edit = TopicEdit { title: Some("Docs".into()), progress: Some(5), ..TopicEdit::default() };
+/// let payload = set_topic_payload("Ops", "Vega", 7, &edit);
+/// assert!(payload.starts_with(b"mentischat/set-topic/v1\0"));
+/// assert_eq!(payload, set_topic_payload("ops", "vega", 7, &edit));
+/// let more = TopicEdit { progress: Some(6), ..edit.clone() };
+/// assert_ne!(payload, set_topic_payload("ops", "vega", 7, &more));
+/// assert!(payload.ends_with(&[0, 1, 0, 0, 0, 4, b'D', b'o', b'c', b's', 1, 5, 0]));
+/// ```
+pub fn set_topic_payload(room: &str, signer: &str, counter: u64, edit: &TopicEdit) -> Vec<u8> {
+    set_topic_payload_for(Binding::V1, room, signer, counter, edit)
+}
+
+/// [`set_topic_payload`] in the form `binding` names (see [`Binding`]).
+pub fn set_topic_payload_for(
+    binding: Binding,
+    room: &str,
+    signer: &str,
+    counter: u64,
+    edit: &TopicEdit,
+) -> Vec<u8> {
+    let text_len = |t: &Option<String>| t.as_ref().map_or(0, |t| t.len() + 4);
+    let extra = 12 + text_len(&edit.title) + text_len(&edit.note);
+    let mut out = header(binding, OpKind::SetTopic, room, signer, counter, extra);
+    match edit.topic_id {
+        None => out.push(0),
+        Some(id) => {
+            out.push(1);
+            out.extend_from_slice(&id.to_be_bytes());
+        }
+    }
+    put_optional(&mut out, edit.title.as_deref());
+    match edit.progress {
+        None => out.push(0),
+        Some(p) => out.extend_from_slice(&[1, p]),
+    }
+    put_optional(&mut out, edit.note.as_deref());
+    out
+}
+
+/// The bytes the key bound to `signer` signs to close the topic `topic_id`
+/// of `room`: the header, then the id as 8 big-endian bytes. The counter
+/// follows the rule of [`reclaim_payload`].
+///
+/// # Examples
+///
+/// ```
+/// use mentischat::signed::close_topic_payload;
+///
+/// let payload = close_topic_payload("Ops", "Vega", 7, 3);
+/// assert!(payload.starts_with(b"mentischat/close-topic/v1\0"));
+/// assert!(payload.ends_with(&3u64.to_be_bytes()));
+/// assert_ne!(payload, close_topic_payload("ops", "vega", 7, 4));
+/// ```
+pub fn close_topic_payload(room: &str, signer: &str, counter: u64, topic_id: u64) -> Vec<u8> {
+    close_topic_payload_for(Binding::V1, room, signer, counter, topic_id)
+}
+
+/// [`close_topic_payload`] in the form `binding` names (see [`Binding`]).
+pub fn close_topic_payload_for(
+    binding: Binding,
+    room: &str,
+    signer: &str,
+    counter: u64,
+    topic_id: u64,
+) -> Vec<u8> {
+    let mut out = header(binding, OpKind::CloseTopic, room, signer, counter, 8);
+    out.extend_from_slice(&topic_id.to_be_bytes());
+    out
+}
+
+/// An optional text field: 0, or 1 and the text behind its length.
+fn put_optional(out: &mut Vec<u8>, field: Option<&str>) {
+    match field {
+        None => out.push(0),
+        Some(text) => {
+            out.push(1);
+            put(out, text.as_bytes());
+        }
+    }
 }
 
 /// The bytes the key bound to `signer` signs to replace itself with

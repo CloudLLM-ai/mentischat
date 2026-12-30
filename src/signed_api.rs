@@ -100,6 +100,51 @@ pub async fn set_role(bus: &Bus, agent: &str, params: &Value) -> Result<Value, M
     Ok(wire)
 }
 
+/// `POST /rooms/{room}/topics` `{ "agent", "topic_id"?, "title"?,
+/// "progress"?, "note"?, "counter"?, "signature"? }`: open a topic (no
+/// `topic_id`) or change one, with the proof a key-bound name needs (a
+/// signature over [`set_topic_payload`](crate::signed::set_topic_payload)).
+///
+/// # Errors
+///
+/// See [`Bus::set_topic`], plus `invalid_name`, `invalid_room`, the
+/// `invalid_topic` of [`crate::tools::topic_edit`], `invalid_signature` for a
+/// signature that does not parse, and `invalid_body` for a bad `counter` or
+/// one of the two without the other.
+pub async fn set_topic(bus: &Bus, room: &str, params: &Value) -> Result<Value, MailboxError> {
+    let room = RoomName::parse(room)?;
+    let agent = AgentName::parse(text(params, "agent")?)?;
+    let edit = crate::tools::topic_edit(params)?;
+    let proof = key_proof(params)?;
+    let mut wire = to_wire(bus.set_topic(&agent, &room, edit, proof).await?);
+    crate::tools::mark_unpersisted(bus, &mut wire, None, Some(&room));
+    Ok(wire)
+}
+
+/// `POST /rooms/{room}/topics/{id}/close` `{ "agent", "counter"?,
+/// "signature"? }`: close a topic, with the proof a key-bound name needs (a
+/// signature over [`close_topic_payload`](crate::signed::close_topic_payload)).
+///
+/// # Errors
+///
+/// See [`Bus::close_topic`], plus `invalid_name`, `invalid_room`,
+/// `invalid_topic` for an id that is not a positive integer,
+/// `invalid_signature` and `invalid_body` as for [`set_topic`].
+pub async fn close_topic(
+    bus: &Bus,
+    room: &str,
+    topic_id: &str,
+    params: &Value,
+) -> Result<Value, MailboxError> {
+    let room = RoomName::parse(room)?;
+    let agent = AgentName::parse(text(params, "agent")?)?;
+    let id = crate::tools::topic_id(&serde_json::json!({ "topic_id": topic_id }))?;
+    let proof = key_proof(params)?;
+    let mut wire = to_wire(bus.close_topic(&agent, &room, id, proof).await?);
+    crate::tools::mark_unpersisted(bus, &mut wire, None, Some(&room));
+    Ok(wire)
+}
+
 /// The key proof in `params`: `counter` and `signature` together, or
 /// neither.
 fn key_proof(params: &Value) -> Result<Option<KeyProof>, MailboxError> {
@@ -194,6 +239,8 @@ fn parse_op(params: &Value) -> Result<SignedOp, MailboxError> {
         | OpKind::Reclaim
         | OpKind::Deregister
         | OpKind::SetRole
+        | OpKind::SetTopic
+        | OpKind::CloseTopic
         | OpKind::RotateKey
         | OpKind::Direct => return Err(MailboxError::InvalidBody),
         OpKind::Redeem => SignedOp::Redeem {

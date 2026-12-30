@@ -55,6 +55,7 @@ mod tests {
             paused: false,
             last_id: 0,
             founded,
+            topics: vec![],
         }
     }
 

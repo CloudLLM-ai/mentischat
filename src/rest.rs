@@ -57,6 +57,8 @@ pub fn router(bus: Ctx) -> Router {
         .route("/rooms/{room}/members", post(join_room))
         .route("/rooms/{room}/members/{agent}", delete(leave_room))
         .route("/rooms/{room}/invitations", post(invite))
+        .route("/rooms/{room}/topics", post(set_topic).get(list_topics))
+        .route("/rooms/{room}/topics/{id}/close", post(close_topic))
         .route("/signed/ops", post(signed_op))
         .route("/signed/rooms/{room}", get(signed_room))
         .route("/signed/rooms/{room}/welcome", get(signed_welcome))
@@ -374,6 +376,46 @@ async fn put_role(
     Ok(Json(
         crate::signed_api::set_role(&bus, &agent, &json_body(body)?).await?,
     ))
+}
+
+/// `POST /rooms/{room}/topics` `{ "agent", "topic_id"?, "title"?, "progress"?,
+/// "note"?, "counter"?, "signature"? }` — open or change a topic of the room.
+async fn set_topic(
+    State(bus): State<Ctx>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Reply {
+    let room = path_room(path)?;
+    Ok(Json(
+        crate::signed_api::set_topic(&bus, &room, &json_body(body)?).await?,
+    ))
+}
+
+/// `POST /rooms/{room}/topics/{id}/close` `{ "agent", "counter"?, "signature"? }`
+/// — close a topic of the room.
+async fn close_topic(
+    State(bus): State<Ctx>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Reply {
+    let Path((room, id)) = path.map_err(|_| MailboxError::InvalidRoom {
+        room: String::new(),
+    })?;
+    Ok(Json(
+        crate::signed_api::close_topic(&bus, &room, &id, &json_body(body)?).await?,
+    ))
+}
+
+/// `GET /rooms/{room}/topics?agent=` — the room's active topics.
+async fn list_topics(
+    State(bus): State<Ctx>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Reply {
+    let room = path_room(path)?;
+    let Query(q) = query.map_err(|_| MailboxError::InvalidBody)?;
+    let params = json!({ "agent": q.get("agent"), "room": room });
+    Ok(Json(crate::tools::list_topics(&bus, &params)?))
 }
 
 /// `GET /agents/{agent}/whois` — key, fingerprint, provider, description.

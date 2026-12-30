@@ -625,6 +625,8 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/rooms/{room}/messages", get(api_room_messages))
         .route("/rooms/{room}/read", post(api_room_read))
         .route("/rooms/{room}/invites", post(api_create_invite))
+        .route("/rooms/{room}/topics", get(api_room_topics))
+        .route("/rooms/{room}/topics/{id}/close", post(api_close_topic))
         .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
         .route("/agents/{agent}/role", post(api_agent_role))
@@ -2092,6 +2094,56 @@ async fn api_room_messages(
             let messages: Vec<Value> = page.messages.iter().map(|m| shown(m, |_| signed)).collect();
             Json(json!({ "room": room.as_str(), "messages": messages, "next": page.next }))
                 .into_response()
+        }
+        Err(e) => error(&e),
+    }
+}
+
+/// `GET /dashboard/api/rooms/{room}/topics`: the room's active topics,
+/// `{room, topics}`, in any room (empty in an end-to-end encrypted one).
+///
+/// # Errors
+///
+/// `invalid_room`, `room_not_found`.
+async fn api_room_topics(
+    State(ctx): State<Ctx>,
+    Checked(Path(room)): Checked<Path<String>>,
+) -> Response {
+    let room = match RoomName::parse(&room) {
+        Ok(room) => room,
+        Err(e) => return error(&e),
+    };
+    match ctx.bus.operator_topics(&room) {
+        Ok(list) => Json(json!(list)).into_response(),
+        Err(e) => error(&e),
+    }
+}
+
+/// `POST /dashboard/api/rooms/{room}/topics/{id}/close`: the operator closes
+/// any topic of the room; `{room, closed, topics}`.
+///
+/// # Errors
+///
+/// `invalid_room`, `invalid_topic` for an id that is not a positive integer,
+/// `room_not_found`, `topic_not_found`.
+async fn api_close_topic(
+    State(ctx): State<Ctx>,
+    Checked(Path((room, id))): Checked<Path<(String, String)>>,
+) -> Response {
+    let room = match RoomName::parse(&room) {
+        Ok(room) => room,
+        Err(e) => return error(&e),
+    };
+    let id = match crate::tools::topic_id(&json!({ "topic_id": id })) {
+        Ok(id) => id,
+        Err(e) => return error(&e),
+    };
+    match ctx.bus.operator_close_topic(&room, id).await {
+        Ok(closed) => {
+            tracing::info!(room = %room, topic = id, "topic closed by the operator");
+            let mut reply = json!(closed);
+            crate::tools::mark_unpersisted(&ctx.bus, &mut reply, None, Some(&room));
+            Json(reply).into_response()
         }
         Err(e) => error(&e),
     }

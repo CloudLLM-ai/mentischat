@@ -1561,6 +1561,92 @@ impl Client {
         self.daemon.call("GET", &path, None).await
     }
 
+    /// Open a topic of `room` (`edit.topic_id` is `None`) or change one,
+    /// through `POST /rooms/{room}/topics`, with a proof signed by this
+    /// identity's key over exactly this edit
+    /// ([`set_topic_payload_for`](crate::signed::set_topic_payload_for)).
+    /// Returns the daemon's reply, `{ room, topic, topics }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`]: `invalid_topic`, `not_a_member`,
+    /// `too_many_topics`, `topic_not_found`, `not_an_admin` (another agent's
+    /// topic).
+    pub async fn set_topic(
+        &mut self,
+        room: &str,
+        edit: &crate::topics::TopicEdit,
+    ) -> Result<Value, ClientError> {
+        let agent = self.agent().to_string();
+        let path = format!("/rooms/{}/topics", query_escape(room));
+        let payload = |binding: Binding, name: &str, counter: u64| {
+            crate::signed::set_topic_payload_for(binding, room, name, counter, edit)
+        };
+        self.call_proven(payload, |counter, signature| {
+            let mut body = json!({
+                "agent": agent,
+                "counter": counter,
+                "signature": signature.to_hex(),
+            });
+            if let Some(id) = edit.topic_id {
+                body["topic_id"] = json!(id);
+            }
+            if let Some(title) = &edit.title {
+                body["title"] = json!(title);
+            }
+            if let Some(progress) = edit.progress {
+                body["progress"] = json!(progress);
+            }
+            if let Some(note) = &edit.note {
+                body["note"] = json!(note);
+            }
+            ("POST", path.clone(), Some(body))
+        })
+        .await
+    }
+
+    /// Close the topic `topic_id` of `room` through
+    /// `POST /rooms/{room}/topics/{id}/close`, with a proof signed by this
+    /// identity's key
+    /// ([`close_topic_payload_for`](crate::signed::close_topic_payload_for)).
+    /// Returns `{ room, closed, topics }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`]: `topic_not_found`, `not_a_member`,
+    /// `not_an_admin` (another agent's topic).
+    pub async fn close_topic(&mut self, room: &str, topic_id: u64) -> Result<Value, ClientError> {
+        let agent = self.agent().to_string();
+        let path = format!("/rooms/{}/topics/{topic_id}/close", query_escape(room));
+        let payload = |binding: Binding, name: &str, counter: u64| {
+            crate::signed::close_topic_payload_for(binding, room, name, counter, topic_id)
+        };
+        self.call_proven(payload, |counter, signature| {
+            let body = json!({
+                "agent": agent,
+                "counter": counter,
+                "signature": signature.to_hex(),
+            });
+            ("POST", path.clone(), Some(body))
+        })
+        .await
+    }
+
+    /// The active topics of `room`, through `GET /rooms/{room}/topics`:
+    /// `{ room, topics }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Daemon`]: `room_not_found`, `not_a_member`.
+    pub async fn topics(&self, room: &str) -> Result<Value, ClientError> {
+        let path = format!(
+            "/rooms/{}/topics?agent={}",
+            query_escape(room),
+            query_escape(self.agent())
+        );
+        self.daemon.call("GET", &path, None).await
+    }
+
     /// Make the member `target` an admin of the room (admins only).
     ///
     /// # Errors

@@ -161,6 +161,32 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             vec!["room", "members"],
         ),
         (
+            E::InvalidTopic {
+                reason: mentischat::topics::TopicFault::Progress,
+            },
+            "invalid_topic",
+            S::BAD_REQUEST,
+            vec!["reason"],
+        ),
+        (
+            E::TooManyTopics {
+                room: s("r"),
+                topics: 8,
+            },
+            "too_many_topics",
+            S::CONFLICT,
+            vec!["room", "topics"],
+        ),
+        (
+            E::TopicNotFound {
+                room: s("r"),
+                topic_id: 3,
+            },
+            "topic_not_found",
+            S::NOT_FOUND,
+            vec!["room", "topicId"],
+        ),
+        (
             E::SignatureRequired { room: s("r") },
             "signature_required",
             S::UNAUTHORIZED,

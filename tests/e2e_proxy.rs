@@ -211,7 +211,8 @@ async fn the_proxy_lists_the_daemons_tools_plus_secure() {
     let list = h.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tool_names.len(), 12);
+    assert_eq!(tool_names.len(), 15);
+    assert!(tool_names.contains(&"set_topic") && tool_names.contains(&"list_topics"));
     assert!(tool_names.contains(&"send_message") && tool_names.contains(&"create_room"));
     let create = tools.iter().find(|t| t["name"] == "create_room").unwrap();
     assert_eq!(
@@ -1392,7 +1393,7 @@ async fn an_invite_token_lets_an_agent_into_a_private_room() {
     }
     let list = alice.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12, "no new tools");
+    assert_eq!(tools.len(), 15, "no new tools");
     let join = tools.iter().find(|t| t["name"] == "join_room").unwrap();
     assert_eq!(
         join["inputSchema"]["properties"]["invite"]["type"],

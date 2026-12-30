@@ -137,6 +137,17 @@ pub(super) struct RoomRec {
     /// Present for a signed room: the signed records it is rebuilt from.
     #[serde(default)]
     pub(super) signed: Option<SignedRec>,
+    /// The room's active topics; absent from snapshots from before topics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    topics: Vec<crate::topics::Topic>,
+    /// The id the room's next topic gets, so a restart never hands out an id
+    /// again; absent (0) from snapshots from before topics.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    next_topic_id: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -444,6 +455,8 @@ fn rec_of(
             .collect(),
         invited: st.invited.iter().cloned().collect(),
         messages: Vec::new(),
+        topics: st.topics.list.clone(),
+        next_topic_id: st.topics.next_id,
     };
     drop(st);
     rec.messages = messages
@@ -987,6 +1000,7 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
             .collect(),
         None => rec.members,
     };
+    let topics = super::topics::RoomTopics::restored(rec.topics, rec.next_topic_id);
     let name: Arc<str> = room_name.as_str().into();
     let RoomLog {
         log,
@@ -996,6 +1010,7 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     let mut st = RoomState {
         appended: log.len() as u64,
         log,
+        topics,
         ..RoomState::default()
     };
     let joined = restore_members(state, &mut st, saved_members, &mut skipped);

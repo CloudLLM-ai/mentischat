@@ -175,6 +175,8 @@ pub(super) struct RoomState {
     pub retired: bool,
     /// What a signed room adds; `None` for every ordinary room.
     pub signed: Option<SignedState>,
+    /// The room's active topics.
+    pub topics: super::topics::RoomTopics,
 }
 
 /// A room.
@@ -203,6 +205,7 @@ impl Default for RoomState {
             oldest: Arc::new(AtomicU64::new(NO_MESSAGE)),
             retired: false,
             signed: None,
+            topics: super::topics::RoomTopics::default(),
         }
     }
 }

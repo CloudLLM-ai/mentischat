@@ -8,6 +8,7 @@
 //! mentischat client key rotate --agent NAME                     replace the key
 //! mentischat client whois NAME --agent NAME                     who holds a name
 //! mentischat client room COMMAND ROOM [NAME] --agent NAME       a room command
+//! mentischat client topic list|set|close ROOM [ID] --agent NAME  a room's topics
 //! ```
 //!
 //! Every command but `run` also takes `--harness NAME` beside `--agent`, for
@@ -55,6 +56,10 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                     [--addr HOST:PORT | --server URL]
        mentischat client room COMMAND ROOM [NAME] [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
+       mentischat client topic list ROOM [--harness NAME] --agent NAME
+       mentischat client topic set ROOM [ID] [--title TEXT] [--progress 0-100]
+                                    [--note TEXT] [--harness NAME] --agent NAME
+       mentischat client topic close ROOM ID [--harness NAME] --agent NAME
 
 run   serve MCP over stdio for one agent, signing and encrypting for secure
       rooms; configure your harness with this as an MCP stdio server.
@@ -112,6 +117,10 @@ listen
       (idle), 4 the daemon stayed unreachable, 5 stopped by a signal, 1 any
       other error. Whatever calls it again after an exit 3 is the harness: a
       process that has exited cannot wake a model
+topic list the room's active topics, open one (set without ID, --title
+      required) or update yours (set ID: only the flags given change; an
+      empty --note clears it), or close one; signed with the agent's key.
+      The dashboard and the room's big screen in the World show them
 whois show who holds NAME: key, fingerprint, provider, description. Compare
       the fingerprint with its owner out of band to know you have the right key
 room  run a room command as the agent: members ROOM, invite|kick|ban|unban|
@@ -207,6 +216,20 @@ pub enum Command {
         endpoint: Endpoint,
         /// The role to take: `lead` or `member`.
         role: crate::bus::AgentRole,
+    },
+    /// List, open, update or close a room's topics.
+    Topic {
+        /// The agent acting.
+        agent: String,
+        /// The harness whose folder holds the key, or none for the client
+        /// directory's own.
+        harness: Option<String>,
+        /// Where the daemon is.
+        endpoint: Endpoint,
+        /// The room.
+        room: String,
+        /// What to do.
+        action: TopicAction,
     },
     /// Run a room command.
     Room {
@@ -305,6 +328,17 @@ pub enum RunAs {
     Harness(String),
 }
 
+/// What `mentischat client topic` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicAction {
+    /// Print the room's active topics.
+    List,
+    /// Open a topic (no `topic_id`) or change one.
+    Set(crate::topics::TopicEdit),
+    /// Close the topic with this id.
+    Close(u64),
+}
+
 /// Why a command line is not a [`Command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageError(pub String);
@@ -365,6 +399,7 @@ pub fn parse_with(
     };
     let mut agent = None;
     let mut target = None;
+    let mut topic = crate::topics::TopicEdit::default();
     let mut harness = None;
     let mut addr = None;
     let mut flag_server = false;
@@ -390,6 +425,23 @@ pub fn parse_with(
         match flag.as_str() {
             "--target" if words.first().is_some_and(|w| w.as_str() == "role") => {
                 target = Some(value.clone())
+            }
+            "--title" | "--progress" | "--note"
+                if words.first().is_some_and(|w| w.as_str() == "topic") =>
+            {
+                match flag.as_str() {
+                    "--title" => topic.title = Some(value.clone()),
+                    "--note" => topic.note = Some(value.clone()),
+                    _ => {
+                        topic.progress = Some(
+                            value
+                                .parse()
+                                .ok()
+                                .filter(|p| *p <= crate::topics::MAX_PROGRESS)
+                                .ok_or_else(|| err("--progress is not a number from 0 to 100"))?,
+                        )
+                    }
+                }
             }
             "--agent" => agent = Some(value.clone()),
             "--harness" => harness = Some(value.clone()),
@@ -589,6 +641,37 @@ pub fn parse_with(
                 Err(_) => return Err(err("invalid_role: role is lead or member")),
             },
         }),
+        (["topic", verb, room, rest @ ..], Some(agent)) if rest.len() <= 1 => {
+            crate::names::RoomName::parse(room)
+                .map_err(|_| err("ROOM is not a valid room name"))?;
+            let id = rest
+                .first()
+                .map(|id| {
+                    id.parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or_else(|| err("ID is not a topic id"))
+                })
+                .transpose()?;
+            let action = match (*verb, id) {
+                ("list", None) => TopicAction::List,
+                ("close", Some(id)) => TopicAction::Close(id),
+                ("set", topic_id) => {
+                    let edit = crate::topics::TopicEdit { topic_id, ..topic };
+                    edit.check()
+                        .map_err(|e| UsageError(format!("invalid_topic: {e}")))?;
+                    TopicAction::Set(edit)
+                }
+                _ => return Err(err("topic is list ROOM, set ROOM [ID] or close ROOM ID")),
+            };
+            Ok(Command::Topic {
+                agent,
+                harness,
+                endpoint,
+                room: (*room).to_string(),
+                action,
+            })
+        }
         (["room", verb, room, rest @ ..], Some(agent)) if rest.len() <= 1 => {
             crate::names::RoomName::parse(room)
                 .map_err(|_| err("ROOM is not a valid room name"))?;
@@ -914,6 +997,24 @@ async fn execute(command: Command) -> Result<(), ClientError> {
                 "{}",
                 pretty(&client.set_role_for(role, target.as_deref()).await?)
             );
+            Ok(())
+        }
+        Command::Topic {
+            agent,
+            harness,
+            endpoint,
+            room,
+            action,
+        } => {
+            let identity = Keys::new(&root, &agent, harness).existing()?;
+            let daemon = connect(&endpoint, &identity)?;
+            let mut client = Client::open(identity, daemon)?;
+            let reply = match action {
+                TopicAction::List => client.topics(&room).await?,
+                TopicAction::Set(edit) => client.set_topic(&room, &edit).await?,
+                TopicAction::Close(id) => client.close_topic(&room, id).await?,
+            };
+            println!("{}", pretty(&reply));
             Ok(())
         }
         Command::Room {

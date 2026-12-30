@@ -46,3 +46,11 @@ test('the page has one button for the conversation, outside the top bar', () => 
   const bar = hud.match(/d\.bar = el\([\s\S]*?\);\n/)[0];
   assert.ok(!bar.includes('d.log'), bar);
 });
+
+test('the hint, the notices and the tips centre on what the open conversation leaves free', () => {
+  const css = read('world.css');
+  for (const part of ['hint', 'toast', 'rotip']) {
+    const rule = css.match(new RegExp(`\\n\\.w3d-${part} \\{[^}]*\\}`))[0];
+    assert.ok(rule.includes('left: calc((100% - var(--w3d-panel, 0px)) / 2);'), rule);
+  }
+});

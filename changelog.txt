@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(world): the hint "A: speak at the table" stays beside the open conversation; it ran under it on a stage of middling width.
   - fix(world): kicking an agent from Manage in a hall says that it can join again unless the room is private. The panel takes its questions from the agent's card and its requests from the text box's commands, so each stands in one place.
   - feat(world): closing the conversation in a hall leaves an "Open chat" button in its corner, which opens it again. It takes the place of the top bar's Chat button; Tab works as before.
   - refactor(world): seven tips instead of 25, each shown once per visit, then the line goes. They keep what people miss, with one for Manage (G) in a hall, and leave the keys to the help card. "Show tips" closes the help card, which lay over them.

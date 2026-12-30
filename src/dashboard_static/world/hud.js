@@ -55,8 +55,7 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
-  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
-  d.log = button('Chat', 'Open or close the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true });
+  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
   d.sound = button('♪ Off', 'Chiptune blips on new messages', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
     ...LOOK_CHOICES.map(([value, label]) => el('option', { value, text: label })));
@@ -79,7 +78,7 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', d.closeMenu);
   d.helpBtn.addEventListener('click', d.closeMenu);
   d.bar = el('div', { class: 'w3d-bar' }, d.back, d.place, d.mode, d.counts,
-    el('span', { class: 'w3d-grow' }), d.picks, d.controls, d.log, d.speak, d.menuBtn, d.menu);
+    el('span', { class: 'w3d-grow' }), d.picks, d.controls, d.speak, d.menuBtn, d.menu);
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
@@ -94,11 +93,13 @@ export function buildHud(root, handlers) {
   d.hint = el('div', { class: 'w3d-hint', hidden: true });
 
   // The conversation, beside a hall: the whole log, the replay and the Operator's text box.
+  // Closed, a button in the corner it leaves opens it again.
+  d.log = button('Open chat', 'Open the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true, 'aria-expanded': 'false', 'aria-controls': 'w3d-dialog' });
   d.chatTitle = el('h2', { class: 'w3d-chat-title' });
   d.chatState = el('div', { class: 'w3d-chat-state' });
   d.dLog = el('ol', { class: 'w3d-chat-log', 'aria-label': 'Messages', 'aria-live': 'polite' });
   d.chatFoot = el('div', { class: 'w3d-chat-foot' });
-  d.dialog = el('section', { class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
+  d.dialog = el('section', { id: 'w3d-dialog', class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
     el('div', { class: 'w3d-chat-head' }, d.chatTitle, button('✕', 'Close the conversation (Esc)', () => handlers.dialog())),
     d.chatState, d.dLog, d.scrub, d.chatFoot,
     el('div', { class: 'w3d-d-keys', text: '↑ ↓ scroll · Home End · Enter speak · Esc close' }));
@@ -132,7 +133,7 @@ export function buildHud(root, handlers) {
       ...[
         ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
         ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'],
-        ['Chat', 'open or close the conversation; type and press Send'], ['◀ Island', 'leave the room'],
+        ['Open chat', 'the conversation; type and press Send'], ['◀ Island', 'leave the room'],
         ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
@@ -174,7 +175,7 @@ export function buildHud(root, handlers) {
     b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation(); });
   }
 
-  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray, d.rotip);
+  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.log, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray, d.rotip);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);
   root.append(d.root);
   return d;

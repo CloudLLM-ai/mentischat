@@ -821,7 +821,8 @@ class WorldView {
     this.feed?.focusRoom(room.name);
     this.dom.place.textContent = room.name;
     this.dom.back.hidden = false;
-    this.dom.controls.hidden = this.dom.log.hidden = false;
+    this.dom.controls.hidden = false;
+    this.dom.log.hidden = !this.dom.dialog.hidden;
     this.dom.scrub.hidden = false;
     for (const n of this.labelNodes) n.hidden = true;
     this.announce(`Entered the room ${room.name}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
@@ -910,7 +911,7 @@ class WorldView {
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
     this.roomPanel?.close();
-    this.dom.controls.hidden = this.dom.log.hidden = true;
+    this.dom.controls.hidden = true;
     this.dom.scrub.hidden = true;
     this.dom.hint.hidden = true;
     this.noteTipMode();
@@ -1084,13 +1085,13 @@ class WorldView {
   /** Keep the bar on one row: where it has not the width for everything, the look, sound and
    * help go behind the menu button, and where even that is not enough the room lists too. */
   fitBar() {
-    const { root, bar, picks, menu, log, place, mode, counts, back } = this.dom;
+    const { root, bar, picks, menu, controls, place, mode, counts, back } = this.dom;
     // Measure again only when the width or what the bar says has changed.
-    const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, log.hidden].join('|');
+    const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, controls.hidden].join('|');
     if (shows === this.barShows) return;
     this.barShows = shows;
     root.classList.remove('w3d-tight', 'w3d-small');
-    bar.insertBefore(picks, log);
+    bar.insertBefore(picks, controls);
     // A room's name cut short counts too: it matters more than what can go behind the button.
     const overflows = () => bar.scrollWidth > bar.clientWidth || place.scrollWidth > place.clientWidth;
     if (!overflows()) return;
@@ -1681,6 +1682,7 @@ class WorldView {
     this.lastLogLength = log.length;
     const opened = this.dom.dialog.hidden;
     this.dom.dialog.hidden = false;
+    this.dom.log.hidden = true;
     this.drawDialog();
     if (focus) this.dom.dialog.focus({ preventScroll: true });
     if (opened) this.frameHall();
@@ -1689,6 +1691,7 @@ class WorldView {
   closeDialog() {
     const opened = !this.dom.dialog.hidden;
     this.dom.dialog.hidden = true;
+    this.dom.log.hidden = this.mode !== 'hall';
     this.dom.root.focus({ preventScroll: true });
     if (opened && this.mode === 'hall') this.frameHall();
     this.markFree();

@@ -109,6 +109,8 @@
   background: var(--w-window); box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px; outline: none;
 }
 .w3d-dialog { left: auto; top: 10px; right: 10px; bottom: 10px; width: 340px; }
+/* At the corner where the conversation has its ✕, so that closing and opening share a place. */
+.w3d-log { position: absolute; right: 10px; top: 10px; z-index: 4; }
 .w3d-dialog:focus-visible { outline: 2px solid var(--w-brand); }
 .w3d-dialog[hidden], .w3d-say[hidden] { display: none; }
 .w3d-chat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -214,7 +216,7 @@ html[data-motion="off"] .w3d-toast { transition: none; }
 .w3d-small .w3d-bar { gap: 6px; padding: 6px; }
 .w3d-small .w3d-menu .w3d-picks { display: contents; }
 /* In a hall the conversation has its own text box. */
-.w3d-small .w3d-log:not([hidden]) + .w3d-speak { display: none; }
+.w3d-small .w3d-controls:not([hidden]) + .w3d-speak { display: none; }
 
 @media (max-width: 640px), (max-height: 520px) {
   .w3d { min-height: 240px; }
@@ -235,6 +237,8 @@ html[data-motion="off"] .w3d-toast { transition: none; }
 
 @media (max-width: 640px) {
   .w3d-map { width: 96px; height: 96px; }
+  /* Below the buttons in the two corners. */
+  .w3d-hint { top: 50px; }
   .w3d-dialog, .w3d-say { left: 6px; right: 6px; bottom: 6px; padding: 10px; gap: 8px; }
   .w3d-dialog { top: auto; left: 6px; width: auto; height: 60%; }
   .w3d-bubble { max-width: 200px; font-size: 12px; }
@@ -302,7 +306,7 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 .w3d-room strong, .w3d-room [role=status] { color: var(--w-brand); }
 .w3d-room input::placeholder { color: var(--w-text-2); }
 .w3d-room button:disabled { opacity: .6; }
-.w3d-small .w3d-bar:has(.w3d-log:not([hidden])) { flex-wrap: wrap; }
+.w3d-small .w3d-bar:has(.w3d-controls:not([hidden])) { flex-wrap: wrap; }
 .w3d-room[open] { animation: none; }
 /* One tip at a time, along the bottom of the free part of the stage (view.js, tips.js). */
 .w3d-help-actions { display: flex; flex-wrap: wrap; gap: 8px; }

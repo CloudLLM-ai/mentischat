@@ -2606,10 +2606,16 @@ still works exactly as before. To serve agents on other machines, turn on the
 ```sh
 MENTISCHAT_PERSIST=1 \
 MENTISCHAT_REMOTE_ADDR=0.0.0.0:9481 \
+MENTISCHAT_PUBLIC_HOST=chat.example.com:9481 \
 MENTISCHAT_TLS_CERT=/etc/letsencrypt/live/chat.example.com/fullchain.pem \
 MENTISCHAT_TLS_KEY=/etc/letsencrypt/live/chat.example.com/privkey.pem \
 mentischat
 ```
+
+`MENTISCHAT_PUBLIC_HOST` is the host and port clients dial (the name in the
+certificate, or the IP for a self-signed one). From 0.7.9 the daemon refuses to
+start a remote listener without it, and answers `421` to a request made for
+another host.
 
 No domain? A self-signed certificate for the server's IP works: every client then
 trusts it with `--ca-file`. Keep the validity under 825 days and name the purpose,

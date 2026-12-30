@@ -1,4 +1,5 @@
 UNRELEASED
+  - Repeated full-sync room and direct mail reads wait for the earlier save and warn if it still fails.
   - Role changes now warn when they take effect in memory but cannot be saved to disk.
   - Shutdown waits for accepted role changes and refuses later ones.
   - After a daemon upgrade, clients renegotiate signing on the next call after a refusal without replaying the write.

@@ -248,3 +248,102 @@ async fn role_writers_drain_before_close() {
         }
     }
 }
+
+type JournalHook = Box<dyn Fn(&str)>;
+thread_local! {
+    static JOURNAL_HOOK: RefCell<Option<JournalHook>> = const { RefCell::new(None) };
+}
+
+pub(super) fn journal_checkpoint(stage: &str) {
+    JOURNAL_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(stage);
+        }
+    });
+}
+
+/// Hold the first mark on either side of the queue. A duplicate must wait or
+/// warn, even when the pending queue is empty and the live cursor has moved.
+#[tokio::test]
+async fn duplicate_full_sync_reads_never_confirm_an_inflight_mark() {
+    use super::{JournalConfig, JournalSync, StoreFault, STORE_FILE};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for direct in [false, true] {
+        for stage in ["before enqueue", "after dequeue"] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = Arc::new(
+                Bus::new(dir.path())
+                    .unwrap()
+                    .with_store(&dir.path().join(STORE_FILE))
+                    .unwrap()
+                    .with_journal(JournalConfig {
+                        sync: JournalSync::Full,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+            );
+            let room = RoomName::parse("lobby").unwrap();
+            let (sender, reader) = (who("Vega"), who("Boss"));
+            bus.register(&sender).await.unwrap();
+            bus.register(&reader).await.unwrap();
+            if direct {
+                bus.send(&sender, &reader, "one".into()).await.unwrap();
+            } else {
+                bus.create_room(&sender, &room, false, None).await.unwrap();
+                bus.join_room(&reader, &room).await.unwrap();
+                bus.send_room(&sender, &room, "one".into()).await.unwrap();
+            }
+            let mark = move |bus: Arc<Bus>| {
+                let (room, reader) = (room.clone(), reader.clone());
+                async move {
+                    if direct {
+                        bus.read_direct_mail(&reader).await.unwrap()
+                    } else {
+                        bus.mark_room_read(&reader, &room, u64::MAX).unwrap()
+                    }
+                }
+            };
+            bus.inject_store_fault(Some(StoreFault::Write));
+            let (start, go) = mpsc::channel();
+            let (report, observed) = mpsc::channel();
+            let duplicate = {
+                let (bus, mark) = (bus.clone(), mark.clone());
+                std::thread::spawn(move || {
+                    go.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let waiting = report.clone();
+                    JOURNAL_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |at| {
+                            if at == "waiting" {
+                                waiting.send(false).unwrap();
+                            }
+                        }))
+                    });
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(mark(bus));
+                    let _ = report.send(result.is_durable());
+                    result
+                })
+            };
+            JOURNAL_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |at| {
+                    if at == stage {
+                        start.send(()).unwrap();
+                        assert!(
+                            !observed.recv_timeout(Duration::from_secs(10)).unwrap(),
+                            "confirmed {stage}, direct={direct}"
+                        );
+                    }
+                }))
+            });
+            assert!(!mark(bus.clone()).await.is_durable());
+            JOURNAL_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(!duplicate.join().unwrap().is_durable());
+            bus.inject_store_fault(None);
+            assert!(mark(bus).await.is_durable());
+        }
+    }
+}

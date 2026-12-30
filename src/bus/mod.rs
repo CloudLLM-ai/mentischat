@@ -2680,6 +2680,7 @@ impl Bus {
         // leases it covers (agent before room, as everywhere), so no stream
         // end or lapse can hand one back in between. The journal is written
         // after it is released.
+        let _commit = self.mark_commit_gate(&agent);
         let mut held = agent.inner.lock();
         let Some(mark) = found.mark_read(&agent, up_to) else {
             drop(held);
@@ -2693,6 +2694,8 @@ impl Bus {
         held.settle_marked(&found, mark.member_gen, mark.through);
         drop(held);
         let committed = if mark.moved {
+            #[cfg(test)]
+            read_gate::journal_checkpoint("before enqueue");
             self.journal_position(room)
         } else {
             self.journal_retry_pending()
@@ -2722,6 +2725,7 @@ impl Bus {
             #[cfg(test)]
             read_gate::checkpoint();
             let found = state.agent(agent.as_str(), Key::fold(agent.as_str()).as_str())?;
+            let _commit = self.mark_commit_gate(&found);
             let now = self.now_ms();
             match state.pull_direct(&found, now, Page::limited(None)) {
                 Pulled::Gone => return Err(state.unregistered(agent.as_str())),
@@ -2733,6 +2737,8 @@ impl Bus {
                     return Ok(ReadMark::new(uncommitted || pending));
                 }
                 Pulled::Batch(batch) => {
+                    #[cfg(test)]
+                    read_gate::journal_checkpoint("before enqueue");
                     uncommitted |= self.record_read(&found, &batch.messages, now);
                     if batch.remaining == 0 {
                         return Ok(ReadMark::new(uncommitted));

@@ -409,12 +409,6 @@ impl Journal {
         self.config.sync == JournalSync::Full || pending.len() >= self.config.batch_max_ops
     }
 
-    /// Whether anything is waiting to be committed: queued ops, or a resync
-    /// owed after ops were dropped.
-    pub(super) fn has_unflushed(&self) -> bool {
-        self.owes_resync() || !self.pending.lock().is_empty()
-    }
-
     /// Take up to one batch off the front of the queue.
     pub(super) fn take_batch(&self) -> Vec<Op> {
         let mut pending = self.pending.lock();
@@ -677,6 +671,8 @@ impl Bus {
                 .filter_map(|key| snapshot::room_rec(self.state.rooms.get(key)?.as_ref()))
                 .collect();
             let next_id = self.state.next_id.0.load(Relaxed);
+            #[cfg(test)]
+            super::read_gate::journal_checkpoint("after dequeue");
             if let Err(e) = store.commit_journal(&batch, &rooms, self.now_ms(), next_id) {
                 journal.requeue(batch);
                 return Err(self.journal_failed(journal, &e));
@@ -814,6 +810,22 @@ impl Bus {
         self.journal_push(vec![Op::Room(room.folded(), None)])
     }
 
+    /// A duplicate must not see a moved cursor before its write is queued.
+    /// Only full sync promises a commit before returning to the reader.
+    pub(super) fn mark_commit_gate<'a>(
+        &self,
+        agent: &'a super::state::Agent,
+    ) -> Option<parking_lot::MutexGuard<'a, ()>> {
+        if self.journal.as_ref()?.config.sync != JournalSync::Full {
+            return None;
+        }
+        #[cfg(test)]
+        if agent.mark_gate.is_locked() {
+            super::read_gate::journal_checkpoint("waiting");
+        }
+        Some(agent.mark_gate.lock())
+    }
+
     /// Retry a commit an earlier read mark left queued, for a mark that
     /// changed nothing and so queues nothing of its own: without this a
     /// caller told "not saved" could ask again, be told "done", and lose the
@@ -825,9 +837,9 @@ impl Bus {
     /// The failed commit's class, as [`journal_position`](Self::journal_position).
     pub(super) fn journal_retry_pending(&self) -> Result<(), StoreFault> {
         match &self.journal {
-            Some(journal)
-                if journal.config.sync == JournalSync::Full && journal.has_unflushed() =>
-            {
+            // A concurrent flush can hold the last batch outside the queue.
+            // Pass through its gate even if the queue currently looks empty.
+            Some(journal) if journal.config.sync == JournalSync::Full => {
                 self.flush_journal_gated(true).map(|_| ())
             }
             _ => Ok(()),

@@ -35,7 +35,8 @@
 //! and never holds a lock across an `.await`:
 //!
 //! 0. For keyed sends only, the sender’s async receipts lock (before the send gate).
-//! 1. `holds`
+//! 1. For full-sync read marks only, the reader's commit gate (after
+//!    releasing the roster shard), or `holds` for membership changes.
 //! 2. a roster shard
 //! 3. an agent
 //! 4. a room-map shard, or a conversation-map shard
@@ -353,6 +354,9 @@ pub(super) struct Agent {
     /// Woken when a new stream takes over from the current one.
     pub takeover: tokio::sync::Notify,
     pub receipts: tokio::sync::Mutex<super::retry::Cache>,
+    /// Serializes full-sync marks for this reader from before mutation
+    /// through journal commit. Never acquired with an entity lock held.
+    pub mark_gate: Mutex<()>,
     pub inner: Mutex<AgentState>,
 }
 
@@ -375,6 +379,7 @@ impl Agent {
             indexed: AtomicBool::new(false),
             takeover: tokio::sync::Notify::new(),
             receipts: Default::default(),
+            mark_gate: Mutex::new(()),
             inner: Mutex::new(AgentState {
                 provider: meta.provider,
                 description: meta.description,

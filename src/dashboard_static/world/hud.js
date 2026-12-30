@@ -1,6 +1,6 @@
 // The World's page parts around the 3D canvas: the top bar, the minimap, the name labels,
-// the speech bubbles, the RPG dialogue window and text box, the help card, and the optional
-// chiptune blips. Everything that comes from the chat (names, texts) reaches the page through
+// the speech bubbles, the RPG dialogue window and text box, the help card, a rotating tip, and the
+// optional chiptune blips. Everything that comes from the chat (names, texts) reaches the page through
 // textContent only.
 import { LOOK_CHOICES } from './looks.js';
 import { avatarFor, avatarCell, avatarTile } from './avatar.js';
@@ -134,7 +134,9 @@ export function buildHud(root, handlers) {
         ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
-    button('Close', 'Close the help card', () => handlers.help(false)));
+    el('div', { class: 'w3d-help-actions' },
+      d.helpTips = button('Show tips', 'Show the tips along the bottom', () => handlers.tips(true)),
+      d.helpClose = button('Close', 'Close the help card', () => handlers.help(false))));
 
   // The agent action card: who it is, then what the Operator may do (view.js fills the body).
   d.cardPortrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
@@ -163,7 +165,15 @@ export function buildHud(root, handlers) {
     d.trayEmpty, d.trayList, d.trayRead);
   d.envelopes = el('div', { class: 'w3d-envelopes', 'aria-hidden': 'true' });
 
-  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray);
+  // One feature at a time, along the bottom (tips.js). × hides them; the help card shows them again.
+  d.rotipText = el('p', { class: 'w3d-rotip-text' });
+  d.rotipHide = button('×', 'Hide tips', () => handlers.tips(false), { class: 'w3d-btn w3d-rotip-hide' });
+  d.rotip = el('div', { class: 'w3d-rotip', hidden: true }, d.rotipText, d.rotipHide);
+  for (const b of [d.helpTips, d.rotipHide]) {
+    b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation(); });
+  }
+
+  d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray, d.rotip);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);
   root.append(d.root);
   return d;

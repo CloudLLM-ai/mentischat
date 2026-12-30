@@ -659,12 +659,12 @@ async fn set_role_through_the_proxy_is_signed_and_only_for_its_own_name() {
     assert_eq!(role_of("alice"), Some(json!("lead")));
     assert_eq!(role_of("bob"), Some(Value::Null));
 
-    // Bob's proxy has no key for alice: the daemon refuses its unsigned call.
+    // Bob's proxy signs only for bob: it refuses a call naming alice.
     let (err, refused) = bob
         .tool("set_role", json!({ "agent": "alice", "role": "member" }))
         .await;
     assert!(err, "{refused}");
-    assert_eq!(refused["error"], "proof_required", "{refused}");
+    assert_eq!(refused["error"], "invalid_body", "{refused}");
     let (err, bad) = alice
         .tool("set_role", json!({ "agent": "alice", "role": "boss" }))
         .await;
@@ -684,4 +684,33 @@ async fn set_role_through_the_proxy_is_signed_and_only_for_its_own_name() {
     let result = alice.ok("set_role", assign).await;
     assert_eq!(result["agent"], "Bob");
     assert_eq!(result["role"], "lead");
+}
+
+/// A bound proxy refuses `set_role` and `deregister` naming another agent,
+/// even when that other agent has no key on a local daemon.
+#[tokio::test]
+async fn proxy_refuses_set_role_and_deregister_for_another_agent() {
+    let w = world().await;
+    let mut bob = w.harness("bob");
+    bob.ok("register", json!({ "agent": "bob" })).await;
+    w.bus.register(&common::name("carol")).await.unwrap();
+
+    let (err, refused) = bob
+        .tool("set_role", json!({ "agent": "carol", "role": "lead" }))
+        .await;
+    assert!(err, "expected refusal, got {refused}");
+    assert_eq!(refused["error"], "invalid_body", "{refused}");
+
+    let (err, refused) = bob.tool("deregister", json!({ "agent": "carol" })).await;
+    assert!(err, "expected refusal, got {refused}");
+    assert_eq!(refused["error"], "invalid_body", "{refused}");
+
+    let roster = bob.ok("list_agents", json!({})).await;
+    let carol = roster["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"].as_str().unwrap().eq_ignore_ascii_case("carol"))
+        .expect("carol must remain registered");
+    assert_eq!(carol["role"], Value::Null, "{carol}");
 }

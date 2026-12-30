@@ -1127,7 +1127,9 @@ async fn send_direct_ws(bound: &mut Bound, args: &Value) -> Result<Value, Client
 fn foreign_identity(client: &Client, tool: &str, args: &Value) -> Option<Value> {
     let field = match tool {
         "send_message" => "from",
-        "create_room" | "join_room" | "invite" | "leave_room" => "agent",
+        "create_room" | "join_room" | "invite" | "leave_room" | "set_role" | "deregister" => {
+            "agent"
+        }
         _ => return None,
     };
     let named = arg(args, field)?;

@@ -16,7 +16,7 @@
 //! client signs nothing for that server. See [`crate::home`] for what an
 //! operator or a client does after a lost `home.key`.
 
-use std::io::Write;
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -26,9 +26,10 @@ use crate::signed::{Binding, HomeId};
 /// The name of the pin file in the client folder.
 pub const KNOWN_HOMES_FILE: &str = "known_homes";
 
-/// The pin key of `server`: scheme and host in lowercase, the port only when
-/// it is not the scheme's default, no path, query or trailing slash. A string
-/// that is not a URL is only lowercased and stripped of trailing slashes.
+/// The pin key of `server`: scheme and host in lowercase (without a trailing
+/// DNS dot), the port only when it is not the scheme's default, no path,
+/// query or trailing slash. A string that is not a URL is only lowercased
+/// and stripped of trailing slashes.
 ///
 /// # Examples
 ///
@@ -36,6 +37,7 @@ pub const KNOWN_HOMES_FILE: &str = "known_homes";
 /// use mentischat::client::normalize_server;
 ///
 /// assert_eq!(normalize_server("HTTPS://Chat.Example.com:443/"), "https://chat.example.com");
+/// assert_eq!(normalize_server("https://chat.example.com."), "https://chat.example.com");
 /// assert_eq!(normalize_server("https://chat.example.com"), "https://chat.example.com");
 /// assert_eq!(normalize_server("https://chat.example.com:9481/"), "https://chat.example.com:9481");
 /// assert_eq!(normalize_server("http://127.0.0.1:80"), "http://127.0.0.1");
@@ -43,7 +45,11 @@ pub const KNOWN_HOMES_FILE: &str = "known_homes";
 pub fn normalize_server(server: &str) -> String {
     match reqwest::Url::parse(server.trim()) {
         Ok(url) if url.host_str().is_some() => {
-            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            let host = url
+                .host_str()
+                .unwrap_or_default()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
             let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
             format!("{}://{host}{port}", url.scheme().to_ascii_lowercase())
         }
@@ -105,11 +111,15 @@ impl HomePins {
 
     /// The whole pin file, empty when it does not exist.
     fn read(&self) -> Result<String, ClientError> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => Ok(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(self.storage(e)),
-        }
+        let Some(mut file) =
+            crate::private::open_secret(&self.path).map_err(|e| self.storage(e))?
+        else {
+            return Ok(String::new());
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| self.storage(e))?;
+        Ok(text)
     }
 
     fn storage(&self, e: impl std::fmt::Display) -> ClientError {
@@ -180,7 +190,7 @@ impl HomePins {
     /// another client got there first; then decide against what is pinned.
     fn pin_first_contact(&self, server: &str, home: HomeId) -> Result<Binding, ClientError> {
         if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| self.storage(e))?;
+            crate::private::ensure_private_dir(dir).map_err(|e| self.storage(e))?;
         }
         let lock = self.lock()?;
         let text = self.read()?;
@@ -206,27 +216,18 @@ impl HomePins {
         Ok(file)
     }
 
-    /// Replace the pin file with `text` plus the new line: a temporary file
-    /// in the same folder is written and synced, renamed over the old one,
-    /// and the folder synced, so a crash leaves the old file or the new one.
+    /// Replace the pin file with `text` plus the new line: a unique `0600`
+    /// temporary file in the same folder is written and synced, renamed over
+    /// the old one, and the folder synced, so a crash leaves the old file or
+    /// the new one.
     fn publish(&self, text: &str, server: &str, home: HomeId) -> Result<(), ClientError> {
         let mut next = text.to_string();
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
         }
         next.push_str(&format!("{server} {home}\n"));
-        let tmp = self.path.with_extension("tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
+        crate::private::write_private_file(&self.path, next.as_bytes())
             .map_err(|e| self.storage(e))?;
-        file.write_all(next.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| self.storage(e))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| self.storage(e))?;
         if let Some(dir) = self.path.parent() {
             std::fs::File::open(dir)
                 .and_then(|d| d.sync_all())
@@ -264,7 +265,8 @@ mod tests {
     fn test_pinned_reports_a_damaged_record_and_ignores_unrelated_junk() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pins = HomePins::new(dir.path());
-        std::fs::write(pins.path(), "http://a:1 nothex\njunk\n").expect("write");
+        crate::private::write_private_file(pins.path(), b"http://a:1 nothex\njunk\n")
+            .expect("write");
         assert!(matches!(
             pins.pinned("http://a:1"),
             Err(ClientError::Storage(_))
@@ -282,7 +284,7 @@ mod tests {
     fn test_a_torn_last_line_does_not_join_the_next_pin() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pins = HomePins::new(dir.path());
-        std::fs::write(pins.path(), "http://x:1 ab").expect("write");
+        crate::private::write_private_file(pins.path(), b"http://x:1 ab").expect("write");
         let a = HomeId::from_bytes([1; 32]);
         pins.check("http://b:1", Some(a)).expect("pin");
         assert_eq!(pins.pinned("http://b:1").expect("read"), Some(a));
@@ -311,5 +313,58 @@ mod tests {
         assert_eq!(wins.len(), 1, "{wins:?}");
         let text = std::fs::read_to_string(HomePins::new(dir.path()).path()).expect("read");
         assert_eq!(text.lines().count(), 1, "{text}");
+    }
+
+    /// Trailing DNS dots normalize to the same pin key as the bare host.
+    #[test]
+    fn test_normalize_server_strips_trailing_dot() {
+        assert_eq!(
+            normalize_server("https://Chat.Example.com."),
+            "https://chat.example.com"
+        );
+        assert_eq!(
+            normalize_server("https://chat.example.com.:9481/"),
+            "https://chat.example.com:9481"
+        );
+    }
+
+    /// Pinning enforces a `0700` folder, never follows a planted `.tmp`
+    /// symlink, and refuses a loose or symlinked `known_homes` file.
+    #[test]
+    fn test_known_homes_uses_private_file_checks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("client");
+        let pins = HomePins::new(&sub);
+        let a = HomeId::from_bytes([1; 32]);
+
+        // Plant a symlink at the old predictable `.tmp` name; pinning must not follow it.
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").expect("victim");
+        std::os::unix::fs::symlink(&victim, pins.path().with_extension("tmp")).expect("symlink");
+
+        pins.check("https://chat.example.com", Some(a))
+            .expect("pin");
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "untouched");
+        assert_eq!(
+            std::fs::metadata(&sub).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Loose permissions on `known_homes` are refused.
+        std::fs::set_permissions(pins.path(), std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+        assert!(matches!(
+            pins.pinned("https://chat.example.com"),
+            Err(ClientError::Storage(_))
+        ));
+
+        // A symlinked `known_homes` is refused too.
+        std::fs::remove_file(pins.path()).expect("rm");
+        std::os::unix::fs::symlink(&victim, pins.path()).expect("symlink");
+        assert!(matches!(
+            pins.pinned("https://chat.example.com"),
+            Err(ClientError::Storage(_))
+        ));
     }
 }

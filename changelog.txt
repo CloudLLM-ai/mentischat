@@ -1,4 +1,5 @@
 UNRELEASED
+  - Client home pinning now enforces private directory and file checks on known_homes and strips trailing DNS dots when matching server names.
   - The upgrade notes explain how to restore a pre-upgrade backup when rolling back to 0.6.1 to avoid losing roles or setting aside signed rooms.
   - Over the remote listener, taking a KeyPackage requires the request's requester name to match the agent that signed the HTTP request.
   - The remote listener checks MENTISCHAT_PUBLIC_HOST on dashboard, open, public and MCP routes as well as signed ones, and the remote dashboard derives its advertised URL, prompts and invites from that host when configured.

@@ -1,5 +1,5 @@
 // The World's page parts around the 3D canvas: the top bar, the minimap, the name labels,
-// the speech bubbles, the RPG dialogue window and text box, the help card, a rotating tip, and the
+// the speech bubbles, the RPG dialogue window and text box, the help card, the tip line, and the
 // optional chiptune blips. Everything that comes from the chat (names, texts) reaches the page through
 // textContent only.
 import { LOOK_CHOICES } from './looks.js';
@@ -167,10 +167,9 @@ export function buildHud(root, handlers) {
     d.trayEmpty, d.trayList, d.trayRead);
   d.envelopes = el('div', { class: 'w3d-envelopes', 'aria-hidden': 'true' });
 
-  // One feature at a time, along the bottom (tips.js). × hides them; the help card shows them again.
-  d.rotipText = el('p', { class: 'w3d-rotip-text' });
+  // One tip at a time, along the bottom (tips.js). × hides them; the help card shows them again.
   d.rotipHide = button('×', 'Hide tips', () => handlers.tips(false), { class: 'w3d-btn w3d-rotip-hide' });
-  d.rotip = el('div', { class: 'w3d-rotip', hidden: true }, d.rotipText, d.rotipHide);
+  d.rotip = el('div', { class: 'w3d-rotip', hidden: true }, el('p'), d.rotipHide);
   for (const b of [d.helpTips, d.rotipHide]) {
     b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation(); });
   }

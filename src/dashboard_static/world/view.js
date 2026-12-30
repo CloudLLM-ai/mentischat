@@ -24,7 +24,7 @@ import { Strollers } from './stroll.js';
 import { RoomPanel } from './roompanel.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
-import { TIPS, nextTip } from './tips.js';
+import { TIPS, fits, takeTip } from './tips.js';
 import { leadResultText } from './roleaction.js';
 import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
@@ -49,9 +49,9 @@ const TAP_REACH = 22;
 const FAR_ZOOM = 30;
 /** Up to this many rooms, a narrow stage opens on all their buildings. */
 const FEW_ROOMS = 12;
-/** How long one rotating tip stays up, in milliseconds. */
+/** How long one tip stays up, in milliseconds. */
 const TIP_MS = 12000;
-/** `localStorage` key: `off` hides the rotating tips until the help card shows them again. */
+/** `localStorage` key: `off` hides the tips until the help card shows them again. */
 const TIPS_KEY = 'mentis-world-tips';
 /** The island is seen from here: a quarter turn, thirty degrees down. */
 const HOME_YAW = Math.PI / 4, HOME_PITCH = Math.PI / 6;
@@ -115,7 +115,7 @@ class WorldView {
     this.world = createWorld();
     this.orbit = new OrbitCamera();
     this.mode = 'island';
-    this.tipAt = -1;
+    this.tips = [];
     this.hall = null;
     this.layoutKey = null;
     // When each building began to rise; rooms already there at the first build do not.
@@ -196,7 +196,7 @@ class WorldView {
       play: () => this.togglePlay(),
       speed: () => this.cycleSpeed(),
       replies: on => this.toggleTray(on),
-      tips: on => (on ? this.showTips() : this.hideTips()),
+      tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
     this.roomPanel = new RoomPanel(d.root, this.api);
     if (!hasWebGL2()) {
@@ -230,7 +230,9 @@ class WorldView {
     this.last = performance.now();
     this.request = requestAnimationFrame(t => this.frame(t));
     this.orbit.jump({ x: 0, z: 0, zoom: 70, yaw: HOME_YAW, pitch: HOME_PITCH });
-    this.beginTips();
+    let tips = null;
+    try { tips = localStorage.getItem(TIPS_KEY); } catch { /* storage is off: show them */ }
+    if (tips !== 'off') this.setTips(true);
     d.root.focus({ preventScroll: true });
     window.__mentisWorld = this;
   }
@@ -238,6 +240,7 @@ class WorldView {
   dispose() {
     this.roomPanel?.close();
     this.stopPlay();
+    clearTimeout(this.tipTimer);
     this.stop.abort();
     cancelAnimationFrame(this.request);
     this.feed?.stop();
@@ -2102,96 +2105,29 @@ class WorldView {
     this.dom.sound.setAttribute('aria-pressed', String(on));
   }
 
-  /** `'hall'` inside a room, otherwise `'island'`: which rotating tips fit. */
-  tipMode() {
-    return this.mode === 'hall' ? 'hall' : 'island';
+  /** Show every tip once from the first, or hide them; this browser remembers which. */
+  setTips(on) {
+    try { if (on) localStorage.removeItem(TIPS_KEY); else localStorage.setItem(TIPS_KEY, 'off'); } catch { /* for this visit */ }
+    this.tips = on ? [...TIPS] : [];
+    this.showTip();
   }
 
-  /** Start the rotating tips, unless this browser has hidden them. */
-  beginTips() {
-    let off = false;
-    try { off = localStorage.getItem(TIPS_KEY) === 'off'; } catch { /* storage is off: show them */ }
-    if (off) return;
-    this.showTips(false);
+  /** The next tip for this place, for TIP_MS; without one the line goes. */
+  showTip() {
+    clearTimeout(this.tipTimer);
+    this.tip = takeTip(this.tips, this.mode);
+    const { rotip, rotipHide, root } = this.dom;
+    if (this.tip) {
+      // A new node, so that its fade starts again.
+      rotip.firstChild.replaceWith(el('p', { class: 'w3d-rotip-text', text: this.tip.text }));
+      this.tipTimer = setTimeout(() => this.showTip(), TIP_MS);
+    } else if (document.activeElement === rotipHide) root.focus({ preventScroll: true });
+    rotip.hidden = !this.tip;
   }
 
-  /** Show the tips and remember that. Quiet on the first start (`announce` false). */
-  showTips(announce = true) {
-    try { localStorage.removeItem(TIPS_KEY); } catch { /* shown for this visit */ }
-    const line = this.dom.rotip;
-    line.hidden = false;
-    const tip = TIPS[this.tipAt];
-    if (!tip || !tip.modes.includes(this.tipMode())) this.stepTip(false);
-    this.armTipTimer();
-    if (announce) this.announce('Tips are on.');
-  }
-
-  /** Hide the tips and remember that in this browser. */
-  hideTips() {
-    try { localStorage.setItem(TIPS_KEY, 'off'); } catch { /* hidden for this visit */ }
-    this.tipGen = (this.tipGen ?? 0) + 1;
-    clearTimeout(this.tipFade);
-    clearInterval(this.tipTimer);
-    this.tipTimer = null;
-    const line = this.dom.rotip;
-    if (this.tipEnd) { line.removeEventListener('transitionend', this.tipEnd); this.tipEnd = null; }
-    line.classList.remove('w3d-rotip-out');
-    if (document.activeElement === this.dom.rotipHide) this.dom.root.focus({ preventScroll: true });
-    line.hidden = true;
-  }
-
-  /** Keep the current tip for TIP_MS, then move on. */
-  armTipTimer() {
-    clearInterval(this.tipTimer);
-    this.tipTimer = setInterval(() => this.stepTip(true), TIP_MS);
-    if (this.tipWatch) return;
-    this.tipWatch = true;
-    this.stop.signal.addEventListener('abort', () => {
-      clearInterval(this.tipTimer);
-      clearTimeout(this.tipFade);
-    });
-  }
-
-  /** Put up the next tip for this place. `fade` is false for the first tip and for reduced motion. */
-  stepTip(fade) {
-    const next = nextTip(this.tipAt, this.tipMode());
-    if (!next) return;
-    const text = next.tip.text;
-    const line = this.dom.rotip, node = this.dom.rotipText;
-    const paint = () => {
-      this.tipAt = next.index;
-      node.textContent = text;
-      line.classList.remove('w3d-rotip-out');
-    };
-    clearTimeout(this.tipFade);
-    if (this.tipEnd) { line.removeEventListener('transitionend', this.tipEnd); this.tipEnd = null; }
-    this.tipGen = (this.tipGen ?? 0) + 1;
-    if (!fade || this.reduced || !node.textContent) { paint(); return; }
-    const gen = this.tipGen;
-    const finish = () => {
-      if (this.tipGen !== gen) return;
-      this.tipGen += 1;
-      clearTimeout(this.tipFade);
-      line.removeEventListener('transitionend', onEnd);
-      this.tipEnd = null;
-      paint();
-    };
-    const onEnd = ev => { if (ev.target === line && ev.propertyName === 'opacity') finish(); };
-    this.tipEnd = onEnd;
-    line.addEventListener('transitionend', onEnd);
-    line.classList.remove('w3d-rotip-out');
-    void line.offsetWidth;
-    line.classList.add('w3d-rotip-out');
-    this.tipFade = setTimeout(finish, 500);
-  }
-
-  /** A tip for the other place gives way as soon as you walk in or out. */
+  /** Walking in or out: a tip for the other place gives way, and one kept for this place appears. */
   noteTipMode() {
-    if (!this.dom?.rotip || this.dom.rotip.hidden) return;
-    const tip = TIPS[this.tipAt];
-    if (tip && tip.modes.includes(this.tipMode())) return;
-    this.stepTip(false);
-    this.armTipTimer();
+    if (!this.tip || !fits(this.tip, this.mode)) this.showTip();
   }
 
   toggleHelp(on = this.dom.help.hidden) {

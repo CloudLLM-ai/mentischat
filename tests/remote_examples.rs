@@ -57,7 +57,10 @@ fn test_systemd_settings_example_sets_the_public_host() {
             .lines()
             .any(|l| l.trim_start().starts_with(&format!("{name}=")))
     };
-    assert!(set("MENTISCHAT_REMOTE_ADDR"), "the example serves remote agents");
+    assert!(
+        set("MENTISCHAT_REMOTE_ADDR"),
+        "the example serves remote agents"
+    );
     assert!(
         set("MENTISCHAT_PUBLIC_HOST"),
         "systemd/mentischat.env.example turns on the remote listener without \

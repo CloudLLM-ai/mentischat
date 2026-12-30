@@ -965,7 +965,7 @@ async fn a_restarted_proxy_reclaims_its_own_name_and_an_impostor_cannot() {
 
 /// A proxy deregisters its own key-bound name by signing for it; a proxy with
 /// another key for the name, and a plain caller, cannot. A deregister naming
-/// another agent goes to the daemon unsigned and fails the same way.
+/// another agent is refused by the proxy itself before it reaches the daemon.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_key_holder_deregisters_a_key_bound_name() {
     let w = world().await;
@@ -980,7 +980,7 @@ async fn only_the_key_holder_deregisters_a_key_bound_name() {
     let plain = w.bus.deregister(&vega_name).await.unwrap_err();
     assert_eq!(plain.code(), "proof_required");
     let (err, out) = lyra.tool("deregister", json!({ "agent": "vega" })).await;
-    assert!(err && out["error"] == "proof_required", "{out}");
+    assert!(err && out["error"] == "invalid_body", "{out}");
 
     let elsewhere = tempfile::tempdir().unwrap();
     let id = Identity::open(elsewhere.path(), "vega").unwrap();

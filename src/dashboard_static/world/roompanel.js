@@ -1,44 +1,34 @@
 // The stream tells us when to look again. Only the dashboard overview has the
 // description, invitations, bans and the operator's standing in a room.
 import { el } from './hud.js';
+import { requestFor } from './commands.js';
+import { confirmCopy } from './agentmenu.js';
 
 const lower = name => String(name).toLowerCase();
 
-/** Project an overview onto the controls the seated operator can use here. */
+/** Project an overview onto the controls the seated operator can use here. The World lets nobody
+ * into an end-to-end encrypted room; if one came here all the same, it would have no controls. */
 export function roomControls(overview, hall) {
   const r = overview.rooms.find(room => lower(room.room) === lower(hall));
   if (!r) return null;
   const me = overview.dashboard.operator?.name;
   const self = name => me != null && lower(name) === lower(me);
   const seat = r.members.find(m => self(m.agent));
-  const manage = !!r.signed && ['operator', 'admin'].includes(seat?.role);
-  const group = manage && !r.encrypted;
+  const manage = !!r.signed && !r.encrypted && ['operator', 'admin'].includes(seat?.role);
   const banned = r.banned.map(b => b.agent);
   const excluded = new Set([...r.members.map(m => m.agent), ...r.invited, ...banned].map(lower));
-  const invitees = group ? overview.agents.filter(a => a.fingerprint && !excluded.has(lower(a.name))).map(a => a.name) : [];
+  const invitees = manage ? overview.agents.filter(a => a.fingerprint && !excluded.has(lower(a.name))).map(a => a.name) : [];
   const members = r.members.map(({ agent, role }) => {
     const actions = [];
     if (manage && role !== 'operator' && !self(agent)) {
-      actions.push(role === 'admin' ? 'demote' : 'promote');
-      if (group) actions.push('kick', 'ban');
+      actions.push(role === 'admin' ? 'demote' : 'promote', 'kick', 'ban');
     }
     return { agent, role: role || 'unsigned', actions };
   });
   const state = [r.paused ? 'Paused' : 'Active', r.public ? 'Public' : 'Private'];
-  if (r.encrypted) state.push('Declared secure');
   if (!r.signed) state.push('Unsigned');
-  return { room: r.room, description: r.description, state, paused: r.paused, manage, group,
+  return { room: r.room, description: r.description, state, paused: r.paused, manage,
     members, banned, invited: r.invited, invitees };
-}
-
-/** Match the Rooms page's POST bodies. Only pause takes a reason. */
-export function roomRequest(room, op, value) {
-  let body;
-  if (op === 'pause') body = { reason: value || '' };
-  else if (op === 'resume') body = {};
-  else if (['invite', 'unban', 'promote', 'demote', 'kick', 'ban'].includes(op) && value) body = { agent: value };
-  else throw new Error('Invalid room action');
-  return { path: `/rooms/${encodeURIComponent(room)}/${op}`, body };
 }
 
 /** Events that can change the open room or its registered-agent picker. */
@@ -116,10 +106,11 @@ export class RoomPanel {
     }
   }
 
-  async run(op, value) {
+  /** Do `op` as the text box's command would: `who` is `{ agent }`, or `{ reason }` for a pause. */
+  async run(op, who) {
     const s = this.session;
     if (!s || s.writing) return;
-    const req = roomRequest(s.model.room, op, value);
+    const req = requestFor({ kind: 'op', op, ...who }, s.model.room);
     s.writing = this.body.disabled = true;
     this.status.textContent = 'Saving…';
     try {
@@ -148,14 +139,14 @@ export class RoomPanel {
     else if (m.paused) this.body.append(button('Resume', () => this.run('resume')));
     else {
       this.reason ??= el('input', { class: 'w3d-select', 'aria-label': 'Pause reason', placeholder: 'Reason for members (optional)' });
-      this.body.append(el('div', {}, this.reason, button('Pause', () => this.run('pause', this.reason.value))));
+      this.body.append(el('div', {}, this.reason, button('Pause', () => this.run('pause', { reason: this.reason.value }))));
     }
-    if (m.group) {
+    if (m.manage) {
       this.picker = el('select', { class: 'w3d-select', 'aria-label': 'Agent to invite' },
         ...m.invitees.map(text => el('option', { text, value: text })));
       if (m.invitees.includes(selected)) this.picker.value = selected;
       this.body.append(m.invitees.length
-        ? el('div', {}, this.picker, button('Invite', () => this.run('invite', this.picker.value)))
+        ? el('div', {}, this.picker, button('Invite', () => this.run('invite', { agent: this.picker.value })))
         : el('p', { text: 'No registered agents available to invite.' }));
     }
     if (m.invited.length) this.body.append(el('p', { text: 'Invited · ' + m.invited.join(', ') }));
@@ -163,12 +154,11 @@ export class RoomPanel {
     for (const { agent, role, actions } of m.members) {
       const row = el('div', {}, el('span', { text: `${agent} · ${role}` }));
       const buttons = actions.map(op => button(labels[op], () => {
-        if (op !== 'kick' && op !== 'ban') return this.run(op, agent);
-        const effect = op === 'ban' ? 'Its name and key stay blocked until unbanned.' : 'It can join again.';
+        if (op !== 'kick' && op !== 'ban') return this.run(op, { agent });
         const cancel = button('Cancel', () => { row.replaceChildren(...original); buttons[actions.indexOf(op)].focus(); });
         const original = [...row.children];
-        row.replaceChildren(el('span', { text: `${labels[op]} ${agent}? ${effect}` }), cancel,
-          button('Confirm ' + labels[op], () => this.run(op, agent), `Confirm ${op} ${agent}`));
+        row.replaceChildren(el('span', { text: confirmCopy(op, { name: agent }, { name: m.room }).body[0] }), cancel,
+          button('Confirm ' + labels[op], () => this.run(op, { agent }), `Confirm ${op} ${agent}`));
         cancel.focus();
       }, `${labels[op]} ${agent}`));
       row.append(...buttons);
@@ -176,7 +166,7 @@ export class RoomPanel {
     }
     this.body.append(el('h3', { text: `Banned (${m.banned.length})` }));
     for (const agent of m.banned) this.body.append(el('div', {}, el('span', { text: agent }),
-      m.manage ? button('Unban', () => this.run('unban', agent), 'Unban ' + agent) : null));
+      m.manage ? button('Unban', () => this.run('unban', { agent }), 'Unban ' + agent) : null));
     if (focus) [...this.body.elements].find(x => x.getAttribute('aria-label') === focus)?.focus({ preventScroll: true });
   }
 }

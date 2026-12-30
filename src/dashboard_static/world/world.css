@@ -121,7 +121,7 @@
 .w3d-chat-line[aria-current] { background: rgba(143, 176, 255, 0.18); }
 .w3d-chat-later { opacity: 0.4; }
 .w3d-chat-none { font-size: 13px; color: var(--w-text-2); }
-.w3d-chat-foot .w3d-say { position: static; padding: 0; box-shadow: none; background: none; }
+.w3d-chat-foot .w3d-say { position: relative; padding: 0; box-shadow: none; background: none; }
 .w3d-chat-foot .w3d-say-hint { display: none; }
 .w3d-portrait { flex: none; image-rendering: pixelated; box-shadow: 0 0 0 2px #040818, 0 0 0 4px #8fb0ff; border-radius: 2px; align-self: flex-start; }
 .w3d-d-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -143,6 +143,25 @@
 }
 .w3d-say-input:focus { outline: 2px solid var(--w-brand); }
 .w3d-say-hint { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
+/* Slash-command palette above the say box (palette.js); uses --w-* fallbacks so World stands alone. */
+.w3d .cmd-palette {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 30;
+  list-style: none; margin: 0; padding: 4px; max-height: min(240px, 42vh); overflow-y: auto;
+  background: var(--w-window); box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75);
+  border-radius: 4px; color: var(--w-text); font-family: var(--w-font);
+}
+.w3d .cmd-palette[hidden] { display: none; }
+.w3d .cmd-palette-item {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px;
+  padding: 5px 8px; border-radius: 3px; cursor: pointer;
+}
+.w3d .cmd-palette-item:hover { background: rgba(143, 176, 255, 0.14); }
+.w3d .cmd-palette-item[aria-selected="true"] {
+  background: rgba(143, 176, 255, 0.24); box-shadow: inset 3px 0 0 var(--w-gold);
+}
+.w3d .cmd-palette-cmd { font-family: var(--w-px-sm); font-size: 11px; color: var(--w-gold); white-space: nowrap; }
+.w3d .cmd-palette-arg { color: var(--w-brand); }
+.w3d .cmd-palette-desc { font-size: 12px; color: var(--w-text-2); overflow-wrap: anywhere; }
 .w3d-help {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; width: min(520px, calc(100% - 24px));
   max-height: calc(100% - 24px); overflow: auto; padding: 14px 18px; background: var(--w-window); box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px;

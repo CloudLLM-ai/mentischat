@@ -112,6 +112,23 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 let LEAD = null;
 // A page drawn before it arrives is drawn again once it has.
 import('/dashboard/assets/world/roleaction.js').then(m => { LEAD = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+// The slash-command palette is shared with the 3D World (world/palette.js).
+let PALETTE = null, chatPalette = null, chatPaletteInput = null;
+import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; wireChatPalette(); }, () => {});
+function wireChatPalette() {
+  const form = $('chat-form'), text = $('chat-text');
+  if (!PALETTE || !form || !text) {
+    if (chatPalette && !text) { chatPalette.dispose(); chatPalette = null; chatPaletteInput = null; }
+    return;
+  }
+  if (chatPaletteInput === text) return;
+  if (chatPalette) chatPalette.dispose();
+  chatPaletteInput = text;
+  chatPalette = PALETTE.attachPalette(text, {
+    anchor: form,
+    context: () => ({ surface: 'dashboard', inRoom: true, operator: me() }),
+  });
+}
 // The menu entry that makes `a` (an overview agent) a lead, or takes the role away.
 function leadItem(a) {
   if (!LEAD || !a) return '';
@@ -1175,8 +1192,9 @@ function drawChat(r, st, held = null) {
   const form = $('chat-form');
   if (form) {
     const text = $('chat-text');
+    wireChatPalette();
     text.addEventListener('input', () => { state.drafts[lower(r.room)] = text.value; });
-    text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); } });
+    text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.defaultPrevented && !chatPalette?.isOpen()) { ev.preventDefault(); form.requestSubmit(); } });
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       const value = text.value;

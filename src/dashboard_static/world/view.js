@@ -18,6 +18,7 @@ import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
 import { parseInput, requestFor, HELP } from './commands.js';
+import { attachPalette } from './palette.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
 import { Strollers } from './stroll.js';
@@ -202,6 +203,23 @@ class WorldView {
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
     this.roomPanel = new RoomPanel(d.root, this.api);
+    this.palette = attachPalette(d.sayInput, {
+      anchor: d.say,
+      context: () => {
+        const cur = this.hall ? this.world.rooms.get(this.hall) : null;
+        const agents = [...this.world.agents.values()];
+        const ov = cur ? this.overview?.rooms?.find(r => lower(r.room) === cur.key) : null;
+        return {
+          surface: 'world',
+          inRoom: Boolean(cur),
+          operator: this.world.operator,
+          members: cur ? cur.members : [],
+          agents: agents.map(a => a.name),
+          leads: agents.filter(a => a.lead).map(a => a.name),
+          banned: ov ? ov.banned.map(b => b.agent) : undefined,
+        };
+      },
+    });
     if (!hasWebGL2()) {
       this.status('This browser has no WebGL 2, which the World needs. The Rooms page shows everything.', true);
       return;
@@ -241,6 +259,7 @@ class WorldView {
   }
 
   dispose() {
+    this.palette?.dispose();
     this.roomPanel?.close();
     this.stopPlay();
     clearTimeout(this.tipTimer);
@@ -819,6 +838,7 @@ class WorldView {
     this.dom.chatFoot.append(this.dom.say);
     this.dom.say.hidden = false;
     this.dom.sayInput.value = '';
+    this.palette?.close();
     this.labelSay(room);
     if (this.dom.stage.clientWidth > PHONE_WIDTH) this.openDialog(null, false);
     this.frameHall();
@@ -900,6 +920,7 @@ class WorldView {
     this.dom.stage.append(this.dom.say);
     this.dom.say.hidden = true;
     this.dom.sayInput.value = '';
+    this.palette?.close();
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
@@ -2068,6 +2089,7 @@ class WorldView {
 
   /** Leave the text box; beside a hall it stays in the conversation. */
   closeSay() {
+    this.palette?.close();
     if (this.mode !== 'hall') this.dom.say.hidden = true;
     this.dom.root.focus({ preventScroll: true });
   }

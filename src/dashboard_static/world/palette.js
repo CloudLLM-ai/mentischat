@@ -1,0 +1,353 @@
+// Slash-command palette shared by the World's say box (view.js) and the dashboard Rooms page
+// chat form (#chat-form in index.html). Pure matching/filtering logic on top of the single
+// COMMANDS table in commands.js, plus a small accessible listbox widget built with DOM text nodes
+// only (never HTML strings).
+
+import { COMMANDS } from './commands.js';
+
+const lower = s => String(s ?? '').toLowerCase();
+const compareNames = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' });
+
+let nextPaletteId = 0;
+
+/**
+ * The commands a chat box accepts in `ctx`:
+ * - `ctx.surface === 'dashboard'`: only commands the daemon runs on `POST /rooms/{room}/send` (`/broadcast`).
+ * - otherwise (`'world'`): all commands in a room (`ctx.inRoom`), or the island commands when outside.
+ */
+export function commandsFor(ctx = {}) {
+  if (ctx.surface === 'dashboard') return COMMANDS.filter(c => c.dashboard);
+  return ctx.inRoom ? [...COMMANDS] : COMMANDS.filter(c => c.scope === 'any');
+}
+
+/** Deduplicate `names` (case-insensitive), drop blanks and any in `exclude`, and sort by name. */
+function cleanNames(names, exclude) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of names || []) {
+    const name = String(raw ?? '').trim();
+    if (!name) continue;
+    const key = lower(name);
+    if (seen.has(key) || exclude.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out.sort(compareNames);
+}
+
+/**
+ * Candidate agent names for a command's `suggest` kind (`members`, `invitees`, `banned`, `lead`,
+ * `unlead`), excluding the operator and sorted alphabetically.
+ */
+export function suggestAgents(suggest, ctx = {}) {
+  const op = ctx.operator ? lower(ctx.operator) : null;
+  const skipOp = new Set(op ? [op] : []);
+  const memberKeys = new Set((ctx.members || []).map(lower));
+  switch (suggest) {
+    case 'members':
+      return cleanNames(ctx.members, skipOp);
+    case 'invitees': {
+      const excluded = new Set([...skipOp, ...memberKeys, ...(ctx.invited || []).map(lower)]);
+      return cleanNames(ctx.agents, excluded);
+    }
+    case 'banned': {
+      if (Array.isArray(ctx.banned)) return cleanNames(ctx.banned, skipOp);
+      const excluded = new Set([...skipOp, ...memberKeys]);
+      return cleanNames(ctx.agents, excluded);
+    }
+    case 'lead': {
+      const leads = ctx.leads != null ? new Set([...ctx.leads].map(lower)) : null;
+      const excluded = leads ? new Set([...skipOp, ...leads]) : skipOp;
+      return cleanNames(ctx.agents, excluded);
+    }
+    case 'unlead': {
+      if (ctx.leads != null) {
+        const leads = new Set([...ctx.leads].map(lower));
+        const pool = ctx.agents ? ctx.agents.filter(a => leads.has(lower(a))) : [...ctx.leads];
+        return cleanNames(pool, skipOp);
+      }
+      return cleanNames(ctx.agents, skipOp);
+    }
+    default:
+      return [];
+  }
+}
+
+/**
+ * Match `value` typed in a chat box against the commands and agent names allowed in `ctx`.
+ * Returns `null` when the palette should be hidden, or `{ mode: 'command' | 'agent', query, items, command? }`.
+ */
+export function matchPalette(value, ctx = {}) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
+  const allowed = commandsFor(ctx);
+  if (!allowed.length) return null;
+
+  const cmdMatch = /^\/([^\s]*)$/.exec(value);
+  if (cmdMatch) {
+    const query = cmdMatch[1].toLowerCase();
+    const items = allowed
+      .filter(c => c.name.startsWith(query))
+      .map(command => ({
+        kind: 'command',
+        command,
+        label: `/${command.name}`,
+        arg: command.arg,
+        desc: command.desc,
+      }));
+    return items.length ? { mode: 'command', query, items } : null;
+  }
+
+  const argMatch = /^\/([A-Za-z]+)[ \t]+([^\s]*)$/.exec(value);
+  if (!argMatch) return null;
+  const verb = argMatch[1].toLowerCase();
+  const command = allowed.find(c => c.name === verb);
+  if (!command || !command.suggest) return null;
+
+  const query = argMatch[2].toLowerCase();
+  const candidates = suggestAgents(command.suggest, ctx);
+  let matched;
+  if (!query) {
+    matched = candidates;
+  } else {
+    const prefix = [], contains = [];
+    for (const name of candidates) {
+      const k = lower(name);
+      if (k.startsWith(query)) prefix.push(name);
+      else if (k.includes(query)) contains.push(name);
+    }
+    matched = [...prefix, ...contains];
+  }
+  if (!matched.length) return null;
+  return {
+    mode: 'agent',
+    command,
+    query,
+    items: matched.map(name => ({
+      kind: 'agent',
+      command,
+      name,
+      label: name,
+      desc: `/${command.name} ${name}`,
+    })),
+  };
+}
+
+/**
+ * The text to fill into the chat box when `item` is chosen with Tab, Enter or click, and whether
+ * the palette should stay open to suggest an agent name next (`reopen`). Never sends.
+ */
+export function fillPaletteItem(item) {
+  if (!item) return { value: '', reopen: false };
+  if (item.kind === 'command') {
+    const hasArg = Boolean(item.command.arg);
+    return {
+      value: `/${item.command.name}${hasArg ? ' ' : ''}`,
+      reopen: Boolean(item.command.suggest),
+    };
+  }
+  return {
+    value: `/${item.command.name} ${item.name}`,
+    reopen: false,
+  };
+}
+
+/** Move the active index by `delta` within `[0, count)`, wrapping at both ends; `-1` if empty. */
+export function moveIndex(index, delta, count) {
+  if (count <= 0) return -1;
+  if (index < 0 || index >= count) return delta >= 0 ? 0 : count - 1;
+  return (index + delta + count) % count;
+}
+
+/**
+ * Attach a keyboard- and screen-reader-friendly slash-command palette to `input` (an `<input>` or
+ * `<textarea>`). Mounts a `role="listbox"` popup inside `options.anchor` (defaulting to
+ * `input.form || input.parentElement`), keeps `aria-expanded` and `aria-activedescendant` in sync,
+ * and renders every string via `textContent`.
+ */
+export function attachPalette(input, options = {}) {
+  if (!input) return null;
+  const doc = input.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const anchor = options.anchor || input.form || input.parentElement;
+  if (!doc || !anchor) return null;
+
+  const listId = `cmd-palette-${++nextPaletteId}`;
+  const list = doc.createElement('ul');
+  list.id = listId;
+  list.className = 'cmd-palette';
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', 'Slash commands');
+  list.hidden = true;
+  anchor.append(list);
+
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-haspopup', 'listbox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  input.setAttribute('aria-controls', listId);
+
+  let state = null;
+  let active = -1;
+  let optionEls = [];
+  let dismissedFor = null;
+
+  const readContext = () => (typeof options.context === 'function' ? options.context() : (options.context || {}));
+
+  function setActive(next) {
+    if (!optionEls.length) {
+      active = -1;
+      input.removeAttribute('aria-activedescendant');
+      return;
+    }
+    const clamped = next < 0 || next >= optionEls.length ? 0 : next;
+    active = clamped;
+    for (let i = 0; i < optionEls.length; i++) {
+      optionEls[i].setAttribute('aria-selected', i === active ? 'true' : 'false');
+    }
+    const cur = optionEls[active];
+    input.setAttribute('aria-activedescendant', cur.id);
+    if (typeof cur.scrollIntoView === 'function') cur.scrollIntoView({ block: 'nearest' });
+  }
+
+  function close() {
+    state = null;
+    active = -1;
+    optionEls = [];
+    list.hidden = true;
+    list.replaceChildren();
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+
+  function choose(index) {
+    if (!state || index < 0 || index >= state.items.length) return;
+    const item = state.items[index];
+    const { value, reopen } = fillPaletteItem(item);
+    dismissedFor = reopen ? null : value;
+    input.value = value;
+    if (typeof input.setSelectionRange === 'function') {
+      input.setSelectionRange(value.length, value.length);
+    }
+    if (typeof options.onFill === 'function') options.onFill(value, item);
+    if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    } else {
+      refresh();
+    }
+    if (!reopen) close();
+    if (typeof input.focus === 'function') input.focus();
+  }
+
+  function render(match) {
+    state = match;
+    optionEls = [];
+    list.replaceChildren();
+    list.setAttribute('aria-label', match.mode === 'agent' ? `Agents for /${match.command.name}` : 'Slash commands');
+    for (let i = 0; i < match.items.length; i++) {
+      const item = match.items[i];
+      const li = doc.createElement('li');
+      li.id = `${listId}-opt-${i}`;
+      li.className = 'cmd-palette-item';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', 'false');
+
+      const main = doc.createElement('span');
+      main.className = 'cmd-palette-cmd';
+      main.textContent = item.label;
+      if (item.kind === 'command' && item.arg) {
+        main.append(doc.createTextNode(' '));
+        const arg = doc.createElement('span');
+        arg.className = 'cmd-palette-arg';
+        arg.textContent = item.arg;
+        main.append(arg);
+      }
+
+      const desc = doc.createElement('span');
+      desc.className = 'cmd-palette-desc';
+      desc.textContent = item.desc;
+
+      li.append(main, desc);
+      li.addEventListener('mouseenter', () => setActive(i));
+      li.addEventListener('click', ev => { ev.preventDefault(); choose(i); });
+      list.append(li);
+      optionEls.push(li);
+    }
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    setActive(0);
+  }
+
+  function refresh() {
+    const val = String(input.value ?? '');
+    if (dismissedFor !== null && val === dismissedFor) {
+      close();
+      return;
+    }
+    const match = matchPalette(val, readContext());
+    if (!match) {
+      close();
+      return;
+    }
+    render(match);
+  }
+
+  const onInput = () => {
+    if (dismissedFor !== null && input.value !== dismissedFor) dismissedFor = null;
+    refresh();
+  };
+
+  const onKeyDown = ev => {
+    if (!state || list.hidden) return;
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setActive(moveIndex(active, 1, state.items.length));
+      return;
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setActive(moveIndex(active, -1, state.items.length));
+      return;
+    }
+    if ((ev.key === 'Tab' || ev.key === 'Enter') && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      choose(active < 0 ? 0 : active);
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      dismissedFor = String(input.value ?? '');
+      close();
+    }
+  };
+
+  const onBlur = () => close();
+  const onListMouseDown = ev => ev.preventDefault();
+
+  input.addEventListener('input', onInput);
+  input.addEventListener('keydown', onKeyDown);
+  input.addEventListener('blur', onBlur);
+  list.addEventListener('mousedown', onListMouseDown);
+
+  return {
+    refresh,
+    close,
+    isOpen: () => Boolean(state && !list.hidden),
+    dispose() {
+      close();
+      input.removeEventListener('input', onInput);
+      input.removeEventListener('keydown', onKeyDown);
+      input.removeEventListener('blur', onBlur);
+      list.removeEventListener('mousedown', onListMouseDown);
+      list.remove();
+      input.removeAttribute('role');
+      input.removeAttribute('aria-haspopup');
+      input.removeAttribute('aria-autocomplete');
+      input.removeAttribute('aria-expanded');
+      input.removeAttribute('aria-controls');
+      input.removeAttribute('aria-activedescendant');
+    },
+  };
+}

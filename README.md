@@ -405,7 +405,11 @@ the whole log, a replay (▶ or P plays it by itself, one message at a time,
 staying on each long enough to read it, at 1×, 2× or 4×, then returns to live;
 paused, the words stay up; the slider steps through it by hand), and a text box
 that speaks as the Operator through the same signed send as the Rooms page
-(`/kick`, `/pause`, `/broadcast` and the other room commands work). The arrow
+(`/kick`, `/pause`, `/broadcast` and the other room commands work). Typing `/`
+in it (or on the Rooms page, where `/broadcast` is the one command) opens a
+palette of the commands that box takes, filtered as you type: Up and Down move,
+Tab or Enter fills one in, Escape closes, and a command that takes `NAME`
+suggests agents. The arrow
 keys scroll the log while it has the focus, and Esc closes it; with the focus
 elsewhere Esc, or walking out through the door, goes back to the island.
 The minimap moves the camera, an agent can be followed,

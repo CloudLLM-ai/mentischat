@@ -7,12 +7,38 @@
 
 import { leadRequest } from './roleaction.js';
 
-/** Commands that name one agent, and the room action they call. */
-const NAMED = { kick: 'kick', ban: 'ban', unban: 'unban', invite: 'invite', promote: 'promote', demote: 'demote' };
-/** Commands without an argument. */
-const BARE = { pause: 'pause', resume: 'resume' };
+/**
+ * Every slash command the dashboard's boxes know: one table shared by `parseInput`, `HELP`
+ * and the slash-command palette (`palette.js`) so they cannot drift.
+ *
+ * `scope` is `'any'` (works in a room or on the island) or `'room'` (inside a room only).
+ * `dashboard` is true when the Rooms page's `#chat-form` (`POST /rooms/{room}/send`) handles it.
+ * `suggest` names which agent list to offer after `/verb `, or null when none applies.
+ */
+export const COMMANDS = Object.freeze([
+  { name: 'broadcast', arg: 'TEXT',  desc: 'Post to every non-encrypted room',     scope: 'any',  dashboard: true,  suggest: null },
+  { name: 'invite',    arg: 'NAME',  desc: 'Invite a registered agent to this room', scope: 'room', dashboard: false, suggest: 'invitees' },
+  { name: 'kick',      arg: 'NAME',  desc: 'Remove a member from this room',        scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'ban',       arg: 'NAME',  desc: 'Remove and block an agent in this room', scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'unban',     arg: 'NAME',  desc: 'Lift a ban in this room',               scope: 'room', dashboard: false, suggest: 'banned' },
+  { name: 'promote',   arg: 'NAME',  desc: 'Make a member a ChatRoom Admin',        scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'demote',    arg: 'NAME',  desc: 'Make a ChatRoom Admin a participant',   scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'lead',      arg: 'NAME',  desc: 'Make an agent a lead',                  scope: 'any',  dashboard: false, suggest: 'lead' },
+  { name: 'unlead',    arg: 'NAME',  desc: 'Take the lead role off an agent',       scope: 'any',  dashboard: false, suggest: 'unlead' },
+  { name: 'pause',     arg: '[WHY]', desc: 'Pause the room (only admins can post)', scope: 'room', dashboard: false, suggest: null },
+  { name: 'resume',    arg: '',      desc: 'Resume a paused room',                  scope: 'room', dashboard: false, suggest: null },
+  { name: 'help',      arg: '',      desc: 'List the available slash commands',     scope: 'any',  dashboard: false, suggest: null },
+].map(Object.freeze));
 
-export const HELP = 'Commands: /broadcast TEXT, /kick NAME, /ban NAME, /unban NAME, /invite NAME, /promote NAME, /demote NAME, /lead NAME, /unlead NAME, /pause [WHY], /resume. Start with // to send a leading /.';
+/** Commands that name one agent, and the room action they call. */
+const NAMED = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg === 'NAME').map(c => [c.name, c.name]));
+/** Room commands without a required agent name. */
+const BARE = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg !== 'NAME').map(c => [c.name, c.name]));
+
+const formatCommand = c => `/${c.name}${c.arg ? ' ' + c.arg : ''}`;
+
+/** One-line summary of the World's slash commands, derived from `COMMANDS`. */
+export const HELP = `Commands: ${COMMANDS.map(formatCommand).join(', ')}. Start with // to send a leading /.`;
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 

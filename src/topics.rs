@@ -41,6 +41,46 @@ use serde::{Deserialize, Serialize};
 /// Most active topics a room holds; one more is refused `too_many_topics`.
 pub const MAX_TOPICS: usize = 8;
 
+/// Most active topics one agent owns in a room, unless it is an admin of the
+/// room or the operator; one more is refused `too_many_topics` with reason
+/// `owner`, so one member cannot take every slot of a room.
+pub const MAX_TOPICS_PER_OWNER: usize = 3;
+
+/// Changes one agent may make to a room's topics in a burst; past it, one
+/// more each [`TOPIC_CHANGE_INTERVAL_MS`] (`rate_limited`). The operator is
+/// not limited.
+pub const TOPIC_CHANGE_BURST: u64 = 5;
+
+/// How often, once its burst is spent, an agent may change a room's topics.
+pub const TOPIC_CHANGE_INTERVAL_MS: u64 = 1_000;
+
+/// Which cap a `too_many_topics` refusal hit, as its `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicCap {
+    /// The room has [`MAX_TOPICS`] active topics.
+    Room,
+    /// The agent owns [`MAX_TOPICS_PER_OWNER`] active topics in the room.
+    Owner,
+}
+
+impl TopicCap {
+    /// The word the `reason` field carries: `room` or `owner`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mentischat::topics::TopicCap;
+    ///
+    /// assert_eq!(TopicCap::Owner.as_str(), "owner");
+    /// ```
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Room => "room",
+            Self::Owner => "owner",
+        }
+    }
+}
+
 /// Longest topic title, in characters (Unicode scalar values).
 pub const MAX_TITLE_CHARS: usize = 120;
 
@@ -131,11 +171,13 @@ pub struct TopicEdit {
 pub enum TopicFault {
     /// The title is missing (to open a topic), blank, over
     /// [`MAX_TITLE_CHARS`] or holds a control character such as a line
-    /// break.
+    /// break, a line or paragraph separator, a bidirectional control or a
+    /// zero-width character.
     Title,
     /// The progress is not an integer from 0 to 100.
     Progress,
-    /// The note is over [`MAX_NOTE_CHARS`] or holds a control character.
+    /// The note is over [`MAX_NOTE_CHARS`] or holds a character a title may
+    /// not (see [`Title`](Self::Title)).
     Note,
     /// A change names a topic but changes nothing.
     Empty,
@@ -258,6 +300,22 @@ fn valid_note(note: &str) -> bool {
     note.chars().count() <= MAX_NOTE_CHARS && one_line(note)
 }
 
+/// One line of plain text: no control character, no line or paragraph
+/// separator, and nothing that is invisible or reorders what is shown (the
+/// bidirectional embeddings, overrides and isolates, and the zero-width
+/// characters), so a title reads on every screen as it was written.
 fn one_line(text: &str) -> bool {
-    !text.chars().any(char::is_control)
+    !text.chars().any(|c| c.is_control() || hidden(c))
+}
+
+/// The characters [`one_line`] refuses beyond the control characters.
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }

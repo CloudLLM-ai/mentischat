@@ -150,6 +150,44 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// A room's topics as saved on their own (the `room_topics` table), so a
+/// topic change writes this small record and not the whole room. It wins
+/// over the topics in the room's own record when a crash leaves both.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct TopicsRec {
+    /// The room's active topics.
+    #[serde(default)]
+    pub(super) topics: Vec<crate::topics::Topic>,
+    /// The id the room's next topic gets.
+    #[serde(default)]
+    pub(super) next_topic_id: u64,
+}
+
+impl RoomRec {
+    /// The topics this record holds.
+    pub(super) fn topics_rec(&self) -> TopicsRec {
+        TopicsRec {
+            topics: self.topics.clone(),
+            next_topic_id: self.next_topic_id,
+        }
+    }
+
+    /// Take `saved` as this record's topics: they were written later.
+    pub(super) fn set_topics(&mut self, saved: TopicsRec) {
+        self.topics = saved.topics;
+        self.next_topic_id = self.next_topic_id.max(saved.next_topic_id);
+    }
+}
+
+/// The topics of a live room as [`TopicsRec`]; `None` once it is retired.
+pub(super) fn topics_rec(room: &Room) -> Option<TopicsRec> {
+    let st = room.inner.lock();
+    (!st.retired).then(|| TopicsRec {
+        topics: st.topics.list.clone(),
+        next_topic_id: st.topics.next_id,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct MemberRec {
     name: String,

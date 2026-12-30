@@ -172,10 +172,11 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             E::TooManyTopics {
                 room: s("r"),
                 topics: 8,
+                reason: mentischat::topics::TopicCap::Room,
             },
             "too_many_topics",
             S::CONFLICT,
-            vec!["room", "topics"],
+            vec!["room", "topics", "reason"],
         ),
         (
             E::TopicNotFound {

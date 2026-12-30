@@ -577,6 +577,22 @@ pub struct OperatorSelf {
     pub direct: i64,
 }
 
+/// The mail waiting for one agent, as [`crate::bus::Bus::waiting`] lists it
+/// for the operator: what the agent's unread count counts.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WaitingMail {
+    /// The agent, spelled as the roster stores it.
+    pub agent: String,
+    /// The newest waiting messages, at most the limit asked for, oldest
+    /// first: direct mail queued or leased but not acknowledged, and room
+    /// posts from others past the agent's read mark in the rooms it is in.
+    pub messages: Vec<Message>,
+    /// How many messages are waiting in all; more than `messages.len()` when
+    /// the limit cut older ones off. A room post that its room has already
+    /// pushed out to make room is counted nowhere, as in the unread count.
+    pub total: usize,
+}
+
 /// The whole picture the terminal view needs in one read: the roster and how
 /// many messages have been sent since the daemon started.
 ///

@@ -125,16 +125,16 @@ test('panel renders two titled sections (Chain of command, Chatroom Management) 
   // Chain of command rows: One (Chief of Staff), Two (Leader), Seven (Member); no Conductor.
   const chainRows = chainSec.children.slice(1);
   assert.deepEqual(chainRows.map(r => [r.children[0].textContent, ...r.children.slice(1).map(b => b.textContent)]), [
-    ['One · Chief of Staff', 'Make Leader', 'Make Member'],
-    ['Two · Leader', 'Make Chief of Staff', 'Make Member'],
+    ['One · Chief of Staff', 'Make Leader', 'Demote Chief of Staff to Member'],
+    ['Two · Leader', 'Make Chief of Staff', 'Demote Leader to Member'],
     ['Seven · Member', 'Make Chief of Staff', 'Make Leader'],
   ]);
 
-  // Chatroom Management member buttons use Make Admin / Make Participant.
+  // Chatroom Management member buttons use Make Admin / Demote Admin to Participant.
   const oneRow = roomSec.all().find(x => x.children[0]?.textContent === 'One · admin');
   const twoRow = roomSec.all().find(x => x.children[0]?.textContent === 'Two · participant');
   const opRow = roomSec.all().find(x => x.children[0]?.textContent === 'conductor · operator');
-  assert.deepEqual(oneRow.children.slice(1).map(b => b.textContent), ['Make Participant', 'Kick', 'Ban']);
+  assert.deepEqual(oneRow.children.slice(1).map(b => b.textContent), ['Demote Admin to Participant', 'Kick', 'Ban']);
   assert.deepEqual(twoRow.children.slice(1).map(b => b.textContent), ['Make Admin', 'Kick', 'Ban']);
   assert.deepEqual(opRow.children.slice(1).map(b => b.textContent), []);
 });
@@ -170,7 +170,7 @@ test('each button sends the request of the text box\'s command or roleaction end
   await panel.run('promote', { agent: 'Two' });
   assert.equal(panel.status.textContent, 'Make Admin succeeded.');
   await panel.run('demote', { agent: 'One' });
-  assert.equal(panel.status.textContent, 'Make Participant succeeded.');
+  assert.equal(panel.status.textContent, 'Demote Admin to Participant succeeded.');
   await panel.run('kick', { agent: 'Two' });
   await panel.run('pause', { reason: 'Break' });
   await panel.run('pause', { reason: '' });
@@ -287,7 +287,7 @@ test('without an admin seat the panel says so and offers no Chatroom Management 
   panel.open('main hall');
   await settle();
   assert.match(panel.body.text(), /The Conductor has no admin seat here\./);
-  for (const label of ['Pause', 'Resume', 'Invite', 'Kick', 'Ban', 'Make Admin', 'Make Participant', 'Unban']) {
+  for (const label of ['Pause', 'Resume', 'Invite', 'Kick', 'Ban', 'Make Admin', 'Demote Admin to Participant', 'Unban']) {
     assert.equal(panel.body.button(label), undefined, label);
   }
   o.rooms = [];

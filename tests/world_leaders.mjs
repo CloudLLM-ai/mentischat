@@ -535,3 +535,35 @@ test('in a hall a leader raises the megaphone exactly while a bubble of its own 
   view.raiseMegaphones(5001, placing);
   assert.equal(placing[2].flags & RAISED, 0);
 });
+
+test('the card says what an agent holds: its chain-of-command mark and the rooms it administers', async () => {
+  const { qualifications, insigniaCells, INSIGNIA } = await import('../src/dashboard_static/world/leaders.js');
+  const world = { rooms: new Map([
+    ['ops', { name: 'ops', members: ['Vega', 'Rigel'], admins: ['Vega'] }],
+    ['Alpha', { name: 'Alpha', members: ['VEGA'], admins: ['vega'] }],
+    ['lobby', { name: 'lobby', members: ['vega', 'Rigel'], admins: ['Operator'] }],
+  ]) };
+  assert.deepEqual(qualifications(world, 'vega', 'lead'), {
+    chain: { role: 'lead', label: 'Leader', icon: 'hat' },
+    rooms: { admin: ['Alpha', 'ops'], other: 1 },
+  });
+  assert.deepEqual(qualifications(world, 'rigel', 'chief_of_staff').chain, { role: 'chief_of_staff', label: 'Chief of Staff', icon: 'headset' });
+  assert.deepEqual(qualifications(world, 'rigel', 'chief_of_staff').rooms, { admin: [], other: 2 });
+  assert.deepEqual(qualifications(world, 'nobody', undefined), {
+    chain: { role: 'member', label: 'Member', icon: null },
+    rooms: { admin: [], other: 0 },
+  });
+  // Every icon is nine wide, drawn only in the props' own inks, and decorative.
+  for (const [kind, rows] of Object.entries(INSIGNIA)) {
+    assert.ok(rows.every(row => row.length === 9), kind);
+    const art = insigniaCells(kind);
+    assert.deepEqual([art.width, art.height], [9, 7], kind);
+    assert.ok(art.cells.length > 10, kind);
+    assert.ok(art.cells.every(c => /^#[0-9a-f]{6}$/.test(c.fill) && c.x >= 0 && c.x < 9 && c.y >= 0 && c.y < 7), kind);
+  }
+  assert.equal(insigniaCells('crown'), null);
+  // The card draws them under its status line.
+  const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+  assert.match(read('../src/dashboard_static/world/hud.js'), /d\.cardStatus, d\.cardQuals, d\.cardKey/);
+  assert.match(read('../src/dashboard_static/world/view.js'), /drawQualifications\(operator \? null : qualifications\(/);
+});

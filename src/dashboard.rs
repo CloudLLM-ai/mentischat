@@ -628,6 +628,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/prompt", post(api_prompt))
         .route("/rooms/{room}/{action}", post(api_room_action))
         .route("/agents/{agent}/role", post(api_agent_role))
+        .route("/agents/{agent}/unread", get(api_agent_unread))
         .route("/agents/{agent}/{action}", post(api_agent_action))
         .route("/direct", post(api_direct))
         .route("/direct/all", post(api_direct_all))
@@ -1852,6 +1853,54 @@ async fn api_agent_action(
 struct RoleBody {
     /// Chain of command role (any case).
     role: String,
+}
+
+/// Most waiting messages `GET /dashboard/api/agents/{agent}/unread` lists:
+/// the newest ones, with the total of all.
+const MAX_UNREAD_SHOWN: usize = 200;
+
+/// `GET /dashboard/api/agents/{agent}/unread`: the messages waiting for
+/// `agent`, the ones its unread count counts (direct mail and room posts),
+/// the newest [`MAX_UNREAD_SHOWN`] oldest first. Answers `{agent, total,
+/// messages, previews}`, each message in the shape of
+/// [`api_message`]'s, `hidden` included: its `text` is `null` while message
+/// previews are off, as in the Activity feed, and for an end-to-end
+/// encrypted post, which the daemon cannot read. Looking reads nothing: the
+/// agent still finds every message waiting.
+///
+/// # Errors
+///
+/// `invalid_name`, `unregistered`.
+async fn api_agent_unread(
+    State(ctx): State<Ctx>,
+    Checked(Path(agent)): Checked<Path<String>>,
+) -> Response {
+    let name = match AgentName::parse(&agent) {
+        Ok(name) => name,
+        Err(e) => return error(&e),
+    };
+    let waiting = match ctx.bus.waiting(&name, MAX_UNREAD_SHOWN).await {
+        Ok(waiting) => waiting,
+        Err(e) => return error(&e),
+    };
+    let previews = ctx.previews_on();
+    let mut messages = Vec::with_capacity(waiting.messages.len());
+    for m in &waiting.messages {
+        let mut message = shown_checked(&ctx.bus, m).await;
+        let hidden = !previews && message["text"].is_string();
+        if hidden {
+            message["text"] = Value::Null;
+        }
+        message["hidden"] = json!(hidden);
+        messages.push(message);
+    }
+    Json(json!({
+        "agent": waiting.agent,
+        "total": waiting.total,
+        "messages": messages,
+        "previews": previews,
+    }))
+    .into_response()
 }
 
 /// `POST /dashboard/api/agents/{agent}/role` accepts `chief_of_staff`, `lead`

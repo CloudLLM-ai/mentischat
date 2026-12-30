@@ -243,6 +243,10 @@ nav .nav-toggle { display: none; }
 .page-text { flex: 1 1 auto; min-width: min(100%, 280px); max-width: 100%; display: grid; gap: 6px; }
 .page-head h1 { margin: 0; min-width: 0; overflow-wrap: break-word; }
 .page-head .back-link { justify-self: start; }
+/* "N unread" anywhere links to the messages waiting (#unread/NAME). */
+.unread-link { color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+.unread-link:hover, .unread-link:focus-visible { color: var(--gold, #ffd24a); text-decoration-style: solid; }
+.unread-where { font-size: 0.8rem; margin: 10px 0 -4px 46px; }
 .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .page-sub { width: 0; min-width: 100%; margin: 0; color: var(--text-2); }
 .page-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }

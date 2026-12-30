@@ -42,9 +42,9 @@ test('/chief, /lead, /member and /unlead (synonym) work in a room or on the isla
   const byName = Object.fromEntries(COMMANDS.map(c => [c.name, c]));
   assert.equal(byName.chief.desc, 'Make Chief of Staff');
   assert.equal(byName.lead.desc, 'Make Leader');
-  assert.equal(byName.member.desc, 'Make Member');
+  assert.equal(byName.member.desc, 'Demote to Member');
   assert.equal(byName.promote.desc, 'Make Admin');
-  assert.equal(byName.demote.desc, 'Make Participant');
+  assert.equal(byName.demote.desc, 'Demote Admin to Participant');
   assert.match(HELP, /\/chief NAME, \/lead NAME, \/member NAME/);
 
   for (const where of ['lobby', null]) {

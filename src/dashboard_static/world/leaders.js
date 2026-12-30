@@ -375,3 +375,73 @@ export function adminKeys(world, hall) {
 export function leaderKeys(world, hall) {
   return new Set([...chiefKeys(world, hall), ...leadKeys(world, hall), ...adminKeys(world, hall)]);
 }
+
+/** The three marks as small icons, for the agent card's "Chain of command" and "Chatroom
+ * Management" lines: the Leader's top hat with its gold band, the Chief of Staff's headset with
+ * its boom mic and cyan light, and the room admin's gold star badge. Rows of `PROP_INKS` letters,
+ * `.` clear, all nine wide. */
+export const INSIGNIA = Object.freeze({
+  hat: [
+    '..KKKKK..',
+    '..KkKKK..',
+    '..KkKKK..',
+    '..KkKKK..',
+    '..GGGGG..',
+    '..ggggg..',
+    'KKKKKKKKK',
+  ],
+  headset: [
+    '..CcccC..',
+    '.C.....C.',
+    'C.......C',
+    'cc.....cc',
+    'cc.....cc',
+    'cC....Cc.',
+    '.....Cm..',
+  ],
+  badge: [
+    '....G....',
+    '...GYG...',
+    'GGGGYGGGG',
+    '.GGGYGGG.',
+    '..GGGGG..',
+    '.GGg.gGG.',
+    '.Gg...gG.',
+  ],
+});
+
+/** Icon `kind` (`hat`, `headset` or `badge`) as the cells to paint: `{ width, height, cells:
+ * [{ x, y, fill }] }`, `fill` a `#rrggbb` colour; `null` for another kind. The card draws them
+ * as an SVG built element by element (the World never parses markup). */
+export function insigniaCells(kind) {
+  const art = INSIGNIA[kind];
+  if (!art) return null;
+  const inks = new Map(PROP_INKS.map(([letter, n]) => [letter, '#' + (n >>> 0).toString(16).padStart(6, '0')]));
+  const cells = art.flatMap((row, y) => [...row].flatMap((ch, x) => (inks.has(ch) ? [{ x, y, fill: inks.get(ch) }] : [])));
+  return { width: art[0].length, height: art.length, cells };
+}
+
+/**
+ * What an agent holds, for its card: `{ chain: { role, label, icon }, rooms: { admin, other } }`.
+ * `chain` is its chain-of-command role (`role` a wire role as roleaction.js reads it) with the
+ * mark it wears (`hat`, `headset`, or `null` for a Member). `rooms.admin` names the rooms of
+ * `world` it is an admin of, sorted, and `rooms.other` counts those it is only a participant in.
+ */
+export function qualifications(world, key, role) {
+  const wire = role === 'chief_of_staff' || role === 'lead' ? role : 'member';
+  const chain = {
+    chief_of_staff: { role: wire, label: 'Chief of Staff', icon: 'headset' },
+    lead: { role: wire, label: 'Leader', icon: 'hat' },
+    member: { role: wire, label: 'Member', icon: null },
+  }[wire];
+  const lower = s => String(s).toLowerCase();
+  const admin = [];
+  let other = 0;
+  for (const room of world?.rooms?.values?.() ?? []) {
+    if (!(room.members || []).some(m => lower(m) === lower(key))) continue;
+    if ((room.admins || []).some(m => lower(m) === lower(key))) admin.push(room.name);
+    else other += 1;
+  }
+  admin.sort((a, b) => lower(a).localeCompare(lower(b)));
+  return { chain, rooms: { admin, other } };
+}

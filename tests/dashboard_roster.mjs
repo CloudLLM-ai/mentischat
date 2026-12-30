@@ -137,11 +137,11 @@ test('the cards, Overview table and Agents page share one Manage menu with Chain
 
   const chiefBtns = context.agentButtons(chief);
   assert.deepEqual(titles(chiefBtns), ['Chain of command', 'Chatroom Management']);
-  assert.deepEqual(roleBtns(chiefBtns), [['lead', 'Make Leader'], ['member', 'Make Member']]);
+  assert.deepEqual(roleBtns(chiefBtns), [['lead', 'Make Leader'], ['member', 'Demote Chief of Staff to Member']]);
 
   const leadBtns = context.agentButtons(lead);
   assert.deepEqual(titles(leadBtns), ['Chain of command', 'Chatroom Management']);
-  assert.deepEqual(roleBtns(leadBtns), [['chief', 'Make Chief of Staff'], ['member', 'Make Member']]);
+  assert.deepEqual(roleBtns(leadBtns), [['chief', 'Make Chief of Staff'], ['member', 'Demote Leader to Member']]);
   assert.match(leadBtns, /<summary[^>]*aria-label="[^"]*Vega/);
   assert.deepEqual([...leadBtns.matchAll(/data-act="([a-z]+)"[^>]*data-name="Vega"/g)].map(m => m[1]),
     ['message', 'agentrole', 'agentrole', 'agentkick', 'watch', 'agentdisconnect', 'agentderegister', 'agentdelete']);

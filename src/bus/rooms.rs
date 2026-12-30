@@ -1228,6 +1228,20 @@ impl State {
         Ok((super::history_page(&agent.name, &rows, next), signed))
     }
 
+    /// The posts [`room_unread`](Self::room_unread) counts, added to `out`:
+    /// in each of `rooms` that `agent` is a member of, the retained posts
+    /// from others past its read mark. The caller holds `agent`'s lock; each
+    /// room's is taken in turn, the codebase's order.
+    pub(super) fn room_waiting(&self, agent: &Agent, rooms: &[Arc<Room>], out: &mut Vec<Arc<Msg>>) {
+        let key = Key::fold(&agent.name);
+        for room in rooms {
+            let st = room.inner.lock();
+            if let Some(member) = st.members.get(key.as_str()) {
+                out.extend(st.unread_after(&agent.name, member.cursor).cloned());
+            }
+        }
+    }
+
     /// Unread room messages for `agent`, over every room it is in.
     pub(super) fn room_unread(&self, agent: &Agent, rooms: &[Arc<Room>]) -> usize {
         let key = Key::fold(&agent.name);

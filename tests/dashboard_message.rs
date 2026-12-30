@@ -328,3 +328,60 @@ async fn a_room_message_the_feed_never_saw_is_read_from_the_room() {
     .await;
     assert_eq!((status, m["error"].clone()), (404, json!("message_gone")));
 }
+
+/// `GET /dashboard/api/agents/{agent}/unread`: what waits for an agent, direct
+/// mail and room posts, oldest first, read-only, its text behind the same
+/// previews setting, and only behind the session.
+#[tokio::test]
+async fn an_agents_unread_messages_are_listed_without_reading_them() {
+    let (_d, bus, app) = app();
+    let direct = traffic(&bus).await;
+    let (status, _, _) = call(&app, get("/dashboard/api/agents/orion/unread", None)).await;
+    assert_eq!(status, 401);
+    let cookie = login(&app).await;
+
+    let path = "/dashboard/api/agents/orion/unread";
+    let (status, u, body) = call(&app, get(path, Some(&cookie))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(u["agent"], "Orion");
+    assert_eq!(
+        u["total"], 2,
+        "the lobby post and the direct message: {body}"
+    );
+    let messages = u["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    // Oldest first: Vega's encrypted lobby post, then the signed direct message.
+    assert_eq!(messages[0]["room"], "lobby");
+    assert_eq!(messages[0]["encrypted"], true);
+    assert_eq!(messages[0]["text"], Value::Null);
+    assert!(!body.contains("beef"), "no ciphertext: {body}");
+    assert_eq!(messages[1]["id"], direct);
+    assert_eq!(messages[1]["text"], LONG);
+    assert_eq!(messages[1]["verified"], true);
+    assert_eq!(messages[1]["hidden"], false);
+
+    // Looking read nothing.
+    assert_eq!(
+        bus.waiting(&common::name("Orion"), 10).await.unwrap().total,
+        2
+    );
+
+    // With previews off the text is hidden, the message is not.
+    call(
+        &app,
+        post("/dashboard/api/previews", &cookie, json!({ "on": false })),
+    )
+    .await;
+    let (_, u, _) = call(&app, get(path, Some(&cookie))).await;
+    assert_eq!(u["messages"][1]["text"], Value::Null);
+    assert_eq!(u["messages"][1]["hidden"], true);
+    assert_eq!(u["previews"], false);
+
+    // An unknown agent is unregistered, a bad name invalid.
+    let (status, e, _) = call(
+        &app,
+        get("/dashboard/api/agents/nobody/unread", Some(&cookie)),
+    )
+    .await;
+    assert_eq!((status, e["error"].clone()), (404, json!("unregistered")));
+}

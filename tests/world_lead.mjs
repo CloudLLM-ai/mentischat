@@ -15,6 +15,7 @@ import {
   agentRole,
   isRoleAction,
   roleActionIds,
+  roleActionLabel,
   roleFailureText,
   roleRequest,
   roleResultText,
@@ -93,9 +94,18 @@ test('chain-of-command actions are defined once for all three roles, with exact 
   assert.equal(ROOM_SECTION_TITLE, 'Chatroom Management');
   assert.equal(ROLE_ACTIONS.chief.label, 'Make Chief of Staff');
   assert.equal(ROLE_ACTIONS.lead.label, 'Make Leader');
-  assert.equal(ROLE_ACTIONS.member.label, 'Make Member');
+  assert.equal(ROLE_ACTIONS.member.label, 'Demote to Member');
+  // The Member button names the role it takes away; the others keep their own label.
+  assert.equal(roleActionLabel('member', { role: 'lead' }), 'Demote Leader to Member');
+  assert.equal(roleActionLabel('member', { role: 'chief_of_staff' }), 'Demote Chief of Staff to Member');
+  assert.equal(roleActionLabel('unlead', 'lead'), 'Demote Leader to Member');
+  assert.equal(roleActionLabel('member', { lead: true }), 'Demote Leader to Member');
+  assert.equal(roleActionLabel('member', {}), 'Demote to Member');
+  assert.equal(roleActionLabel('lead', { role: 'chief_of_staff' }), 'Make Leader');
+  assert.equal(roleActionLabel('chief', { role: 'lead' }), 'Make Chief of Staff');
+  assert.equal(roleActionLabel('nonsense', { role: 'lead' }), '');
   assert.equal(ROOM_ROLE_LABELS.promote, 'Make Admin');
-  assert.equal(ROOM_ROLE_LABELS.demote, 'Make Participant');
+  assert.equal(ROOM_ROLE_LABELS.demote, 'Demote Admin to Participant');
   assert.deepEqual(ROLE_LABELS, { chief_of_staff: 'Chief of Staff', lead: 'Leader', member: 'Member' });
 
   // Reads wire role with fallback to legacy lead boolean.
@@ -215,9 +225,9 @@ test('the dashboard serves the shared module', () => {
 test('the buttons use the exact new labels everywhere and drop the old ones', () => {
   assert.equal(ACTIONS.chief.label, 'Make Chief of Staff');
   assert.equal(ACTIONS.lead.label, 'Make Leader');
-  assert.equal(ACTIONS.member.label, 'Make Member');
+  assert.equal(ACTIONS.member.label, 'Demote to Member');
   assert.equal(ACTIONS.promote.label, 'Make Admin');
-  assert.equal(ACTIONS.demote.label, 'Make Participant');
+  assert.equal(ACTIONS.demote.label, 'Demote Admin to Participant');
   const html = read('../src/dashboard_static/index.html');
-  assert.doesNotMatch(html, /'Make ChatRoom Admin'|'Make lead'|'Make member'|'Make participant'/, 'no old labels remain');
+  assert.doesNotMatch(html, /'Make ChatRoom Admin'|'Make lead'|'Make member'|'Make participant'|'Make Member'|'Make Participant'/, 'no old labels remain');
 });

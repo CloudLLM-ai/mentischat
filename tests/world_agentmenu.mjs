@@ -46,24 +46,24 @@ test('in a room: two titled sections (Chain of command, Chatroom Management) and
   ]);
   assert.deepEqual(ids(sections[2].actions), ['whisper', 'last', 'follow', 'disconnect', 'deregister', 'delete']);
 
-  // A room admin who is a Leader gets Make Chief of Staff + Make Member, and Make Participant.
+  // A room admin who is a Leader gets Make Chief of Staff + Demote Leader to Member, and Demote Admin to Participant.
   const vega = agentActionSections({ name: 'VEGA', role: 'lead' }, { operator: 'operator', room: lobby });
   assert.deepEqual(vega[0].actions.map(a => [a.id, a.label]), [
     ['chief', 'Make Chief of Staff'],
-    ['member', 'Make Member'],
+    ['member', 'Demote Leader to Member'],
   ]);
   assert.deepEqual(vega[1].actions.map(a => [a.id, a.label]), [
-    ['demote', 'Make Participant'],
+    ['demote', 'Demote Admin to Participant'],
     ['kick', 'Kick from this room'],
     ['ban', 'Ban from this room'],
     ['kick-all', 'Kick from all eligible rooms'],
   ]);
 
-  // A Chief of Staff gets Make Leader and Make Member.
+  // A Chief of Staff gets Make Leader and Demote Chief of Staff to Member.
   const alpha = agentActionSections({ name: 'Alpha', role: 'chief_of_staff' }, { operator: 'Operator', room: lobby });
   assert.deepEqual(alpha[0].actions.map(a => [a.id, a.label]), [
     ['lead', 'Make Leader'],
-    ['member', 'Make Member'],
+    ['member', 'Demote Chief of Staff to Member'],
   ]);
 
   // Legacy lead boolean fallback when role is absent.
@@ -239,5 +239,5 @@ test('the World holds Kick all results with skipped rooms, renders sectioned car
   assert.match(css, /\.w3d-held \{[^}]*pointer-events: auto/);
   assert.match(css, /\.w3d-card-section-title \{/);
   assert.equal(ACTIONS.promote.label, 'Make Admin');
-  assert.equal(ACTIONS.demote.label, 'Make Participant');
+  assert.equal(ACTIONS.demote.label, 'Demote Admin to Participant');
 });

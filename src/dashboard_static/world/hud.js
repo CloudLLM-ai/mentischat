@@ -147,10 +147,12 @@ export function buildHud(root, handlers) {
   d.cardName = el('h2', { class: 'w3d-card-name' });
   d.cardRuns = el('div', { class: 'w3d-card-line' });
   d.cardStatus = el('div', { class: 'w3d-card-line' });
+  // What it holds: its chain-of-command role and the rooms it administers, with the marks it wears.
+  d.cardQuals = el('div', { class: 'w3d-card-quals' });
   d.cardKey = el('div', { class: 'w3d-card-line w3d-card-key' });
   d.cardBody = el('div', { class: 'w3d-card-body' });
   d.card = el('section', { class: 'w3d-card', hidden: true, role: 'dialog', 'aria-label': 'Agent', 'aria-modal': 'false' },
-    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardRuns, d.cardStatus, d.cardKey)),
+    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardRuns, d.cardStatus, d.cardQuals, d.cardKey)),
     d.cardBody);
 
   d.toast = el('div', { class: 'w3d-toast', role: 'status', 'aria-live': 'polite' });

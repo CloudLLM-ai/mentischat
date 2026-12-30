@@ -12,6 +12,7 @@ import {
   agentRole,
   isRoleAction,
   roleActionIds,
+  roleActionLabel,
   roleRequest,
   roleResultText,
   roleFailureText,
@@ -174,7 +175,10 @@ export class RoomPanel {
       for (const { agent, chainRole, chainActions } of chainMembers) {
         const row = el('div', { class: 'w3d-room-row' },
           el('span', { text: `${agent} · ${ROLE_LABELS[chainRole]}` }),
-          ...chainActions.map(op => button(labels[op], () => this.run(op, { agent }), `${labels[op]} ${agent}`)));
+          ...chainActions.map(op => {
+            const text = roleActionLabel(op, chainRole);
+            return button(text, () => this.run(op, { agent }), `${text} ${agent}`);
+          }));
         chainSection.append(row);
       }
     } else {

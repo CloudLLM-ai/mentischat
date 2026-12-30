@@ -133,13 +133,13 @@ function wireChatPalette() {
 const chainTitle = () => ROLE?.CHAIN_SECTION_TITLE || 'Chain of command';
 const roomTitle = () => ROLE?.ROOM_SECTION_TITLE || 'Chatroom Management';
 const roomPromoteLabel = () => ROLE?.ROOM_ROLE_LABELS?.promote || 'Make Admin';
-const roomDemoteLabel = () => ROLE?.ROOM_ROLE_LABELS?.demote || 'Make Participant';
+const roomDemoteLabel = () => ROLE?.ROOM_ROLE_LABELS?.demote || 'Demote Admin to Participant';
 // The menu entries that change `a` (an overview agent) in the chain of command.
 function roleItems(a) {
   if (!ROLE || !a) return '';
   return ROLE.roleActionIds(a).map(id => {
     const act = ROLE.ROLE_ACTIONS[id];
-    return menuItem(`data-act="agentrole" data-role="${id}" data-name="${esc(a.name)}"`, act.label, act.hint);
+    return menuItem(`data-act="agentrole" data-role="${id}" data-name="${esc(a.name)}"`, ROLE.roleActionLabel(id, a), act.hint);
   }).join('');
 }
 async function roleAction(id, name) {
@@ -319,6 +319,8 @@ const agentMembers = r => r.members.filter(m => !isMe(m.agent));
 function me() { const op = state.overview && state.overview.dashboard.operator; return op ? op.name : null; }
 function isMe(name) { return me() && lower(name) === lower(me()); }
 // The posts in room `r` the operator has not been shown.
+// "N unread" made a link to the page that lists what waits for `name` (#unread/NAME).
+const unreadLink = (name, html) => `<a class="unread-link" href="#unread/${enc(name)}" title="See the messages waiting for ${esc(name)}">${html}</a>`;
 const roomUnread = r => r.members.find(m => isMe(m.agent))?.unread || 0;
 
 // Where the operator stands in room `r`.
@@ -342,7 +344,7 @@ function setNav() {
   closeNav();
 }
 
-const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings'];
+const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings', 'unread'];
 function route() {
   renderSeq++;
   state.newRoom = false;
@@ -351,6 +353,7 @@ function route() {
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
   state.room = state.view === 'rooms' && arg ? arg : null;
   if (state.view === 'mail' && arg) state.mailTo = arg;
+  if (state.view === 'unread') state.unread = { agent: arg || '', page: null, error: null };
   const wanted = msg && arg && (state.view === 'rooms' || state.view === 'mail') ? { view: state.view, key: lower(arg), id: msg } : null;
   const same = wanted && state.highlight && ['view', 'key', 'id'].every(k => state.highlight[k] === wanted[k]);
   if (!same) state.highlight = wanted ? { ...wanted, status: 'seeking', scrolled: false } : null;
@@ -359,6 +362,7 @@ function route() {
   render();
   if (state.room) loadChat(true);
   if (state.view === 'mail') loadMail(true);
+  if (state.view === 'unread') loadUnread();
   if (state.view === 'logs') loadLogs();
   if (state.view === 'stats') loadStats();
   if (state.view === 'settings' && state.envOpen) loadEnv();
@@ -367,6 +371,7 @@ function route() {
 
 function render() {
   if (state.view === 'world') return renderWorld();
+  if (state.view === 'unread') return renderUnread();
   if (state.view === 'activity') return renderActivity();
   if (state.view === 'logs') return renderLogs();
   if (state.view === 'stats') return renderStats();
@@ -527,7 +532,7 @@ const AGENT_CELLS = {
   harness: { label: 'Harness / model', cls: 'runs', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
   listening: { label: 'Status', cell: a => listenBadge(a.presence) },
   rooms: { label: 'Rooms', cls: 'n wide', cell: a => a.rooms, under: a => `${a.rooms} room${a.rooms === 1 ? '' : 's'}` },
-  unread: { label: 'Unread', cls: 'n', title: 'Direct and room messages waiting', has: a => a.queued, cell: a => `<span>${unreadCount(a)}</span>` },
+  unread: { label: 'Unread', cls: 'n', title: 'Direct and room messages waiting', has: a => a.queued, cell: a => `<span>${a.queued ? unreadLink(a.name, unreadCount(a)) : unreadCount(a)}</span>` },
   seen: { label: 'Last seen', cell: a => ago(a.seenSecsAgo) },
   key: { label: 'Key', cls: 'wide', cell: a => fp(a.fingerprint) },
   details: { label: 'Details', cls: 'details', title: 'Last read, wake evidence and key', cell: a => agentDetails(a) },
@@ -591,7 +596,7 @@ function partyMember(a) {
       ${a.description ? `<p class="party-desc">${esc(a.description)}</p>` : ''}
       ${runs ? `<p class="party-runs">${runs}</p>` : ''}
       <dl class="party-stats">
-        <div${a.queued ? ' class="has"' : ''}><dt title="Direct and room messages waiting">Unread</dt><dd>${num(a.queued)}</dd></div>
+        <div${a.queued ? ' class="has"' : ''}><dt title="Direct and room messages waiting">Unread</dt><dd>${a.queued ? unreadLink(a.name, num(a.queued)) : num(a.queued)}</dd></div>
         <div><dt>Rooms</dt><dd>${a.rooms}</dd></div>
         <div><dt>Seen</dt><dd>${ago(a.seenSecsAgo)}</dd></div>
       </dl>
@@ -612,7 +617,7 @@ function attention(o) {
   return mail.concat(o.agents.flatMap(a => {
     const p = a.presence, n = `<strong>${esc(agentLabel(a))}</strong>`;
     if (state.takeovers.get(a.name)?.until > Date.now()) return [row(`A second session connected as ${n} and cut off the first`, go('watch', a.name, 'Traffic'))];
-    if (p && !p.listening && a.queued) return [row(`${n} is away with ${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`, go('message', a.name, 'Message'))];
+    if (p && !p.listening && a.queued) return [row(`${n} is away with ${unreadLink(a.name, `${num(a.queued)} unread message${a.queued === 1 ? '' : 's'}`)}`, go('message', a.name, 'Message'))];
     return [];
   }), o.rooms.filter(r => r.paused).map(r => row(`The room <strong>${esc(r.room)}</strong> is paused: only admins can post`, `<a class="btn btn-sm" href="#rooms/${enc(r.room)}">Open</a>`)));
 }
@@ -979,7 +984,7 @@ function renderRoom() {
     const items = chain + roomActions;
     const actions = god || !items ? '' : menu('Manage', items, m.agent);
     const badge = known && MentisAgents.role(known) !== 'member' ? ` ${roleBadge(known)}` : '';
-    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong>${badge}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong>${badge}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${unreadLink(m.agent, `${m.unread} unread`)}` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -1258,6 +1263,40 @@ async function loadChat(reset) {
   }
   if (state.view === 'rooms' && state.room === room) drawChat(r, st);
   if (state.highlight && state.highlight.view === 'rooms' && state.highlight.key === lower(room)) seekHighlight();
+}
+
+// The messages waiting for one agent (#unread/NAME): what its unread count counts, newest at
+// the bottom, read-only. Looking reads nothing: the agent still finds them all.
+function renderUnread() {
+  const u = state.unread || { agent: '' };
+  const back = '<a class="back-link" href="#agents"><span aria-hidden="true">←</span> Agents</a>';
+  const total = u.page?.total ?? 0, shown = u.page?.messages?.length ?? 0;
+  const sub = u.page ? `${num(total)} message${total === 1 ? '' : 's'} waiting${shown < total ? `; the newest ${num(shown)} are shown` : ''}. Looking does not mark them read.` : '';
+  const hidden = u.page?.messages?.some(m => m.hidden) ? '<p class="muted">Message text is hidden while message previews are off (Activity).</p>' : '';
+  const where = m => `<div class="unread-where muted">${m.room ? `in <a href="#rooms/${enc(m.room)}">${esc(m.room)}</a>` : 'direct message'}</div>`;
+  const list = u.error ? `<div class="muted">${esc(u.error)}</div>`
+    : !u.page ? '<div class="muted">Loading…</div>'
+    : shown ? u.page.messages.map(m => where(m) + chatMessage(m.hidden ? { ...m, text: '(hidden)' } : m)).join('')
+    : '<div class="muted">Nothing is waiting.</div>';
+  app.innerHTML = `${pageHead(`Unread for ${esc(u.agent)}`, sub, { back, actions: `<a class="btn btn-sm" href="#mail/${enc(u.agent)}">Message ${esc(u.agent)}</a>` })}
+    ${hidden}<section class="card chat-card" aria-label="Messages waiting for ${esc(u.agent)}"><div class="chat"><div class="log" id="unread-log" tabindex="0">${list}</div></div></section>`;
+  const log = $('unread-log');
+  if (log) log.scrollTop = log.scrollHeight;
+}
+
+async function loadUnread() {
+  const u = state.unread;
+  if (!u?.agent) return;
+  try {
+    const page = await api(`/agents/${enc(u.agent)}/unread`);
+    if (state.unread !== u) return;
+    u.page = page;
+    u.agent = page.agent || u.agent;
+  } catch (e) {
+    if (state.unread !== u) return;
+    u.error = e.message;
+  }
+  if (state.view === 'unread') renderUnread();
 }
 
 function renderMail() {

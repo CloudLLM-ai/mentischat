@@ -90,9 +90,10 @@ pub use model::OperatorSelf;
 pub use model::{
     parse_duration, AgentOverview, AgentRole, DiscardOutcome, HistoryPage, InboxPage, KeyProof,
     Message, Overview, ParseAgentRoleError, Presence, Reach, RegisterOutcome, Registration,
-    Retention, RosterEntry, RosterListing, SendReceipt, Stats, SweepOutcome, WakeEvidence,
-    MAX_BATCH, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES, MAX_PENDING_PER_AGENT,
-    MAX_RETURN_BYTES, MAX_ROSTER, MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT, MAX_WAIT_MS,
+    Retention, RosterEntry, RosterListing, SendReceipt, Stats, SweepOutcome, WaitingMail,
+    WakeEvidence, MAX_BATCH, MAX_BODY_BYTES, MAX_DESCRIPTION_BYTES, MAX_METADATA_BYTES,
+    MAX_PENDING_PER_AGENT, MAX_RETURN_BYTES, MAX_ROSTER, MAX_TOTAL_MESSAGES, MAX_WAITERS_PER_AGENT,
+    MAX_WAIT_MS,
 };
 pub use model::{
     LeaveOutcome, RoomEntry, RoomInfo, RoomListing, DEFAULT_ROOM_CAPACITY, MAX_RETAINED_BYTES,
@@ -1676,6 +1677,62 @@ impl Bus {
             agents,
             next,
             suggestions,
+        })
+    }
+
+    /// The messages waiting for `name`: the ones its unread count counts,
+    /// the newest `limit` of them (at least 1), oldest first, with how many
+    /// wait in all. For the operator, who sees what an agent has not read yet.
+    ///
+    /// Read-only: nothing is marked read, leased or delivered, and
+    /// `last_seen` does not move.
+    ///
+    /// # Errors
+    ///
+    /// `unregistered` when `name` is not on the roster; `shutting_down` once
+    /// the bus is closed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// use mentischat::bus::Bus;
+    /// use mentischat::names::AgentName;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let bus = Bus::new(dir.path()).unwrap();
+    /// let (vega, orion) = (AgentName::parse("Vega").unwrap(), AgentName::parse("Orion").unwrap());
+    /// bus.register(&vega).await.unwrap();
+    /// bus.register(&orion).await.unwrap();
+    /// bus.send(&vega, &orion, "first".into()).await.unwrap();
+    /// bus.send(&vega, &orion, "second".into()).await.unwrap();
+    ///
+    /// let waiting = bus.waiting(&orion, 1).await.unwrap();
+    /// assert_eq!(waiting.total, 2);
+    /// assert_eq!(waiting.messages.len(), 1);
+    /// assert_eq!(waiting.messages[0].body, "second");
+    /// // Still unread: looking did not read it.
+    /// assert_eq!(bus.waiting(&orion, 10).await.unwrap().total, 2);
+    /// # });
+    /// ```
+    pub async fn waiting(&self, name: &AgentName, limit: usize) -> Result<WaitingMail, MailErr> {
+        let state = self.open()?;
+        let agent = state.agent(name.as_str(), Key::fold(name.as_str()).as_str())?;
+        let mut msgs: Vec<Arc<log::Msg>> = {
+            let st = agent.inner.lock();
+            let mut msgs: Vec<_> = st.unread.iter().cloned().collect();
+            msgs.extend(st.waiting_leases(&agent).into_iter().map(|l| l.msg.clone()));
+            state.room_waiting(&agent, &st.rooms, &mut msgs);
+            msgs
+        };
+        msgs.sort_unstable_by_key(|m| m.id);
+        msgs.dedup_by_key(|m| m.id);
+        let total = msgs.len();
+        let skip = total.saturating_sub(limit.max(1));
+        Ok(WaitingMail {
+            agent: agent.name.to_string(),
+            messages: msgs[skip..].iter().map(|m| m.to_wire()).collect(),
+            total,
         })
     }
 

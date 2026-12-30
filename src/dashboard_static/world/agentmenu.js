@@ -8,7 +8,8 @@
 // Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
 // with `{ agent }`. Agent-wide actions are the Agents page's:
 // `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make Chief of
-// Staff, Make Leader and Make Member are `POST /dashboard/api/agents/{name}/role`
+// Staff, Make Leader and the Member button (Demote Leader to Member, Demote Chief of Staff to
+// Member) are `POST /dashboard/api/agents/{name}/role`
 // (roleaction.js). A whisper is a signed direct message, `POST /dashboard/api/direct` with
 // `{ to, text }`. None of them is ever offered for, or sent about, the Operator itself.
 
@@ -20,6 +21,7 @@ import {
   agentRole,
   isRoleAction,
   roleActionIds,
+  roleActionLabel,
   roleRequest,
   roleResultText,
   roleFailureText,
@@ -90,7 +92,8 @@ export function agentActionSections(agent, { operator = null, room = null } = {}
   if (member && !room.secure) otherIds.push('last');
   otherIds.push('follow', 'disconnect', 'deregister', 'delete');
   return [
-    { id: 'chain', title: CHAIN_SECTION_TITLE, actions: chainIds.map(action) },
+    // The Member button names the role it takes away (Demote Leader to Member).
+    { id: 'chain', title: CHAIN_SECTION_TITLE, actions: chainIds.map(id => ({ ...action(id), label: roleActionLabel(id, agent) })) },
     { id: 'room', title: ROOM_SECTION_TITLE, actions: roomIds.map(action) },
     { id: 'other', title: null, actions: otherIds.map(action) },
   ];

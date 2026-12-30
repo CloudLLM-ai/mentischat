@@ -28,7 +28,7 @@ export const ROLE_LABELS = Object.freeze({
 /** Exact button labels for changing an agent's chat room standing. */
 export const ROOM_ROLE_LABELS = Object.freeze({
   promote: 'Make Admin',
-  demote: 'Make Participant',
+  demote: 'Demote Admin to Participant',
 });
 
 /** Chain-of-command action ids, in menu order. */
@@ -48,10 +48,27 @@ export const ROLE_ACTIONS = Object.freeze({
   }),
   member: Object.freeze({
     role: 'member',
-    label: 'Make Member',
+    label: 'Demote to Member',
     hint: 'An ordinary agent in the chain of command',
   }),
 });
+
+/** What the Member button says for an agent holding each higher role: it names the demotion. */
+const DEMOTE_LABELS = Object.freeze({
+  chief_of_staff: 'Demote Chief of Staff to Member',
+  lead: 'Demote Leader to Member',
+});
+
+/**
+ * The exact button label of role action `id` for `agent` (an agent record or a wire role):
+ * the Member action names the role it takes away ("Demote Leader to Member", "Demote Chief of
+ * Staff to Member"); every other action, and an unknown role, keeps its own label.
+ */
+export function roleActionLabel(id, agent) {
+  const key = normalizeRoleAction(id);
+  if (!key) return '';
+  return (key === 'member' && DEMOTE_LABELS[agentRole(agent)]) || ROLE_ACTIONS[key].label;
+}
 
 /**
  * Read an agent's wire role (`'chief_of_staff' | 'lead' | 'member'`) from an agent record

@@ -90,7 +90,7 @@ test('typing / at the start opens commands and filters as you type; // or plain 
   assert.deepEqual(c.items.map(i => [i.label, i.desc]), [['/chief', 'Make Chief of Staff']]);
 
   const m = matchPalette('/m', WORLD_HALL);
-  assert.deepEqual(m.items.map(i => [i.label, i.desc]), [['/member', 'Make Member']]);
+  assert.deepEqual(m.items.map(i => [i.label, i.desc]), [['/member', 'Demote to Member']]);
 
   assert.equal(matchPalette('/zzz', WORLD_HALL), null);
 

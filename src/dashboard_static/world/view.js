@@ -31,7 +31,7 @@ import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
-import { adminKeys, chiefKeys, leadKeys, leaderKeys, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
+import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -2002,6 +2002,38 @@ class WorldView {
     this.dom.cardStatus.textContent = [about.status, about.waiting, home && `inside the room ${home}`].filter(Boolean).join(' · ');
   }
 
+  /** The card's two lines of what its agent holds, each with the mark the World draws on it:
+   * its chain-of-command role (the Leader's hat, the Chief of Staff's headset) and the rooms it
+   * administers (the badge). Nothing for the Conductor. */
+  drawQualifications(q) {
+    const box = this.dom.cardQuals;
+    box.hidden = !q;
+    if (!q) { box.replaceChildren(); return; }
+    const line = (title, icon, text) => {
+      const mark = el('span', { class: 'w3d-insignia-slot' });
+      const art = icon && insigniaCells(icon);
+      if (art) {
+        // Decorative (the text beside it says what it means), painted cell by cell at 2 pixels a
+        // cell, kept crisp by CSS.
+        const px = 2, c = el('canvas', { class: 'w3d-insignia', 'aria-hidden': 'true' });
+        c.width = art.width * px;
+        c.height = art.height * px;
+        const g = c.getContext('2d');
+        for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
+        mark.append(c);
+      }
+      return el('div', { class: 'w3d-qual' },
+        el('span', { class: 'w3d-qual-title', text: title }), mark, el('span', { class: 'w3d-qual-text', text }));
+    };
+    const { admin, other } = q.rooms;
+    const rooms = admin.length
+      ? `Admin of ${admin.join(', ')}${other ? ` · participant in ${other} more` : ''}`
+      : other ? `Participant in ${other} room${other === 1 ? '' : 's'}` : 'In no room';
+    box.replaceChildren(
+      line('Chain of command', q.chain.icon, q.chain.label),
+      line('Chatroom Management', admin.length ? 'badge' : null, rooms));
+  }
+
   drawCard(keepFocus = false) {
     const c = this.card, d = this.dom;
     if (!c) return;
@@ -2014,6 +2046,7 @@ class WorldView {
     d.cardRuns.textContent = about.runs;
     this.showCardStatus();
     d.cardKey.textContent = `key ${about.key}`;
+    this.drawQualifications(operator ? null : qualifications(this.world, c.key, about.role));
     const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     const body = [];
     const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });

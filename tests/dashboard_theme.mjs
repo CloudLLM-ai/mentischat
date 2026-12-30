@@ -45,9 +45,9 @@ test('the overview shows the agents as a party, each with its portrait', () => {
   assert.match(vega, /<span class="portrait" aria-hidden="true"><svg class="avatar"/);
   assert.match(vega, /data-act="message" data-name="Vega"/);
   assert.match(vega, /&lt;b&gt;bold&lt;\/b&gt;/, 'the description is escaped');
-  assert.match(vega, /Unread<\/dt><dd>5<\/dd>/, 'a card shows the number alone');
+  assert.match(vega, /Unread<\/dt><dd><a class="unread-link" href="#unread\/Vega"[^>]*>5<\/a><\/dd>/, 'a card shows the number alone, a link to what waits');
   vm.runInContext('ACTIONS', context).layout({ dataset: { layout: 'table' } });
-  assert.match(app.innerHTML, /<td data-label="Unread" class="n has"><span>5 <small class="muted">2 direct, 3 in rooms<\/small><\/span><\/td>/);
+  assert.match(app.innerHTML, /<td data-label="Unread" class="n has"><span><a class="unread-link" href="#unread\/Vega"[^>]*>5 <small class="muted">2 direct, 3 in rooms<\/small><\/a><\/span><\/td>/);
 });
 
 test('the operator is You: a tile and a line for its direct mail, and no count without it', () => {
@@ -400,11 +400,11 @@ test('a room marks Chief of Staff and Leader beside room roles, and sections eac
   for (const name of ['Rigel', 'Gone']) assert.doesNotMatch(row(name), /class="badge/, name);
 
   assert.deepEqual(titles(row('Alpha')), ['Chain of command', 'Chatroom Management']);
-  assert.deepEqual(labels(row('Alpha')), ['Make Leader', 'Make Member', 'Make Admin', 'Kick', 'Ban']);
+  assert.deepEqual(labels(row('Alpha')), ['Make Leader', 'Demote Chief of Staff to Member', 'Make Admin', 'Kick', 'Ban']);
   assert.deepEqual(titles(row('Heron')), ['Chain of command', 'Chatroom Management']);
-  assert.deepEqual(labels(row('Heron')), ['Make Chief of Staff', 'Make Member', 'Make Admin', 'Kick', 'Ban']);
+  assert.deepEqual(labels(row('Heron')), ['Make Chief of Staff', 'Demote Leader to Member', 'Make Admin', 'Kick', 'Ban']);
   assert.deepEqual(titles(row('Rigel')), ['Chain of command', 'Chatroom Management']);
-  assert.deepEqual(labels(row('Rigel')), ['Make Chief of Staff', 'Make Leader', 'Make Participant', 'Kick', 'Ban']);
+  assert.deepEqual(labels(row('Rigel')), ['Make Chief of Staff', 'Make Leader', 'Demote Admin to Participant', 'Kick', 'Ban']);
   assert.doesNotMatch(row('You (Operator)'), /<details class="menu"/, 'operator has no Manage menu');
   assert.match(app.innerHTML, /<div class="menu-title">Chatroom Management<\/div><button[^>]*data-op="pause"/, 'room Manage menu is under Chatroom Management');
 });
@@ -520,7 +520,7 @@ test('the overview lists what needs the operator, escaped', () => {
   context.renderOverview();
   const list = app.innerHTML.split('<ul class="todo">')[1].split('</ul>')[0];
   assert.equal(list.split('<li>').length - 1, 3);
-  assert.match(list, /<strong>Vega<\/strong> is away with 5 unread messages/);
+  assert.match(list, /<strong>Vega<\/strong> is away with <a class="unread-link" href="#unread\/Vega"[^>]*>5 unread messages<\/a>/);
   assert.match(list, /A second session connected as <strong>&lt;i&gt;Two&lt;\/i&gt;<\/strong>/);
   assert.match(list, /The room <strong>hush<\/strong> is paused/);
   assert.doesNotMatch(list, /<i>/);
@@ -739,7 +739,7 @@ test('a room\'s name in Stats does not break inside the word', () => {
 
 test('a card row has one value beside its label, so a number stays with its detail', () => {
   const { app, context, state } = page();
-  assert.match(context.agentCells(state.overview.agents[0], ['unread']), /^<td data-label="Unread"[^>]*><span>5 <small[^>]*>2 direct, 3 in rooms<\/small><\/span><\/td>$/);
+  assert.match(context.agentCells(state.overview.agents[0], ['unread']), /^<td data-label="Unread"[^>]*><span><a class="unread-link" href="#unread\/Vega"[^>]*>5 <small[^>]*>2 direct, 3 in rooms<\/small><\/a><\/span><\/td>$/);
   state.overview.rooms = [{room: 'app-team', public: true, signed: true, members: [{agent: 'Vega', role: 'admin'}], invited: ['Orion'], banned: [], messages: 0}];
   context.renderRooms();
   assert.match(app.innerHTML, /data-label="Members" class="n"><span>1 <span class="muted">\+1 invited<\/span><\/span><\/td>/);

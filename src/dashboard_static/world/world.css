@@ -94,7 +94,7 @@
   border-radius: 3px; box-shadow: var(--w-rim); image-rendering: pixelated;
 }
 .w3d-hint {
-  position: absolute; left: 50%; top: 12px; transform: translateX(-50%); z-index: 3; font-family: var(--w-px-sm); font-size: 12px;
+  position: absolute; left: calc((100% - var(--w3d-panel, 0px)) / 2); top: 12px; transform: translateX(-50%); z-index: 3; font-family: var(--w-px-sm); font-size: 12px;
   padding: 6px 10px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px; color: var(--w-gold);
 }
 /* The replay: label, play, the time shown, speed and Live on one row, the slider on its own full row below. */

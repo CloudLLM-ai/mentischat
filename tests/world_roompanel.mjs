@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { affectsRoom, roomControls, roomRequest, RoomPanel } from '../src/dashboard_static/world/roompanel.js';
+import { affectsRoom, roomControls, RoomPanel } from '../src/dashboard_static/world/roompanel.js';
 
 function overview() {
   return {
@@ -22,26 +22,16 @@ test('only registered, available names can be invited, with case folded', () => 
   assert.equal(roomControls(overview(), 'gone'), null);
 });
 
-test('secure, unsigned and unseated rooms follow dashboard permissions', () => {
+test('an encrypted, unsigned or unseated room has no controls', () => {
   const o = overview(), r = o.rooms[0];
   r.encrypted = true;
-  assert.deepEqual(roomControls(o, r.room).members[1].actions, ['demote']);
-  assert.ok(roomControls(o, r.room).state.includes('Declared secure'));
+  assert.equal(roomControls(o, r.room).manage, false);
+  r.encrypted = false;
   r.signed = false;
   assert.equal(roomControls(o, r.room).manage, false);
   r.signed = true;
   o.dashboard.operator = null;
   assert.ok(roomControls(o, r.room).members.every(m => !m.actions.length));
-});
-
-test('room requests use the Rooms page paths and payloads', () => {
-  for (const op of ['kick', 'ban', 'unban', 'promote', 'demote', 'invite']) {
-    assert.deepEqual(roomRequest('a/b', op, 'A'), { path: '/rooms/a%2Fb/' + op, body: { agent: 'A' } });
-  }
-  assert.deepEqual(roomRequest('a b', 'pause', 'Break'), { path: '/rooms/a%20b/pause', body: { reason: 'Break' } });
-  assert.deepEqual(roomRequest('a', 'resume'), { path: '/rooms/a/resume', body: {} });
-  assert.throws(() => roomRequest('a', 'delete'));
-  assert.throws(() => roomRequest('a', 'ban'));
 });
 
 test('refresh for membership, room changes and registrations, ignoring traffic', () => {
@@ -88,8 +78,21 @@ test('kick and ban require an explicit second click, and cancel restores the row
     row.press(op);
     row.press('Cancel');
     row.press(op);
+    const asks = row.children[0].textContent;
+    if (op === 'Kick') assert.match(asks, /can join again unless the room is private/);
     assert.deepEqual(calls, []);
     row.press('Confirm ' + op);
-    assert.deepEqual(calls.pop(), [op.toLowerCase(), 'Two']);
+    assert.deepEqual(calls.pop(), [op.toLowerCase(), { agent: 'Two' }]);
   }
+});
+
+test('each button sends the request of the text box\'s command', async () => {
+  const sent = [];
+  const panel = Object.assign(Object.create(RoomPanel.prototype), { status: {}, body: {}, reason: {}, refresh() {},
+    session: { model: { room: 'a b' } }, api: async (path, { body }) => { sent.push([path, JSON.parse(body)]); } });
+  await panel.run('kick', { agent: 'Two' });
+  await panel.run('pause', { reason: 'Break' });
+  await panel.run('pause', { reason: '' });
+  await panel.run('resume');
+  assert.deepEqual(sent, [['/rooms/a%20b/kick', { agent: 'Two' }], ['/rooms/a%20b/pause', { reason: 'Break' }], ['/rooms/a%20b/pause', {}], ['/rooms/a%20b/resume', {}]]);
 });

@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(world): closing the conversation in a hall leaves an "Open chat" button in its corner, which opens it again. It takes the place of the top bar's Chat button; Tab works as before.
   - refactor(world): seven tips instead of 25, each shown once per visit, then the line goes. They keep what people miss, with one for Manage (G) in a hall, and leave the keys to the help card. "Show tips" closes the help card, which lay over them.
   - fix(world): the tip about an agent's card names its buttons as they are: Make ChatRoom Admin, Make lead and Follow. A test reads the names from the card.
   - fix(world): the tip line moves above the message box and the phone conversation, and fades between tips. A merge had dropped three closing brackets from the World's style sheet; a test now checks that every dashboard style sheet closes its blocks.

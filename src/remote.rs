@@ -762,6 +762,31 @@ async fn guard_scoped(
         return limited(retry);
     }
     let path = request.uri().path();
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| request.uri().host())
+        .unwrap_or_default()
+        .to_string();
+    let is_home_proof =
+        request.method() == Method::GET && path.trim_end_matches('/') == "/home/proof";
+    if !is_home_proof && !guard.bus.host_is_ours(&host) {
+        // Not an authentication failure: a misconfigured name must not lock
+        // every client out through the failure counter.
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                host = %host.chars().take(255).collect::<String>(),
+                "a request for a Host other than MENTISCHAT_PUBLIC_HOST was refused (421); a proxy must forward the Host clients dial"
+            );
+        }
+        return deny(
+            StatusCode::MISDIRECTED_REQUEST,
+            "misdirected",
+            "not this server's host",
+        );
+    }
     if path == "/dashboard" || path.starts_with("/dashboard/") {
         // A browser's own routes: the dashboard checks its PIN, its session
         // and the origin of every post. The general limit above still counts.
@@ -844,29 +869,6 @@ async fn guard_scoped(
         Access::Deny | Access::Public | Access::Open => unreachable!("answered above"),
     };
 
-    let host = parts
-        .headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| parts.uri.host())
-        .unwrap_or_default()
-        .to_string();
-    if !guard.bus.host_is_ours(&host) {
-        // Not an authentication failure: a misconfigured name must not lock
-        // every client out through the failure counter.
-        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::warn!(
-                host = %host.chars().take(255).collect::<String>(),
-                "a request for a Host other than MENTISCHAT_PUBLIC_HOST was refused (421); a proxy must forward the Host clients dial"
-            );
-        }
-        return deny(
-            StatusCode::MISDIRECTED_REQUEST,
-            "misdirected",
-            "not this server's host",
-        );
-    }
     let header_creds = parts
         .headers
         .get(header::AUTHORIZATION)

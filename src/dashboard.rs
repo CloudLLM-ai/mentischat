@@ -361,12 +361,19 @@ impl Dashboard {
     }
 
     /// The dashboard's address as this request reached it on the remote
-    /// listener: `https://HOST[:PORT]/dashboard` from a well-formed `Host`.
-    /// `None` on the loopback listener and for a malformed `Host`.
+    /// listener: `https://HOST[:PORT]/dashboard` from `MENTISCHAT_PUBLIC_HOST`
+    /// when configured, else from a well-formed `Host`. `None` on the loopback
+    /// listener and for a malformed `Host`.
     fn remote_page_url(&self, headers: &HeaderMap) -> Option<String> {
+        if !self.remote {
+            return None;
+        }
+        if let Some(public) = self.bus.public_host() {
+            return remote_url::valid_host(public)
+                .then(|| format!("https://{public}{DASHBOARD_PATH}"));
+        }
         let host = headers.get(header::HOST)?.to_str().ok()?;
-        (self.remote && remote_url::valid_host(host))
-            .then(|| format!("https://{host}{DASHBOARD_PATH}"))
+        remote_url::valid_host(host).then(|| format!("https://{host}{DASHBOARD_PATH}"))
     }
 
     /// CLI and WebSocket paths start at the daemon, not the dashboard page.

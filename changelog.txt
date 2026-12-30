@@ -1,4 +1,5 @@
 UNRELEASED
+  - The remote listener checks MENTISCHAT_PUBLIC_HOST on dashboard, open, public and MCP routes as well as signed ones, and the remote dashboard derives its advertised URL, prompts and invites from that host when configured.
   - Repeated full-sync room and direct mail reads wait for the earlier save and warn if it still fails.
   - Role changes now warn when they take effect in memory but cannot be saved to disk.
   - Shutdown waits for accepted role changes and refuses later ones.

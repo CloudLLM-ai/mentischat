@@ -239,3 +239,74 @@ async fn local_controls_stay_local_behind_a_loopback_proxy() {
         assert_eq!(call(&app, req).await.0, 403, "{method} {path}");
     }
 }
+
+/// With `MENTISCHAT_PUBLIC_HOST` set, the remote dashboard refuses another
+/// `Host` with `421` and derives its advertised URL, prompts and invites from
+/// the configured public host rather than the raw `Host` header.
+#[tokio::test]
+async fn remote_dashboard_enforces_and_derives_urls_from_public_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Arc::new(
+        Bus::new(&dir.path().join("dash"))
+            .unwrap()
+            .with_signatures_required()
+            .with_public_host("chat.example.com:9481"),
+    );
+    let addr: SocketAddr = "0.0.0.0:9481".parse().unwrap();
+    let app = mentischat::build_remote_router(b, addr, Some(config(dir.path(), None)))
+        .layer(MockConnectInfo(SocketAddr::from(([203, 0, 113, 9], 50000))));
+
+    // Wrong Host on dashboard routes is refused 421 before reaching login or API.
+    let bad_login = http::Request::get("/dashboard/login")
+        .header("host", "other.example.net")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, bad_login).await.0, 421);
+
+    // Matching Host in uppercase / trailing-dot form is accepted, and all URLs
+    // are derived from the configured normalized public host.
+    let variant_host = "CHAT.EXAMPLE.COM.:9481";
+    let cookie = login(&app, variant_host, "https").await;
+    let (status, text) = prompt(&app, variant_host, "https", &cookie, json!({})).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        text.contains("--server https://chat.example.com:9481"),
+        "{text}"
+    );
+    assert!(!text.contains("CHAT.EXAMPLE.COM."), "{text}");
+
+    let overview_req = http::Request::get("/dashboard/api/overview")
+        .header("host", variant_host)
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = call(&app, overview_req).await;
+    assert_eq!(status, 200, "{body}");
+    let overview: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        overview["dashboard"]["url"],
+        "https://chat.example.com:9481/dashboard"
+    );
+
+    let create = http::Request::post("/dashboard/api/rooms")
+        .header("host", variant_host)
+        .header("origin", format!("https://{variant_host}"))
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .header("x-mentischat-dashboard", "1")
+        .body(Body::from(json!({ "room": "vault" }).to_string()))
+        .unwrap();
+    assert_eq!(call(&app, create).await.0, 200);
+    let invite = http::Request::post("/dashboard/api/rooms/vault/invites")
+        .header("host", variant_host)
+        .header("origin", format!("https://{variant_host}"))
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .header("x-mentischat-dashboard", "1")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = call(&app, invite).await;
+    assert_eq!(status, 200, "{body}");
+    let invited: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(invited["server"], "https://chat.example.com:9481");
+}

@@ -325,3 +325,45 @@ async fn test_home_proof_input_and_rate_limits() {
     }
     assert_eq!(last, 429);
 }
+
+/// With a configured public host, open, public and MCP routes refuse another
+/// `Host` with `421`, while `/home/proof` keeps answering `404`.
+#[tokio::test]
+async fn test_public_host_applies_to_open_public_and_mcp_routes() {
+    let s = server_with(A, true, Some("chat.example.com"));
+    let vega = Keypair::from_seed([9; 32]);
+    let proof = vega.sign(&register_key_payload_for(
+        Binding::V2(HomeId::from_bytes(A)),
+        "vega",
+        &vega.public(),
+    ));
+    let wrong_host = "other.example.net";
+    let calls = [
+        call("GET", "/health"),
+        call("GET", "/home"),
+        call("POST", "/agents").body(json!({ "agent": "vega" })),
+        call("PUT", "/agents/vega/key")
+            .body(json!({ "public_key": vega.public().to_hex(), "signature": proof.to_hex() })),
+        call("POST", "/mcp").body(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        })),
+        call("POST", "/mcp").body(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "register", "arguments": { "agent": "vega" } }
+        })),
+    ];
+    for mut req in calls {
+        let label = format!("{} {}", req.method, req.target);
+        req.host = Some(wrong_host);
+        let (status, body) = send(&s, req).await;
+        assert_eq!(status, 421, "{label}: {body}");
+    }
+    let mut home_proof = call("GET", "/home/proof?nonce=00000000000000000000000000000000");
+    home_proof.host = Some(wrong_host);
+    assert_eq!(send(&s, home_proof).await.0, 404);
+}

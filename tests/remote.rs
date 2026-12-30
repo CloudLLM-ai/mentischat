@@ -858,9 +858,16 @@ fn a_remote_dashboard_needs_a_valid_pin() {
     let path = dir.path().to_str().unwrap();
     ok[3] = ("MENTISCHAT_DIR", path);
     let file = dir.path().join("dashboard.pin");
-    std::fs::write(&file, "corrupt").unwrap();
+    mentischat::private::write_private_file(&file, b"corrupt").unwrap();
     assert!(remote_config(env(&ok)).is_err());
-    std::fs::write(file, format!("v1 {} {}", "ab".repeat(16), "cd".repeat(32))).unwrap();
+    let valid_pin = format!("v1 {} {}", "ab".repeat(16), "cd".repeat(32));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&file, &valid_pin).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(remote_config(env(&ok)).is_err(), "loose dashboard.pin");
+    mentischat::private::write_private_file(&file, valid_pin.as_bytes()).unwrap();
     assert!(remote_config(env(&ok)).unwrap().unwrap().dashboard);
     let mut bad = base.to_vec();
     bad[2] = ("MENTISCHAT_REMOTE_DASHBOARD", "maybe");

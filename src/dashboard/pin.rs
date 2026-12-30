@@ -10,7 +10,7 @@
 //! set the PIN first; that is the same reach the daemon already trusts with
 //! every unauthenticated read. Set `MENTISCHAT_DASHBOARD_PIN` to close it.
 
-use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
@@ -116,7 +116,27 @@ impl Pin {
             };
         }
         let secret = file.as_deref().and_then(|path| {
-            let text = fs::read_to_string(path).ok()?;
+            let mut file = match crate::private::open_secret(path) {
+                Ok(Some(file)) => file,
+                Ok(None) => return None,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        file = %path.display(),
+                        "ignoring an unsafe dashboard PIN file"
+                    );
+                    return None;
+                }
+            };
+            let mut text = String::new();
+            if let Err(e) = file.read_to_string(&mut text) {
+                tracing::warn!(
+                    error = %e,
+                    file = %path.display(),
+                    "ignoring a dashboard PIN file that could not be read"
+                );
+                return None;
+            }
             let mut parts = text.split_whitespace();
             match (parts.next(), parts.next(), parts.next(), parts.next()) {
                 (Some("v1"), Some(salt), Some(h), None) => Some(Secret::Hashed {
@@ -184,7 +204,7 @@ impl Pin {
 /// Write `text` to `path` through a `0600` temporary file and a rename.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        crate::private::ensure_private_dir(dir)?;
     }
     crate::private::write_private_file(path, text.as_bytes())
 }
@@ -192,6 +212,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mc-pin-{tag}-{}", uuid::Uuid::new_v4()));
@@ -255,7 +276,7 @@ mod tests {
     fn unreadable_pin_files_are_ignored() {
         let d = dir("bad");
         for text in ["", "v2 aa bb\n", "v1 zz zz\n", "v1 00 00\n", "v1 a b c d\n"] {
-            fs::write(d.join(PIN_FILE), text).unwrap();
+            crate::private::write_private_file(&d.join(PIN_FILE), text.as_bytes()).unwrap();
             assert_eq!(
                 Pin::load(None, Some(&d)).source(),
                 PinSource::Unset,
@@ -275,5 +296,41 @@ mod tests {
         assert_eq!(pin.set("long enough"), Err(PinRefused::Storage));
         assert_eq!(pin.source(), PinSource::Unset);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn pin_storage_enforces_private_dir_and_file_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dir("private");
+        let sub = root.join("data");
+        let mut pin = Pin::load(None, Some(&sub));
+        pin.set("correct horse").unwrap();
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let file = sub.join(PIN_FILE);
+        assert_eq!(Pin::load(None, Some(&sub)).source(), PinSource::Dashboard);
+
+        // Loose permissions on dashboard.pin are refused.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(Pin::load(None, Some(&sub)).source(), PinSource::Unset);
+
+        // A symlinked dashboard.pin is refused even when its target is 0600.
+        let target = root.join("elsewhere.pin");
+        fs::rename(&file, &target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(Pin::load(None, Some(&sub)).source(), PinSource::Unset);
+
+        // Writing through a symlinked data folder is refused.
+        let link_dir = root.join("linked");
+        std::os::unix::fs::symlink(&sub, &link_dir).unwrap();
+        let mut linked_pin = Pin::load(None, Some(&link_dir));
+        assert_eq!(linked_pin.set("another secret"), Err(PinRefused::Storage));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

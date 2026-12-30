@@ -21,6 +21,7 @@ import { parseInput, requestFor, HELP } from './commands.js';
 import { attachPalette } from './palette.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
+import { providerOf } from './providers.js';
 import { Strollers } from './stroll.js';
 import { RoomPanel } from './roompanel.js';
 import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
@@ -1789,7 +1790,7 @@ class WorldView {
   logLine(m, at) {
     const operator = lower(m.from) === lower(this.world.operator);
     const portrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
-    paintAvatar(portrait, m.from, operator, 28);
+    paintAvatar(portrait, m.from, operator, 28, providerOf(this.world.agents.get(lower(m.from))));
     const text = el('div', { class: 'w3d-d-text' });
     if (!m.verified) text.append(el('span', { class: 'w3d-unverified', text: '? signature did not check out — ' }));
     text.append(document.createTextNode(m.body ?? '(no text)'));
@@ -2046,7 +2047,7 @@ class WorldView {
     const operator = !!a.operator || lower(c.name) === lower(this.world.operator);
     const room = this.cardRoom();
     const about = describeAgent(c.info, { ...a, operator });
-    paintAvatar(d.cardPortrait, c.name, operator, 56);
+    paintAvatar(d.cardPortrait, c.name, operator, 56, providerOf(a));
     d.cardName.textContent = operator ? `${CONDUCTOR} (you)` : c.name;
     d.cardRuns.textContent = about.runs;
     this.showCardStatus();

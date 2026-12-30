@@ -116,6 +116,9 @@ import('/dashboard/assets/world/roleaction.js').then(m => { ROLE = m; if (typeof
 // A room's active topics are shown as the World's big screen shows them (world/topics.js).
 let TOPICS = null;
 import('/dashboard/assets/world/topics.js').then(m => { TOPICS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+// The mark of the maker of each agent's model on its avatar is the World's (world/providers.js).
+let PROVIDERS = null;
+import('/dashboard/assets/world/providers.js').then(m => { PROVIDERS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
 // The slash-command palette is shared with the 3D World (world/palette.js).
 let PALETTE = null, chatPalette = null, chatPaletteInput = null;
 import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; wireChatPalette(); }, () => {});
@@ -1167,7 +1170,17 @@ function avatarFor(name, isOperator) {
   const word = AVATAR_COLOUR_WORDS.get(String(name).replace(/[A-Z]/g, c => c.toLowerCase()));
   return { hash: h, colour, pattern: (h >>> 4) & 0x7fff, glyph: (h >>> 19) & 15, rgb: word ?? AVATAR_PALETTE[colour], operator: false };
 }
-// A 24px inline SVG built only from numbers: a rounded tile (the colour at 38%) and one pixel per set cell.
+// The mark of the maker of `name`'s model (world/providers.js), by its overview record: an SVG
+// fragment for the avatar's bottom right corner, or '' (unknown maker, the operator, or before the
+// module has loaded).
+function providerMark(name, isOperator) {
+  if (!PROVIDERS || isOperator) return '';
+  const a = (state.overview?.agents || []).find(x => lower(x.name) === lower(name));
+  const key = a ? PROVIDERS.providerOf(a) : null;
+  return key ? PROVIDERS.markSvg(key) : '';
+}
+// A 24px inline SVG built only from numbers: a rounded tile (the colour at 38%), one pixel per set
+// cell, and the maker's mark in a corner.
 function avatarSvg(name, isOperator) {
   const a = avatarFor(name, isOperator);
   const hex = n => '#' + n.toString(16).padStart(6, '0');
@@ -1177,7 +1190,7 @@ function avatarSvg(name, isOperator) {
     if (a.pattern >> (r * 3 + (c > 2 ? 4 - c : c)) & 1) px += `<rect x="${c + 0.5}" y="${r + 0.5}" width="1" height="1"/>`;
   }
   return `<svg class="avatar" width="24" height="24" viewBox="0 0 6 6" shape-rendering="crispEdges" aria-hidden="true">`
-    + `<rect width="6" height="6" rx="1" fill="${hex(tile << 16 | tg << 8 | tb)}"/><g fill="${hex(a.rgb)}">${px}</g></svg>`;
+    + `<rect width="6" height="6" rx="1" fill="${hex(tile << 16 | tg << 8 | tb)}"/><g fill="${hex(a.rgb)}">${px}</g>${providerMark(name, isOperator)}</svg>`;
 }
 // Whether `name` is the operator: the dashboard's own agent, or a member with the operator role in the open room.
 function isOperatorName(name) {

@@ -63,3 +63,29 @@ test('every message shows its avatar before the escaped name, and the operator i
   assert.match(context.chatMessage(msg('Boss')), /fill="#ffd24a"/);
   assert.doesNotMatch(context.chatMessage(msg('Vega')), /fill="#ffd24a"/);
 });
+
+test('an avatar carries the mark of its model\'s maker, from the agent\'s overview record', async () => {
+  const { context, state } = page();
+  const providers = await import('../src/dashboard_static/world/providers.js');
+  // Before world/providers.js arrives, no avatar has a mark.
+  state.overview.agents = [{name: 'claude-Vega', provider: 'anthropic', harnessName: 'claude_code', modelName: 'claude-opus'},
+    {name: 'gpt-Orion', provider: null, harnessName: 'codex', modelName: 'gpt-5.5'}, {name: 'Plain', provider: 'acme'}];
+  assert.doesNotMatch(context.avatarSvg('claude-Vega', false), /class="mark"/);
+  context.__providers = providers;
+  vm.runInContext('PROVIDERS = __providers', context);
+  const vega = context.avatarSvg('claude-Vega', false);
+  assert.ok(vega.includes(providers.markSvg('anthropic')), 'the Claude mark');
+  assert.ok(vega.indexOf('class="mark"') > vega.indexOf('<g fill='), 'drawn over the pattern');
+  assert.ok(vega.endsWith('</g></svg>'));
+  // Any case of the name; the harness or the model when the provider says nothing.
+  assert.ok(context.avatarSvg('CLAUDE-VEGA', false).includes(providers.markSvg('anthropic')));
+  assert.ok(context.avatarSvg('gpt-Orion', false).includes(providers.markSvg('openai')));
+  // An unknown maker, a name with no record, and the operator: no mark.
+  for (const [name, op] of [['Plain', false], ['Stranger', false], ['claude-Vega', true]]) {
+    assert.doesNotMatch(context.avatarSvg(name, op), /class="mark"/, name);
+  }
+  // Wherever the page draws the avatar: a chat message, and a party card.
+  const msg = {from: 'claude-Vega', room: 'lobby', text: 'hi', signed: true, verified: true, encrypted: false, createdAt: 0};
+  assert.match(context.chatMessage(msg), /class="mark"/);
+  assert.match(context.portrait('gpt-Orion'), /class="mark"/);
+});

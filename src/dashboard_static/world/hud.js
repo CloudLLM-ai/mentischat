@@ -4,6 +4,7 @@
 // textContent only.
 import { LOOK_CHOICES } from './looks.js';
 import { avatarFor, avatarCell, avatarTile } from './avatar.js';
+import { paintMark } from './providers.js';
 import { coastAt, PLAZA } from './layout.js';
 
 export function el(tag, props = {}, ...children) {
@@ -21,8 +22,10 @@ export function el(tag, props = {}, ...children) {
 
 const hex = n => '#' + (n >>> 0).toString(16).padStart(6, '0');
 
-/** Paint `name`'s avatar into a canvas of `size` CSS pixels, as on the dashboard page. */
-export function paintAvatar(canvas, name, operator, size = 48) {
+/** Paint `name`'s avatar into a canvas of `size` CSS pixels, as on the dashboard page, with the
+ * mark of its model's maker (`mark`, a key of providers.js `PROVIDER_MARKS`, or null) in the
+ * bottom right corner. The Operator has none. */
+export function paintAvatar(canvas, name, operator, size = 48, mark = null) {
   const ratio = Math.min(2, window.devicePixelRatio || 1);
   canvas.width = canvas.height = Math.round(size * ratio);
   canvas.style.width = canvas.style.height = size + 'px';
@@ -36,6 +39,7 @@ export function paintAvatar(canvas, name, operator, size = 48) {
   for (let r = 0; r < 5; r++) for (let c = 0; c < 5; c++) {
     if (avatarCell(a, r, c)) g.fillRect(Math.round((c + 0.5) * unit), Math.round((r + 0.5) * unit), Math.ceil(unit), Math.ceil(unit));
   }
+  if (mark && !operator) paintMark(g, mark, canvas.width);
 }
 
 export function buildHud(root, handlers) {

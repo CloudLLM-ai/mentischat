@@ -405,7 +405,11 @@ for its kind of building, a paused room's windows are boarded up and a private
 room has a padlock on the wall. Each agent has a chair at a round table and a
 laptop whose screen, on its side only, is lit in its colour, and new messages
 pop up as speech bubbles, typed out (a red `?`
-when a signature does not check out). The conversation opens beside the room;
+when a signature does not check out). Chiefs of Staff wear a comms headset with a
+small boom mic and hold a clipboard at their side, Leaders wear a black top hat
+and hold a brass megaphone (raised to the mouth while speaking), and room admins
+wear a gold police badge on the chest (combining with Chief of Staff or Leader,
+never both together); all three sit at the head table. The conversation opens beside the room;
 closed, or on a narrow screen, **Open chat** at the top right or Tab opens it:
 the whole log, a replay (▶ or P plays it by itself, one message at a time,
 staying on each long enough to read it, at 1×, 2× or 4×, then returns to live;

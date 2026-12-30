@@ -1,38 +1,44 @@
 // A room's leaders in the World view: who they are, and what marks them out from the other
 // robots. Pure: no DOM, no WebGL, so tests/world_leaders.mjs runs it under node.
 //
-// Two kinds of leader, each with its own mark. A lead (it announced itself so with `role: lead`
-// at register or `set_role`, or the Operator marked it) wears a tall black top hat and holds a
-// megaphone. A room admin (the TUI stars them) wears a police badge on its chest. An agent that is
-// both wears all three; one that is only an admin keeps its own head, with just the badge. In a
-// hall the leads that are members of that room, and its admins, are marked; on the island a lead
-// in any room it is a member of, and an admin of any room it is in. The Operator is never either:
-// the Conductor has his own look.
+// Three marks, for the chain of command and room management. A Chief of Staff (`role:
+// chief_of_staff`) wears a dark-charcoal and silver single-ear comms headset with a small boom
+// mic and holds a clipboard at its side, keeping its own head top. A Leader (`role: lead`) wears
+// a tall black top hat and holds a brass megaphone. A room admin (the TUI stars them) wears a
+// police badge on its chest. A Chief of Staff is never a Leader, and either can also be a room
+// admin (wearing the badge on the chest as well). In a hall the Chiefs of Staff and Leaders that
+// are members of that room, and its admins, are marked and sit at the head table; on the island a
+// Chief of Staff anywhere, a Leader in any room it is a member of, and an admin of any room it is
+// in. The Operator is never any of them: the Conductor has his own look.
 //
-// The hat has a gold band where the antenna would be; the brass megaphone is held up at the
-// shoulder, the bell tipped up and out beside the head, where a chair's back or a table's edge
-// does not hide it. While a bubble of its own is up a lead brings the megaphone down to its
-// mouth, pointing out, as the Conductor raises his arms. The badge is a small gold star on the
-// chest, under the face and clear of the megaphone's arm; seen from the side a sliver of it shows
-// at the chest's edge, from the back none.
+// The hat has a gold band where the antenna would be; the brass megaphone has a flared bell rim
+// and a dark pistol grip held up at the shoulder, tipped up and out beside the head, where a
+// chair's back or a table's edge does not hide it. While a bubble of its own is up a Leader
+// brings the megaphone level to its mouth, pointing out, as the Conductor raises his arms. The
+// Chief of Staff's headset and clipboard are marked the same way so they stay clear of chairs and
+// table edges. The badge is a small gold star on the chest, under the face and clear of the arm,
+// megaphone and clipboard; seen from the side a sliver of it shows at the chest's edge, from the
+// back none.
 //
 // The marks are drawn at the atlas's own size, outlined, over the robot's finished picture, in
 // ink letters of their own whose colours are fixed (as the Conductor's are); `O` is the robots'
 // outline and `p P q` their joints, in the agent's colour.
 
-/** The sprite flag of a lead, in the hat with the megaphone. A lead whose megaphone is up has the
- * Conductor's raised flag too, 64. A room admin's robot has `BADGE`, 256; one that is both has
- * both. */
+/** The sprite flag of a Leader, in the hat with the megaphone. A Leader whose megaphone is up has
+ * the Conductor's raised flag too, 64. A room admin's robot has `BADGE`, 256. A Chief of Staff
+ * has `CHIEF`, 512, which combines with `BADGE` and never with `LEADER`. */
 export const LEADER = 128;
 export const RAISED = 64;
 export const BADGE = 256;
+export const CHIEF = 512;
 
 /** How much nearer than a leader's feet (world units, tiles) something may stand and still not
  * hide its hat and megaphone: its chair's back and the table's edge, not a wall or a building. */
 export const PROP_SLACK = 1;
 
 /** The props' own inks: the hat's black, its sheen and brim, the band's gold and shade, the
- * megaphone's brass, light to dark. The badge is in the band's gold and the megaphone's brass. */
+ * megaphone's brass, light to dark, then the Chief of Staff's silver headset, cyan comms indicator,
+ * warm wood clipboard, ivory paper and written lines. The badge uses the band's gold and brass. */
 export const PROP_INKS = [
   ['K', 0x24212e],
   ['k', 0x4a4560],
@@ -41,6 +47,13 @@ export const PROP_INKS = [
   ['Y', 0xfff0b0],
   ['y', 0xe8b43c],
   ['n', 0x9a6414],
+  ['c', 0xc8d2e0],
+  ['C', 0x7d8a9e],
+  ['m', 0x3ce8d8],
+  ['b', 0xb5763c],
+  ['d', 0x7a4820],
+  ['r', 0xf7f3e6],
+  ['l', 0x8c93a8],
 ];
 
 /** The hat, `HAT_LEFT` columns into the robot's picture, its bottom row on the line over the
@@ -64,66 +77,70 @@ export const HEAD_LINE = 4;
 /** How many pixels of the hat stand over the top of a robot's picture. */
 export const HAT_RISE = HAT.length - 1 - HEAD_LINE;
 
-/** The megaphone pointing right, as it is held up to the mouth: the mouthpiece at the left, the
- * bell's rim at the right, as tall as the face. */
-const SPEAKING = [
-  '........OO',
-  '......OOYO',
-  '....OOYYyO',
-  '..OOYYYYyO',
-  'OOYYYYYYyO',
-  'OnyyyyyyyO',
-  'OOnnnnnnnO',
-  '..OOnnnnnO',
-  '....OOnnnO',
-  '......OOnO',
-  '........OO',
+/** The megaphone pointing right, held level at the mouth while speaking: a narrow dark mouthpiece
+ * at the left, a brass cone widening cleanly to a flared bell rim framing a dark hollow opening
+ * at the right, and a distinct dark pistol grip hanging below the throat into the hand. */
+export const SPEAKING = [
+  '......OOO.',
+  '....OOYYYO',
+  '..OOYYyKYO',
+  'OOYYYYyKYO',
+  'OkKYYYyKyO',
+  'OKKyyyyKyO',
+  'OOOnnnnKyO',
+  '..OKkOnYYO',
+  '..OKKO.OO.',
+  '.OKKO.....',
+  '.OKO......',
+  '..O.......',
 ];
-/** The megaphone held up at the shoulder, its handle in the hand and its bell tipped up and out
- * beside the head: high enough to show over a chair's back and a table's edge. */
-const HELD = [
-  '.....OO.....',
-  '....OYYO....',
-  '....OYyYO...',
-  '...OYyyyYO..',
-  '...OYyyyyYO.',
-  '..OYyyyyynYO',
-  '..OYyyynnnYO',
-  '.OYyynnnnOO.',
-  '.OYynnnOO...',
-  'OYynnOO.....',
-  'OnnOO.......',
-  'OOO.........',
+/** The megaphone held at the shoulder while resting: the same bullhorn held lower beside the
+ * shoulder with a clear widening brass cone, flared bell rim framing its dark hollow opening,
+ * narrow mouthpiece and separated dark pistol grip down into the raised hand. */
+export const HELD = [
+  '.......OOO..',
+  '.....OOYYYO.',
+  '...OOYYyKYO.',
+  '.OOYYYYyKYO.',
+  'OkKYYYYyKyO.',
+  'OKKyyyyyKyO.',
+  'OOOnnnnnKyO.',
+  '..OKkOnnYYO.',
+  '..OKKOO.OO..',
+  '.OKKO.......',
+  '.OKO........',
+  '..O.........',
 ];
 
 /** Its sound going out of the bell, to the right of it while the megaphone is at the mouth. */
 const SOUND = [
-  'O..',
-  'YO.',
+  '.O.',
   'OYO',
   '.YO',
   '.YO',
   '.YO',
+  '.YO',
   'OYO',
-  'YO.',
-  'O..',
+  '.O.',
 ];
 
 /** Each prop of a view, `[rows, x, y]` with `x, y` where its top left goes in the robot's
  * picture (which is `ART` in robots.js, 24 by 42); `rows` may run past the picture into the cell's
- * border. The arm that holds the megaphone is raised in both: `down` holds it upright at the
- * shoulder, `up` at the mouth, pointing out. The back is the front seen from behind. */
-const arm = ['.OO.', 'OPqO', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
-const sideArm = ['..OO', '.OPq', 'OPqO', 'OPqO', 'OqO.', '.O..'];
+ * border. The arm that holds the megaphone reaches up to the pistol grip: `down` holds it lower
+ * at the shoulder, `up` raises it to the mouth with sound waves. The back is the front mirrored. */
+const armDown = ['.OO.', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
+const armUp = ['.OO.', 'OPqO', 'OPqO', 'OPqO', 'OPqO', '.OO.'];
+const sideArmDown = ['..OO', '.OPq', 'OPqO', 'OqO.', '.O..'];
+const sideArmUp = ['..OO', '.OPq', 'OPqO', 'OPqO', 'OqO.', '.O..'];
 const ART_W = 24;
 const behind = props => props.map(([rows, x, y]) => [mirror(rows), ART_W - x - rows[0].length, y]);
 const FRONT = {
-  down: [[arm, 20, 18], [HELD, 19, 8]],
-  up: [[arm, 19, 18], [SPEAKING, 18, 9], [SOUND, 28, 10]],
+  down: [[armDown, 18, 18], [HELD, 18, 9]],
+  up: [[armUp, 18, 17], [SPEAKING, 18, 7], [SOUND, 28, 7]],
 };
 export const PROPS = {
-  down: { front: FRONT.down, side: [[sideArm, 16, 18], [HELD, 18, 8]], back: behind(FRONT.down) },
-  up: { front: FRONT.up, side: [[sideArm, 15, 18], [SPEAKING, 18, 9], [SOUND, 28, 10]], back: behind(FRONT.up) },
+  down: { front: FRONT.down, side: [[sideArmDown, 16, 18], [HELD, 18, 9]], back: behind(FRONT.down) },
+  up: { front: FRONT.up, side: [[sideArmUp, 16, 17], [SPEAKING, 18, 7], [SOUND, 28, 7]], back: behind(FRONT.up) },
 };
 
 /** The arm that holds the megaphone is raised: `[row, column, ink]` puts `ink` at that place of
@@ -132,6 +149,115 @@ export const RAISED_ARM = {
   front: [[2, 9, '..'], [3, 9, '..'], [4, 9, '..'], [5, 9, '..']],
   side: [[5, 4, 'Tu']],
   back: [[2, 0, '..'], [3, 0, '..'], [4, 0, '..'], [5, 0, '..']],
+};
+
+/** The Chief of Staff's comms headset earpiece with a small boom mic, and its clipboard held at
+ * the side. The earpiece sits on the side of the head (keeping the robot's own antenna) with the
+ * boom curving along the jaw below the face screen; the clipboard sits beside the body with a
+ * silver clip at top and lined ivory paper, clear of the chest badge in every view. */
+const HEADSET_FRONT = [
+  '.....OOO.....',
+  '...OOccO.....',
+  '..OccCO......',
+  '.OOCcO.......',
+  'OccKKO.......',
+  'OcmKKO.......',
+  'OcKKKO.......',
+  'OCKKKO.......',
+  '.OCKO........',
+  '..OcO........',
+  '...OcO.......',
+  '....OcO......',
+  '.....OccOOO..',
+  '......OOcKmO.',
+  '........OOO..',
+];
+const HEADSET_BACK = [
+  'OOO....',
+  'OccOO..',
+  '.OCccO.',
+  '..OcCOO',
+  '.OKKccO',
+  '.OKKmcO',
+  '.OKKKcO',
+  '.OKKKCO',
+  '..OKCO.',
+  '...OO..',
+];
+const HEADSET_SIDE = [
+  '...OOO...........',
+  '..OccO...........',
+  '..OcCO...........',
+  '.OOcCO...........',
+  '.OccCKO..........',
+  'OcCKKKO..........',
+  'OcmKcKO..........',
+  'OcKKKKO..........',
+  'OCKKKCO..........',
+  '.OCKCO...........',
+  '..OOcO...........',
+  '....OcO........O.',
+  '.....OcOOOOOOOmO.',
+  '......OcccccccKO.',
+  '.......OOOOOOOO..',
+];
+const CLIPBOARD_FRONT = [
+  '...OOOO...',
+  'OOOOccOOOO',
+  'ObbOCCObdO',
+  'ObrrrrrrdO',
+  'ObrllllrdO',
+  'ObrrrrrrdO',
+  'ObrlllrrdO',
+  'ObrrrrrrdO',
+  'ObrllllrdO',
+  'ObrrrrrrdO',
+  'ObbbbbbbdO',
+  'OddddddddO',
+  'OOOOOOOOOO',
+];
+const CLIPBOARD_SIDE = [
+  '..OOOO...',
+  'OOOccOOOO',
+  'ObOCCObdO',
+  'OrrrrrrdO',
+  'OrllllrdO',
+  'OrrrrrrdO',
+  'OrlllrrdO',
+  'OrrrrrrdO',
+  'OrllllrdO',
+  'OrrrrrrdO',
+  'ObbbbbbdO',
+  'OdddddddO',
+  'OOOOOOOOO',
+];
+const CLIPBOARD_BACK = [
+  '...OOOO...',
+  'OOOOccOOOO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'ObbbbbbbdO',
+  'OddddddddO',
+  'OOOOOOOOOO',
+];
+const chiefSideArm = ['.OOOO', 'OPPqO', '.OOO.'];
+export const CHIEF_PROPS = {
+  front: [[HEADSET_FRONT, -2, 6], [CLIPBOARD_FRONT, 19, 15]],
+  side: [[HEADSET_SIDE, 6, 5], [chiefSideArm, 15, 27], [CLIPBOARD_SIDE, 19, 15]],
+  back: [[HEADSET_BACK, 19, 6], [CLIPBOARD_BACK, -5, 15]],
+};
+
+/** The lower hanging hand is tucked behind the clipboard so no spare hand dangles beneath it. */
+export const CHIEF_ARM = {
+  front: [[4, 9, '..'], [5, 9, '..']],
+  side: [[5, 4, 'Tu']],
+  back: [[4, 0, '..'], [5, 0, '..']],
 };
 
 function mirror(rows) {
@@ -181,14 +307,37 @@ function marked(world, hall, pick) {
   return out;
 }
 
+/** The chain-of-command role of an agent record (`role`, falling back to legacy `lead`). */
+function roleOf(agent) {
+  if (typeof agent?.role === 'string' && agent.role) return agent.role.toLowerCase();
+  return agent?.lead ? 'lead' : 'member';
+}
+
 /**
- * The keys (lower case) of the leads that wear the hat and megaphone: in the hall of room `hall`
- * (a key) each lead that is a member of it; on the island (`hall` null) each lead that is a member
- * of any room. `world` is the World's model (state.js): `rooms` by key with `admins` and
- * `members`, `agents` by key with `lead`, the Operator marked `operator`; it is never one.
+ * The keys (lower case) of the Chiefs of Staff that wear the headset and clipboard: in the hall
+ * of room `hall` each Chief of Staff that is a member of it; on the island (`hall` null) every
+ * Chief of Staff. Never the Operator.
+ */
+export function chiefKeys(world, hall) {
+  if (hall != null) return marked(world, hall, (_, agent) => roleOf(agent) === 'chief_of_staff');
+  const out = new Set();
+  const op = String(world.operator ?? '').toLowerCase();
+  for (const [key, agent] of world.agents) {
+    if (agent?.operator || key === op) continue;
+    if (roleOf(agent) === 'chief_of_staff') out.add(key);
+  }
+  return out;
+}
+
+/**
+ * The keys (lower case) of the Leaders that wear the hat and megaphone: in the hall of room `hall`
+ * (a key) each Leader that is a member of it; on the island (`hall` null) each Leader that is a
+ * member of any room. `world` is the World's model (state.js): `rooms` by key with `admins` and
+ * `members`, `agents` by key with `role` (or legacy `lead`), the Operator marked `operator`; it
+ * is never one, and a Chief of Staff is never one.
  */
 export function leadKeys(world, hall) {
-  return marked(world, hall, (_, agent) => !!agent?.lead);
+  return marked(world, hall, (_, agent) => roleOf(agent) === 'lead');
 }
 
 /** The keys (lower case) of the room admins that wear the police badge: in a hall the admins of
@@ -198,7 +347,7 @@ export function adminKeys(world, hall) {
   return marked(world, hall, admin => admin);
 }
 
-/** Every leader of what is shown, lead or admin or both: they sit at the head table. */
+/** Every leader of what is shown, Chief of Staff, Leader or admin: they sit at the head table. */
 export function leaderKeys(world, hall) {
-  return new Set([...leadKeys(world, hall), ...adminKeys(world, hall)]);
+  return new Set([...chiefKeys(world, hall), ...leadKeys(world, hall), ...adminKeys(world, hall)]);
 }

@@ -168,9 +168,16 @@ test('the overview becomes a snapshot of the stream contract', () => {
   assert.equal(s.operator, 'Operator');
   assert.deepEqual(s.rooms[0].admins, ['Vega', 'Operator']);
   assert.deepEqual([s.rooms[1].private, s.rooms[1].secure, s.rooms[1].paused], [true, true, true]);
-  assert.deepEqual(s.agents[0], { agent: 'Vega', provider: 'anthropic', harness: 'claude_code', lead: false, listening: true, awake: true, activeAgoSecs: undefined, operator: false, shared: true });
+  assert.deepEqual(s.agents[0], { agent: 'Vega', provider: 'anthropic', harness: 'claude_code', role: 'member', lead: false, listening: true, awake: true, activeAgoSecs: undefined, operator: false, shared: true });
   assert.equal(s.agents[1].operator, true);
   assert.deepEqual(overviewToSnapshot({}), { rooms: [], agents: [], operator: null });
+  // Role values (chief_of_staff, lead, member) carry through with lead true for lead only.
+  const roles = overviewToSnapshot({ agents: [
+    { name: 'Chief', role: 'chief_of_staff' },
+    { name: 'Boss', role: 'lead' },
+    { name: 'Plain', role: 'member' },
+  ] }).agents;
+  assert.deepEqual(roles.map(a => [a.role, a.lead]), [['chief_of_staff', false], ['lead', true], ['member', false]]);
 });
 
 test('activity becomes message events, reads are skipped and secure rooms get no body', () => {
@@ -333,6 +340,11 @@ test('a change of listening, shared or operator redraws the agent; other fields 
   assert.equal(w.shape, shape);
   reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'updated', shared: false } }, 2003);
   assert.notEqual(w.shape, shape, 'no longer shared');
+  shape = w.shape;
+  reduce(w, { type: 'agent', data: { agent: 'Rigel', change: 'updated', role: 'chief_of_staff' } }, 2004);
+  assert.notEqual(w.shape, shape, 'Chief of Staff redraws the agent');
+  assert.equal(w.agents.get('rigel').role, 'chief_of_staff');
+  assert.equal(w.agents.get('rigel').lead, false);
 });
 
 test('a room keeps the lot the dashboard gives it, by snapshot, event or polling', () => {

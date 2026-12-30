@@ -247,14 +247,16 @@ export const SPRITE_VERTEX = /* glsl */ `
     float rel = aLook.w - uYaw;
     float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
     float pose = seated > 0.5 ? 3.0 : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
-    float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0), badge = flag(flags, 256.0);
+    float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0), badge = flag(flags, 256.0), chief = flag(flags, 512.0);
     vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
-    // Where the picture starts in the atlas, in texels: a lead's robot is in the rows with the hat
-    // and megaphone, down or raised; a room admin's is in the second block of columns, with the
-    // police badge on its chest. One that is both is in both.
+    // Where the picture starts in the atlas, in texels: a Leader's robot is in the rows with the
+    // hat and megaphone (down or raised), a Chief of Staff's in the row with the headset and
+    // clipboard, and a room admin's in the second block of columns with the police badge on its
+    // chest. A Leader or Chief of Staff that is also an admin is in both.
+    float propRow = chief > 0.5 ? 3.0 : leader * (1.0 + raised);
     vCell = operator > 0.5
       ? vec2((view * ${OPERATOR_POSES}.0 + pose) * OPERATOR_CELL.x, ${PROP_ROWS.length * KINDS}.0 * CELL.y + raised * OPERATOR_CELL.y)
-      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0) + leader * (1.0 + raised) * ${KINDS}.0) * CELL + vec2(badge * ${BADGE_LEFT}.0, 0.0);
+      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0) + propRow * ${KINDS}.0) * CELL + vec2(badge * ${BADGE_LEFT}.0, 0.0);
     // The side picture faces right; mirrored it faces left.
     float mirror = view == 1.0 && sin(rel) < 0.0 ? 1.0 : 0.0;
     vec2 q = vec2(position.x * size.x, position.y * size.y - PAD);

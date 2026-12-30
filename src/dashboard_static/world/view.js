@@ -31,7 +31,7 @@ import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
-import { adminKeys, leadKeys, leaderKeys, BADGE, LEADER, RAISED } from './leaders.js';
+import { adminKeys, chiefKeys, leadKeys, leaderKeys, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -653,11 +653,12 @@ class WorldView {
     const w = this.world;
     const list = [];
     this.inside = new Map();
-    // A room's leads wear the hat and carry the megaphone, in a hall raised while they speak; its
-    // admins wear the police badge. One that is both wears all three.
+    // A Chief of Staff wears the headset and clipboard; a Leader wears the hat and carries the
+    // megaphone (raised while speaking in a hall); a room admin wears the police badge. Either
+    // role combines with the badge, never with each other.
     const shown = this.mode === 'island' ? null : this.hall;
-    const leads = leadKeys(w, shown), admins = adminKeys(w, shown);
-    const lead = a => (leads.has(a.key) ? LEADER : 0) | (admins.has(a.key) ? BADGE : 0);
+    const chiefs = chiefKeys(w, shown), leads = leadKeys(w, shown), admins = adminKeys(w, shown);
+    const lead = a => (chiefs.has(a.key) ? CHIEF : leads.has(a.key) ? LEADER : 0) | (admins.has(a.key) ? BADGE : 0);
     if (this.mode === 'island') {
       const loose = [];
       for (const a of w.agents.values()) {

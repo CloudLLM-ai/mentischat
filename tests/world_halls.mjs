@@ -9,7 +9,7 @@ import { hallStep } from '../src/dashboard_static/world/layout.js';
 import { TILE, KIND } from '../src/dashboard_static/world/geo.js';
 import { TYPES, typeFor } from '../src/dashboard_static/world/buildings.js';
 import { avatarFor } from '../src/dashboard_static/world/avatar.js';
-import { BADGE, LEADER, RAISED, adminKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { BADGE, CHIEF, LEADER, RAISED, adminKeys, chiefKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
 import { createWorld, lower, reduce } from '../src/dashboard_static/world/state.js';
 import { LOOKS, LOOK_CHOICES, choiceOf, dayNightOf, lookAt, mixLook, drawingFor } from '../src/dashboard_static/world/looks.js';
 
@@ -279,9 +279,9 @@ test('the World is drawn in pixels whatever the CRT switch and the display say',
 // its source).
 const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => viewSource.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const View = new Function('lower', 'leaderKeys', 'leadKeys', 'adminKeys', 'LEADER', 'BADGE', 'RAISED', 'hallFor', 'hallSize', 'seatAt', 'seatHall', 'typeFor', 'avatarFor',
+const View = new Function('lower', 'leaderKeys', 'leadKeys', 'chiefKeys', 'adminKeys', 'LEADER', 'CHIEF', 'BADGE', 'RAISED', 'hallFor', 'hallSize', 'seatAt', 'seatHall', 'typeFor', 'avatarFor',
   `return class { ${['placeAgents', 'seated', 'seating', 'buildHall', 'raiseMegaphones'].map(method).join(' ')} };`)(
-  lower, leaderKeys, leadKeys, adminKeys, LEADER, BADGE, RAISED, hallFor, hallSize, seatAt, seatHall, typeFor, avatarFor);
+  lower, leaderKeys, leadKeys, chiefKeys, adminKeys, LEADER, CHIEF, BADGE, RAISED, hallFor, hallSize, seatAt, seatHall, typeFor, avatarFor);
 
 function hallView(world, room) {
   const scene = { halls: 0, logo: MARK, setMode() {}, setHall() { this.halls++; }, setSprites(list) { this.list = list; } };
@@ -294,28 +294,35 @@ function hallView(world, room) {
   return view;
 }
 
-test('the view seats a hall as seatHall says: its admins with the badge and its leads in the hat at the head table, and lays it again only when they change', () => {
+test('the view seats a hall as seatHall says: Chiefs, Leads and Admins at the head table with their flags, and lays it again only when they change', () => {
   const world = createWorld(), members = ['Operator', ...names(57)];
-  // agent040 and agent013 are admins, agent021 a lead, agent007 both.
+  // agent040 and agent013 are admins, agent021 a lead, agent007 lead+admin, agent033 chief, agent034 chief+admin.
   const leads = new Set(['agent021', 'agent007']);
+  const chiefs = new Set(['agent033', 'agent034']);
   reduce(world, { type: 'snapshot', data: {
-    operator: 'Operator', agents: members.map(agent => ({ agent, listening: true, lead: leads.has(agent) || agent === 'Operator' })),
-    rooms: [{ room: 'big', lot: 0, members, admins: ['Operator', 'agent040', 'agent013', 'agent007'] }],
+    operator: 'Operator', agents: members.map(agent => ({
+      agent, listening: true,
+      role: chiefs.has(agent) ? 'chief_of_staff' : leads.has(agent) || agent === 'Operator' ? 'lead' : 'member',
+      lead: leads.has(agent) || agent === 'Operator',
+    })),
+    rooms: [{ room: 'big', lot: 0, members, admins: ['Operator', 'agent040', 'agent013', 'agent007', 'agent034'] }],
   } }, 0);
   const view = hallView(world, 'big'), size = hallSize(57);
   assert.equal(view.scene.halls, 1);
   const at = new Map(view.scene.list.filter(sp => sp.flags & 8).map(sp => [sp.key, sp]));
   const conductor = view.scene.list.find(sp => sp.key === 'operator');
-  assert.equal(conductor.flags & (8 | LEADER | BADGE), 0, 'the Conductor stands, and wears no hat nor badge though an admin and a lead');
+  assert.equal(conductor.flags & (8 | LEADER | CHIEF | BADGE), 0, 'the Conductor stands, and wears no hat, headset nor badge');
   assert.equal(at.size, 57);
   for (const [key, sp] of at) {
     const seat = seatAt(size, view.hallPlan.seats.get(key));
     assert.deepEqual([sp.x, sp.z, sp.heading], [seat.x, seat.z, seat.heading], key);
-    assert.equal((sp.flags & BADGE) !== 0, ['agent040', 'agent013', 'agent007'].includes(key), `${key}: badge`);
+    assert.equal((sp.flags & BADGE) !== 0, ['agent040', 'agent013', 'agent007', 'agent034'].includes(key), `${key}: badge`);
     assert.equal((sp.flags & LEADER) !== 0, leads.has(key), `${key}: hat`);
-    if (sp.flags & (LEADER | BADGE)) assert.equal(seat.table, 0, `${key} at the head table`);
+    assert.equal((sp.flags & CHIEF) !== 0, chiefs.has(key), `${key}: chief`);
+    assert.ok(!((sp.flags & LEADER) && (sp.flags & CHIEF)), `${key}: never both Leader and Chief`);
+    if (sp.flags & (LEADER | CHIEF | BADGE)) assert.equal(seat.table, 0, `${key} at the head table`);
   }
-  // Only a hat wearer raises a megaphone.
+  // Only a hat wearer raises a megaphone, never a Chief of Staff.
   assert.deepEqual(view.leaderSprites.map(i => view.scene.list[i].key).sort(), ['agent007', 'agent021']);
   // Placed again with nothing changed: the same hall.
   view.placeAgents();

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { BADGE, HAT, HAT_RISE, LEADER, PROP_INKS, PROP_SLACK, RAISED, adminKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { BADGE, CHIEF, CHIEF_PROPS, HAT, HAT_RISE, HELD, LEADER, PROP_INKS, PROP_SLACK, RAISED, SPEAKING, adminKeys, chiefKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
 import { BADGE_LEFT, CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, OPERATOR_CELL, OPERATOR_POSES, PAD, POSES, PROP_MARK, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
 import { OPERATOR_INKS } from '../src/dashboard_static/world/operator.js';
 import { BubbleQueue } from '../src/dashboard_static/world/bubbles.js';
@@ -14,7 +14,7 @@ import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
 
 const code = letter => INKS.length + 1 + FIXED_INKS.findIndex(([l], i) => l === letter && i >= OPERATOR_INKS.length);
 const colour = new Map(PROP_INKS);
-const HAT_INKS = 'Kk', BAND = 'Gg', BRASS = 'Yyn';
+const HAT_INKS = 'Kk', BAND = 'Gg', BRASS = 'Yyn', HEADSET = 'cCm', CLIPBOARD = 'bdrl', CHIEF_INKS = HEADSET + CLIPBOARD;
 const rgb = c => [c >> 16, (c >> 8) & 255, c & 255];
 const luma = c => { const [r, g, b] = rgb(c); return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255; };
 
@@ -87,7 +87,44 @@ test('a room admin wears the badge and a lead the hat: in the room shown, on the
   assert.deepEqual(sorted(leadKeys(world, 'lobby')), ['heron']);
 });
 
-test('the props have inks of their own: a black hat, a gold band, a brass megaphone', () => {
+test('a Chief of Staff is read from role, combines with admin, never with Leader, and is never the Operator', () => {
+  const world = createWorld();
+  reduce(world, { type: 'snapshot', data: {
+    operator: 'Operator',
+    agents: [
+      { agent: 'Mira', listening: true, role: 'chief_of_staff' },
+      { agent: 'Spica', listening: true, role: 'chief_of_staff', lead: true }, // role wins: never a Leader
+      { agent: 'Heron', listening: true, role: 'lead', lead: true },
+      { agent: 'Vega', listening: true, role: 'member' },
+      { agent: 'Drifter', listening: true, role: 'chief_of_staff' },
+      { agent: 'Operator', listening: true, role: 'chief_of_staff' },
+    ],
+    rooms: [
+      { room: 'lobby', lot: 0, members: ['Mira', 'Spica', 'Heron', 'Vega', 'Operator'], admins: ['Spica', 'Vega', 'Operator'] },
+      { room: 'lab', lot: 1, members: ['Vega'], admins: [] },
+    ],
+  } }, 0);
+  const sorted = set => [...set].sort();
+  // In the lobby: Mira is Chief only, Spica is Chief + Admin (never Leader), Heron is Leader, Vega is Admin.
+  assert.deepEqual(sorted(chiefKeys(world, 'lobby')), ['mira', 'spica']);
+  assert.deepEqual(sorted(leadKeys(world, 'lobby')), ['heron']);
+  assert.deepEqual(sorted(adminKeys(world, 'lobby')), ['spica', 'vega']);
+  assert.deepEqual(sorted(leaderKeys(world, 'lobby')), ['heron', 'mira', 'spica', 'vega']);
+  // Lab has no Chiefs or Leaders.
+  assert.deepEqual(sorted(chiefKeys(world, 'lab')), []);
+  // On the island: every non-Operator Chief of Staff (even Drifter in no room).
+  assert.deepEqual(sorted(chiefKeys(world, null)), ['drifter', 'mira', 'spica']);
+  assert.ok(!chiefKeys(world, 'lobby').has('operator') && !chiefKeys(world, null).has('operator'));
+  // Promoting/demoting live via agent event changes chiefKeys/leadKeys and bumps shape.
+  const shapeBefore = world.shape;
+  reduce(world, { type: 'agent', data: { agent: 'Heron', change: 'updated', role: 'chief_of_staff' } }, 1);
+  assert.ok(world.shape > shapeBefore);
+  assert.ok(chiefKeys(world, 'lobby').has('heron') && !leadKeys(world, 'lobby').has('heron'));
+  reduce(world, { type: 'agent', data: { agent: 'Heron', change: 'updated', role: 'member' } }, 2);
+  assert.ok(!chiefKeys(world, 'lobby').has('heron') && !leadKeys(world, 'lobby').has('heron'));
+});
+
+test('the props have inks of their own: hat, gold band, brass megaphone, silver/cyan headset and wood/ivory clipboard', () => {
   const letters = PROP_INKS.map(([l]) => l);
   assert.equal(new Set(letters).size, letters.length);
   for (const l of letters) assert.ok(!INKS.includes(l), `${l} is not a robot ink`);
@@ -97,23 +134,62 @@ test('the props have inks of their own: a black hat, a gold band, a brass megaph
     const [r, g, b] = rgb(colour.get(l));
     assert.ok(r > g && g > b && r > 140, `${l} is gold or brass`);
   }
-  for (const picture of [HAT]) assert.ok(picture.every(r => r.length === picture[0].length && [...r].every(c => c === '.' || c === 'O' || letters.includes(c))));
+  assert.ok(luma(colour.get('r')) > 0.85, 'clipboard paper is bright');
+  assert.ok(luma(colour.get('c')) > luma(colour.get('C')), 'silver highlight brighter than shade');
+  const chiefPictures = Object.values(CHIEF_PROPS).flat().map(([rows]) => rows);
+  for (const picture of [HAT, HELD, SPEAKING, ...chiefPictures]) {
+    assert.ok(picture.every(r => r.length === picture[0].length && [...r].every(c => c === '.' || c === 'O' || 'pPq'.includes(c) || letters.includes(c))));
+  }
 });
 
-test('only a leader\'s robot wears the hat and holds the megaphone, in every view and pose', () => {
+test('only a leader\'s robot wears the hat and holds the megaphone, in every view and pose, never chief props', () => {
   for (const { prop, view, pose, kind } of everyCell) {
     const cell = cellFor(view, pose, kind, prop), plain = cellFor(view, pose, kind);
     assert.ok(pixels(cell, HAT_INKS).length > 60, `${prop} ${view} ${pose} ${kind}: a hat`);
     assert.ok(pixels(cell, BAND).length >= 16, `${prop} ${view} ${pose} ${kind}: a band`);
     assert.ok(pixels(cell, BRASS).length > 25, `${prop} ${view} ${pose} ${kind}: a megaphone`);
-    assert.equal(pixels(plain, HAT_INKS + BAND + BRASS).length, 0, `${view} ${pose} ${kind}: plain`);
+    assert.equal(pixels(cell, CHIEF_INKS).length, 0, `${prop} ${view} ${pose} ${kind}: never chief props`);
+    assert.equal(pixels(plain, HAT_INKS + BAND + BRASS + CHIEF_INKS).length, 0, `${view} ${pose} ${kind}: plain`);
+  }
+});
+
+test('the megaphone reads as a bullhorn: a cone widening to a framed bell rim and a dark pistol grip below', () => {
+  for (const [name, pic] of [['HELD', HELD], ['SPEAKING', SPEAKING]]) {
+    const brassCols = new Map();
+    const darkAt = [];
+    pic.forEach((row, y) => {
+      for (let x = 0; x < row.length; x++) {
+        if (BRASS.includes(row[x])) {
+          const span = brassCols.get(x) ?? [y, y];
+          span[0] = Math.min(span[0], y); span[1] = Math.max(span[1], y);
+          brassCols.set(x, span);
+        }
+        if (HAT_INKS.includes(row[x])) darkAt.push([x, y]);
+      }
+    });
+    const xs = [...brassCols.keys()].sort((a, b) => a - b);
+    const heightAt = x => brassCols.get(x)[1] - brassCols.get(x)[0] + 1;
+    const throat = heightAt(xs[0]), bell = heightAt(xs.at(-1));
+    assert.ok(bell >= throat + 3, `${name}: cone widens toward bell (${throat} -> ${bell})`);
+    // Distinct pistol grip hanging below the cone under the throat.
+    const coneBottom = Math.max(...xs.slice(0, 3).map(x => brassCols.get(x)[1]));
+    const grip = darkAt.filter(([x, y]) => y > coneBottom && x <= xs[Math.floor(xs.length / 2)]);
+    assert.ok(grip.length >= 5, `${name}: pistol grip below the throat (${grip.length} px)`);
+    // Narrow mouthpiece behind the cone widens dramatically to the bell.
+    const mouthRows = darkAt.filter(([x, y]) => x < xs[0] && y <= coneBottom).map(([, y]) => y);
+    const mouthH = Math.max(...mouthRows) - Math.min(...mouthRows) + 1;
+    assert.ok(bell >= mouthH + 4, `${name}: bell flares from mouthpiece (${mouthH} -> ${bell})`);
+    // Visible rim framing a dark hollow opening inside the bell (left of the rightmost brass rim).
+    const hollow = darkAt.filter(([x]) => x === xs.at(-1) - 1);
+    assert.ok(hollow.length >= 4, `${name}: dark hollow opening inside the bell rim`);
   }
 });
 
 test('the hat sits on the head in place of the antenna, and fits the cell', () => {
   for (const { prop, view, pose, kind } of everyCell) {
     const cell = cellFor(view, pose, kind, prop), top = topOf(view, pose, kind, prop);
-    const hat = pixels(cell, HAT_INKS + BAND), lowest = Math.max(...rows(hat));
+    // Filter to the head region above the face (the megaphone's grip/bell also uses K/k below).
+    const hat = pixels(cell, HAT_INKS + BAND).filter(([, y]) => y < top + FACE_TOP), lowest = Math.max(...rows(hat));
     // The brim rests on the line over the head: a hat's height above the picture, in the cell.
     assert.equal(lowest, top + HAT.length - 1 - HAT_RISE - 1, `${prop} ${view} ${pose} ${kind}`);
     assert.ok(Math.min(...rows(hat)) >= 1, 'a free row over the hat');
@@ -123,7 +199,7 @@ test('the hat sits on the head in place of the antenna, and fits the cell', () =
       assert.equal(cell[i + 1], 0, `${prop} ${view} ${pose} ${kind}: no glow`);
     }
     // The band is gold all the way round, under the crown.
-    const band = pixels(cell, BAND), crown = pixels(cell, 'K');
+    const band = pixels(cell, BAND), crown = pixels(cell, 'K').filter(([, y]) => y < top + FACE_TOP);
     assert.ok(Math.min(...rows(band)) > Math.min(...rows(crown)), 'crown over the band');
   }
 });
@@ -176,8 +252,8 @@ test('seated at a table both still show: the hat over the head, the megaphone at
   }
 });
 
-test('the atlas has every robot plain, then as a leader with the megaphone down, then up', () => {
-  assert.deepEqual(PROP_ROWS, [null, 'down', 'up']);
+test('the atlas has every robot plain, as a Leader with megaphone down and up, and as a Chief of Staff', () => {
+  assert.deepEqual(PROP_ROWS, [null, 'down', 'up', 'chief']);
   const atlas = robotAtlas();
   for (const [r, prop] of PROP_ROWS.entries()) {
     for (const [v, view] of VIEWS.entries()) {
@@ -188,12 +264,14 @@ test('the atlas has every robot plain, then as a leader with the megaphone down,
       }
     }
   }
-  // The shader picks the row from the flags: 128 a leader, 64 its megaphone up.
+  // The shader picks the row from the flags: 512 Chief of Staff, 128 Leader, 64 megaphone up.
   const shader = readFileSync(new URL('../src/dashboard_static/world/shaders.js', import.meta.url), 'utf8');
   assert.match(shader, /leader = flag\(flags, 128\.0\)/);
-  assert.match(shader, /leader \* \(1\.0 \+ raised\)/);
+  assert.match(shader, /chief = flag\(flags, 512\.0\)/);
+  assert.match(shader, /chief > 0\.5 \? 3\.0 : leader \* \(1\.0 \+ raised\)/);
   assert.equal(LEADER, 128);
   assert.equal(RAISED, 64);
+  assert.equal(CHIEF, 512);
 });
 
 test('a hat\'s and a megaphone\'s pixels are marked, and show over a chair\'s back and a table\'s edge', () => {
@@ -333,15 +411,68 @@ test('the badge is a second block of the atlas beside the first: as tall as befo
     const from = (y * atlas.width + BADGE_LEFT) * 4;
     assert.ok(atlas.data.subarray(from, from + BADGE_LEFT * 4).every(v => v === 0), `row ${y}`);
   }
-  // The flags are bits of a float: 256 is one of its own, and every mix of them is exact.
-  const flags = [1, 2, 4, 8, 16, 32, 64, 128, BADGE];
+  // The flags are bits of a float: 256 (BADGE) and 512 (CHIEF) are exact in float32.
+  const flags = [1, 2, 4, 8, 16, 32, 64, 128, BADGE, CHIEF];
   assert.equal(BADGE, 256);
-  assert.equal(flags.reduce((a, b) => a | b), 511);
+  assert.equal(CHIEF, 512);
+  assert.equal(flags.reduce((a, b) => a | b), 1023);
   const flag = (f, bit) => Math.floor(Math.fround(f) / bit) % 2;
-  for (let f = 0; f < 512; f++) for (const bit of flags) assert.equal(flag(f, bit), (f & bit) ? 1 : 0);
+  for (let f = 0; f < 1024; f++) for (const bit of flags) assert.equal(flag(f, bit), (f & bit) ? 1 : 0);
   const shader = readFileSync(new URL('../src/dashboard_static/world/shaders.js', import.meta.url), 'utf8');
   assert.match(shader, /badge = flag\(flags, 256\.0\)/);
+  assert.match(shader, /chief = flag\(flags, 512\.0\)/);
   assert.match(shader, /badge \* \$\{BADGE_LEFT\}\.0/);
+});
+
+// ── The Chief of Staff's comms headset and clipboard ────────────────────────
+
+test('a Chief of Staff wears a headset and clipboard in every view and pose, keeps its head top, never wears hat or megaphone', () => {
+  const lamp = INKS.indexOf('A') + 1;
+  for (const view of VIEWS) {
+    for (let pose = 0; pose < POSES; pose++) {
+      for (let kind = 0; kind < KINDS; kind++) {
+        const cell = cellFor(view, pose, kind, 'chief', false);
+        assert.ok(pixels(cell, HEADSET).length >= 10, `${view} ${pose} ${kind}: headset`);
+        assert.ok(pixels(cell, CLIPBOARD).length >= 40, `${view} ${pose} ${kind}: clipboard`);
+        // Never wears the Leader's gold band or brass megaphone.
+        assert.equal(pixels(cell, BAND + BRASS).length, 0, `${view} ${pose} ${kind}: no hat band or megaphone`);
+        // Keeps its own head top (not bare like a top-hat wearer).
+        assert.deepEqual(rowsFor(view, pose, kind, 'chief').slice(0, 2), rowsFor(view, pose, kind).slice(0, 2));
+        // Every chief prop pixel is marked with PROP_MARK so it shows over chairs and tables.
+        for (const [x, y] of pixels(cell, CHIEF_INKS)) {
+          const at = (y * CELL.w + x) * 4;
+          assert.equal(cell[at + 1], 0, `${view} ${pose} ${kind}: no glow on prop`);
+          assert.equal(cell[at + 2], PROP_MARK, `${view} ${pose} ${kind}: prop marked`);
+        }
+      }
+    }
+  }
+  // A Chief of Staff keeps its antenna lamp, and its front face screen is never covered.
+  assert.ok([...cellFor('front', 0, 0, 'chief', false)].some((v, i) => i % 4 === 0 && v === lamp));
+  for (let kind = 0; kind < KINDS; kind++) {
+    const cell = cellFor('front', 0, kind, 'chief', false), plain = cellFor('front', 0, kind), top = topOf('front', 0, kind, 'chief');
+    for (let y = 0; y < 12; y++) {
+      for (let x = 0; x < FACE.front.width; x++) {
+        const at = ((top + FACE_TOP + y) * CELL.w + PAD + FACE.front.left + x) * 4;
+        assert.deepEqual([cell[at], cell[at + 3]], [plain[at], plain[at + 3]], `chief front face ${kind} at ${x},${y}`);
+      }
+    }
+  }
+});
+
+test('a Chief of Staff who is also a room admin wears headset, clipboard and chest badge together', () => {
+  for (const view of ['front', 'side']) {
+    for (const pose of [0, 3]) {
+      for (let kind = 0; kind < KINDS; kind++) {
+        const both = cellFor(view, pose, kind, 'chief', true);
+        const chiefOnly = cellFor(view, pose, kind, 'chief', false);
+        // Has headset, clipboard, AND the gold star badge.
+        assert.equal(pixels(both, HEADSET).length, pixels(chiefOnly, HEADSET).length, `${view} ${pose} ${kind}: headset intact`);
+        assert.equal(pixels(both, CLIPBOARD).length, pixels(chiefOnly, CLIPBOARD).length, `${view} ${pose} ${kind}: clipboard intact`);
+        assert.ok(pixels(both, BAND + BRASS).length >= (view === 'front' ? 10 : 4), `${view} ${pose} ${kind}: badge present`);
+      }
+    }
+  }
 });
 
 // The view's own raising of the megaphones (view.js imports three.js, so the method is lifted

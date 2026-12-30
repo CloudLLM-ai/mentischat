@@ -43,12 +43,18 @@ test('the walk has two steps that differ from standing', () => {
 
 test('the atlas holds every cell, with halos round the lights', () => {
   const atlas = robotAtlas();
-  // Two blocks across, without and with an admin's badge.
+  // Two blocks across, without and with an admin's badge; four prop rows down (plain, lead down/up, chief).
+  assert.deepEqual(PROP_ROWS, [null, 'down', 'up', 'chief']);
   assert.equal(atlas.width, 2 * VIEWS.length * POSES * CELL.w);
   assert.equal(atlas.height, PROP_ROWS.length * KINDS * CELL.h + ARMS.length * OPERATOR_CELL.h);
+  assert.ok(atlas.width <= 4096 && atlas.height <= 4096, 'fits mobile GPU texture limits');
   assert.equal(atlas.data.length, atlas.width * atlas.height * 4);
   const front = cellFor('front', 0, 0);
   assert.ok(front.some((v, i) => i % 4 === 1 && v > 0), 'eyes and lamp glow');
+  // Chief of Staff keeps its own head top (not bare like a Leader under a top hat).
+  assert.deepEqual(rowsFor('front', 0, 0, 'chief').slice(0, 2), rowsFor('front', 0, 0).slice(0, 2));
+  assert.notDeepEqual(cellFor('front', 0, 0, 'chief'), front);
+  assert.notDeepEqual(cellFor('front', 0, 0, 'chief'), cellFor('front', 0, 0, 'down'));
   // Each Operator cell lies where the shader looks for it.
   ARMS.forEach((arm, a) => VIEWS.forEach((view, v) => {
     for (let pose = 0; pose < OPERATOR_POSES; pose++) {

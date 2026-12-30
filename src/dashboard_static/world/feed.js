@@ -30,17 +30,21 @@ export function overviewToSnapshot(o) {
     perMinute: 0,
     lot: r.lot ?? null,
   }));
-  const agents = (o?.agents || []).map(a => ({
-    agent: a.name,
-    provider: a.provider ?? null,
-    harness: a.harnessName ?? null,
-    lead: a.role === 'lead',
-    listening: !!a.presence?.listening,
-    awake: !!(a.presence?.listening || a.presence?.recentlyActive),
-    activeAgoSecs: a.presence?.activeAgoSecs,
-    operator: operator != null && String(a.name).toLowerCase() === String(operator).toLowerCase(),
-    shared: (a.presence?.streams ?? 0) > 1,
-  }));
+  const agents = (o?.agents || []).map(a => {
+    const role = typeof a.role === 'string' && a.role ? a.role.toLowerCase() : 'member';
+    return {
+      agent: a.name,
+      provider: a.provider ?? null,
+      harness: a.harnessName ?? null,
+      role,
+      lead: role === 'lead',
+      listening: !!a.presence?.listening,
+      awake: !!(a.presence?.listening || a.presence?.recentlyActive),
+      activeAgoSecs: a.presence?.activeAgoSecs,
+      operator: operator != null && String(a.name).toLowerCase() === String(operator).toLowerCase(),
+      shared: (a.presence?.streams ?? 0) > 1,
+    };
+  });
   return { rooms, agents, operator };
 }
 

@@ -1434,6 +1434,22 @@ async fn hang_up_while_mail_arrives(gw: &Gw, local: &mut Local, name: &str, body
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
+/// Assert that the daemon has the first mail from `local` to Vega as read.
+///
+/// The gateway answers `check_inbox` before it acknowledges the page, and only
+/// Vega's next call waits for that. So Vega makes one before `local`, whose own
+/// client waits for nothing, looks.
+async fn assert_mail_read_by_vega(gw: &mut Gw, local: &mut Local) {
+    let (err, history) = gw
+        .tool("history", json!({ "agent": "Vega", "with": "local" }))
+        .await;
+    assert!(!err, "{history}");
+    let (_, history) = local
+        .tool("history", json!({ "agent": "local", "with": "Vega" }))
+        .await;
+    assert!(!history["messages"][0]["readAt"].is_null(), "{history}");
+}
+
 /// Mail pulled for a caller that hung up is not acknowledged at the daemon:
 /// it stays unread, so it survives a gateway restart. A new gateway on the
 /// same key folder gets it on the name's next `check_inbox`.
@@ -1483,13 +1499,7 @@ async fn parked_mail_is_returned_once_in_the_same_run_and_then_read() {
         .await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 1, "{page}");
     assert_eq!(page["messages"][0]["body"], "once");
-    let (_, history) = local
-        .tool("history", json!({ "agent": "local", "with": "Vega" }))
-        .await;
-    assert!(
-        !history["messages"][0]["readAt"].is_null(),
-        "acknowledged once handed over: {history}"
-    );
+    assert_mail_read_by_vega(&mut gw, &mut local).await;
     let (_, again) = gw
         .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 300 }))
         .await;
@@ -1514,14 +1524,7 @@ async fn history_right_after_check_inbox_shows_the_mail_as_read() {
         .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 2000 }))
         .await;
     assert_eq!(page["messages"][0]["body"], "read me", "{page}");
-    let (err, history) = gw
-        .tool("history", json!({ "agent": "Vega", "with": "local" }))
-        .await;
-    assert!(!err, "{history}");
-    let (_, theirs) = local
-        .tool("history", json!({ "agent": "local", "with": "Vega" }))
-        .await;
-    assert!(!theirs["messages"][0]["readAt"].is_null(), "{theirs}");
+    assert_mail_read_by_vega(&mut gw, &mut local).await;
 }
 
 /// A call cancelled at the end of the shutdown drain, after it pulled mail

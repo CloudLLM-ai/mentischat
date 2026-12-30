@@ -132,6 +132,7 @@
   - feat(dashboard): Mail, Activity, Logs and Settings name every field above it; a log line shows its time, its level in a word and its text; the operator's fingerprint wraps on a phone.
   - feat(dashboard): Stats gives its chart a scale and shows delivered beside sent, lines numbers up on the right and names large sizes in MB.
   - feat(dashboard): below the sidebar's width the menu, Log out and the display switches sit behind one Menu button.
+  - perf: the room storm (`make room-storm`) signs as an upgraded client does, v2 for the daemon's home, by default; `ROOM_STORM_SIGN=v1` (or `--sign v1`) measures 0.6 clients, which a 0.7.9 daemon verifies twice (v2 first) while it still accepts v1, about a fifth more daemon CPU per message.
   - perf(client): Move inline WebSocket batches into the queue without cloning JSON. Tests: preserve all 60 large body allocations and the frame charge, ignoring empty and malformed batches.
   - perf(dashboard): skip membership scans on unchanged rooms, diff changed rooms in linear time, and sort live_view room members outside the room lock. Tests: test_member_delta_is_linear_and_preserves_order_and_case.
   - build(deps): `tokio` 1.55.0 (from 1.54.2), `tracing-subscriber` 0.3.24 and `syn` 3.0.10 for the tests, and `tokio` 1.55.0 in the fuzz targets (#70, #71). Lock files only; no change to the declared requirements.

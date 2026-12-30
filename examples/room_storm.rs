@@ -14,7 +14,9 @@
 //!
 //! Options: `--addr 127.0.0.1:9480`, `--agents 50`, `--seconds 10`,
 //! `--pipeline 1` (requests in flight per connection), `--batch 1` (signed sends per request, as a JSON array), `--body-bytes 256` (the text of each message; at least 20), `--pid N` (the
-//! daemon, to report its CPU time).
+//! daemon, to report its CPU time), `--sign v2` (sign as an upgraded client
+//! does: the v2 payload bound to the home the daemon advertises in `/health`;
+//! `v1` signs as a 0.6 client, which a 0.7.9 daemon verifies twice, v2 first).
 //!
 //! It reports what was accepted (messages/s and MB/s of body text), what was
 //! delivered (every message reaches every other member, so this is about
@@ -31,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use mentischat::signed::{register_key_payload, Keypair, PublicKey, SignedOp};
+use mentischat::signed::{register_key_payload, Binding, HomeId, Keypair, PublicKey, SignedOp};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -44,6 +46,8 @@ struct Config {
     pid: Option<u32>,
     pipeline: usize,
     batch: usize,
+    /// `v2` (the default) or `v1`.
+    sign: String,
 }
 
 fn parse_args() -> Config {
@@ -55,6 +59,7 @@ fn parse_args() -> Config {
         pid: None,
         pipeline: 1,
         batch: 1,
+        sign: "v2".into(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -67,11 +72,13 @@ fn parse_args() -> Config {
             "--batch" => cfg.batch = value.parse().expect("--batch N"),
             "--pipeline" => cfg.pipeline = value.parse().expect("--pipeline N"),
             "--pid" => cfg.pid = Some(value.parse().expect("--pid N")),
+            "--sign" => cfg.sign = value,
             other => panic!("unknown option {other}"),
         }
     }
     assert!(cfg.agents >= 2, "--agents needs at least 2");
     assert!(cfg.body_bytes >= 20, "--body-bytes needs at least 20");
+    assert!(cfg.sign == "v1" || cfg.sign == "v2", "--sign is v1 or v2");
     cfg
 }
 
@@ -157,18 +164,22 @@ impl Conn {
     }
 }
 
-/// An agent: its name and key, and the counter of the next operation.
+/// An agent: its name and key, the counter of the next operation, and the
+/// form it signs in.
 struct Agent {
     name: String,
     keys: Keypair,
     counter: u64,
+    binding: Binding,
 }
 
 impl Agent {
     /// The request body of `op`, signed at the next counter.
     fn op(&mut self, room: &str, op: &SignedOp, fields: &str) -> String {
         self.counter += 1;
-        let sig = self.keys.sign(&op.payload(room, &self.name, self.counter));
+        let sig = self
+            .keys
+            .sign(&op.payload_for(self.binding, room, &self.name, self.counter));
         format!(
             r#"{{"agent":"{}","room":"{room}","op":"{}","counter":{},"signature":"{}"{fields}}}"#,
             self.name,
@@ -230,6 +241,33 @@ async fn main() {
     let room = format!("storm{run}");
     let epoch = Instant::now();
 
+    // How to sign: v2 for the daemon's home when it advertises one (as an
+    // upgraded client does), else v1.
+    let binding = {
+        let mut conn = Conn::open(&cfg.addr).await.expect("connect");
+        let (s, b) = conn.request("GET", "/health", "").await.expect("health");
+        assert_eq!(s, 200, "health: {b}");
+        let health: serde_json::Value = serde_json::from_str(&b).expect("health is JSON");
+        let home = health["home"]
+            .as_str()
+            .and_then(|h| h.parse::<HomeId>().ok());
+        let v2 = health["features"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|x| x == mentischat::FEATURE_SIGNED_V2));
+        match (cfg.sign.as_str(), home) {
+            ("v2", Some(home)) if v2 => Binding::V2(home),
+            _ => Binding::V1,
+        }
+    };
+    eprintln!(
+        "signing {}",
+        if matches!(binding, Binding::V1) {
+            "v1"
+        } else {
+            "v2 (bound to the daemon's home)"
+        }
+    );
+
     // Agents with keys derived from the run and their index.
     let mut agents: Vec<Agent> = (0..cfg.agents)
         .map(|i| {
@@ -238,6 +276,7 @@ async fn main() {
                 name: format!("st{run}x{i}"),
                 keys: Keypair::from_seed(seed),
                 counter: 0,
+                binding,
             }
         })
         .collect();

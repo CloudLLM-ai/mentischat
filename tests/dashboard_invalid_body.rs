@@ -148,6 +148,7 @@ async fn signed_in_json_routes_answer_a_malformed_body_in_json() {
     for path in [
         "/dashboard/api/rooms",
         "/dashboard/api/direct",
+        "/dashboard/api/direct/all",
         "/dashboard/api/pin",
         "/dashboard/api/gateway",
         "/dashboard/api/previews",
@@ -164,6 +165,7 @@ async fn signed_in_json_routes_answer_a_malformed_body_in_json() {
     for path in [
         "/dashboard/api/rooms",
         "/dashboard/api/direct",
+        "/dashboard/api/direct/all",
         "/dashboard/api/pin",
         "/dashboard/api/gateway",
         "/dashboard/api/previews",

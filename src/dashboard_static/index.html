@@ -138,7 +138,7 @@ async function api(path, opts = {}) {
   try { body = JSON.parse(text); } catch (_) {}
   if (r.status === 401) {
     location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
-    throw new Error('login required');
+    throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {
     const err = new Error((body && (body.message || body.error)) || text || r.statusText);
@@ -161,7 +161,7 @@ const state = {
   room: null,
   overview: null,
   roster: { group: 'project', project: '', provider: '', role: '' },
-  agents: { filter: '', sort: { key: 'name', dir: 'asc' }, pending: null },
+  agents: { filter: '', sort: { key: 'name', dir: 'asc' } },
   feed: [],
   latest: 0,
   paused: false,
@@ -196,6 +196,9 @@ const state = {
   newRoom: false,
   takeovers: new Map(),
   drafts: Object.create(null),
+  // The Overview's message: who it is for ('' until chosen), its text, whether it is on its way,
+  // and what came of the last one ({ ok, text }).
+  note: { to: '', text: '', sending: false, result: null },
   sending: new Set(),
 };
 let renderSeq = 0;
@@ -316,6 +319,7 @@ function route() {
   renderSeq++;
   state.newRoom = false;
   const { view, arg, msg } = parseHash(location.hash);
+  if (state.note.result?.ok) state.note.result = null;
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
   state.room = state.view === 'rooms' && arg ? arg : null;
   if (state.view === 'mail' && arg) state.mailTo = arg;
@@ -605,6 +609,7 @@ function renderOverview() {
   app.innerHTML = `
     ${pageHead('Overview', 'Who is here, what is waiting and what needs you.', { actions: '<button class="btn btn-primary" type="button" id="copy-agent-prompt" title="Copy a prompt that tells an agent how to register with MentisChat">Copy agent prompt</button>' })}
     ${o.signaturesRequired ? '' : '<div class="notice notice-err">⚠ This daemon runs with MENTISCHAT_UNSIGNED=1: plain writes are accepted, so any local process can write as any name.</div>'}
+    ${overviewMessage()}
     <div class="stats">
       ${o.you ? tile('You', o.you.direct, `direct message${o.you.direct === 1 ? '' : 's'} waiting`, '#mail') : ''}
       ${tile('Agents', o.agentsTotal, `${num(live)} live`, '#agents')}
@@ -631,6 +636,99 @@ function renderOverview() {
     renderOverview();
   }));
   $('copy-agent-prompt').addEventListener('click', () => copyPrompt());
+  wireMessageForm('note', sendNote);
+  $('note-to').addEventListener('change', ev => { state.note.to = ev.target.value; });
+  $('note-text').addEventListener('input', ev => { state.note.text = ev.target.value; });
+}
+
+// The form that writes a direct message, in Mail and on the Overview: `to` is the field that says
+// who gets it.
+function messageForm(id, to, { text = '', busy = false, hint = '' } = {}) {
+  return `<form id="${id}-form" class="fields message-form">${to}
+        <label class="grow">Message<textarea id="${id}-text" name="text" rows="1" maxlength="65536" aria-describedby="${id}-hint">${esc(text)}</textarea></label>
+        <button class="btn btn-primary" type="submit" id="${id}-send"${busy ? ' disabled' : ''}>Send</button></form>
+      <p class="hint" id="${id}-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line.${hint}</p>`;
+}
+function wireMessageForm(id, send) {
+  const form = $(id + '-form'), text = $(id + '-text');
+  text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); } });
+  form.addEventListener('submit', ev => { ev.preventDefault(); if (text.value.trim()) send(text.value); });
+}
+
+// "All agents" in the Overview's To field: no agent can have this name.
+const EVERY_AGENT = '*';
+function overviewMessage() {
+  const n = state.note;
+  if (n.to !== EVERY_AGENT && !state.overview.agents.some(a => a.name === n.to)) n.to = '';
+  const option = (value, label) => `<option value="${esc(value)}"${value === n.to ? ' selected' : ''}>${esc(label)}</option>`;
+  const to = `<label>To<select id="note-to" name="to" required>${option('', 'Choose who gets it')}${option(EVERY_AGENT, 'All agents')}${state.overview.agents.map(a => option(a.name, agentLabel(a))).join('')}</select></label>`;
+  return `<section class="card message-card" aria-labelledby="note-title"><h2 class="card-title" id="note-title">Send a message</h2>
+      ${messageForm('note', to, { text: n.text, busy: n.sending, hint: ' Each agent gets it as a direct message.' })}
+      <div id="note-result" role="status">${noteResult()}</div></section>`;
+}
+const noteResult = () => state.note.result ? `<p class="notice ${state.note.result.ok ? '' : 'notice-err'}">${esc(state.note.result.text)}</p>` : '';
+
+// Show the note's state in the form, wherever the page has been drawn again since.
+function drawNote() {
+  if (state.view !== 'overview' || !$('note-form')) return;
+  const n = state.note;
+  $('note-to').value = n.to;
+  if ($('note-text').value !== n.text) $('note-text').value = n.text;
+  $('note-send').disabled = n.sending;
+  $('note-result').innerHTML = noteResult();
+}
+
+function sendNote(text) {
+  const to = state.note.to;
+  if (state.note.sending || !to) return;
+  if (to === EVERY_AGENT) return askEveryAgent(text);
+  const agent = state.overview.agents.find(a => a.name === to);
+  return deliverNote(text, async () => {
+    await post('/direct', { to, text });
+    return { ok: true, text: `Sent to ${agent ? agentLabel(agent) : to}.` };
+  });
+}
+
+// Ask before messaging everyone, with the number of agents the daemon has now.
+async function askEveryAgent(text) {
+  const n = state.note;
+  n.sending = true;
+  n.result = null;
+  drawNote();
+  let total = 0;
+  try {
+    total = (await api('/overview')).agentsTotal;
+    if (!total) n.result = { ok: false, text: 'Not sent: no agent is registered.' };
+  } catch (e) { n.result = { ok: false, text: `Not sent: ${e.message}` }; }
+  n.sending = false;
+  drawNote();
+  if (!total || state.view !== 'overview') return;
+  askFirst(MentisAgents.sendAllCopy(total), () => deliverNote(text, async () => {
+    const result = MentisAgents.sendAllResult(await post('/direct/all', { text }));
+    // The next message to everyone, or a second try, is a new choice.
+    n.to = '';
+    return result;
+  }));
+}
+
+// Send the note and say what came of it. The text stays unless every agent it was for has it.
+async function deliverNote(text, send) {
+  const n = state.note;
+  if (n.sending) return;
+  n.sending = true;
+  n.result = null;
+  drawNote();
+  try {
+    n.result = await send();
+    if (n.result.ok && n.text === text) n.text = '';
+  } catch (e) {
+    n.result = { ok: false, text: MentisAgents.sendFailure(e, n.to === EVERY_AGENT) };
+    // Whoever has it already would get it twice: sending again is a new choice.
+    if (!e.code) n.to = '';
+  }
+  n.sending = false;
+  drawNote();
+  refreshOverview();
 }
 
 // The Agents page: every agent in a sortable, filterable table, with the
@@ -681,16 +779,21 @@ async function agentAction(action, name) {
   } catch (e) { toast(e.message, false); }
 }
 
-// The themed confirmation for a destructive agent action (no window.confirm).
-let modalReturn = null;
 function askAgent(action, name) {
   const a = state.overview.agents.find(x => x.name === name);
   const copy = a && MentisAgents.confirmCopy(action, a, state.overview.rooms);
-  if (!copy) return;
-  state.agents.pending = { action, name };
+  if (copy) askFirst(copy, () => agentAction(action, name));
+}
+
+// The themed confirmation (no window.confirm): `act` runs once its button is chosen. The button
+// is red unless `copy.safe` says that nothing is lost.
+let modalReturn = null, modalAct = null;
+function askFirst(copy, act) {
+  modalAct = act;
   $('agent-modal-title').textContent = copy.title;
   $('agent-modal-body').innerHTML = copy.paragraphs.map(p => `<p>${esc(p)}</p>`).join('');
   $('agent-modal-ok').textContent = copy.button;
+  $('agent-modal-ok').className = `btn btn-sm ${copy.safe ? 'btn-primary' : 'btn-danger'}`;
   // A menu closes on a choice, so the focus goes back to its button.
   const from = document.activeElement;
   modalReturn = from?.closest?.('details.menu')?.firstElementChild || from;
@@ -698,9 +801,11 @@ function askAgent(action, name) {
   $('agent-modal-cancel').focus();
 }
 function closeAgentModal() {
-  state.agents.pending = null;
+  modalAct = null;
   $('agent-modal').hidden = true;
-  if (modalReturn && modalReturn.focus && document.contains(modalReturn)) modalReturn.focus();
+  // A refresh may have drawn the control again meanwhile.
+  const back = modalReturn && (document.contains(modalReturn) ? modalReturn : modalReturn.id && $(modalReturn.id));
+  if (back && back.focus) back.focus();
   modalReturn = null;
 }
 
@@ -1114,22 +1219,13 @@ function renderMail() {
   const held = heldScroll('mail-log', 'mail');
   app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
     <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" data-of="mail" tabindex="0" aria-label="Messages"></div>
-      <form id="mail-form" class="fields">
-        <label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>
-        <label class="grow">Message<textarea id="mail-text" rows="1" maxlength="65536"></textarea></label>
-        <button class="btn btn-primary" type="submit">Send</button></form>
-      <p class="hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. "Bad signature" marks a message that does not match its sender's key.</p></div></section>`;
+      ${messageForm('mail', `<label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>`, { hint: ' "Bad signature" marks a message that does not match its sender\'s key.' })}</div></section>`;
   drawMail();
   if (held !== null) $('mail-log').scrollTop = held;
-  const form = $('mail-form');
-  const text = $('mail-text');
   $('mail-to').addEventListener('input', ev => { state.mailTo = ev.target.value; });
-  text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); } });
-  form.addEventListener('submit', async ev => {
-    ev.preventDefault();
-    const to = $('mail-to').value.trim();
-    const value = text.value;
-    if (!to || !value.trim()) return;
+  wireMessageForm('mail', async value => {
+    const to = $('mail-to').value.trim(), text = $('mail-text');
+    if (!to) return;
     try {
       await post('/direct', { to, text: value });
       text.value = '';
@@ -1824,9 +1920,9 @@ const ACTIONS = {
   agentdelete(el, ev) { ev.stopPropagation(); askAgent('delete', el.dataset.name); },
   agentcancel(el, ev) { if (el.id === 'agent-modal' && ev.target !== el) return; closeAgentModal(); },
   agentconfirm() {
-    const p = state.agents.pending;
+    const act = modalAct;
     closeAgentModal();
-    if (p) agentAction(p.action, p.name);
+    if (act) act();
   },
   watch(el, ev) { ev.stopPropagation(); state.filter = el.dataset.name; state.kind = 'all'; location.hash = 'activity'; },
   message(el, ev) { ev.stopPropagation(); state.mailTo = el.dataset.name; location.hash = 'mail'; },
@@ -1989,14 +2085,17 @@ function redraw() {
   const unsent = unsentFields();
   const active = document.activeElement;
   const held = active && active !== app && app.contains?.(active);
-  const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, [tabindex]')];
+  const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, textarea, [tabindex]')];
   const key = held && focusKey(active), nth = held ? all().filter(el => focusKey(el) === key).indexOf(active) : 0;
+  const caret = held && active.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null;
   render();
   for (const [form, name, value] of unsent) {
     const field = $(form)?.elements[name];
     if (field) field.value = value;
   }
-  if (held) all().filter(el => focusKey(el) === key)[nth]?.focus({ preventScroll: true });
+  const again = held ? all().filter(el => focusKey(el) === key)[nth] : null;
+  again?.focus({ preventScroll: true });
+  if (caret) again?.setSelectionRange(...caret);
 }
 
 // Say that the overview could not be refreshed (`message`), or nothing more

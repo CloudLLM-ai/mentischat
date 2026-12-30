@@ -366,3 +366,40 @@ async fn test_delete_reports_a_failed_key_release_and_can_be_retried() {
     assert_eq!(body["nameFreed"], true);
     assert!(!has_agent(&overview(&app, &cookie).await, "Orion"));
 }
+
+/// `POST /direct/all` sends to every agent from the daemon's own roster, and
+/// needs the session and the page's header like every other post.
+#[tokio::test]
+async fn a_message_to_all_reaches_every_agent_once() {
+    let (_dir, bus, app, cookie) = setup().await;
+    party(&bus, &app, &cookie).await;
+    let body = json!({ "text": "maintenance at noon" });
+    assert_eq!(
+        post(&app, None, "/direct/all", body.clone(), true).await.0,
+        401
+    );
+    assert_eq!(
+        post(&app, Some(&cookie), "/direct/all", body.clone(), false)
+            .await
+            .0,
+        403
+    );
+    let direct = |o: &Value| -> Vec<i64> {
+        o["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["direct"].as_i64().unwrap())
+            .collect()
+    };
+    let before = direct(&overview(&app, &cookie).await);
+
+    let (status, report) = post(&app, Some(&cookie), "/direct/all", body, true).await;
+
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report, json!({ "sent": ["Orion", "Vega"], "failed": [] }));
+    let after = overview(&app, &cookie).await;
+    let expected: Vec<i64> = before.iter().map(|n| n + 1).collect();
+    assert_eq!(direct(&after), expected);
+    assert_eq!(after["you"]["direct"], 0);
+}

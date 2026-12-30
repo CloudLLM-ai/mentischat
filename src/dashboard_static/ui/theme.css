@@ -251,6 +251,13 @@ nav .nav-toggle { display: none; }
 .two-col.even { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 @media (max-width: 980px) { .two-col, .two-col.even { grid-template-columns: minmax(0, 1fr); } }
 
+/* The form that writes a direct message, in Mail and in a card of its own on the Overview. */
+.message-form textarea { min-height: var(--tap); max-height: 200px; field-sizing: content; }
+.message-card { margin-bottom: 20px; }
+.message-card select { max-width: 280px; }
+.message-card .hint { margin: 6px 0 0; font-size: var(--small); color: var(--text-2); }
+.message-card .notice { margin: 12px 0 0; overflow-wrap: anywhere; }
+
 /* Totals, as on a status screen. */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 18px; margin-bottom: 20px; padding: 14px 16px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }
 .stat .label { font-family: var(--px-sm); font-size: 0.88rem; color: var(--text-3); }
@@ -494,6 +501,8 @@ select option { background: var(--panel); }
   .toolbar input { flex: 1 1 100%; }
   .log-list li { grid-template-columns: 70px 66px minmax(0, 1fr); }
   .stats { grid-template-columns: 1fr 1fr; }
+  .message-form label { flex: 1 1 100%; }
+  .message-card select { max-width: none; }
   .stats .stat { padding: 12px; }
   .stats .stat + .stat { border-left: 0; }
   .stats .stat:nth-child(even) { border-left: 2px solid var(--line); }

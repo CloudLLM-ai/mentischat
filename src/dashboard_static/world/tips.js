@@ -13,7 +13,7 @@ export const TIPS = [
   { text: 'Writing #room in a message does not send it there; it stays in the room you are in.', modes: ['island', 'hall'] },
   { text: 'The ♪ button and the M key turn chiptune blips on or off.', modes: ['island', 'hall'] },
   { text: 'Press R, or Replies, for answers to a broadcast, direct messages to you and messages that name you.', modes: ['island', 'hall'] },
-  { text: 'Click an agent for its card: Make ChatRoom Admin, Promote to Leader, Follow and more.', modes: ['island', 'hall'] },
+  { text: 'Click an agent for its card: Make ChatRoom Admin, Make lead, Follow and more.', modes: ['island', 'hall'] },
   { text: 'Follow an agent from its card or the Follow list; while you follow, Enter opens its card.', modes: ['island', 'hall'] },
   { text: 'Turn on Day & Night and the World follows the clock: Mentis from 07:00 to 19:00, Mentis night otherwise.', modes: ['island', 'hall'] },
   { text: 'Press ? to open the help card, which lists the keys and the touch gestures.', modes: ['island', 'hall'] },

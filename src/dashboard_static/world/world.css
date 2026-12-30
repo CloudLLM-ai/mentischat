@@ -313,6 +313,7 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
   padding: 4px 4px 4px 10px; font-size: 13px; line-height: 1.35; color: var(--w-text);
   background: var(--w-window); box-shadow: var(--w-rim); border-radius: 3px;
   opacity: 1; transition: opacity 0.4s ease;
+}
 .w3d-rotip[hidden] { display: none; }
 .w3d-rotip-out { opacity: 0; }
 .w3d-rotip-text { margin: 0; min-width: 0; }
@@ -320,7 +321,9 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 .w3d-stage:has(> .w3d-say:not([hidden])) .w3d-rotip { bottom: 150px; }
 @media (max-width: 640px) {
   .w3d-stage:has(> .w3d-dialog:not([hidden])) .w3d-rotip { bottom: calc(60% + 12px); max-width: calc(100% - 16px); }
+}
 @media (pointer: coarse) {
   .w3d-rotip-hide { min-height: 44px; min-width: 44px; }
+}
 html[data-motion="off"] .w3d-rotip { transition: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-rotip { transition: none; } }

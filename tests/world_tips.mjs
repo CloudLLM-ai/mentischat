@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { ACTIONS } from '../src/dashboard_static/world/agentmenu.js';
 import { TIPS, nextTip } from '../src/dashboard_static/world/tips.js';
 
 const PLACES = ['island', 'hall'];
@@ -59,8 +60,7 @@ test('the tips name the controls a newcomer has to find', () => {
     '♪',
     'M key',
     'Replies',
-    'Make ChatRoom Admin',
-    'Promote to Leader',
+    `its card: ${ACTIONS.promote.label}, ${ACTIONS.lead.label}, ${ACTIONS.follow.label} and more`,
     'Follow an agent',
     'Day & Night',
     'Press ?',

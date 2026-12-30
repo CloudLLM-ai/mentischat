@@ -56,7 +56,10 @@ impl Bus {
         role: AgentRole,
         proof: Option<KeyProof>,
     ) -> Result<RoleOutcome, MailErr> {
+        let _gate = self.send_gate.enter();
         let state = self.open()?;
+        #[cfg(test)]
+        super::read_gate::checkpoint();
         if role == AgentRole::ChiefOfStaff {
             return Err(MailErr::OperatorOnly);
         }
@@ -134,7 +137,10 @@ impl Bus {
         name: &AgentName,
         role: AgentRole,
     ) -> Result<RoleOutcome, MailErr> {
+        let _gate = self.send_gate.enter();
         let state = self.open()?;
+        #[cfg(test)]
+        super::read_gate::checkpoint();
         let holds = state.holds.lock();
         let key = name.folded();
         if self.is_operator(name) {

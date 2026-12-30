@@ -1,4 +1,4 @@
-//! Test seam and tests for the shutdown gate on the read-mark paths
+//! Test seam and tests for the shutdown gate on role writes and read marks
 //! ([`Bus::mark_room_read`] and [`Bus::read_direct_mail`]): a read mark made
 //! while [`Bus::close`] runs is either in the snapshot close writes or
 //! refused, never applied after it.
@@ -14,7 +14,7 @@ thread_local! {
     static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
-/// Run the installed hook, if any: called by the read paths once they hold the
+/// Run the installed hook, if any: called by writers once they hold the
 /// gate and have found the bus open, before they change anything.
 pub(super) fn checkpoint() {
     // Taken out while it runs so a hook that reaches back in does not loop.
@@ -182,4 +182,69 @@ async fn reading_direct_mail_stops_at_a_close_between_pages() {
         "the first page was read and the rest was not: {}",
         unread.len()
     );
+}
+
+/// Role writers that pass the open check must finish before either final snapshot.
+#[tokio::test]
+async fn role_writers_drain_before_close() {
+    use super::{AgentRole, Registration, STORE_FILE};
+
+    for sqlite in [false, true] {
+        for route in ["self", "operator", "register"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let open = || {
+                let bus = Bus::new(dir.path()).expect("bus");
+                if sqlite {
+                    bus.with_store(&dir.path().join(STORE_FILE)).expect("store")
+                } else {
+                    bus
+                }
+            };
+            let bus = Arc::new(open());
+            let agent = who("Vega");
+            if route != "register" {
+                bus.register(&agent).await.expect("register");
+            }
+            let write = || async {
+                match route {
+                    "self" => bus.set_role(&agent, AgentRole::Lead, None).await.map(drop),
+                    "operator" => bus
+                        .operator_set_role(&agent, AgentRole::Lead)
+                        .await
+                        .map(drop),
+                    _ => bus
+                        .register_with(
+                            &agent,
+                            Registration {
+                                role: Some(AgentRole::Lead),
+                                ..Registration::default()
+                            },
+                        )
+                        .await
+                        .map(drop),
+                }
+            };
+            let closer = Arc::new(std::sync::Mutex::new(None));
+            let (hooked, slot) = (bus.clone(), closer.clone());
+            set_hook(move || {
+                assert!(hooked.send_gate.is_entered_here(), "{route} outside gate");
+                *slot.lock().expect("slot") = Some(close_in_background(&hooked));
+            });
+            write().await.expect("accepted");
+            closer
+                .lock()
+                .expect("slot")
+                .take()
+                .expect("hook ran")
+                .join()
+                .expect("close");
+            assert_eq!(write().await.unwrap_err().code(), "shutting_down");
+            set_hook(|| {});
+            drop(bus);
+            assert_eq!(
+                open().whois(&agent).await.expect("restored").role,
+                Some(AgentRole::Lead)
+            );
+        }
+    }
 }

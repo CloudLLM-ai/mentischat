@@ -1326,7 +1326,13 @@ impl Bus {
             role: opts.role.unwrap_or_default(),
         };
         let role_given = opts.role;
+        // Keep an accepted appointment or reclaim in the final snapshot.
+        let _gate = role_given.map(|_| self.send_gate.enter());
         let state = self.open()?;
+        #[cfg(test)]
+        if role_given.is_some() {
+            read_gate::checkpoint();
+        }
         let now = self.now_ms();
         let key = name.folded();
         // Membership changes are serialized by `holds`.

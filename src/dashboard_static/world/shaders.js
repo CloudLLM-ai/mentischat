@@ -3,7 +3,8 @@
 // outlines and the glow of what shines. Robots and effects are drawn over the finished picture.
 // Colours are sRGB from end to end.
 
-import { INKS, CELL, PAD, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS, BADGE_LEFT } from './robots.js';
+import { INKS, CELL, PAD, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS, BADGE_LEFT, FACE_FRAME } from './robots.js';
+import { AVATAR_TILE_PERCENT } from './avatar.js';
 import { TILE, KIND } from './geo.js';
 import { PROP_SLACK } from './leaders.js';
 
@@ -323,6 +324,13 @@ export const SPRITE_FRAGMENT = /* glsl */ `
     if (k == ${ink('S')}) return hex(0x24507a);
     return hex(0x0c1030);
   }
+  // The face screen is the agent's avatar card (robots.js, faceColour): a pixel of the pattern in
+  // the avatar colour, the rest in its tile, the colour at ${AVATAR_TILE_PERCENT}% rounded down.
+  // mark is the atlas's A channel there, pattern the avatar's 15 bits.
+  vec3 faceColour(int mark, int pattern) {
+    if (mark < ${FACE_FRAME} && (pattern >> (mark - 1) & 1) == 1) return vColor;
+    return floor((round(vColor * 255.0) * ${AVATAR_TILE_PERCENT}.0 + 0.5) / 100.0) / 255.0;
+  }
 
   void main() {
     float flags = vLook.y;
@@ -351,9 +359,8 @@ export const SPRITE_FRAGMENT = /* glsl */ `
       if (any(lessThan(p, vec2(0.0))) || any(greaterThanEqual(p, size))) continue;
       vec4 texel = texelFetch(uRobots, cell + ivec2(p), 0);
       int k = int(texel.r * 255.0 + 0.5);
-      // The face: the screen lights the pixels of the agent's avatar pattern.
+      // On the face screen, the agent's avatar.
       int face = int(texel.a * 255.0 + 0.5);
-      if (face > 0 && ((int(vLook.x) / 16) >> (face - 1) & 1) == 1) k = ${ink('E')};
       #ifdef PICK
         if (k > 0 && k != ${ink('S')}) covered++;
       #else
@@ -361,7 +368,7 @@ export const SPRITE_FRAGMENT = /* glsl */ `
           color += vec3(0.86, 0.9, 1.0);
           covered++;
         } else if (k > 0) {
-          color += inkColor(k) * bright * (1.0 + 0.25 * vHover);
+          color += (face > 0 ? faceColour(face, int(vLook.x) / 16) : inkColor(k)) * bright * (1.0 + 0.25 * vHover);
           covered++;
           if (k == ${ink('S')}) shadow++;
           // A prop's pixel, its outline too, is marked by a full blue with no glow.

@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from '../src/dashboard_static/world/operator.js';
-import { avatarFor, avatarCell } from '../src/dashboard_static/world/avatar.js';
-import { FACE, FACE_TOP, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, PROP_ROWS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt, PIXEL, FAR_PIXEL, figureTexel } from '../src/dashboard_static/world/robots.js';
+import { avatarFor, avatarCell, avatarTile, AVATAR_TILE_PERCENT } from '../src/dashboard_static/world/avatar.js';
+import { paintAvatar } from '../src/dashboard_static/world/hud.js';
+import { SPRITE_FRAGMENT } from '../src/dashboard_static/world/shaders.js';
+import { FACE, FACE_FRAME, FACE_TOP, faceColour, finer, rowsFor, cellFor, robotAtlas, robotFor, INKS, VIEWS, POSES, KINDS, ART, CELL, PAD, ARMS, PROP_ROWS, OPERATOR_ART, OPERATOR_CELL, OPERATOR_POSES, operatorCell, operatorAt, PIXEL, FAR_PIXEL, figureTexel } from '../src/dashboard_static/world/robots.js';
 import { FOV } from '../src/dashboard_static/world/camera.js';
 
 const all = [];
@@ -119,6 +121,82 @@ test('the face shows the pattern of the chat portrait', () => {
         }
       }
     }
+  }
+});
+
+// The card's portrait as paintAvatar (hud.js) paints it, `size` pixels square: its colour at each
+// pixel, from a canvas that records the rectangles.
+function card(name, size) {
+  globalThis.window ??= { devicePixelRatio: 1 };
+  const pixels = Array(size * size).fill(null);
+  let fill = null;
+  const g = {
+    set fillStyle(v) { fill = parseInt(String(v).slice(1), 16); },
+    fillRect(x, y, w, h) {
+      for (let j = y; j < Math.min(size, y + h); j++) for (let i = x; i < Math.min(size, x + w); i++) pixels[j * size + i] = fill;
+    },
+  };
+  paintAvatar({ style: {}, getContext: () => g }, name, false, size);
+  return pixels;
+}
+
+// The robot's face showed the pattern in a teal of its own on a near-black screen, so it never
+// looked like the agent's card (its colour on its tile). Each face pixel the shader paints (the
+// same rule in JS, faceColour) is the card's pixel at the same place, in every view with a face,
+// standing and seated, plain or with a lead's props.
+test('the face is the agent\'s card: its colour, its tile and its pattern', () => {
+  const names = ['Red', 'Blue', 'Violet', 'Teal', 'grok-voice', 'claude-Vega', 'Instinct'];
+  for (const name of names) {
+    const avatar = avatarFor(name, false), portrait = card(name, 12);
+    for (const view of ['front', 'side']) {
+      const screen = FACE[view];
+      for (const pose of [0, 3]) {
+        for (const prop of [null, 'chief']) {
+          for (let kind = 0; kind < KINDS; kind++) {
+            const data = cellFor(view, pose, kind, prop), top = CELL.h - PAD - finer(rowsFor(view, pose, kind, prop)).length;
+            let marked = 0;
+            for (let y = 0; y < 12; y++) {
+              for (let x = 0; x < screen.width; x++) {
+                const at = ((top + FACE_TOP + y) * CELL.w + PAD + screen.left + x) * 4, mark = data[at + 3];
+                if (!mark) continue;
+                marked++;
+                assert.equal(data[at], INKS.indexOf('V') + 1, `${name} ${view} ${kind}: the screen's ink at ${x},${y}`);
+                // From the side only the near three columns of the pattern show; the frame after them.
+                const want = view === 'front' || x < 7 ? portrait[y * 12 + x] : avatarTile(avatar);
+                assert.equal(faceColour(mark, avatar), want, `${name} ${view} ${pose} ${prop} ${kind} at ${x},${y}`);
+              }
+            }
+            // In front the whole screen but its corners; from the side at least the lit columns.
+            if (view === 'front' && prop === null) assert.equal(marked, 12 * 12 - 4, `${name} ${kind}: the whole screen`);
+            else assert.ok(marked >= 6 * 10, `${name} ${view} ${kind}: the screen shows`);
+          }
+        }
+      }
+    }
+    // The cells the face lights are the avatar's pattern, and nothing else.
+    const data = cellFor('front', 0, 0), top = CELL.h - PAD - finer(rowsFor('front', 0, 0)).length;
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        const at = ((top + FACE_TOP + 1 + r * 2) * CELL.w + PAD + FACE.front.left + 1 + c * 2) * 4;
+        assert.equal(faceColour(data[at + 3], avatar) === avatar.rgb, avatarCell(avatar, r, c), `${name} lit at ${r},${c}`);
+      }
+    }
+  }
+  assert.equal(faceColour(0, avatarFor('Red', false)), null, 'off the screen');
+  assert.equal(faceColour(FACE_FRAME, avatarFor('Red', false)), avatarTile(avatarFor('Red', false)), 'the frame');
+});
+
+test('the sprite shader paints the face by the same rule', () => {
+  // It reads the frame mark and the tile's percentage from the same constants...
+  assert.match(SPRITE_FRAGMENT, new RegExp(`vec3 faceColour\\(int mark, int pattern\\)`));
+  assert.ok(SPRITE_FRAGMENT.includes(`mark < ${FACE_FRAME} && (pattern >> (mark - 1) & 1) == 1) return vColor;`));
+  assert.ok(SPRITE_FRAGMENT.includes(`${AVATAR_TILE_PERCENT}.0 + 0.5) / 100.0) / 255.0`));
+  assert.ok(SPRITE_FRAGMENT.includes('faceColour(face, int(vLook.x) / 16)'), 'with the pattern the vertex shader passes');
+  // ...and no longer lights the face in the eye's ink.
+  assert.doesNotMatch(SPRITE_FRAGMENT, /if \(face > 0[^\n]*k = /);
+  // Its tile arithmetic, floor((v * 38 + 0.5) / 100) on whole channel values, is avatarTile's.
+  for (let v = 0; v < 256; v++) {
+    assert.equal(Math.floor((v * AVATAR_TILE_PERCENT + 0.5) / 100), (v * AVATAR_TILE_PERCENT / 100) | 0, `channel ${v}`);
   }
 });
 

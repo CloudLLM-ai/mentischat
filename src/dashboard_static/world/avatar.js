@@ -49,8 +49,12 @@ export function avatarCell(avatar, r, c) {
   return (avatar.pattern >> (r * 3 + (c > 2 ? 4 - c : c)) & 1) === 1;
 }
 
+/** How bright the tile behind the face is, in percent of the avatar colour (src/avatar.rs, the
+ * page, and the robot's face screen in shaders.js all use it). */
+export const AVATAR_TILE_PERCENT = 38;
+
 /** The tile colour behind the face: the avatar colour at 38%, as on the page. */
 export function avatarTile(avatar) {
-  const k = v => (v * 38 / 100) | 0;
+  const k = v => (v * AVATAR_TILE_PERCENT / 100) | 0;
   return k(avatar.rgb >> 16 & 255) << 16 | k(avatar.rgb >> 8 & 255) << 8 | k(avatar.rgb & 255);
 }

@@ -8,8 +8,8 @@
 // There are three shapes, round, screen and one-eyed; the name picks one, and how it is topped.
 //
 // Inks: h H j shell, t T u body in the agent's colour, p P q joints (each light, mid, dark),
-// V visor, v its shine, E eye or lit face pixel, W glint, A lamp, B foot, M chest emblem,
-// O outline, S shadow on the ground.
+// V visor, v its shine, E eye, W glint, A lamp, B foot, M chest emblem, O outline, S shadow on
+// the ground. The face screen is painted as the agent's avatar card: see `faceColour`.
 //
 // A Leader is the same robot in a top hat, holding a megaphone, a Chief of Staff wears a comms
 // headset and holds a clipboard, and a room admin wears a police badge on its chest (leaders.js);
@@ -21,6 +21,7 @@
 // of the same atlas.
 
 import { TILE } from './geo.js';
+import { avatarTile } from './avatar.js';
 import { OPERATOR_INKS, OPERATOR_MIDDLE, OPERATOR_PICTURES } from './operator.js';
 import { BADGE_PROPS, CHIEF_ARM, CHIEF_PROPS, HAT, HAT_LEFT, HEAD_LINE, PROPS, PROP_INKS, RAISED_ARM } from './leaders.js';
 
@@ -145,17 +146,32 @@ export const figureTexel = (perUnit, least) => ((PIXEL * perUnit) ** 4 + least *
  * its pattern. */
 const HALOS = { A: 7 };
 
-/** The screen that carries the avatar pattern, in art pixels: 12 rows from `FACE_TOP`, in front
- * all 5 columns of the pattern two pixels each with a dark border, from the side the near 3. */
+/** The screen that carries the avatar, in art pixels: 12 rows from `FACE_TOP`, in front all 5
+ * columns of the pattern two pixels each inside a one-pixel frame, as the card's 6 x 6 tile with
+ * the pattern half a cell in; from the side the near 3. */
 export const FACE_TOP = 6;
 export const FACE = { front: { left: 6, width: 12 }, side: { left: 13, width: 8 } };
+/** The A channel of a screen pixel that no pattern bit lights (its frame); 1 to 15 are
+ * 1 + a pattern bit, and 0 is off the screen. */
+export const FACE_FRAME = 16;
 
-/** What the screen shows at `(x, y)` of its `width`: 0 dark border, else 1 + the pattern bit
- * (row * 3 + column of the three left ones, mirrored) that lights it. */
+/** What the screen shows at `(x, y)` of its `width`: `FACE_FRAME` on its frame, else 1 + the
+ * pattern bit (row * 3 + column of the three left ones, mirrored) that lights it. */
 function faceBit(view, x, y) {
   const i = (x - 1) >> 1, j = (y - 1) >> 1;
-  if (x < 1 || y < 1 || j > 4 || i > (view === 'front' ? 4 : 2)) return 0;
+  if (x < 1 || y < 1 || j > 4 || i > (view === 'front' ? 4 : 2)) return FACE_FRAME;
   return 1 + j * 3 + (i > 2 ? 4 - i : i);
+}
+
+/**
+ * The colour, `0xRRGGBB`, a robot's face pixel shows for `avatar` (from avatar.js): `mark` is the
+ * pixel's A channel in the atlas. As on the agent's card (hud.js `paintAvatar`, the page's
+ * `avatarSvg`): a pixel its pattern lights in the avatar colour, the rest of the screen in the
+ * avatar's tile colour. Null off the screen. The sprite shader (shaders.js) does the same.
+ */
+export function faceColour(mark, avatar) {
+  if (!mark) return null;
+  return mark < FACE_FRAME && (avatar.pattern >> (mark - 1) & 1) === 1 ? avatar.rgb : avatarTile(avatar);
 }
 
 /** The shadow of a standing figure in a cell of `size`, round the middle of its bottom line. */
@@ -168,9 +184,9 @@ function shadow(ink, size) {
 
 /**
  * One cell, `CELL.w` × `CELL.h` texels of RGBA: R the ink (1 + its place in `INKS`, 0 empty),
- * G the strength of the halo there, B the halo's ink, A on the face 1 + the pattern bit that
- * lights the pixel. A picture stands on the cell's bottom
- * border, so a seated one is as far down as a standing one.
+ * G the strength of the halo there, B the halo's ink, A on the face screen 1 + the pattern bit
+ * that lights the pixel, or `FACE_FRAME` (see `faceColour`). A picture stands on the cell's
+ * bottom border, so a seated one is as far down as a standing one.
  */
 /** The blue of a hat's or megaphone's pixel: the sprite shader shows these over a chair's back.
  * The badge is worn on the body and is not marked: where a table's edge hides the chest it hides

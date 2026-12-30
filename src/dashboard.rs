@@ -623,6 +623,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/agents/{agent}/role", post(api_agent_role))
         .route("/agents/{agent}/{action}", post(api_agent_action))
         .route("/direct", post(api_direct))
+        .route("/direct/all", post(api_direct_all))
         .route("/mail", get(api_mail))
         .route("/messages/{id}", get(api_message))
         .route("/events", events::route(&ctx))
@@ -2197,6 +2198,35 @@ async fn api_direct(
     };
     match op.direct(&ctx.bus, &to, &body.text).await {
         Ok(receipt) => Json(receipt).into_response(),
+        Err(e) => error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DirectAllBody {
+    text: String,
+}
+
+/// `POST /dashboard/api/direct/all {"text"}`: a signed direct message from the
+/// operator to every registered agent. Answers `{"sent": [name], "failed":
+/// [{"agent", "code"}]}`.
+async fn api_direct_all(
+    State(ctx): State<Ctx>,
+    Checked(Json(body)): Checked<Json<DirectAllBody>>,
+) -> Response {
+    let op = match ctx.operator() {
+        Ok(op) => op,
+        Err(r) => return *r,
+    };
+    match op.direct_all(&ctx.bus, &body.text).await {
+        Ok(report) => {
+            tracing::info!(
+                sent = report.sent.len(),
+                failed = report.failed.len(),
+                "operator message to every agent"
+            );
+            Json(report).into_response()
+        }
         Err(e) => error(&e),
     }
 }

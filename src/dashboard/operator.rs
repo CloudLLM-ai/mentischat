@@ -19,7 +19,11 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::bus::{Bus, KeyProof, Registration, SignedOutcome, SignedRequest, Unseated};
+use serde::Serialize;
+
+use crate::bus::{
+    Bus, KeyProof, Registration, SignedOutcome, SignedRequest, Unseated, MAX_BODY_BYTES, MAX_PAGE,
+};
 use crate::errors::MailboxError;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::names::{AgentName, Provider, RoomName};
@@ -37,6 +41,24 @@ pub const OPERATOR_PROVIDER: &str = "mentischat";
 pub const KEEPER_PERIOD: Duration = Duration::from_secs(30);
 /// The seed file under the data directory.
 pub const OPERATOR_KEY_FILE: &str = "operator.key";
+
+/// An agent that did not get a message sent to several, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DirectFailure {
+    /// The agent.
+    pub agent: String,
+    /// The daemon's error code (`queue_full`, `unregistered`, ...).
+    pub code: String,
+}
+
+/// What sending one message to several agents did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DirectReport {
+    /// The agents whose inbox took the message.
+    pub sent: Vec<String>,
+    /// The agents that did not get it.
+    pub failed: Vec<DirectFailure>,
+}
 
 /// The dashboard's signing identity.
 pub struct Operator {
@@ -374,6 +396,62 @@ impl Operator {
             }
         }
         unreachable!("the second attempt returns")
+    }
+
+    /// Send `body` as a signed direct message to every agent on the roster now,
+    /// however many there are, except the operator. Unlike
+    /// [`broadcast`](Self::broadcast), which posts to rooms, each agent gets it
+    /// once, in a room or not.
+    ///
+    /// # Errors
+    ///
+    /// As [`direct_each`](Self::direct_each).
+    pub async fn direct_all(&self, bus: &Bus, body: &str) -> Result<DirectReport, MailboxError> {
+        let mut names = Vec::new();
+        let mut after = None;
+        loop {
+            let page = bus.list_agents_page(after.as_ref(), MAX_PAGE).await?;
+            for agent in &page.agents {
+                names.push(AgentName::parse(&agent.name)?);
+            }
+            match page.next {
+                Some(next) => after = Some(AgentName::parse(&next)?),
+                None => break,
+            }
+        }
+        names.retain(|name| !name.as_str().eq_ignore_ascii_case(self.name.as_str()));
+        self.direct_each(bus, &names, body).await
+    }
+
+    /// Send `body` to each of `names` as a signed direct message of its own.
+    /// An agent that cannot take it (its inbox is full, it left the roster
+    /// meanwhile) is reported and does not stop the rest.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_body` for an empty or oversized `body`; otherwise as
+    /// [`present`](Self::present). An error means that nothing was sent.
+    pub async fn direct_each(
+        &self,
+        bus: &Bus,
+        names: &[AgentName],
+        body: &str,
+    ) -> Result<DirectReport, MailboxError> {
+        if body.trim().is_empty() || body.len() > MAX_BODY_BYTES {
+            return Err(MailboxError::InvalidBody);
+        }
+        self.present(bus).await?;
+        let mut report = DirectReport::default();
+        for name in names {
+            match self.direct(bus, name, body).await {
+                Ok(_) => report.sent.push(name.to_string()),
+                Err(e) => report.failed.push(DirectFailure {
+                    agent: name.to_string(),
+                    code: e.code().to_string(),
+                }),
+            }
+        }
+        Ok(report)
     }
 
     /// Sign an invite to `room` as the operator, who must be one of its

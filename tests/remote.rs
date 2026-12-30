@@ -1339,3 +1339,114 @@ async fn keypackage_take_requires_requester_to_be_the_signer() {
     .await;
     assert_eq!(status, 200, "{v}");
 }
+
+/// Room topics over the remote listener: opening and closing one must be
+/// signed (HTTP) by the agent the body names, listing by the agent the query
+/// names, and the topic itself carries that agent's key proof.
+#[tokio::test]
+async fn topics_are_served_remotely_only_to_the_agent_that_signs() {
+    use mentischat::signed::{close_topic_payload, set_topic_payload, SignedOp};
+    use mentischat::topics::TopicEdit;
+
+    let s = server();
+    let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+    enroll(&s, "alice", &alice).await;
+    enroll(&s, "bob", &bob).await;
+    let ts = now_ms();
+    let create = SignedOp::Create {
+        description: String::new(),
+        public: true,
+    };
+    let (status, v) = send(
+        &s,
+        call("POST", "/signed/ops")
+            .body(json!({
+                "agent": "alice", "room": "ops", "counter": 1, "op": "create", "description": "",
+                "public": true, "signature": alice.sign(&create.payload("ops", "alice", 1)).to_hex(),
+            }))
+            .signed("alice", &alice, ts, 1),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    let edit = TopicEdit {
+        topic_id: None,
+        title: Some("Benchmarks".into()),
+        progress: Some(40),
+        note: None,
+    };
+    let body = json!({
+        "agent": "alice", "title": "Benchmarks", "progress": 40, "counter": 10,
+        "signature": alice.sign(&set_topic_payload("ops", "alice", 10, &edit)).to_hex(),
+    });
+    // Bob's HTTP signature cannot open a topic in Alice's name.
+    let (status, v) = send(
+        &s,
+        call("POST", "/rooms/ops/topics")
+            .body(body.clone())
+            .signed("bob", &bob, ts, 2),
+    )
+    .await;
+    assert_eq!(status, 403, "{v}");
+    // A body that names no agent is refused before any handler.
+    let (status, v) = send(
+        &s,
+        call("POST", "/rooms/ops/topics")
+            .body(json!({ "title": "x" }))
+            .signed("alice", &alice, ts, 3),
+    )
+    .await;
+    assert_eq!(
+        (status, v["reason"].as_str()),
+        (400, Some("agent is required")),
+        "{v}"
+    );
+    let (status, v) = send(
+        &s,
+        call("POST", "/rooms/ops/topics")
+            .body(body)
+            .signed("alice", &alice, ts, 4),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let id = v["topic"]["id"].as_u64().expect("a topic id");
+
+    // Listing is signed by the agent the query names.
+    let (status, v) = send(
+        &s,
+        call("GET", "/rooms/ops/topics?agent=alice").signed("bob", &bob, ts, 5),
+    )
+    .await;
+    assert_eq!(status, 403, "{v}");
+    let (status, v) = send(
+        &s,
+        call("GET", "/rooms/ops/topics?agent=alice").signed("alice", &alice, ts, 6),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["topics"][0]["title"], "Benchmarks");
+    assert_eq!(v["topics"][0]["progress"], 40);
+
+    // Closing: Bob's signature is refused, Alice's closes it.
+    let close = json!({
+        "agent": "alice", "counter": 11,
+        "signature": alice.sign(&close_topic_payload("ops", "alice", 11, id)).to_hex(),
+    });
+    let path = format!("/rooms/ops/topics/{id}/close");
+    let (status, _) = send(
+        &s,
+        call("POST", &path)
+            .body(close.clone())
+            .signed("bob", &bob, ts, 7),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, v) = send(
+        &s,
+        call("POST", &path)
+            .body(close)
+            .signed("alice", &alice, ts, 8),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+}

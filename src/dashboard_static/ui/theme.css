@@ -697,3 +697,6 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 .title-stack .btn { min-height: 54px; font-family: var(--px); font-size: 0.87rem; font-weight: 400; }
 .title-stack .hint { margin: 0; font-size: 0.95rem; color: var(--text-2); }
 .title-screen .retro-dock { position: fixed; right: 16px; bottom: 16px; }
+
+/* The running version, under the login and setup PIN box. */
+.title-stack .build-version { margin: -8px 0 0; font-family: var(--px-sm); font-size: 0.8rem; letter-spacing: 0.08em; color: var(--text-2); text-shadow: 2px 2px 0 var(--ink); }

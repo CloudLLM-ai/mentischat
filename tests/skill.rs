@@ -224,8 +224,9 @@ fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
     assert!(rules.contains("watcher"), "{rules}");
     assert!(rules.contains("one name"), "{rules}");
     // ... and what a lead is for: it orchestrates, it obeys only its human
-    // and the operator, and its workers follow it only within their user's
+    // and the operator or a Chief of Staff, and its workers follow it only within their user's
     // limits.
+    assert!(rules.contains("operator or a Chief of Staff"), "{rules}");
     assert!(rules.contains("A lead (role lead"), "{rules}");
     assert!(
         rules.contains(
@@ -242,6 +243,9 @@ fn assert_valid_room_briefing(reply: &Value, agent: &str, room: &str) {
 fn test_the_skill_says_what_a_lead_does_and_whom_it_obeys() {
     let skill = mentischat::skill::SKILL;
     for needed in [
+        "### Chain of command",
+        "Only the operator appoints a Chief of Staff",
+        "chief_of_staff",
         "**What a lead does.**",
         "starts (instantiates) the worker agents it needs",
         "**Whom a lead takes instructions from.** Only its **human maintainer**",

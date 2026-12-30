@@ -168,3 +168,33 @@ async fn v1_requests_follow_the_remote_setting() {
         }
     }
 }
+
+#[tokio::test]
+async fn role_assignment_checks_home_and_caller_key() {
+    use mentischat::bus::{AgentRole, KeyProof};
+    use mentischat::signed::set_target_role_payload_for;
+    let (_dir, bus, vega, orion) = daemon("roles", A, false).await;
+    bus.operator_set_role(&name("vega"), AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    for (home, signer, expected) in [
+        (B, &vega, Err("invalid_signature")),
+        (A, &orion, Err("invalid_signature")),
+        (A, &vega, Ok(())),
+    ] {
+        let payload = set_target_role_payload_for(Binding::V2(home), "vega", 1, "lead", "orion");
+        let proof = KeyProof {
+            counter: 1,
+            signature: signer.sign(&payload),
+        };
+        let result = bus
+            .set_role_for(
+                &name("Vega"),
+                Some(&name("Orion")),
+                AgentRole::Lead,
+                Some(proof),
+            )
+            .await;
+        assert_eq!(result.map(drop).map_err(|e| e.code()), expected);
+    }
+}

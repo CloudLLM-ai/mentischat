@@ -1073,6 +1073,20 @@ pub fn set_role_payload_for(binding: Binding, signer: &str, counter: u64, role: 
     header(binding, OpKind::SetRole, role, signer, counter, 0)
 }
 
+/// A role assignment signed by the caller for an explicit target. The
+/// length-prefixed folded name follows the standard role payload.
+pub fn set_target_role_payload_for(
+    binding: Binding,
+    signer: &str,
+    counter: u64,
+    role: &str,
+    target: &str,
+) -> Vec<u8> {
+    let mut out = set_role_payload_for(binding, signer, counter, role);
+    put(&mut out, target.to_ascii_lowercase().as_bytes());
+    out
+}
+
 /// The bytes the key bound to `signer` signs to replace itself with
 /// `new_key`. The counter is the signer's own, strictly above every counter the
 /// key has used (the sequence of [`reclaim_payload`]); the room is empty.

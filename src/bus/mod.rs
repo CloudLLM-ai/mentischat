@@ -1297,12 +1297,15 @@ impl Bus {
     /// ([`AgentName::is_numbered`]); `invalid_signature` or `stale_counter`
     /// for a reclaim proof that does not verify or reuses a counter;
     /// `roster_full` when a new name would exceed [`MAX_ROSTER`];
-    /// `invalid_description`.
+    /// `invalid_description`; `operator_only` for a Chief of Staff appointment.
     pub async fn register_with(
         &self,
         name: &AgentName,
         opts: Registration,
     ) -> Result<RegisterOutcome, MailErr> {
+        if opts.role == Some(AgentRole::ChiefOfStaff) {
+            return Err(MailErr::OperatorOnly);
+        }
         let description = opts.description.map(validate_description).transpose()?;
         // `provider` is the model's vendor, inferred when not given; a harness
         // sent as `provider` by an older client is read as the harness.

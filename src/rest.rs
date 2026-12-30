@@ -363,8 +363,8 @@ async fn rotate_key(
     ))
 }
 
-/// `PUT /agents/{agent}/role` `{ "role", "counter"?, "signature"? }` — the
-/// agent's own role (`lead` or `member`), signed when its name is bound to a key.
+/// `PUT /agents/{agent}/role` `{ "role", "target"?, "counter"?, "signature"? }` — the
+/// caller's own role or a signed assignment to another agent via `target`.
 async fn put_role(
     State(bus): State<Ctx>,
     path: Result<Path<String>, PathRejection>,

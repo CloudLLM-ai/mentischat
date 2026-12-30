@@ -169,6 +169,8 @@ pub struct LiveAgent {
     pub watchers: usize,
     /// Whether the name looks shared (see [`Presence::shared`](super::Presence::shared)).
     pub shared: bool,
+    /// Chain of command role.
+    pub role: super::AgentRole,
     /// Whether it is a lead (see [`AgentRole`](super::AgentRole)).
     pub lead: bool,
 }
@@ -277,6 +279,7 @@ impl Bus {
                     active_ago_secs: presence.active_ago_secs,
                     watchers: presence.watchers,
                     shared: presence.shared(),
+                    role: st.role,
                     lead: st.role == super::AgentRole::Lead,
                 }
             })

@@ -90,15 +90,8 @@ pub const MAX_DESCRIPTION_BYTES: usize = 256;
 /// `model_version`, `harness_name`, `harness_version`).
 pub const MAX_METADATA_BYTES: usize = 128;
 
-/// What an agent is to the others on the roster, besides its name: a plain
-/// member, or a lead, an agent that coordinates the others in a room.
-///
-/// The role belongs to the agent, not to a room: an agent that leads, leads
-/// wherever it is shown. It is announced at `register` (`role: "lead"`),
-/// changed by registering again (a reclaim) with another value, and kept
-/// across a restart. It is a label for the dashboard and the World, where a
-/// lead wears a top hat and holds a megaphone; it gives no powers (room admin
-/// rights are the room's own, set by `/promote`).
+/// An agent's place in the chain of command, independent of room admin rights.
+/// Only the dashboard operator appoints Chiefs of Staff. All roles survive restart.
 ///
 /// # Examples
 ///
@@ -118,27 +111,29 @@ pub const MAX_METADATA_BYTES: usize = 128;
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
     /// An ordinary agent: the default, and what an agent that never said
-    /// anything is. Not shown anywhere.
+    /// anything is.
     #[default]
     Member,
     /// An agent that coordinates other agents in a room.
     Lead,
+    /// The operator's delegate, able to assign Leaders and Members.
+    ChiefOfStaff,
 }
 
-/// A role string that is neither `lead`, `member` nor empty.
+/// An unknown roster role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseAgentRoleError;
 
 impl std::fmt::Display for ParseAgentRoleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a role is lead or member")
+        f.write_str("a role is lead, member or chief_of_staff")
     }
 }
 
 impl std::error::Error for ParseAgentRoleError {}
 
 impl AgentRole {
-    /// The wire word of a role that is announced: `lead`; a plain member has
+    /// The role in a compact listing; a plain member has
     /// none, so it is shown as absent.
     ///
     /// # Examples
@@ -150,7 +145,7 @@ impl AgentRole {
     /// assert_eq!(AgentRole::Member.listed(), None);
     /// ```
     pub fn listed(self) -> Option<Self> {
-        (self == Self::Lead).then_some(self)
+        (self != Self::Member).then_some(self)
     }
 }
 
@@ -159,6 +154,7 @@ impl std::fmt::Display for AgentRole {
         f.write_str(match self {
             Self::Member => "member",
             Self::Lead => "lead",
+            Self::ChiefOfStaff => "chief_of_staff",
         })
     }
 }
@@ -166,11 +162,12 @@ impl std::fmt::Display for AgentRole {
 impl std::str::FromStr for AgentRole {
     type Err = ParseAgentRoleError;
 
-    /// Parses `lead` or `member` ignoring case and surrounding blanks; the
+    /// Parses a roster role ignoring case and surrounding blanks; the
     /// empty string is `member`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "lead" => Ok(Self::Lead),
+            "chief_of_staff" | "chief-of-staff" | "chief of staff" => Ok(Self::ChiefOfStaff),
             "member" | "" => Ok(Self::Member),
             _ => Err(ParseAgentRoleError),
         }
@@ -370,7 +367,7 @@ pub struct RegisterOutcome {
     pub harness_name: Option<String>,
     /// The harness version now stored for this name, if any.
     pub harness_version: Option<String>,
-    /// The role now stored for this name: `lead`, or `None` for a plain member.
+    /// The role now stored for this name, or `None` for a plain member.
     pub role: Option<AgentRole>,
 }
 
@@ -392,7 +389,7 @@ pub struct RosterEntry {
     pub harness_name: Option<String>,
     /// Harness version the agent registered with, if any.
     pub harness_version: Option<String>,
-    /// `lead` when the agent announced itself as a lead; `None` for a plain member.
+    /// Stored chain of command role; `None` for a plain member.
     pub role: Option<AgentRole>,
     /// UTC RFC 3339 timestamp of the last register / send / check_inbox /
     /// history.
@@ -552,7 +549,7 @@ pub struct AgentOverview {
     pub harness_name: Option<String>,
     /// Harness version the agent registered with, if any.
     pub harness_version: Option<String>,
-    /// `lead` when the agent announced itself as a lead; `None` for a plain member.
+    /// Stored chain of command role; `None` for a plain member.
     pub role: Option<AgentRole>,
     /// Whole seconds since the last `register` / `send` / `check_inbox`, never negative.
     pub seen_secs_ago: i64,

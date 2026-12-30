@@ -16,7 +16,7 @@ use mentischat::bus::Bus;
 use mentischat::tools::MailboxProtocol;
 use serde_json::Value;
 
-const TOOLS: [&str; 12] = [
+const TOOLS: [&str; 13] = [
     "register",
     "deregister",
     "send_message",
@@ -28,18 +28,23 @@ const TOOLS: [&str; 12] = [
     "invite",
     "leave_room",
     "list_rooms",
+    "set_role",
     // Not a tool: the only name that may be a Rust error.
     "bogus",
 ];
 
 /// Every `error` code in the wire contract.
-const CODES: [&str; 25] = [
+const CODES: [&str; 29] = [
     "invalid_name",
     "numbered_name",
     "proof_required",
     "invalid_body",
     "invalid_wait",
     "invalid_description",
+    "invalid_role",
+    "chief_required",
+    "operator_only",
+    "role_protected",
     "invalid_cursor",
     "invalid_limit",
     "name_taken",

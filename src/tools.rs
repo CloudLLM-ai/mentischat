@@ -78,7 +78,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             )
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String).with_description(
-                    "lead if you coordinate other agents in a room (the World draws you with a top hat and a megaphone and the dashboard marks you), member or omit for an ordinary agent. A role is yours, not a room's, and gives no powers. Omit to keep the current one, member clears it. Any other value fails invalid_role",
+                    "lead if you coordinate other agents in a room (the World draws you with a top hat and a megaphone and the dashboard marks you), member or omit for an ordinary agent. Omit to keep your current role. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
                 ),
             )
             .with_parameter(
@@ -104,9 +104,10 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "set_role" => Some(
             ToolMetadata::new(
                 "set_role",
-                "Change your own role on the roster without registering again. role: lead if you coordinate other agents in a room (the World draws a lead with a top hat and a megaphone and the dashboard marks it), member to stop being one. A role belongs to you, not to a room: you lead wherever you are shown. It gives no powers; room admins are made with /promote. Only you (or the dashboard's operator) can change your role; a room admin cannot. A name bound to a key fails proof_required straight to the daemon; through mentischat client the call is signed.",
+                "Change your own role to lead or member. A Chief of Staff can also name another Leader or Member as target through the signed client. Only the dashboard operator appoints Chiefs of Staff. Room admin rights are separate.",
             )
             .with_parameter(str_param("agent", "Your roster name"))
+            .with_parameter(ToolParameter::new("target", ToolParameterType::String).with_description("Another agent to assign as lead or member (Chief of Staff only)"))
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String)
                     .with_description("lead or member (any case; empty means member)")
@@ -369,17 +370,29 @@ pub async fn deregister(bus: &Bus, params: &Value) -> Result<Value, MailboxError
     Ok(wire)
 }
 
+/// An explicit role target must name an agent.
+pub(crate) fn role_target(params: &Value) -> Result<Option<AgentName>, MailboxError> {
+    params
+        .get("target")
+        .map(|_| required_name(params, "target"))
+        .transpose()
+}
+
 /// The `set_role` tool: `agent` and `role` (`lead` or `member`) are required.
 /// A name bound to a key fails `proof_required` here; through the client the
 /// change is signed.
 ///
 /// # Errors
 ///
-/// `invalid_name`, `invalid_role`, `unregistered`, `proof_required`.
+/// `invalid_name`, `invalid_role`, `operator_only`, `unregistered`, `proof_required`, `role_protected`.
 pub async fn set_role(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let role = parse_role(params.get("role"))?.ok_or(MailboxError::InvalidRole)?;
-    let mut wire = to_wire(bus.set_role(&agent, role, None).await?);
+    let target = role_target(params)?;
+    let mut wire = to_wire(
+        bus.set_role_for(&agent, target.as_ref(), role, None)
+            .await?,
+    );
     mark_unpersisted(bus, &mut wire, Some(&agent), None);
     Ok(wire)
 }
@@ -928,15 +941,19 @@ pub fn parse_description(v: Option<&Value>) -> Result<Option<String>, MailboxErr
 
 /// Contract role semantics: absent/null -> keep the stored one; a string is
 /// read as an [`AgentRole`] (`lead`, or `member`/`""` to stop being one, any
-/// case); anything else -> `invalid_role`.
+/// case). Chief of Staff is reserved for the operator.
 ///
 /// # Errors
 ///
-/// `invalid_role`.
+/// `invalid_role` or `operator_only`.
 pub fn parse_role(v: Option<&Value>) -> Result<Option<AgentRole>, MailboxError> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => s.parse().map(Some).map_err(|_| MailboxError::InvalidRole),
+        Some(Value::String(s)) => match s.parse() {
+            Ok(AgentRole::ChiefOfStaff) => Err(MailboxError::OperatorOnly),
+            Ok(role) => Ok(Some(role)),
+            Err(_) => Err(MailboxError::InvalidRole),
+        },
         Some(_) => Err(MailboxError::InvalidRole),
     }
 }

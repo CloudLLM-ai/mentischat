@@ -36,8 +36,8 @@ use crate::bus::AgentRole;
 use crate::invite::{random_id, Invite, SignedInvite};
 use crate::signed::{
     deregister_payload_for, hex_decode_vec, hex_encode, key_packages_payload_for,
-    reclaim_payload_for, register_key_payload_for, set_role_payload_for, Binding, PublicKey,
-    Signature, SignedOp,
+    reclaim_payload_for, register_key_payload_for, set_role_payload_for,
+    set_target_role_payload_for, Binding, PublicKey, Signature, SignedOp,
 };
 
 /// The one ciphersuite: X25519 HPKE, AES-128-GCM, SHA-256, Ed25519.
@@ -436,18 +436,34 @@ impl Client {
     /// [`ClientError::Daemon`]: `invalid_role`, `unregistered`, or
     /// `invalid_signature` when the name is bound to another key.
     pub async fn set_role(&mut self, role: AgentRole) -> Result<Value, ClientError> {
+        self.set_role_for(role, None).await
+    }
+
+    /// Sign a role change with this identity, optionally for another agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the daemon's refusal if the caller lacks authority or the target is protected.
+    pub async fn set_role_for(
+        &mut self,
+        role: AgentRole,
+        target: Option<&str>,
+    ) -> Result<Value, ClientError> {
         let agent = query_escape(self.agent());
         let word = role.to_string();
-        let payload = move |binding: Binding, name: &str, counter: u64| {
-            set_role_payload_for(binding, name, counter, &word)
+        let payload = |binding: Binding, name: &str, counter: u64| match target {
+            None => set_role_payload_for(binding, name, counter, &word),
+            Some(t) => set_target_role_payload_for(binding, name, counter, &word, t),
         };
-        let word = role.to_string();
         self.call_proven(payload, |counter, signature| {
-            let body = json!({
+            let mut body = json!({
                 "role": word,
                 "counter": counter,
                 "signature": signature.to_hex(),
             });
+            if let Some(t) = target {
+                body["target"] = json!(t);
+            }
             ("PUT", format!("/agents/{agent}/role"), Some(body))
         })
         .await

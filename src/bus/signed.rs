@@ -959,7 +959,7 @@ pub struct Whois {
     pub harness_name: Option<String>,
     /// Harness version it registered with, if any.
     pub harness_version: Option<String>,
-    /// `lead` when the agent is a lead; `None` for a plain member.
+    /// Stored chain of command role; `None` for a plain member.
     pub role: Option<super::AgentRole>,
     /// What is attending to its mail right now.
     pub presence: super::Presence,

@@ -1,4 +1,4 @@
-//! An agent's role (`lead` or a plain member): announced at register, changed
+//! An agent's role: announced at register, changed
 //! by the agent (signed when its name has a key) or by the dashboard's
 //! operator, shown by every listing, and kept across a restart.
 
@@ -194,6 +194,10 @@ async fn test_the_role_survives_a_restart() {
             .await
             .unwrap();
         bus.register(&name("Deneb")).await.unwrap();
+        bus.register(&name("Altair")).await.unwrap();
+        bus.operator_set_role(&name("Altair"), "chief_of_staff".parse().unwrap())
+            .await
+            .unwrap();
         bus.close().await;
     }
     let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
@@ -202,6 +206,7 @@ async fn test_the_role_survives_a_restart() {
     assert_eq!(role_of("Vega"), Some(AgentRole::Lead));
     assert_eq!(role_of("Rigel"), Some(AgentRole::Lead));
     assert_eq!(role_of("Deneb"), None);
+    assert_eq!(role_of("Altair").unwrap().to_string(), "chief_of_staff");
 }
 
 async fn dashboard() -> (tempfile::TempDir, Arc<Bus>, Router, String) {
@@ -330,8 +335,7 @@ async fn test_put_role_route_takes_a_signed_request() {
     );
 }
 
-/// `mentischat client role lead|member --agent NAME` parses; anything else is a
-/// usage error.
+/// The client accepts an optional assignment target and requires a caller.
 #[test]
 fn test_the_client_role_command_parses() {
     use mentischat::client::cli::{parse, Command};
@@ -348,6 +352,86 @@ fn test_the_client_role_command_parses() {
             ..
         }
     ));
+    assert!(parse(&words(&[
+        "role", "lead", "--agent", "Vega", "--target", "Rigel"
+    ]))
+    .is_ok());
     assert!(parse(&words(&["role", "boss", "--agent", "Vega"])).is_err());
     assert!(parse(&words(&["role", "lead"])).is_err(), "needs --agent");
+}
+
+#[tokio::test]
+async fn only_operator_appoints_chiefs() {
+    let (_d, bus, app, cookie) = dashboard().await;
+    bus.register(&name("Vega")).await.unwrap();
+    for word in ["chief_of_staff", "Chief-Of-Staff", "CHIEF OF STAFF"] {
+        let params = json!({"agent":"Vega","role":word});
+        assert_eq!(registration(&params).unwrap_err().code(), "operator_only");
+        assert_eq!(
+            mentischat::tools::set_role(&bus, &params)
+                .await
+                .unwrap_err()
+                .code(),
+            "operator_only"
+        );
+        let args = ["role", word, "--agent", "Vega"].map(String::from);
+        assert!(mentischat::client::cli::parse(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("operator_only"));
+        let (status, body) = post_role(&app, Some(&cookie), "Vega", params).await;
+        assert_eq!(
+            (status, body["role"].as_str()),
+            (200, Some("chief_of_staff"))
+        );
+    }
+    let chief = AgentRole::ChiefOfStaff;
+    assert_eq!(
+        bus.register_with(
+            &name("New"),
+            Registration {
+                role: Some(chief),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "operator_only"
+    );
+    let keys = bind_key(&bus, "Vega", 1).await;
+    let proof = role_proof(&keys, "Vega", 7, "member");
+    assert_eq!(
+        bus.set_role(&name("Vega"), AgentRole::Member, Some(proof))
+            .await
+            .unwrap()
+            .role,
+        None
+    );
+}
+
+#[tokio::test]
+async fn dashboard_reports_every_role() {
+    let (_d, bus, app, cookie) = dashboard().await;
+    bus.register(&name("Vega")).await.unwrap();
+    for word in ["member", "chief_of_staff", "lead", "member"] {
+        let (status, _) = post_role(&app, Some(&cookie), "Vega", json!({"role":word})).await;
+        assert_eq!(status, 200);
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::get("/dashboard/api/overview")
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let row = &body["agents"][0];
+        assert_eq!(row["role"], word);
+        assert_eq!(row["lead"], word == "lead");
+    }
 }

@@ -1843,16 +1843,13 @@ async fn api_agent_action(
 /// The body of `POST /dashboard/api/agents/{agent}/role`.
 #[derive(Deserialize)]
 struct RoleBody {
-    /// `lead` or `member` (any case).
+    /// Chain of command role (any case).
     role: String,
 }
 
-/// `POST /dashboard/api/agents/{agent}/role` `{ "role": "lead" | "member" }`:
-/// the operator marks an agent as a lead of the agents it works with (the World
-/// draws it with a top hat and a megaphone) or takes the mark away. The
-/// operator may do this to any agent; a room admin may not, and an agent
-/// changes its own role with the `set_role` tool or `mentischat client role`.
-/// The operator agent itself is refused (`forbidden`): it has its own look.
+/// `POST /dashboard/api/agents/{agent}/role` accepts `chief_of_staff`, `lead`
+/// or `member`. Only this operator action can appoint a Chief of Staff.
+/// The operator agent is protected. Room administration is independent.
 /// Behind the session and same-origin checks like every other post, so the
 /// remote dashboard has it too. The event stream shows the change at once.
 ///
@@ -1879,7 +1876,7 @@ async fn api_agent_role(
         return refuse(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "the operator agent has its own look: it cannot be made a lead",
+            "the operator agent has a fixed role",
         );
     }
     match ctx.bus.operator_set_role(&name, role).await {

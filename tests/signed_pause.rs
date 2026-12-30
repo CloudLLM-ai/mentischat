@@ -266,3 +266,16 @@ async fn deleting_a_room_removes_it_for_everyone_and_frees_the_name() {
     assert!(bob.say(&bus, "den", "old member?").await.is_err());
     carol.say(&bus, "den", "new owner").await.unwrap();
 }
+
+#[tokio::test]
+async fn chief_of_staff_has_no_room_admin_rights() {
+    let (_d, bus) = common::fresh_bus("chief_room");
+    let [_, bob, ..] = den(&bus, false).await;
+    bus.operator_set_role(&name("bob"), mentischat::bus::AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.run(&bus, "den", SignedOp::Pause).await.map_err(code),
+        Err("not_an_admin")
+    );
+}

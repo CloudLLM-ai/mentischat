@@ -878,12 +878,23 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
             }
             return res;
         }
-        ("set_role", _, _) if is_own_name(&bound.client, args) => Some(
-            match crate::tools::parse_role(args.get("role")).map(|r| r.ok_or(())) {
-                Ok(Ok(role)) => bound.client.set_role(role).await,
-                _ => return tool_result(&json!({ "error": "invalid_role" }), true),
-            },
-        ),
+        ("set_role", _, _) if is_own_name(&bound.client, args) => {
+            let role = match crate::tools::parse_role(args.get("role")) {
+                Ok(Some(role)) => role,
+                Ok(None) => return tool_result(&json!({"error":"invalid_role"}), true),
+                Err(e) => return tool_result(&e.to_json(), true),
+            };
+            let target = match crate::tools::role_target(args) {
+                Ok(t) => t,
+                Err(e) => return tool_result(&e.to_json(), true),
+            };
+            Some(
+                bound
+                    .client
+                    .set_role_for(role, target.as_ref().map(|t| t.as_str()))
+                    .await,
+            )
+        }
         ("deregister", _, _) if is_own_name(&bound.client, args) => {
             bound.stream = None;
             Some(bound.client.deregister().await)

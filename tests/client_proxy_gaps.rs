@@ -102,6 +102,7 @@ impl Harness {
 }
 
 struct World {
+    bus: Arc<Bus>,
     _dir: tempfile::TempDir,
     daemon: Daemon,
     addr: SocketAddr,
@@ -123,7 +124,7 @@ async fn world_with(capacity: usize, lease: mentischat::bus::LeaseTiming) -> Wor
             .with_lease_timing(lease)
             .with_signatures_required(),
     );
-    let app = mentischat::build_router(bus);
+    let app = mentischat::build_router(bus.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -135,6 +136,7 @@ async fn world_with(capacity: usize, lease: mentischat::bus::LeaseTiming) -> Wor
         .ok();
     });
     World {
+        bus,
         clients: dir.path().join("clients"),
         daemon: Daemon::new(addr),
         addr,
@@ -672,4 +674,14 @@ async fn set_role_through_the_proxy_is_signed_and_only_for_its_own_name() {
         .ok("set_role", json!({ "agent": "alice", "role": "member" }))
         .await;
     assert_eq!(down["role"], Value::Null, "{down}");
+    let assign = json!({"agent":"alice","target":"bob","role":"lead"});
+    let (err, denied) = alice.tool("set_role", assign.clone()).await;
+    assert!(err && denied["error"] == "chief_required", "{denied}");
+    w.bus
+        .operator_set_role(&common::name("Alice"), "chief_of_staff".parse().unwrap())
+        .await
+        .unwrap();
+    let result = alice.ok("set_role", assign).await;
+    assert_eq!(result["agent"], "Bob");
+    assert_eq!(result["role"], "lead");
 }

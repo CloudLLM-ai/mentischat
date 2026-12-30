@@ -159,7 +159,7 @@ pub(super) struct AgentRec {
     pub(super) harness_name: Option<String>,
     #[serde(default)]
     pub(super) harness_version: Option<String>,
-    /// `"lead"` for a lead; absent for a plain member and in snapshots from
+    /// `"lead"` or `"chief_of_staff"`; absent for a plain member and in snapshots from
     /// before roles. An unknown word is read as a plain member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) role: Option<String>,

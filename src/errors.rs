@@ -75,8 +75,13 @@ pub enum MailboxError {
     /// `description` is not a string, is over
     /// [`crate::bus::MAX_DESCRIPTION_BYTES`], or holds control characters.
     InvalidDescription,
-    /// `role` is not `lead` or `member` (any case; the empty string is `member`),
-    /// or is not a string.
+    /// Only the dashboard operator may appoint a Chief of Staff.
+    OperatorOnly,
+    /// Assigning another agent requires a Chief of Staff.
+    ChiefRequired,
+    /// The operator and other Chiefs of Staff are protected.
+    RoleProtected,
+    /// Unknown or non-string roster role.
     InvalidRole,
     /// The named agent is not on the roster. Carries the current roster so
     /// callers can self-correct.
@@ -304,6 +309,9 @@ impl MailboxError {
             Self::InvalidWait => "invalid_wait",
             Self::InvalidLease => "invalid_lease",
             Self::InvalidDescription => "invalid_description",
+            Self::OperatorOnly => "operator_only",
+            Self::ChiefRequired => "chief_required",
+            Self::RoleProtected => "role_protected",
             Self::InvalidRole => "invalid_role",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidLimit => "invalid_limit",
@@ -370,7 +378,10 @@ impl MailboxError {
             | Self::RoomNotFound { .. }
             | Self::NoKeyPackage { .. }
             | Self::NotFound => StatusCode::NOT_FOUND,
-            Self::NotAMember { .. }
+            Self::OperatorOnly
+            | Self::ChiefRequired
+            | Self::RoleProtected
+            | Self::NotAMember { .. }
             | Self::NotAnAdmin { .. }
             | Self::OperatorProtected { .. }
             | Self::Banned { .. }
@@ -402,7 +413,10 @@ impl MailboxError {
     pub fn to_json(&self) -> Value {
         match self {
             Self::InvalidName { agent } => json!({ "error": self.code(), "agent": agent }),
-            Self::IdempotencyConflict
+            Self::OperatorOnly
+            | Self::ChiefRequired
+            | Self::RoleProtected
+            | Self::IdempotencyConflict
             | Self::InvalidBody
             | Self::InvalidWait
             | Self::InvalidLease

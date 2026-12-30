@@ -3,8 +3,8 @@
 use mentischat::signed::{
     deregister_payload_for, direct_payload_for, domain_tag, domain_tag_for,
     key_packages_payload_for, reclaim_payload_for, register_key_payload_for,
-    rotate_key_payload_for, send_payload_for, set_role_payload_for, verify_bound, Binding,
-    BindingError, Envelope, HomeId, Keypair, OpKind, SignedOp,
+    rotate_key_payload_for, send_payload_for, set_role_payload_for, set_target_role_payload_for,
+    verify_bound, Binding, BindingError, Envelope, HomeId, Keypair, OpKind, SignedOp,
 };
 
 fn home(byte: u8) -> HomeId {
@@ -47,6 +47,11 @@ fn test_v2_payload_is_tag_home_then_v1_fields() {
             OpKind::SetRole,
             set_role_payload_for(Binding::V1, "a", 4, "lead"),
             set_role_payload_for(Binding::V2(h), "a", 4, "lead"),
+        ),
+        (
+            OpKind::SetRole,
+            set_target_role_payload_for(Binding::V1, "a", 4, "lead", "B"),
+            set_target_role_payload_for(Binding::V2(h), "a", 4, "lead", "b"),
         ),
         (
             OpKind::RotateKey,

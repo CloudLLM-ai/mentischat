@@ -271,7 +271,7 @@ pub(super) struct AgentState {
     pub model_version: Option<String>,
     pub harness_name: Option<String>,
     pub harness_version: Option<String>,
-    /// Whether the agent is a lead (see [`super::AgentRole`]).
+    /// Chain of command role (see [`super::AgentRole`]).
     pub role: super::AgentRole,
     /// Start of this registration; `history` shows only mail created since.
     pub registered_ms: u64,

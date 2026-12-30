@@ -38,9 +38,10 @@ pub struct OperatorAgent {
     pub harness_name: Option<String>,
     /// Harness version, if it said.
     pub harness_version: Option<String>,
-    /// `lead` when it announced itself as a lead (or the operator made it
-    /// one); `None` for a plain member.
-    pub role: Option<super::AgentRole>,
+    /// Chain of command role.
+    pub role: super::AgentRole,
+    /// Compatibility flag for Leaders only.
+    pub lead: bool,
     /// Whole seconds since it was last seen.
     pub seen_secs_ago: i64,
     /// Messages waiting for it, direct and room, including those a stream
@@ -457,7 +458,8 @@ impl Bus {
                     model_version: row.model_version,
                     harness_name: row.harness_name,
                     harness_version: row.harness_version,
-                    role: row.role.listed(),
+                    role: row.role,
+                    lead: row.role == super::AgentRole::Lead,
                     seen_secs_ago: (now / 1000).saturating_sub(row.last_seen_ms / 1000) as i64,
                     queued: row.queued,
                     direct: row.direct,

@@ -51,7 +51,7 @@ Usage: mentischat client run --agent NAME [--addr HOST:PORT | --server URL]
                                 [--limit N] [--session ID] [--state-file PATH]
        mentischat client whois NAME [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
-       mentischat client role lead|member [--harness NAME] --agent NAME
+       mentischat client role lead|member [--target NAME] [--harness NAME] --agent NAME
                                     [--addr HOST:PORT | --server URL]
        mentischat client room COMMAND ROOM [NAME] [--harness NAME] --agent NAME
                                     [--addr HOST:PORT]
@@ -73,11 +73,8 @@ run --harness gateway --http ADDR
       carrying a valid Cloudflare Access token for --access-team and
       --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD), at
       most --rate-limit requests a minute (default 300)
-role  announce the agent as a lead of the agents it works with (role lead:
-      the World draws it with a top hat and a megaphone) or stop (role
-      member); the request is signed with the agent's key. Only the agent
-      itself changes its role here; the dashboard's operator can change
-      anyone's from the dashboard
+role  sign a change to lead or member. A Chief of Staff may use --target
+      to assign another Leader or Member. Only the operator appoints Chiefs.
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`
@@ -197,9 +194,11 @@ pub enum Command {
         /// The name looked up.
         target: String,
     },
-    /// Change the agent's own role, signed with its key.
+    /// Sign a role change as this agent.
     Role {
-        /// The agent acting (and whose role changes).
+        /// Another agent to assign, if given.
+        target: Option<String>,
+        /// The agent acting.
         agent: String,
         /// The harness whose folder holds the key, or none for the client
         /// directory's own.
@@ -365,6 +364,7 @@ pub fn parse_with(
         )
     };
     let mut agent = None;
+    let mut target = None;
     let mut harness = None;
     let mut addr = None;
     let mut flag_server = false;
@@ -388,6 +388,9 @@ pub fn parse_with(
             .next()
             .ok_or_else(|| err("a flag is missing its value"))?;
         match flag.as_str() {
+            "--target" if words.first().is_some_and(|w| w.as_str() == "role") => {
+                target = Some(value.clone())
+            }
             "--agent" => agent = Some(value.clone()),
             "--harness" => harness = Some(value.clone()),
             "--addr" => {
@@ -575,7 +578,16 @@ pub fn parse_with(
             agent,
             harness,
             endpoint,
-            role: role.parse().map_err(|_| err("role is lead or member"))?,
+            target: valid(target, "--target is not a valid agent name")?,
+            role: match role.parse() {
+                Ok(crate::bus::AgentRole::ChiefOfStaff) => {
+                    return Err(err(
+                        "operator_only: only the dashboard operator appoints a Chief of Staff",
+                    ))
+                }
+                Ok(r) => r,
+                Err(_) => return Err(err("invalid_role: role is lead or member")),
+            },
         }),
         (["room", verb, room, rest @ ..], Some(agent)) if rest.len() <= 1 => {
             crate::names::RoomName::parse(room)
@@ -889,6 +901,7 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             Ok(())
         }
         Command::Role {
+            target,
             agent,
             harness,
             endpoint,
@@ -897,7 +910,10 @@ async fn execute(command: Command) -> Result<(), ClientError> {
             let identity = Keys::new(&root, &agent, harness).existing()?;
             let daemon = connect(&endpoint, &identity)?;
             let mut client = Client::open(identity, daemon)?;
-            println!("{}", pretty(&client.set_role(role).await?));
+            println!(
+                "{}",
+                pretty(&client.set_role_for(role, target.as_deref()).await?)
+            );
             Ok(())
         }
         Command::Room {

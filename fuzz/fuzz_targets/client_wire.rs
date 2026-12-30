@@ -107,11 +107,14 @@ fuzz_target!(|data: &[u8]| {
             harness,
             endpoint,
             role,
+            target,
         }) => {
             // `role` parses only with a valid agent and a role word, and the
             // word printed back parses to the same role.
             assert!(valid(&agent) && valid_harness(&harness));
             assert!(loopback_if_local(&endpoint));
+            assert!(target.as_deref().is_none_or(valid));
+            assert_ne!(role, mentischat::bus::AgentRole::ChiefOfStaff);
             assert_eq!(role.to_string().parse(), Ok(role));
         }
         Ok(Command::Room {

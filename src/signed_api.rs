@@ -76,25 +76,27 @@ pub async fn deregister(bus: &Bus, agent: &str, params: &Value) -> Result<Value,
     Ok(wire)
 }
 
-/// `PUT /agents/{agent}/role` `{ "role", "counter"?, "signature"? }`: change
-/// the agent's own role, `lead` or `member` (any case; `""` is `member`), with
-/// the proof a key-bound name needs: `counter` and `signature` together, a
-/// signature by the bound key over
-/// [`set_role_payload`](crate::signed::set_role_payload) for that role (see
-/// [`Bus::set_role`]). The `set_role` tool has no proof parameters, so over MCP
-/// straight to the daemon only a keyless name can change its role.
+/// `PUT /agents/{agent}/role` takes the caller in the path and a role
+/// in the body. An optional target requires the caller's signed assignment.
 ///
 /// # Errors
 ///
-/// See [`Bus::set_role`], plus `invalid_name`, `invalid_role` for a missing
+/// See [`Bus::set_role_for`], plus `invalid_name`, `invalid_role` for a missing
 /// or unknown role, `invalid_signature` for a signature that does not parse,
 /// and `invalid_body` for a bad `counter` or one of the two without the other.
 pub async fn set_role(bus: &Bus, agent: &str, params: &Value) -> Result<Value, MailboxError> {
     let agent = AgentName::parse(agent)?;
     let role = crate::tools::parse_role(params.get("role"))?.ok_or(MailboxError::InvalidRole)?;
     let proof = key_proof(params)?;
-    let mut wire = to_wire(bus.set_role(&agent, role, proof).await?);
+    let target = crate::tools::role_target(params)?;
+    let mut wire = to_wire(
+        bus.set_role_for(&agent, target.as_ref(), role, proof)
+            .await?,
+    );
     crate::tools::mark_unpersisted(bus, &mut wire, Some(&agent), None);
+    if target.is_some() {
+        crate::tools::mark_unpersisted(bus, &mut wire, target.as_ref(), None);
+    }
     Ok(wire)
 }
 

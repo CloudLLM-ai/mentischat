@@ -1,24 +1,15 @@
-//! Changing an agent's [`AgentRole`] after it registered: by the agent itself
-//! ([`Bus::set_role`]) and by the daemon's operator
-//! ([`Bus::operator_set_role`]).
-//!
-//! The agent proves the change the way it proves a `deregister`: a signature
-//! by the key bound to its name, over a payload that carries the role asked
-//! for ([`set_role_payload`]), at a counter above every one the key has used.
-//! A name with no key bound cannot be proven, so it may change its own role
-//! unproven, as it may register again. The operator needs no proof: it may
-//! change anyone's. Room admins may not change an agent's role: it belongs to
-//! the agent, not to a room.
+//! Roster roles are independent of room administration. Only the operator
+//! appoints Chiefs of Staff. A Chief can sign assignments for other agents.
 
 use serde::Serialize;
 
 use super::model::AgentRole;
 use super::model::KeyProof;
 use super::ownership::{ownership, Ownership};
-use super::state::Key;
+use super::state::Agent;
 use super::{persist, Bus, MailErr};
 use crate::names::AgentName;
-use crate::signed::set_role_payload_for;
+use crate::signed::{set_role_payload_for, set_target_role_payload_for};
 
 /// What a role change left stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -26,7 +17,7 @@ use crate::signed::set_role_payload_for;
 pub struct RoleOutcome {
     /// The name, as registered.
     pub agent: String,
-    /// The role now stored: `lead`, or `None` for a plain member.
+    /// The role now stored, or `None` for a plain member.
     pub role: Option<AgentRole>,
 }
 
@@ -41,52 +32,94 @@ impl Bus {
     ///
     /// `unregistered`; `proof_required` for a key-bound name without a proof;
     /// `invalid_signature` (also when the proof was made for another role) or
-    /// `stale_counter`; `shutting_down`.
+    /// `stale_counter`; `operator_only`; `role_protected`; `shutting_down`.
     pub async fn set_role(
         &self,
         name: &AgentName,
         role: AgentRole,
         proof: Option<KeyProof>,
     ) -> Result<RoleOutcome, MailErr> {
+        self.set_role_for(name, None, role, proof).await
+    }
+
+    /// Change the caller's role or assign a Leader or Member by signed request.
+    ///
+    /// # Errors
+    ///
+    /// As for [Self::set_role], plus `operator_only` for appointments,
+    /// `chief_required` for unauthorized assignments and `role_protected`
+    /// for the operator or another Chief of Staff.
+    pub async fn set_role_for(
+        &self,
+        name: &AgentName,
+        target: Option<&AgentName>,
+        role: AgentRole,
+        proof: Option<KeyProof>,
+    ) -> Result<RoleOutcome, MailErr> {
         let state = self.open()?;
+        if role == AgentRole::ChiefOfStaff {
+            return Err(MailErr::OperatorOnly);
+        }
+        // Serialize with appointments, reclaims and roster replacements. No
+        // role can change between checking authority and writing the result.
+        let holds = state.holds.lock();
         let key = name.folded();
-        let agent = state
-            .roster
-            .get(&key)
-            .ok_or_else(|| state.unregistered(name.as_str()))?;
+        let caller = state.agent(name.as_str(), &key)?;
         let bound = {
-            let st = agent.inner.lock();
+            let st = caller.inner.lock();
             st.key.map(|k| (k, st.key_counter))
         };
         let word = role.to_string();
-        let owned = ownership(self, name, bound, proof, |b, n, c| {
-            set_role_payload_for(b, n, c, &word)
+        let owned = ownership(self, name, bound, proof, |b, n, c| match target {
+            Some(t) => set_target_role_payload_for(b, n, c, &word, t.as_str()),
+            None => set_role_payload_for(b, n, c, &word),
         })?;
-        match owned {
-            Ownership::Unproven => {
-                return Err(MailErr::ProofRequired {
-                    agent: agent.name.to_string(),
-                })
+        if owned == Ownership::Unproven || (target.is_some() && owned == Ownership::Keyless) {
+            return Err(MailErr::ProofRequired {
+                agent: caller.name.to_string(),
+            });
+        }
+        let recipient = target.unwrap_or(name);
+        let dest = recipient.folded();
+        if self.is_operator(recipient) {
+            return Err(MailErr::RoleProtected);
+        }
+        let agent = if dest == key {
+            caller.clone()
+        } else {
+            if caller.inner.lock().role != AgentRole::ChiefOfStaff {
+                return Err(MailErr::ChiefRequired);
             }
-            Ownership::Keyless => {}
-            Ownership::Proven(counter) => {
-                let mut st = agent.inner.lock();
-                // A KeyPackage publish may have raised the counter since the
-                // proof was checked.
-                if counter <= st.key_counter {
-                    return Err(MailErr::StaleCounter {
-                        room: String::new(),
-                        last: st.key_counter,
-                    });
-                }
-                st.key_counter = counter;
-                drop(st);
-                if let Some(ring) = &state.keyring {
-                    persist(ring.raise_counter(&key, counter));
-                }
+            let other = state.agent(recipient.as_str(), &dest)?;
+            if other.inner.lock().role == AgentRole::ChiefOfStaff {
+                return Err(MailErr::RoleProtected);
+            }
+            other
+        };
+        if let Ownership::Proven(counter) = owned {
+            let mut st = caller.inner.lock();
+            if st.key != bound.map(|(k, _)| k) {
+                return Err(MailErr::InvalidSignature);
+            }
+            if counter <= st.key_counter {
+                return Err(MailErr::StaleCounter {
+                    room: String::new(),
+                    last: st.key_counter,
+                });
+            }
+            st.key_counter = counter;
+            drop(st);
+            if let Some(ring) = &state.keyring {
+                persist(ring.raise_counter(&key, counter));
             }
         }
-        Ok(self.store_role(&key, role))
+        let outcome = store_role(&agent, role);
+        drop(holds);
+        if dest != key {
+            self.persist_agent_by_key(&key);
+        }
+        self.persist_agent_by_key(&dest);
+        Ok(outcome)
     }
 
     /// Set `name`'s role to `role` as the daemon's operator: no proof, any
@@ -95,34 +128,31 @@ impl Bus {
     ///
     /// # Errors
     ///
-    /// `unregistered`; `shutting_down`.
+    /// `unregistered`; `role_protected` for the operator; `shutting_down`.
     pub async fn operator_set_role(
         &self,
         name: &AgentName,
         role: AgentRole,
     ) -> Result<RoleOutcome, MailErr> {
         let state = self.open()?;
-        let key = Key::fold(name.as_str());
-        state
-            .roster
-            .get(key.as_str())
-            .ok_or_else(|| state.unregistered(name.as_str()))?;
-        Ok(self.store_role(key.as_str(), role))
+        let holds = state.holds.lock();
+        let key = name.folded();
+        if self.is_operator(name) {
+            return Err(MailErr::RoleProtected);
+        }
+        let agent = state.agent(name.as_str(), &key)?;
+        let outcome = store_role(&agent, role);
+        drop(holds);
+        self.persist_agent_by_key(&key);
+        Ok(outcome)
     }
+}
 
-    /// Write `role` on the registration under `key` and persist it.
-    fn store_role(&self, key: &str, role: AgentRole) -> RoleOutcome {
-        let outcome = self.state.roster.get(key).map(|agent| {
-            agent.inner.lock().role = role;
-            RoleOutcome {
-                agent: agent.name.to_string(),
-                role: role.listed(),
-            }
-        });
-        self.persist_agent_by_key(key);
-        outcome.unwrap_or(RoleOutcome {
-            agent: key.to_string(),
-            role: None,
-        })
+/// Called under the roster's holds lock.
+fn store_role(agent: &Agent, role: AgentRole) -> RoleOutcome {
+    agent.inner.lock().role = role;
+    RoleOutcome {
+        agent: agent.name.to_string(),
+        role: role.listed(),
     }
 }

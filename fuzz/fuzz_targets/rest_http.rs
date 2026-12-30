@@ -41,11 +41,15 @@ const METHODS: [Method; 7] = [
 ];
 
 /// Every `error` code in the wire contract.
-const CODES: [&str; 34] = [
+const CODES: [&str; 38] = [
     "invalid_name",
     "invalid_body",
     "invalid_wait",
     "invalid_description",
+    "invalid_role",
+    "chief_required",
+    "operator_only",
+    "role_protected",
     "invalid_cursor",
     "invalid_limit",
     "name_taken",

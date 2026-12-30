@@ -19,13 +19,13 @@
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
 //! | `presence` | `{agent, listening, awake, activeAgoSecs, watchers}` |
-//! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, change:"deregistered"}` |
+//! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, role, lead, change:"deregistered"}` |
 //! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, or `{room, change:"members", members, admins}` |
 //! | `resync` | `{}` |
 //!
 //! * **`<agent record>`** is one object shape everywhere an agent is
 //!   described: `{agent, provider, harness, model, listening, awake,
-//!   activeAgoSecs, watchers, operator, shared}` (`awake` is `listening` or
+//!   activeAgoSecs, watchers, operator, shared, role, lead}` (`awake` is `listening` or
 //!   any request by the agent within [`ACTIVE_WINDOW`](crate::bus::ACTIVE_WINDOW),
 //!   which is what the World draws as awake; `activeAgoSecs` is the age of
 //!   that last request when the record was made; `awake` lapses by itself,
@@ -434,6 +434,7 @@ fn agent_json(a: &LiveAgent, operator: Option<&str>) -> Value {
         "activeAgoSecs": a.active_ago_secs, "watchers": a.watchers,
         "operator": operator.is_some_and(|o| o.eq_ignore_ascii_case(&a.name)),
         "shared": a.shared,
+        "role": a.role,
         "lead": a.lead,
     })
 }
@@ -453,6 +454,7 @@ fn agent_changed(was: &LiveAgent, now: &LiveAgent) -> bool {
         || was.model != now.model
         || was.watchers != now.watchers
         || was.shared != now.shared
+        || was.role != now.role
         || was.lead != now.lead
 }
 
@@ -588,7 +590,7 @@ fn diff(
     {
         out.push((
             "agent",
-            json!({ "agent": a.name, "change": "deregistered" }),
+            json!({ "agent": a.name, "change": "deregistered", "role":a.role, "lead":a.lead }),
         ));
     }
     out
@@ -724,6 +726,7 @@ mod tests {
             active_ago_secs: 0,
             watchers: 0,
             shared: false,
+            role: crate::bus::AgentRole::Member,
             lead: false,
         }
     }
@@ -791,9 +794,25 @@ mod tests {
                 "agent": "B", "change": "registered", "provider": "p", "harness": "h",
                 "model": "m", "listening": true, "awake": true, "activeAgoSecs": 0,
                 "watchers": 2, "operator": true,
-                "shared": true, "lead": false,
+                "shared": true, "role":"member", "lead": false,
             })
         );
+    }
+
+    #[test]
+    fn chief_change_and_snapshot_include_role() {
+        let before = LiveView {
+            agents: vec![agent("A", true)],
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.agents[0].role = crate::bus::AgentRole::ChiefOfStaff;
+        let snapshot = snapshot_json(&after, &[], &Rate::default(), None, 0);
+        let events = diff(&before, &after, &[], None);
+        for record in [&snapshot["agents"][0], &events[0].1] {
+            assert_eq!(record["role"], "chief_of_staff");
+            assert_eq!(record["lead"], false);
+        }
     }
 
     /// A change of `lead` alone is an `updated` agent event carrying it.

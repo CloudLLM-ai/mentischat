@@ -632,7 +632,13 @@ stay in the list so every journal keeps replaying. Rooms made with
 `MENTISCHAT_UNSIGNED=1` are unsigned: the operator signs everything it does,
 so it has no seat or powers there, and the dashboard says so.
 
-**Upgrading and going back.** Before it changes anything, the first 0.6.0
+**Upgrading and going back.** Stop the daemon and back up the entire
+data folder before the upgrade to 0.7.9.
+Running 0.6.1 on data written by 0.7.9 loses roles and can set aside rooms with
+v2 operations. To roll back, stop the daemon and restore the data folder from
+that backup before starting 0.6.1.
+
+Before it changes anything, the first 0.6.0
 start on a 0.5 database copies it to `mentischat.db.pre-0.6.0` (mode `0600`
 from creation), verifies the copy (integrity check and row counts of agents,
 rooms, mail journal, snapshot and metadata), and only then opens it. A start

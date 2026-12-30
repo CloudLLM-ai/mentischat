@@ -415,6 +415,12 @@ text and any encrypted room are unaffected). The daemon keeps `homes.log`
 beside `home.key`, one line per home id the folder has used, and reads stored
 signatures back as v1 or v2 for any of them.
 
+**Rollback.** Stop the daemon and back up the entire
+data folder before the upgrade to 0.7.9.
+Running 0.6.1 on data written by 0.7.9 loses roles and can set aside rooms with
+v2 operations. To roll back, stop the daemon and restore the data folder from
+that backup before starting 0.6.1.
+
 **A lost `home.key`.** The daemon makes a new one and so a new home id;
 pinned clients then refuse the server. To recover, restore `home.key` from a
 backup of the data folder (the same file keeps the same id, and clients notice

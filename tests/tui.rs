@@ -1479,6 +1479,7 @@ fn rooms_tab_creates_invites_mints_tokens_and_revokes_peer_access() {
     dash.on_key(KeyCode::Tab, KeyModifiers::NONE); // Kick -> Ban
     dash.on_key(KeyCode::Down, KeyModifiers::NONE); // operator -> Vega
     dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
+    dash.on_key(KeyCode::Char('y'), KeyModifiers::NONE);
 
     // 4. Press 'x', Tab twice (Kick -> Ban -> Unban, pre-picks "Mallory"), Enter -> UnbanPeer.
     dash.on_key(KeyCode::Char('x'), KeyModifiers::NONE);
@@ -2083,6 +2084,7 @@ fn rooms_left_split_shows_participants_and_promotes_selected_member() {
     assert_eq!(dash.selected_participant(), Some("Vega"));
     dash.on_key(KeyCode::Char('p'), KeyModifiers::NONE);
     dash.on_key(KeyCode::Char('K'), KeyModifiers::SHIFT);
+    dash.on_key(KeyCode::Char('y'), KeyModifiers::NONE);
 
     let got = actions.lock().unwrap().clone();
     assert_eq!(
@@ -2478,11 +2480,14 @@ fn tui_rooms_prompts_create_revoke_delete_and_message_popup() {
     dash.on_key(KeyCode::Char('d'), none); // operator -> DemotePeer
     dash.on_key(KeyCode::Down, none); // Vega -> member
     dash.on_key(KeyCode::Char('b'), none); // BanPeer
+    dash.on_key(KeyCode::Char('y'), none);
     let buf = painted(&mut dash, 120, 36);
     let (kx, ky) = find(&buf, "[Kick]");
     dash.on_mouse(MouseEventKind::Down(MouseButton::Left), kx + 1, ky);
+    dash.on_key(KeyCode::Char('y'), none); // KickPeer
     let (bx, by) = find(&buf, "[Ban]");
     dash.on_mouse(MouseEventKind::Down(MouseButton::Left), bx + 1, by);
+    dash.on_key(KeyCode::Char('y'), none);
     dash.on_key(KeyCode::Down, none); // Orion (invited)
     dash.on_key(KeyCode::Down, none); // Mallory (banned)
     dash.on_key(KeyCode::Char('u'), none); // UnbanPeer
@@ -2508,6 +2513,10 @@ fn tui_rooms_prompts_create_revoke_delete_and_message_popup() {
         room: "secret".into(),
     }));
     assert!(got.contains(&RoomAction::BanPeer {
+        room: "secret".into(),
+        agent: "Vega".into(),
+    }));
+    assert!(got.contains(&RoomAction::KickPeer {
         room: "secret".into(),
         agent: "Vega".into(),
     }));

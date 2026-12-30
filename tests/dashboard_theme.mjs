@@ -406,6 +406,9 @@ test('a room marks Chief of Staff and Leader beside room roles, and sections eac
   assert.deepEqual(titles(row('Rigel')), ['Chain of command', 'Chatroom Management']);
   assert.deepEqual(labels(row('Rigel')), ['Make Chief of Staff', 'Make Leader', 'Demote Admin to Participant', 'Kick', 'Ban']);
   assert.doesNotMatch(row('You (Operator)'), /<details class="menu"/, 'operator has no Manage menu');
+  const asks = op => row('Alpha').match(new RegExp(`data-op="${op}"[^>]*data-confirm="([^"]*)"`))?.[1];
+  assert.equal(asks('kick'), 'Kick Alpha from the room lobby? Alpha leaves the room and the room is told. It can join again unless the room is private.');
+  assert.match(asks('ban'), /^Ban Alpha from the room lobby\?/);
   assert.match(app.innerHTML, /<div class="menu-title">Chatroom Management<\/div><button[^>]*data-op="pause"/, 'room Manage menu is under Chatroom Management');
 });
 

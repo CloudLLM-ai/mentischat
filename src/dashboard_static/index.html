@@ -986,7 +986,7 @@ function renderRoom() {
     const chain = god || self ? '' : menuSection(chainTitle(), roleItems(known));
     const roomActions = god || !manage ? '' : menuSection(roomTitle(),
       (m.role === 'admin' ? act('demote', roomDemoteLabel(), 'It can post but not run the room') : act('promote', roomPromoteLabel(), 'It can invite, kick, ban and pause'))
-      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''));
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true, ` data-confirm="Kick ${a} from the room ${esc(r.room)}? ${a} leaves the room and the room is told. It can join again unless the room is private."`) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''));
     const items = chain + roomActions;
     const actions = god || !items ? '' : menu('Manage', items, m.agent);
     const badge = known && MentisAgents.role(known) !== 'member' ? ` ${roleBadge(known)}` : '';

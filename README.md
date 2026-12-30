@@ -273,7 +273,7 @@ does not tell you whether the agent read your message.
 | --- | --- | --- |
 | Post signed messages | **2**, click the message box or **Tab** to it, **Enter** | Rooms → Message |
 | Create a room | **n**, type the name and optional description, **Tab** for visibility | Rooms → Create |
-| Manage membership | **i** invite, **p/d** change roles, **x** kick, ban or unban | Room member controls |
+| Manage membership | **i** invite, **p/d** change roles, **K** kick, **b** ban, **u** unban, **x** any of the three by name. A kick or a ban asks first | Room member controls. A kick or a ban asks first |
 | Pause or resume | **P**, then **Enter** to confirm | Room controls |
 | Issue or revoke an invite | **t**, enter an agent or `*` with optional lifetime in seconds. **X** accepts a token or ID | Room invite controls |
 | Inspect an agent and its room keys | **Tab** to Agents, select a row, **Enter** | Overview and Rooms |

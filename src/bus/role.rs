@@ -19,9 +19,21 @@ pub struct RoleOutcome {
     pub agent: String,
     /// The role now stored, or `None` for a plain member.
     pub role: Option<AgentRole>,
+    /// A role change took effect in memory but a required roster write failed.
+    /// A crash before reconciliation can undo the change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Bus {
+    /// Try both rows of a signed assignment even if the first fails. Report
+    /// the failed write even if another thread immediately clears the debt.
+    pub(super) fn save_role(&self, key: &str, warnings: &mut Vec<String>) {
+        if self.try_persist_agent_by_key(key).is_err() {
+            warnings.push(format!("role_not_committed: role applied in memory but the roster entry for {key} could not be saved. A crash may undo the change."));
+        }
+    }
+
     /// Set `name`'s own role to `role`, with `proof` when its registration
     /// bound a key: a signature by that key over
     /// [`set_role_payload`](crate::signed::set_role_payload) for `role` at a
@@ -116,18 +128,18 @@ impl Bus {
                 persist(ring.raise_counter(&key, counter));
             }
         }
-        let outcome = store_role(&agent, role);
+        let mut outcome = store_role(&agent, role);
         drop(holds);
         if dest != key {
-            self.persist_agent_by_key(&key);
+            self.save_role(&key, &mut outcome.warnings);
         }
-        self.persist_agent_by_key(&dest);
+        self.save_role(&dest, &mut outcome.warnings);
         Ok(outcome)
     }
 
     /// Set `name`'s role to `role` as the daemon's operator: no proof, any
-    /// agent. The change is seen by the dashboards at once and kept across a
-    /// restart.
+    /// agent. The change is seen by the dashboards at once and reports a warning
+    /// if the roster write fails.
     ///
     /// # Errors
     ///
@@ -147,9 +159,9 @@ impl Bus {
             return Err(MailErr::RoleProtected);
         }
         let agent = state.agent(name.as_str(), &key)?;
-        let outcome = store_role(&agent, role);
+        let mut outcome = store_role(&agent, role);
         drop(holds);
-        self.persist_agent_by_key(&key);
+        self.save_role(&key, &mut outcome.warnings);
         Ok(outcome)
     }
 }
@@ -160,5 +172,6 @@ fn store_role(agent: &Agent, role: AgentRole) -> RoleOutcome {
     RoleOutcome {
         agent: agent.name.to_string(),
         role: role.listed(),
+        warnings: Vec::new(),
     }
 }

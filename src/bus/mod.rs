@@ -1345,12 +1345,16 @@ impl Bus {
                 };
                 let owned = ownership(self, name, bound, opts.proof, reclaim_payload_for)?;
                 if let Ownership::Proven(counter) = owned {
-                    let outcome = refresh_agent(&agent, counter, now, meta, role_given)?;
+                    let mut outcome = refresh_agent(&agent, counter, now, meta, role_given)?;
                     if let Some(ring) = &state.keyring {
                         persist(ring.raise_counter(&key, counter));
                     }
                     drop(holds);
-                    self.persist_agent_by_key(&key);
+                    if role_given.is_some() {
+                        self.save_role(&key, &mut outcome.warnings);
+                    } else {
+                        self.persist_agent_by_key(&key);
+                    }
                     self.telemetry.record_agent_meta(
                         &outcome.agent,
                         outcome.provider.as_deref(),
@@ -1451,12 +1455,16 @@ impl Bus {
         if let (Some(r), Some(_)) = (&state.keyring, ring) {
             persist(r.raise_counter(&key, key_counter));
         }
-        let outcome = register_outcome(&agent, true);
+        let mut outcome = register_outcome(&agent, true);
         let joined = agent.name.clone();
         state.add_agent(key.clone(), Arc::new(agent));
         holds.remove(&key);
         drop(holds);
-        self.persist_agent_by_key(&key);
+        if role_given.is_some() {
+            self.save_role(&key, &mut outcome.warnings);
+        } else {
+            self.persist_agent_by_key(&key);
+        }
         self.telemetry.record_agent_meta(
             &outcome.agent,
             outcome.provider.as_deref(),
@@ -3180,6 +3188,7 @@ fn validate_metadata(raw: String) -> Result<String, MailErr> {
 fn register_outcome(agent: &Agent, created: bool) -> RegisterOutcome {
     let st = agent.inner.lock();
     RegisterOutcome {
+        warnings: Vec::new(),
         agent: agent.name.to_string(),
         created,
         last_seen: rfc3339_ms(st.last_seen_ms),

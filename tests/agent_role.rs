@@ -211,7 +211,13 @@ async fn test_the_role_survives_a_restart() {
 
 async fn dashboard() -> (tempfile::TempDir, Arc<Bus>, Router, String) {
     let dir = tempfile::tempdir().unwrap();
-    let bus = Arc::new(Bus::new(&dir.path().join("dash")).unwrap());
+    let data = dir.path().join("dash");
+    let bus = Arc::new(
+        Bus::new(&data)
+            .unwrap()
+            .with_store(&data.join(mentischat::bus::STORE_FILE))
+            .unwrap(),
+    );
     let config = DashboardConfig {
         pin: Some("424242".into()),
         dir: Some(dir.path().join("dash")),
@@ -434,4 +440,75 @@ async fn dashboard_reports_every_role() {
         assert_eq!(row["role"], word);
         assert_eq!(row["lead"], word == "lead");
     }
+}
+
+/// A failed role save is visible on every route, even though the live role changed.
+#[tokio::test]
+async fn role_save_warnings() {
+    use mentischat::bus::{StoreFault, STORE_FILE};
+    use mentischat::signed::{set_target_role_payload_for, Binding};
+
+    let (dir, bus, app, cookie) = dashboard().await;
+    common::register(&bus, &["Vega", "Rigel", "Orion"]).await;
+    let keys = bind_key(&bus, "Vega", 1).await;
+    for agent in ["Vega", "Orion"] {
+        bus.operator_set_role(&name(agent), AgentRole::ChiefOfStaff)
+            .await
+            .unwrap();
+    }
+    bus.inject_store_fault(Some(StoreFault::Write));
+    let (status, demoted) = post_role(&app, Some(&cookie), "Orion", json!({"role":"member"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(bus.whois(&name("Orion")).await.unwrap().role, None);
+    let own = mentischat::tools::set_role(&bus, &json!({"agent":"Rigel","role":"lead"}))
+        .await
+        .unwrap();
+    let payload = set_target_role_payload_for(Binding::V1, "Vega", 3, "member", "Rigel");
+    let target = mentischat::signed_api::set_role(
+        &bus,
+        "Vega",
+        &json!({
+            "role":"member","target":"Rigel","counter":3,"signature":keys.sign(&payload).to_hex()
+        }),
+    )
+    .await
+    .unwrap();
+    let registered =
+        serde_json::to_value(bus.register_with(&name("Deneb"), lead()).await.unwrap()).unwrap();
+    let reclaimed = serde_json::to_value(
+        bus.register_with(
+            &name("Vega"),
+            Registration {
+                role: Some(AgentRole::Lead),
+                ..proven_reclaim(&keys, "Vega", 4)
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    for reply in [demoted, own, target, registered, reclaimed] {
+        assert!(
+            reply["warnings"][0]
+                .as_str()
+                .is_some_and(|w| w.starts_with("role_not_committed")),
+            "{reply}"
+        );
+    }
+    let data = dir.path().join("dash");
+    let reopen = || {
+        Bus::new(&data)
+            .unwrap()
+            .with_store(&data.join(STORE_FILE))
+            .unwrap()
+    };
+    assert_eq!(
+        reopen().whois(&name("Orion")).await.unwrap().role,
+        Some(AgentRole::ChiefOfStaff)
+    );
+    bus.inject_store_fault(None);
+    bus.reconcile_persistence();
+    assert_eq!(reopen().whois(&name("Orion")).await.unwrap().role, None);
+    let (_, saved) = post_role(&app, Some(&cookie), "Orion", json!({"role":"lead"})).await;
+    assert!(saved.get("warnings").is_none());
 }

@@ -369,6 +369,10 @@ pub struct RegisterOutcome {
     pub harness_version: Option<String>,
     /// The role now stored for this name, or `None` for a plain member.
     pub role: Option<AgentRole>,
+    /// A role change took effect in memory but a required roster write failed.
+    /// A crash before reconciliation can undo the change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Roster entry.

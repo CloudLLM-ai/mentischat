@@ -1,4 +1,5 @@
 UNRELEASED
+  - Role changes now warn when they take effect in memory but cannot be saved to disk.
   - Shutdown waits for accepted role changes and refuses later ones.
   - After a daemon upgrade, clients renegotiate signing on the next call after a refusal without replaying the write.
   - docs: the README's and systemd/mentischat.env.example's remote listener settings set MENTISCHAT_PUBLIC_HOST, which the daemon requires from this release; copied as written they failed to start. The README says what the setting is. Test: tests/remote_examples.rs.

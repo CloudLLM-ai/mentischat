@@ -1882,7 +1882,12 @@ async fn api_agent_role(
     match ctx.bus.operator_set_role(&name, role).await {
         Ok(out) => {
             tracing::info!(agent = %name, role = %role, "agent role set by the operator");
-            Json(json!({ "agent": out.agent, "action": "role", "role": out.role })).into_response()
+            let mut reply = json!(out);
+            reply["action"] = json!("role");
+            if !out.warnings.is_empty() {
+                reply["persisted"] = json!(false);
+            }
+            Json(reply).into_response()
         }
         Err(e) => error(&e),
     }

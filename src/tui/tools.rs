@@ -80,6 +80,7 @@ impl Dashboard {
  P Pause or resume   D Delete   i Invite   t Token: agent or * [seconds]
  X Revoke token or ID   T Copy join prompt with token
  p/d Promote/demote   K Kick   b/u Ban/unban   x Choose peer or type name
+ A kick or a ban asks first: y does it, n or Esc goes back
 
  Logs   / Search   f Level   Space Pause/resume   Enter Inspect
  Stats  w Time window   Environment  Enter Edit   Space Toggle
@@ -115,6 +116,7 @@ impl Dashboard {
             || self.overlay.is_some()
             || self.log_popup.is_some()
             || self.removal.is_some()
+            || self.expulsion.is_some()
         {
             return;
         }

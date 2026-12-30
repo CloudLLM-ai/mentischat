@@ -11,14 +11,11 @@ use std::time::{Duration, Instant};
 
 use ratatui::{
     crossterm::event::KeyCode,
-    layout::{Alignment, Rect},
-    style::Color,
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
     Frame,
 };
 
-use super::{ago, bold, format_name_version, plain, rect_contains, secondary, Dashboard, Focus};
+use super::{ago, ask, format_name_version, plain, secondary, Dashboard, Focus};
 use crate::bus::{AgentOverview, AgentRemoval, Bus, Overview};
 use crate::names::AgentName;
 
@@ -31,8 +28,7 @@ pub(super) type AgentRemover = Box<dyn FnMut(&str, Duration) -> Result<String, S
 pub(super) struct Removal {
     agent: AgentOverview,
     asked: Instant,
-    yes: Rect,
-    no: Rect,
+    answers: ask::Answers,
 }
 
 /// Remove an agent the operator confirmed, unless it is back.
@@ -283,25 +279,27 @@ impl Dashboard {
         self.removal = Some(Removal {
             agent: agent.clone(),
             asked: Instant::now(),
-            yes: Rect::default(),
-            no: Rect::default(),
+            answers: ask::Answers::default(),
         });
     }
 
     pub(super) fn answer_removal(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('y' | 'Y') => self.remove_confirmed(),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.removal = None,
-            _ => {}
-        }
+        self.settle_removal(ask::answer_for(code));
     }
 
     pub(super) fn click_removal(&mut self, column: u16, row: u16) {
-        let Some(ask) = &self.removal else { return };
-        if rect_contains(ask.yes, column, row) {
-            self.remove_confirmed();
-        } else if rect_contains(ask.no, column, row) {
-            self.removal = None;
+        let answer = self
+            .removal
+            .as_ref()
+            .and_then(|asked| asked.answers.at(column, row));
+        self.settle_removal(answer);
+    }
+
+    fn settle_removal(&mut self, answer: Option<bool>) {
+        match answer {
+            Some(true) => self.remove_confirmed(),
+            Some(false) => self.removal = None,
+            None => {}
         }
     }
 
@@ -359,41 +357,6 @@ impl Dashboard {
                  stays reserved for that key, so its owner can come back.",
             ),
         ];
-        let screen = f.area();
-        let width = 66.min(screen.width);
-        let height = 14.min(screen.height);
-        let area = Rect::new(
-            screen.x + (screen.width - width) / 2,
-            screen.y + (screen.height - height) / 2,
-            width,
-            height,
-        );
-        let block = Block::bordered()
-            .title(" Remove agent ")
-            .border_style(bold(Color::Red));
-        let inner = block.inner(area);
-        f.render_widget(Clear, area);
-        f.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
-            area,
-        );
-        ask.yes = Rect::default();
-        ask.no = Rect::default();
-        if inner.height == 0 {
-            return;
-        }
-        let (yes, no) = (" [y] Remove ", " [n] Cancel ");
-        let y = inner.y + inner.height - 1;
-        let half = inner.width / 2;
-        ask.yes = Rect::new(inner.x, y, half, 1);
-        ask.no = Rect::new(inner.x + half, y, inner.width - half, 1);
-        f.render_widget(
-            Paragraph::new(Span::styled(yes, bold(Color::Red))).alignment(Alignment::Center),
-            ask.yes,
-        );
-        f.render_widget(
-            Paragraph::new(Span::styled(no, bold(Color::White))).alignment(Alignment::Center),
-            ask.no,
-        );
+        ask.answers = ask::draw(f, " Remove agent ", " [y] Remove ", text, 14);
     }
 }

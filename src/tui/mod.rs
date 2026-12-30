@@ -36,9 +36,11 @@ use crate::gateway_link::GatewayState;
 
 mod activity;
 mod agents;
+mod ask;
 mod badge;
 mod banner;
 mod compose;
+mod expel;
 mod mail;
 mod tools;
 pub use activity::{execute_activity_action, ActivityAction, ActivityOutcome, ActivityPane};
@@ -57,6 +59,7 @@ pub use rooms::{execute_room_action, RoomAction, RoomActionOutcome};
 pub use terminal::{run_guarded, scoped_panic_hook, PanicHook};
 
 use banner::{banner_width, BANNER_ROWS, CHAT_PART, MENTIS_PART, TITLE};
+use expel::Verdict;
 
 pub(super) fn elapsed_clock(d: Duration) -> String {
     let s = d.as_secs();
@@ -501,6 +504,8 @@ pub struct Dashboard {
     /// the last answer did.
     agent_remover: Option<agents::AgentRemover>,
     removal: Option<agents::Removal>,
+    /// The open question about a kick or a ban.
+    expulsion: Option<expel::Expulsion>,
     /// The quit question is open and takes every key.
     confirm_quit: bool,
     agent_status: Option<(bool, String)>,
@@ -730,6 +735,7 @@ impl Dashboard {
             agent_key: None,
             agent_remover: None,
             removal: None,
+            expulsion: None,
             confirm_quit: false,
             agent_status: None,
             room_handler: None,
@@ -957,6 +963,7 @@ impl Dashboard {
         self.draw_copy_toast(f, f.area());
         self.draw_overlay(f);
         self.draw_removal(f);
+        self.draw_expulsion(f);
         if let Some(editor) = &self.editor {
             editor.draw(f);
         }
@@ -1902,6 +1909,7 @@ impl Dashboard {
         let covered = self.overlay.is_some()
             || self.log_popup.is_some()
             || self.removal.is_some()
+            || self.expulsion.is_some()
             || self.editor.is_some();
         let loaded = self
             .room_messages_for
@@ -2650,6 +2658,8 @@ impl Dashboard {
             vec![hint("y", "quit"), hint("n/Esc", "cancel")]
         } else if self.removal.is_some() {
             vec![hint("y", "remove"), hint("n/Esc", "cancel")]
+        } else if let Some(verb) = self.expulsion_verb() {
+            vec![hint("y", verb), hint("n/Esc", "cancel")]
         } else if self.log_popup.is_some() {
             vec![
                 hint("↑↓", "scroll"),
@@ -2717,6 +2727,7 @@ impl Dashboard {
             && self.log_popup.is_none()
             && self.room_prompt.is_none()
             && self.removal.is_none()
+            && self.expulsion.is_none()
             && !self.confirm_quit
         {
             common.push(hint("Tab", "next pane"));
@@ -3016,16 +3027,10 @@ impl Dashboard {
         };
         match row.kind {
             ParticipantKind::Admin | ParticipantKind::Member => {
-                self.dispatch_room_action(RoomAction::KickPeer {
-                    room,
-                    agent: row.agent,
-                });
+                self.ask_expulsion(Verdict::Kick, room, row.agent);
             }
             _ => {
-                self.room_status = Some((
-                    false,
-                    format!("{} is not a current member of #{room}", row.agent),
-                ));
+                self.room_status = Some((false, expel::not_a_member(&row.agent, &room)));
             }
         }
     }
@@ -3040,10 +3045,7 @@ impl Dashboard {
         };
         match row.kind {
             ParticipantKind::Admin | ParticipantKind::Member | ParticipantKind::Invited => {
-                self.dispatch_room_action(RoomAction::BanPeer {
-                    room,
-                    agent: row.agent,
-                });
+                self.ask_expulsion(Verdict::Ban, room, row.agent);
             }
             ParticipantKind::Banned => {
                 self.room_status = Some((
@@ -3473,20 +3475,20 @@ impl Dashboard {
                                 self.room_status = Some((false, "enter a peer name".into()));
                                 None
                             } else {
-                                Some(match mode {
-                                    RevokeMode::Kick => RoomAction::KickPeer {
+                                match mode {
+                                    RevokeMode::Kick => {
+                                        self.ask_expulsion(Verdict::Kick, room, target);
+                                        None
+                                    }
+                                    RevokeMode::Ban => {
+                                        self.ask_expulsion(Verdict::Ban, room, target);
+                                        None
+                                    }
+                                    RevokeMode::Unban => Some(RoomAction::UnbanPeer {
                                         room,
                                         agent: target,
-                                    },
-                                    RevokeMode::Ban => RoomAction::BanPeer {
-                                        room,
-                                        agent: target,
-                                    },
-                                    RevokeMode::Unban => RoomAction::UnbanPeer {
-                                        room,
-                                        agent: target,
-                                    },
-                                })
+                                    }),
+                                }
                             }
                         }
                         RoomPrompt::CreateRoom { public, input } => {
@@ -3738,6 +3740,12 @@ impl Dashboard {
             }
             return;
         }
+        if self.expulsion.is_some() {
+            if kind == MouseEventKind::Down(MouseButton::Left) {
+                self.click_expulsion(column, row);
+            }
+            return;
+        }
         if self.editor.is_some()
             || self.overlay.is_some()
             || self.room_prompt.is_some()
@@ -3974,6 +3982,13 @@ impl Dashboard {
                 return true;
             }
             self.answer_removal(code);
+            return false;
+        }
+        if self.expulsion.is_some() {
+            if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+                return true;
+            }
+            self.answer_expulsion(ask::answer_for(code));
             return false;
         }
         if self.editor.is_some() || self.overlay.is_some() {

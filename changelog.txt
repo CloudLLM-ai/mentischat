@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(tui, dashboard): the terminal view asks before every kick and ban, and the dashboard's room page asks before a kick. Tests: tests/tui_kick_ban.rs, tests/dashboard_theme.mjs.
 
 0.8.10 DEC/30/2026
   - fix(world): a robot's face in the 3D World now matches the agent's avatar on its card and on the dashboard: the pattern in the avatar's own colour on its darker tile, in front and from the side, standing and seated (it was a teal pattern on a near-black screen). New `faceColour` and `FACE_FRAME` in world/robots.js, `AVATAR_TILE_PERCENT` in world/avatar.js. Tests: tests/world_robots.mjs.

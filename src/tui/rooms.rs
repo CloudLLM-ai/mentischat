@@ -181,16 +181,20 @@ async fn bound_key(bus: &Bus, agent: &AgentName) -> Result<Option<PublicKey>, Ma
         .and_then(|b| b.public_key.parse().ok()))
 }
 
+/// Why the operator cannot be taken out of a room it runs.
+pub(super) fn operator_protected(operator: &str, room: &str) -> String {
+    format!("{operator} is the operator: nobody can remove, ban or demote it in #{room}")
+}
+
 fn format_room_error(operator: &Operator, room: &str, err: MailboxError) -> String {
     match err {
         // Every non-create action checks `bus.room_encrypted` first, so a
         // subsequent `RoomNotFound` comes from private-room existence hiding
         // when the operator is not a member of that room. Only rewrite
         // `NotAMember` when the operator itself is missing, not a target peer.
-        MailboxError::OperatorProtected { .. } => format!(
-            "{} is the operator: nobody can remove, ban or demote it in #{room}",
-            operator.name()
-        ),
+        MailboxError::OperatorProtected { .. } => {
+            operator_protected(operator.name().as_str(), room)
+        }
         MailboxError::NotAnAdmin { .. } | MailboxError::RoomNotFound { .. } => format!(
             "{} is not an admin of #{room} (ask a room admin to invite & promote {}, or have them mint the invite)",
             operator.name(),

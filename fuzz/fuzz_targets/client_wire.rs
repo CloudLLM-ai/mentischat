@@ -117,6 +117,27 @@ fuzz_target!(|data: &[u8]| {
             assert_ne!(role, mentischat::bus::AgentRole::ChiefOfStaff);
             assert_eq!(role.to_string().parse(), Ok(role));
         }
+        Ok(Command::Topic {
+            agent,
+            harness,
+            endpoint,
+            room,
+            action,
+        }) => {
+            // `topic` parses only with a valid agent and room, a positive id
+            // where one is given, and a topic edit that passes its own check.
+            assert!(valid(&agent) && valid_harness(&harness));
+            assert!(loopback_if_local(&endpoint));
+            assert!(mentischat::names::RoomName::parse(&room).is_ok());
+            match action {
+                mentischat::client::cli::TopicAction::List => {}
+                mentischat::client::cli::TopicAction::Close(id) => assert!(id > 0),
+                mentischat::client::cli::TopicAction::Set(edit) => {
+                    assert!(edit.topic_id.is_none_or(|id| id > 0));
+                    assert!(edit.check().is_ok());
+                }
+            }
+        }
         Ok(Command::Room {
             agent,
             harness,

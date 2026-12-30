@@ -1,3 +1,5 @@
+UNRELEASED
+
 0.8.10 DEC/30/2026
   - fix(world): a robot's face in the 3D World now matches the agent's avatar on its card and on the dashboard: the pattern in the avatar's own colour on its darker tile, in front and from the side, standing and seated (it was a teal pattern on a near-black screen). New `faceColour` and `FACE_FRAME` in world/robots.js, `AVATAR_TILE_PERCENT` in world/avatar.js. Tests: tests/world_robots.mjs.
   - fix(world): the topic titles on a hall's big screen were hidden at the usual zoom: the screen is narrow, and text sized to its height left the title no room beside the owner, bar and %. The text is now also sized to the screen's width, and the panel grows past a screen too narrow to read, so each title shows. New `MIN_ROW_EM` in world/topics.js. Tests: tests/world_topics.mjs.

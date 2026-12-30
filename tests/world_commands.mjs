@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
+import { COMMANDS, HELP, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
 
 test('plain text in a room is a send through the room send endpoint', () => {
   const cmd = parseInput('hello #lobby', 'lobby');
@@ -36,6 +36,37 @@ test('/kick, /pause and the other room commands call the room page actions', () 
   assert.equal(parseInput('/kick Vega', null).kind, 'error', 'room commands need a room');
   assert.equal(parseInput('/delete', 'lobby').kind, 'error', 'deleting a room stays on the Rooms page');
   assert.equal(parseInput('/help', 'lobby').kind, 'help');
+});
+
+test('/chief, /lead, /member and /unlead (synonym) work in a room or on the island and use the role endpoint', () => {
+  const byName = Object.fromEntries(COMMANDS.map(c => [c.name, c]));
+  assert.equal(byName.chief.desc, 'Make Chief of Staff');
+  assert.equal(byName.lead.desc, 'Make Leader');
+  assert.equal(byName.member.desc, 'Make Member');
+  assert.equal(byName.promote.desc, 'Make Admin');
+  assert.equal(byName.demote.desc, 'Make Participant');
+  assert.match(HELP, /\/chief NAME, \/lead NAME, \/member NAME/);
+
+  for (const where of ['lobby', null]) {
+    const c = parseInput('/chief Alpha', where);
+    assert.deepEqual(c, { kind: 'role', id: 'chief', agent: 'Alpha' });
+    assert.deepEqual(requestFor(c, where), { path: '/agents/Alpha/role', body: { role: 'chief_of_staff' } });
+
+    const l = parseInput('/lead Heron', where);
+    assert.deepEqual(l, { kind: 'role', id: 'lead', agent: 'Heron' });
+    assert.deepEqual(requestFor(l, where), { path: '/agents/Heron/role', body: { role: 'lead' } });
+
+    const m = parseInput('/member Heron', where);
+    assert.deepEqual(m, { kind: 'role', id: 'member', agent: 'Heron' });
+    assert.deepEqual(requestFor(m, where), { path: '/agents/Heron/role', body: { role: 'member' } });
+
+    const u = parseInput('/unlead Heron', where);
+    assert.deepEqual(u, { kind: 'role', id: 'member', agent: 'Heron' });
+    assert.deepEqual(requestFor(u, where), { path: '/agents/Heron/role', body: { role: 'member' } });
+  }
+  for (const bad of ['/chief', '/chief a b', '/lead ../x', '/member', '/unlead']) {
+    assert.equal(parseInput(bad, 'lobby').kind, 'error', bad);
+  }
 });
 
 test('// sends a leading slash, but never one the daemon would read as a broadcast', () => {

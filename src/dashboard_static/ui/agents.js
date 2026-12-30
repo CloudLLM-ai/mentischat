@@ -13,9 +13,14 @@
   const text = v => String(v == null ? '' : v).toLowerCase();
   const display = a => (a.directory && a.directory.display) || a.name;
 
-  // The role an agent gives itself: `lead`, or `member` for every other agent (an older daemon
-  // sends none). A directory entry's role is a separate, local label.
-  const role = a => (a.role === 'lead' ? 'lead' : 'member');
+  const ROLE_ORDER = { chief_of_staff: 0, lead: 1, member: 2 };
+  const ROLE_SEARCH = { chief_of_staff: 'chief_of_staff chief of staff', lead: 'lead leader', member: 'member' };
+  // The agent's chain-of-command role: `chief_of_staff`, `lead`, or `member` for every other
+  // agent (falls back to the legacy `lead` boolean when `role` is absent). A directory entry's
+  // role is a separate, local label.
+  const role = a => (a && (a.role === 'chief_of_staff' || a.role === 'lead' || a.role === 'member')
+    ? a.role
+    : (a && a.lead ? 'lead' : 'member'));
 
   // Presence as a word, the way the table's badge says it.
   function status(a) {
@@ -44,7 +49,7 @@
   // or null when the agent has none (those sort last in either direction).
   const COLUMNS = {
     name: a => text(display(a)),
-    role, // `lead` sorts before `member`
+    role: a => ROLE_ORDER[role(a)], // `chief_of_staff` < `lead` < `member`
     provider: a => text(a.provider) || null,
     harness: a => text(a.harnessName) || null,
     model: a => text(a.modelName) || null,
@@ -77,14 +82,14 @@
   }
 
   // Agents matching every space-separated word of `query`, in any of their
-  // name, role ("lead", "member"), directory entry, provider, harness, model,
+  // name, role ("chief of staff", "lead", "member"), directory entry, provider, harness, model,
   // description, key fingerprint or presence ("live", "away", "shared", "nokey").
   function filterAgents(agents, query) {
     const words = text(query).split(/\s+/).filter(Boolean);
     if (!words.length) return agents.slice();
     return agents.filter(a => {
       const d = a.directory || {};
-      const hay = [a.name, role(a), d.display, d.id, d.project, d.role, a.provider, a.harnessName, a.modelName,
+      const hay = [a.name, ROLE_SEARCH[role(a)], d.display, d.id, d.project, d.role, a.provider, a.harnessName, a.modelName,
         a.description, a.fingerprint || 'nokey', status(a)].map(text).join('\n');
       return words.every(w => hay.includes(w));
     });

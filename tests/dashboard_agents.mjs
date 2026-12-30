@@ -57,14 +57,25 @@ test('the filter needs every word and looks at names, directory, models and pres
   assert.deepEqual(A.filterAgents(agents, 'example opus'), []);
 });
 
-test('the role is lead or member: it filters and sorts, and the directory role stays searchable', () => {
-  const crew = [...agents, { name: 'Heron', role: 'lead', directory: { display: 'Heron', role: 'maintainer' } }];
-  assert.deepEqual(crew.map(A.role), ['member', 'member', 'member', 'lead'], 'no role sent is a member');
-  assert.deepEqual(names(A.filterAgents(crew, 'lead')), ['Heron']);
+test('the role is chief_of_staff, lead or member (with lead boolean fallback): it filters and sorts, and the directory role stays searchable', () => {
+  const crew = [
+    ...agents,
+    { name: 'Heron', role: 'lead', directory: { display: 'Heron', role: 'maintainer' } },
+    { name: 'Alpha', role: 'chief_of_staff', directory: { display: 'Alpha', role: 'director' } },
+    { name: 'LegacyLead', lead: true },
+  ];
+  assert.deepEqual(crew.map(A.role), ['member', 'member', 'member', 'lead', 'chief_of_staff', 'lead'], 'no role sent is a member; legacy lead falls back to lead');
+  assert.deepEqual(names(A.filterAgents(crew, 'chief')), ['Alpha']);
+  assert.deepEqual(names(A.filterAgents(crew, 'chief of staff')), ['Alpha']);
+  assert.deepEqual(names(A.filterAgents(crew, 'chief_of_staff')), ['Alpha']);
+  assert.deepEqual(names(A.filterAgents(crew, 'lead')), ['Heron', 'LegacyLead']);
+  assert.deepEqual(names(A.filterAgents(crew, 'leader')), ['Heron', 'LegacyLead']);
   assert.deepEqual(names(A.filterAgents(crew, 'MEMBER')), names(agents));
   assert.deepEqual(names(A.filterAgents(crew, 'maintainer')), ['Heron']);
-  assert.equal(names(A.sortAgents(crew, 'role', 'asc'))[0], 'Heron');
-  assert.equal(names(A.sortAgents(crew, 'role', 'desc')).at(-1), 'Heron');
+  const asc = names(A.sortAgents(crew, 'role', 'asc'));
+  assert.equal(asc[0], 'Alpha', 'Chief of Staff sorts first');
+  assert.deepEqual(asc.slice(1, 3), ['Heron', 'LegacyLead'], 'Leaders sort before Members');
+  assert.equal(names(A.sortAgents(crew, 'role', 'desc')).at(-1), 'Alpha', 'Chief of Staff sorts last descending');
 });
 
 test('each destructive confirmation names the agent and what cannot be undone', () => {

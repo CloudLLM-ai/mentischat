@@ -7,7 +7,7 @@ export const TIPS = [
   { text: 'The box posts only to the room you are in; writing #room in a message does not send it there.' },
   { text: 'Type /broadcast TEXT to reach every room you sit in, except sealed vaults.' },
   { text: 'In a hall, Manage (G) invites, promotes, kicks and bans agents, and pauses the room.', place: 'hall' },
-  { text: 'Click an agent for its card: Make ChatRoom Admin, Make lead, Follow and more.' },
+  { text: 'Click an agent for its card: Make Chief of Staff, Make Leader, Make Admin, Follow and more.' },
   { text: 'Press R, or Replies, for answers to a broadcast, direct messages to you and messages that name you.' },
   { text: 'Click the minimap to look at that part of the island.', place: 'island' },
   { text: 'Press ? to open the help card, which lists the keys and the touch gestures.' },

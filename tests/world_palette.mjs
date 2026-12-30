@@ -20,8 +20,9 @@ const WORLD_HALL = {
   surface: 'world',
   inRoom: true,
   operator: 'Operator',
-  members: ['Operator', 'Vega', 'Heron'],
-  agents: ['Operator', 'Vega', 'Heron', 'Rigel', 'agy-Neon'],
+  members: ['Operator', 'Vega', 'Heron', 'Alpha'],
+  agents: ['Operator', 'Vega', 'Heron', 'Alpha', 'Rigel', 'agy-Neon'],
+  chiefs: ['Alpha'],
   leads: ['Heron'],
   banned: ['Mallory'],
 };
@@ -31,7 +32,8 @@ const WORLD_ISLAND = {
   inRoom: false,
   operator: 'Operator',
   members: [],
-  agents: ['Operator', 'Vega', 'Heron', 'Rigel'],
+  agents: ['Operator', 'Vega', 'Heron', 'Alpha', 'Rigel'],
+  chiefs: ['Alpha'],
   leads: ['Heron'],
 };
 
@@ -47,7 +49,7 @@ test('COMMANDS is the single source for HELP and every entry has name, desc and 
   const names = COMMANDS.map(c => c.name);
   assert.deepEqual(names, [
     'broadcast', 'invite', 'kick', 'ban', 'unban',
-    'promote', 'demote', 'lead', 'unlead', 'pause', 'resume', 'help',
+    'promote', 'demote', 'chief', 'lead', 'member', 'pause', 'resume', 'help',
   ]);
   for (const c of COMMANDS) {
     assert.ok(c.desc && c.desc.length > 5, `${c.name} has a description`);
@@ -63,7 +65,7 @@ test('COMMANDS is the single source for HELP and every entry has name, desc and 
 
 test('each surface exposes only the commands that box actually supports', () => {
   assert.deepEqual(commandsFor(WORLD_HALL).map(c => c.name), COMMANDS.map(c => c.name));
-  assert.deepEqual(commandsFor(WORLD_ISLAND).map(c => c.name), ['broadcast', 'lead', 'unlead', 'help']);
+  assert.deepEqual(commandsFor(WORLD_ISLAND).map(c => c.name), ['broadcast', 'chief', 'lead', 'member', 'help']);
   assert.deepEqual(commandsFor(DASHBOARD_ROOM).map(c => c.name), ['broadcast']);
 });
 
@@ -76,13 +78,19 @@ test('typing / at the start opens commands and filters as you type; // or plain 
 
   const all = matchPalette('/', WORLD_HALL);
   assert.equal(all.mode, 'command');
-  assert.equal(all.items.length, 12);
+  assert.equal(all.items.length, 13);
 
   const b = matchPalette('/b', WORLD_HALL);
   assert.deepEqual(b.items.map(i => i.label), ['/broadcast', '/ban']);
 
   const un = matchPalette('/UN', WORLD_HALL);
-  assert.deepEqual(un.items.map(i => i.label), ['/unban', '/unlead']);
+  assert.deepEqual(un.items.map(i => i.label), ['/unban']);
+
+  const c = matchPalette('/c', WORLD_HALL);
+  assert.deepEqual(c.items.map(i => [i.label, i.desc]), [['/chief', 'Make Chief of Staff']]);
+
+  const m = matchPalette('/m', WORLD_HALL);
+  assert.deepEqual(m.items.map(i => [i.label, i.desc]), [['/member', 'Make Member']]);
 
   assert.equal(matchPalette('/zzz', WORLD_HALL), null);
 
@@ -95,7 +103,9 @@ test('typing / at the start opens commands and filters as you type; // or plain 
   const island = matchPalette('/k', WORLD_ISLAND);
   assert.equal(island, null);
   const islandLead = matchPalette('/l', WORLD_ISLAND);
-  assert.deepEqual(islandLead.items.map(i => i.label), ['/lead']);
+  assert.deepEqual(islandLead.items.map(i => [i.label, i.desc]), [['/lead', 'Make Leader']]);
+  const islandChief = matchPalette('/ch', WORLD_ISLAND);
+  assert.deepEqual(islandChief.items.map(i => [i.label, i.desc]), [['/chief', 'Make Chief of Staff']]);
 });
 
 test('after a NAME command, suggests the right agents and filters prefix before substring', () => {
@@ -103,7 +113,7 @@ test('after a NAME command, suggests the right agents and filters prefix before 
   for (const verb of ['kick', 'ban', 'promote', 'demote']) {
     const m = matchPalette(`/${verb} `, WORLD_HALL);
     assert.equal(m.mode, 'agent', verb);
-    assert.deepEqual(m.items.map(i => i.name), ['Heron', 'Vega'], verb);
+    assert.deepEqual(m.items.map(i => i.name), ['Alpha', 'Heron', 'Vega'], verb);
   }
 
   // Registered agents not in the room (excluding operator) for invite.
@@ -129,12 +139,16 @@ test('after a NAME command, suggests the right agents and filters prefix before 
     ['agy-Neon', 'Rigel'],
   );
 
-  // /lead suggests non-leads; /unlead suggests leads.
-  assert.deepEqual(matchPalette('/lead ', WORLD_HALL).items.map(i => i.name), ['agy-Neon', 'Rigel', 'Vega']);
-  assert.deepEqual(matchPalette('/unlead ', WORLD_HALL).items.map(i => i.name), ['Heron']);
-  // Without `leads` metadata, both fall back to all non-operator agents.
+  // /chief suggests non-chiefs; /lead suggests non-leads; /member and /unlead suggest Chiefs and Leaders.
+  assert.deepEqual(matchPalette('/chief ', WORLD_HALL).items.map(i => i.name), ['agy-Neon', 'Heron', 'Rigel', 'Vega']);
+  assert.deepEqual(matchPalette('/lead ', WORLD_HALL).items.map(i => i.name), ['agy-Neon', 'Alpha', 'Rigel', 'Vega']);
+  assert.deepEqual(matchPalette('/member ', WORLD_HALL).items.map(i => i.name), ['Alpha', 'Heron']);
+  assert.deepEqual(matchPalette('/unlead ', WORLD_HALL).items.map(i => i.name), ['Alpha', 'Heron']);
+  assert.deepEqual(fillPaletteItem(matchPalette('/unlead h', WORLD_HALL).items[0]), { value: '/unlead Heron', reopen: false });
+  // Without role metadata, all three fall back to all non-operator agents.
+  assert.deepEqual(suggestAgents('chief', { agents: ['Operator', 'Vega', 'Heron'], operator: 'Operator' }), ['Heron', 'Vega']);
   assert.deepEqual(suggestAgents('lead', { agents: ['Operator', 'Vega', 'Heron'], operator: 'Operator' }), ['Heron', 'Vega']);
-  assert.deepEqual(suggestAgents('unlead', { agents: ['Operator', 'Vega', 'Heron'], operator: 'Operator' }), ['Heron', 'Vega']);
+  assert.deepEqual(suggestAgents('member', { agents: ['Operator', 'Vega', 'Heron'], operator: 'Operator' }), ['Heron', 'Vega']);
 
   // Commands without NAME arguments close once a space is typed.
   assert.equal(matchPalette('/broadcast ', WORLD_HALL), null);
@@ -149,6 +163,9 @@ test('fillPaletteItem formats commands and agent picks without sending', () => {
   const cmd = name => matchPalette(`/${name}`, WORLD_HALL).items.find(i => i.command.name === name);
   assert.deepEqual(fillPaletteItem(cmd('broadcast')), { value: '/broadcast ', reopen: false });
   assert.deepEqual(fillPaletteItem(cmd('kick')), { value: '/kick ', reopen: true });
+  assert.deepEqual(fillPaletteItem(cmd('chief')), { value: '/chief ', reopen: true });
+  assert.deepEqual(fillPaletteItem(cmd('lead')), { value: '/lead ', reopen: true });
+  assert.deepEqual(fillPaletteItem(cmd('member')), { value: '/member ', reopen: true });
   assert.deepEqual(fillPaletteItem(cmd('invite')), { value: '/invite ', reopen: true });
   assert.deepEqual(fillPaletteItem(cmd('pause')), { value: '/pause ', reopen: false });
   assert.deepEqual(fillPaletteItem(cmd('resume')), { value: '/resume', reopen: false });

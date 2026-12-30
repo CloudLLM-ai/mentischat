@@ -27,8 +27,8 @@ import { buildHud, drawMinimap, paintAvatar, el, Blips } from './hud.js';
 import { WorldMusic } from './music.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { TIPS, fits, takeTip } from './tips.js';
-import { leadResultText } from './roleaction.js';
-import { agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
+import { agentRole, roleResultText } from './roleaction.js';
+import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
 import { adminKeys, leadKeys, leaderKeys, BADGE, LEADER, RAISED } from './leaders.js';
 
@@ -208,14 +208,15 @@ class WorldView {
       context: () => {
         const cur = this.hall ? this.world.rooms.get(this.hall) : null;
         const agents = [...this.world.agents.values()];
-        const ov = cur ? this.overview?.rooms?.find(r => lower(r.room) === cur.key) : null;
+        const ov = cur ? this.overview?.body?.rooms?.find(r => lower(r.room) === cur.key) : null;
         return {
           surface: 'world',
           inRoom: Boolean(cur),
           operator: this.world.operator,
           members: cur ? cur.members : [],
           agents: agents.map(a => a.name),
-          leads: agents.filter(a => a.lead).map(a => a.name),
+          chiefs: agents.filter(a => agentRole(a) === 'chief_of_staff').map(a => a.name),
+          leads: agents.filter(a => agentRole(a) === 'lead').map(a => a.name),
           banned: ov ? ov.banned.map(b => b.agent) : undefined,
         };
       },
@@ -1999,12 +2000,20 @@ class WorldView {
     const body = [];
     const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });
     if (c.view === 'menu') {
-      const list = agentActions({ name: c.name, operator, lead: !!a.lead }, { operator: this.world.operator, room });
+      const role = about.role;
+      const sections = agentActionSections({ name: c.name, operator, role, lead: role === 'lead' }, { operator: this.world.operator, room });
       const menu = el('div', { class: 'w3d-card-menu', role: 'menu', 'aria-label': `Actions on ${operator ? CONDUCTOR : c.name}` },
-        ...list.map(x => {
-          const b = btn(x.label + (x.confirm ? '…' : ''), x.id, () => this.cardAction(x.id), x.confirm ? 'w3d-danger' : '');
-          b.setAttribute('role', 'menuitem');
-          return b;
+        ...sections.map(sec => {
+          const items = sec.actions.map(x => {
+            const b = btn(x.label + (x.confirm ? '…' : ''), x.id, () => this.cardAction(x.id), x.confirm ? 'w3d-danger' : '');
+            b.setAttribute('role', 'menuitem');
+            return b;
+          });
+          if (!sec.title) return el('div', { class: 'w3d-card-section w3d-card-plain' }, ...items);
+          const titleId = `w3d-card-sec-${sec.id}`;
+          return el('div', { class: 'w3d-card-section', role: 'group', 'aria-labelledby': titleId },
+            el('div', { class: 'w3d-card-section-title', id: titleId, text: sec.title }),
+            ...items);
         }),
         btn('Close', 'close', () => this.closeCard()));
       body.push(menu);
@@ -2052,7 +2061,7 @@ class WorldView {
     if (!c) return;
     const room = this.cardRoom();
     const a = this.world.agents.get(c.key);
-    const req = actionRequest(id, { name: c.name, operator: !!a?.operator, lead: !!a?.lead }, room, text, this.world.operator);
+    const req = actionRequest(id, { name: c.name, operator: !!a?.operator, role: a?.role, lead: !!a?.lead }, room, text, this.world.operator);
     if (!req) { if (id === 'whisper') this.toast('Type something to whisper.', false); return; }
     c.view = 'busy';
     this.drawCard();
@@ -2102,7 +2111,7 @@ class WorldView {
     if (cmd.kind === 'error') { this.toast(cmd.message, false); return; }
     const via = [...this.world.rooms.values()].find(r => !r.secure && r.members.some(m => lower(m) === lower(this.world.operator)))?.name ?? null;
     const req = requestFor(cmd, room?.name ?? null, via);
-    if (!req && cmd.kind === 'lead') { this.toast(`Cannot change ${cmd.agent}'s role.`, false); return; }
+    if (!req && (cmd.kind === 'role' || cmd.kind === 'lead')) { this.toast(`Cannot change ${cmd.agent}'s role.`, false); return; }
     if (!req) { this.toast('There is no room the Conductor can post in.', false); return; }
     if (this.sending) return;
     this.sending = true;
@@ -2122,8 +2131,8 @@ class WorldView {
         if (this.mode === 'island') this.crier(null);
         else this.bubbles.push({ from: this.world.operator ?? 'Operator', body: cmd.text, verified: true, operator: true }, performance.now());
         this.toast(done?.summary || 'Broadcast sent.');
-      } else if (cmd.kind === 'lead') {
-        this.toast(leadResultText(cmd.id, cmd.agent));
+      } else if (cmd.kind === 'role' || cmd.kind === 'lead') {
+        this.toast(roleResultText(cmd.id, cmd.agent));
       } else {
         this.toast(`${cmd.op}${cmd.agent ? ' ' + cmd.agent : ''}: done.`);
       }

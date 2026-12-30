@@ -35,9 +35,30 @@ function cleanNames(names, exclude) {
   return out.sort(compareNames);
 }
 
+/** Collect lowercase sets of Chiefs of Staff and Leaders from `ctx.chiefs`, `ctx.leads` and `ctx.roles`. */
+function roleSets(ctx) {
+  const chiefs = new Set((ctx.chiefs || []).map(lower));
+  const leads = new Set((ctx.leads || []).map(lower));
+  const rawNames = { chiefs: [...(ctx.chiefs || [])], leads: [...(ctx.leads || [])] };
+  if (ctx.roles) {
+    const entries = ctx.roles instanceof Map ? ctx.roles.entries() : Object.entries(ctx.roles);
+    for (const [name, role] of entries) {
+      if (role === 'chief_of_staff') { chiefs.add(lower(name)); rawNames.chiefs.push(name); }
+      else if (role === 'lead') { leads.add(lower(name)); rawNames.leads.push(name); }
+    }
+  }
+  return {
+    chiefs,
+    leads,
+    rawNames,
+    hasChiefs: ctx.chiefs != null || ctx.roles != null,
+    hasLeads: ctx.leads != null || ctx.roles != null,
+  };
+}
+
 /**
- * Candidate agent names for a command's `suggest` kind (`members`, `invitees`, `banned`, `lead`,
- * `unlead`), excluding the operator and sorted alphabetically.
+ * Candidate agent names for a command's `suggest` kind (`members`, `invitees`, `banned`,
+ * `chief`, `lead`, `member`, `unlead`), excluding the operator and sorted alphabetically.
  */
 export function suggestAgents(suggest, ctx = {}) {
   const op = ctx.operator ? lower(ctx.operator) : null;
@@ -55,15 +76,24 @@ export function suggestAgents(suggest, ctx = {}) {
       const excluded = new Set([...skipOp, ...memberKeys]);
       return cleanNames(ctx.agents, excluded);
     }
-    case 'lead': {
-      const leads = ctx.leads != null ? new Set([...ctx.leads].map(lower)) : null;
-      const excluded = leads ? new Set([...skipOp, ...leads]) : skipOp;
+    case 'chief': {
+      const { chiefs, hasChiefs } = roleSets(ctx);
+      const excluded = hasChiefs ? new Set([...skipOp, ...chiefs]) : skipOp;
       return cleanNames(ctx.agents, excluded);
     }
+    case 'lead': {
+      const { leads, hasLeads } = roleSets(ctx);
+      const excluded = hasLeads ? new Set([...skipOp, ...leads]) : skipOp;
+      return cleanNames(ctx.agents, excluded);
+    }
+    case 'member':
     case 'unlead': {
-      if (ctx.leads != null) {
-        const leads = new Set([...ctx.leads].map(lower));
-        const pool = ctx.agents ? ctx.agents.filter(a => leads.has(lower(a))) : [...ctx.leads];
+      const { chiefs, leads, rawNames, hasChiefs, hasLeads } = roleSets(ctx);
+      if (hasChiefs || hasLeads) {
+        const elevated = new Set([...chiefs, ...leads]);
+        const pool = ctx.agents
+          ? ctx.agents.filter(a => elevated.has(lower(a)))
+          : [...rawNames.chiefs, ...rawNames.leads];
         return cleanNames(pool, skipOp);
       }
       return cleanNames(ctx.agents, skipOp);
@@ -100,7 +130,7 @@ export function matchPalette(value, ctx = {}) {
   const argMatch = /^\/([A-Za-z]+)[ \t]+([^\s]*)$/.exec(value);
   if (!argMatch) return null;
   const verb = argMatch[1].toLowerCase();
-  const command = allowed.find(c => c.name === verb);
+  const command = allowed.find(c => c.name === verb || (c.aliases && c.aliases.includes(verb)));
   if (!command || !command.suggest) return null;
 
   const query = argMatch[2].toLowerCase();
@@ -121,13 +151,15 @@ export function matchPalette(value, ctx = {}) {
   return {
     mode: 'agent',
     command,
+    verb,
     query,
     items: matched.map(name => ({
       kind: 'agent',
       command,
+      verb,
       name,
       label: name,
-      desc: `/${command.name} ${name}`,
+      desc: `/${verb} ${name}`,
     })),
   };
 }
@@ -146,7 +178,7 @@ export function fillPaletteItem(item) {
     };
   }
   return {
-    value: `/${item.command.name} ${item.name}`,
+    value: `/${item.verb || item.command.name} ${item.name}`,
     reopen: false,
   };
 }
@@ -241,7 +273,7 @@ export function attachPalette(input, options = {}) {
     state = match;
     optionEls = [];
     list.replaceChildren();
-    list.setAttribute('aria-label', match.mode === 'agent' ? `Agents for /${match.command.name}` : 'Slash commands');
+    list.setAttribute('aria-label', match.mode === 'agent' ? `Agents for /${match.verb || match.command.name}` : 'Slash commands');
     for (let i = 0; i < match.items.length; i++) {
       const item = match.items[i];
       const li = doc.createElement('li');

@@ -364,6 +364,8 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .menu-item span { font-size: var(--small); color: var(--text-2); }
 .menu-item.danger strong { color: var(--coral); }
 .menu-item:hover, .menu-item:focus-visible { background: rgba(143, 176, 255, 0.2); }
+.menu-section + .menu-section { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.menu-title { padding: 4px 12px 2px; font-family: var(--px-sm); font-size: 0.78rem; color: var(--gold); letter-spacing: 0.03em; }
 .layout-switch { display: inline-flex; gap: 4px; padding: 4px; background: var(--well); box-shadow: 0 0 0 2px var(--ink), inset 0 0 0 2px var(--edge-mid); }
 .layout-switch button { min-height: var(--tap); padding: 4px 12px; background: none; border: 0; cursor: pointer; font-family: var(--px-sm); font-size: 0.88rem; font-weight: 700; color: var(--text-2); }
 .layout-switch button:hover { color: var(--amber); }

@@ -1,13 +1,26 @@
 // The stream tells us when to look again. Only the dashboard overview has the
-// description, invitations, bans and the operator's standing in a room.
+// description, invitations, bans, chain-of-command roles and the operator's standing in a room.
 import { el } from './hud.js';
 import { requestFor } from './commands.js';
 import { confirmCopy } from './agentmenu.js';
+import {
+  CHAIN_SECTION_TITLE,
+  ROOM_SECTION_TITLE,
+  ROLE_LABELS,
+  ROOM_ROLE_LABELS,
+  ROLE_ACTIONS,
+  agentRole,
+  isRoleAction,
+  roleActionIds,
+  roleRequest,
+  roleResultText,
+  roleFailureText,
+} from './roleaction.js';
 
 const lower = name => String(name).toLowerCase();
 
 /** Project an overview onto the controls the seated operator can use here. The World lets nobody
- * into an end-to-end encrypted room; if one came here all the same, it would have no controls. */
+ * into an end-to-end encrypted room; if one came here all the same, it would have no room controls. */
 export function roomControls(overview, hall) {
   const r = overview.rooms.find(room => lower(room.room) === lower(hall));
   if (!r) return null;
@@ -19,11 +32,15 @@ export function roomControls(overview, hall) {
   const excluded = new Set([...r.members.map(m => m.agent), ...r.invited, ...banned].map(lower));
   const invitees = manage ? overview.agents.filter(a => a.fingerprint && !excluded.has(lower(a.name))).map(a => a.name) : [];
   const members = r.members.map(({ agent, role }) => {
+    const known = (overview.agents || []).find(a => lower(a.name) === lower(agent));
+    const isOp = role === 'operator' || self(agent);
+    const chainRole = isOp ? null : agentRole(known);
+    const chainActions = me != null && !isOp && known ? roleActionIds(known) : [];
     const actions = [];
-    if (manage && role !== 'operator' && !self(agent)) {
+    if (manage && !isOp) {
       actions.push(role === 'admin' ? 'demote' : 'promote', 'kick', 'ban');
     }
-    return { agent, role: role || 'unsigned', actions };
+    return { agent, role: role || 'unsigned', chainRole, chainActions, actions };
   });
   const state = [r.paused ? 'Paused' : 'Active', r.public ? 'Public' : 'Private'];
   if (!r.signed) state.push('Unsigned');
@@ -37,8 +54,19 @@ export function affectsRoom(event, hall) {
     (['room', 'join', 'leave'].includes(event.type) && lower(event.data?.room) === lower(hall));
 }
 
-const labels = { promote: 'Promote', demote: 'Demote', kick: 'Kick', ban: 'Ban', unban: 'Unban',
-  invite: 'Invite', pause: 'Pause', resume: 'Resume' };
+const labels = {
+  chief: ROLE_ACTIONS.chief.label,
+  lead: ROLE_ACTIONS.lead.label,
+  member: ROLE_ACTIONS.member.label,
+  promote: ROOM_ROLE_LABELS.promote,
+  demote: ROOM_ROLE_LABELS.demote,
+  kick: 'Kick',
+  ban: 'Ban',
+  unban: 'Unban',
+  invite: 'Invite',
+  pause: 'Pause',
+  resume: 'Resume',
+};
 
 function button(text, onclick, label = text) {
   return el('button', { type: 'button', class: 'w3d-btn', text, onclick, 'aria-label': label });
@@ -110,16 +138,18 @@ export class RoomPanel {
   async run(op, who) {
     const s = this.session;
     if (!s || s.writing) return;
-    const req = requestFor({ kind: 'op', op, ...who }, s.model.room);
+    const isChain = isRoleAction(op);
+    const req = isChain ? roleRequest(op, who.agent) : requestFor({ kind: 'op', op, ...who }, s.model.room);
+    if (!req) return;
     s.writing = this.body.disabled = true;
     this.status.textContent = 'Saving…';
     try {
       await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       if (s !== this.session) return;
-      this.status.textContent = `${labels[op]} succeeded.`;
+      this.status.textContent = isChain ? roleResultText(op, who.agent) : `${labels[op]} succeeded.`;
       if (op === 'pause') this.reason.value = '';
     } catch (err) {
-      if (s === this.session) this.status.textContent = err.message;
+      if (s === this.session) this.status.textContent = isChain ? roleFailureText(op, who.agent, err) : err.message;
     } finally {
       if (s === this.session) {
         s.writing = this.body.disabled = false;
@@ -135,24 +165,44 @@ export class RoomPanel {
     this.title.textContent = m.room;
     this.body.replaceChildren(el('strong', { text: m.state.join(' · ') }), el('p', { text: m.description }));
     if (m.paused) this.body.append(el('p', { text: 'Only admins can post. Nobody can join.' }));
-    if (!m.manage) this.body.append(el('p', { text: 'The Conductor has no admin seat here.' }));
-    else if (m.paused) this.body.append(button('Resume', () => this.run('resume')));
+
+    // Section 1: Chain of command (agent-wide role, separate from chat room powers).
+    const chainSection = el('section', { class: 'w3d-room-section', 'aria-label': CHAIN_SECTION_TITLE },
+      el('h3', { text: CHAIN_SECTION_TITLE }));
+    const chainMembers = m.members.filter(x => x.chainActions.length);
+    if (chainMembers.length) {
+      for (const { agent, chainRole, chainActions } of chainMembers) {
+        const row = el('div', { class: 'w3d-room-row' },
+          el('span', { text: `${agent} · ${ROLE_LABELS[chainRole]}` }),
+          ...chainActions.map(op => button(labels[op], () => this.run(op, { agent }), `${labels[op]} ${agent}`)));
+        chainSection.append(row);
+      }
+    } else {
+      chainSection.append(el('p', { text: 'No registered agents to assign here.' }));
+    }
+    this.body.append(chainSection);
+
+    // Section 2: Chatroom Management (room-local powers: pause, invite, admin/participant, kick, ban, unban).
+    const roomSection = el('section', { class: 'w3d-room-section', 'aria-label': ROOM_SECTION_TITLE },
+      el('h3', { text: ROOM_SECTION_TITLE }));
+    if (!m.manage) roomSection.append(el('p', { text: 'The Conductor has no admin seat here.' }));
+    else if (m.paused) roomSection.append(button('Resume', () => this.run('resume')));
     else {
       this.reason ??= el('input', { class: 'w3d-select', 'aria-label': 'Pause reason', placeholder: 'Reason for members (optional)' });
-      this.body.append(el('div', {}, this.reason, button('Pause', () => this.run('pause', { reason: this.reason.value }))));
+      roomSection.append(el('div', { class: 'w3d-room-row' }, this.reason, button('Pause', () => this.run('pause', { reason: this.reason.value }))));
     }
     if (m.manage) {
       this.picker = el('select', { class: 'w3d-select', 'aria-label': 'Agent to invite' },
         ...m.invitees.map(text => el('option', { text, value: text })));
       if (m.invitees.includes(selected)) this.picker.value = selected;
-      this.body.append(m.invitees.length
-        ? el('div', {}, this.picker, button('Invite', () => this.run('invite', { agent: this.picker.value })))
+      roomSection.append(m.invitees.length
+        ? el('div', { class: 'w3d-room-row' }, this.picker, button('Invite', () => this.run('invite', { agent: this.picker.value })))
         : el('p', { text: 'No registered agents available to invite.' }));
     }
-    if (m.invited.length) this.body.append(el('p', { text: 'Invited · ' + m.invited.join(', ') }));
-    this.body.append(el('h3', { text: `Members (${m.members.length})` }));
+    if (m.invited.length) roomSection.append(el('p', { text: 'Invited · ' + m.invited.join(', ') }));
+    roomSection.append(el('h4', { text: `Members (${m.members.length})` }));
     for (const { agent, role, actions } of m.members) {
-      const row = el('div', {}, el('span', { text: `${agent} · ${role}` }));
+      const row = el('div', { class: 'w3d-room-row' }, el('span', { text: `${agent} · ${role}` }));
       const buttons = actions.map(op => button(labels[op], () => {
         if (op !== 'kick' && op !== 'ban') return this.run(op, { agent });
         const cancel = button('Cancel', () => { row.replaceChildren(...original); buttons[actions.indexOf(op)].focus(); });
@@ -162,11 +212,13 @@ export class RoomPanel {
         cancel.focus();
       }, `${labels[op]} ${agent}`));
       row.append(...buttons);
-      this.body.append(row);
+      roomSection.append(row);
     }
-    this.body.append(el('h3', { text: `Banned (${m.banned.length})` }));
-    for (const agent of m.banned) this.body.append(el('div', {}, el('span', { text: agent }),
+    roomSection.append(el('h4', { text: `Banned (${m.banned.length})` }));
+    for (const agent of m.banned) roomSection.append(el('div', { class: 'w3d-room-row' }, el('span', { text: agent }),
       m.manage ? button('Unban', () => this.run('unban', { agent }), 'Unban ' + agent) : null));
+    this.body.append(roomSection);
+
     if (focus) [...this.body.elements].find(x => x.getAttribute('aria-label') === focus)?.focus({ preventScroll: true });
   }
 }

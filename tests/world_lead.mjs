@@ -1,13 +1,33 @@
-// Run with node --test tests/world_lead.mjs. An agent that is a lead (it said `role: lead` at
-// register, or the Operator made it one): who the World draws as a leader, the one definition of
-// the Operator's lead action, and every place the dashboard offers it.
+// Run with node --test tests/world_lead.mjs. Chain of command (Chief of Staff, Leader, Member):
+// who the World draws as a leader, the one definition of chain-of-command actions in roleaction.js,
+// and every place the dashboard offers sectioned Chain of command and Chatroom Management controls.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { adminKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
-import { LEAD_ACTIONS, leadActionId, leadRequest, leadResultText } from '../src/dashboard_static/world/roleaction.js';
-import { ACTIONS, actionRequest, agentActions, describeAgent, failureText, resultText } from '../src/dashboard_static/world/agentmenu.js';
+import {
+  CHAIN_SECTION_TITLE,
+  ROOM_SECTION_TITLE,
+  ROLE_ACTIONS,
+  ROLE_LABELS,
+  ROOM_ROLE_LABELS,
+  agentRole,
+  isRoleAction,
+  roleActionIds,
+  roleFailureText,
+  roleRequest,
+  roleResultText,
+} from '../src/dashboard_static/world/roleaction.js';
+import {
+  ACTIONS,
+  actionRequest,
+  agentActionSections,
+  agentActions,
+  describeAgent,
+  failureText,
+  resultText,
+} from '../src/dashboard_static/world/agentmenu.js';
 import { HELP, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
 import { overviewToSnapshot } from '../src/dashboard_static/world/feed.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -68,80 +88,136 @@ test('the polled overview carries the role too', () => {
   assert.deepEqual(s.agents.map(a => a.lead), [true, false]);
 });
 
-test('the lead action is defined once: Make lead for a plain agent, Make member for a lead', () => {
-  assert.equal(leadActionId(false), 'lead');
-  assert.equal(leadActionId(true), 'unlead');
-  assert.deepEqual(leadRequest('lead', 'Vega'), { path: '/agents/Vega/role', body: { role: 'lead' } });
-  assert.deepEqual(leadRequest('unlead', 'war room'), { path: '/agents/war%20room/role', body: { role: 'member' } });
-  assert.equal(leadRequest('kick', 'Vega'), null);
-  assert.equal(LEAD_ACTIONS.lead.label, 'Make lead');
-  assert.equal(LEAD_ACTIONS.unlead.label, 'Make member');
-  assert.match(leadResultText('lead', 'Vega'), /now a lead/);
+test('chain-of-command actions are defined once for all three roles, with exact labels, requests and toasts', () => {
+  assert.equal(CHAIN_SECTION_TITLE, 'Chain of command');
+  assert.equal(ROOM_SECTION_TITLE, 'Chatroom Management');
+  assert.equal(ROLE_ACTIONS.chief.label, 'Make Chief of Staff');
+  assert.equal(ROLE_ACTIONS.lead.label, 'Make Leader');
+  assert.equal(ROLE_ACTIONS.member.label, 'Make Member');
+  assert.equal(ROOM_ROLE_LABELS.promote, 'Make Admin');
+  assert.equal(ROOM_ROLE_LABELS.demote, 'Make Participant');
+  assert.deepEqual(ROLE_LABELS, { chief_of_staff: 'Chief of Staff', lead: 'Leader', member: 'Member' });
+
+  // Reads wire role with fallback to legacy lead boolean.
+  assert.equal(agentRole({ role: 'chief_of_staff', lead: false }), 'chief_of_staff');
+  assert.equal(agentRole({ role: 'lead' }), 'lead');
+  assert.equal(agentRole({ role: 'member', lead: true }), 'member');
+  assert.equal(agentRole({ lead: true }), 'lead');
+  assert.equal(agentRole({}), 'member');
+  assert.equal(agentRole(null), 'member');
+
+  // Offers only the two actions that change something for that agent.
+  assert.deepEqual(roleActionIds({ role: 'member' }), ['chief', 'lead']);
+  assert.deepEqual(roleActionIds({ role: 'lead' }), ['chief', 'member']);
+  assert.deepEqual(roleActionIds({ lead: true }), ['chief', 'member']);
+  assert.deepEqual(roleActionIds({ role: 'chief_of_staff' }), ['lead', 'member']);
+
+  assert.equal(isRoleAction('chief'), true);
+  assert.equal(isRoleAction('lead'), true);
+  assert.equal(isRoleAction('member'), true);
+  assert.equal(isRoleAction('unlead'), true);
+  assert.equal(isRoleAction('kick'), false);
+
+  assert.deepEqual(roleRequest('chief', 'Vega'), { path: '/agents/Vega/role', body: { role: 'chief_of_staff' } });
+  assert.deepEqual(roleRequest('lead', 'Vega'), { path: '/agents/Vega/role', body: { role: 'lead' } });
+  assert.deepEqual(roleRequest('member', 'war room'), { path: '/agents/war%20room/role', body: { role: 'member' } });
+  assert.deepEqual(roleRequest('unlead', 'war room'), { path: '/agents/war%20room/role', body: { role: 'member' } });
+  assert.equal(roleRequest('kick', 'Vega'), null);
+
+  assert.equal(roleResultText('chief', 'Vega'), 'Vega is now Chief of Staff.');
+  assert.equal(roleResultText('lead', 'Vega'), 'Vega is now a Leader.');
+  assert.equal(roleResultText('member', 'Vega'), 'Vega is now a Member.');
+  assert.equal(roleResultText('unlead', 'Vega'), 'Vega is now a Member.');
+
+  assert.equal(roleFailureText('chief', 'Vega', { message: 'nope' }), 'Could not make Vega Chief of Staff: nope');
+  assert.equal(roleFailureText('lead', 'Vega', { code: 'denied' }), 'Could not make Vega a Leader: denied');
+  assert.equal(roleFailureText('member', 'Vega', {}), 'Could not make Vega a Member: unknown error');
 });
 
-test('the World card offers it in a room and on the island, flipping for a lead, and never for the Operator', () => {
-  const room = { name: 'lobby', members: ['Vega', 'Heron'], admins: [], secure: false };
+test('the World card offers Chain of command in a room and on the island, adapting to each role and never for the Operator', () => {
+  const room = { name: 'lobby', members: ['Vega', 'Heron', 'Alpha'], admins: [], secure: false };
   for (const where of [room, null]) {
-    const plain = agentActions({ name: 'Vega' }, { operator: 'Operator', room: where }).map(a => a.id);
-    const lead = agentActions({ name: 'Heron', lead: true }, { operator: 'Operator', room: where }).map(a => a.id);
-    assert.ok(plain.includes('lead') && !plain.includes('unlead'));
-    assert.ok(lead.includes('unlead') && !lead.includes('lead'));
+    const chainIds = a => agentActionSections(a, { operator: 'Operator', room: where }).find(s => s.id === 'chain')?.actions.map(x => x.id);
+    assert.deepEqual(chainIds({ name: 'Vega', role: 'member' }), ['chief', 'lead']);
+    assert.deepEqual(chainIds({ name: 'Heron', role: 'lead' }), ['chief', 'member']);
+    assert.deepEqual(chainIds({ name: 'Heron', lead: true }), ['chief', 'member']);
+    assert.deepEqual(chainIds({ name: 'Alpha', role: 'chief_of_staff' }), ['lead', 'member']);
   }
   const op = agentActions({ name: 'Operator' }, { operator: 'Operator', room }).map(a => a.id);
   assert.deepEqual(op, ['follow']);
+  assert.equal(actionRequest('chief', { name: 'Operator' }, null, '', 'Operator'), null);
   assert.equal(actionRequest('lead', { name: 'Operator' }, null, '', 'Operator'), null);
-  // It is offered in a sealed room too: the role is the agent's, not the room's.
+  // Offered in a sealed room too: chain of command is the agent's, not the room's.
   const sealed = agentActions({ name: 'Vega' }, { operator: 'Operator', room: { ...room, secure: true } }).map(a => a.id);
-  assert.ok(sealed.includes('lead'));
+  assert.ok(sealed.includes('chief') && sealed.includes('lead'));
 });
 
-test('the card sends the shared request and speaks the shared words', () => {
+test('the card sends the shared requests and speaks the shared words', () => {
+  assert.deepEqual(actionRequest('chief', { name: 'Vega' }, null), { path: '/agents/Vega/role', body: { role: 'chief_of_staff' } });
   assert.deepEqual(actionRequest('lead', { name: 'Vega' }, null), { path: '/agents/Vega/role', body: { role: 'lead' } });
+  assert.deepEqual(actionRequest('member', { name: 'Vega', role: 'lead' }, { name: 'lobby' }), { path: '/agents/Vega/role', body: { role: 'member' } });
   assert.deepEqual(actionRequest('unlead', { name: 'Vega', lead: true }, { name: 'lobby' }), { path: '/agents/Vega/role', body: { role: 'member' } });
-  assert.equal(resultText('lead', 'Vega', null, {}), 'Vega is now a lead.');
-  assert.equal(resultText('unlead', 'Vega', null, {}), 'Vega is no longer a lead.');
-  assert.match(failureText('lead', 'Vega', { message: 'nope' }), /Could not make a lead of Vega: nope/);
+  assert.equal(resultText('chief', 'Vega', null, {}), 'Vega is now Chief of Staff.');
+  assert.equal(resultText('lead', 'Vega', null, {}), 'Vega is now a Leader.');
+  assert.equal(resultText('member', 'Vega', null, {}), 'Vega is now a Member.');
+  assert.match(failureText('chief', 'Vega', { message: 'nope' }), /Could not make Vega Chief of Staff: nope/);
+  assert.match(failureText('lead', 'Vega', { message: 'nope' }), /Could not make Vega a Leader: nope/);
 });
 
-test('the card says a lead is one beside its harness and model', () => {
-  assert.match(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'lead' }, {}).runs, /^lead · claude_code · opus/);
-  assert.match(describeAgent(null, { lead: true }).runs, /^lead · /);
-  assert.doesNotMatch(describeAgent({ modelName: 'opus' }, {}).runs, /lead/);
+test('the card says Chief of Staff or Leader beside harness and model, with fallback to lead boolean', () => {
+  assert.match(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'chief_of_staff' }, {}).runs, /^Chief of Staff · claude_code · opus/);
+  assert.match(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'lead' }, {}).runs, /^Leader · claude_code · opus/);
+  assert.match(describeAgent(null, { role: 'chief_of_staff' }).runs, /^Chief of Staff · /);
+  assert.match(describeAgent(null, { lead: true }).runs, /^Leader · /);
+  assert.doesNotMatch(describeAgent({ modelName: 'opus' }, {}).runs, /Leader|Chief of Staff/);
+  assert.doesNotMatch(describeAgent({ role: 'chief_of_staff', modelName: 'opus' }, { operator: true }).runs, /Chief of Staff/);
 });
 
-test('/lead NAME and /unlead NAME parse, are in /help, work on the island, and call the same endpoint', () => {
-  assert.match(HELP, /\/lead NAME, \/unlead NAME/);
+test('/chief, /lead, /member (and /unlead synonym) parse, are in /help, work on the island, and call the same endpoint', () => {
+  assert.match(HELP, /\/chief NAME, \/lead NAME, \/member NAME/);
   for (const room of ['lobby', null]) {
-    const up = parseInput('/lead Heron', room);
-    assert.deepEqual(up, { kind: 'lead', id: 'lead', agent: 'Heron' });
-    assert.deepEqual(requestFor(up, room, null), leadRequest('lead', 'Heron'));
-    assert.deepEqual(requestFor(parseInput('/UNLEAD Heron', room), room, null), leadRequest('unlead', 'Heron'));
+    const chief = parseInput('/chief Alpha', room);
+    assert.deepEqual(chief, { kind: 'role', id: 'chief', agent: 'Alpha' });
+    assert.deepEqual(requestFor(chief, room, null), roleRequest('chief', 'Alpha'));
+
+    const lead = parseInput('/lead Heron', room);
+    assert.deepEqual(lead, { kind: 'role', id: 'lead', agent: 'Heron' });
+    assert.deepEqual(requestFor(lead, room, null), roleRequest('lead', 'Heron'));
+
+    const member = parseInput('/member Heron', room);
+    assert.deepEqual(member, { kind: 'role', id: 'member', agent: 'Heron' });
+    assert.deepEqual(requestFor(member, room, null), roleRequest('member', 'Heron'));
+
+    const unlead = parseInput('/UNLEAD Heron', room);
+    assert.deepEqual(unlead, { kind: 'role', id: 'member', agent: 'Heron' });
+    assert.deepEqual(requestFor(unlead, room, null), roleRequest('member', 'Heron'));
   }
-  assert.equal(parseInput('/lead', 'lobby').kind, 'error');
+  assert.equal(parseInput('/chief', 'lobby').kind, 'error');
   assert.equal(parseInput('/lead a b', 'lobby').kind, 'error');
-  assert.equal(parseInput('/lead bad!name', 'lobby').kind, 'error');
+  assert.equal(parseInput('/member bad!name', 'lobby').kind, 'error');
 });
 
-test('the dashboard pages offer it: the Agents page, the Overview cards, and the Rooms page member lists', () => {
+test('the dashboard pages offer sectioned Chain of command and Chatroom Management controls', () => {
   const html = read('../src/dashboard_static/index.html');
   assert.match(html, /import\('\/dashboard\/assets\/world\/roleaction\.js'\)/, 'one shared definition');
-  // The agents' menu and the room member menu both build the item with leadItem.
-  assert.match(html, /function agentButtons\(a\)[\s\S]*?menu\('Manage', \[[\s\S]*?leadItem\(a\)/);
-  assert.match(html, /function renderRoom\(\)[\s\S]*?leadItem\(known\)/);
-  assert.match(html, /agentlead\(el, ev\)/, 'the click is handled');
-  assert.match(html, /const roleBadge = a =>/, 'a lead is marked');
+  assert.match(html, /function agentButtons\(a\)[\s\S]*?roleItems\(a\)/);
+  assert.match(html, /function renderRoom\(\)[\s\S]*?roleItems\(known\)/);
+  assert.match(html, /agentrole\(el, ev\)/, 'the click is handled');
+  assert.match(html, /chief_of_staff:/, 'Chief of Staff badge is defined');
+  assert.match(html, /const roleBadge = a =>/, 'role badge helper');
 });
 
-test('the dashboard serves the shared module and the notes of the roles are in the docs', () => {
+test('the dashboard serves the shared module', () => {
   const rust = read('../src/dashboard/world.rs');
   assert.match(rust, /world_asset!\("roleaction\.js"/);
 });
 
-test('the buttons say Make ChatRoom Admin, Make lead and Make member on every page', () => {
-  assert.equal(ACTIONS.promote.label, 'Make ChatRoom Admin');
-  assert.equal(ACTIONS.lead.label, 'Make lead');
-  assert.equal(ACTIONS.unlead.label, 'Make member');
+test('the buttons use the exact new labels everywhere and drop the old ones', () => {
+  assert.equal(ACTIONS.chief.label, 'Make Chief of Staff');
+  assert.equal(ACTIONS.lead.label, 'Make Leader');
+  assert.equal(ACTIONS.member.label, 'Make Member');
+  assert.equal(ACTIONS.promote.label, 'Make Admin');
+  assert.equal(ACTIONS.demote.label, 'Make Participant');
   const html = read('../src/dashboard_static/index.html');
-  assert.match(html, /act\('promote', 'Make ChatRoom Admin'/);
-  assert.doesNotMatch(html, /'Make admin'|'Make lead'|'Make member'/, 'the page takes the words from roleaction.js');
+  assert.doesNotMatch(html, /'Make ChatRoom Admin'|'Make lead'|'Make member'|'Make participant'/, 'no old labels remain');
 });

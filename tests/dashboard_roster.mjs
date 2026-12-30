@@ -6,11 +6,13 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+import * as roleaction from '../src/dashboard_static/world/roleaction.js';
+
 const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 
-function overview() {
+function overview({ withRole = false } = {}) {
   const storage = new Map();
   const app = { addEventListener() {}, querySelectorAll() { return []; } };
   const context = vm.createContext({
@@ -20,10 +22,16 @@ function overview() {
     localStorage: {getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v)},
   });
   vm.runInContext(script, context);
+  if (withRole) {
+    context.__role = roleaction;
+    vm.runInContext('ROLE = __role;', context);
+  }
   const state = vm.runInContext('state', context);
   state.overview = {
-    dashboard: {}, rooms: [], agentsTotal: 3,
+    dashboard: {}, rooms: [], agentsTotal: 4,
     agents: [
+      {name: 'Alpha', role: 'chief_of_staff', provider: 'anthropic', fingerprint: '00',
+       directory: {display: 'Chief-Alpha', id: 'C1A0', project: 'DiarioBitcoin', role: 'director'}},
       {name: 'Vega', role: 'lead', provider: 'openai', fingerprint: 'aa',
        directory: {display: 'GPT-Vega', id: 'F6M2', project: 'DiarioBitcoin', role: 'maintainer'}},
       {name: 'Rigel', role: 'member', provider: 'anthropic', fingerprint: 'bb',
@@ -41,41 +49,49 @@ function overview() {
 test('group, intersect filters and preserve action targets', () => {
   const {render, context} = overview();
   const first = render();
-  assert.match(first, /DiarioBitcoin · 2/);
+  assert.match(first, /DiarioBitcoin · 3/);
   assert.match(first, /Unassigned · 1/);
   assert.match(first, /GPT-Vega \[F6M2\]/);
   assert.match(first, /data-act="message" data-name="Vega"/);
   assert.match(context.agentOptions(), /value="Vega">GPT-Vega/);
   const filtered = render({group:'role', provider:'openai', project:'DiarioBitcoin'});
-  assert.match(filtered, /lead · 1/);
-  assert.doesNotMatch(filtered, /Claude-Rigel|Worker/);
+  assert.match(filtered, /Leader · 1/);
+  assert.doesNotMatch(filtered, /Chief-Alpha|Claude-Rigel|Worker/);
   assert.match(render({role:'member'}), /No agents match/, 'the openai agent is a lead');
-  assert.match(render({provider:'', group:'provider'}), /anthropic · 1/);
+  assert.match(render({role:'', provider:'', group:'provider'}), /anthropic · 2/);
 });
 
-test('the Overview filters and groups by the lead or member role, and keeps the directory role', () => {
+test('the Overview filters and groups by Chief of Staff, Leader and Member in chain-of-command order, keeping directory roles', () => {
   const {render} = overview();
   const byRole = render({group: 'role'});
-  assert.match(byRole, /lead · 1/);
-  assert.match(byRole, /member · 2/, 'an agent that sent no role is a member');
+  const cosIdx = byRole.indexOf('Chief of Staff · 1');
+  const leadIdx = byRole.indexOf('Leader · 1');
+  const memIdx = byRole.indexOf('Member · 2');
+  assert.ok(cosIdx > 0 && leadIdx > cosIdx && memIdx > leadIdx, 'grouped in chain-of-command order');
   assert.doesNotMatch(byRole, /Unassigned · /);
-  assert.match(byRole, /<option value="lead" >lead<\/option>\s*<option value="member" >member<\/option>/);
+  assert.match(byRole, /<option value="chief_of_staff" >Chief of Staff<\/option>\s*<option value="lead" >Leader<\/option>\s*<option value="member" >Member<\/option>/);
   assert.match(byRole, /DiarioBitcoin · maintainer · openai/, 'a card keeps the directory role');
+
+  const chiefs = render({group: '', role: 'chief_of_staff'});
+  assert.match(chiefs, /Chief-Alpha/);
+  assert.doesNotMatch(chiefs, /GPT-Vega|Claude-Rigel|aria-label="Worker"/);
+
   const leads = render({group: '', role: 'lead'});
   assert.match(leads, /GPT-Vega/);
-  assert.doesNotMatch(leads, /Claude-Rigel|aria-label="Worker"/);
+  assert.doesNotMatch(leads, /Chief-Alpha|Claude-Rigel|aria-label="Worker"/);
 });
 
-test('every row of both agent tables shows LEAD or MEMBER in a column of its own', () => {
+test('every row of both agent tables shows CHIEF OF STAFF, LEAD or MEMBER in a column of its own', () => {
   const {state, context} = overview();
-  const [lead, member, silent] = state.overview.agents;
+  const [chief, lead, member, silent] = state.overview.agents;
   for (const keys of ['OVERVIEW_COLUMNS', 'AGENT_COLUMNS'].map(name => vm.runInContext(name, context))) {
     assert.equal(keys[1], 'role');
     const cell = a => context.agentCells(a, keys).match(/<td data-label="Role">([\s\S]*?)<\/td>/)[1];
+    assert.match(cell(chief), /badge-purple"[^>]*>chief of staff<\/span><small[^>]*>director<\/small>/);
     assert.match(cell(lead), /badge-yellow"[^>]*>lead<\/span><small[^>]*>maintainer<\/small>/, 'the directory role is under the badge');
     assert.match(cell(member), /badge-gray"[^>]*>member<\/span><small[^>]*>editor<\/small>/);
     assert.match(cell(silent), /badge-gray"[^>]*>member<\/span><\/span>$/, 'no directory role, no second line');
-    assert.doesNotMatch(context.agentCells(lead, keys).split('</td>')[0], /badge/, 'no badge in the name cell');
+    assert.doesNotMatch(context.agentCells(chief, keys).split('</td>')[0], /badge/, 'no badge in the name cell');
   }
   assert.match(context.agentHeads(vm.runInContext('AGENT_COLUMNS', context), {key: 'role', dir: 'asc'}), /aria-sort="ascending"><button[^>]*data-key="role"/);
 });
@@ -99,7 +115,7 @@ test('the Overview table folds wake, last read and key, and an open one survives
 test('the Overview table shows two lines of a description, and all of it with the Details open', () => {
   const {context, state} = overview();
   const text = 'Plans, reviews and hands out work. '.repeat(6).trim();
-  const cell = context.agentCells({...state.overview.agents[0], description: text}, ['about']);
+  const cell = context.agentCells({...state.overview.agents[1], description: text}, ['about']);
   assert.ok(cell.includes(`<small class="about muted">${text}</small>`), 'the whole text is in the page');
   const css = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
   assert.match(css, /\.overview-table \.about \{[^}]*-webkit-line-clamp: 2/);
@@ -108,25 +124,40 @@ test('the Overview table shows two lines of a description, and all of it with th
 
 test('a column hidden on a narrow screen is told under the name', () => {
   const {context, state} = overview();
-  const cell = context.agentCells({...state.overview.agents[0], rooms: 1}, vm.runInContext('OVERVIEW_COLUMNS', context)).split('</td>')[0];
+  const cell = context.agentCells({...state.overview.agents[1], rooms: 1}, vm.runInContext('OVERVIEW_COLUMNS', context)).split('</td>')[0];
   assert.match(cell, /<span class="under-name">DiarioBitcoin · openai · 1 room<\/span>/);
 });
 
-test('the cards, the Overview table and the Agents page share one Message button and Manage menu', () => {
-  const {app, state, context} = overview();
-  const agent = state.overview.agents[0], buttons = context.agentButtons(agent);
-  assert.match(buttons, /<summary[^>]*aria-label="[^"]*Vega/);
-  assert.deepEqual([...buttons.matchAll(/data-act="([a-z]+)" data-name="Vega"/g)].map(m => m[1]),
-    ['message', 'watch', 'agentdisconnect', 'agentkick', 'agentderegister', 'agentdelete']);
-  assert.ok(context.partyMember(agent).includes(buttons), 'a card');
-  assert.ok(vm.runInContext('agentRow', context)(agent).includes(buttons), 'a row of the Agents page');
+test('the cards, Overview table and Agents page share one Manage menu with Chain of command, Chatroom Management and plain actions', () => {
+  const {app, state, context} = overview({ withRole: true });
+  const [chief, lead, member] = state.overview.agents;
+
+  const titles = html => [...html.matchAll(/<div class="menu-title">([^<]+)<\/div>/g)].map(m => m[1]);
+  const roleBtns = html => [...html.matchAll(/data-act="agentrole" data-role="([^"]+)" data-name="[^"]+"><strong>([^<]+)<\/strong>/g)].map(m => [m[1], m[2]]);
+
+  const chiefBtns = context.agentButtons(chief);
+  assert.deepEqual(titles(chiefBtns), ['Chain of command', 'Chatroom Management']);
+  assert.deepEqual(roleBtns(chiefBtns), [['lead', 'Make Leader'], ['member', 'Make Member']]);
+
+  const leadBtns = context.agentButtons(lead);
+  assert.deepEqual(titles(leadBtns), ['Chain of command', 'Chatroom Management']);
+  assert.deepEqual(roleBtns(leadBtns), [['chief', 'Make Chief of Staff'], ['member', 'Make Member']]);
+  assert.match(leadBtns, /<summary[^>]*aria-label="[^"]*Vega/);
+  assert.deepEqual([...leadBtns.matchAll(/data-act="([a-z]+)"[^>]*data-name="Vega"/g)].map(m => m[1]),
+    ['message', 'agentrole', 'agentrole', 'agentkick', 'watch', 'agentdisconnect', 'agentderegister', 'agentdelete']);
+
+  const memberBtns = context.agentButtons(member);
+  assert.deepEqual(roleBtns(memberBtns), [['chief', 'Make Chief of Staff'], ['lead', 'Make Leader']]);
+
+  assert.ok(context.partyMember(lead).includes(leadBtns), 'a card');
+  assert.ok(vm.runInContext('agentRow', context)(lead).includes(leadBtns), 'a row of the Agents page');
   vm.runInContext('ACTIONS', context).layout({dataset: {layout: 'table'}});
-  assert.ok(app.innerHTML.includes(buttons), 'a row of the Overview table');
+  assert.ok(app.innerHTML.includes(leadBtns), 'a row of the Overview table');
 });
 
 test('escape all local directory labels in headers, options and rows', () => {
   const {state, render, context} = overview();
-  const entry = state.overview.agents[0].directory;
+  const entry = state.overview.agents[1].directory;
   for (const key of Object.keys(entry)) entry[key] = '"><img>';
   for (const markup of [render(), context.agentOptions()]) {
     assert.doesNotMatch(markup, /<img>/);

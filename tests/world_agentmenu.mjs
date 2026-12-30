@@ -1,15 +1,24 @@
-// Run with node --test tests/world_agentmenu.mjs. The World view's agent action card: which
-// actions it offers for which agent and where, the Operator's own sprite, what a destructive
-// action says before it runs, the request each action sends and what the toast says after.
+// Run with node --test tests/world_agentmenu.mjs. The World view's agent action card: its two
+// titled sections ("Chain of command" and "Chatroom Management") plus plain agent-wide actions,
+// which actions it offers for a member, leader, Chief of Staff and the Operator, what a
+// destructive action says before it runs, the request each action sends and what the toast says.
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  agentActions, confirmCopy, actionRequest, resultText, failureText, describeAgent, holdsResult,
+  ACTIONS,
+  agentActionSections,
+  agentActions,
+  confirmCopy,
+  actionRequest,
+  resultText,
+  failureText,
+  describeAgent,
+  holdsResult,
 } from '../src/dashboard_static/world/agentmenu.js';
 
-const lobby = { name: 'Lobby', key: 'lobby', members: ['Vega', 'Rigel', 'Operator'], admins: ['Vega', 'Operator'], secure: false };
+const lobby = { name: 'Lobby', key: 'lobby', members: ['Vega', 'Rigel', 'Alpha', 'Operator'], admins: ['Vega', 'Operator'], secure: false };
 const vault = { name: 'vault', key: 'vault', members: ['Vega', 'Rigel'], admins: ['Vega'], secure: true };
 const ids = list => list.map(a => a.id);
 
@@ -18,32 +27,76 @@ test('Kick from all rooms is labelled for what it does: the eligible rooms', () 
   assert.equal(k.label, 'Kick from all eligible rooms');
 });
 
-test('in a room: whisper, kick, ban, promote or demote, follow, then the agent-wide actions', () => {
-  assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: lobby })),
-    ['whisper', 'kick', 'ban', 'promote', 'last', 'lead', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
-  // An admin is demoted, never promoted; case does not matter.
-  const vega = ids(agentActions({ name: 'VEGA' }, { operator: 'operator', room: lobby }));
-  assert.ok(vega.includes('demote') && !vega.includes('promote'));
+test('in a room: two titled sections (Chain of command, Chatroom Management) and a third plain group', () => {
+  const sections = agentActionSections({ name: 'Rigel', role: 'member' }, { operator: 'Operator', room: lobby });
+  assert.deepEqual(sections.map(s => [s.id, s.title]), [
+    ['chain', 'Chain of command'],
+    ['room', 'Chatroom Management'],
+    ['other', null],
+  ]);
+  assert.deepEqual(sections[0].actions.map(a => [a.id, a.label]), [
+    ['chief', 'Make Chief of Staff'],
+    ['lead', 'Make Leader'],
+  ]);
+  assert.deepEqual(sections[1].actions.map(a => [a.id, a.label]), [
+    ['promote', 'Make Admin'],
+    ['kick', 'Kick from this room'],
+    ['ban', 'Ban from this room'],
+    ['kick-all', 'Kick from all eligible rooms'],
+  ]);
+  assert.deepEqual(ids(sections[2].actions), ['whisper', 'last', 'follow', 'disconnect', 'deregister', 'delete']);
+
+  // A room admin who is a Leader gets Make Chief of Staff + Make Member, and Make Participant.
+  const vega = agentActionSections({ name: 'VEGA', role: 'lead' }, { operator: 'operator', room: lobby });
+  assert.deepEqual(vega[0].actions.map(a => [a.id, a.label]), [
+    ['chief', 'Make Chief of Staff'],
+    ['member', 'Make Member'],
+  ]);
+  assert.deepEqual(vega[1].actions.map(a => [a.id, a.label]), [
+    ['demote', 'Make Participant'],
+    ['kick', 'Kick from this room'],
+    ['ban', 'Ban from this room'],
+    ['kick-all', 'Kick from all eligible rooms'],
+  ]);
+
+  // A Chief of Staff gets Make Leader and Make Member.
+  const alpha = agentActionSections({ name: 'Alpha', role: 'chief_of_staff' }, { operator: 'Operator', room: lobby });
+  assert.deepEqual(alpha[0].actions.map(a => [a.id, a.label]), [
+    ['lead', 'Make Leader'],
+    ['member', 'Make Member'],
+  ]);
+
+  // Legacy lead boolean fallback when role is absent.
+  const legacy = agentActionSections({ name: 'Rigel', lead: true }, { operator: 'Operator', room: lobby });
+  assert.deepEqual(ids(legacy[0].actions), ['chief', 'member']);
 });
 
-test('on the island: no room actions, only whisper, follow and the agent-wide ones', () => {
-  assert.deepEqual(ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: null })),
-    ['whisper', 'lead', 'follow', 'disconnect', 'kick-all', 'deregister', 'delete']);
+test('on the island: Chain of command, Chatroom Management (Kick all), and plain agent-wide actions', () => {
+  const sections = agentActionSections({ name: 'Rigel' }, { operator: 'Operator', room: null });
+  assert.deepEqual(sections.map(s => [s.id, s.title]), [
+    ['chain', 'Chain of command'],
+    ['room', 'Chatroom Management'],
+    ['other', null],
+  ]);
+  assert.deepEqual(ids(sections[0].actions), ['chief', 'lead']);
+  assert.deepEqual(ids(sections[1].actions), ['kick-all']);
+  assert.deepEqual(ids(sections[2].actions), ['whisper', 'follow', 'disconnect', 'deregister', 'delete']);
 });
 
-test('a sealed vault (end-to-end encrypted) has no moderation by the operator', () => {
+test('a sealed vault (end-to-end encrypted) has no room-local moderation by the operator', () => {
   const list = ids(agentActions({ name: 'Rigel' }, { operator: 'Operator', room: vault }));
   for (const id of ['kick', 'ban', 'promote', 'demote', 'last']) assert.ok(!list.includes(id), id);
-  assert.ok(list.includes('whisper') && list.includes('deregister'));
+  assert.ok(list.includes('chief') && list.includes('lead') && list.includes('kick-all') && list.includes('whisper') && list.includes('deregister'));
 });
 
-test('a room member that is not in this room gets no room actions', () => {
+test('a room member that is not in this room gets no room-local actions', () => {
   const list = ids(agentActions({ name: 'Mira' }, { operator: 'Operator', room: lobby }));
-  assert.ok(!list.includes('kick') && !list.includes('ban'));
+  assert.ok(!list.includes('kick') && !list.includes('ban') && !list.includes('promote') && !list.includes('demote'));
 });
 
-test('the Operator\'s own sprite only offers Follow (the card itself is the info)', () => {
-  assert.deepEqual(ids(agentActions({ name: 'Operator', operator: true }, { operator: 'Operator', room: lobby })), ['follow']);
+test('the Operator\'s own sprite only offers Follow in a plain group (no role or room sections)', () => {
+  const secs = agentActionSections({ name: 'Operator', operator: true }, { operator: 'Operator', room: lobby });
+  assert.deepEqual(secs.map(s => [s.id, s.title, ids(s.actions)]), [['other', null, ['follow']]]);
   assert.deepEqual(ids(agentActions({ name: 'operator' }, { operator: 'Operator', room: null })), ['follow'], 'by name, any case');
 });
 
@@ -77,6 +130,9 @@ test('destructive actions ask first, in the card, naming the agent and what cann
 });
 
 test('each action builds the request of the existing dashboard routes', () => {
+  assert.deepEqual(actionRequest('chief', { name: 'Rigel' }, null), { path: '/agents/Rigel/role', body: { role: 'chief_of_staff' } });
+  assert.deepEqual(actionRequest('lead', { name: 'Rigel' }, null), { path: '/agents/Rigel/role', body: { role: 'lead' } });
+  assert.deepEqual(actionRequest('member', { name: 'Rigel' }, null), { path: '/agents/Rigel/role', body: { role: 'member' } });
   assert.deepEqual(actionRequest('whisper', { name: 'Rigel' }, null, '  hello  '), { path: '/direct', body: { to: 'Rigel', text: 'hello' } });
   assert.equal(actionRequest('whisper', { name: 'Rigel' }, null, '   '), null, 'nothing to say');
   assert.deepEqual(actionRequest('kick', { name: 'Rigel' }, lobby), { path: '/rooms/Lobby/kick', body: { agent: 'Rigel' } });
@@ -89,10 +145,14 @@ test('each action builds the request of the existing dashboard routes', () => {
   }
   assert.deepEqual(actionRequest('kick', { name: 'a b' }, { name: 'x/y' }), { path: '/rooms/x%2Fy/kick', body: { agent: 'a b' } }, 'escaped');
   assert.equal(actionRequest('deregister', { name: 'Operator', operator: true }, null, '', 'Operator'), null, 'never the Operator');
+  assert.equal(actionRequest('chief', { name: 'Operator', operator: true }, null, '', 'Operator'), null, 'never the Operator');
   assert.equal(actionRequest('follow', { name: 'Rigel' }, lobby), null, 'local');
 });
 
 test('the toast says what happened, and why not when it failed', () => {
+  assert.equal(resultText('chief', 'Rigel', null, {}), 'Rigel is now Chief of Staff.');
+  assert.equal(resultText('lead', 'Rigel', null, {}), 'Rigel is now a Leader.');
+  assert.equal(resultText('member', 'Rigel', null, {}), 'Rigel is now a Member.');
   assert.equal(resultText('kick', 'Rigel', lobby, {}), 'Rigel was kicked from the room Lobby.');
   assert.equal(resultText('kick-all', 'Rigel', null, { kicked: ['a', 'b'], skipped: [{ room: 'c', reason: 'secure_room' }] }),
     'Rigel was kicked from 2 rooms; skipped c (end-to-end encrypted).');
@@ -102,19 +162,28 @@ test('the toast says what happened, and why not when it failed', () => {
   assert.equal(resultText('delete', 'Rigel', null, {}), 'Rigel was deleted; the name is free.');
   assert.equal(resultText('whisper', 'Rigel', null, {}), 'Whispered to Rigel.');
   assert.equal(resultText('promote', 'Rigel', lobby, {}), 'Rigel is now an admin of the room Lobby.');
+  assert.equal(failureText('chief', 'Rigel', { message: 'forbidden' }), 'Could not make Rigel Chief of Staff: forbidden');
   assert.equal(failureText('ban', 'Rigel', { message: 'not an admin' }), 'Could not ban Rigel: not an admin');
   assert.equal(failureText('kick-all', 'Rigel', { code: 'unknown_agent' }), 'Could not kick Rigel from its rooms: unknown_agent');
 });
 
-test('the card describes the agent from what the overview knows', () => {
+test('the card describes the agent from what the overview knows, including Chief of Staff and Leader', () => {
   const d = describeAgent({ name: 'Rigel', harnessName: 'codex', harnessVersion: '0.9', modelName: 'gpt-6', modelVersion: '1', provider: 'openai',
     presence: { listening: true }, fingerprint: 'ab:cd', queued: 3 }, { listening: false });
+  assert.equal(d.role, 'member');
   assert.equal(d.runs, 'codex 0.9 · gpt-6 1 · openai');
   assert.equal(d.status, 'listening');
   assert.equal(d.key, 'ab:cd');
   assert.equal(d.waiting, '3 waiting messages');
-  const bare = describeAgent(null, { name: 'Vega', listening: false, shared: true });
-  assert.equal(bare.runs, 'harness and model not given');
+
+  const chief = describeAgent({ name: 'Alpha', role: 'chief_of_staff', modelName: 'opus' }, {});
+  assert.equal(chief.role, 'chief_of_staff');
+  assert.equal(chief.lead, false);
+  assert.equal(chief.runs, 'Chief of Staff · opus');
+
+  const bare = describeAgent(null, { name: 'Vega', listening: false, shared: true, lead: true });
+  assert.equal(bare.role, 'lead');
+  assert.equal(bare.runs, 'Leader · harness and model not given');
   assert.equal(bare.status, 'away (asleep) · name shared by two sessions');
   assert.equal(bare.key, 'no key on file');
 });
@@ -159,10 +228,16 @@ test('the World toast fades after 4.2 s unless held; a held one waits for a clic
   assert.equal(timers.size, 1);
 });
 
-test('the World holds Kick all results with skipped rooms and dismisses on click or Escape', () => {
+test('the World holds Kick all results with skipped rooms, renders sectioned card groups, and dismisses on click or Escape', () => {
+  assert.match(viewSrc, /agentActionSections\(/);
+  assert.match(viewSrc, /w3d-card-section-title/);
+  assert.match(viewSrc, /role:\s*'group'/);
   assert.match(viewSrc, /this\.toast\(resultText\(id, c\.name, room, reply\), true, holdsResult\(id, reply\)\)/);
   assert.match(viewSrc, /on\(this\.dom\.toast, 'click', \(\) => this\.dismissToast\(\)\)/);
   assert.match(viewSrc, /case 'Escape':[\s\S]{0,80}if \(this\.toastHeld\) this\.dismissToast\(\);/);
   const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
   assert.match(css, /\.w3d-held \{[^}]*pointer-events: auto/);
+  assert.match(css, /\.w3d-card-section-title \{/);
+  assert.equal(ACTIONS.promote.label, 'Make Admin');
+  assert.equal(ACTIONS.demote.label, 'Make Participant');
 });

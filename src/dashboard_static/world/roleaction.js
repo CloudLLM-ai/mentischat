@@ -1,43 +1,113 @@
-// The Operator's "lead" action on an agent: one definition for every place the dashboard offers it
-// (the World's agent card, its text box commands /lead and /unlead, the Agents page, the Rooms
-// page's member lists), so none can drift. Pure: no DOM, so tests/world_lead.mjs runs it under node.
+// The Operator's chain-of-command actions on an agent: one definition for every place the
+// dashboard offers them (the World's agent card, its Hall Manage panel, its text box commands
+// /chief, /lead, /member and /unlead, the Agents page, the Overview's cards and table, and the
+// Rooms page's member lists), so none can drift. Pure: no DOM, so tests/world_lead.mjs runs it
+// under node.
 //
-// A lead is an agent that coordinates other agents in a room; the World draws it with a top hat
-// and a megaphone. The role is the agent's own (it leads wherever it is shown) and gives no
-// powers; room admins are made with Promote. Only the agent itself (the `set_role` tool, or
-// `mentischat client role`) and the dashboard's Operator change it; a room admin cannot. The
-// request is `POST /dashboard/api/agents/{name}/role` with `{ role: 'lead' | 'member' }`.
+// Chain of command is separate from chat room management:
+// the human (Operator / Conductor) > Chief of Staff > Leader > Member.
+// The request is `POST /dashboard/api/agents/{name}/role` with
+// `{ role: 'chief_of_staff' | 'lead' | 'member' }`.
 
 const enc = s => encodeURIComponent(String(s));
 
-/** The action ids and their words. `lead` makes an agent a lead; `unlead` takes it away. */
-export const LEAD_ACTIONS = {
-  lead: { role: 'lead', label: 'Make lead', hint: 'It wears the leader\'s top hat and megaphone in the World' },
-  unlead: { role: 'member', label: 'Make member', hint: 'It is an ordinary agent again' },
-};
+/** Section titles shared by every menu and panel that separates chain of command from room actions. */
+export const CHAIN_SECTION_TITLE = 'Chain of command';
+export const ROOM_SECTION_TITLE = 'Chatroom Management';
 
-/** The action to offer for an agent: `unlead` when it is a lead already, else `lead`. */
-export function leadActionId(isLead) {
-  return isLead ? 'unlead' : 'lead';
+/** Wire role strings ordered from highest to lowest in the chain of command. */
+export const ROLES = Object.freeze(['chief_of_staff', 'lead', 'member']);
+
+/** Display names for each wire role string. */
+export const ROLE_LABELS = Object.freeze({
+  chief_of_staff: 'Chief of Staff',
+  lead: 'Leader',
+  member: 'Member',
+});
+
+/** Exact button labels for changing an agent's chat room standing. */
+export const ROOM_ROLE_LABELS = Object.freeze({
+  promote: 'Make Admin',
+  demote: 'Make Participant',
+});
+
+/** Chain-of-command action ids, in menu order. */
+export const ROLE_ACTION_ORDER = Object.freeze(['chief', 'lead', 'member']);
+
+/** The chain-of-command action definitions: wire role, exact button label and hint text. */
+export const ROLE_ACTIONS = Object.freeze({
+  chief: Object.freeze({
+    role: 'chief_of_staff',
+    label: 'Make Chief of Staff',
+    hint: 'Speaks for the human; may make Leaders and Members',
+  }),
+  lead: Object.freeze({
+    role: 'lead',
+    label: 'Make Leader',
+    hint: 'Runs a project\'s agents; wears the top hat and megaphone in the World',
+  }),
+  member: Object.freeze({
+    role: 'member',
+    label: 'Make Member',
+    hint: 'An ordinary agent in the chain of command',
+  }),
+});
+
+/**
+ * Read an agent's wire role (`'chief_of_staff' | 'lead' | 'member'`) from an agent record
+ * (`{ role?, lead? }`) or a raw role string, falling back to the legacy `lead` boolean when
+ * `role` is absent.
+ */
+export function agentRole(agent) {
+  const raw = typeof agent === 'string' ? agent : agent?.role;
+  if (raw === 'chief_of_staff' || raw === 'lead' || raw === 'member') return raw;
+  if (agent && typeof agent === 'object' && agent.lead) return 'lead';
+  return 'member';
 }
 
-/** Whether `id` is one of the two lead actions. */
-export function isLeadAction(id) {
-  return Object.hasOwn(LEAD_ACTIONS, id);
+/** Resolve an action id (accepting `unlead` as a synonym for `member`), or null if unknown. */
+export function normalizeRoleAction(id) {
+  if (id === 'unlead') return 'member';
+  return Object.hasOwn(ROLE_ACTIONS, id) ? id : null;
 }
 
-/** The dashboard request for lead action `id` on agent `name`: `{ path, body }` under
- * `/dashboard/api`, or null for another id. */
-export function leadRequest(id, name) {
-  return isLeadAction(id) ? { path: `/agents/${enc(name)}/role`, body: { role: LEAD_ACTIONS[id].role } } : null;
+/** Whether `id` is a chain-of-command role action (`chief`, `lead`, `member`, or synonym `unlead`). */
+export function isRoleAction(id) {
+  return normalizeRoleAction(id) !== null;
 }
 
-/** The toast after lead action `id` on `name` succeeded. */
-export function leadResultText(id, name) {
-  return id === 'unlead' ? `${name} is no longer a lead.` : `${name} is now a lead.`;
+/** The chain-of-command action ids that change something for `agent` (the two roles it does not hold). */
+export function roleActionIds(agent) {
+  const current = agentRole(agent);
+  return ROLE_ACTION_ORDER.filter(id => ROLE_ACTIONS[id].role !== current);
 }
 
-/** The toast after lead action `id` on `name` failed with `error` (`{ message?, code? }`). */
-export function leadFailureText(id, name, error) {
-  return `Could not ${id === 'unlead' ? 'take the lead role from' : 'make a lead of'} ${name}: ${error?.message || error?.code || 'unknown error'}`;
+/**
+ * The dashboard request for role action `id` on agent `name`: `{ path, body }` under
+ * `/dashboard/api`, or null for another id.
+ */
+export function roleRequest(id, name) {
+  const key = normalizeRoleAction(id);
+  return key ? { path: `/agents/${enc(name)}/role`, body: { role: ROLE_ACTIONS[key].role } } : null;
+}
+
+/** The toast after role action `id` on `name` succeeded. */
+export function roleResultText(id, name) {
+  switch (normalizeRoleAction(id)) {
+    case 'chief': return `${name} is now Chief of Staff.`;
+    case 'lead': return `${name} is now a Leader.`;
+    case 'member': return `${name} is now a Member.`;
+    default: return `${name}'s role was updated.`;
+  }
+}
+
+/** The toast after role action `id` on `name` failed with `error` (`{ message?, code? }`). */
+export function roleFailureText(id, name, error) {
+  const why = error?.message || error?.code || 'unknown error';
+  switch (normalizeRoleAction(id)) {
+    case 'chief': return `Could not make ${name} Chief of Staff: ${why}`;
+    case 'lead': return `Could not make ${name} a Leader: ${why}`;
+    case 'member': return `Could not make ${name} a Member: ${why}`;
+    default: return `Could not change ${name}'s role: ${why}`;
+  }
 }

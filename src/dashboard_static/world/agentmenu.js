@@ -1,16 +1,29 @@
 // The agent action card of the World view, as a model: which actions the Operator may take on an
-// agent where it stands (a room's hall or the island), what a destructive one says before it
-// runs, the request each one sends through the dashboard's existing routes, and what the toast
-// says afterwards. Pure, so tests/world_agentmenu.mjs can check every case; view.js draws it.
+// agent where it stands (a room's hall or the island), grouped into "Chain of command",
+// "Chatroom Management" and a plain group for agent-wide/local actions, what a destructive one
+// says before it runs, the request each one sends through the dashboard's existing routes, and
+// what the toast says afterwards. Pure, so tests/world_agentmenu.mjs can check every case;
+// view.js draws it.
 //
 // Room actions are the room page's: `POST /dashboard/api/rooms/{room}/{kick|ban|promote|demote}`
 // with `{ agent }`. Agent-wide actions are the Agents page's:
-// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make lead and Make
-// member are `POST /dashboard/api/agents/{name}/role` (roleaction.js). A whisper is a
-// signed direct message, `POST /dashboard/api/direct` with `{ to, text }`. None of them is ever
-// offered for, or sent about, the Operator itself.
+// `POST /dashboard/api/agents/{name}/{disconnect|kick-all|deregister|delete}`; Make Chief of
+// Staff, Make Leader and Make Member are `POST /dashboard/api/agents/{name}/role`
+// (roleaction.js). A whisper is a signed direct message, `POST /dashboard/api/direct` with
+// `{ to, text }`. None of them is ever offered for, or sent about, the Operator itself.
 
-import { LEAD_ACTIONS, isLeadAction, leadActionId, leadRequest, leadResultText, leadFailureText } from './roleaction.js';
+import {
+  CHAIN_SECTION_TITLE,
+  ROOM_SECTION_TITLE,
+  ROOM_ROLE_LABELS,
+  ROLE_ACTIONS,
+  agentRole,
+  isRoleAction,
+  roleActionIds,
+  roleRequest,
+  roleResultText,
+  roleFailureText,
+} from './roleaction.js';
 
 const lower = s => String(s ?? '').toLowerCase();
 const enc = s => encodeURIComponent(String(s));
@@ -31,43 +44,64 @@ const SKIP_REASONS = {
 const LEAVES_ROOMS = 'It also leaves every room it is in, end-to-end encrypted rooms included (Kick all skips those): a removed agent cannot keep a membership.';
 const skipReason = code => SKIP_REASONS[code] ?? String(code ?? 'unknown');
 
-/** Every action: its label and whether it asks before it runs. `scope` says where it goes:
- * `local` (the World only), `direct`, `room` or `agent`. */
+/** Every action: its label, whether it asks before it runs, its route scope (`local`, `direct`,
+ * `room` or `agent`) and its card section (`'chain'`, `'room'` or `null`). */
 export const ACTIONS = {
-  whisper: { label: 'Whisper', scope: 'direct', confirm: false },
-  kick: { label: 'Kick from this room', scope: 'room', confirm: true },
-  ban: { label: 'Ban from this room', scope: 'room', confirm: true },
-  promote: { label: 'Make ChatRoom Admin', scope: 'room', confirm: false },
-  demote: { label: 'Demote from admin', scope: 'room', confirm: false },
-  lead: { label: LEAD_ACTIONS.lead.label, scope: 'agent', confirm: false },
-  unlead: { label: LEAD_ACTIONS.unlead.label, scope: 'agent', confirm: false },
-  last: { label: 'Read its last message', scope: 'local', confirm: false },
-  follow: { label: 'Follow', scope: 'local', confirm: false },
-  disconnect: { label: 'Disconnect', scope: 'agent', confirm: false },
-  'kick-all': { label: 'Kick from all eligible rooms', scope: 'agent', confirm: true },
-  deregister: { label: 'Deregister', scope: 'agent', confirm: true },
-  delete: { label: 'Delete and free the name', scope: 'agent', confirm: true },
+  chief: { label: ROLE_ACTIONS.chief.label, scope: 'agent', confirm: false, section: 'chain' },
+  lead: { label: ROLE_ACTIONS.lead.label, scope: 'agent', confirm: false, section: 'chain' },
+  member: { label: ROLE_ACTIONS.member.label, scope: 'agent', confirm: false, section: 'chain' },
+  promote: { label: ROOM_ROLE_LABELS.promote, scope: 'room', confirm: false, section: 'room' },
+  demote: { label: ROOM_ROLE_LABELS.demote, scope: 'room', confirm: false, section: 'room' },
+  kick: { label: 'Kick from this room', scope: 'room', confirm: true, section: 'room' },
+  ban: { label: 'Ban from this room', scope: 'room', confirm: true, section: 'room' },
+  'kick-all': { label: 'Kick from all eligible rooms', scope: 'agent', confirm: true, section: 'room' },
+  whisper: { label: 'Whisper', scope: 'direct', confirm: false, section: null },
+  last: { label: 'Read its last message', scope: 'local', confirm: false, section: null },
+  follow: { label: 'Follow', scope: 'local', confirm: false, section: null },
+  disconnect: { label: 'Disconnect', scope: 'agent', confirm: false, section: null },
+  deregister: { label: 'Deregister', scope: 'agent', confirm: true, section: null },
+  delete: { label: 'Delete and free the name', scope: 'agent', confirm: true, section: null },
 };
 
 const action = id => ({ id, ...ACTIONS[id] });
 const isOperator = (agent, operator) => !!agent?.operator || (operator != null && lower(agent?.name) === lower(operator));
 
 /**
- * The actions for `agent` (`{ name, operator? }`) seen from `ctx`: `{ operator, room }`, where
- * `room` is the open hall (`{ name, members, admins, secure }`) or null on the island. The
- * Operator's own sprite only offers Follow. In a sealed vault (end-to-end encrypted) the
- * operator moderates nothing. Returns `[{ id, label, scope, confirm }]` in menu order.
+ * The sectioned actions for `agent` (`{ name, operator?, role?, lead? }`) seen from `ctx`:
+ * `{ operator, room }`, where `room` is the open hall (`{ name, members, admins, secure }`) or
+ * null on the island. Returns `[{ id: 'chain' | 'room' | 'other', title: string | null, actions }]`.
+ * The Operator's own sprite only offers Follow in a single plain group. In a sealed vault
+ * (end-to-end encrypted) the operator moderates nothing in that room, while chain-of-command
+ * actions and Kick from all eligible rooms stay available.
  */
-export function agentActions(agent, { operator = null, room = null } = {}) {
-  if (isOperator(agent, operator)) return [action('follow')];
-  const ids = ['whisper'];
+export function agentActionSections(agent, { operator = null, room = null } = {}) {
+  if (isOperator(agent, operator)) {
+    return [{ id: 'other', title: null, actions: [action('follow')] }];
+  }
   const member = room && (room.members || []).some(m => lower(m) === lower(agent.name));
+  const chainIds = roleActionIds(agent);
+  const roomIds = [];
   if (member && !room.secure) {
     const admin = (room.admins || []).some(m => lower(m) === lower(agent.name));
-    ids.push('kick', 'ban', admin ? 'demote' : 'promote', 'last');
+    roomIds.push(admin ? 'demote' : 'promote', 'kick', 'ban');
   }
-  ids.push(leadActionId(!!agent.lead), 'follow', 'disconnect', 'kick-all', 'deregister', 'delete');
-  return ids.map(action);
+  roomIds.push('kick-all');
+  const otherIds = ['whisper'];
+  if (member && !room.secure) otherIds.push('last');
+  otherIds.push('follow', 'disconnect', 'deregister', 'delete');
+  return [
+    { id: 'chain', title: CHAIN_SECTION_TITLE, actions: chainIds.map(action) },
+    { id: 'room', title: ROOM_SECTION_TITLE, actions: roomIds.map(action) },
+    { id: 'other', title: null, actions: otherIds.map(action) },
+  ];
+}
+
+/**
+ * Flat list of actions for `agent` seen from `ctx`, in section and menu order.
+ * Returns `[{ id, label, scope, confirm, section }]`.
+ */
+export function agentActions(agent, ctx = {}) {
+  return agentActionSections(agent, ctx).flatMap(s => s.actions);
 }
 
 /**
@@ -124,10 +158,11 @@ export function confirmCopy(id, info, room = null) {
  * or any action on the Operator (`operator` is its name).
  */
 export function actionRequest(id, agent, room = null, text = '', operator = null) {
-  const a = ACTIONS[id];
-  if (!a || isOperator(agent, operator)) return null;
+  if (isOperator(agent, operator)) return null;
   const name = String(agent.name);
-  if (isLeadAction(id)) return leadRequest(id, name);
+  if (isRoleAction(id)) return roleRequest(id, name);
+  const a = ACTIONS[id];
+  if (!a) return null;
   switch (a.scope) {
     case 'direct': {
       const said = String(text ?? '').trim();
@@ -144,7 +179,7 @@ export function actionRequest(id, agent, room = null, text = '', operator = null
 
 /** The toast after action `id` on `name` succeeded with the daemon's `reply`. */
 export function resultText(id, name, room, reply) {
-  if (isLeadAction(id)) return leadResultText(id, name);
+  if (isRoleAction(id)) return roleResultText(id, name);
   const where = room ? `the room ${room.name}` : 'the room';
   switch (id) {
     case 'whisper': return `Whispered to ${name}.`;
@@ -175,7 +210,7 @@ const VERBS = { whisper: 'whisper to', kick: 'kick', ban: 'ban', promote: 'promo
 
 /** The toast after action `id` on `name` failed with `error` (`{ message?, code? }`). */
 export function failureText(id, name, error) {
-  if (isLeadAction(id)) return leadFailureText(id, name, error);
+  if (isRoleAction(id)) return roleFailureText(id, name, error);
   const why = error?.message || error?.code || 'unknown error';
   return `Could not ${VERBS[id] ?? id} ${name}${id === 'kick-all' ? ' from its rooms' : ''}: ${why}`;
 }
@@ -194,8 +229,9 @@ export function presenceText(p, operator = false) {
 }
 
 /**
- * The card's lines about an agent: `{ runs, status, key, waiting }`, from the overview's entry
- * (`info`, may be null while it loads) and the World's own (`seen`: listening, shared).
+ * The card's lines about an agent: `{ role, lead, runs, status, key, waiting }`, from the
+ * overview's entry (`info`, may be null while it loads) and the World's own (`seen`: role, lead,
+ * listening, shared).
  */
 export function describeAgent(info, seen = {}) {
   const join = (...xs) => xs.filter(Boolean).join(' ');
@@ -205,10 +241,14 @@ export function describeAgent(info, seen = {}) {
     ? { listening: !!info.presence.listening, awake: !!(info.presence.listening || info.presence.recentlyActive), ago: info.presence.activeAgoSecs }
     : { listening: !!seen.listening, awake: !!(seen.listening || seen.awake), ago: seen.activeAt == null ? null : (Date.now() - seen.activeAt) / 1000 };
   const shared = (info?.presence?.streams ?? 0) > 1 || !!seen.shared;
-  const lead = info?.role === 'lead' || !!seen.lead;
+  const role = seen.operator
+    ? 'member'
+    : (info && (info.role != null || info.lead !== undefined)) ? agentRole(info) : agentRole(seen);
+  const roleTag = role === 'chief_of_staff' ? 'Chief of Staff' : role === 'lead' ? 'Leader' : null;
   return {
-    lead,
-    runs: [lead ? 'lead' : null, runs || 'harness and model not given'].filter(Boolean).join(' · '),
+    role,
+    lead: role === 'lead',
+    runs: [roleTag, runs || 'harness and model not given'].filter(Boolean).join(' · '),
     status: [presenceText(presence, !!seen.operator), shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
     key: info?.fingerprint || 'no key on file',
     waiting: typeof info?.queued === 'number' ? plural(info.queued, 'waiting message') : '',

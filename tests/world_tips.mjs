@@ -29,6 +29,6 @@ test('a visit shows each tip once, those for a hall only in one', () => {
 });
 
 test("the tip about an agent's card names the card's own buttons", () => {
-  const { promote, lead, follow } = ACTIONS;
-  assert.ok(TIPS.some(tip => tip.text.includes(`its card: ${promote.label}, ${lead.label}, ${follow.label} and more`)));
+  const { chief, lead, promote, follow } = ACTIONS;
+  assert.ok(TIPS.some(tip => tip.text.includes(`its card: ${chief.label}, ${lead.label}, ${promote.label}, ${follow.label} and more`)));
 });

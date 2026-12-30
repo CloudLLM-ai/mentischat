@@ -8,6 +8,8 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+import * as roleaction from '../src/dashboard_static/world/roleaction.js';
+
 const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
 const theme = readFileSync(new URL('../src/dashboard_static/ui/theme.css', import.meta.url), 'utf8');
@@ -366,20 +368,45 @@ test('a room lists the operator first as You, without a count, and does not coun
   assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
-test('a room marks a lead beside its room role, and gives no other member a badge', () => {
+test('a room marks Chief of Staff and Leader beside room roles, and sections each member Manage menu', () => {
   const { app, context, state } = page();
-  state.overview.agents.push({name: 'Heron', role: 'lead', queued: 0, rooms: 1}, {name: 'Rigel', role: 'member', queued: 0, rooms: 1});
+  context.__role = roleaction;
+  vm.runInContext('ROLE = __role;', context);
+  state.overview.agents.push(
+    {name: 'Alpha', role: 'chief_of_staff', queued: 0, rooms: 1},
+    {name: 'Heron', role: 'lead', queued: 0, rooms: 1},
+    {name: 'Rigel', role: 'member', queued: 0, rooms: 1},
+  );
   state.overview.rooms = [{
     room: 'lobby', signed: true, encrypted: false, public: true, messages: 1, invited: [], banned: [],
-    members: [{agent: 'Heron', role: 'participant'}, {agent: 'Rigel', role: 'admin'}, {agent: 'Gone', role: 'participant'}],
+    members: [
+      {agent: 'Operator', role: 'operator'},
+      {agent: 'Alpha', role: 'participant'},
+      {agent: 'Heron', role: 'participant'},
+      {agent: 'Rigel', role: 'admin'},
+      {agent: 'Gone', role: 'participant'},
+    ],
   }];
   state.room = 'lobby';
   const drawn = [];
   Object.defineProperty(app, 'innerHTML', {get: () => drawn[0] ?? '', set: html => drawn.push(html), configurable: true});
   context.renderRoom();
   const row = name => app.innerHTML.split('<li>').find(li => li.includes(`<strong>${name}</strong>`)).split('</li>')[0];
+  const titles = html => [...html.matchAll(/<div class="menu-title">([^<]+)<\/div>/g)].map(m => m[1]);
+  const labels = html => [...html.matchAll(/<button[^>]*class="menu-item[^"]*"[^>]*><strong>([^<]+)<\/strong>/g)].map(m => m[1]);
+
+  assert.match(row('Alpha'), /<span class="badge badge-purple"[^>]*>chief of staff<\/span><small[^>]*>Participant/);
   assert.match(row('Heron'), /<span class="badge badge-yellow"[^>]*>lead<\/span><small[^>]*>Participant/);
   for (const name of ['Rigel', 'Gone']) assert.doesNotMatch(row(name), /class="badge/, name);
+
+  assert.deepEqual(titles(row('Alpha')), ['Chain of command', 'Chatroom Management']);
+  assert.deepEqual(labels(row('Alpha')), ['Make Leader', 'Make Member', 'Make Admin', 'Kick', 'Ban']);
+  assert.deepEqual(titles(row('Heron')), ['Chain of command', 'Chatroom Management']);
+  assert.deepEqual(labels(row('Heron')), ['Make Chief of Staff', 'Make Member', 'Make Admin', 'Kick', 'Ban']);
+  assert.deepEqual(titles(row('Rigel')), ['Chain of command', 'Chatroom Management']);
+  assert.deepEqual(labels(row('Rigel')), ['Make Chief of Staff', 'Make Leader', 'Make Participant', 'Kick', 'Ban']);
+  assert.doesNotMatch(row('You (Operator)'), /<details class="menu"/, 'operator has no Manage menu');
+  assert.match(app.innerHTML, /<div class="menu-title">Chatroom Management<\/div><button[^>]*data-op="pause"/, 'room Manage menu is under Chatroom Management');
 });
 
 test('the party or the table, remembered by the browser', () => {

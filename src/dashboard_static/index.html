@@ -107,11 +107,12 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 <script>
 'use strict';
 
-// The "lead" action on an agent is defined once, in the World's roleaction.js (also used by the
-// World's card and its /lead and /unlead commands), loaded as a module before the first draw.
-let LEAD = null;
+// Chain-of-command actions on an agent are defined once, in the World's roleaction.js (also used
+// by the World's card, its Hall Manage panel, and /chief, /lead, /member, /unlead), loaded as a
+// module before the first draw.
+let ROLE = null;
 // A page drawn before it arrives is drawn again once it has.
-import('/dashboard/assets/world/roleaction.js').then(m => { LEAD = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+import('/dashboard/assets/world/roleaction.js').then(m => { ROLE = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
 // The slash-command palette is shared with the 3D World (world/palette.js).
 let PALETTE = null, chatPalette = null, chatPaletteInput = null;
 import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; wireChatPalette(); }, () => {});
@@ -129,19 +130,26 @@ function wireChatPalette() {
     context: () => ({ surface: 'dashboard', inRoom: true, operator: me() }),
   });
 }
-// The menu entry that makes `a` (an overview agent) a lead, or takes the role away.
-function leadItem(a) {
-  if (!LEAD || !a) return '';
-  const id = LEAD.leadActionId(a.role === 'lead');
-  return menuItem(`data-act="agentlead" data-lead="${id}" data-name="${esc(a.name)}"`, LEAD.LEAD_ACTIONS[id].label, LEAD.LEAD_ACTIONS[id].hint);
+const chainTitle = () => ROLE?.CHAIN_SECTION_TITLE || 'Chain of command';
+const roomTitle = () => ROLE?.ROOM_SECTION_TITLE || 'Chatroom Management';
+const roomPromoteLabel = () => ROLE?.ROOM_ROLE_LABELS?.promote || 'Make Admin';
+const roomDemoteLabel = () => ROLE?.ROOM_ROLE_LABELS?.demote || 'Make Participant';
+// The menu entries that change `a` (an overview agent) in the chain of command.
+function roleItems(a) {
+  if (!ROLE || !a) return '';
+  return ROLE.roleActionIds(a).map(id => {
+    const act = ROLE.ROLE_ACTIONS[id];
+    return menuItem(`data-act="agentrole" data-role="${id}" data-name="${esc(a.name)}"`, act.label, act.hint);
+  }).join('');
 }
-async function leadAction(id, name) {
-  const req = LEAD.leadRequest(id, name);
+async function roleAction(id, name) {
+  const req = ROLE?.roleRequest(id, name);
+  if (!req) return;
   try {
     await post(req.path, req.body);
-    toast(LEAD.leadResultText(id, name));
+    toast(ROLE.roleResultText(id, name));
     await refreshOverview(true);
-  } catch (e) { toast(LEAD.leadFailureText(id, name, e), false); }
+  } catch (e) { toast(ROLE.roleFailureText(id, name, e), false); }
 }
 
 // Every request goes through here: one fetch, the CSRF header, and a 401
@@ -291,14 +299,17 @@ function roomBadges(r) {
 // daemon refuses anyone else).
 function roomAdminButtons(r) {
   const n = esc(r.room);
-  return menu('Manage', (r.paused
+  const items = (r.paused
     ? menuItem(`data-act="roomact" data-op="resume" data-room="${n}"`, 'Resume', 'Members can post and join again')
     : menuItem(`data-act="roomact" data-op="pause" data-room="${n}"`, 'Pause', 'Only admins can post, and nobody can join'))
-    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete the room ${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true), r.room);
+    + menuItem(`data-act="roomact" data-op="delete" data-room="${n}" data-confirm="Delete the room ${n} for everyone in it? Its members are removed and its messages are gone. This cannot be undone."`, 'Delete', 'Removes the room for everyone. Cannot be undone', true);
+  return menu('Manage', menuSection(roomTitle(), items), r.room);
 }
 const lower = s => String(s || '').toLowerCase();
 // A button that opens a short list of actions, each saying what it does.
 const menu = (label, items, name = '') => `<details class="menu"><summary class="btn btn-sm"${name ? ` aria-label="${label} ${esc(name)}"` : ''}>${label}</summary><div class="menu-list">${items}</div></details>`;
+const menuSection = (title, items) => items ? `<div class="menu-section" role="group" aria-label="${esc(title)}"><div class="menu-title">${esc(title)}</div>${items}</div>` : '';
+const menuPlain = items => items ? `<div class="menu-section menu-plain">${items}</div>` : '';
 const menuItem = (attrs, label, text, danger) => `<button type="button" class="menu-item${danger ? ' danger' : ''}" ${attrs}><strong>${label}</strong><span>${text}</span></button>`;
 const num = v => Number(v || 0).toLocaleString('en-US');
 // An agent's unread mail, direct and room together, and how it splits.
@@ -445,19 +456,24 @@ function agentLabel(a) {
   return d ? `${d.display} [${d.id}]` : a.name;
 }
 
+const ROLE_NAMES = { chief_of_staff: 'Chief of Staff', lead: 'Leader', member: 'Member' };
+const ROLE_RANK = { chief_of_staff: 0, lead: 1, member: 2 };
 function rosterView(agents, filters) {
   const fields = ['project', 'provider', 'role'];
   const field = (a, key) => (key === 'role' ? MentisAgents.role(a) : key === 'provider' ? a.provider : a.directory?.[key]) || 'Unassigned';
+  const labelFor = (key, v) => (key === 'role' ? (ROLE_NAMES[v] || v) : v);
   function select(key, label, values) {
     // Keep a filter when its last worker goes offline between refreshes.
     if (filters[key] && !values.includes(filters[key])) values.push(filters[key]);
     return `<select data-roster="${key}" aria-label="${label}">
       <option value="">${label}</option>
-      ${values.map(v => `<option value="${esc(v)}" ${filters[key] === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+      ${values.map(v => `<option value="${esc(v)}" ${filters[key] === v ? 'selected' : ''}>${esc(labelFor(key, v))}</option>`).join('')}
     </select>`;
   }
   const controls = fields.map(key => {
-    const values = [...new Set(agents.map(a => field(a, key)))].sort();
+    const values = [...new Set(agents.map(a => field(a, key)))];
+    if (key === 'role') values.sort((a, b) => (ROLE_RANK[a] ?? 9) - (ROLE_RANK[b] ?? 9));
+    else values.sort();
     return select(key, 'All ' + key + 's', values);
   }).join('') + ' Group by ' + select('group', 'None', fields);
   const groups = new Map();
@@ -467,7 +483,12 @@ function rosterView(agents, filters) {
     if (!groups.has(heading)) groups.set(heading, []);
     groups.get(heading).push(a);
   }
-  return { controls, groups: [...groups].sort(([a], [b]) => a.localeCompare(b)) };
+  const sorted = [...groups].sort(([a], [b]) =>
+    filters.group === 'role' ? (ROLE_RANK[a] ?? 9) - (ROLE_RANK[b] ?? 9) : a.localeCompare(b));
+  return {
+    controls,
+    groups: sorted.map(([heading, members]) => [filters.group === 'role' ? (ROLE_NAMES[heading] || heading) : heading, members]),
+  };
 }
 
 // The overview's agents are a party of cards with portraits, or the full
@@ -485,9 +506,10 @@ function portrait(name) {
   return `<span class="portrait" aria-hidden="true">${avatarSvg(name)}</span>`;
 }
 
-// An agent's role as a badge: gold for a lead, quiet grey for a member.
+// An agent's role as a badge: purple for Chief of Staff, gold for Leader, quiet grey for Member.
 const ROLE_BADGES = {
-  lead: '<span class="badge badge-yellow" title="A lead: it coordinates other agents (a top hat and a megaphone in the World)">lead</span>',
+  chief_of_staff: '<span class="badge badge-purple" title="Chief of Staff: speaks for the human and may make Leaders and Members">chief of staff</span>',
+  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat and a megaphone in the World)">lead</span>',
   member: '<span class="badge badge-gray" title="An ordinary agent">member</span>',
 };
 const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];
@@ -532,18 +554,20 @@ function underName(a, keys) {
 }
 
 // The buttons of an agent wherever one is listed (the Agents page, the Overview's cards and its
-// table): Message, and a Manage menu of everything else.
+// table): Message, and a Manage menu split into Chain of command, Chatroom Management and plain
+// agent-wide actions.
 function agentButtons(a) {
   const n = esc(a.name);
   const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
-  return `<button class="btn btn-sm" data-act="message" data-name="${n}" title="Write a signed direct message to this agent">Message</button>` + menu('Manage', [
+  const chain = menuSection(chainTitle(), roleItems(a));
+  const room = menuSection(roomTitle(), act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true));
+  const other = menuPlain([
     act('watch', 'Traffic', 'Follow its messages in Activity'),
-    leadItem(a),
     act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
-    act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true),
     act('agentderegister', 'Deregister', 'Takes it off the roster; its name stays reserved for its key', true),
     act('agentdelete', 'Delete', 'Removes it and unbinds its key: anyone may take the name', true),
-  ].join(''), a.name);
+  ].join(''));
+  return `<button class="btn btn-sm" data-act="message" data-name="${n}" title="Write a signed direct message to this agent">Message</button>` + menu('Manage', chain + room + other, a.name);
 }
 
 // What the operator seldom needs, folded, on a card and in the Overview's table. Which agents'
@@ -755,7 +779,7 @@ function renderAgents() {
   const A = state.agents;
   app.innerHTML = `${pageHead('Agents', 'Every agent in one table. Choose a column to sort by it.')}
     <div class="toolbar">
-      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, lead, live, nokey…" title="Words from an agent's name, role (lead, member), project, provider, harness, model, description or key, and live, away, shared or nokey" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
+      <input type="search" id="agents-filter" class="grow" placeholder="Filter: name, chief, lead, live, nokey…" title="Words from an agent's name, role (chief of staff, lead, member), project, provider, harness, model, description or key, and live, away, shared or nokey" aria-label="Filter agents" value="${esc(A.filter)}" autocomplete="off">
       <select id="agents-sort" class="agents-sort" aria-label="Sort agents by">
         ${AGENT_COLUMNS.map(key => `<option value="${key}"${A.sort.key === key ? ' selected' : ''}>Sort: ${AGENT_CELLS[key].label}</option>`).join('')}
       </select>
@@ -947,11 +971,15 @@ function renderRoom() {
     const self = isMe(m.agent), a = esc(m.agent), god = m.role === 'operator';
     const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
     const known = state.overview.agents.find(x => lower(x.name) === lower(m.agent));
-    // Making a lead is the operator's, not a room admin's: offered on every agent member of any room.
-    const lead = god || self ? '' : leadItem(known);
-    const actions = god ? '' : !manage ? (lead ? menu('Manage', lead, m.agent) : '') : menu('Manage', lead + (m.role === 'admin' ? act('demote', 'Make participant', 'It can post but not run the room') : act('promote', 'Make ChatRoom Admin', 'It can invite, kick, ban and pause'))
-      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''), m.agent);
-    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong>${known && MentisAgents.role(known) === 'lead' ? ` ${roleBadge(known)}` : ''}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
+    // Chain-of-command roles are the operator's, not a room admin's: offered on every agent member of any room.
+    const chain = god || self ? '' : menuSection(chainTitle(), roleItems(known));
+    const roomActions = god || !manage ? '' : menuSection(roomTitle(),
+      (m.role === 'admin' ? act('demote', roomDemoteLabel(), 'It can post but not run the room') : act('promote', roomPromoteLabel(), 'It can invite, kick, ban and pause'))
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''));
+    const items = chain + roomActions;
+    const actions = god || !items ? '' : menu('Manage', items, m.agent);
+    const badge = known && MentisAgents.role(known) !== 'member' ? ` ${roleBadge(known)}` : '';
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong>${badge}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${m.unread} unread` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -1931,7 +1959,7 @@ const ACTIONS = {
   skip(el, ev) { ev.preventDefault(); app.focus(); },
   room(el) { location.hash = 'rooms/' + enc(el.dataset.room); },
   agentsort(el) { state.agents.sort = MentisAgents.nextSort(state.agents.sort, el.dataset.key); drawAgentsTable(); },
-  agentlead(el, ev) { ev.stopPropagation(); leadAction(el.dataset.lead, el.dataset.name); },
+  agentrole(el, ev) { ev.stopPropagation(); roleAction(el.dataset.role, el.dataset.name); },
   agentdisconnect(el, ev) { ev.stopPropagation(); agentAction('disconnect', el.dataset.name); },
   agentkick(el, ev) { ev.stopPropagation(); askAgent('kick-all', el.dataset.name); },
   agentderegister(el, ev) { ev.stopPropagation(); askAgent('deregister', el.dataset.name); },

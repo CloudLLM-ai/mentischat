@@ -3,9 +3,11 @@
 // (signed by the daemon's operator key, as from the Rooms page), `/broadcast TEXT` is that same
 // send (the daemon turns it into a broadcast to every room the operator sits in), and the room
 // commands are the room page's buttons: `POST /dashboard/api/rooms/{room}/{kick|ban|...}`.
+// Chain-of-command commands (`/chief`, `/lead`, `/member`, and synonym `/unlead`) call
+// `POST /dashboard/api/agents/{name}/role` via roleaction.js.
 // Pure, so tests/world_commands.mjs can check every case.
 
-import { leadRequest } from './roleaction.js';
+import { ROLE_ACTIONS, ROOM_ROLE_LABELS, roleRequest } from './roleaction.js';
 
 /**
  * Every slash command the dashboard's boxes know: one table shared by `parseInput`, `HELP`
@@ -14,6 +16,7 @@ import { leadRequest } from './roleaction.js';
  * `scope` is `'any'` (works in a room or on the island) or `'room'` (inside a room only).
  * `dashboard` is true when the Rooms page's `#chat-form` (`POST /rooms/{room}/send`) handles it.
  * `suggest` names which agent list to offer after `/verb `, or null when none applies.
+ * `aliases` lists accepted synonym verbs for the same command (e.g. `/unlead` for `/member`).
  */
 export const COMMANDS = Object.freeze([
   { name: 'broadcast', arg: 'TEXT',  desc: 'Post to every non-encrypted room',     scope: 'any',  dashboard: true,  suggest: null },
@@ -21,10 +24,11 @@ export const COMMANDS = Object.freeze([
   { name: 'kick',      arg: 'NAME',  desc: 'Remove a member from this room',        scope: 'room', dashboard: false, suggest: 'members' },
   { name: 'ban',       arg: 'NAME',  desc: 'Remove and block an agent in this room', scope: 'room', dashboard: false, suggest: 'members' },
   { name: 'unban',     arg: 'NAME',  desc: 'Lift a ban in this room',               scope: 'room', dashboard: false, suggest: 'banned' },
-  { name: 'promote',   arg: 'NAME',  desc: 'Make a member a ChatRoom Admin',        scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'demote',    arg: 'NAME',  desc: 'Make a ChatRoom Admin a participant',   scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'lead',      arg: 'NAME',  desc: 'Make an agent a lead',                  scope: 'any',  dashboard: false, suggest: 'lead' },
-  { name: 'unlead',    arg: 'NAME',  desc: 'Take the lead role off an agent',       scope: 'any',  dashboard: false, suggest: 'unlead' },
+  { name: 'promote',   arg: 'NAME',  desc: ROOM_ROLE_LABELS.promote,                scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'demote',    arg: 'NAME',  desc: ROOM_ROLE_LABELS.demote,                 scope: 'room', dashboard: false, suggest: 'members' },
+  { name: 'chief',     arg: 'NAME',  desc: ROLE_ACTIONS.chief.label,                scope: 'any',  dashboard: false, suggest: 'chief' },
+  { name: 'lead',      arg: 'NAME',  desc: ROLE_ACTIONS.lead.label,                 scope: 'any',  dashboard: false, suggest: 'lead' },
+  { name: 'member',    arg: 'NAME',  desc: ROLE_ACTIONS.member.label,               scope: 'any',  dashboard: false, suggest: 'member', aliases: Object.freeze(['unlead']) },
   { name: 'pause',     arg: '[WHY]', desc: 'Pause the room (only admins can post)', scope: 'room', dashboard: false, suggest: null },
   { name: 'resume',    arg: '',      desc: 'Resume a paused room',                  scope: 'room', dashboard: false, suggest: null },
   { name: 'help',      arg: '',      desc: 'List the available slash commands',     scope: 'any',  dashboard: false, suggest: null },
@@ -34,6 +38,11 @@ export const COMMANDS = Object.freeze([
 const NAMED = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg === 'NAME').map(c => [c.name, c.name]));
 /** Room commands without a required agent name. */
 const BARE = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg !== 'NAME').map(c => [c.name, c.name]));
+/** Chain-of-command verbs (including synonyms such as `unlead`) mapped to their canonical action id. */
+const ROLE_VERBS = Object.fromEntries(
+  COMMANDS.filter(c => c.scope === 'any' && c.arg === 'NAME')
+    .flatMap(c => [[c.name, c.name], ...(c.aliases || []).map(alias => [alias, c.name])]),
+);
 
 const formatCommand = c => `/${c.name}${c.arg ? ' ' + c.arg : ''}`;
 
@@ -44,7 +53,8 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /**
  * Parse `input` typed in `room` (null in the overworld). Returns one of
- * `{ kind: 'send', text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`, `{ kind: 'lead', id: 'lead' | 'unlead', agent }`,
+ * `{ kind: 'send', text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`,
+ * `{ kind: 'role', id: 'chief' | 'lead' | 'member', agent }`,
  * `{ kind: 'help' }`, `{ kind: 'none' }` (nothing to do) or `{ kind: 'error', message }`.
  */
 export function parseInput(input, room) {
@@ -73,11 +83,11 @@ export function parseInput(input, room) {
     if (!NAME.test(agent) || rest.length > 1) return { kind: 'error', message: `Usage: /${verb} NAME` };
     return { kind: 'op', op: NAMED[verb], agent };
   }
-  // A lead is the agent's own, not a room's: the command works on the island too.
-  if (verb === 'lead' || verb === 'unlead') {
+  // Chain-of-command roles belong to the agent, not a room: the commands work on the island too.
+  if (ROLE_VERBS[verb]) {
     const agent = rest[0] ?? '';
     if (!NAME.test(agent) || rest.length > 1) return { kind: 'error', message: `Usage: /${verb} NAME` };
-    return { kind: 'lead', id: verb, agent };
+    return { kind: 'role', id: ROLE_VERBS[verb], agent };
   }
   if (BARE[verb]) {
     if (!room) return { kind: 'error', message: `/${verb} works inside a room.` };
@@ -103,8 +113,9 @@ export function requestFor(cmd, room, anyRoom) {
     }
     case 'op':
       return room ? { path: `/rooms/${enc(room)}/${cmd.op}`, body: cmd.agent ? { agent: cmd.agent } : cmd.reason ? { reason: cmd.reason } : {} } : null;
+    case 'role':
     case 'lead':
-      return leadRequest(cmd.id, cmd.agent);
+      return roleRequest(cmd.id, cmd.agent);
     default:
       return null;
   }

@@ -491,6 +491,8 @@ enum Access {
     QueryAgent,
     /// Signed by the sender named in the body's `from`.
     BodyFrom,
+    /// Signed by the requester named in the body's `requester`.
+    BodyRequester,
     /// The MCP endpoint: open or signed depending on the call.
     Mcp,
 }
@@ -506,7 +508,7 @@ fn classify(method: &Method, path: &str) -> Access {
         ("DELETE", ["agents", _])
         | ("POST", ["agents", _, "key", "rotate"])
         | ("PUT", ["agents", _, "keypackages"] | ["agents", _, "role"]) => Access::PathAgent,
-        ("POST", ["agents", _, "keypackages", "take"]) => Access::Anyone,
+        ("POST", ["agents", _, "keypackages", "take"]) => Access::BodyRequester,
         ("POST", ["messages"] | ["messages", "batch"]) => Access::BodyFrom,
         ("GET", ["inboxes", _] | ["history", _]) | ("POST", ["inboxes", _, "ack"]) => {
             Access::PathAgent
@@ -602,6 +604,15 @@ fn mcp_need(body: &[u8]) -> McpNeed {
     } else {
         McpNeed::Open(register)
     }
+}
+
+/// The requester `POST /agents/{agent}/keypackages/take` acts as.
+fn body_requester(body: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    parsed
+        .get("requester")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// The names `POST /messages` and `/messages/batch` send as.
@@ -852,6 +863,16 @@ async fn guard_scoped(
         Access::BodyFrom => match body_senders(&path, &bytes) {
             Some(names) => names,
             None => return deny(StatusCode::BAD_REQUEST, "invalid_body", "not JSON"),
+        },
+        Access::BodyRequester => match body_requester(&bytes) {
+            Some(name) => vec![name],
+            None => {
+                return deny(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_body",
+                    "requester is required",
+                )
+            }
         },
         Access::Mcp => match mcp_need(&bytes) {
             McpNeed::Open(registering) => {

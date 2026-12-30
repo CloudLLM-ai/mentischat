@@ -1263,3 +1263,72 @@ async fn an_agent_sets_its_own_role_through_the_remote_listener() {
         "{v}"
     );
 }
+
+/// `POST /agents/{agent}/keypackages/take` must carry a `requester` that
+/// matches the HTTP request's signer; another agent's name is refused `403`.
+#[tokio::test]
+async fn keypackage_take_requires_requester_to_be_the_signer() {
+    let s = server();
+    let alice = Keypair::from_seed([11; 32]);
+    let bob = Keypair::from_seed([12; 32]);
+    let mallory = Keypair::from_seed([13; 32]);
+    enroll(&s, "alice", &alice).await;
+    enroll(&s, "bob", &bob).await;
+    enroll(&s, "mallory", &mallory).await;
+    let ts = now_ms();
+
+    let pkgs = vec![vec![1u8, 2, 3, 4], vec![5u8, 6, 7, 8]];
+    let pkg_sig = alice.sign(&mentischat::signed::key_packages_payload(
+        "alice", 1, &pkgs, None,
+    ));
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/keypackages")
+            .body(json!({
+                "counter": 1,
+                "key_packages": ["01020304", "05060708"],
+                "signature": pkg_sig.to_hex(),
+            }))
+            .signed("alice", &alice, ts, 1),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+
+    // Mallory cannot name bob as requester.
+    let (status, v) = send(
+        &s,
+        call("POST", "/agents/alice/keypackages/take")
+            .body(json!({ "requester": "bob" }))
+            .signed("mallory", &mallory, ts, 2),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("forbidden")),
+        "{v}"
+    );
+
+    // Missing requester is invalid_body.
+    let (status, v) = send(
+        &s,
+        call("POST", "/agents/alice/keypackages/take")
+            .body(json!({}))
+            .signed("bob", &bob, ts, 3),
+    )
+    .await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (400, Some("invalid_body")),
+        "{v}"
+    );
+
+    // Bob signing for himself (any case) succeeds.
+    let (status, v) = send(
+        &s,
+        call("POST", "/agents/alice/keypackages/take")
+            .body(json!({ "requester": "BOB" }))
+            .signed("bob", &bob, ts, 4),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+}

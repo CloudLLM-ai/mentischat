@@ -19,7 +19,10 @@ use mentischat::signed::{
     close_topic_payload, close_topic_payload_for, register_key_payload, set_topic_payload,
     set_topic_payload_for, Binding, HomeId, Keypair, SignedOp,
 };
-use mentischat::topics::{TopicEdit, TopicFault, MAX_TOPICS};
+use mentischat::topics::{
+    TopicCap, TopicEdit, TopicFault, MAX_TOPICS, MAX_TOPICS_PER_OWNER, TOPIC_CHANGE_BURST,
+    TOPIC_CHANGE_INTERVAL_MS,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -179,35 +182,391 @@ async fn test_only_members_open_topics_and_only_owners_change_them() {
     assert_eq!(missing.code(), "room_not_found");
 }
 
-/// A room holds eight topics; the ninth is refused with a clear code until
-/// one closes.
+/// A room holds eight topics; the ninth is refused with a clear code, reason
+/// `room`, until one closes.
 #[tokio::test]
 async fn test_a_ninth_topic_is_refused_too_many_topics() {
     let (_d, bus) = common::fresh_bus("topics-cap");
     lab(&bus).await;
+    bus.join_room(&name("deneb"), &room("lab")).await.unwrap();
     for i in 0..MAX_TOPICS {
-        bus.set_topic(&name("vega"), &room("lab"), open(&format!("t{i}")), None)
+        let who = ["vega", "rigel", "deneb"][i % 3];
+        bus.set_topic(&name(who), &room("lab"), open(&format!("t{i}")), None)
             .await
             .unwrap();
     }
     let err = bus
-        .set_topic(&name("rigel"), &room("lab"), open("one more"), None)
+        .set_topic(&name("deneb"), &room("lab"), open("one more"), None)
         .await
         .unwrap_err();
     assert_eq!(
         err,
         MailboxError::TooManyTopics {
             room: "lab".into(),
-            topics: 8
+            topics: 8,
+            reason: TopicCap::Room,
         }
     );
     assert_eq!(err.to_json()["error"], "too_many_topics");
+    assert_eq!(err.to_json()["reason"], "room");
     bus.close_topic(&name("vega"), &room("lab"), 4, None)
         .await
         .unwrap();
-    bus.set_topic(&name("rigel"), &room("lab"), open("one more"), None)
+    bus.set_topic(&name("deneb"), &room("lab"), open("one more"), None)
         .await
         .unwrap();
+}
+
+/// One member who is not an admin owns at most three topics in a room, so it
+/// cannot take every slot: the fourth is `too_many_topics`, reason `owner`,
+/// while the others still open theirs. An admin of the room is not capped.
+#[tokio::test]
+async fn test_a_member_owns_at_most_three_topics_unless_an_admin() {
+    let (_d, bus) = common::fresh_bus("topics-owner-cap");
+    lab(&bus).await;
+    for i in 0..MAX_TOPICS_PER_OWNER {
+        bus.set_topic(&name("rigel"), &room("lab"), open(&format!("r{i}")), None)
+            .await
+            .unwrap();
+    }
+    let err = bus
+        .set_topic(&name("rigel"), &room("lab"), open("a fourth"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        MailboxError::TooManyTopics {
+            room: "lab".into(),
+            topics: 3,
+            reason: TopicCap::Owner,
+        }
+    );
+    assert_eq!(err.to_json()["reason"], "owner");
+    bus.set_topic(&name("vega"), &room("lab"), open("vega's"), None)
+        .await
+        .unwrap();
+    // Updating one it owns is no new topic.
+    bus.set_topic(
+        &name("rigel"),
+        &room("lab"),
+        TopicEdit {
+            progress: Some(10),
+            ..update(1)
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Alice founded den: an admin opens as many as the room holds.
+    let (_d2, signed) = common::fresh_bus("topics-owner-cap-admin");
+    let (alice, _bob) = den(&signed).await;
+    for i in 0..4u64 {
+        let edit = open(&format!("a{i}"));
+        signed
+            .set_topic(
+                &name("alice"),
+                &room("den"),
+                edit.clone(),
+                Some(alice.set_proof("den", 20 + i, &edit)),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        signed.operator_topics(&room("den")).unwrap().topics.len(),
+        4
+    );
+}
+
+/// A kick or a ban closes what the member was working on in the room; the
+/// other members' topics stay, and leaving on its own closes nothing (see
+/// the restart test).
+#[tokio::test]
+async fn test_a_kick_or_a_ban_closes_the_members_topics() {
+    let (_d, bus) = common::fresh_bus("topics-kick");
+    let (alice, bob) = den(&bus).await;
+    let carol = Actor::enroll(&bus, "carol", 3).await;
+    alice
+        .op(
+            &bus,
+            "den",
+            20,
+            SignedOp::Invite {
+                invitee: "carol".into(),
+                invitee_key: carol.keys.public(),
+            },
+        )
+        .await;
+    carol.op(&bus, "den", 20, SignedOp::Join).await;
+    for (who, counter, title) in [(&alice, 30, "a"), (&bob, 30, "b1"), (&bob, 31, "b2")] {
+        let edit = open(title);
+        bus.set_topic(
+            &name(who.name),
+            &room("den"),
+            edit.clone(),
+            Some(who.set_proof("den", counter, &edit)),
+        )
+        .await
+        .unwrap();
+    }
+    let edit = open("c");
+    bus.set_topic(
+        &name("carol"),
+        &room("den"),
+        edit.clone(),
+        Some(carol.set_proof("den", 30, &edit)),
+    )
+    .await
+    .unwrap();
+    let owners = |bus: &Bus| {
+        bus.operator_topics(&room("den"))
+            .unwrap()
+            .topics
+            .into_iter()
+            .map(|t| t.owner)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owners(&bus), ["Alice", "Bob", "Bob", "Carol"]);
+    alice
+        .op(
+            &bus,
+            "den",
+            40,
+            SignedOp::Remove {
+                target: "bob".into(),
+            },
+        )
+        .await;
+    assert_eq!(owners(&bus), ["Alice", "Carol"], "the kick closed bob's");
+    alice
+        .op(
+            &bus,
+            "den",
+            41,
+            SignedOp::Ban {
+                target: "carol".into(),
+                target_key: Some(carol.keys.public()),
+            },
+        )
+        .await;
+    assert_eq!(owners(&bus), ["Alice"], "the ban closed carol's");
+    let live = bus.live_view().unwrap();
+    assert_eq!(live.rooms[0].topics.len(), 1);
+}
+
+/// Each agent changes a room's topics at most a burst's worth at once, then
+/// once a second: past it, `rate_limited` with the wait. Another agent, or
+/// the same agent in another room, is not held back; time restores the
+/// allowance.
+#[tokio::test]
+async fn test_topic_changes_are_rate_limited_per_agent_and_room() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let tick = now.clone();
+    let bus = Bus::new(&dir.path().join("pace"))
+        .unwrap()
+        .with_clock(move || tick.load(Ordering::Relaxed));
+    lab(&bus).await;
+    bus.create_room(&name("rigel"), &room("yard"), false, None)
+        .await
+        .unwrap();
+    bus.set_topic(&name("rigel"), &room("lab"), open("mine"), None)
+        .await
+        .unwrap();
+    for p in 1..TOPIC_CHANGE_BURST {
+        let edit = TopicEdit {
+            progress: Some(p as u8),
+            ..update(1)
+        };
+        bus.set_topic(&name("rigel"), &room("lab"), edit, None)
+            .await
+            .unwrap();
+    }
+    let err = bus
+        .set_topic(&name("rigel"), &room("lab"), open("too fast"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        MailboxError::RateLimited {
+            retry_after_ms: TOPIC_CHANGE_INTERVAL_MS
+        }
+    );
+    assert_eq!(err.to_json()["retryAfterMs"], 1000);
+    let err = bus
+        .close_topic(&name("rigel"), &room("lab"), 1, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "rate_limited", "closing counts too");
+    bus.set_topic(&name("vega"), &room("lab"), open("vega's"), None)
+        .await
+        .unwrap();
+    bus.set_topic(&name("rigel"), &room("yard"), open("elsewhere"), None)
+        .await
+        .unwrap();
+    now.fetch_add(TOPIC_CHANGE_INTERVAL_MS, Ordering::Relaxed);
+    bus.close_topic(&name("rigel"), &room("lab"), 1, None)
+        .await
+        .unwrap();
+    let err = bus
+        .set_topic(&name("rigel"), &room("lab"), open("again"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "rate_limited", "one more a second, no more");
+    now.fetch_add(10 * TOPIC_CHANGE_INTERVAL_MS, Ordering::Relaxed);
+    for i in 0..TOPIC_CHANGE_BURST.min(3) {
+        bus.set_topic(&name("rigel"), &room("lab"), open(&format!("n{i}")), None)
+            .await
+            .unwrap();
+    }
+}
+
+/// A topic change writes the room's topics on their own: the room's row,
+/// with its message log, is not rewritten. A crash (no clean shutdown)
+/// still brings the latest topics back.
+#[tokio::test]
+async fn test_a_topic_change_does_not_rewrite_the_room() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("topics-own");
+    let db = data.join(mentischat::bus::STORE_FILE);
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    {
+        let tick = now.clone();
+        let bus = Bus::new(&data)
+            .unwrap()
+            .with_store(&db)
+            .unwrap()
+            .with_clock(move || tick.load(Ordering::Relaxed));
+        lab(&bus).await;
+        now.store(2_000_000, Ordering::Relaxed);
+        bus.set_topic(&name("rigel"), &room("lab"), open("one"), None)
+            .await
+            .unwrap();
+        bus.set_topic(
+            &name("rigel"),
+            &room("lab"),
+            TopicEdit {
+                progress: Some(64),
+                ..update(1)
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let room_written: i64 = conn
+            .query_row(
+                "SELECT updated_ms FROM rooms WHERE name_folded = 'lab'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            room_written < 2_000_000,
+            "a topic change rewrote the room ({room_written})"
+        );
+        let (topics_written, json): (i64, String) = conn
+            .query_row(
+                "SELECT updated_ms, record_json FROM room_topics WHERE name_folded = 'lab'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(topics_written, 2_000_000);
+        assert!(json.contains("\"progress\":64"), "{json}");
+        drop(bus); // No close: a crash.
+    }
+    let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
+    let topics = bus.operator_topics(&room("lab")).unwrap().topics;
+    assert_eq!(topics.len(), 1, "{topics:?}");
+    assert_eq!(topics[0].progress, Some(64));
+    let next = bus
+        .set_topic(&name("vega"), &room("lab"), open("two"), None)
+        .await
+        .unwrap();
+    assert_eq!(next.topic.id, 2);
+}
+
+/// A private room's topics are hidden from an agent outside it exactly as
+/// the room is: `room_not_found`, on the bus, over MCP and over REST.
+#[tokio::test]
+async fn test_a_private_rooms_topics_are_room_not_found_to_outsiders() {
+    let (_d, bus) = common::fresh_bus("topics-private");
+    register(&bus, &["vega", "deneb"]).await;
+    bus.create_room(&name("vega"), &room("vault"), true, None)
+        .await
+        .unwrap();
+    bus.set_topic(&name("vega"), &room("vault"), open("secret plan"), None)
+        .await
+        .unwrap();
+    let hidden = bus.topics(&name("deneb"), &room("vault")).unwrap_err();
+    let missing = bus.topics(&name("deneb"), &room("nowhere")).unwrap_err();
+    assert_eq!(hidden.code(), "room_not_found");
+    assert_eq!(hidden.to_json()["error"], missing.to_json()["error"]);
+    let app = mentischat::build_router(bus.clone())
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let (status, rest) = call(&app, "GET", "/rooms/vault/topics?agent=deneb", None).await;
+    assert_eq!(
+        (status, rest["error"].as_str()),
+        (404, Some("room_not_found"))
+    );
+    assert!(!rest.to_string().contains("secret plan"));
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_topics", "arguments": {"agent": "deneb", "room": "vault"}}});
+    let (_, reply) = call(&app, "POST", "/mcp", Some(body)).await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("room_not_found"), "{text}");
+    assert!(!text.contains("secret plan"));
+}
+
+/// An end-to-end encrypted room has no topics: opening one is
+/// `invalid_topic`, reason `secure_room`; its list and the live view (what
+/// the event stream and the World send) show none.
+#[tokio::test]
+async fn test_a_secure_room_has_no_topics() {
+    let (_d, bus) = common::fresh_bus("topics-secure");
+    let vega = Actor::enroll(&bus, "vega", 1).await;
+    vega.op(
+        &bus,
+        "crypt",
+        10,
+        SignedOp::CreateSecure {
+            description: String::new(),
+        },
+    )
+    .await;
+    let edit = open("hidden work");
+    let err = bus
+        .set_topic(
+            &name("vega"),
+            &room("crypt"),
+            edit.clone(),
+            Some(vega.set_proof("crypt", 20, &edit)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        MailboxError::InvalidTopic {
+            reason: TopicFault::SecureRoom
+        }
+    );
+    assert_eq!(err.to_json()["reason"], "secure_room");
+    assert!(bus
+        .topics(&name("vega"), &room("crypt"))
+        .unwrap()
+        .topics
+        .is_empty());
+    let live = bus.live_view().unwrap();
+    let crypt = live.rooms.iter().find(|r| r.name == "crypt").unwrap();
+    assert!(
+        crypt.topics.is_empty(),
+        "the live view, which the event stream sends, shows none"
+    );
 }
 
 /// The rules of a request on its own, each with its reason.
@@ -217,6 +576,24 @@ fn test_bad_topic_requests_name_their_reason() {
     assert_eq!(check(TopicEdit::default()), TopicFault::Title);
     assert_eq!(check(open("   ")), TopicFault::Title);
     assert_eq!(check(open("two\nlines")), TopicFault::Title);
+    // Invisible and reordering characters: a title reads as it was written.
+    for hidden in [
+        '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}',
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}',
+        '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ] {
+        let text = format!("pay{hidden}lyoad");
+        assert_eq!(check(open(&text)), TopicFault::Title, "{hidden:?}");
+        assert_eq!(
+            check(TopicEdit {
+                note: Some(text),
+                ..open("t")
+            }),
+            TopicFault::Note,
+            "{hidden:?}"
+        );
+    }
+    assert!(open("naïve café ✓").check().is_ok());
     assert_eq!(check(open(&"x".repeat(121))), TopicFault::Title);
     assert!(
         open(&"é".repeat(120)).check().is_ok(),
@@ -378,6 +755,20 @@ async fn test_a_key_bound_member_signs_its_topics_and_an_admin_may_close_any() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), "not_an_admin");
+    let theirs = TopicEdit {
+        progress: Some(5),
+        ..update(2)
+    };
+    let refused = bus
+        .set_topic(
+            &name("bob"),
+            &room("den"),
+            theirs.clone(),
+            Some(bob.set_proof("den", 32, &theirs)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "not_an_admin", "nor his to update");
     // Alice is an admin: she may change and close bob's.
     let progress = TopicEdit {
         progress: Some(70),

@@ -2924,6 +2924,9 @@ impl State {
             if evicted {
                 st.invited.remove(target.as_str());
                 st.members.remove(target.as_str());
+                // A kick or a ban closes what the member was working on
+                // here; leaving on its own does not.
+                st.topics.close_owned_by(target.as_str());
             }
             (st.info(&found), evicted.then_some(target))
         };

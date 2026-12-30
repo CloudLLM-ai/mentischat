@@ -199,13 +199,17 @@ pub enum MailboxError {
         /// `secure_room`.
         reason: crate::topics::TopicFault,
     },
-    /// The room has [`crate::topics::MAX_TOPICS`] active topics already: close
+    /// The room has [`crate::topics::MAX_TOPICS`] active topics already, or
+    /// the agent owns [`crate::topics::MAX_TOPICS_PER_OWNER`] of them: close
     /// one first.
     TooManyTopics {
         /// The room.
         room: String,
-        /// How many active topics it has.
+        /// How many active topics count against the cap that was hit: the
+        /// room's, or the agent's own in the room.
         topics: i64,
+        /// Which cap: the room's or the owner's.
+        reason: crate::topics::TopicCap,
     },
     /// The room has no active topic with this id (it was closed, or never
     /// opened).
@@ -539,8 +543,12 @@ impl MailboxError {
             Self::InvalidTopic { reason } => {
                 json!({ "error": self.code(), "reason": reason.as_str() })
             }
-            Self::TooManyTopics { room, topics } => {
-                json!({ "error": self.code(), "room": room, "topics": topics })
+            Self::TooManyTopics {
+                room,
+                topics,
+                reason,
+            } => {
+                json!({ "error": self.code(), "room": room, "topics": topics, "reason": reason.as_str() })
             }
             Self::TopicNotFound { room, topic_id } => {
                 json!({ "error": self.code(), "room": room, "topicId": topic_id })

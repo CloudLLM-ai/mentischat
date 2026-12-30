@@ -26,7 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::sharded::{thread_index, Fnv, Padded};
-use super::snapshot::{self, AgentRec, RoomRec, Snapshot};
+use super::snapshot::{self, AgentRec, RoomRec, Snapshot, TopicsRec};
 use super::state::State;
 
 /// Default filename inside the daemon's data directory.
@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS rooms (
     description  TEXT,
     record_json  TEXT NOT NULL,
     created_ms   INTEGER NOT NULL,
+    updated_ms   INTEGER NOT NULL
+);
+
+-- A room's topics, written on their own when a topic changes (and with the
+-- room's row), so a progress update never rewrites the room's message log.
+-- On a crash recovery a row here wins over the topics in the room's record.
+CREATE TABLE IF NOT EXISTS room_topics (
+    name_folded  TEXT PRIMARY KEY,
+    record_json  TEXT NOT NULL,
     updated_ms   INTEGER NOT NULL
 );
 
@@ -1643,17 +1652,36 @@ impl Store {
                 now_ms as i64,
             ],
         )?;
-        Ok(())
+        write_topics(conn, &folded, &rec.topics_rec(), now_ms)
+    }
+
+    /// Write one room's topics on their own: what a topic change stores, in
+    /// place of the whole room.
+    pub(super) fn upsert_topics(
+        &self,
+        name_folded: &str,
+        rec: &TopicsRec,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.injected()?;
+        let conn = self.conn.lock();
+        write_topics(&conn, name_folded, rec, now_ms)
     }
 
     /// Remove a deleted/retired room from durable storage.
     pub(super) fn delete_room(&self, name_folded: &str) -> Result<(), StoreError> {
         self.injected()?;
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.savepoint()?;
+        tx.execute(
             "DELETE FROM rooms WHERE name_folded = ?1",
             params![name_folded],
         )?;
+        tx.execute(
+            "DELETE FROM room_topics WHERE name_folded = ?1",
+            params![name_folded],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1671,6 +1699,7 @@ impl Store {
         write_operator_keys(&tx, &snap.operator_keys)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
+        tx.execute("DELETE FROM room_topics", [])?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO agents(name_folded, name, record_json, updated_ms)
@@ -1705,6 +1734,8 @@ impl Store {
                     json,
                     now_ms as i64,
                 ])?;
+                let folded = room.name.to_ascii_lowercase();
+                write_topics(&tx, &folded, &room.topics_rec(), now_ms)?;
             }
         }
         tx.commit()?;
@@ -1737,6 +1768,7 @@ impl Store {
         write_operator_keys(&tx, &snap.operator_keys)?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
+        tx.execute("DELETE FROM room_topics", [])?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO agents(name_folded, name, record_json, updated_ms)
@@ -1771,6 +1803,8 @@ impl Store {
                     json,
                     now_ms as i64,
                 ])?;
+                let folded = room.name.to_ascii_lowercase();
+                write_topics(&tx, &folded, &room.topics_rec(), now_ms)?;
             }
         }
         // Keyed-send receipts the journal had not committed ride along, so a
@@ -1867,6 +1901,26 @@ impl Store {
                 }
             }
         }
+        // Topics written on their own after the room's row are newer.
+        {
+            let mut stmt = conn.prepare("SELECT name_folded, record_json FROM room_topics")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut saved = std::collections::HashMap::new();
+            for row in rows {
+                let (folded, raw) = row?;
+                // An unreadable topics row leaves the room's own topics.
+                if let Ok(rec) = serde_json::from_str::<TopicsRec>(&raw) {
+                    saved.insert(folded, rec);
+                }
+            }
+            for room in &mut rooms {
+                if let Some(rec) = saved.remove(&room.name.to_ascii_lowercase()) {
+                    room.set_topics(rec);
+                }
+            }
+        }
         // A row that does not parse is set aside as the raw text it is, before
         // anything can save over the tables: it is not silently skipped.
         drop(conn);
@@ -1899,6 +1953,7 @@ impl Store {
         tx.execute("DELETE FROM state_snapshot", [])?;
         tx.execute("DELETE FROM agents", [])?;
         tx.execute("DELETE FROM rooms", [])?;
+        tx.execute("DELETE FROM room_topics", [])?;
         tx.execute("DELETE FROM mail_journal", [])?;
         tx.commit()?;
         if let Some(path) = &self.path {
@@ -2974,6 +3029,24 @@ const UPSERT_MAIL_SQL: &str =
     "INSERT INTO mail_journal(id, from_name, to_name, to_folded, body, created_ms, read_ms)
      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
      ON CONFLICT(id) DO UPDATE SET read_ms = MAX(read_ms, excluded.read_ms)";
+
+/// Upsert the `room_topics` row of the room `folded`.
+fn write_topics(
+    conn: &Connection,
+    folded: &str,
+    rec: &TopicsRec,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let json = serde_json::to_string(rec).map_err(|e| StoreError::Io(io::Error::other(e)))?;
+    conn.execute(
+        "INSERT INTO room_topics(name_folded, record_json, updated_ms) VALUES(?1, ?2, ?3)
+         ON CONFLICT(name_folded) DO UPDATE SET
+           record_json = excluded.record_json,
+           updated_ms = excluded.updated_ms",
+        params![folded, json, now_ms as i64],
+    )?;
+    Ok(())
+}
 
 /// The `meta` key holding a sender's highest journaled signed counter.
 fn counter_key(folded: &str) -> String {

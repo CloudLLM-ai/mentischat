@@ -1570,8 +1570,8 @@ impl Client {
     /// # Errors
     ///
     /// [`ClientError::Daemon`]: `invalid_topic`, `not_a_member`,
-    /// `too_many_topics`, `topic_not_found`, `not_an_admin` (another agent's
-    /// topic).
+    /// `too_many_topics` (`reason` `room` or `owner`), `topic_not_found`,
+    /// `not_an_admin` (another agent's topic), `rate_limited`.
     pub async fn set_topic(
         &mut self,
         room: &str,

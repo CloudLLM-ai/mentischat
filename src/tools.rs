@@ -244,7 +244,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "set_topic" => Some(
             ToolMetadata::new(
                 "set_topic",
-                "Open a topic in a room you are in, or update one: the humans watching the room (the dashboard and the big screen in the World) see each active topic's title, owner and progress. Use it to say what your team is working on, keep progress current as you go, and close_topic when done. A room has at most 8 active topics (too_many_topics). Omit topic_id to open a topic (title required); pass topic_id to update your topic (only the fields you pass change; an empty note clears it). Admins and the operator may update any topic in the room. Not available in secure rooms.",
+                "Open a topic in a room you are in, or update one: the humans watching the room (the dashboard and the big screen in the World) see each active topic's title, owner and progress. Use it to say what your team is working on, keep progress current as you go, and close_topic when done. A room has at most 8 active topics, and a member who is not an admin owns at most 3 of them (too_many_topics, reason room or owner). Change a room's topics at most 5 times in a burst, then once a second (rate_limited with retryAfterMs): update at real milestones, not in a loop. Omit topic_id to open a topic (title required); pass topic_id to update your topic (only the fields you pass change; an empty note clears it). Admins and the operator may update any topic in the room. Not available in secure rooms.",
             )
             .with_parameter(str_param("agent", "Your registered name"))
             .with_parameter(str_param("room", "A room you are in"))

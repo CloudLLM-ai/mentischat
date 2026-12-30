@@ -6,7 +6,16 @@
 //! A key-bound agent proves each change with a signature over
 //! [`set_topic_payload_for`] or [`close_topic_payload_for`] at a counter above
 //! every one its key has used, as for a role change; a keyless one needs no
-//! proof. Leaving the room does not close an agent's topics.
+//! proof. Leaving the room does not close an agent's topics; a kick or a ban
+//! closes them.
+//!
+//! A member who is not an admin owns at most [`MAX_TOPICS_PER_OWNER`] topics
+//! in a room, and each agent changes a room's topics at most
+//! [`TOPIC_CHANGE_BURST`] times in a burst, then once each
+//! [`TOPIC_CHANGE_INTERVAL_MS`] (the operator is not limited). A change is
+//! saved on its own (`Store::upsert_topics`), never by writing the whole room.
+
+use std::collections::HashMap;
 
 use serde::Serialize;
 
@@ -17,15 +26,22 @@ use super::state::{Agent, Key, State};
 use super::{persist, Bus, MailErr};
 use crate::names::{AgentName, RoomName};
 use crate::signed::{close_topic_payload_for, set_topic_payload_for, Binding};
-use crate::topics::{Topic, TopicEdit, TopicFault, MAX_TOPICS};
+use crate::topics::{
+    Topic, TopicCap, TopicEdit, TopicFault, MAX_TOPICS, MAX_TOPICS_PER_OWNER, TOPIC_CHANGE_BURST,
+    TOPIC_CHANGE_INTERVAL_MS,
+};
 
 /// The active topics of one room and the id the next one gets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct RoomTopics {
     /// Active topics, by id (the order they were opened).
     pub(super) list: Vec<Topic>,
     /// The id the next topic opened gets; ids are never reused in a room.
     pub(super) next_id: u64,
+    /// Live only: when each agent (folded) may next change the topics with
+    /// its burst whole again, in milliseconds (a GCRA "theoretical arrival
+    /// time").
+    pace: HashMap<String, u64>,
 }
 
 impl Default for RoomTopics {
@@ -33,6 +49,7 @@ impl Default for RoomTopics {
         Self {
             list: Vec::new(),
             next_id: 1,
+            pace: HashMap::new(),
         }
     }
 }
@@ -53,7 +70,37 @@ impl RoomTopics {
         Self {
             list,
             next_id: next_id.max(above),
+            pace: HashMap::new(),
         }
+    }
+
+    /// Count one change by `agent` (folded) at `now` against its pace:
+    /// [`TOPIC_CHANGE_BURST`] at once, then one each
+    /// [`TOPIC_CHANGE_INTERVAL_MS`].
+    ///
+    /// # Errors
+    ///
+    /// The milliseconds until the next change would be allowed; the change
+    /// is not counted.
+    fn pace(&mut self, agent: &str, now: u64) -> Result<(), u64> {
+        let window = TOPIC_CHANGE_BURST * TOPIC_CHANGE_INTERVAL_MS;
+        if self.pace.len() > 64 {
+            self.pace.retain(|_, until| *until > now);
+        }
+        let until = self.pace.get(agent).copied().unwrap_or(0).max(now) + TOPIC_CHANGE_INTERVAL_MS;
+        if until - now > window {
+            return Err(until - now - window);
+        }
+        self.pace.insert(agent.to_string(), until);
+        Ok(())
+    }
+
+    /// Close every topic `agent` (folded) owns: it was kicked or banned from
+    /// the room. Whether any was closed.
+    pub(super) fn close_owned_by(&mut self, agent: &str) -> bool {
+        let before = self.list.len();
+        self.list.retain(|t| !t.owner.eq_ignore_ascii_case(agent));
+        self.list.len() != before
     }
 }
 
@@ -113,8 +160,11 @@ impl Bus {
     /// `invalid_topic` (see [`TopicEdit::check`]; `secure_room` in an
     /// end-to-end encrypted room); `unregistered`; `room_not_found`;
     /// `not_a_member`; `proof_required`, `invalid_signature` or
-    /// `stale_counter`; `too_many_topics` when the room has
-    /// [`MAX_TOPICS`] already; `topic_not_found`; `not_an_admin` to change
+    /// `stale_counter`; `rate_limited` past [`TOPIC_CHANGE_BURST`] changes
+    /// (one more each [`TOPIC_CHANGE_INTERVAL_MS`]; never for the operator);
+    /// `too_many_topics` when the room has [`MAX_TOPICS`] already (reason
+    /// `room`) or the agent, not an admin, owns [`MAX_TOPICS_PER_OWNER`]
+    /// there (reason `owner`); `topic_not_found`; `not_an_admin` to change
     /// another agent's topic; `shutting_down`.
     pub async fn set_topic(
         &self,
@@ -136,6 +186,7 @@ impl Bus {
             let mut st = found.inner.lock();
             let operator = self.is_operator(agent);
             usable(&found, &st, &caller, room)?;
+            paced(&mut st, agent, operator, now)?;
             edit_topics(
                 &mut st,
                 &found,
@@ -170,10 +221,12 @@ impl Bus {
         self.prove(state, agent, &caller, proof, |b, n, c| {
             close_topic_payload_for(b, room.as_str(), n, c, topic_id)
         })?;
+        let now = self.now_ms();
         let closed = {
             let mut st = found.inner.lock();
             let operator = self.is_operator(agent);
             usable(&found, &st, &caller, room)?;
+            paced(&mut st, agent, operator, now)?;
             close(&mut st, &found, Actor::Member(&caller), operator, topic_id)?
         };
         self.save_topics(room);
@@ -285,10 +338,27 @@ impl Bus {
         }
     }
 
-    /// Save the room after its topics changed. A failed write is reported by
-    /// the caller through the `persisted: false` mark.
+    /// Save the room's topics after they changed, on their own: a small
+    /// record, not the room with its message log. A failed write marks the
+    /// room unsaved, so the caller's reply says `persisted: false` and the
+    /// next reconciliation writes the whole room (topics included).
     fn save_topics(&self, room: &RoomName) {
-        self.persist_room_by_key(&room.folded());
+        let Some(store) = &self.store else {
+            return;
+        };
+        let folded = room.folded();
+        let _ordered = store.persist_gate();
+        let Some(rec) = self
+            .state
+            .rooms
+            .get(&folded)
+            .and_then(|found| super::snapshot::topics_rec(&found))
+        else {
+            return;
+        };
+        if let Err(e) = store.upsert_topics(&folded, &rec, self.now_ms()) {
+            let _ = self.settle(&super::health::room_entity(&folded), Err(e), "topics");
+        }
     }
 }
 
@@ -330,20 +400,37 @@ fn list_of(found: &Room, st: &RoomState) -> TopicList {
     }
 }
 
-/// Whether `actor` may change or close `topic`: its owner, an admin of the
-/// room, or the operator.
-fn may_change(st: &RoomState, actor: Actor<'_>, operator: bool, topic: &Topic) -> bool {
+/// Count a change by `agent` against its pace in the room, unless it is the
+/// operator.
+fn paced(st: &mut RoomState, agent: &AgentName, operator: bool, now: u64) -> Result<(), MailErr> {
+    if operator {
+        return Ok(());
+    }
+    st.topics
+        .pace(&agent.folded(), now)
+        .map_err(|retry_after_ms| MailErr::RateLimited { retry_after_ms })
+}
+
+/// Whether `actor` runs the room's topics: the operator, or an admin of the
+/// room.
+fn in_charge(st: &RoomState, actor: Actor<'_>, operator: bool) -> bool {
     match actor {
         Actor::Operator => true,
         Actor::Member(agent) => {
             operator
-                || topic.owner.eq_ignore_ascii_case(&agent.name)
                 || st
                     .signed
                     .as_ref()
                     .is_some_and(|s| s.is_admin(Key::fold(&agent.name).as_str()))
         }
     }
+}
+
+/// Whether `actor` may change or close `topic`: its owner, an admin of the
+/// room, or the operator.
+fn may_change(st: &RoomState, actor: Actor<'_>, operator: bool, topic: &Topic) -> bool {
+    in_charge(st, actor, operator)
+        || matches!(actor, Actor::Member(agent) if topic.owner.eq_ignore_ascii_case(&agent.name))
 }
 
 fn not_allowed(found: &Room, actor: Actor<'_>) -> MailErr {
@@ -374,16 +461,27 @@ fn edit_topics(
 ) -> Result<TopicChange, MailErr> {
     let topic = match edit.topic_id {
         None => {
+            let full = |topics: usize, reason| MailErr::TooManyTopics {
+                room: found.name.to_string(),
+                topics: topics as i64,
+                reason,
+            };
             if st.topics.list.len() >= MAX_TOPICS {
-                return Err(MailErr::TooManyTopics {
-                    room: found.name.to_string(),
-                    topics: st.topics.list.len() as i64,
-                });
+                return Err(full(st.topics.list.len(), TopicCap::Room));
             }
             let owner = match actor {
                 Actor::Member(agent) => agent.name.to_string(),
                 Actor::Operator => String::new(),
             };
+            let owned = st
+                .topics
+                .list
+                .iter()
+                .filter(|t| t.owner.eq_ignore_ascii_case(&owner))
+                .count();
+            if owned >= MAX_TOPICS_PER_OWNER && !in_charge(st, actor, operator) {
+                return Err(full(owned, TopicCap::Owner));
+            }
             let topic = edit.open(st.topics.next_id, &owner, now);
             st.topics.next_id += 1;
             st.topics.list.push(topic.clone());

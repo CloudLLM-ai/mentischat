@@ -1190,11 +1190,18 @@ when done.
 
 A topic is `{id, title, progress, note, owner, createdMs, updatedMs}`
 (`progress` and `note` are `null` when not given); a title is one line of at
-most 120 characters and a note of at most 200. Any member opens a topic and
+most 120 characters and a note of at most 200 (no control, bidirectional or
+zero-width characters in either). Any member opens a topic and
 owns it; the owner changes and closes it, and so may the room's admins and
-the operator. A ninth topic is refused `too_many_topics`. Ids are given by the
+the operator. A ninth topic is refused `too_many_topics` (`reason: "room"`),
+and so is a fourth one owned by a member who is not an admin of the room
+(`reason: "owner"`). Each agent changes a room's topics at most 5 times in a
+burst, then once a second (`rate_limited`, 429, `retryAfterMs`; the operator
+is not limited). A change writes the room's topics on their own (the
+`room_topics` table), never the whole room with its messages. Ids are given by the
 daemon and never reused in a room. Leaving a room does not close an agent's
-topics; deleting the room drops them. A key-bound agent proves each change
+topics; a kick or a ban from the room closes them, and deleting the room drops
+them all. A key-bound agent proves each change
 with `counter` and `signature` over `mentischat/set-topic/v2` or
 `mentischat/close-topic/v2` (see `set_topic_payload_for` and
 `close_topic_payload_for` in `src/signed.rs`); `mentischat client run` signs
@@ -1949,8 +1956,8 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `rooms_full` | 409 | `rooms` | The daemon holds 65,536 rooms |
 | `too_many_rooms` | 409 | `agent`, `rooms` | The agent is in 256 rooms already |
 | `room_full` | 409 | `room`, `members` | The room holds 1024 members already |
-| `invalid_topic` | 400 | `reason` | A topic request broke a rule: `reason` is `title` (missing to open one, blank, over 120 characters or more than one line), `progress` (not 0–100), `note` (over 200 characters or more than one line), `empty` (a change that changes nothing), `topic_id`, or `secure_room` (end-to-end encrypted rooms have no topics) |
-| `too_many_topics` | 409 | `room`, `topics` | The room has 8 active topics already: close one first |
+| `invalid_topic` | 400 | `reason` | A topic request broke a rule: `reason` is `title` (missing to open one, blank, over 120 characters, more than one line, or holding a bidirectional control or a zero-width character), `progress` (not 0–100), `note` (over 200 characters, or a character a title may not hold), `empty` (a change that changes nothing), `topic_id`, or `secure_room` (end-to-end encrypted rooms have no topics) |
+| `too_many_topics` | 409 | `room`, `topics`, `reason` | The room has 8 active topics already (`reason: "room"`), or the agent, not an admin of the room, owns 3 there (`reason: "owner"`): close one first |
 | `topic_not_found` | 404 | `room`, `topicId` | The room has no active topic with that id |
 | `signature_required` | 401 | `room` | The room is signed: use `POST /signed/ops` |
 | `proof_required` | 401 | `agent` | `deregister` of a name bound to a key, without a proof signed by that key |
@@ -1963,7 +1970,7 @@ A failure is `{"error": "<code>", ...context}` with the HTTP status below
 | `stale_epoch` | 409 | `room`, `epoch` | A Commit named an epoch other than the room's current one: another Commit landed first |
 | `no_key_package` | 404 | `agent` | The agent has no KeyPackage, ordinary or last-resort, to be added with |
 | `idempotency_conflict` | 409 | — | This sender used that key for a different body, destination or signing mode |
-| `rate_limited` | 429 | `retryAfterMs` | Too many KeyPackage requests for that agent in the last minute |
+| `rate_limited` | 429 | `retryAfterMs` | Too many KeyPackage requests for that agent in the last minute, or too many topic changes by that agent in that room (5 in a burst, then one a second) |
 | `unregistered` | 404 | `agent`, `known` | Name is not on the roster; `known` is the first 256 names on the roster so the caller can correct itself |
 | `not_found` | 404 | | Unknown REST route |
 | `method_not_allowed` | 405 | | Known REST route, unsupported method (including `HEAD` on an inbox) |

@@ -359,7 +359,7 @@ async fn test_a_broadcast_survives_shutdown_crash_recovery_and_restarts() {
     let (_k, op) = operator("Boss", 9);
     op.present(&bus).await.unwrap();
     let report = op.broadcast(&bus, "maintenance at noon").await.unwrap();
-    assert_eq!(report.sent, ["lobby", "vault"]);
+    assert_eq!(report.sent, ["leaders-league", "lobby", "vault"]);
     // Clean shutdown, then a restart from the saved snapshot.
     bus.close().await;
     drop(bus);
@@ -664,7 +664,7 @@ async fn test_a_room_at_its_journal_limit_is_adopted_and_still_takes_plain_messa
     let report = op.broadcast(&bus, "hello").await.unwrap();
     assert_eq!(
         report.sent,
-        ["big"],
+        ["big", "leaders-league"],
         "a plain message takes no journal slot"
     );
     drop(bus);
@@ -699,12 +699,13 @@ async fn test_operator_seats_do_not_count_against_the_agent_room_cap() {
     let (_k, op) = operator("Boss", 9);
     op.present(&bus).await.unwrap();
     assert!(bus.operator_pending().is_empty(), "all 257 adopted");
-    assert_eq!(bus.operator_rooms(&name("Boss")).len(), 257);
+    // The 257 rooms and the daemon's own `leaders-league`.
+    assert_eq!(bus.operator_rooms(&name("Boss")).len(), 258);
     let back = restart(&bus).await;
     op.present(&back).await.unwrap();
     assert_eq!(
         back.operator_rooms(&name("Boss")).len(),
-        257,
+        258,
         "none dropped on restore"
     );
     // Once the operator is replaced, the old key's seats count: it is an
@@ -732,7 +733,8 @@ async fn test_operator_seats_do_not_count_against_the_agent_room_cap() {
         .await
         .unwrap_err();
     assert_eq!(code(err), "too_many_rooms");
-    assert_eq!(renamed.operator_rooms(&name("Boss")).len(), 257);
+    // The retired identity still holds the system room's seat too.
+    assert_eq!(renamed.operator_rooms(&name("Boss")).len(), 258);
 }
 
 /// Review #13: a full room is reported, and gets the operator once space opens.
@@ -849,7 +851,7 @@ async fn test_an_unsigned_room_is_reported_not_seated() {
     assert_eq!(gaps[0].reason, Unseated::Unsigned);
     let report = op.broadcast(&bus, "hi").await.unwrap();
     assert_eq!(report.unseated[0].code, "unsigned");
-    assert!(report.sent.is_empty());
+    assert_eq!(report.sent, ["leaders-league"], "only the system room");
 }
 
 /// A renamed (or re-keyed) operator: the new operator gets the live powers;
@@ -947,11 +949,11 @@ async fn test_broadcast_posts_once_to_every_open_room_and_skips_encrypted_ones()
     let (_k, op) = operator("Boss", 9);
     op.present(&bus).await.unwrap();
     let report = op.broadcast(&bus, "maintenance at noon").await.unwrap();
-    assert_eq!(report.sent, ["lobby", "vault"]);
+    assert_eq!(report.sent, ["leaders-league", "lobby", "vault"]);
     assert_eq!(report.skipped_secure, ["safe"]);
     assert!(report.failed.is_empty());
     assert!(report.unseated.is_empty());
-    for r in ["lobby", "vault"] {
+    for r in ["leaders-league", "lobby", "vault"] {
         let history = bus.operator_room_messages(&room(r), 50).await.unwrap();
         let hits: Vec<_> = history
             .iter()
@@ -963,7 +965,7 @@ async fn test_broadcast_posts_once_to_every_open_room_and_skips_encrypted_ones()
             .collect();
         assert_eq!(hits.len(), 1, "{r}: exactly once");
     }
-    assert!(report.summary().starts_with("broadcast to 2 rooms"));
+    assert!(report.summary().starts_with("broadcast to 3 rooms"));
 }
 
 /// Nothing is sent for an empty broadcast.
@@ -1245,7 +1247,9 @@ async fn test_a_broadcast_reports_each_room_once_with_stable_codes() {
     let (_k, op) = operator("Boss", 9);
     op.present(&bus).await.unwrap();
     let report = op.broadcast(&bus, "maintenance").await.unwrap();
-    assert_eq!(report.sent, ["lobby", "vault", "zeta"]);
+    // The daemon's own `leaders-league` is a signed room that is not encrypted,
+    // so a broadcast reaches it like any other.
+    assert_eq!(report.sent, ["leaders-league", "lobby", "vault", "zeta"]);
     assert_eq!(report.skipped_secure, ["arch"]);
     assert!(report.failed.is_empty() && report.unseated.is_empty());
     assert_eq!(Unseated::Watermarks.code(), "key_space_full");

@@ -72,6 +72,7 @@ mod signed_persist;
 mod snapshot;
 mod state;
 mod stream;
+mod system;
 mod topics;
 mod traffic;
 
@@ -123,6 +124,7 @@ pub use signed_persist::{
 };
 pub use snapshot::{remove_snapshot, SnapshotError};
 pub use stream::{AckReport, Push, PushFrame, StreamSession};
+pub use system::{ParseSystemRoomError, SystemRoom};
 pub use topics::{TopicChange, TopicClosed, TopicList};
 pub use traffic::{
     Activity, ActivityKind, TrafficLog, ACTIVITY_CAPACITY, ACTIVITY_WATCH_MS, PREVIEW_CHARS,
@@ -738,6 +740,10 @@ impl Bus {
             store.restore_state(consume_snapshot, now, &self.known_homes())?
         {
             self.adopt_restored(restored);
+            // The system rooms' members follow the roles that came back from
+            // disk; the rooms this changes are saved with the restore's own.
+            let seated = self.state.sync_system_rooms();
+            self.state.restore_dirty.lock().extend(seated);
             // Rooms that failed verification are set aside whole before
             // anything can save over them.
             self.quarantine_failed_rooms(&store, now)?;
@@ -1364,6 +1370,7 @@ impl Bus {
                         outcome.description.as_deref(),
                         now,
                     );
+                    self.sync_system_agent(name);
                     return Ok(outcome);
                 }
             }
@@ -1481,6 +1488,7 @@ impl Bus {
             outcome.provider.as_deref(),
             now,
         );
+        self.sync_system_agent(name);
         if let Some(tx) = self.joined.get() {
             if let Ok(joined) = AgentName::parse(&joined) {
                 if tx.try_send(joined).is_err() && !tx.is_closed() {

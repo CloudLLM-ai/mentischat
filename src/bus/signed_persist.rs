@@ -411,6 +411,21 @@ pub(super) fn replay(
     operators: &[PublicKey],
     homes: &[HomeId],
 ) -> Result<Replayed, &'static str> {
+    replay_with(room, rec, retained, operators, homes, &HashSet::new())
+}
+
+/// [`replay`] where the retained messages may also be signed by `extra`: keys
+/// the journal does not name. A system room's members are seated from the
+/// roster, not from records, so their keys are vouched for by the caller (see
+/// [`verified_retained`]).
+pub(super) fn replay_with(
+    room: &str,
+    rec: &SignedRec,
+    retained: &[(&str, &str)],
+    operators: &[PublicKey],
+    homes: &[HomeId],
+    extra: &HashSet<PublicKey>,
+) -> Result<Replayed, &'static str> {
     if rec.journal.len() > MAX_JOURNAL {
         return Err("journal too long");
     }
@@ -491,6 +506,7 @@ pub(super) fn replay(
     if state.pins.is_empty() {
         return Err("room has no members");
     }
+    seen_keys.extend(extra.iter().copied());
     verify_retained(room, retained, &seen_keys, homes, &mut state)?;
     merge_saved_watermarks(&mut state, &rec.watermarks)?;
     state.replaying = false;
@@ -732,6 +748,31 @@ fn verify_retained(
         *mark = (*mark).max(env.counter);
     }
     Ok(())
+}
+
+/// The retained messages of a system room that can be kept: each an envelope
+/// whose signature verifies for its sender and room, under a key `trusts`
+/// says the sender holds or held (the roster and key registry decide, since a
+/// system room's journal names no member). Returns, per message, the key it
+/// is signed with when it is kept. A message that is not kept is dropped by
+/// the caller rather than failing the room: a departed member's history can
+/// outlive the key that vouches for it.
+pub(super) fn verified_retained(
+    room: &str,
+    retained: &[(&str, &str)],
+    homes: &[HomeId],
+    trusts: impl Fn(&str, &PublicKey) -> bool,
+) -> Vec<Option<PublicKey>> {
+    retained
+        .iter()
+        .map(|(from, body)| {
+            let env = Envelope::parse(body).ok()?;
+            let signed = verify_stored(&env.key, &env.signature, homes, |b| {
+                crate::signed::send_payload_for(b, room, from, env.counter, env.body)
+            });
+            (signed && trusts(from, &env.key)).then_some(env.key)
+        })
+        .collect()
 }
 
 /// Fold the saved watermarks in, never lowering what the records proved.

@@ -1144,6 +1144,7 @@ fn clipboard_failure_shows_error_toast() {
 fn sample_rooms() -> Vec<OperatorRoom> {
     vec![
         OperatorRoom {
+            system: None,
             room: "lobby".into(),
             description: Some("General lobby".into()),
             public: true,
@@ -1171,6 +1172,7 @@ fn sample_rooms() -> Vec<OperatorRoom> {
             paused: false,
         },
         OperatorRoom {
+            system: None,
             room: "secret".into(),
             description: Some("Private ops".into()),
             public: false,
@@ -1758,6 +1760,7 @@ async fn operator_room_messages_and_execute_room_action_work_against_real_bus() 
 fn non_admin_private_room_shows_view_only_and_clear_error() {
     let mut dash = dashboard();
     let frostwire = OperatorRoom {
+        system: None,
         room: "frostwire".into(),
         description: None,
         public: false,
@@ -2000,7 +2003,14 @@ async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
     )
     .await
     .unwrap();
-    assert!(bus.operator_view().await.unwrap().rooms.is_empty());
+    // Only the daemon's own `leaders-league` is left.
+    let left = |view: mentischat::bus::OperatorView| {
+        view.rooms
+            .iter()
+            .map(|r| r.room.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left(bus.operator_view().await.unwrap()), ["leaders-league"]);
     bus.close().await;
 
     let restarted = Bus::new(&data)
@@ -2008,7 +2018,10 @@ async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
         .with_signatures_required()
         .with_store(&db)
         .unwrap();
-    assert!(restarted.operator_view().await.unwrap().rooms.is_empty());
+    assert_eq!(
+        left(restarted.operator_view().await.unwrap()),
+        ["leaders-league"]
+    );
 }
 
 /// The Rooms tab splits the left pane horizontally into Rooms (top) and
@@ -2696,6 +2709,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
 
     // 2. Encrypted room & unsigned room & adminless non-admin room guards.
     let mut enc_room = OperatorRoom {
+        system: None,
         room: "e2e".into(),
         public: false,
         signed: true,
@@ -2715,6 +2729,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         newest: 0,
     };
     let unsigned_room = OperatorRoom {
+        system: None,
         room: "legacy".into(),
         public: true,
         signed: false,
@@ -2729,6 +2744,7 @@ fn tui_covers_guards_participant_errors_prompts_and_popup_controls() {
         newest: 0,
     };
     let adminless_room = OperatorRoom {
+        system: None,
         room: "orphan".into(),
         public: false,
         signed: true,
@@ -3158,6 +3174,7 @@ fn a_minted_token_can_be_copied_inside_a_join_prompt() {
 /// tests below; the operator (`operator`) is neither a member nor an admin.
 fn join_room(name: &str, public: bool) -> OperatorRoom {
     OperatorRoom {
+        system: None,
         room: name.into(),
         description: None,
         public,
@@ -3563,7 +3580,15 @@ fn mouse_composer_posts_verified_multiline_message_on_real_bus() {
     dash.on_key(KeyCode::Char('n'), KeyModifiers::NONE);
     dash.on_paste("lounge Talking to agents");
     dash.on_key(KeyCode::Enter, KeyModifiers::NONE);
-    let rooms = rt.block_on(bus.operator_view()).unwrap().rooms;
+    // The daemon's own `leaders-league` is in the view too; this test is about the new room.
+    let rooms: Vec<_> = rt
+        .block_on(bus.operator_view())
+        .unwrap()
+        .rooms
+        .into_iter()
+        .filter(|r| r.room == "lounge")
+        .collect();
+    assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].description.as_deref(), Some("Talking to agents"));
     dash.update_rooms(rooms, None);
     let (x, y) = find(&painted(&mut dash, 140, 36), "Click or Tab to type");

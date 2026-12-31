@@ -24,7 +24,7 @@ use super::clock::Clock;
 use super::journal::MailRec;
 use super::log::{json_len, Msg, Target};
 use super::rooms::{Member, Room, RoomState};
-use super::signed_persist::{replay, Replayed, SignedRec, MAX_JOURNAL};
+use super::signed_persist::{replay_with, verified_retained, Replayed, SignedRec, MAX_JOURNAL};
 use super::state::{convo_key, Agent, AgentMeta, HeldKey, Hold, Key, State};
 use super::{
     Bus, Retention, MAX_PENDING_PER_AGENT, MAX_ROOMS, MAX_ROOMS_PER_AGENT, MAX_ROOM_MEMBERS,
@@ -949,6 +949,7 @@ struct RoomLog {
 /// saved cursors imply, then its invitations. Returns how many entries it
 /// dropped for being invalid or over a cap (the whole room counts as one).
 fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
+    let mut rec = rec;
     let Ok(room_name) = RoomName::parse(&rec.name) else {
         return set_aside(state, rec, "the room's name is not valid");
     };
@@ -967,6 +968,14 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     // A signed room is rebuilt by replaying and re-verifying its signed
     // records; one that does not verify is rejected whole, here, before it
     // claims anything.
+    let system = super::SystemRoom::of(&room_name);
+    // A system room's members are not in its journal: the messages it keeps
+    // are the ones the roster and key registry vouch for, and the members are
+    // seated again from the roles on disk.
+    let vouched = match (system, &rec.signed) {
+        (Some(_), Some(_)) => Some(keep_vouched(state, &key, &mut rec)),
+        _ => None,
+    };
     let replayed = match &rec.signed {
         None => None,
         Some(saved) => {
@@ -976,8 +985,16 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
                 .map(|m| (m.from.as_str(), m.body.as_str()))
                 .collect();
             let operators = state.operator_keys.read().clone();
-            match replay(&key, saved, &retained, &operators, &state.homes) {
-                Ok(replayed) => Some(replayed),
+            let extra = vouched.unwrap_or_default();
+            match replay_with(&key, saved, &retained, &operators, &state.homes, &extra) {
+                Ok(mut replayed) => {
+                    if let Some(which) = system {
+                        let saved: Vec<String> =
+                            rec.members.iter().map(|m| m.name.clone()).collect();
+                        state.reseat_restored_system(&mut replayed.state, which, &saved);
+                    }
+                    Some(replayed)
+                }
                 Err(why) => {
                     tracing::error!(room = %rec.name, why, "a signed room failed verification; it is set aside, not restored");
                     state.quarantine.lock().push((rec, why.to_string()));
@@ -1093,6 +1110,7 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         name,
         private,
         description,
+        system,
         oldest: st.oldest.clone(),
         inner: parking_lot::Mutex::new(st),
     });
@@ -1112,6 +1130,25 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
         state.release_bytes(reserved);
         skipped + 1
     }
+}
+
+/// A system room's retained messages, cut down to those the roster and key
+/// registry vouch for (see [`verified_retained`]); returns the keys they are
+/// signed with, which the replay accepts for them.
+fn keep_vouched(state: &State, key: &str, rec: &mut RoomRec) -> HashSet<PublicKey> {
+    let retained: Vec<(&str, &str)> = rec
+        .messages
+        .iter()
+        .map(|m| (m.from.as_str(), m.body.as_str()))
+        .collect();
+    let verdicts = verified_retained(key, &retained, &state.homes, |from, k| {
+        state.trusts_sender_key(from, k)
+    });
+    let keys: HashSet<PublicKey> = verdicts.iter().flatten().copied().collect();
+    let mut kept = verdicts.iter();
+    rec.messages
+        .retain(|_| kept.next().is_some_and(Option::is_some));
+    keys
 }
 
 /// Install a replayed signed room's state in `st`, trimmed to what is really

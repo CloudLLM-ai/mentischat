@@ -116,6 +116,11 @@ pub struct OperatorRoom {
     pub newest: u64,
     /// An admin paused it: only admins can speak and nobody can join.
     pub paused: bool,
+    /// Which system room this is (`"leaders-league"`); absent for an
+    /// ordinary room. Its members follow the chain of command and nothing
+    /// can be managed by hand in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<super::SystemRoom>,
 }
 
 /// One retained room message decoded for the local operator's live viewer.
@@ -518,6 +523,7 @@ impl Bus {
                     messages: st.log.len(),
                     newest: st.log.back().map_or(0, |m| m.id),
                     paused: signed.is_some_and(|s| s.paused),
+                    system: room.system,
                 })
             })
             .collect();

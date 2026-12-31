@@ -137,6 +137,14 @@ fn table() -> Vec<(MailboxError, &'static str, StatusCode, Vec<&'static str>)> {
             vec!["agent", "room"],
         ),
         (
+            E::SystemRoom {
+                room: s("leaders-league"),
+            },
+            "system_room",
+            S::FORBIDDEN,
+            vec!["room"],
+        ),
+        (
             E::RoomsFull { rooms: 9 },
             "rooms_full",
             S::CONFLICT,

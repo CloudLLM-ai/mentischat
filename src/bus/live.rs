@@ -200,6 +200,8 @@ pub struct LiveRoom {
     /// The room's active topics, by id; always empty in an end-to-end
     /// encrypted room.
     pub topics: Vec<crate::topics::Topic>,
+    /// Which system room this is; `None` for an ordinary room.
+    pub system: Option<super::SystemRoom>,
 }
 
 /// The roster and the rooms at one moment, for the event stream.
@@ -346,6 +348,7 @@ impl Bus {
                     last_id,
                     founded,
                     topics,
+                    system: room.system,
                 })
             })
             .collect();

@@ -200,6 +200,11 @@ pub(super) struct SignedState {
     demoted_adopts: HashSet<String>,
     /// True while a journal replays (see [`adopted`](Self::adopted)).
     pub(super) replaying: bool,
+    /// A system room (see [`SystemRoom`](super::SystemRoom)): the seats of
+    /// its members come from the roster's roles, not from signed records, so
+    /// they and their departures and key rotations are never journaled (see
+    /// the notes in `system.rs`).
+    pub(super) system: bool,
 }
 
 /// The daemon's operator as the room rules know it: its folded name and the
@@ -370,6 +375,7 @@ impl SignedState {
             adopted: HashMap::new(),
             demoted_adopts: HashSet::new(),
             replaying: false,
+            system: false,
         }
     }
 
@@ -481,6 +487,49 @@ impl SignedState {
         self.pins.insert(name.to_string(), key);
         self.seats.insert(name.to_string(), self.next_seat);
         self.next_seat += 1;
+    }
+
+    /// Whether `name` (folded) holds the operator's own seat, made by a signed
+    /// `adopt` or by founding the room: not the roster's to move.
+    pub(super) fn holds_adopted_seat(&self, name: &str) -> bool {
+        self.adopted.contains_key(name)
+    }
+
+    /// Whether a daemon-derived seat under `key` fits (see
+    /// [`seat_unjournaled`](Self::seat_unjournaled)): the key has a watermark
+    /// already or there is a free one, and the seat count stays in bounds.
+    pub(super) fn can_seat_unjournaled(&self, key: &PublicKey) -> bool {
+        (self.watermarks.contains_key(key) || self.watermarks.len() < MAX_WATERMARKS)
+            && self.pins.len() < MAX_ROOM_MEMBERS + 1
+    }
+
+    /// Pin `key` for `name` (folded) in a system room without a journal
+    /// record: a seat the daemon derives from the roster. Keeps the member's
+    /// original seat number if it holds one, and gives the key a counter
+    /// watermark so its signed messages are admitted (and replays refused).
+    pub(super) fn seat_unjournaled(&mut self, name: &str, key: PublicKey) {
+        self.pins.insert(name.to_string(), key);
+        if !self.seats.contains_key(name) {
+            self.seats.insert(name.to_string(), self.next_seat);
+            self.next_seat += 1;
+        }
+        self.watermarks.entry(key).or_insert(0);
+    }
+
+    /// Restore of a system room: keep only the seats a signed `adopt` (or the
+    /// operator's founding `create`) made, the operator's. Every other seat
+    /// is derived again from the roster's roles.
+    pub(super) fn keep_only_adopted_seats(&mut self) {
+        let adopted = self.adopted.clone();
+        let names: Vec<String> = self
+            .pins
+            .iter()
+            .filter(|(n, k)| adopted.get(*n) != Some(*k))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in names {
+            self.unseat(&name);
+        }
     }
 
     /// Forget the member `name` (folded): its pin, its seat and its role.
@@ -894,7 +943,9 @@ impl RoomState {
         if let Some(signed) = self.signed.as_mut() {
             if signed.pins.contains_key(folded) {
                 signed.unseat(folded);
-                signed.record(&OpRec::dropped(folded));
+                if !signed.system {
+                    signed.record(&OpRec::dropped(folded));
+                }
             }
         }
     }
@@ -1038,6 +1089,10 @@ pub struct SignedRoomInfo {
     /// An admin paused the room: only admins can speak and nobody can join.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Which system room this is (`"leaders-league"`); absent for an
+    /// ordinary room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<super::SystemRoom>,
 }
 
 /// Most KeyPackages the daemon keeps for one agent; publishing more drops the
@@ -1176,6 +1231,8 @@ impl Bus {
         };
         drop(holds);
         self.persist_agent_by_key(&agent.folded());
+        // A Leader or Chief that had no key could not be seated until now.
+        self.sync_system_agent(agent);
         Ok(binding)
     }
 
@@ -1381,6 +1438,55 @@ impl Bus {
         req: SignedRequest,
         retry: Option<&super::retry::Attempt>,
     ) -> Result<SignedOutcome, MailErr> {
+        self.signed_op_with(req, retry, false)
+    }
+
+    /// The operator's founding of a system room: its own signed `create` of
+    /// a reserved name, which no other creation of that name can pass. The
+    /// daemon's operator calls this (see `dashboard::operator`); every other
+    /// caller of a reserved name is refused `room_exists`.
+    ///
+    /// # Errors
+    ///
+    /// As [`signed_op`](Self::signed_op); `room_exists` unless the request is
+    /// a private `create` of a system room's name signed by the daemon's
+    /// current operator.
+    pub async fn signed_op_founding(&self, req: SignedRequest) -> Result<SignedOutcome, MailErr> {
+        self.signed_op_with(req, None, true)
+    }
+
+    /// What a signed operation on a system room may be: a member's `send`,
+    /// the operator's own `adopt`, and the operator's founding `create`
+    /// (`founding`). Anything else is a manual management operation, refused.
+    fn guard_system_op(
+        &self,
+        state: &State,
+        agent: &Agent,
+        key: PublicKey,
+        (room, op): (&RoomName, &SignedOp),
+        founding: bool,
+    ) -> Result<(), MailErr> {
+        if super::SystemRoom::of(room).is_none() {
+            return Ok(());
+        }
+        match op {
+            SignedOp::Send { .. } | SignedOp::Adopt => Ok(()),
+            SignedOp::Create { public: false, .. } if founding && state.is_operator(agent, key) => {
+                Ok(())
+            }
+            SignedOp::Create { .. } | SignedOp::CreateSecure { .. } => Err(MailErr::RoomExists {
+                room: room.to_string(),
+            }),
+            _ => Err(state.refuse_system(room, agent)),
+        }
+    }
+
+    fn signed_op_with(
+        &self,
+        req: SignedRequest,
+        retry: Option<&super::retry::Attempt>,
+        founding: bool,
+    ) -> Result<SignedOutcome, MailErr> {
         // Shared with every other send until the op is applied: see
         // `Bus::close`, which waits for it so an accepted op is snapshotted.
         let _gate = self.send_gate.enter();
@@ -1393,6 +1499,7 @@ impl Bus {
                 .payload_for(b, req.room.as_str(), req.agent.as_str(), req.counter)
         })?;
         let (room, counter) = (&req.room, req.counter);
+        self.guard_system_op(state, &agent, key, (room, &req.op), founding)?;
         // The journal record, built for every operation but a plain message
         // (only Commits among sends are journaled), so ordinary sends copy nothing.
         let entry = match &req.op {
@@ -2076,7 +2183,10 @@ impl State {
     /// room there is). A retired operator key, or any other agent, is held to
     /// the cap like everyone.
     pub(super) fn at_room_cap(&self, agent: &Agent, held: &super::state::AgentState) -> bool {
-        held.rooms.len() >= MAX_ROOMS_PER_AGENT && !self.is_current_operator(agent, held.key)
+        // A system room is the daemon's, not the agent's choice: it does not
+        // count against the cap.
+        let own = held.rooms.iter().filter(|r| r.system.is_none()).count();
+        own >= MAX_ROOMS_PER_AGENT && !self.is_current_operator(agent, held.key)
     }
 
     /// Whether `agent` holding `key` is the daemon's current operator: the
@@ -2347,7 +2457,9 @@ impl State {
             if promised {
                 signed.pins.insert(name.to_string(), rotation.new);
                 signed.watermarks.entry(rotation.new).or_insert(0);
-                signed.record(&OpRec::rotated(agent, rotation));
+                if !signed.system {
+                    signed.record(&OpRec::rotated(agent, rotation));
+                }
             } else {
                 drop(st);
                 late.push(room.clone());
@@ -2469,7 +2581,9 @@ impl State {
                         for link in &links {
                             signed.pins.insert(name.clone(), link.new);
                             signed.watermarks.entry(link.new).or_insert(0);
-                            signed.record(&OpRec::rotated(&spelling, link));
+                            if !signed.system {
+                                signed.record(&OpRec::rotated(&spelling, link));
+                            }
                         }
                         changed = true;
                     }
@@ -2508,6 +2622,7 @@ impl State {
         let founder = Key::fold(&agent.name);
         let mut signed =
             SignedState::founded(founder.as_str(), key, (public, secure), counter, entry);
+        signed.system = super::SystemRoom::of(room).is_some();
         // A room the operator founds is its own: the signed `create` seats it,
         // so it is adopted from the start (a replay reads it the same way).
         if !secure && self.is_operator(agent, key) {
@@ -3057,6 +3172,7 @@ impl State {
                 .get(Key::fold(&agent.name).as_str())
                 .and_then(|k| signed.watermarks.get(k).copied()),
             paused: signed.paused,
+            system: found.system,
         })
     }
 }

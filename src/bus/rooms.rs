@@ -187,6 +187,9 @@ pub(super) struct Room {
     /// Invite-only and unlisted.
     pub private: bool,
     pub description: Option<String>,
+    /// The system room this is, from its reserved name; `None` for every
+    /// ordinary room. Immutable, so readable without the room's lock.
+    pub system: Option<super::SystemRoom>,
     /// [`RoomState::oldest`], readable without the room's lock.
     pub oldest: Arc<AtomicU64>,
     pub inner: Mutex<RoomState>,
@@ -319,6 +322,7 @@ impl RoomState {
             private: room.private,
             members: names.into_iter().map(|(_, m)| m.name.to_string()).collect(),
             paused: self.signed.as_ref().is_some_and(|s| s.paused),
+            system: room.system,
         }
     }
 }
@@ -618,7 +622,19 @@ impl State {
         private: bool,
         description: Option<String>,
     ) -> Result<RoomInfo, MailErr> {
+        self.refuse_reserved(room)?;
         self.create_room_with(agent, room, private, description, None)
+    }
+
+    /// `room_exists` for a name the daemon keeps for a system room, whoever
+    /// asks: the name is reserved even before (or after) the room exists.
+    pub(super) fn refuse_reserved(&self, room: &RoomName) -> Result<(), MailErr> {
+        match super::SystemRoom::of(room) {
+            Some(_) => Err(MailErr::RoomExists {
+                room: room.to_string(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// [`create_room`](Self::create_room), optionally as a signed room whose
@@ -659,6 +675,7 @@ impl State {
             name: room.as_str().into(),
             private,
             description,
+            system: super::SystemRoom::of(room),
             oldest: state.oldest.clone(),
             inner: Mutex::new(state),
         });
@@ -711,6 +728,9 @@ impl State {
         room: &RoomName,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.live_room(room)?;
+        if found.system.is_some() {
+            return Err(self.refuse_system(room, agent));
+        }
         let key = Key::fold(&agent.name);
         let info = {
             // Agent before room, per the lock order: a pull holds the agent
@@ -763,6 +783,9 @@ impl State {
         invitee: &Agent,
     ) -> Result<RoomInfo, MailErr> {
         let found = self.live_room(room)?;
+        if found.system.is_some() {
+            return Err(self.refuse_system(room, agent));
+        }
         let mut st = found.inner.lock();
         if st.retired || st.member(agent).is_none() {
             return Err(not_in_room(&found, &st, agent, room));
@@ -793,6 +816,9 @@ impl State {
     /// Take `agent` out of `room`, deleting the room with its last member.
     pub(super) fn leave_room(&self, agent: &Arc<Agent>, room: &RoomName) -> Result<bool, MailErr> {
         let found = self.live_room(room)?;
+        if found.system.is_some() {
+            return Err(self.refuse_system(room, agent));
+        }
         let emptied = {
             let mut st = found.inner.lock();
             if st.retired || st.member(agent).is_none() {
@@ -888,6 +914,11 @@ impl State {
     /// take it out of the maps. Looks at this room only, so deleting rooms
     /// costs the same however many exist.
     pub(super) fn reap_room(&self, room: &Arc<Room>) {
+        // A system room outlives its members: it is the daemon's, and is
+        // seated again as roles change.
+        if room.system.is_some() {
+            return;
+        }
         let names = {
             let mut st = room.inner.lock();
             if !st.members.is_empty() || st.retired {
@@ -1285,6 +1316,7 @@ fn visible_entry(room: &Room, key: &str) -> Option<RoomEntry> {
         members: st.members.len(),
         joined: member.is_some(),
         unread: member.map_or(0, |m| st.backlog(m).0),
+        system: room.system,
     })
 }
 

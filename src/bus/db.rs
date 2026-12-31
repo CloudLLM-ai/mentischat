@@ -2775,18 +2775,26 @@ fn refuse_development_grants(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Whether the room record `room` (JSON) has an unsigned `operator` or
-/// `operator_revoked` record in its signed journal.
+/// `operator_revoked` record in its signed journal. A system room never
+/// counts: its seats are derived from roles and the daemon rebuilds it on
+/// restore, keeping only the operator's own seat.
 fn room_has_unsigned_grant(room: &serde_json::Value) -> bool {
-    room.pointer("/signed/journal")
-        .and_then(|j| j.as_array())
-        .is_some_and(|journal| {
-            journal.iter().any(|r| {
-                matches!(
-                    r.get("kind").and_then(|k| k.as_str()),
-                    Some("operator" | "operator_revoked")
-                )
+    let is_system = room
+        .get("name")
+        .and_then(|n| n.as_str())
+        .is_some_and(|n| super::SystemRoom::of_folded(&n.to_ascii_lowercase()).is_some());
+    !is_system
+        && room
+            .pointer("/signed/journal")
+            .and_then(|j| j.as_array())
+            .is_some_and(|journal| {
+                journal.iter().any(|r| {
+                    matches!(
+                        r.get("kind").and_then(|k| k.as_str()),
+                        Some("operator" | "operator_revoked")
+                    )
+                })
             })
-        })
 }
 
 /// The name of the room record `room` (JSON), `?` when it has none.

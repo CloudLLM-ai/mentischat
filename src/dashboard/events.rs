@@ -15,12 +15,12 @@
 //!
 //! | event | `data` |
 //! |---|---|
-//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot, topics}], agents:[<agent record>], operator}` |
+//! | `snapshot` (first, and again after `resync`) | `{rooms:[{room, members, admins, private, secure, paused, setAside, lastId, perMinute, lot, topics, system}], agents:[<agent record>], operator}` |
 //! | `message` | `{kind:"room"\|"direct", room?, from, to?, id, ts, verified, body?}` |
 //! | `join`, `leave` | `{room, agent}` |
 //! | `presence` | `{agent, listening, awake, activeAgoSecs, watchers}` |
 //! | `agent` | `<agent record>` plus `change:"registered"\|"updated"`, or `{agent, role, lead, change:"deregistered"}` |
-//! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot, topics}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, `{room, change:"members", members, admins}`, or `{room, change:"topics", topics}` |
+//! | `room` | `{room, change:"created", private, secure, paused, members, admins, lot, topics, system}`, `{room, change:"deleted"\|"setAside"\|"paused"\|"resumed"}`, `{room, change:"members", members, admins}`, or `{room, change:"topics", topics}` |
 //! | `resync` | `{}` |
 //!
 //! * **`<agent record>`** is one object shape everywhere an agent is
@@ -43,6 +43,10 @@
 //!   `body`, nor a `verified`: it is `{kind, room, from, id, ts}` only. `id`
 //!   is the message id, `ts` is RFC 3339 UTC. Direct messages show `from`
 //!   and `to`, and a `body` under the same rule as a room message.
+//! * **`system`** is which system room the room is (`"leaders-league"`, the
+//!   Leaders-League Stadium: every Leader, Chief of Staff and the Conductor,
+//!   seated by the chain of command and managed by nobody) and `null` for an
+//!   ordinary room. A client draws a system room as its own building.
 //! * **`topics`** is the room's active topics, by id, each
 //!   `{id, title, progress, note, owner, createdMs, updatedMs}` (see
 //!   [`crate::topics::Topic`]; `progress` and `note` are `null` when not
@@ -482,6 +486,7 @@ fn snapshot_json(
                 "private": r.private, "secure": r.secure, "paused": r.paused,
                 "setAside": false, "lastId": r.last_id,
                 "perMinute": rate.per_minute(&r.name, sec), "topics": r.topics,
+                "system": r.system,
             })
         })
         .collect();
@@ -536,7 +541,7 @@ fn diff(
                     "room": r.name, "change": "created", "private": r.private,
                     "secure": r.secure, "paused": r.paused,
                     "members": r.members, "admins": r.admins, "lot": lots.get(i),
-                    "topics": r.topics,
+                    "topics": r.topics, "system": r.system,
                 }),
             ));
             continue;
@@ -755,6 +760,7 @@ mod tests {
             last_id: 0,
             founded: None,
             topics: vec![],
+            system: None,
         }
     }
 
@@ -1057,6 +1063,7 @@ mod tests {
                 last_id: 0,
                 founded: None,
                 topics: vec![],
+                system: None,
             }],
             ..Default::default()
         };
@@ -1071,6 +1078,7 @@ mod tests {
                 last_id: 0,
                 founded: None,
                 topics: vec![],
+                system: None,
             }],
             ..Default::default()
         };

@@ -142,18 +142,23 @@ async fn test_quarantine_is_idempotent_across_repeated_starts() {
     assert_eq!(quarantined(dir.path()).len(), 1);
 }
 
+/// Push an unsigned `operator` grant record into the journal of the room
+/// called `room` in the snapshot `snap`.
+fn add_unsigned_grant(snap: &mut Value, room: &str) {
+    let rooms = snap["rooms"].as_array_mut().unwrap();
+    let found = rooms.iter_mut().find(|r| r["name"] == room).unwrap();
+    found["signed"]["journal"].as_array_mut().unwrap().push(
+        json!({"agent": "boss", "key": Keypair::from_seed([9; 32]).public().to_hex(),
+                 "counter": 0, "signature": "", "kind": "operator"}),
+    );
+}
+
 /// An obsolete unsigned grant in `snapshot.json` is refused like one in the
 /// database: nothing is opened, copied or removed.
 #[tokio::test]
 async fn test_a_legacy_snapshot_with_an_unsigned_grant_is_refused_untouched() {
     let mut snap: Value = serde_json::from_slice(&legacy_snapshot().await).unwrap();
-    snap["rooms"][0]["signed"]["journal"]
-        .as_array_mut()
-        .unwrap()
-        .push(
-            json!({"agent": "boss", "key": Keypair::from_seed([9; 32]).public().to_hex(),
-                     "counter": 0, "signature": "", "kind": "operator"}),
-        );
+    add_unsigned_grant(&mut snap, "lobby");
     let bytes = snap.to_string().into_bytes();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
@@ -299,5 +304,40 @@ async fn test_a_pinned_room_with_an_empty_member_list_is_quarantined_not_deleted
         kept.iter()
             .any(|(n, raw)| n == "lobby" && raw.contains("alice")),
         "the room is kept whole: {kept:?}"
+    );
+}
+
+/// A system room's seats are derived from roles and never journaled, so the
+/// development-grants check passes it over: a legacy snapshot that holds the
+/// founded `leaders-league` (here with a stray grant record in its journal)
+/// is imported, while the same record in a user room is still refused.
+#[tokio::test]
+async fn test_a_legacy_snapshot_with_the_leaders_league_is_imported_not_refused() {
+    let mut snap: Value = serde_json::from_slice(&legacy_snapshot().await).unwrap();
+    let names: Vec<&str> = snap["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(names.contains(&"leaders-league"), "{names:?}");
+    add_unsigned_grant(&mut snap, "leaders-league");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snapshot.json"), snap.to_string()).unwrap();
+    let bus = open(dir.path()).expect("the league's journal is not a development grant");
+    assert!(bus
+        .signed_room_info(&name("alice"), &room("lobby"))
+        .await
+        .is_ok());
+
+    add_unsigned_grant(&mut snap, "lobby");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("snapshot.json"), snap.to_string()).unwrap();
+    let err = open(dir.path())
+        .err()
+        .expect("a user room's grant is refused");
+    assert!(
+        matches!(&err, StoreError::DevelopmentGrants { rooms } if rooms == &["lobby"]),
+        "{err:?}"
     );
 }

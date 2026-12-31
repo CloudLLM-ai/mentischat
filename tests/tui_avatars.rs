@@ -47,6 +47,7 @@ fn chat(support: ColorSupport) -> Dashboard {
     });
     dash.set_avatar_colors(support);
     let room = OperatorRoom {
+        system: None,
         room: "lobby".into(),
         description: None,
         public: true,
@@ -133,6 +134,7 @@ fn test_no_color_shows_the_glyph_without_colour() {
 fn test_case_variants_share_one_badge() {
     let mut dash = chat(ColorSupport::TrueColor);
     let room = OperatorRoom {
+        system: None,
         room: "lobby".into(),
         description: None,
         public: true,

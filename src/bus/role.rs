@@ -134,6 +134,7 @@ impl Bus {
             self.save_role(&key, &mut outcome.warnings);
         }
         self.save_role(&dest, &mut outcome.warnings);
+        self.sync_system_agent(recipient);
         Ok(outcome)
     }
 
@@ -162,6 +163,7 @@ impl Bus {
         let mut outcome = store_role(&agent, role);
         drop(holds);
         self.save_role(&key, &mut outcome.warnings);
+        self.sync_system_agent(name);
         Ok(outcome)
     }
 }

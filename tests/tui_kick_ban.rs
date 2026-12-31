@@ -26,6 +26,7 @@ fn member(agent: &str, role: Role) -> OperatorMember {
 
 fn room(name: &str, members: Vec<OperatorMember>) -> OperatorRoom {
     OperatorRoom {
+        system: None,
         room: name.into(),
         description: None,
         public: false,

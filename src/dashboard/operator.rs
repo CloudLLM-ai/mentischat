@@ -184,6 +184,7 @@ impl Operator {
     /// can take it now. A room that refuses is left for the next round (it is
     /// reported by [`Bus::operator_coverage`]). Returns how many were seated.
     async fn adopt_all(&self, bus: &Bus, counter: &mut u64) -> usize {
+        self.found_system_rooms(bus, counter).await;
         let mut seated = 0;
         for name in bus.operator_pending() {
             let Ok(room) = RoomName::parse(&name) else {
@@ -195,6 +196,30 @@ impl Operator {
             }
         }
         seated
+    }
+
+    /// Found every system room the daemon lacks (the Leaders-League Stadium
+    /// on a fresh data folder, or one that was lost), as the operator's own
+    /// signed, private `create`, then make every system room's members follow
+    /// the roster's roles. A no-op for an agent that is not the daemon's
+    /// operator and once the rooms exist.
+    async fn found_system_rooms(&self, bus: &Bus, counter: &mut u64) {
+        if !bus.is_operator(&self.name) {
+            return;
+        }
+        for which in bus.missing_system_rooms() {
+            let create = SignedOp::Create {
+                description: which.description().to_string(),
+                public: false,
+            };
+            if let Err(e) = self
+                .submit_as(bus, &which.room_name(), create, counter, true)
+                .await
+            {
+                tracing::error!(room = which.as_str(), error = %e, "the operator could not found a system room");
+            }
+        }
+        bus.sync_system_rooms();
     }
 
     /// Seat the operator in every room that needs it and can take it now:
@@ -339,6 +364,19 @@ impl Operator {
         op: SignedOp,
         counter: &mut u64,
     ) -> Result<SignedOutcome, MailboxError> {
+        self.submit_as(bus, room, op, counter, false).await
+    }
+
+    /// [`submit`](Self::submit), as the founding of a system room when
+    /// `founding` (the one creation of a reserved name the bus admits).
+    async fn submit_as(
+        &self,
+        bus: &Bus,
+        room: &RoomName,
+        op: SignedOp,
+        counter: &mut u64,
+        founding: bool,
+    ) -> Result<SignedOutcome, MailboxError> {
         for attempt in 0..2 {
             *counter = micros_now().max(*counter + 1);
             let request = SignedRequest {
@@ -353,7 +391,12 @@ impl Operator {
                 )),
                 op: op.clone(),
             };
-            match bus.signed_op(request).await {
+            let applied = if founding {
+                bus.signed_op_founding(request).await
+            } else {
+                bus.signed_op(request).await
+            };
+            match applied {
                 Err(MailboxError::StaleCounter { last, .. }) if attempt == 0 => {
                     *counter = (*counter).max(last);
                 }
@@ -473,6 +516,11 @@ impl Operator {
         audience: Option<PublicKey>,
         ttl: Option<Duration>,
     ) -> Result<SignedInvite, MailboxError> {
+        if crate::bus::SystemRoom::of(room).is_some() {
+            return Err(MailboxError::SystemRoom {
+                room: room.to_string(),
+            });
+        }
         let mut counter = self.last_counter.lock().await;
         self.ensure(bus, &mut counter).await?;
         self.adopt_if_needed(bus, room, &mut counter).await;

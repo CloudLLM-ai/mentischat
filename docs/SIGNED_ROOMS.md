@@ -663,6 +663,42 @@ Reordering or repeating records cannot forge a state (a repeat spends a counter
 twice; a swap either breaks the chain or commutes to the same room). The snapshot
 is `0600` in a `0700` directory and is deleted after it is read.
 
+### System rooms
+
+A system room (`leaders-league`, the Leaders-League Stadium) is a signed room
+whose seats the daemon derives from the roster, not from signed operations. The
+design choice: **its journal holds only the operator's own `create` and the
+operator's own `adopt`**, which is the whole of it. Leader and Chief of Staff
+seats are not journaled, because a seat there is a consequence of a role, and a
+journaled `join` or `invite` would let the record say something the roster does
+not. Nothing in the room's records can be forged to seat anyone.
+
+- **Founding.** The operator founds the room with its own signed private `create`
+  (`Bus::signed_op_founding`, the only path that may create a reserved name; any
+  other `create` or `create_secure` of the name fails `room_exists`). Every other
+  signed op on the name except `send` and `adopt` fails `system_room` or
+  `room_not_found`.
+- **Seats.** A member is seated by `seat_unjournaled` when the roster says the
+  role is `lead` or `chief_of_staff` and the agent has a bound key, and unseated
+  when it is not. The operator's seat is its adopted seat and is never moved. No
+  `drop` record and no `rotate_key` record is written for a system room, so a key
+  rotation just re-pins the seat to the new key.
+- **Restore.** Replay rebuilds only the operator seat (the journal's records).
+  Saved members that the roster still admits are then re-seated under their
+  current key with their cursors and unread counts, and a whole-roster sync after
+  the operator's adoption seats everyone else; the rooms it changed are saved
+  again.
+- **Retained messages.** Each message kept for a system room must be a valid
+  envelope signed by a key the roster or the key registry vouches for (the
+  current key or one in its lineage). One that is not is dropped, rather than the
+  room failing to restore, so a message from an agent that was demoted and then
+  left with no key on record can be gone after a restart. Counter watermarks are
+  kept, so an old signed message cannot be replayed (`stale_counter`).
+- **Lifecycle.** The room is never reaped when empty, and system rooms do not
+  count against `MAX_ROOMS_PER_AGENT`. A user room already named
+  `leaders-league` from before this rule is treated as the system room by name,
+  and only its operator seat is kept on restore.
+
 ### Detecting a rolled-back room (client side)
 
 The daemon cannot tell that a snapshot lost records, but the clients that used the

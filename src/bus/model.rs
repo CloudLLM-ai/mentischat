@@ -730,6 +730,10 @@ pub struct RoomInfo {
     /// An admin paused the room: only admins can speak and nobody can join.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Which system room this is (`"leaders-league"`); absent for an
+    /// ordinary room. See [`SystemRoom`](super::SystemRoom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<super::SystemRoom>,
 }
 
 /// One row of `list_rooms`.
@@ -748,6 +752,10 @@ pub struct RoomEntry {
     pub joined: bool,
     /// Unread room messages for the asking agent; 0 unless `joined`.
     pub unread: usize,
+    /// Which system room this is (`"leaders-league"`); absent for an
+    /// ordinary room. See [`SystemRoom`](super::SystemRoom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<super::SystemRoom>,
 }
 
 /// Wire shape of `list_rooms`: public rooms plus the private ones the agent is

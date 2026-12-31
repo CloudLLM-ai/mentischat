@@ -179,6 +179,15 @@ pub enum MailboxError {
         /// The room.
         room: String,
     },
+    /// A manual management operation (join, leave, invite, kick, ban, unban,
+    /// promote, demote, pause, resume, delete, redeem, revoke) on a system
+    /// room such as `leaders-league`, whose members follow the chain of
+    /// command and which nobody manages by hand, the operator included. Only
+    /// a member is told; anyone else gets `room_not_found`.
+    SystemRoom {
+        /// The system room.
+        room: String,
+    },
     /// The daemon already holds [`crate::bus::MAX_ROOMS`] rooms.
     RoomsFull {
         /// How many rooms the daemon holds.
@@ -359,6 +368,7 @@ impl MailboxError {
             Self::Banned { .. } => "banned",
             Self::InvalidInvite { .. } => "invalid_invite",
             Self::RoomPaused { .. } => "room_paused",
+            Self::SystemRoom { .. } => "system_room",
             Self::RoomsFull { .. } => "rooms_full",
             Self::TooManyRooms { .. } => "too_many_rooms",
             Self::RoomFull { .. } => "room_full",
@@ -419,6 +429,7 @@ impl MailboxError {
             | Self::OperatorProtected { .. }
             | Self::Banned { .. }
             | Self::InvalidInvite { .. }
+            | Self::SystemRoom { .. }
             | Self::RoomPaused { .. } => StatusCode::FORBIDDEN,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::QueueFull { .. }
@@ -522,6 +533,7 @@ impl MailboxError {
             | Self::SignatureRequired { room }
             | Self::RoomNotFound { room }
             | Self::RoomExists { room }
+            | Self::SystemRoom { room }
             | Self::RoomPaused { room } => json!({ "error": self.code(), "room": room }),
             Self::NotAMember { agent, room }
             | Self::KeyInUse { agent, room }

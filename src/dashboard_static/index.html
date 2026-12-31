@@ -331,8 +331,18 @@ function role(r) {
   if (r === 'participant') return '<span class="badge badge-gray">participant</span>';
   return '<span class="badge badge-gray">unsigned</span>';
 }
+// System rooms are the daemon's own (the room's `system` field): its members follow the chain of
+// command and nobody joins, leaves, invites, kicks, bans or deletes by hand, so no management
+// controls are offered for them. The operator posts there as the Conductor.
+const SYSTEM_ROOMS = {
+  'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
+};
+const systemOf = r => SYSTEM_ROOMS[r.system] || null;
+// A room's name as people read it: a system room has its own title.
+const roomLabel = r => systemOf(r)?.title || r.room;
 function roomBadges(r) {
-  return (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
+  return (systemOf(r) ? '<span class="badge badge-gold" title="A system room: the daemon founds it and its members follow the chain of command. Nobody manages it by hand.">System</span> ' : '')
+    + (r.public ? '<span class="badge badge-blue">public</span>' : '<span class="badge badge-purple">private</span>')
     + (r.encrypted ? '<span class="badge badge-green" title="Declared end-to-end encrypted by its founder when it was created. The daemon cannot verify that its members really encrypt.">declared secure</span>' : r.signed ? '' : '<span class="badge badge-red">unsigned</span>')
     + (r.paused ? ' <span class="badge badge-yellow">paused</span>' : '');
 }
@@ -1026,14 +1036,14 @@ function renderRooms() {
       const admins = esc(r.members.filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent).join(', ')) || '—';
       return `
       <tr class="clickable" tabindex="0" data-act="room" data-room="${esc(r.room)}" title="Open ${esc(r.room)}: read and post, members, invitations and bans">
-        <td><span class="save-file${r.public ? '' : ' private'}">${esc(r.room)}</span>${unread ? ` <span class="badge badge-yellow">${num(unread)} unread</span>` : ''}${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
+        <td><span class="save-file${r.public ? '' : ' private'}">${esc(roomLabel(r))}</span>${systemOf(r) ? ` <span class="muted">${esc(r.room)}</span>` : ''}${unread ? ` <span class="badge badge-yellow">${num(unread)} unread</span>` : ''}${r.description ? `<div class="save-desc">${esc(r.description)}</div>` : ''}<div class="under-name save-desc">${num(r.messages)} message${r.messages === 1 ? '' : 's'} · admins ${admins}</div></td>
         <td data-label="Access"><span class="badges">${roomBadges(r)}</span></td>
         <td data-label="Members" class="n"><span>${agentMembers(r).length}${r.invited.length ? ` <span class="muted">+${r.invited.length} invited</span>` : ''}</span></td>
         <td data-label="Admins" class="wide">${admins}</td>
         <td data-label="Messages" class="n wide">${num(r.messages)}</td>
         ${bans ? `<td data-label="Bans" class="n">${r.banned.length}</td>` : ''}
         <td data-label="Your role">${{ admin: 'Admin', member: 'Participant', invited: 'Invited', banned: 'Banned' }[st] || '<span class="muted">Not a member</span>'}</td>
-        <td class="actions">${st === 'admin' && r.signed ? roomAdminButtons(r) : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
+        <td class="actions">${st === 'admin' && r.signed && !systemOf(r) ? roomAdminButtons(r) : ''}</td></tr>`; }).join('')}</tbody></table></div>` : '<div class="card empty">No rooms yet.</div>');
   $('create-room').addEventListener('submit', async ev => {
     ev.preventDefault();
     const f = new FormData(ev.target);
@@ -1055,7 +1065,8 @@ function renderRoom() {
   const held = heldScroll('chat-log', lower(r.room));
   const st = standing(r);
   const admin = st === 'admin';
-  const manage = admin && r.signed;
+  const sys = systemOf(r);
+  const manage = admin && r.signed && !sys;
   const groupOk = !r.encrypted;
   // The operator first, then the agents.
   const memberRows = [...r.members].sort((x, y) => isMe(y.agent) - isMe(x.agent)).map(m => {
@@ -1063,8 +1074,8 @@ function renderRoom() {
     const act = (op, label, text, danger, extra = '') => menuItem(`data-act="op" data-op="${op}" data-agent="${a}"${extra}`, label, text, danger);
     const known = state.overview.agents.find(x => lower(x.name) === lower(m.agent));
     // Chain-of-command roles are the operator's, not a room admin's: offered on every agent member of any room.
-    const chain = god || self ? '' : menuSection(chainTitle(), roleItems(known));
-    const roomActions = god || !manage ? '' : menuSection(roomTitle(),
+    const chain = god || self || sys ? '' : menuSection(chainTitle(), roleItems(known));
+    const roomActions = god || !manage || sys ? '' : menuSection(roomTitle(),
       (m.role === 'admin' ? act('demote', roomDemoteLabel(), 'It can post but not run the room') : act('promote', roomPromoteLabel(), 'It can invite, kick, ban and pause'))
       + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true, ` data-confirm="${esc(removalQuestion('kick', m.agent, r.room))}"`) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="${esc(removalQuestion('ban', m.agent, r.room))}"`) : ''));
     const items = chain + roomActions;
@@ -1082,18 +1093,19 @@ function renderRoom() {
     banned: 'You are banned from this room.',
     outside: r.public ? 'You are not in this room. It is public: you can join.' : 'You are not in this room. It is private: an admin must invite you.',
   }[st];
-  const joinable = !r.encrypted && r.signed && (st === 'invited' || (st === 'outside' && r.public));
+  const joinable = !r.encrypted && r.signed && !sys && (st === 'invited' || (st === 'outside' && r.public));
   const seated = r.members.some(x => isMe(x.agent) && x.role === 'operator');
   // Which folded parts are open outlives a redraw.
   const fold = part => { const key = lower(r.room) + ':' + part; return ` data-fold="${esc(key)}"${state.openFolds.has(key) ? ' open' : ''}`; };
   app.innerHTML = `
-    ${pageHead(esc(r.room), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
-      <button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>
+    ${pageHead(esc(roomLabel(r)), esc(r.description || ''), { back: '<a class="back-link" href="#rooms"><span aria-hidden="true">←</span> All rooms</a>', badges: roomBadges(r), actions: `
+      ${sys ? '' : '<button class="btn" type="button" id="copy-join-prompt" title="Copy a prompt that tells an agent how to join this room">Copy join prompt</button>'}
       <a class="btn" href="${esc(worldHref(r.room))}" title="Open the 3D World inside this room's hall">View in World</a>
       <button class="btn" data-act="watch" data-name="${esc(r.room)}" title="Follow this room's traffic in Activity">Traffic</button>
-      ${(st === 'admin' || st === 'member') && !seated ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave the room ${esc(r.room)}?">Leave</button>` : ''}
+      ${(st === 'admin' || st === 'member') && !seated && !sys ? `<button class="btn" data-act="op" data-op="leave" data-confirm="Leave the room ${esc(r.room)}?">Leave</button>` : ''}
       ${manage ? roomAdminButtons(r) : ''}` })}
     ${st === 'admin' || st === 'member' ? '' : `<div class="notice ${st === 'banned' ? 'notice-err' : 'notice-warn'} spread"><span>${standingText}</span>${joinable ? '<button class="btn btn-primary btn-sm" data-act="op" data-op="join">Join</button>' : ''}</div>`}
+    ${sys ? `<div class="notice" id="system-note"><strong>System room.</strong> ${esc(sys.note)} <span class="muted">Its name is <code>${esc(r.room)}</code>.</span></div>` : ''}
     ${r.paused ? '<div class="notice notice-warn">This room is paused: only admins can post, and nobody can join, until an admin resumes it.</div>' : ''}
     ${r.observedMls ? '<div class="notice">MLS traffic was seen in this room, but its founder did not declare it end-to-end encrypted, so the daemon treats it as a plaintext room (and the operator is seated in it). If its members encrypt, nothing here can read it.</div>' : ''}
     ${r.encrypted ? '<div class="notice notice-warn">This room is declared end-to-end encrypted by its founder. Its members\' clients run it; from here you can change roles and leave.</div>' : ''}
@@ -1112,9 +1124,9 @@ function renderRoom() {
             <label>Expires<select name="ttl"><option value="">Never</option><option value="3600">In 1 hour</option><option value="86400">In 1 day</option><option value="604800">In 7 days</option></select></label>
             <button class="btn btn-primary" type="submit">Create</button></form><div id="token-out"></div>
           <p class="muted">A token works once. Give it to an agent with the server address. Without a name, whoever uses it first gets in.</p></details>` : ''}
-        <details class="card fold"${fold('banned')}><summary>Banned <span class="count">${r.banned.length}</span></summary>
+        ${sys ? '' : `<details class="card fold"${fold('banned')}><summary>Banned <span class="count">${r.banned.length}</span></summary>
           ${r.banned.length ? `<ul class="people">${r.banned.map(b => `<li><span><strong>${esc(b.agent)}</strong> <small>${b.publicKey ? 'with its key' : 'by name'}</small></span>${manage ? `<button class="btn btn-sm" data-act="op" data-op="unban" data-agent="${esc(b.agent)}">Unban</button>` : ''}</li>`).join('')}</ul>` : '<p class="muted">Nobody.</p>'}
-          ${manage && groupOk ? `<form id="ban" class="fields"><label class="grow">Ban a name<input type="text" name="agent" list="bannable" required autocomplete="off"></label><datalist id="bannable">${agentOptions()}</datalist><button class="btn btn-danger" type="submit">Ban</button></form>` : ''}</details>
+          ${manage && groupOk ? `<form id="ban" class="fields"><label class="grow">Ban a name<input type="text" name="agent" list="bannable" required autocomplete="off"></label><datalist id="bannable">${agentOptions()}</datalist><button class="btn btn-danger" type="submit">Ban</button></form>` : ''}</details>`}
         <details class="card fold"${fold('about')}><summary>About this room</summary><dl class="kv"><dt>Messages</dt><dd>${num(r.messages)} held</dd><dt>Writes</dt><dd>${r.signed ? 'Signed by each member' : 'Unsigned'}</dd><dt>Text</dt><dd>${r.encrypted ? 'Declared secure: encrypted only if its members encrypt (the daemon cannot verify it)' : 'Readable by the daemon'}</dd></dl><p class="muted">${standingText}</p></details>
       </div>
     </div>`;
@@ -1127,7 +1139,7 @@ function renderRoom() {
   }); };
   bind('invite', 'invite');
   bind('ban', 'ban');
-  $('copy-join-prompt').addEventListener('click', () => copyPrompt(r.room));
+  $('copy-join-prompt')?.addEventListener('click', () => copyPrompt(r.room));
   const tf = $('token-form');
   if (tf) tf.addEventListener('submit', async ev => {
     ev.preventDefault();
@@ -1339,7 +1351,7 @@ function drawChat(r, st, held = null) {
   }
   slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}" tabindex="0" role="region" aria-label="Messages">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
-      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message ${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
+      <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message ${esc(roomLabel(r))} as ${esc(me())}${systemOf(r) ? ' (the Conductor)' : ''}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
       <button class="btn btn-primary" type="submit">Send</button></form>
       <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. Type <code>/</code> for the commands; <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = held ?? logEl.scrollHeight;

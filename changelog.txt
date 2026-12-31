@@ -1,4 +1,5 @@
 UNRELEASED
+  - Dashboard: it opens where you left it. The page you were on (a view and the room, agent or World hall it showed) is kept in this browser, and opening the dashboard with no page in the address, after the PIN, after closing the browser or after a session lapsed, goes back there instead of to the Overview; a link that names a page still goes to that page. Tests: tests/dashboard_last_page.mjs.
   - feat(tui, dashboard): the terminal view asks before every kick and ban, and the dashboard's room page asks before a kick. Tests: tests/tui_kick_ban.rs, tests/dashboard_theme.mjs.
 
 0.8.10 DEC/30/2026

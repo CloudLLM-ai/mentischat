@@ -128,6 +128,7 @@ export function buildHud(root, handlers) {
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['G', 'manage the room in a hall'],
+        ['T', 'face the active topics on a hall\u2019s big screen, or go back (or click the screen)'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
@@ -137,7 +138,7 @@ export function buildHud(root, handlers) {
     el('dl', { class: 'w3d-help-touch' },
       ...[
         ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
-        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'],
+        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'], ['Tap the big screen', 'face the active topics; tap again to go back'],
         ['Open chat', 'the conversation; type and press Send'], ['◀ Island', 'leave the room'],
         ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),

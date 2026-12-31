@@ -1,12 +1,15 @@
 // Run with node --test tests/world_topics.mjs. A room's active topics on the big screen of its
-// hall (src/dashboard_static/world/topics.js), and how the World's state keeps them (state.js).
+// hall (src/dashboard_static/world/topics.js), how the view faces the screen (view.js) and how the
+// World's state keeps the topics (state.js).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
-  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_FONT_PX, MAX_FONT_PX, MIN_BOARD_PX, MIN_SCREEN_PX, TOPIC_AREA,
-  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, TopicBoard, MIN_ROW_EM,
+  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_SCREEN_PX, TOPIC_AREA, BOARD,
+  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, onBoard, screenView, TopicBoard, MIN_ROW_EM,
 } from '../src/dashboard_static/world/topics.js';
+import { FOV, OrbitCamera } from '../src/dashboard_static/world/camera.js';
 import { BIG_SCREEN, hallFor, hallSize } from '../src/dashboard_static/world/halls.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -72,43 +75,179 @@ test('the topics area lies on the face of the back wall, inside the big screen, 
 const box = (x, y, w, h) => [{ x, y: y + h }, { x: x + w, y: y + h }, { x: x + w, y }, { x, y }];
 const stage = { width: 1200, height: 800 };
 
-test('the board fills the screen with text sized to its rows, between the smallest and largest', () => {
-  const big = boardLayout(box(100, 100, 600, 400), stage, 3);
-  assert.deepEqual([big.x, big.y, big.w, big.h], [100, 100, 600, 400]);
-  assert.equal(big.font, MAX_FONT_PX);
-  const fit = boardLayout(box(100, 100, 400, 200), stage, 8);
-  assert.ok(fit.font >= MIN_FONT_PX && fit.font < MAX_FONT_PX);
-  assert.equal(fit.h, 200);
-});
+/** `point` (tiles) on a stage of `size`, seen by the orthographic camera standing at `view`. */
+function seen(view, size, [x, y, z]) {
+  const { yaw, pitch } = view, perPx = (2 * view.zoom * Math.tan((FOV * Math.PI) / 360)) / size.height;
+  const d = [x - view.x, y, z - view.z], dot = a => a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+  return {
+    x: size.width / 2 + dot([Math.cos(yaw), 0, -Math.sin(yaw)]) / perPx,
+    y: size.height / 2 - dot([-Math.sin(yaw) * Math.sin(pitch), Math.cos(pitch), -Math.cos(yaw) * Math.sin(pitch)]) / perPx,
+  };
+}
 
-test('a narrow screen sizes the text to its width too, so every row keeps room for its title', () => {
-  // The hall's default view: the screen is about as wide as tall, and four rows fit its height at a
-  // large size, but owner, bar and % would then leave the title no width at all.
-  const at = boardLayout(box(740, 240, 135, 135), stage, 4);
-  assert.ok(at.w / at.font >= MIN_ROW_EM, `${at.w}px at ${at.font}px is under ${MIN_ROW_EM} text sizes wide`);
-  assert.ok(at.font >= MIN_FONT_PX);
-  assert.equal(at.x + at.w / 2, 740 + 135 / 2, 'centred on the screen');
-  for (const [w, h, rows] of [[600, 400, 3], [400, 200, 8], [100, 40, 8], [300, 600, 1], [160, 500, 8]]) {
-    const b = boardLayout(box(100, 100, w, h), stage, rows);
-    assert.ok(b.w / b.font >= MIN_ROW_EM, `${w}x${h} with ${rows} rows: ${b.w}px at ${b.font}px`);
+/** Where the panel's own point `(u, v)` lands on the stage. */
+const laid = ({ m: [a, b, c, d, e, f] }, u, v) => ({ x: a * u + c * v + e, y: b * u + d * v + f });
+const close = (got, want, what) => assert.ok(Math.hypot(got.x - want.x, got.y - want.y) < 0.5, `${what}: ${JSON.stringify(got)} is not ${JSON.stringify(want)}`);
+
+test('the panel\'s corners are on the screen\'s however the view is turned, tilted or zoomed', () => {
+  for (const seats of [4, 60]) {
+    const half = hallSize(seats).half;
+    for (const yaw of [-1, 0, 0.62, 1.2]) {
+      for (const pitch of [0.18, 0.62, 1.45]) {
+        for (const zoom of [12, 30]) {
+          const view = { x: 0.5, z: -1, zoom, yaw, pitch }, corners = topicScreen(half).map(p => seen(view, stage, p));
+          const at = boardLayout(corners, stage, 4);
+          if (!at) continue;
+          const [bl, br, tr, tl] = corners, what = `${seats} seats, yaw ${yaw}, pitch ${pitch}, zoom ${zoom}`;
+          close(laid(at, 0, 0), tl, what);
+          close(laid(at, at.w, 0), tr, what);
+          close(laid(at, 0, at.h), bl, what);
+          close(laid(at, at.w, at.h), br, what);
+        }
+      }
+    }
   }
 });
 
-test('a small screen grows the board past it, up from its bottom, so the text stays readable', () => {
-  const at = boardLayout(box(500, 300, 100, 40), stage, 8);
-  assert.equal(at.font, MIN_FONT_PX);
-  assert.ok(at.h > 40);
-  assert.equal(at.y + at.h, 340, 'bottom edge kept');
-  assert.equal(at.w, MIN_BOARD_PX);
-  assert.equal(at.x + at.w / 2, 550, 'centred on the screen');
+test('the panel has one size in the screen\'s shape, and its text fits one to eight rows', () => {
+  assert.ok(Math.abs(BOARD.width / BOARD.height - (TOPIC_AREA.right - TOPIC_AREA.left) / (TOPIC_AREA.top - TOPIC_AREA.bottom)) < 1e-9);
+  for (let rows = 0; rows <= MAX_TOPICS; rows++) {
+    const near = boardLayout(box(0, 0, 900, 500), stage, rows), far = boardLayout(box(100, 100, 90, 50), stage, rows);
+    assert.deepEqual([far.w, far.h, far.font], [near.w, near.h, near.font], 'nothing is laid out again by the camera');
+    assert.deepEqual([near.w, near.h], [BOARD.width, BOARD.height]);
+    assert.ok(near.w / near.font >= MIN_ROW_EM, `${rows} rows: every row keeps room for its title`);
+    assert.ok((2.1 + Math.max(1, rows) * 1.5) * near.font <= near.h + 1e-9, `${rows} rows fit`);
+  }
 });
 
-test('the board hides when the screen is behind the camera, off the stage or too small to read', () => {
+test('titles take two lines while every row has room for two, and one line when they do not', () => {
+  const layout = rows => boardLayout(box(100, 100, 600, 340), stage, rows);
+  assert.deepEqual([1, 2, 3, 4, 5, 8].map(rows => layout(rows).lines), [2, 2, 2, 2, 1, 1]);
+  for (const rows of [1, 4, 8]) {
+    const at = layout(rows);
+    assert.ok((2.1 + rows * (at.lines > 1 ? 2.5 : 1.5)) * at.font <= at.h + 1e-9, `${rows} rows fit at one text size`);
+  }
+  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
+  assert.match(css, /\.w3d-board-wrap \.w3d-board-title \{[^}]*-webkit-line-clamp: 2;[^}]*white-space: normal/);
+});
+
+test('the panel wraps long titles only where they have room', () => {
+  const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+  stageNode.append(bubbles);
+  const board = new TopicBoard(bubbles), scene = { size: stage, walls: [], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
+  const long = 'Rewrite the release notes so that a reader who has never seen the project can tell what changed, why it did, and more';
+  for (const [count, wrapped] of [[1, true], [4, true], [8, false]]) {
+    board.frame(scene, 6, { topics: Array.from({ length: count }, (_, i) => topic(i + 1, { title: i ? `Topic ${i}` : long.padEnd(TITLE_CHARS, '.') })) }, false);
+    assert.equal(/w3d-board-wrap/.test(board.node.className), wrapped, `${count} topics`);
+    assert.equal(board.list.children[0].children[0].textContent.length, TITLE_CHARS);
+  }
+});
+
+test('the panel hides when the screen is behind the camera, off the stage, too small, edge on or turned away', () => {
   assert.equal(boardLayout([null, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }], stage, 1), null);
   assert.equal(boardLayout(box(1300, 100, 200, 100), stage, 1), null);
   assert.equal(boardLayout(box(-400, 100, 200, 100), stage, 1), null);
-  assert.equal(boardLayout(box(100, 100, MIN_SCREEN_PX - 1, 100), stage, 1), null);
+  assert.equal(boardLayout(box(100, 100, MIN_SCREEN_PX - 8, (MIN_SCREEN_PX - 8) / 2), stage, 1), null);
+  assert.equal(boardLayout(box(100, 100, 300, 1), stage, 1), null);
+  assert.equal(boardLayout(box(400, 100, -300, 200), stage, 1), null, 'mirrored');
   assert.equal(boardLayout(null, stage, 1), null);
+  assert.ok(boardLayout(box(100, 100, MIN_SCREEN_PX, MIN_SCREEN_PX / 2 + 1), stage, 1));
+});
+
+test('a point is on the panel only inside the screen\'s four corners, not in the box round them', () => {
+  const slant = [{ x: 100, y: 300 }, { x: 500, y: 400 }, { x: 500, y: 200 }, { x: 100, y: 100 }];
+  const at = boardLayout(slant, stage, 2);
+  assert.equal(onBoard(at, { x: 300, y: 250 }), true);
+  assert.equal(onBoard(at, { x: 480, y: 130 }), false, 'above the slanted top edge');
+  assert.equal(onBoard(at, { x: 90, y: 200 }), false);
+});
+
+test('facing the screen fills the free part of the stage beside or above the conversation', () => {
+  const bounds = { minZoom: 2, maxZoom: 200 };
+  for (const [size, panel] of [[{ width: 1400, height: 800 }, { right: 360, bottom: 0 }], [{ width: 390, height: 700 }, { right: 0, bottom: 420 }],
+    [{ width: 1000, height: 300 }, { right: 0, bottom: 0 }]]) {
+    for (const seats of [4, 60]) {
+      const half = hallSize(seats).half, view = screenView(half, size, panel, bounds);
+      const [bl, br, , tl] = topicScreen(half).map(p => seen(view, size, p));
+      const wide = size.width - panel.right, tall = size.height - panel.bottom;
+      assert.ok(Math.abs((bl.x + br.x) / 2 - wide / 2) < 0.5 && Math.abs((tl.y + bl.y) / 2 - tall / 2) < 0.5, `centred in the free part: ${JSON.stringify([tl, br])}`);
+      assert.ok(Math.abs(tl.y - bl.y) <= tall && br.x - bl.x <= wide, 'inside it');
+      assert.ok((br.x - bl.x) / wide > 0.9 || (bl.y - tl.y) / tall > 0.9, 'and filling it');
+      assert.ok(Math.hypot(view.x, view.z) <= half * 3, 'within the hall\'s camera bounds');
+    }
+  }
+});
+
+// The view's own facing of the screen (view.js imports three.js, so its methods are lifted out of
+// its source).
+const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
+const method = name => viewSource.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
+const HALL = { x: 0, z: 0, zoom: 20 };
+const View = new Function('screenView', 'HALL_YAW', 'HALL_PITCH', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+  `return class { ${['toggleScreen', 'facingScreen', 'hasTopics', 'screenAt', 'leaveScreen', 'clicked', 'key'].map(method).join(' ')} };`)(
+  screenView, 0.62, 0.62, class {}, class {}, class {});
+
+function facing() {
+  const orbit = new OrbitCamera();
+  orbit.instant = true;
+  orbit.setBounds(18, 2, 200);
+  orbit.jump({ ...HALL, yaw: 0.62, pitch: 0.62 });
+  const said = [], view = Object.assign(new View(), {
+    mode: 'hall', hall: 'lobby', world: { rooms: new Map([['lobby', { topics: [topic(1)] }]]) }, orbit, hallHalf: hallSize(4).half, hallView: HALL, scene: { size: { width: 1200, height: 800 } }, held: new Set(),
+    panelRoom: () => ({ right: 360, bottom: 0 }), setFollow() {}, announce: text => said.push(text), closed: 0,
+    dom: { dialog: { hidden: false, contains: () => false }, help: { hidden: true }, say: { hidden: false }, tray: { contains: () => false }, hint: { hidden: true } },
+    closeDialog() { this.closed++; }, board: { covers: ({ x }) => x < 100 }, openCard(agent) { this.opened = agent; }, agentNear: () => null, spriteAt: [{ key: 'vega' }],
+  });
+  const press = key => view.key({ key, target: {}, preventDefault() {} });
+  return { view, orbit, said, press };
+}
+
+test('a click on the screen faces it, and a second click or Esc returns to the hall\'s view', () => {
+  const { view, orbit, press, said } = facing();
+  view.clicked(null, { x: 50, y: 50 }, false);
+  assert.equal(view.facingScreen(), true);
+  assert.ok(Math.abs(orbit.goal.yaw) < 1e-9, 'head on');
+  assert.match(said.at(-1), /active topics/);
+  view.clicked(null, { x: 50, y: 50 }, false);
+  assert.deepEqual([view.facingScreen(), +orbit.goal.yaw.toFixed(9), orbit.goal.zoom], [false, 0.62, HALL.zoom]);
+  press('t');
+  assert.equal(view.facingScreen(), true, 'T is the keyboard way in');
+  press('Escape');
+  assert.deepEqual([view.facingScreen(), orbit.goal.zoom, view.closed], [false, HALL.zoom, 0], 'Esc leaves the screen before it closes the conversation');
+  press('Escape');
+  assert.equal(view.closed, 1);
+});
+
+test('a robot wins over the screen, and a view moved by hand is not the screen\'s any more', () => {
+  const { view, orbit } = facing();
+  view.clicked({ agent: 0 }, { x: 50, y: 50 }, false);
+  assert.deepEqual([view.opened, view.facingScreen()], ['vega', false]);
+  view.clicked(null, { x: 500, y: 50 }, false);
+  assert.equal(view.facingScreen(), false, 'beside the screen');
+  view.toggleScreen();
+  orbit.zoomBy(1.2);
+  assert.equal(view.facingScreen(), false);
+  view.toggleScreen();
+  assert.equal(view.facingScreen(), true, 'the next click faces it again');
+});
+
+test('an empty screen is not faced, and one that empties while faced is still left', () => {
+  const { view, orbit, press, said } = facing(), room = view.world.rooms.get('lobby');
+  room.topics = [];
+  press('t');
+  view.clicked(null, { x: 50, y: 50 }, false);
+  assert.deepEqual([view.facingScreen(), view.screenAt({ x: 50, y: 50 }), orbit.goal.zoom, said.length], [false, false, HALL.zoom, 0]);
+  for (const leave of [() => press('Escape'), () => press('t'), () => view.clicked(null, { x: 50, y: 50 }, false)]) {
+    room.topics = [topic(1)];
+    view.toggleScreen();
+    room.topics = [];
+    leave();
+    assert.deepEqual([view.facingScreen(), orbit.goal.zoom], [false, HALL.zoom]);
+  }
+});
+
+test('walking gives the camera back before it follows the Conductor', () => {
+  assert.match(method('walk'), /if \(this\.facingScreen\(\)\) this\.leaveScreen\(\);[\s\S]*this\.keepInView\(\);/);
 });
 
 test('the snapshot, a new room and the topics event keep each room\'s topics, and only topics change', () => {
@@ -169,13 +308,14 @@ test('each frame lays the board over the projected screen, and hides it with the
   stageNode.append(bubbles);
   const board = new TopicBoard(bubbles);
   const wall = { mesh: { visible: true } };
-  // An orthographic look straight at the back wall: 60 px a tile (a screen wide enough to read
-  // without growing), the hall's middle at (600, 400).
+  // An orthographic look straight at the back wall: 60 px a tile, the hall's middle at (600, 400).
   const scene = { size: stage, walls: [wall], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
   const room = { topics: [topic(1, { progress: 50 })] };
   board.frame(scene, 6, room, true);
   assert.equal(board.node.hidden, false);
-  assert.equal(board.node.style.width, `${Math.round(((TOPIC_AREA.right - TOPIC_AREA.left) / TILE) * 60)}px`);
+  assert.equal(board.node.style.width, `${BOARD.width}px`);
+  assert.match(board.node.style.transform, /^matrix\(/);
+  assert.equal(board.covers({ x: 600 + ((TOPIC_AREA.left + 2) / TILE) * 60, y: 400 - ((TOPIC_AREA.bottom + 2) / TILE) * 60 }), true);
   assert.match(board.node.className, /w3d-board-still/, 'reduced motion: the bars do not ease');
   board.frame(scene, 6, room, false);
   assert.doesNotMatch(board.node.className, /w3d-board-still/);
@@ -185,4 +325,5 @@ test('each frame lays the board over the projected screen, and hides it with the
   wall.mesh.visible = true;
   board.frame(scene, 6, null, false);
   assert.equal(board.node.hidden, true, 'no room, no board');
+  assert.equal(board.covers({ x: 600, y: 300 }), false, 'a hidden board takes no click');
 });

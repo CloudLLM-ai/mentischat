@@ -32,7 +32,7 @@ import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
-import { TopicBoard } from './topics.js';
+import { TopicBoard, screenView } from './topics.js';
 import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
@@ -884,6 +884,36 @@ class WorldView {
     this.orbit.constrain(goal);
   }
 
+  /** Face the hall's big screen, or go back to the view of the hall. */
+  toggleScreen() {
+    if (this.facingScreen()) { this.leaveScreen(); return; }
+    if (!this.hasTopics()) return;
+    this.setFollow(null);
+    this.orbit.flyTo(screenView(this.hallHalf, this.scene.size, this.panelRoom(), this.orbit.bounds));
+    this.screenGoal = { ...this.orbit.goal };
+    this.announce('Looking at the active topics. Escape or T goes back.');
+  }
+
+  /** Whether the view still stands as `toggleScreen` put it: a drag, the wheel or a turn moves it. */
+  facingScreen() {
+    const at = this.screenGoal;
+    return this.mode === 'hall' && !!at && Object.keys(at).every(k => this.orbit.goal[k] === at[k]);
+  }
+
+  hasTopics() {
+    return !!this.world.rooms.get(this.hall)?.topics.length;
+  }
+
+  /** Whether a click at `at` faces the screen or leaves it: an empty screen is not faced. */
+  screenAt(at) {
+    return this.board.covers(at) && (this.facingScreen() || this.hasTopics());
+  }
+
+  leaveScreen() {
+    this.screenGoal = null;
+    this.orbit.flyTo({ ...this.hallView, yaw: HALL_YAW, pitch: HALL_PITCH });
+  }
+
   /** Look into the hall from a corner above, the whole room in the part of the stage that the
    * conversation leaves free. */
   frameHall() {
@@ -1260,6 +1290,8 @@ class WorldView {
       this.opHeading = Math.atan2(dx, dz);
       this.scene.setSpriteHeading(this.opSprite, this.opHeading);
       this.spritesDirty = true;
+      // Walking gives the camera back.
+      if (this.facingScreen()) this.leaveScreen();
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
       this.keepInView();
     }
@@ -1458,7 +1490,7 @@ class WorldView {
 
   showTip(hit, p) {
     const tip = this.dom.tip;
-    if (!hit || this.card) { tip.hidden = true; this.dom.canvas.style.cursor = hit ? 'pointer' : ''; return; }
+    if (!hit || this.card) { tip.hidden = true; this.dom.canvas.style.cursor = hit || this.screenAt(p) ? 'pointer' : ''; return; }
     this.dom.canvas.style.cursor = 'pointer';
     tip.replaceChildren();
     if (hit.building != null && this.mode === 'island') {
@@ -1589,6 +1621,7 @@ class WorldView {
       const p = this.plots[building];
       if (p) { this.focus = building; this.enterRoom(p.key); }
     } else if (agent) this.openCard(agent);
+    else if (this.screenAt(at)) this.toggleScreen();
   }
 
   buildingNear(at) {
@@ -1662,6 +1695,7 @@ class WorldView {
         else if (!this.dom.help.hidden) this.toggleHelp(false);
         else if (this.trayOpen) this.toggleTray(false);
         else if (!this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
+        else if (this.facingScreen()) this.leaveScreen();
         else if (dialogOpen) this.closeDialog();
         else if (this.followed) this.setFollow(null);
         else this.leaveRoom();
@@ -1694,6 +1728,9 @@ class WorldView {
         return;
       case 'p':
         if (this.mode === 'hall') { e.preventDefault(); this.togglePlay(); }
+        return;
+      case 't':
+        if (this.mode === 'hall' && !e.repeat) { e.preventDefault(); this.toggleScreen(); }
         return;
       case '+': case '=':
         this.orbit.zoomBy(0.85);

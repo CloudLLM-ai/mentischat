@@ -2,33 +2,38 @@
 // it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
 // event stream's snapshot and in `room` events (`change: "topics"`, and with `created`).
 //
-// The screen is drawn by halls.js; this lays an HTML panel over the part of it `topicScreen` names,
-// projected each frame, because text reads far better as HTML than as 3D art. The functions are
-// pure (node-testable); `TopicBoard` is the only part that touches the DOM.
+// The screen is drawn by halls.js; this lays an HTML panel on the part of it `topicScreen` names,
+// because text reads far better as HTML than as 3D art. The panel has one size and layout, and each
+// frame is turned and scaled onto the wall. The functions are pure (node-testable); `TopicBoard` is
+// the only part that touches the DOM.
+import { FOV } from './camera.js';
 import { TILE } from './geo.js';
 
 /** The most topics a room holds, and the longest title and note the daemon accepts. */
 export const MAX_TOPICS = 8;
 export const TITLE_CHARS = 120;
 export const NOTE_CHARS = 200;
-/** The panel's text size in CSS pixels: never smaller (it grows past the screen instead), never
- * larger. */
-export const MIN_FONT_PX = 10;
-export const MAX_FONT_PX = 18;
-/** Below this projected width the screen is too far away to read: the panel hides. */
+/** A screen covering less than a square half this wide and this high, in CSS pixels, is too small
+ * to draw on. */
 export const MIN_SCREEN_PX = 48;
-/** The panel's width at the smallest text size, when the screen is narrower. */
-export const MIN_BOARD_PX = 240;
 /** The narrowest a row may be, in text sizes: owner, bar, % and gaps take about 13 (world.css),
  * and the title keeps the rest, at least about 9. */
 export const MIN_ROW_EM = 22;
-/** A row's height, and the heading's with the panel's padding, in text sizes (world.css). */
-const ROW_EM = 1.5, HEAD_EM = 2.1;
+/** A row's height with its title on one line and on two, and the heading's with the panel's
+ * padding, in text sizes (world.css). */
+const ROW_EM = 1.5, WRAP_ROW_EM = 2.5, HEAD_EM = 2.1;
+/** The pitch the screen is faced at, in radians: the camera cannot stand level. */
+export const SCREEN_PITCH = 0.25;
+/** The share of the free part of the stage that the faced screen fills. */
+const FILL = 0.94;
 
 /** The topics area of the big screen, in art units: across the back wall's face from the middle
  * (`left`, `right`) and up from the floor (`bottom`, `top`); `face` is how far the screen's face
  * stands out from the wall's inner side. halls.js draws the screen round it. */
 export const TOPIC_AREA = { left: -24, right: 50, bottom: 17, top: 59, face: 2.6 };
+
+/** The panel's own size in CSS pixels, before it is laid on the wall: the topics area's shape. */
+export const BOARD = { width: (TOPIC_AREA.right - TOPIC_AREA.left) * 10, height: (TOPIC_AREA.top - TOPIC_AREA.bottom) * 10 };
 
 /** `progress` as the daemon allows it: a whole percentage 0..100, or null for none. */
 export function progressOf(value) {
@@ -85,25 +90,53 @@ export function topicScreen(half) {
 }
 
 /**
- * Where the panel goes on a stage of `stage` `{ width, height }` CSS pixels, given the topics
- * area's corners as projected (`{ x, y }` each, null behind the camera) and how many `rows` it
- * shows: `{ x, y, w, h, font }` (left, top, size and text size in CSS pixels), or null when the
- * screen is out of sight or too far away to read. The text fills the screen between MIN_FONT_PX
- * and MAX_FONT_PX, and is never so large that a row is narrower than MIN_ROW_EM text sizes; where it would be smaller the panel grows past the screen, up from its
- * bottom edge and out from its middle, so it stays readable.
+ * How the panel lies on a stage of `stage` `{ width, height }` CSS pixels, given the topics area's
+ * corners as projected (`topicScreen`'s order; `{ x, y }` each, null behind the camera) and how
+ * many `rows` it shows: `{ w, h, font, lines, m }`, its size and text size in its own pixels, the
+ * lines a title may take (two where every row has room for two, else one) and the CSS `matrix()`
+ * that puts its corners on the screen's. The camera is orthographic, so the screen is
+ * always a parallelogram and one matrix fits it exactly. Null when the screen is out of sight,
+ * seen from behind, or too small to draw on.
  */
 export function boardLayout(corners, stage, rows) {
-  if (!Array.isArray(corners) || corners.length < 2 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
-  const xs = corners.map(c => c.x), ys = corners.map(c => c.y);
-  const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
-  const w0 = right - left, h0 = bottom - top;
-  if (w0 < MIN_SCREEN_PX || h0 <= 0) return null;
-  if (right < 0 || bottom < 0 || left > stage.width || top > stage.height) return null;
-  const ems = HEAD_EM + Math.max(1, rows) * ROW_EM;
-  const font = Math.min(MAX_FONT_PX, h0 / ems, w0 / MIN_ROW_EM);
-  if (font >= MIN_FONT_PX) return { x: left, y: top, w: w0, h: h0, font };
-  const h = MIN_FONT_PX * ems, w = Math.max(w0, MIN_BOARD_PX, MIN_FONT_PX * MIN_ROW_EM), mid = (left + right) / 2;
-  return { x: mid - w / 2, y: bottom - h, w, h, font: MIN_FONT_PX };
+  if (!Array.isArray(corners) || corners.length < 4 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
+  const [bl, br, tr, tl] = corners, xs = corners.map(c => c.x), ys = corners.map(c => c.y);
+  if (Math.max(...xs) < 0 || Math.max(...ys) < 0 || Math.min(...xs) > stage.width || Math.min(...ys) > stage.height) return null;
+  const across = [tr.x - tl.x, tr.y - tl.y], down = [bl.x - tl.x, bl.y - tl.y];
+  if (across[0] * down[1] - across[1] * down[0] < MIN_SCREEN_PX * MIN_SCREEN_PX / 2) return null;
+  const { width: w, height: h } = BOARD;
+  const shown = Math.max(1, rows), font = Math.min(h / (HEAD_EM + shown * ROW_EM), w / MIN_ROW_EM);
+  const lines = (HEAD_EM + shown * WRAP_ROW_EM) * font <= h ? 2 : 1;
+  return { w, h, font, lines, m: [across[0] / w, across[1] / w, down[0] / h, down[1] / h, tl.x, tl.y] };
+}
+
+/** Whether the stage point `{ x, y }` is on the panel as `layout` lays it. */
+export function onBoard(layout, { x, y }) {
+  const [a, b, c, d, e, f] = layout.m, det = a * d - b * c;
+  const u = (d * (x - e) - c * (y - f)) / det, v = (a * (y - f) - b * (x - e)) / det;
+  return u >= 0 && u <= layout.w && v >= 0 && v <= layout.h;
+}
+
+/**
+ * The camera view that faces the screen of a hall of `half` tiles and fills with it what `panel`
+ * `{ right, bottom }` leaves free of a stage of `stage` `{ width, height }` CSS pixels, with the
+ * zoom inside `bounds` `{ minZoom, maxZoom }`.
+ */
+export function screenView(half, stage, panel, bounds) {
+  const { left, right, bottom, top, face } = TOPIC_AREA;
+  const halfTan = Math.tan((FOV * Math.PI) / 360), cos = Math.cos(SCREEN_PITCH), sin = Math.sin(SCREEN_PITCH);
+  const perPxToFit = Math.max(((right - left) / TILE) / (Math.max(1, stage.width - panel.right) * FILL),
+    (((top - bottom) / TILE) * cos) / (Math.max(1, stage.height - panel.bottom) * FILL));
+  const zoom = Math.min(bounds.maxZoom, Math.max(bounds.minZoom, (perPxToFit * stage.height) / (2 * halfTan)));
+  const perPx = (2 * zoom * halfTan) / stage.height;
+  // The camera looks at a point of the floor: behind the wall, so that the screen is where the free
+  // part's middle is.
+  const y = (bottom + top) / 2 / TILE, below = (panel.bottom / 2) * perPx;
+  return {
+    x: (left + right) / 2 / TILE + (panel.right / 2) * perPx,
+    z: -half + face / TILE - (y * cos - below) / sin,
+    zoom, yaw: 0, pitch: SCREEN_PITCH,
+  };
 }
 
 /** A key that changes whenever what the board shows changes. */
@@ -124,6 +157,7 @@ export class TopicBoard {
     this.node.append(this.head, this.list);
     before.before(this.node);
     this.key = null;
+    this.at = null;
   }
 
   make(tag, cls, text) {
@@ -161,7 +195,7 @@ export class TopicBoard {
   }
 
   /**
-   * Lay the panel over the screen of the hall drawn by `scene`, whose walls stand `half` tiles
+   * Lay the panel on the screen of the hall drawn by `scene`, whose walls stand `half` tiles
    * from its middle, for `room` (null: none); `reduced` stops the bars from easing.
    */
   frame(scene, half, room, reduced) {
@@ -170,17 +204,25 @@ export class TopicBoard {
     const rows = this.fill(room.topics);
     const at = boardLayout(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
     if (!at) { this.hide(); return; }
+    this.at = at;
     const style = this.node.style;
-    style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px)`;
-    style.width = `${Math.round(at.w)}px`;
-    style.height = `${Math.round(at.h)}px`;
+    style.transform = `matrix(${at.m.map(v => +v.toFixed(5)).join(', ')})`;
+    style.width = `${at.w}px`;
+    style.height = `${at.h}px`;
     style.fontSize = `${at.font.toFixed(1)}px`;
     this.node.classList.toggle('w3d-board-still', !!reduced);
+    this.node.classList.toggle('w3d-board-wrap', at.lines > 1);
     this.node.hidden = false;
   }
 
   hide() {
     this.node.hidden = true;
+    this.at = null;
+  }
+
+  /** Whether the panel is shown at the stage point `at`. */
+  covers(at) {
+    return !!this.at && onBoard(this.at, at);
   }
 }
 

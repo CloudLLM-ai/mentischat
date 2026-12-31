@@ -362,10 +362,11 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 html[data-motion="off"] .w3d-rotip-text { animation: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-rotip-text { animation: none; } }
 
-/* A hall's big screen: the room's active topics (topics.js lays it over the screen each frame and
-   sets its size and font-size). Rows are one line: title, owner, a progress bar and its %. */
+/* A hall's big screen: the room's active topics (topics.js sets its size and font-size, and each
+   frame the matrix that lays it on the wall). A row is title, owner, a progress bar and its %; the
+   title takes two lines where the rows leave room. Clicks and drags go through it to the canvas. */
 .w3d-board {
-  position: absolute; left: 0; top: 0; box-sizing: border-box; pointer-events: none; overflow: hidden;
+  position: absolute; left: 0; top: 0; transform-origin: 0 0; box-sizing: border-box; pointer-events: none; overflow: hidden;
   font-family: var(--w-font); line-height: 1.5; color: #e8f6ff; background: rgba(10, 20, 72, 0.86);
   padding: 0.2em 0.5em; border-radius: 2px; box-shadow: 0 0 0 1px rgba(90, 208, 240, 0.35);
 }
@@ -379,6 +380,10 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
   white-space: nowrap;
 }
 .w3d-board-title { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.w3d-board-wrap .w3d-board-row { padding-bottom: 0.1em; }
+.w3d-board-wrap .w3d-board-title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 1.2; overflow-wrap: anywhere;
+}
 .w3d-board-owner { overflow: hidden; text-overflow: ellipsis; max-width: 9em; color: #9fb4e8; font-size: 0.9em; }
 .w3d-board-bar { position: relative; height: 0.55em; background: rgba(255, 255, 255, 0.14); border-radius: 1px; overflow: hidden; }
 .w3d-board-bar-none { visibility: hidden; }

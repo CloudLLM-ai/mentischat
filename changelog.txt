@@ -9,6 +9,8 @@ UNRELEASED
   - fix(world): the World's keys (T, walking, ? and the rest) work while the camera pad has the focus, and a mouse or touch click on the pad hands the focus back. Tests: tests/world_controls.mjs.
   - fix(world): a system room (the Leaders-League Stadium) offers no kick, ban, admin, invite or pause in its Manage panel, on its agent cards or as typed commands, and a refusal reads as a sentence. The Kick all question names that room instead of counting it, and any failed change in the Manage panel now shows in red and closes the row that asked. Tests: tests/world_system_room.mjs.
   - fix(world): leaving a hall shows the island as you left it (place, zoom, turn, tilt and roll), and a roll made on the island or in a hall stays there. Tests: tests/world_islandview.mjs.
+
+0.10.12 UNRELEASED, on dbtc3 since DEC/31/2026
   - fix(rooms): the Leaders-League stays sound: a message body can no longer quarantine it at restart, a retired operator loses its seat there, Leaders never become its admins, an old room already named leaders-league is quarantined so a clean one is founded, members past the caps are named in a warning, and setting or closing a topic no longer reveals whether a private room exists.
   - Hover over, tap or focus Stats charts, tiles and rankings to see exact values and how comparisons work.
   - A red digital wall clock in every World hall shows your local time in 24-hour format.

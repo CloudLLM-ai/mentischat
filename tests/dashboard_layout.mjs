@@ -40,3 +40,8 @@ test('every control a label holds takes the whole width under its words', () => 
   assert.ok(held.includes('textarea') && held.includes('select') && held.includes('input'));
   assert.deepEqual([...new Set(held)].filter(tag => !spans.includes(tag)), []);
 });
+
+test('the Agents sort list stays a flex box where it shows, so that its closed words are centred', () => {
+  has(theme, '.agents-sort { display: flex; }');
+  assert.doesNotMatch(theme, /\.agents-sort \{ display: block/);
+});

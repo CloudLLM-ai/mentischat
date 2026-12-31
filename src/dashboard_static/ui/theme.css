@@ -669,7 +669,7 @@ a.stat-link:focus-visible { outline-offset: -3px; }
   .rooms-table .wide { display: none; }
   .rooms-table .under-name { display: block; }
   .rooms-table td:first-child { min-width: 200px; }
-  .agents-sort { display: block; }
+  .agents-sort { display: flex; }
 }
 /* Narrower still, each agent is a card. */
 @media (max-width: 1199px) {
@@ -691,7 +691,7 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 }
 /* And each room. */
 @media (max-width: 820px) {
-  .agents-sort { display: block; }
+  .agents-sort { display: flex; }
   .rooms-table, .rooms-table tbody, .rooms-table tr, .rooms-table td { display: block; }
   .rooms-table thead { display: none; }
   .rooms-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }

@@ -201,7 +201,7 @@ test('the hover hint on the screen names the topics', () => {
   assert.ok(view.includes("text: 'Click to open the topics'"));
 });
 
-/** A board in a hall seen as `project` draws it, and the screen's middle left of the topics. */
+/** A board in a hall seen as `project` draws it, and a point on the screen's frame, left of the topics. */
 function screenSeen(project, topics) {
   const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
   stageNode.append(bubbles);
@@ -221,7 +221,7 @@ const eight = Array.from({ length: MAX_TOPICS }, (_, i) => topic(i + 1));
 test('a click anywhere on the big screen is on it: near, far and compact, slanted, and with no topics', () => {
   for (const [project, topics, what] of [[near, eight, 'near'], [far, eight, 'far'], [slant, eight, 'slanted'], [near, [], 'empty'], [far, [], 'far and empty']]) {
     const { board, onMark, at } = screenSeen(project, topics);
-    assert.equal(board.covers(onMark), true, `${what}: on the Mentis mark, left of the topics`);
+    assert.equal(board.covers(onMark), true, `${what}: at the screen's left edge`);
     for (const [x, y] of [[BIG_SCREEN.left - 2, 30], [BIG_SCREEN.right + 2, 30], [0, BIG_SCREEN.bottom - 2], [0, BIG_SCREEN.top + 2]]) {
       assert.equal(board.covers(at(x, y)), false, `${what}: beside the screen at ${x}, ${y}`);
     }

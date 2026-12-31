@@ -881,7 +881,7 @@ class WorldView {
     this.hallHalf = plan.size.half;
     s.setMode('hall');
     const colors = plan.names.map(name => avatarFor(name, false).rgb);
-    const hall = hallFor(typeFor(room.name, false), colors, room, s.logo, plan.names.map(name => plan.seats.get(lower(name))));
+    const hall = hallFor(typeFor(room.name, false), colors, room, plan.names.map(name => plan.seats.get(lower(name))));
     s.setHall(hall);
     const back = s.walls?.[0]?.mesh;
     if (back) {

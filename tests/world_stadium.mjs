@@ -66,14 +66,13 @@ test('stadium and its wide pavement clear all lots, plaza, paths, roads and lamp
 });
 
 test('arena has its own floor, lit seat platforms and the shared back screen', () => {
-  const mark = { runs: [[0, 0, 1]], width: 1, height: 1 };
   for (const n of [0, 6, 10, 23]) {
     const colors = Array(n).fill(GOLD), size = hallSize(n, league);
     assert.equal(hallStep(0, size.half, size.half, size.stands), 'leave');
     assert.equal(hallStep(size.half - 1, 0, size.half, size.stands), 'blocked');
     assert.equal(hallStep(size.half - 2, 0, size.half, size.stands), 'walk');
-    const arena = hallFor('stadium', colors, league, mark);
-    const office = hallFor('tower', colors, { private: true }, mark);
+    const arena = hallFor('stadium', colors, league);
+    const office = hallFor('tower', colors, { private: true });
     assert.notEqual(arena.fixed.vertices, office.fixed.vertices);
     assert.equal(arena.walls.length, 4);
     for (const { geo } of arena.walls) assert.ok(geo.position.every(Number.isFinite));

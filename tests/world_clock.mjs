@@ -79,10 +79,9 @@ test('rebuilt halls share one face and release its GPU resources on teardown', t
 test('the clock sits above the screen on the back wall even as the hall grows', async () => {
   const { hallFor, hallSize, BIG_SCREEN } = await import('../src/dashboard_static/world/halls.js');
   const { TILE } = await import('../src/dashboard_static/world/geo.js');
-  const mark = { runs: [], width: 56, height: 36 };
   for (const [type, room] of [['library', {}], ['stadium', { system: 'leaders-league', private: true }]]) {
     for (const count of [0, 40]) {
-      const hall = hallFor(type, Array(count).fill(0x204060), room, mark);
+      const hall = hallFor(type, Array(count).fill(0x204060), room);
       const [x, y, z] = hall.clock;
       assert.ok(y - CLOCK_HEIGHT / 2 > BIG_SCREEN.top);
       assert.ok(Math.abs(x) + CLOCK_WIDTH / 2 < BIG_SCREEN.right);

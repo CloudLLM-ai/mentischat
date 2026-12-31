@@ -130,15 +130,6 @@ export class Geo {
     for (const i of other.index) this.index.push(i + base);
     return this;
   }
-
-  /** A ring of small blocks standing upright, `from`..`to` sixteenths of a turn. */
-  ring(x, y, z, radius, thick, color, paint, from = 0, to = 16) {
-    for (let k = from; k < to; k++) {
-      const a = (k / 16) * Math.PI * 2;
-      this.box(x + Math.cos(a) * radius - thick / 2, y + Math.sin(a) * radius - thick / 2, z - thick / 2, thick, thick, thick, color, paint);
-    }
-    return this;
-  }
 }
 
 /** The same drawing calls with every width and place across the ground scaled by `f`, so

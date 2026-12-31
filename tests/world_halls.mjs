@@ -13,9 +13,8 @@ import { BADGE, CHIEF, LEADER, RAISED, adminKeys, chiefKeys, leadKeys, leaderKey
 import { createWorld, lower, reduce } from '../src/dashboard_static/world/state.js';
 import { LOOKS, LOOK_CHOICES, choiceOf, dayNightOf, lookAt, mixLook, drawingFor } from '../src/dashboard_static/world/looks.js';
 
-const MARK = { runs: [[0, 0, 4], [2, 3, 6]], width: 56, height: 36 };
 const colors = n => Array.from({ length: n }, (_, i) => 0x102030 + i);
-const hall = (type, room = {}, seats = 4) => hallFor(type, colors(seats), room, MARK);
+const hall = (type, room = {}, seats = 4) => hallFor(type, colors(seats), room);
 const parts = h => [h.fixed, ...h.walls.map(w => w.geo)];
 
 test('every building type that can be entered has a room, and the brick ones share the home of apartments', () => {
@@ -212,12 +211,36 @@ test('everything set out on the table stays on it', () => {
   }
 });
 
-test('a paused room boards its windows and a private one hangs a padlock', () => {
-  const count = h => parts(h).reduce((n, geo) => n + geo.vertices, 0);
+/** The vertices of wall `w` as [along the wall, up, out from its face], in art units. */
+const onWall = (h, w, seats) => {
+  const { position } = h.walls[w].geo, half = hallSize(seats).half * TILE, out = [];
+  for (let i = 0; i < position.length; i += 3) {
+    const [x, y, z] = position.slice(i, i + 3);
+    out.push(w === 0 ? [x, y, z + half] : [-z, y, x + half]);
+  }
+  return out;
+};
+
+test('the screen holds only the topics: no mark, rule or padlock stands out from it', () => {
+  for (const [type, seats] of [['apartments', 4], ['tower', 23]]) {
+    const extra = onWall(hall(type, { private: true }, seats), 0, seats).filter(([x, y, out]) => Math.abs(x) <= 50 && y > 18 && y < 58 && out > 2.7);
+    assert.deepEqual(extra, [], type);
+  }
+});
+
+test('a home hall has no cupboard hung over its counter', () => {
+  const seats = 4, far = hallSize(seats).half * TILE - 104, h = hall('apartments', {}, seats);
+  for (const [w, at] of [[0, -72 - far], [1, 0]]) {
+    assert.ok(onWall(h, w, seats).some(([x, y, out]) => Math.abs(x - at) <= 20.5 && y === 16 && out > 1), 'the counter stands there');
+    assert.deepEqual(onWall(h, w, seats).filter(([x, y]) => Math.abs(x - at) <= 20 && y > 25 && y < 55), [], `wall ${w}`);
+  }
+});
+
+test('a paused room boards its windows, and a private one looks like any other inside', () => {
   const glowing = h => parts(h).reduce((n, geo) => n + geo.meta.filter((v, i) => i % 4 === 0 && v === KIND.light).length, 0);
   const plain = hall('library'), paused = hall('library', { paused: true }), locked = hall('library', { private: true });
   assert.ok(glowing(paused) < glowing(plain), 'no light through boards');
-  assert.ok(count(locked) > count(plain));
+  assert.deepEqual(parts(locked).map(g => g.position), parts(plain).map(g => g.position), 'no padlock');
 });
 
 test('every look defines the same colours, and there are two', () => {
@@ -284,7 +307,7 @@ const View = new Function('lower', 'leaderKeys', 'leadKeys', 'chiefKeys', 'admin
   lower, leaderKeys, leadKeys, chiefKeys, adminKeys, LEADER, CHIEF, BADGE, RAISED, hallFor, hallSize, seatAt, seatHall, typeFor, avatarFor);
 
 function hallView(world, room) {
-  const scene = { halls: 0, logo: MARK, setMode() {}, setHall() { this.halls++; }, setSprites(list) { this.list = list; } };
+  const scene = { halls: 0, setMode() {}, setHall() { this.halls++; }, setSprites(list) { this.list = list; } };
   const view = Object.assign(new View(), {
     world, mode: 'hall', hall: room, scene, spots: new Map(), inside: new Map(), stats: {}, dom: { counts: {} }, bubbles: { speaking: () => false },
     op: { x: 0, z: 5 }, opHeading: 0, armFlag: () => 0, fillFollowList() {}, showCardStatus() {},

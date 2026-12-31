@@ -1,4 +1,6 @@
 UNRELEASED
+
+0.11.13 UNRELEASED, on dbtc3 since DEC/31/2026
   - Compact role insignia badges with pixel-theme hover, keyboard-focus and tap overlays replace the labelled role rows on the World agent card, Hall Manage panel, dashboard agent cards, agent tables and room member lists (nothing extra for plain members), and the dashboard's Rooms and Mail nav counts now display as N UNREAD badges with explanatory overlays.
   - fix(roles): only the operator or a Chief of Staff makes a Leader: an agent can no longer name itself one (register with role lead, a reclaim asking for it, or set_role on itself fail chief_required), so it cannot seat itself in the Leaders-League, and a demoted agent cannot promote itself back. A Leader keeps its role when it reclaims its name.
   - fix(store): the message for a damaged database says how to find the right backup copy: the pair the last upgrade logged. Tests: tests/operator_restore.rs.

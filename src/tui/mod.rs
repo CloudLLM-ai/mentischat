@@ -1620,7 +1620,9 @@ impl Dashboard {
                     } else {
                         Span::raw(NO_MARKER)
                     };
-                    let vis = if r.public {
+                    let vis = if r.system.is_some() {
+                        Span::styled("sys ", Style::new().fg(Color::Yellow))
+                    } else if r.public {
                         Span::styled("pub ", Style::new().fg(Color::Cyan))
                     } else {
                         Span::styled("prv ", Style::new().fg(Color::Magenta))
@@ -1701,7 +1703,8 @@ impl Dashboard {
         .areas(right_area);
 
         // Header line with visibility badge + clickable action controls on the right.
-        let is_op_admin = self.is_operator_admin(&room);
+        // The daemon keeps a system room: nobody manages it by hand.
+        let is_op_admin = self.is_operator_admin(&room) && room.system.is_none();
         let can_manage = room.signed && !room.encrypted && is_op_admin;
         let can_delete_only = room.signed && room.encrypted && is_op_admin;
         let view_only_tag = self.view_only_tag(&room);
@@ -1716,7 +1719,7 @@ impl Dashboard {
                 + btn_delete.chars().count()) as u16
         } else if can_delete_only {
             btn_delete.chars().count() as u16
-        } else if room.signed && !room.encrypted {
+        } else if room.signed && !room.encrypted && room.system.is_none() {
             view_only_tag.chars().count() as u16
         } else {
             0
@@ -1730,12 +1733,19 @@ impl Dashboard {
         let mut head_spans = vec![
             Span::styled(format!(" #{}", plain(&room.room)), bold(Color::White)),
             Span::raw(" "),
-            if room.public {
-                Span::styled("[PUBLIC]", bold(Color::Cyan))
-            } else {
-                Span::styled("[PRIVATE]", bold(Color::Magenta))
-            },
         ];
+        if let Some(system) = room.system {
+            head_spans.push(Span::styled("[SYSTEM]", bold(Color::Yellow)));
+            head_spans.push(Span::styled(
+                format!(" {} ", system.display_name()),
+                bold(Color::Yellow),
+            ));
+        }
+        head_spans.extend([if room.public {
+            Span::styled("[PUBLIC]", bold(Color::Cyan))
+        } else {
+            Span::styled("[PRIVATE]", bold(Color::Magenta))
+        }]);
         if room.encrypted {
             head_spans.push(Span::raw(" "));
             head_spans.push(Span::styled("[E2E]", bold(Color::Green)));
@@ -2054,6 +2064,7 @@ impl Dashboard {
             None => " n new room".into(),
             Some(r) if !r.signed => " Unsigned room · n new room".into(),
             Some(r) if r.encrypted => " Posting requires an MLS client · ? help".into(),
+            Some(r) if r.system.is_some() => format!(" {} · Tab to type", system_room_reason(r)),
             Some(r) if !self.is_operator_admin(r) => {
                 self.view_only_hint(r)
             }
@@ -2244,6 +2255,12 @@ impl Dashboard {
         let Some(selected) = sel_idx.and_then(|i| rows.get(i)) else {
             return;
         };
+        if room.system.is_some() {
+            // The daemon seats a system room's members; no hand-made role changes.
+            let text = " seated by the chain of command";
+            f.render_widget(Paragraph::new(Span::styled(text, secondary())), bar_area);
+            return;
+        }
         let is_op_admin = room.signed && self.is_operator_admin(room);
         if !is_op_admin {
             let role = match selected.kind {
@@ -2692,6 +2709,20 @@ impl Dashboard {
                     hint("Home", "top"),
                     hint("Enter", "open"),
                 ],
+                (Focus::Logs, MainTab::Rooms)
+                    if self
+                        .selected_room_index()
+                        .is_some_and(|i| self.rooms[i].system.is_some()) =>
+                {
+                    // A system room: nothing here is managed by hand.
+                    vec![
+                        hint("?", "help"),
+                        hint("↑↓", "scroll"),
+                        hint("←→", "tab"),
+                        hint("Tab", "pane"),
+                        hint("n", "new"),
+                    ]
+                }
                 (Focus::Logs, MainTab::Rooms) => vec![
                     hint("?", "help"),
                     hint("↑↓", "scroll"),
@@ -2913,6 +2944,10 @@ impl Dashboard {
             return None;
         };
         let room = self.rooms[idx].clone();
+        if room.system.is_some() {
+            self.room_status = Some((false, system_room_reason(&room)));
+            return None;
+        }
         if room.encrypted && !allow_encrypted {
             self.room_status = Some((
                 false,
@@ -3341,6 +3376,10 @@ impl Dashboard {
             return;
         };
         let room = self.rooms[idx].clone();
+        if room.system.is_some() {
+            self.room_status = Some((false, system_room_reason(&room)));
+            return;
+        }
         match self.join_eligibility(&room) {
             Ok(_) => self.dispatch_room_action(RoomAction::JoinRoom { room: room.room }),
             Err(why) => self.room_status = Some((false, why)),
@@ -3353,6 +3392,10 @@ impl Dashboard {
             return;
         };
         let room = self.rooms[idx].clone();
+        if room.system.is_some() {
+            self.room_status = Some((false, system_room_reason(&room)));
+            return;
+        }
         if self.is_operator_member(&room) {
             self.dispatch_room_action(RoomAction::LeaveRoom { room: room.room });
         } else {
@@ -4276,6 +4319,16 @@ impl Dashboard {
 }
 
 /// Whether `role` carries admin powers: the operator and admins both do.
+/// Why the operator cannot manage a system room by hand: the daemon seats its
+/// members from the chain of command (`system_room` on the wire), so joining,
+/// leaving, inviting, roles, kicks, bans, pausing and deleting are all refused.
+fn system_room_reason(room: &OperatorRoom) -> String {
+    format!(
+        "#{} is a system room: members follow the chain of command",
+        plain(&room.room)
+    )
+}
+
 fn is_admin_role(role: Option<Role>) -> bool {
     matches!(role, Some(Role::Admin | Role::Operator))
 }

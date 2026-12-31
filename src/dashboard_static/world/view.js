@@ -844,7 +844,7 @@ class WorldView {
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
     this.stopPlay();
-    this.scrubAt = null;
+    this.setScrubAt(null);
     this.dIndex = -1;
     this.hallHalf = this.seating(room).size.half;
     this.op = { x: 0, z: this.hallHalf - 1.6 };
@@ -1921,21 +1921,32 @@ class WorldView {
 
   // ── Replay ───────────────────────────────────────────────────────────────
 
+  /** The replay's place: a message's index, or null when live. It marks the bar `data-live`,
+   * which lays it out, so the two agree. */
+  setScrubAt(at) {
+    this.scrubAt = at;
+    const d = this.dom, live = at === null;
+    // Live hides Back to live and the speed: a focus on either moves to Play.
+    const held = document.activeElement;
+    if (live && (held === d.scrubLive || held === d.scrubSpeed)) d.scrubPlay.focus({ preventScroll: true });
+    d.scrub.toggleAttribute('data-live', live);
+  }
+
   /** Show the conversation as it stood at message `at` (null: live). A call from the slider or
-   * the Live button (`playing` false) stops the play button's replay. */
+   * the Back to live button (`playing` false) stops the play button's replay. */
   scrub(at, playing = false) {
     if (!playing) this.stopPlay();
     const log = this.log();
     const d = this.dom;
     if (at === null || !log.length) {
-      this.scrubAt = null;
+      this.setScrubAt(null);
       d.scrubRange.value = String(Math.max(0, log.length - 1));
-      d.scrubWhen.textContent = 'live';
-      d.scrubWhen.title = '';
       this.bubbles.clear();
+      // In place, so the log stays scrolled where it is.
+      for (const line of d.dLog.querySelectorAll('.w3d-chat-later')) line.classList.remove('w3d-chat-later');
       return;
     }
-    this.scrubAt = Math.max(0, Math.min(log.length - 1, at));
+    this.setScrubAt(Math.max(0, Math.min(log.length - 1, at)));
     this.scrubMsg = log[this.scrubAt];
     this.showPlace(log);
     // Playing shows the message being read; dragging the slider also shows the few before it.
@@ -1949,12 +1960,12 @@ class WorldView {
     if (!d.dialog.hidden) { this.dIndex = this.scrubAt; this.drawDialog(); }
   }
 
-  /** The slider and its label at the replay's place. */
+  /** The slider and the line above it at the replay's place. */
   showPlace(log) {
     const d = this.dom;
-    // "2/8 · 10:10:48": which message, and its time of day; the full date is in the tooltip.
+    // "Message 2 of 8 · 10:10:48": which one, and its time of day; the full date is in the tooltip.
     const when = clock(this.scrubMsg.ts ?? '');
-    d.scrubWhen.textContent = `${this.scrubAt + 1}/${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
+    d.scrubWhen.textContent = `Message ${this.scrubAt + 1} of ${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
     d.scrubWhen.title = when;
     d.scrubRange.value = String(this.scrubAt);
   }
@@ -1963,7 +1974,7 @@ class WorldView {
   keepPlace() {
     const log = this.log();
     if (this.scrubAt === null || !log.length || log[this.scrubAt] === this.scrubMsg) return;
-    this.scrubAt = replayPlace(log, this.scrubMsg);
+    this.setScrubAt(replayPlace(log, this.scrubMsg));
     this.scrubMsg = log[this.scrubAt];
     this.showPlace(log);
   }
@@ -2044,7 +2055,7 @@ class WorldView {
     const n = this.log().length;
     this.dom.scrubRange.max = String(Math.max(0, n - 1));
     this.keepPlace();
-    if (this.scrubAt === null) { this.dom.scrubRange.value = String(Math.max(0, n - 1)); this.dom.scrubWhen.textContent = 'live'; }
+    if (this.scrubAt === null) this.dom.scrubRange.value = String(Math.max(0, n - 1));
   }
 
   // ── The agent action card ────────────────────────────────────────────────

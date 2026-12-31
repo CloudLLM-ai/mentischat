@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(world): the replay bar is one line while live (play, slider, Live). Away from live it offers Back to live, with the message number, time and speed above, and going back undims the later messages. Tests: tests/world_replaybar.mjs.
   - fix(dashboard): Stats keeps the keyboard focus on the same control when it redraws, Older and Newer included when there is nothing further. Tests: tests/dashboard_stats_focus.mjs.
   - fix(world): the World calls the system room Leaders-League Stadium, as the Rooms page does: hall and chat titles, the message box, Go to room, Manage, tooltips, replies and Kick all. Commands and addresses keep `leaders-league`. Tests: tests/world_system_room.mjs.
   - fix(world): the camera pad starts closed, showing its Camera button, and then stays open or hidden as you left it in this browser. Tests: tests/world_controls.mjs.

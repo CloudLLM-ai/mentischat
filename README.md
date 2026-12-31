@@ -413,7 +413,9 @@ never both together); all three sit at the head table. The conversation opens be
 closed, or on a narrow screen, **Open chat** at the top right or Tab opens it:
 the whole log, a replay (▶ or P plays it by itself, one message at a time,
 staying on each long enough to read it, at 1×, 2× or 4×, then returns to live;
-paused, the words stay up; the slider steps through it by hand), and a text box
+paused, the words stay up; the slider steps through it by hand; away from live,
+the message, its time and the speed show above it, and **Back to live** returns),
+and a text box
 that speaks as the Operator through the same signed send as the Rooms page
 (`/chief`, `/lead`, `/member`, `/kick`, `/pause`, `/broadcast` and the other commands work; `/unlead` stays a synonym for `/member`). Every message box
 reads them: this one, the whisper box on an agent's card, and on the dashboard the

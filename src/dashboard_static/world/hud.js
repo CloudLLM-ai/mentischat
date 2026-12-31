@@ -91,12 +91,12 @@ export function buildHud(root, handlers) {
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
-    el('label', { class: 'w3d-scrub-label', for: 'w3d-scrub-range', text: 'Replay' }),
-    d.scrubPlay = button('▶', 'Play the conversation (P)', () => handlers.play(), { class: 'w3d-btn w3d-scrub-play', 'aria-pressed': 'false' }),
-    d.scrubRange = el('input', { id: 'w3d-scrub-range', type: 'range', min: '0', max: '0', value: '0', step: '1', 'aria-label': 'Replay the conversation: drag to a message' }),
     d.scrubWhen = el('span', { class: 'w3d-scrub-when' }),
     d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed', 'aria-label': '1× replay speed' }),
-    d.scrubLive = button('Live', 'Back to live', () => handlers.scrub(null)));
+    d.scrubPlay = button('▶', 'Play the conversation (P)', () => handlers.play(), { class: 'w3d-btn w3d-scrub-play', 'aria-pressed': 'false' }),
+    d.scrubRange = el('input', { id: 'w3d-scrub-range', type: 'range', min: '0', max: '0', value: '0', step: '1', 'aria-label': 'Replay the conversation: drag to a message' }),
+    el('span', { class: 'w3d-scrub-mark', text: 'Live' }),
+    d.scrubLive = button('Back to live', 'Back to live', () => handlers.scrub(null), { class: 'w3d-btn w3d-scrub-back' }));
   d.scrubRange.addEventListener('input', () => handlers.scrub(Number(d.scrubRange.value)));
 
   d.hint = el('div', { class: 'w3d-hint', hidden: true });

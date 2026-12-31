@@ -15,14 +15,16 @@ function pressed(e) {
 
 /** After a mouse or touch click the keys go back: to the text box of the form the control is in,
  * else to the conversation it is in, else to `root`. A focus that the click's own handler moved
- * stays where it went; a keyboard press has no click count and keeps its place. */
+ * stays where it went. A keyboard press, which has no click count, keeps its place, unless the
+ * press took the control away. */
 function handBack(e, root, moves) {
-  const b = e.detail ? e.target.closest?.(CONTROL) : null;
+  const b = e.target.closest?.(CONTROL);
   // The room controls are modal and keep their own focus.
   if (!b || b.closest('dialog')) return;
   const { activeElement: on, body } = root.ownerDocument;
-  // A redraw that replaced the control leaves the focus on the page.
-  if (on !== b && on !== body && !(b === moves[0] && on === moves[1])) return;
+  const kept = on === b || (b === moves[0] && on === moves[1]);
+  // A redraw that replaced the control, or a question it closed, leaves the focus on the page.
+  if (on !== body && !(e.detail && kept)) return;
   const form = b.closest('form');
   const home = (form?.isConnected && form.querySelector('input')) || (b.closest('.w3d-dialog') ?? root);
   home.focus({ preventScroll: true });

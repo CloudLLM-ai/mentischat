@@ -105,6 +105,15 @@ test('a control that a redraw replaces does not leave the focus on the page', ()
   assert.equal(click(card, { after: doc.body }), root);
 });
 
+test('a control that its own keyboard press removes hands the keys back too', () => {
+  const { doc, el, root, click } = page();
+  // Kick in the question under the message box: its handler takes the question away.
+  const kick = el(['button'], root);
+  assert.equal(click(kick, { after: doc.body, detail: 0 }), root);
+  const modal = el(['dialog'], root);
+  assert.equal(click(el(['button'], modal), { after: doc.body, detail: 0 }), doc.body, 'the room controls keep their own');
+});
+
 test('Back to live by mouse hands the keys back although its focus moved to Play', () => {
   const { dialog, live, play, click } = page();
   assert.equal(click(live, { after: play }), dialog);

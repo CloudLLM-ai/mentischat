@@ -182,9 +182,6 @@ export function buildHud(root, handlers) {
   // One tip at a time, along the bottom (tips.js). × hides them; the help card shows them again.
   d.rotipHide = button('×', 'Hide tips', () => handlers.tips(false), { class: 'w3d-btn w3d-rotip-hide' });
   d.rotip = el('div', { class: 'w3d-rotip', hidden: true }, el('p'), d.rotipHide);
-  for (const b of [d.helpTips, d.rotipHide]) {
-    b.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation(); });
-  }
 
   d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.log, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray, d.rotip);
   d.root = el('div', { class: 'w3d', tabindex: '0', role: 'application', 'aria-label': 'MentisChat World: a 3D view of the rooms. Press ? for keys.' }, d.bar, d.stage, d.live);

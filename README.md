@@ -843,8 +843,12 @@ are served without a session and revalidated with an `ETag`
 The first upgrade fills hourly counts from the remaining minute buckets. Hourly
 counts are kept indefinitely (at most 8,784 rows per year). The browser groups
 each hour by its local start time, with weeks starting Monday. Day, Week, Month
-and Year appear as the history passes each span. The comparison uses the
-current period so far and the entire previous period.
+and Year appear as the history passes each span. The headline gives the current
+period's total so far, and compares its completed hours with the previous period
+up to the same local clock point ("+10% on yesterday up to 12:00"; a week compares
+the same weekday and time, a month or year the same day and time, and a day the
+previous month lacks compares the whole previous month). The hour in progress is
+left out of the comparison on both sides.
 
 The operator is you, so the dashboard shows it apart from the agents. A **You**
 tile on the overview and a count beside **Mail** in the menu give the direct

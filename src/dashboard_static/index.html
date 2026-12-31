@@ -1878,6 +1878,24 @@ function historyPeriods(hours, now, scale) {
   return periods;
 }
 
+// The point in the previous period that matches `cut` in the current one, by
+// local calendar fields: the same clock time a day, the same weekday and time
+// a week, the same day and time a month or year before. A day the previous
+// month lacks (March 31 against February) means the whole previous period.
+function samePointBefore(prevStart, curStart, cut, scale) {
+  const c = new Date(cut), p = new Date(prevStart);
+  const daysIn = d => new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  if (scale === 'Week') {
+    p.setDate(p.getDate() + Math.round((new Date(cut).setHours(0, 0, 0, 0) - curStart) / 864e5));
+  } else if (scale === 'Month' || scale === 'Year') {
+    if (scale === 'Year') p.setMonth(c.getMonth(), 1);
+    if (c.getDate() > daysIn(p)) return scale === 'Month' ? curStart : +new Date(p.getFullYear(), p.getMonth() + 1, 1);
+    p.setDate(c.getDate());
+  }
+  p.setHours(c.getHours(), c.getMinutes(), 0, 0);
+  return Math.min(+p, curStart);
+}
+
 function renderHistory(s) {
   const h = s.history;
   const note = text => `<h2>Messages over time</h2><p class="muted">${esc(text)}</p>`;
@@ -1892,15 +1910,23 @@ function renderHistory(s) {
   const scale = scales.includes(s.scale) ? s.scale : scales[0];
   const buttons = scales.map(k => `<button type="button" data-act="statsscale" data-scale="${esc(k)}" aria-pressed="${k === scale}">${esc(k)}</button>`).join('');
   const periods = historyPeriods(h.hours, h.nowMs, scale);
-  // The period in progress is compared with the one before up to the same
-  // point (yesterday by this hour), so a morning never reads as a drop.
-  const current = periods.at(-1).sent;
+  // The period in progress is compared with the one before over completed
+  // hours only, up to the same local clock point (yesterday up to 12:00), so a
+  // morning never reads as a drop and a half-hour never meets a whole one.
+  const curStart = periods.at(-1).start;
   const prevStart = periods.at(-2).start;
-  const samePoint = prevStart + (h.nowMs - periods.at(-1).start);
-  const previous = h.hours.reduce((n, [at, sent]) => at >= prevStart && at < samePoint ? n + sent : n, 0);
-  const when = scale === 'Day' ? 'yesterday at this time' : `last ${scale.toLowerCase()} at this point`;
-  const pct = previous ? Math.round(100 * (current - previous) / previous) : 0;
-  const change = previous ? `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)}% on ${when}` : `none ${when}`;
+  const cut = Math.floor(h.nowMs / 3600000) * 3600000;
+  const prevCut = samePointBefore(prevStart, curStart, cut, scale);
+  const upTo = (from, to) => h.hours.reduce((n, [at, sent]) => at >= from && at < to ? n + sent : n, 0);
+  const current = periods.at(-1).sent;
+  const done = upTo(curStart, cut);
+  const previous = upTo(prevStart, prevCut);
+  const when = scale === 'Day' ? 'yesterday' : `last ${scale.toLowerCase()}`;
+  const at = new Intl.DateTimeFormat('en-GB', scale === 'Day' ? { hour: '2-digit', minute: '2-digit' } :
+    scale === 'Week' ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } :
+    { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(prevCut);
+  const pct = previous ? Math.round(100 * (done - previous) / previous) : 0;
+  const change = cut <= curStart ? '' : previous ? ` · ${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)}% on ${when} up to ${at}` : ` · none ${when} up to ${at}`;
   const pageSize = 12;
   const end = Math.max(1, periods.length - (s.page || 0) * pageSize);
   const shown = periods.slice(Math.max(0, end - pageSize), end);
@@ -1917,7 +1943,7 @@ function renderHistory(s) {
       <rect class="got" x="${x}" y="${100-height(p.sent)}" width="68" height="${height(p.room)}"/>
       ${p.partial ? `<rect class="partial" x="${x}" y="0" width="68" height="100"/>` : ''}</g>`;
   }).join('');
-  const summary = `${scale === 'Day' ? 'Today' : 'This ' + scale.toLowerCase()} so far · ${num(current)} sent · ${change}`;
+  const summary = `${scale === 'Day' ? 'Today' : 'This ' + scale.toLowerCase()} so far · ${num(current)} sent${change}`;
   return `<div class="history-head"><h2>Messages over time</h2><span class="layout-switch" role="group" aria-label="Group messages by">${buttons}</span></div>
     <p>${esc(summary)}</p>
     <div class="plot"><span class="y"><b>${esc(num(peak))}</b><b>0</b></span>

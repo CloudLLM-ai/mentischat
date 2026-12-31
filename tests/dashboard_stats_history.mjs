@@ -45,9 +45,9 @@ test('latest comparison labels partial totals and avoids division by zero', () =
     persistent: true, firstMs: nowMs - days*24*hour, nowMs,
     hours: [[nowMs-days*24*hour,1,1,0],[prevAt,prev,prev,0],[local(3,10),current,0,current]],
   }});
-  assert.match(chart(3,100,118), /\+18% on yesterday at this time/);
-  assert.match(chart(10,100,95,'Week',local(3,3)), /−5% on last week at this point/);
-  assert.match(chart(3,0,2), /none yesterday at this time/);
+  assert.match(chart(3,100,118), /\+18% on yesterday up to 12:00/);
+  assert.match(chart(10,100,95,'Week',local(3,3)), /−5% on last week up to Mon 12:00/);
+  assert.match(chart(3,0,2), /none yesterday up to 12:00/);
   assert.doesNotMatch(chart(3,0,0), /NaN|Infinity/);
   assert.match(chart(3,100,0), /so far/);
   assert.match(chart(20/24,0,0), /20 hours/);
@@ -80,6 +80,40 @@ test('a period in progress is compared with the previous one up to the same poin
   const html = page.renderHistory({ history: { persistent: true, firstMs: local(3,8), nowMs, hours: [
     [local(3,8),5,5,0], [local(3,9,9),10,10,0], [local(3,9,18),90,90,0], [local(3,10,8),11,0,11],
   ]}});
-  assert.match(html, /Today so far · 11 sent · \+10% on yesterday at this time/);
+  assert.match(html, /Today so far · 11 sent · \+10% on yesterday up to 12:00/);
   assert.doesNotMatch(html, /−89%/);
+});
+
+test('the comparison uses completed hours matched by local clock time', () => {
+  const view = (nowMs, firstMs, hours, scale) =>
+    page.renderHistory({ scale, history: { persistent: true, firstMs, nowMs, hours } });
+  // A daylight-saving morning (March 9, 2025 is 23 hours long): yesterday's noon is 12:00, not 13:00.
+  const dst = view(local(3,10,12), local(3,7), [
+    [local(3,7),1,1,0], [local(3,9,9),10,10,0], [local(3,9,12),90,90,0], [local(3,10,8),11,0,11],
+  ]);
+  assert.match(dst, /\+10% on yesterday up to 12:00/);
+  // A minute past the hour: the hour in progress is left out on both sides.
+  const partial = view(local(3,20,9) + 60000, local(3,17), [
+    [local(3,17),1,1,0], [local(3,19,8),10,10,0], [local(3,19,9),90,90,0], [local(3,20,8),11,0,11],
+  ]);
+  assert.match(partial, /\+10% on yesterday up to 09:00/);
+  // March 31 has no February counterpart: the whole of February is the comparison.
+  const monthEnd = view(local(3,31,12), local(1,5), [
+    [local(1,5),1,1,0], [local(2,10),10,10,0], [local(3,1),10,0,10],
+  ], 'Month');
+  assert.match(monthEnd, /0% on last month up to/);
+  assert.doesNotMatch(monthEnd, /−50%/);
+  // The first hour of a day has nothing completed yet to compare.
+  const early = view(local(3,20,0) + 600000, local(3,17), [[local(3,17),1,1,0], [local(3,20,0),4,0,4]]);
+  assert.match(early, /Today so far · 4 sent/);
+  assert.doesNotMatch(early, /% on|none yesterday/);
+});
+
+test('rows from a clock that once ran decades behind do not stall the page', () => {
+  const nowMs = local(3,10,12);
+  const t0 = Date.now();
+  const html = page.renderHistory({ history: { persistent: true, firstMs: 0, nowMs,
+    hours: [[0,1,1,0], [local(3,8),2,2,0], [local(3,10,8),3,0,3]] } });
+  assert.ok(Date.now() - t0 < 500, 'rendered in under half a second');
+  assert.match(html, /Today so far · 3 sent/);
 });

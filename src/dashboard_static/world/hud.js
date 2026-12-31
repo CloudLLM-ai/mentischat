@@ -131,6 +131,7 @@ export function buildHud(root, handlers) {
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
+        ['Enter, Space', 'on a focused button or link: press it'],
         ['G', 'manage the room in a hall'],
         ['T', 'open or close the list of a hall\u2019s active topics (or click its big screen, or Topics in the top bar)'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],

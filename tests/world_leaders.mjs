@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { BADGE, CHIEF, CHIEF_PROPS, HAT, HAT_RISE, HELD, LEADER, PROP_INKS, PROP_SLACK, RAISED, SPEAKING, adminKeys, chiefKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
+import { BADGE, CHIEF, CHIEF_PROPS, HAT, HAT_RISE, LEADER, PROP_INKS, PROP_SLACK, RAISED, SPEAKING, adminKeys, chiefKeys, leadKeys, leaderKeys } from '../src/dashboard_static/world/leaders.js';
 import { BADGE_LEFT, CELL, FACE, FACE_TOP, FIXED_INKS, INKS, KINDS, OPERATOR_CELL, OPERATOR_POSES, PAD, POSES, PROP_MARK, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
 import { OPERATOR_INKS } from '../src/dashboard_static/world/operator.js';
 import { BubbleQueue } from '../src/dashboard_static/world/bubbles.js';
@@ -137,17 +137,18 @@ test('the props have inks of their own: hat, gold band, brass megaphone, silver/
   assert.ok(luma(colour.get('r')) > 0.85, 'clipboard paper is bright');
   assert.ok(luma(colour.get('c')) > luma(colour.get('C')), 'silver highlight brighter than shade');
   const chiefPictures = Object.values(CHIEF_PROPS).flat().map(([rows]) => rows);
-  for (const picture of [HAT, HELD, SPEAKING, ...chiefPictures]) {
+  for (const picture of [HAT, SPEAKING, ...chiefPictures]) {
     assert.ok(picture.every(r => r.length === picture[0].length && [...r].every(c => c === '.' || c === 'O' || 'pPq'.includes(c) || letters.includes(c))));
   }
 });
 
-test('only a leader\'s robot wears the hat and holds the megaphone, in every view and pose, never chief props', () => {
+test('only a leader\'s robot wears the hat, and the megaphone shows only while it is raised, never chief props', () => {
   for (const { prop, view, pose, kind } of everyCell) {
     const cell = cellFor(view, pose, kind, prop), plain = cellFor(view, pose, kind);
     assert.ok(pixels(cell, HAT_INKS).length > 60, `${prop} ${view} ${pose} ${kind}: a hat`);
     assert.ok(pixels(cell, BAND).length >= 16, `${prop} ${view} ${pose} ${kind}: a band`);
-    assert.ok(pixels(cell, BRASS).length > 25, `${prop} ${view} ${pose} ${kind}: a megaphone`);
+    if (prop === 'up') assert.ok(pixels(cell, BRASS).length > 25, `${prop} ${view} ${pose} ${kind}: a megaphone`);
+    else assert.equal(pixels(cell, BRASS).length, 0, `${prop} ${view} ${pose} ${kind}: no megaphone at rest`);
     assert.equal(pixels(cell, CHIEF_INKS).length, 0, `${prop} ${view} ${pose} ${kind}: never chief props`);
     assert.equal(pixels(plain, HAT_INKS + BAND + BRASS + CHIEF_INKS).length, 0, `${view} ${pose} ${kind}: plain`);
   }
@@ -155,7 +156,7 @@ test('only a leader\'s robot wears the hat and holds the megaphone, in every vie
 
 test('the megaphone reads as a bullhorn: a long widening cone, bright flared rim, dark hollow mouth and pistol grip with closed hand', () => {
   assert.ok(luma(colour.get('R')) > luma(colour.get('Y')), 'bell rim ink R is lighter than cone sheen Y');
-  for (const [name, pic] of [['HELD', HELD], ['SPEAKING', SPEAKING]]) {
+  for (const [name, pic] of [['SPEAKING', SPEAKING]]) {
     assert.ok(pic[0].length >= 12, `${name}: long enough to read at 1x/2x (${pic[0].length}px)`);
     const brassCols = new Map();
     const rimRows = [];
@@ -191,10 +192,10 @@ test('the megaphone reads as a bullhorn: a long widening cone, bright flared rim
   // In the rendered cell the robot's hand closes across the middle of the dark pistol grip,
   // leaving dark grip pixels clearly visible both above (below the cone) and below the hand.
   const handInks = new Set(['p', 'P', 'q'].map(l => INKS.indexOf(l) + 1));
-  for (const prop of ['down', 'up']) {
+  for (const prop of ['up']) {
     for (const view of ['front', 'side']) {
       const cell = cellFor(view, 0, 0, prop), top = topOf(view, 0, 0, prop);
-      const gripY = prop === 'up' ? top + 13 : top + 18;
+      const gripY = top + 13;
       const gripPixels = pixels(cell, HAT_INKS).filter(([x, y]) => x >= PAD + 21 && x <= PAD + 25 && y >= gripY);
       const handPixels = [];
       for (let y = gripY; y < CELL.h; y++) for (let x = PAD + 21; x <= PAD + 25; x++) {
@@ -228,28 +229,26 @@ test('the hat sits on the head in place of the antenna, and fits the cell', () =
   }
 });
 
-test('the megaphone is held lowered at rest and raised to the mouth while speaking', () => {
+test('at rest a leader has its own arms under the hat; speaking raises the megaphone to the mouth', () => {
   for (const view of VIEWS) {
     for (let pose = 0; pose < POSES; pose++) {
       for (let kind = 0; kind < KINDS; kind++) {
-        const top = topOf(view, pose, kind, 'down');
-        const down = pixels(cellFor(view, pose, kind, 'down'), BRASS), up = pixels(cellFor(view, pose, kind, 'up'), BRASS);
-        const head = [top + FACE_TOP, top + FACE_TOP + 12];
-        // Lowered at the side/shoulder (still well above the seated baseline) and raised clearly
-        // to the mouth when speaking.
-        assert.ok(Math.max(...rows(down)) <= top + 24, `${view} ${pose} ${kind}: held at the side above the lap`);
-        assert.ok(mean(rows(up)) <= mean(rows(down)) - 4, `${view} ${pose} ${kind}: raised clearly higher while speaking`);
-        assert.ok(mean(rows(up)) >= head[0] && mean(rows(up)) <= head[1], `${view} ${pose} ${kind}: up at the mouth`);
-        // One continuous cone+rim in both poses (sound lines dropped to give the cone full width).
-        assert.equal(pieces(down), 1, `${view} ${pose} ${kind}: one megaphone while lowered`);
-        assert.equal(pieces(up), 1, `${view} ${pose} ${kind}: one megaphone while raised`);
+        const what = `${view} ${pose} ${kind}`, top = topOf(view, pose, kind, 'up');
+        // Below the face a resting leader is the plain robot: no arm held out, nothing in its hand.
+        assert.deepEqual(rowsFor(view, pose, kind, 'down').slice(2), rowsFor(view, pose, kind).slice(2), what);
+        const rest = cellFor(view, pose, kind, 'down'), plain = cellFor(view, pose, kind);
+        const below = (topOf(view, pose, kind, 'down') + FACE_TOP + 12) * CELL.w * 4;
+        assert.deepEqual(rest.subarray(below), plain.subarray(below), what);
+        const up = pixels(cellFor(view, pose, kind, 'up'), BRASS);
+        assert.ok(mean(rows(up)) >= top + FACE_TOP && mean(rows(up)) <= top + FACE_TOP + 12, `${what}: up at the mouth`);
+        assert.equal(pieces(up), 1, `${what}: one megaphone while raised`);
       }
     }
   }
   // From the front and the back it is beside the body, at one side; from the front the robot's
   // face, its avatar pattern, is never covered.
   for (const prop of ['down', 'up']) {
-    for (const [view, outside] of [['front', x => x >= PAD + 20], ['back', x => x < PAD + 4]]) {
+    for (const [view, outside] of prop === 'up' ? [['front', x => x >= PAD + 20], ['back', x => x < PAD + 4]] : []) {
       const brass = pixels(cellFor(view, 0, 0, prop), BRASS);
       assert.ok(brass.filter(([x]) => outside(x)).length > brass.length * 0.6, `${prop} ${view}: at the side`);
     }
@@ -266,7 +265,7 @@ test('the megaphone is held lowered at rest and raised to the mouth while speaki
   }
 });
 
-test('seated at a table both still show: the hat over the head, the megaphone at the side', () => {
+test('seated at a table both still show: the hat over the head, the raised megaphone at the side', () => {
   for (const view of VIEWS) {
     for (const prop of ['down', 'up']) {
       const cell = cellFor(view, 3, 0, prop), standing = cellFor(view, 0, 0, prop);
@@ -276,7 +275,7 @@ test('seated at a table both still show: the hat over the head, the megaphone at
   }
 });
 
-test('the atlas has every robot plain, as a Leader with megaphone down and up, and as a Chief of Staff', () => {
+test('the atlas has every robot plain, as a Leader at rest and speaking, and as a Chief of Staff', () => {
   assert.deepEqual(PROP_ROWS, [null, 'down', 'up', 'chief']);
   const atlas = robotAtlas();
   for (const [r, prop] of PROP_ROWS.entries()) {

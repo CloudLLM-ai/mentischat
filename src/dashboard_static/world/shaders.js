@@ -251,7 +251,7 @@ export const SPRITE_VERTEX = /* glsl */ `
     float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0), badge = flag(flags, 256.0), chief = flag(flags, 512.0);
     vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
     // Where the picture starts in the atlas, in texels: a Leader's robot is in the rows with the
-    // hat and megaphone (down or raised), a Chief of Staff's in the row with the headset and
+    // hat (at rest, or with the megaphone raised), a Chief of Staff's in the row with the headset and
     // clipboard, and a room admin's in the second block of columns with the police badge on its
     // chest. A Leader or Chief of Staff that is also an admin is in both.
     float propRow = chief > 0.5 ? 3.0 : leader * (1.0 + raised);

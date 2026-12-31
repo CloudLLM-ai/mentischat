@@ -657,8 +657,8 @@ class WorldView {
     const w = this.world;
     const list = [];
     this.inside = new Map();
-    // A Chief of Staff wears the headset and clipboard; a Leader wears the hat and carries the
-    // megaphone (raised while speaking in a hall); a room admin wears the police badge. Either
+    // A Chief of Staff wears the headset and clipboard; a Leader wears the hat and raises the
+    // megaphone while speaking in a hall; a room admin wears the police badge. Either
     // role combines with the badge, never with each other.
     const shown = this.mode === 'island' ? null : this.hall;
     const chiefs = chiefKeys(w, shown), leads = leadKeys(w, shown), admins = adminKeys(w, shown);
@@ -1248,8 +1248,8 @@ class WorldView {
 
   // ── Walking the Operator ─────────────────────────────────────────────────
 
-  /** A lead in a hall (a hat wearer; an admin with only the badge has no megaphone) holds its
-   * megaphone up exactly while a bubble of its own shows, as the Conductor raises his arms; on the
+  /** A lead in a hall (a hat wearer; an admin with only the badge has no megaphone) shows its
+   * megaphone, raised, exactly while a bubble of its own shows, as the Conductor raises his arms; on the
    * island, which has no bubbles, it stays down. `list` is the
    * sprites being placed, else those drawn, whose changed flags are sent to the scene. */
   raiseMegaphones(now, list) {

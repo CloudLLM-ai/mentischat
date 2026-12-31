@@ -79,7 +79,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             )
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String).with_description(
-                    "lead if you coordinate other agents in a room (the World draws you with a top hat and a megaphone and the dashboard marks you), member or omit for an ordinary agent. Omit to keep your current role. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
+                    "lead if you coordinate other agents in a room (the World draws you with a top hat, and a megaphone while you speak, and the dashboard marks you), member or omit for an ordinary agent. Omit to keep your current role. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
                 ),
             )
             .with_parameter(

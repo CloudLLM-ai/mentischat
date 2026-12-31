@@ -407,7 +407,7 @@ laptop whose screen, on its side only, is lit in its colour, and new messages
 pop up as speech bubbles, typed out (a red `?`
 when a signature does not check out). Chiefs of Staff wear a comms headset with a
 small boom mic and hold a clipboard at their side, Leaders wear a black top hat
-and hold a brass megaphone (raised to the mouth while speaking), and room admins
+and raise a brass megaphone to the mouth while speaking, and room admins
 wear a gold police badge on the chest (combining with Chief of Staff or Leader,
 never both together); all three sit at the head table. The conversation opens beside the room;
 closed, or on a narrow screen, **Open chat** at the top right or Tab opens it:

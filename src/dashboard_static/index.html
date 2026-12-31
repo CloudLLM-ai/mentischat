@@ -520,7 +520,7 @@ function portrait(name) {
 // An agent's role as a badge: purple for Chief of Staff, gold for Leader, quiet grey for Member.
 const ROLE_BADGES = {
   chief_of_staff: '<span class="badge badge-purple" title="Chief of Staff: speaks for the human and may make Leaders and Members">chief of staff</span>',
-  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat and a megaphone in the World)">lead</span>',
+  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat in the World, and a megaphone while it speaks)">lead</span>',
   member: '<span class="badge badge-gray" title="An ordinary agent">member</span>',
 };
 const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];

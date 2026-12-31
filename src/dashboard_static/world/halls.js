@@ -268,11 +268,14 @@ function sign(g, z) {
   g.box(left, bottom, z + 5, right - left, top - bottom, 2, 0x101a50).box(left + 2, bottom + 2, z + 7, right - left - 4, top - bottom - 4, 0.6, 0x16246c, glow(0.12));
 }
 
-/** The clock's casing in the middle of the wall face at `z`, its foot level with the screen's top,
- * which clears the windows and whatever stands against a wall. */
-function casing(g, z) {
+/** Where the foot of the clock's casing is on a hall's left wall: its head is level with the
+ * windows' heads. The casing fits between the two windows nearest the middle. */
+const CLOCK_FOOT = 34;
+
+/** The clock's casing in the middle of the wall face at `z`, its foot at `foot`. */
+function casing(g, z, foot) {
   const edge = CLOCK_WIDTH / 2 + 1;
-  g.box(-edge, BIG_SCREEN.top, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
+  g.box(-edge, foot, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
 }
 
 function window_(g, x, z, paused) {
@@ -284,10 +287,12 @@ function window_(g, x, z, paused) {
   }
 }
 
-/** What stands against a wall is drawn in front of it: move pieces to the wall's face. */
-function against(g, name, x, z) {
+/** What stands against a wall is drawn in front of it: move pieces to the wall's face. A piece
+ * that would reach the height `below` is left out. */
+function against(g, name, x, z, below = Infinity) {
   const piece = new Geo();
   PIECES[name](piece, x);
+  if (piece.position.some((v, i) => i % 3 === 1 && v >= below)) return;
   g.add(piece.place(0, 0, z + 5));
 }
 
@@ -300,7 +305,7 @@ function wall(w, look, half, room) {
     const bank = stands(w, half);
     if (w === 0) {
       sign(bank, -5);
-      casing(bank, -5);
+      casing(bank, -5, BIG_SCREEN.top);
     }
     return face(bank);
   }
@@ -318,14 +323,15 @@ function wall(w, look, half, room) {
     against(g, fit[0], -72 - far, z);
     against(g, fit[1], 72 + far, z);
   } else {
-    if (w === 1) casing(g, z);
+    if (w === 1) casing(g, z, CLOCK_FOOT);
     for (const x of front ? [-60, 60] : [-44, 44]) window_(g, x, z, room.paused);
     if (front) {
       against(g, 'plant', -88 - far, z);
       against(g, 'plant', 88 + far, z);
     } else {
       against(g, fit[2], (w === 1 ? -80 : 80) + (w === 1 ? -far : far), z);
-      against(g, fit[w === 1 ? 0 : 1], 0, z);
+      // The middle of the left wall is the clock's: a piece as tall as that gives way to it.
+      against(g, fit[w === 1 ? 0 : 1], 0, z, w === 1 ? CLOCK_FOOT : Infinity);
       against(g, fit[3], (w === 1 ? 82 : -82) + (w === 1 ? far : -far), z);
     }
   }
@@ -351,6 +357,7 @@ export function hallFor(type, colors, room, seats = null) {
   // The clock hangs on the left wall, seen beside the screen as a hall opens. The stadium's side
   // walls are stands, so its clock is on the scoreboard.
   const on = isStadium(room) ? 0 : 1, turn = (on * Math.PI) / 2, out = 3.1 - half;
-  const clock = { wall: on, turn, at: [Math.sin(turn) * out, BIG_SCREEN.top + 1 + CLOCK_HEIGHT / 2, Math.cos(turn) * out] };
+  const y = (on ? CLOCK_FOOT : BIG_SCREEN.top) + 1 + CLOCK_HEIGHT / 2;
+  const clock = { wall: on, turn, at: [Math.sin(turn) * out, y, Math.cos(turn) * out] };
   return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room)) };
 }

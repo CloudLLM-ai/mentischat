@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const read = p => readFileSync(new URL(`../src/dashboard_static/${p}`, import.meta.url), 'utf8');
 const theme = read('ui/theme.css');
+const world = read('world/world.css');
 const has = (css, ...rules) => rules.forEach(rule => assert.ok(css.includes(rule), rule));
 
 test('a long harness or model wraps in the Agents table, and open Details get room', () => {
@@ -25,4 +26,10 @@ test('forms and lists: labels stay whole, a topic and a room name line up, setti
     '.topic br { display: none; }',
     '.page-actions:has(> #copy-join-prompt) { display: grid; grid-template-columns: 1fr 1fr;',
     '.rooms-table tr.clickable > td:first-child { padding-left: 0; }');
+});
+
+test('the Manage window keeps its header inside the frame, and a name makes way for its two buttons', () => {
+  assert.match(world, /\.w3d-room \{[^}]*width: min\(600px, 94vw\)[^}]*border: 2px solid/);
+  has(world, '.w3d-room .w3d-room-row:has(> button + button) > span { flex-basis: 100%; }',
+    '.w3d-bar > .w3d-place, .w3d-bar > .w3d-counts { margin-left: 4px; }');
 });

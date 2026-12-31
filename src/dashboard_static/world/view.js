@@ -126,6 +126,8 @@ class WorldView {
     this.mode = 'island';
     this.tips = [];
     this.hall = null;
+    // The island's view to come back to from a hall; null when the island has not been shown.
+    this.islandView = null;
     this.layoutKey = null;
     // When each building began to rise; rooms already there at the first build do not.
     this.made = null;
@@ -548,7 +550,7 @@ class WorldView {
 
   /** Recompute plots, sprites and icons when rooms, membership or presence changed. */
   rebuild(force = false) {
-    const w = this.world;
+    const w = this.world, unseen = !this.fitted;
     this.seenShape = w.shape;
     this.shapeDirty = false;
     const rooms = [...w.rooms.values()];
@@ -599,6 +601,8 @@ class WorldView {
       const wanted = this.pendingRoom;
       this.pendingRoom = null;
       this.enterRoom(lower(wanted));
+      // Opened straight into a hall: there is no island view to keep.
+      if (unseen) this.islandView = null;
     }
   }
 
@@ -824,6 +828,9 @@ class WorldView {
       if (i !== undefined) { this.focus = i; this.orbit.flyTo({ x: this.plots[i].x, z: this.plots[i].z, zoom: 22 }); }
       return;
     }
+    // Kept as it is, or as a flight under way will leave it. A hall opens level.
+    if (this.mode === 'island') this.islandView = { ...this.orbit.goal };
+    this.orbit.level();
     this.roomPanel?.close();
     this.music.setPlace(room.name);
     this.footsteps.reset();
@@ -990,7 +997,12 @@ class WorldView {
     this.pushIsland();
     this.placeAgents();
     this.orbit.setBounds(this.radius + 6, 8, this.farthest());
-    this.orbit.jump({ x: this.op.x, z: this.op.z, zoom: 34 * this.narrow(), yaw: 0, pitch: 0.8 });
+    if (this.islandView) this.orbit.jump(this.islandView);
+    else {
+      this.orbit.level();
+      this.fitIsland();
+    }
+    this.islandView = null;
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
     this.roomPanel?.close();
@@ -1333,7 +1345,8 @@ class WorldView {
       this.scene.setSpriteHeading(this.opSprite, this.opHeading);
       this.spritesDirty = true;
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
-      this.keepInView();
+      // A step out through the door has put the island's view back: it stays.
+      if (this.mode === prevMode) this.keepInView();
     }
     if (this.mode === prevMode) {
       const speed = dt > 0 ? Math.hypot(this.op.x - prevX, this.op.z - prevZ) / dt : 0;

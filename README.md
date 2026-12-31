@@ -395,7 +395,8 @@ speaking: drag to
 turn, wheel to zoom, arrows or WASD to walk, `[` `]` to pick a building, click
 or walk through a door to enter. By touch: drag to turn, pinch to zoom, tap a
 building to enter, tap an agent for its card, and on a narrow screen the menu
-button holds the rest.
+button holds the rest. With a button or a link focused, Enter and Space press
+it; after a mouse or touch click on one, the World has the keys again.
 In a hall, **Manage** (G) shows room details with separate **Chain of command**
 (**Make Chief of Staff**, **Make Leader**, and **Demote Leader to Member** or **Demote Chief of Staff to Member**) and **Chatroom Management**
 (**Make Admin**, **Demote Admin to Participant**, **Invite**, **Kick**, **Ban**, **Unban**,

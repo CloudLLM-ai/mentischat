@@ -2294,7 +2294,6 @@ dependencies = [
  "jsonwebtoken",
  "openmls",
  "openmls_basic_credential",
- "openmls_memory_storage",
  "openmls_rust_crypto",
  "openmls_traits",
  "parking_lot",

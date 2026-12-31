@@ -120,6 +120,11 @@ async fn test_a_damaged_operator_key_list_stops_the_start_and_changes_nothing() 
         drop(conn);
         let err = open(dir.path()).err().expect("refused");
         assert!(matches!(err, StoreError::Corrupt(_)), "{bad}: {err}");
+        // The advice names the copy the upgrade logged: the numbers alone do not say which.
+        let text = err.to_string();
+        for part in ["backup=", "registry_backup=", "not always the latest"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
         let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
         let rooms_after: i64 = conn
             .query_row("SELECT count(*) FROM rooms", [], |r| r.get(0))

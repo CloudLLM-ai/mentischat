@@ -313,8 +313,8 @@ Without the copy, 0.3 still starts: it reads `keys.jsonl` and ignores
   saved, unless 0.3 left a `snapshot.json`, which wins.
 - Never run two versions on one folder at the same time.
 
-The database carries a schema version, but the daemon does not check it when it
-opens the file. Do not open a database from a later version with an earlier one.
+The database carries a schema version. The daemon checks it when it opens the
+file and refuses one written by a newer release, which it leaves untouched.
 
 ## Gateway: in the daemon or standalone
 

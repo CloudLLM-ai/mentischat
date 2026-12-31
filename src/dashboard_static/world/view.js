@@ -7,7 +7,7 @@
 // Data comes from feed.js (live stream, or the polled APIs), goes through state.js, and is
 // drawn by scene.js. Everything that comes from the chat (names, texts) reaches the page
 // through textContent only.
-import { cameraPad } from './controls.js';
+import { cameraPad, worldKeys } from './controls.js';
 import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import * as THREE from './vendor/three.module.min.js';
@@ -1191,16 +1191,23 @@ class WorldView {
     const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, controls.hidden, topics.textContent].join('|');
     if (shows === this.barShows) return;
     this.barShows = shows;
+    // Re-inserting a control drops its focus.
+    const held = root.ownerDocument?.activeElement;
+    const moved = held && (picks.contains(held) || topics.contains(held));
     root.classList.remove('w3d-tight', 'w3d-small');
     bar.insertBefore(picks, controls);
     bar.insertBefore(topics, controls);
     // A room's name cut short counts too: it matters more than what can go behind the button.
     const overflows = () => bar.scrollWidth > bar.clientWidth || place.scrollWidth > place.clientWidth;
-    if (!overflows()) return;
-    root.classList.add('w3d-tight');
-    if (!overflows()) return;
-    root.classList.add('w3d-small');
-    menu.prepend(topics, picks);
+    if (overflows()) {
+      root.classList.add('w3d-tight');
+      if (overflows()) {
+        root.classList.add('w3d-small');
+        menu.prepend(topics, picks);
+      }
+    }
+    // Behind the closed menu it cannot hold the focus: the World has it.
+    if (moved) (held.getClientRects().length ? held : root).focus({ preventScroll: true });
   }
 
   /** On a small screen the World takes what is visible below the page's header; all of the screen
@@ -1667,7 +1674,7 @@ class WorldView {
       this.followed = null;
       this.orbit.flyTo({ x, z });
     });
-    on(root, 'keydown', e => this.key(e));
+    worldKeys(root, { signal, moves: [this.dom.scrubLive, this.dom.scrubPlay], onKey: e => this.key(e) });
     on(root, 'keyup', e => this.held.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key));
     on(window, 'blur', () => this.held.clear());
     on(document, 'visibilitychange', () => { this.last = performance.now(); this.held.clear(); this.music.setHidden(document.hidden); this.footsteps.setHidden(document.hidden); });
@@ -1746,6 +1753,8 @@ class WorldView {
       if (e.key === 'Escape' && this.card && this.dom.card.contains(t)) { e.preventDefault(); this.cardBack(); }
       return;
     }
+    // One press, one action: a held Enter or Space does not reach the World again.
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); return; }
     if (this.trayOpen && this.dom.tray.contains(t)) {
       if (e.key === 'Escape') { e.preventDefault(); if (this.trayReading) this.trayBack(); else this.toggleTray(false); return; }
       if (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab') return;

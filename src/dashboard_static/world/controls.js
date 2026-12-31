@@ -1,8 +1,42 @@
-// The camera pad shares the World's frame clock, including its pause when the view closes.
+// The camera pad, which shares the World's frame clock, including its pause when the view closes,
+// and the rule for Enter, Space and the pointer on every control of the World.
 import { el } from './hud.js';
 
 /** `localStorage` key remembering whether the camera pad is open (`'open'` or `'closed'`). */
 export const PAD_KEY = 'mentis-world-camera-pad';
+
+// What Enter and Space press.
+const CONTROL = 'button, a[href], summary';
+
+/** The focused control that the Enter or Space of `e` presses, or null. */
+function pressed(e) {
+  return (e.key === 'Enter' || e.key === ' ') && e.target.closest?.(CONTROL) || null;
+}
+
+/** After a mouse or touch click the keys go back: to the text box of the form the control is in,
+ * else to the conversation it is in, else to `root`. A focus that the click's own handler moved
+ * stays where it went; a keyboard press has no click count and keeps its place. */
+function handBack(e, root, moves) {
+  const b = e.detail ? e.target.closest?.(CONTROL) : null;
+  // The room controls are modal and keep their own focus.
+  if (!b || b.closest('dialog')) return;
+  const { activeElement: on, body } = root.ownerDocument;
+  // A redraw that replaced the control leaves the focus on the page.
+  if (on !== b && on !== body && !(b === moves[0] && on === moves[1])) return;
+  const form = b.closest('form');
+  const home = (form?.isConnected && form.querySelector('input')) || (b.closest('.w3d-dialog') ?? root);
+  home.focus({ preventScroll: true });
+}
+
+/** The keys of `root`, the World. `onKey` has every keydown but an Enter or Space that presses a
+ * focused control, a held Enter presses once, and a pointer click hands the keys back. `moves` is
+ * a control that passes its focus to another as it goes out of sight, and that other one. */
+export function worldKeys(root, { signal, moves, onKey }) {
+  root.addEventListener('keydown', e => { if (!pressed(e)) onKey(e); }, { signal });
+  root.addEventListener('click', e => handBack(e, root, moves), { signal });
+  // Before any panel stops the key.
+  root.addEventListener('keydown', e => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }, { signal, capture: true });
+}
 
 export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
   const pad = el('div', { class: 'w3d-pad', role: 'group', 'aria-label': 'Camera controls' });
@@ -92,14 +126,15 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
     toggle.setAttribute('aria-expanded', String(open));
   };
   const focus = () => (grid.hidden ? toggle : grid.firstChild).focus({ preventScroll: true });
-  // Opening or hiding it is remembered in this browser.
-  const choose = open => {
+  // Opening or hiding it is remembered in this browser. The keyboard is taken to what replaced the
+  // button it pressed; a pointer is left to the World's rule.
+  const choose = (open, e) => {
     expand(open);
     try { localStorage.setItem(PAD_KEY, open ? 'open' : 'closed'); } catch { /* for this visit */ }
-    focus();
+    if (!e.detail) focus();
   };
-  toggle.onclick = () => choose(true);
-  fold.onclick = () => choose(false);
+  toggle.onclick = e => choose(true, e);
+  fold.onclick = e => choose(false, e);
   // The keys that work the pad's own buttons stay here; every other key is the World's.
   const toWorld = () => stage.parentElement.focus({ preventScroll: true });
   pad.addEventListener('keydown', e => {
@@ -107,9 +142,6 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
     e.stopPropagation();
     if (e.key === 'Escape') toWorld();
   });
-  // A mouse or touch click hands the keys straight back; a keyboard press, which has no click
-  // count, keeps the focus where it is.
-  pad.addEventListener('click', e => { if (e.detail) toWorld(); });
   let kept = null;
   try { kept = localStorage.getItem(PAD_KEY); } catch { /* storage is off: start closed */ }
   expand(kept === 'open');

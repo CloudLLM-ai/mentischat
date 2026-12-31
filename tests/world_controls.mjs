@@ -144,14 +144,14 @@ test('only Enter, Space, Tab, Escape and the Drag handle arrows stay in the came
   assert.equal(drag.fire('keydown', { key: 't' }).cancelBubble, false);
 });
 
-test('a mouse or touch click gives the keys back to the World, and the keyboard keeps its place', t => {
-  const { stage } = mount(t);
-  const pad = stage.firstChild;
-  stage.parentElement.focused = false;
-  pad.fire('click', { detail: 0 });
-  assert.equal(stage.parentElement.focused, false);
-  pad.fire('click', { detail: 1 });
-  assert.equal(stage.parentElement.focused, true);
+test('a pointer opening or hiding the pad does not move the focus to another of its buttons', t => {
+  const { get, grid, toggle } = mount(t);
+  toggle.focused = false;
+  get('Hide camera controls').fire('click', { detail: 1 });
+  assert.ok(grid.hidden && !toggle.focused);
+  grid.firstChild.focused = false;
+  toggle.fire('click', { detail: 1 });
+  assert.ok(!grid.hidden && !grid.firstChild.focused);
 });
 
 test('the camera pad is closed on a first visit and then stays as it was left', t => {

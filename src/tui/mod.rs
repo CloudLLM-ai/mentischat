@@ -4318,7 +4318,6 @@ impl Dashboard {
     }
 }
 
-/// Whether `role` carries admin powers: the operator and admins both do.
 /// Why the operator cannot manage a system room by hand: the daemon seats its
 /// members from the chain of command (`system_room` on the wire), so joining,
 /// leaving, inviting, roles, kicks, bans, pausing and deleting are all refused.
@@ -4329,6 +4328,7 @@ fn system_room_reason(room: &OperatorRoom) -> String {
     )
 }
 
+/// Whether `role` carries admin powers: the operator and admins both do.
 fn is_admin_role(role: Option<Role>) -> bool {
     matches!(role, Some(Role::Admin | Role::Operator))
 }

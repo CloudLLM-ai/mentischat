@@ -4,7 +4,8 @@
 // A building is drawn round the middle of its plot in art units (geo.js), its front and door
 // facing +z. Its type follows the room's name, its width and height the number of agents in it,
 // and its colours and rooftop a hash of the name, so two rooms of one type and size differ.
-import { seedOf } from './layout.js';
+import { stadium } from './stadium.js';
+import { isStadium, seedOf } from './layout.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, GREENS, glow, widened, sapling } from './geo.js';
 
 /** The five sizes a building grows through, each holding up to `most` agents: `wide` scales the
@@ -536,6 +537,11 @@ function groundOf(geo) {
  * tiles; `ground` is where its walls, steps and fence stand.
  */
 export function buildingFor(room) {
+  if (isStadium(room)) {
+    const geo = stadium();
+    return { type: 'stadium', sign: 'Leaders-League Stadium', size: SIZES.length - 1,
+      geo, moving: [], height: 61 / TILE, ground: groundOf(geo) };
+  }
   const hash = seedOf(room.name), type = typeFor(room.name, room.secure), size = sizeFor(room.agents ?? 0);
   const { wide, rise } = SIZES[size], shut = !!room.paused;
   const b = {

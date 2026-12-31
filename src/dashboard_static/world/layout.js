@@ -108,7 +108,10 @@ const TO_EYE = [Math.sin(0.6), Math.cos(0.6)], SHADOW = 1 / Math.tan(0.85), HIDE
  */
 export function walkable({ plots = [], ways = [], lamps = [], stage = 0, radius = 0 }, solid = []) {
   const closed = keptOff([], lamps), half = FOOTER / TILE;
-  for (const p of plots) closed.push([p.x - half, p.z - half, p.x + half, p.z + half]);
+  for (const p of plots) {
+    const width = (p.halfWidth ?? FOOTER) / TILE;
+    closed.push([p.x - width, p.z - half, p.x + width, p.z + half]);
+  }
   for (const [x, z, r] of solid) closed.push([x - r, z - r, x + r, z + r]);
   // A car overhangs the edge of a narrow road: the road takes half a kerb more on each side.
   const roads = keptOff(stage ? ways.map(w => ({ ...w, width: w.width + KERB })) : [], []);
@@ -141,10 +144,11 @@ const HALL_DOOR = 0.9;
 
 /** What a step to `(x, z)` does in a hall reaching `half` each way: 'walk', 'blocked' by a
  * wall, or 'leave' through the door. */
-export function hallStep(x, z, half) {
+export function hallStep(x, z, half, stands = 0) {
   const doorway = Math.abs(x) < HALL_DOOR;
   if (doorway && z > half - 0.3) return 'leave';
-  if (Math.abs(x) > half - 0.6 || z < 0.6 - half || (z > half - 0.6 && !doorway)) return 'blocked';
+  const edge = half - 0.6 - stands;
+  if (Math.abs(x) > edge || z < -edge || (z > edge && !doorway)) return 'blocked';
   return 'walk';
 }
 
@@ -214,11 +218,19 @@ function pathFrom(k, x, z) {
   return [[x, door], [x, door + 14], [m, door + 14], [m, 48], [side * 30, 48]];
 }
 
+// The league takes the north-west path lot, or the first block west of the plaza
+// on the north side of Main. Its longer frontage extends into the unused setback.
+const LEAGUE_PATH = 2, LEAGUE_WIDTH = 78;
+
+/** Only a system designation from the daemon can award the stadium. */
+export const isStadium = room => room.system === 'leaders-league';
+
 /** The first stage, for rooms holding `lots`, which are in ascending order: a room whose lot is
  * past the last path lot borrows the last of those no other room holds, so that the next new
  * room, which takes the lowest free lot, does not take its place. A deletion can still move a
  * borrower: the lot it frees may be the last free one. */
-function paths(lots) {
+function paths(lots, stadium) {
+  if (stadium) lots = [...lots.map(k => k < LEAGUE_PATH ? k : k + 1), LEAGUE_PATH];
   const free = PATH_LOTS.map((_, k) => k).filter(k => !lots.includes(k));
   const spare = free.slice(free.length - lots.filter(lot => lot >= PATH_LOTS.length).length);
   let next = 0;
@@ -263,9 +275,15 @@ function nearestPlaces(stage, count) {
 }
 
 /** A later stage, for rooms holding `lots`, which are in ascending order. */
-function grid(stage, lots) {
+function grid(stage, lots, stadium) {
   const { small, main, back } = ROADS[stage];
-  const { places, line, left } = nearestPlaces(stage, lots.at(-1) + 1);
+  const { places, line, left } = nearestPlaces(stage, lots.at(-1) + 1 + Number(stadium));
+  if (stadium) {
+    const index = places.findIndex(p => p.s === -1 && p.r === -1 && p.b === 0);
+    const [block] = places.splice(index, 1);
+    places.push({ ...block, x: 144, stadium: true });
+    lots = [...lots, places.length - 1];
+  }
   const taken = lots.map(lot => places[lot]), ways = [];
   // How far out each street goes, on each side.
   const reach = new Map(), crossed = new Set();
@@ -285,11 +303,11 @@ function grid(stage, lots) {
   };
   // Once the roads are marked they go round every block.
   if (!back) {
-    for (const { s, r, b } of taken) {
+    for (const { s, r, b, stadium: league } of taken) {
       const near = left(r, b) - KERB - small / 2;
       cross(s, r, near + 2 * FOOTER + small + 2 * KERB);
       // Next to the main road up and down, that road is the block's side.
-      if (near > main / 2 + small + 12 && (b || r & 1)) cross(s, r, near);
+      if (!league && near > main / 2 + small + 12 && (b || r & 1)) cross(s, r, near);
     }
   }
   // How far the two main roads go from the plaza, each way.
@@ -340,7 +358,9 @@ function shoreFor(spots, ways) {
     for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) hold(x + a * half, z + b * half);
   };
   square(0, 0, SQUARE);
-  for (const [x, z] of spots) square(x, z, FOOTER);
+  for (const [x, z, width = FOOTER] of spots) {
+    for (const dx of [-width, width]) for (const dz of [-FOOTER, FOOTER]) hold(x + dx, z + dz);
+  }
   // Along the whole of each way: the coast is not a circle.
   for (const { a, b, width } of ways) {
     const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / (2 * TILE)) || 1;
@@ -351,7 +371,7 @@ function shoreFor(spots, ways) {
 
 /**
  * The island of `rooms` (`[{ name, lot }]`): `{ stage, plots, ways, lamps, radius }`. `plots` maps a
- * lowercase name to `{ name, x, z, side }` in tiles; `ways` are straight stretches
+ * lowercase name to `{ name, x, z, side }` in tiles (a wider footer has `halfWidth` in art units); `ways` are straight stretches
  * `{ a: [x, z], b: [x, z], width, kind }` in art units, along x or z, `kind` one of 'path',
  * 'door', 'cross', 'street' and 'main'; `lamps` are `[x, z]` in art units; `radius` is in tiles. The order of `rooms` does not
  * matter. A room with no lot, or with a lot that a room before it by name has, comes after the rest.
@@ -359,17 +379,23 @@ function shoreFor(spots, ways) {
 export function planIsland(rooms) {
   const known = r => Number.isInteger(r.lot) && r.lot >= 0;
   const lower = r => String(r.name).toLowerCase();
-  const sorted = [...rooms].sort((a, b) => known(b) - known(a) || (known(a) && a.lot - b.lot) || (lower(a) < lower(b) ? -1 : 1));
+  const league = rooms.find(isStadium);
+  const sorted = rooms.filter(r => r !== league).sort((a, b) => known(b) - known(a) || (known(a) && a.lot - b.lot) || (lower(a) < lower(b) ? -1 : 1));
   const lots = [];
   let highest = -1;
   let after = sorted.reduce((most, r) => (known(r) ? Math.max(most, r.lot + 1) : most), 0);
   for (const r of sorted) lots.push(known(r) && r.lot > highest ? (highest = r.lot) : after++);
   const order = sorted.map((r, i) => i).sort((a, b) => lots[a] - lots[b]);
   const stage = stageOf(rooms.length), held = order.map(i => lots[i]);
-  const { spots, ways } = !rooms.length ? { spots: [], ways: [] } : stage ? grid(stage, held) : paths(held);
+  const { spots, ways } = !rooms.length ? { spots: [], ways: [] } : stage ? grid(stage, held, !!league) : paths(held, !!league);
   const plots = new Map(order.map((i, at) => {
     const [x, z] = spots[at];
     return [lower(sorted[i]), { name: sorted[i].name, x: x / TILE, z: z / TILE, side: PLOT_SIDE }];
   }));
+  if (league) {
+    const spot = spots.at(-1);
+    spot.push(LEAGUE_WIDTH);
+    plots.set(lower(league), { name: league.name, x: spot[0] / TILE, z: spot[1] / TILE, side: PLOT_SIDE, halfWidth: LEAGUE_WIDTH });
+  }
   return { stage, plots, ways, lamps: stage > 1 ? lampsBy(ways) : [], radius: shoreFor(spots, ways) };
 }

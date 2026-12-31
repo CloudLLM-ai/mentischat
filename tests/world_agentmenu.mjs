@@ -243,9 +243,9 @@ test('the World holds Kick all results with skipped rooms, renders sectioned car
 });
 
 // The card's box of facts (view.js imports three.js, so the method is lifted out of its source).
-const drawFacts = viewSrc.match(/\n  drawFacts\(.*\) \{[\s\S]*?\n  \}\n/)[0];
+const [drawFacts, insigniaCanvas] = ['drawFacts', 'insigniaCanvas'].map(name => viewSrc.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0]);
 const element = (tag, props = {}, ...children) => ({ tag, ...props, children, getContext: () => ({ fillRect() {} }) });
-const Card = new Function('el', 'insigniaCells', `return class { ${drawFacts} };`)(element, kind => (kind ? { width: 9, height: 7, cells: [] } : null));
+const Card = new Function('el', 'insigniaCells', `return class { ${drawFacts}${insigniaCanvas} };`)(element, kind => (kind ? { width: 9, height: 7, cells: [] } : null));
 
 /** The card's rows as `[title, value, has a mark]`. */
 function facts(about, q) {
@@ -276,4 +276,33 @@ test('long values on the card wrap inside their column', () => {
   const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
   assert.match(css, /\.w3d-card-facts \{[^}]*grid-template-columns: auto minmax\(0, 1fr\)/);
   assert.match(css, /\.w3d-card-facts dd \{[^}]*min-width: 0[^}]*overflow-wrap: anywhere/);
+});
+
+test('each role button carries the badge it gives, and a demote button the badge it takes away, faded', () => {
+  const badges = list => Object.fromEntries(list.flatMap(s => s.actions).filter(a => a.insignia).map(a => [a.id, a.insignia]));
+  const ctx = { operator: 'Operator', room: lobby };
+  // Rigel is a Member and a participant: every button gives.
+  assert.deepEqual(badges(agentActionSections({ name: 'Rigel', role: 'member' }, ctx)), {
+    chief: { icon: 'headset', gone: false },
+    lead: { icon: 'hat', gone: false },
+    promote: { icon: 'badge', gone: false },
+  });
+  // Vega is a Leader and the room's admin: the demote buttons show what they take away.
+  assert.deepEqual(badges(agentActionSections({ name: 'Vega', role: 'lead' }, ctx)), {
+    chief: { icon: 'headset', gone: false },
+    member: { icon: 'hat', gone: true },
+    demote: { icon: 'badge', gone: true },
+  });
+  const chief = agentActionSections({ name: 'Alpha', role: 'chief_of_staff' }, ctx).flatMap(s => s.actions);
+  assert.deepEqual(chief.find(a => a.id === 'member').insignia, { icon: 'headset', gone: true });
+  assert.equal(chief.find(a => a.id === 'member').label, 'Demote Chief of Staff to Member');
+  // Kick, Ban and the plain actions have no badge.
+  for (const a of chief) if (!['chief', 'lead', 'member', 'promote', 'demote'].includes(a.id)) assert.equal(a.insignia, undefined, a.id);
+});
+
+test('the card draws a role button\'s badge before its label, faded when it is taken away', () => {
+  assert.match(viewSrc, /x\.insignia && this\.insigniaCanvas\(x\.insignia\.icon, x\.insignia\.gone\)/);
+  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
+  assert.match(css, /\.w3d-insignia-gone \{[^}]*opacity: 0\.35/);
+  assert.match(css, /\.w3d-card-item \.w3d-insignia \{/);
 });

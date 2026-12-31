@@ -20,6 +20,7 @@ export function overviewToSnapshot(o) {
   const operator = o?.dashboard?.operator?.name ?? null;
   const rooms = (o?.rooms || []).map(r => ({
     room: r.room,
+    ...(r.system != null ? { system: r.system } : {}),
     members: (r.members || []).map(m => m.agent),
     admins: (r.members || []).filter(m => m.role === 'admin' || m.role === 'operator').map(m => m.agent),
     private: r.public === false,

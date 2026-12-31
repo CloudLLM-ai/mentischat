@@ -197,6 +197,10 @@
 .w3d-card-facts dd { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; line-height: 1.35; color: var(--w-text); overflow-wrap: anywhere; }
 .w3d-card-facts dd span { min-width: 0; }
 .w3d-insignia { flex: none; image-rendering: pixelated; width: 18px; height: 14px; }
+/* A role button's badge, before its label; faded on a button that takes the role away. */
+.w3d-card-item:has(> .w3d-insignia) { display: flex; align-items: center; gap: 8px; }
+.w3d-card-item .w3d-insignia { flex: none; }
+.w3d-insignia-gone { opacity: 0.35; }
 .w3d-card-facts .w3d-card-key { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
 .w3d-card-menu { display: flex; flex-direction: column; gap: 4px; }
 .w3d-card-section { display: flex; flex-direction: column; gap: 4px; }

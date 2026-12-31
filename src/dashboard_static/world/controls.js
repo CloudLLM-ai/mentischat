@@ -62,6 +62,7 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
   handle.addEventListener('keydown', e => {
     if (!Object.hasOwn(arrows, e.key)) return;
     e.preventDefault();
+    e.stopPropagation();
     const [x, y] = arrows[e.key];
     move(x * 24, y * 24);
   });
@@ -90,10 +91,16 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
   const focus = () => (grid.hidden ? toggle : grid.firstChild).focus({ preventScroll: true });
   toggle.onclick = () => { expand(true); focus(); };
   fold.onclick = () => { expand(false); focus(); };
+  // The keys that work the pad's own buttons stay here; every other key is the World's.
+  const toWorld = () => stage.parentElement.focus({ preventScroll: true });
   pad.addEventListener('keydown', e => {
+    if (!['Enter', ' ', 'Tab', 'Escape'].includes(e.key)) return;
     e.stopPropagation();
-    if (e.key === 'Escape') stage.parentElement.focus({ preventScroll: true });
+    if (e.key === 'Escape') toWorld();
   });
+  // A mouse or touch click hands the keys straight back; a keyboard press, which has no click
+  // count, keeps the focus where it is.
+  pad.addEventListener('click', e => { if (e.detail) toWorld(); });
   expand(stage.clientWidth > 640);
   pad.append(toggle, grid);
   stage.append(pad);

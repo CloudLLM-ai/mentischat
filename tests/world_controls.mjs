@@ -51,7 +51,7 @@ function mount(t) {
   globalThis.document = { createElement: () => new Element() };
   globalThis.window = new EventTarget();
   t.after(() => { delete globalThis.window; delete globalThis.document; });
-  const stage = Object.assign(new Element(), { clientWidth: 390, clientHeight: 620 });
+  const stage = Object.assign(new Element(), { clientWidth: 390, clientHeight: 620, parentElement: new Element() });
   const orbit = new OrbitCamera();
   const controller = new AbortController();
   const pad = cameraPad(stage, orbit, {
@@ -62,7 +62,7 @@ function mount(t) {
   toggle.fire('click');
   assert.ok(!grid.hidden && grid.firstChild.focused);
   const get = name => grid.children.find(b => b['aria-label'] === name);
-  return { pad, orbit, get, controller, grid, toggle };
+  return { pad, orbit, get, controller, grid, toggle, stage };
 }
 
 test('opposing buttons move the camera both ways, drag tracks the captured pointer and reset levels it', t => {
@@ -129,4 +129,27 @@ test('the camera grid fits a 390px stage with chat below and visible keyboard fo
   assert.match(css, /\.w3d-dialog:not\(\[hidden\]\)\) \.w3d-pad \{ max-height: calc\(40% - 78px\)/);
   assert.match(css, /\.w3d-dialog:not\(\[hidden\]\).*\.w3d-pad-grid:not\(\[hidden\]\).*\.w3d-rotip \{ visibility: hidden/);
   assert.match(css, /\.w3d-pad button:focus-visible \{ outline: 2px/);
+});
+
+// The pad keeps the keys that work its own buttons; the rest reach the World.
+test('only Enter, Space, Tab, Escape and the Drag handle arrows stay in the camera pad', t => {
+  const { get, stage } = mount(t);
+  const pad = stage.firstChild;
+  for (const key of ['t', 'w', 'a', 's', 'd', 'c', '?', '+', 'ArrowUp', 'ArrowLeft']) {
+    assert.equal(pad.fire('keydown', { key }).cancelBubble, false, key);
+  }
+  for (const key of ['Enter', ' ', 'Tab', 'Escape']) assert.equal(pad.fire('keydown', { key }).cancelBubble, true, key);
+  const drag = get('Drag map or use arrow keys');
+  for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) assert.equal(drag.fire('keydown', { key }).cancelBubble, true, key);
+  assert.equal(drag.fire('keydown', { key: 't' }).cancelBubble, false);
+});
+
+test('a mouse or touch click gives the keys back to the World, and the keyboard keeps its place', t => {
+  const { stage } = mount(t);
+  const pad = stage.firstChild;
+  stage.parentElement.focused = false;
+  pad.fire('click', { detail: 0 });
+  assert.equal(stage.parentElement.focused, false);
+  pad.fire('click', { detail: 1 });
+  assert.equal(stage.parentElement.focused, true);
 });

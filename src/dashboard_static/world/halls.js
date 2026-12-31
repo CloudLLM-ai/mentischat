@@ -262,13 +262,17 @@ function furnishings(look, size, colors, seats) {
 
 export { BIG_SCREEN };
 
-/** The big screen: a dark screen with the area the topics are laid over, and the clock's casing. */
+/** The big screen: a dark screen with the area the topics are laid over. */
 function sign(g, z) {
   const { left, right, bottom, top } = BIG_SCREEN;
   g.box(left, bottom, z + 5, right - left, top - bottom, 2, 0x101a50).box(left + 2, bottom + 2, z + 7, right - left - 4, top - bottom - 4, 0.6, 0x16246c, glow(0.12));
-  // A narrow casing above the screen, also on the stadium's scoreboard.
+}
+
+/** The clock's casing in the middle of the wall face at `z`, its foot level with the screen's top,
+ * which clears the windows and whatever stands against a wall. */
+function casing(g, z) {
   const edge = CLOCK_WIDTH / 2 + 1;
-  g.box(-edge, top, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
+  g.box(-edge, BIG_SCREEN.top, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
 }
 
 function window_(g, x, z, paused) {
@@ -294,7 +298,10 @@ function wall(w, look, half, room) {
   const face = geo => ({ geo: geo.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) });
   if (isStadium(room)) {
     const bank = stands(w, half);
-    if (w === 0) sign(bank, -5);
+    if (w === 0) {
+      sign(bank, -5);
+      casing(bank, -5);
+    }
     return face(bank);
   }
   const g = new Geo(), z = -5, { paper, fit } = look, front = w === 2;
@@ -311,6 +318,7 @@ function wall(w, look, half, room) {
     against(g, fit[0], -72 - far, z);
     against(g, fit[1], 72 + far, z);
   } else {
+    if (w === 1) casing(g, z);
     for (const x of front ? [-60, 60] : [-44, 44]) window_(g, x, z, room.paused);
     if (front) {
       against(g, 'plant', -88 - far, z);
@@ -331,7 +339,8 @@ function wall(w, look, half, room) {
 /**
  * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, sitting in
  * seat `seats[i]` (as `seatHall` gives them; by default in turn), `room` is `{ paused, system }`.
- * Returns `{ fixed, clock, walls }`, with the clock centre in art units.
+ * Returns `{ fixed, clock, walls }`; `clock` is `{ wall, at, turn }`: the wall it hangs on, its centre in art
+ * units and its turn round the up axis.
  * `walls` lists `{ geo, x, z }` with the way each wall faces from the middle of the room.
  */
 export function hallFor(type, colors, room, seats = null) {
@@ -339,6 +348,9 @@ export function hallFor(type, colors, room, seats = null) {
   const fixed = isStadium(room)
     ? courts(size, colors.map((color, i) => ({ ...seatAt(size, seats ? seats[i] : i), color })))
     : furnishings(look, size, colors, seats);
-  const clock = [0, BIG_SCREEN.top + 1 + CLOCK_HEIGHT / 2, -half + 3.1];
+  // The clock hangs on the left wall, seen beside the screen as a hall opens. The stadium's side
+  // walls are stands, so its clock is on the scoreboard.
+  const on = isStadium(room) ? 0 : 1, turn = (on * Math.PI) / 2, out = 3.1 - half;
+  const clock = { wall: on, turn, at: [Math.sin(turn) * out, BIG_SCREEN.top + 1 + CLOCK_HEIGHT / 2, Math.cos(turn) * out] };
   return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room)) };
 }

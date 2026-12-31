@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(world): the hall clock hangs on the left wall beside the screen, and stays on the scoreboard in the stadium. Tests: tests/world_clock.mjs.
   - feat(world): a hall's big screen is for topics alone, across its whole width; the Mentis mark, the padlock and the kitchen's wall cupboards are gone from the hall. Tests: tests/world_halls.mjs, tests/world_topics.mjs.
   - feat(world): the replay bar is one line while live (play, slider, Live). Away from live it offers Back to live, with the message number, time and speed above, and going back undims the later messages. Tests: tests/world_replaybar.mjs.
   - fix(dashboard): Stats keeps the keyboard focus on the same control when it redraws, Older and Newer included when there is nothing further. Tests: tests/dashboard_stats_focus.mjs.

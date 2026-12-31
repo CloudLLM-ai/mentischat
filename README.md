@@ -402,7 +402,8 @@ In a hall, **Manage** (G) shows room details with separate **Chain of command**
 **Pause**/**Resume**) sections; an agent's card uses the same two sections. Escape closes the panel.
 Inside, the room is furnished
 for its kind of building and a paused room's windows are boarded up. The big
-screen on the back wall shows the room's topics. Each agent has a chair at a round table and a
+screen on the back wall shows the room's topics. A red clock on the left wall
+(on the scoreboard in the stadium) shows your local time. Each agent has a chair at a round table and a
 laptop whose screen, on its side only, is lit in its colour, and new messages
 pop up as speech bubbles, typed out (a red `?`
 when a signature does not check out). Chiefs of Staff wear a comms headset with a

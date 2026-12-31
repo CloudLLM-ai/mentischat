@@ -43,7 +43,7 @@ export function clockPainter(ctx, texture) {
   };
 }
 
-/** One face per World view, moved to the current back wall on each hall build.
+/** One face per World view, moved to the hall's clock wall on each hall build.
  * The scene's two render targets take colour with glow, and the surface normal. */
 export function wallClock(THREE) {
   const canvas = document.createElement('canvas');
@@ -76,8 +76,9 @@ export function wallClock(THREE) {
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(CLOCK_WIDTH, CLOCK_HEIGHT), material);
   let second, motion;
   return {
-    mount(wall, position) {
+    mount(wall, position, turn) {
       mesh.position.set(...position);
+      mesh.rotation.y = turn;
       wall.add(mesh);
     },
     frame(reduced) {

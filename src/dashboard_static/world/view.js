@@ -883,10 +883,11 @@ class WorldView {
     const colors = plan.names.map(name => avatarFor(name, false).rgb);
     const hall = hallFor(typeFor(room.name, false), colors, room, plan.names.map(name => plan.seats.get(lower(name))));
     s.setHall(hall);
-    const back = s.walls?.[0]?.mesh;
-    if (back) {
+    // On the wall's own mesh, so it hides with the wall.
+    const wall = s.walls?.[hall.clock.wall]?.mesh;
+    if (wall) {
       this.wallClock ??= wallClock(THREE);
-      this.wallClock.mount(back, hall.clock);
+      this.wallClock.mount(wall, hall.clock.at, hall.clock.turn);
     }
   }
 

@@ -53,6 +53,7 @@ test('rebuilt halls share one face and release its GPU resources on teardown', t
       this.geometry = geometry;
       this.material = material;
       this.position = { set: (...xyz) => { this.xyz = xyz; } };
+      this.rotation = { y: 0 };
     }
     removeFromParent() { this.detached = true; }
   }
@@ -64,31 +65,45 @@ test('rebuilt halls share one face and release its GPU resources on teardown', t
   });
   globalThis.document = { createElement: () => ({ getContext: () => ({ fillRect() {} }) }) };
   const clock = wallClock(THREE), mounts = [];
-  clock.mount({ add: mesh => mounts.push(mesh) }, [0, 72, -100]);
+  clock.mount({ add: mesh => mounts.push(mesh) }, [-100, 72, 0], Math.PI / 2);
   clock.frame(false);
-  clock.mount({ add: mesh => mounts.push(mesh) }, [0, 72, -200]);
+  clock.mount({ add: mesh => mounts.push(mesh) }, [0, 72, -200], 0);
   const [face, next] = mounts;
   assert.equal(next, face);
   assert.deepEqual(next.xyz, [0, 72, -200]);
+  assert.equal(next.rotation.y, 0, 'turned back for a wall that needs no turn');
   clock.dispose();
   assert.equal(next.detached, true);
   assert.equal(new Set(disposed).size, 3);
   assert.ok(disposed.includes(face.geometry) && disposed.includes(face.material));
 });
 
-test('the clock sits above the screen on the back wall even as the hall grows', async () => {
-  const { hallFor, hallSize, BIG_SCREEN } = await import('../src/dashboard_static/world/halls.js');
+test('the clock hangs on the left wall, clear of all on it, and on the scoreboard in the stadium', async () => {
+  const { hallFor, hallSize, BIG_SCREEN, INTERIORS } = await import('../src/dashboard_static/world/halls.js');
   const { TILE } = await import('../src/dashboard_static/world/geo.js');
-  for (const [type, room] of [['library', {}], ['stadium', { system: 'leaders-league', private: true }]]) {
-    for (const count of [0, 40]) {
-      const hall = hallFor(type, Array(count).fill(0x204060), room);
-      const [x, y, z] = hall.clock;
+  const CASING = [0x20 / 255, 0x23 / 255, 0x38 / 255];
+  const cased = ({ geo }) => {
+    for (let i = 0; i < geo.color.length; i += 3) if (CASING.every((v, k) => Math.abs(geo.color[i + k] - v) < 1e-6)) return true;
+    return false;
+  };
+  const rooms = [...Object.keys(INTERIORS).map(type => [type, {}, 1]), ['stadium', { system: 'leaders-league', private: true }, 0]];
+  for (const [type, room, on] of rooms) {
+    for (const count of [0, 12, 40]) {
+      const hall = hallFor(type, Array(count).fill(0x204060), room), half = hallSize(count, room).half * TILE;
+      const { wall, at: [x, y, z], turn } = hall.clock;
+      assert.equal(wall, on, type);
+      assert.equal(turn, (on * Math.PI) / 2);
+      const [out, along] = on ? [x + half, z] : [z + half, x];
+      assert.ok(out > 0 && out < 5 && Math.abs(along) < 1e-6, `${type}: in the middle, just off the wall`);
       assert.ok(y - CLOCK_HEIGHT / 2 > BIG_SCREEN.top);
-      assert.ok(Math.abs(x) + CLOCK_WIDTH / 2 < BIG_SCREEN.right);
-      const depth = z + hallSize(count, room).half * TILE;
-      assert.ok(depth > 0 && depth < 5);
-      const back = hall.walls[0].geo.position;
-      assert.ok(back.some((v, i) => i % 3 === 1 && v > y + CLOCK_HEIGHT / 2));
+      assert.deepEqual(hall.walls.map(cased), [0, 1, 2, 3].map(w => w === on), `${type}: one casing, behind the face`);
+      if (!on) continue;
+      const { position, color } = hall.walls[on].geo;
+      for (let i = 0; i < position.length; i += 3) {
+        const [px, py, pz] = position.slice(i, i + 3);
+        if (Math.abs(pz) > CLOCK_WIDTH / 2 + 1 || px + half < 0.5 || Math.abs(color[i] - CASING[0]) < 1e-6) continue;
+        assert.ok(py < BIG_SCREEN.top, `${type}: something at height ${py} where the clock hangs`);
+      }
     }
   }
 });

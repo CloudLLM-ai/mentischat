@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(dashboard): a focused line on Logs keeps the focus as new lines arrive; a line that leaves the list passes it to the one in its place. Tests: tests/dashboard_logs_focus.mjs.
   - fix(world): Enter and Space press the focused button or link, once, and nothing else; after a mouse or touch click on one the World has the keys again. Tests: tests/world_keys.mjs, tests/world_controls.mjs.
   - fix(dashboard): a focused Stats bar or row stays on the same interval, room or agent through Refresh and a change of scale. Tests: tests/dashboard_stats_focus.mjs.
   - feat(world): the hall clock hangs on the left wall between its windows, where a tall piece in the middle of that wall gives way to it (it still stands on the back wall); the stadium keeps it on the scoreboard. Tests: tests/world_clock.mjs.

@@ -1770,21 +1770,43 @@ function logParts(line) {
     text: m[3],
   };
 }
+// A key for each line of `lines` (newest first): the line and the count of identical lines older
+// than it, so that lines arriving above leave it as it was.
+function logKeys(lines) {
+  const older = new Map(), keys = new Array(lines.length);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const n = older.get(lines[i]) ?? 0;
+    keys[i] = `${n} ${lines[i]}`;
+    older.set(lines[i], n + 1);
+  }
+  return keys;
+}
 function drawLogs() {
   const ul = $('log-list');
   if (!ul) return;
   const l = state.logs;
-  if (l.error) { ul.innerHTML = `<li class="empty">${esc(l.error)}</li>`; return; }
+  if (l.error) { ul.innerHTML = `<li class="empty">${esc(l.error)}</li>`; ul.drawn = null; return; }
   const q = l.filter.trim().toLowerCase();
-  const shown = l.lines.filter(line => {
+  const keys = logKeys(l.lines), keyOf = [];
+  const shown = l.lines.filter((line, at) => {
     const lvl = logLevel(line);
     if (l.level !== 'all' && lvl !== l.level) return false;
-    return !q || line.toLowerCase().includes(q);
+    if (q && !line.toLowerCase().includes(q)) return false;
+    keyOf.push(keys[at]);
+    return true;
   });
-  ul.innerHTML = shown.length
-    ? shown.map((line, i) => { const p = logParts(line); return `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" title="Click or press Enter to view the full entry"><span class="time">${esc(p.time)}</span><span class="lvl">${p.level}</span><span class="text">${esc(p.text)}</span></li>`; }).join('')
+  const list = shown.length
+    ? shown.map((line, i) => { const p = logParts(line); return `<li class="log-${logLevel(line)}" tabindex="0" data-act="openlog" data-idx="${i}" data-key="${esc(keyOf[i])}" title="Click or press Enter to view the full entry"><span class="time">${esc(p.time)}</span><span class="lvl">${p.level}</span><span class="text">${esc(p.text)}</span></li>`; }).join('')
     : '<li class="empty">No daemon log lines captured yet.</li>';
   state.logs.shown = shown;
+  // An unchanged list is left as it is, so a focused line is not read out again.
+  if (list !== ul.drawn) {
+    const at = [...ul.children].indexOf(document.activeElement);
+    keepingFocus(() => { ul.innerHTML = list; });
+    // A line that has left the list passes its focus to the one now in its place.
+    if (at >= 0 && !ul.contains(document.activeElement)) ul.children[Math.min(at, ul.children.length - 1)]?.focus({ preventScroll: true });
+    ul.drawn = list;
+  }
   const count = $('log-count');
   if (count) count.textContent = shown.length === l.lines.length ? `${shown.length} lines` : `${shown.length} of ${l.lines.length} lines`;
 }

@@ -36,10 +36,14 @@ pub const STORE_FILE: &str = "mentischat.db";
 /// operator `adopt` record: a 0.5 daemon (which reads up to 2) refuses a
 /// store at 3 instead of misreading it, and the first open of an older store
 /// first copies it (see `backup_before_upgrade`).
-const SCHEMA_VERSION: i64 = 3;
+const OPERATOR_KEYS_VERSION: i64 = 3;
+/// Version 4 retains hourly sends beyond the minute retention window.
+/// Older writers would leave gaps in that history.
+const SCHEMA_VERSION: i64 = 4;
 /// How long a connection waits for a locked database unless a shutdown shortens it.
 pub(super) const DEFAULT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const BUCKET_MS: u64 = 60_000;
+const HOUR_MS: u64 = 60 * BUCKET_MS;
 const STATS_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_AUDIT_EVENTS: i64 = 5_000;
 const MAX_STAT_ROWS: i64 = 10_000;
@@ -123,6 +127,13 @@ CREATE TABLE IF NOT EXISTS state_snapshot (
     version     INTEGER NOT NULL,
     payload     TEXT NOT NULL,
     saved_ms    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stats_hours (
+    hour_ms     INTEGER PRIMARY KEY,
+    msgs_sent   INTEGER NOT NULL,
+    direct_sent INTEGER NOT NULL,
+    room_sent   INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS stats_buckets (
@@ -1341,7 +1352,7 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        init_connection(&conn, true, opened_version < SCHEMA_VERSION, staged)?;
+        init_connection(&conn, true, opened_version, staged)?;
         restrict_sidecar_perms(path);
         Ok(Self {
             opened_version,
@@ -1363,7 +1374,7 @@ impl Store {
     /// [`StoreError::Sqlite`] if initialization fails.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        init_connection(&conn, false, true, false)?;
+        init_connection(&conn, false, 0, false)?;
         Ok(Self {
             opened_version: 0,
             conn: Mutex::new(conn),
@@ -1442,7 +1453,7 @@ impl Store {
     pub(super) fn load_operator_keys(&self) -> Result<Vec<String>, StoreError> {
         match read_operator_keys(&self.conn.lock())? {
             Some(keys) => Ok(keys),
-            None if self.opened_version >= SCHEMA_VERSION => Err(StoreError::Corrupt(
+            None if self.opened_version >= OPERATOR_KEYS_VERSION => Err(StoreError::Corrupt(
                 "the list of operator keys is missing".into(),
             )),
             None => Ok(Vec::new()),
@@ -1845,7 +1856,7 @@ impl Store {
             .max(1);
         let stored_keys = match read_operator_keys(&conn)? {
             Some(keys) => keys,
-            None if self.opened_version >= SCHEMA_VERSION => {
+            None if self.opened_version >= OPERATOR_KEYS_VERSION => {
                 return Err(StoreError::Corrupt(
                     "the list of operator keys is missing".into(),
                 ))
@@ -2288,7 +2299,23 @@ impl Store {
                     lat_100_500ms = lat_100_500ms + excluded.lat_100_500ms,
                     lat_ge_500ms = lat_ge_500ms + excluded.lat_ge_500ms",
             )?;
+            let mut hourly = tx.prepare(
+                "INSERT INTO stats_hours(hour_ms, msgs_sent, direct_sent, room_sent)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(hour_ms) DO UPDATE SET
+                    msgs_sent = msgs_sent + excluded.msgs_sent,
+                    direct_sent = direct_sent + excluded.direct_sent,
+                    room_sent = room_sent + excluded.room_sent",
+            )?;
             for (bucket_ms, d) in &batch.buckets {
+                if d.msgs_sent > 0 {
+                    hourly.execute(params![
+                        (bucket_ms / HOUR_MS * HOUR_MS) as i64,
+                        d.msgs_sent as i64,
+                        d.direct_sent as i64,
+                        d.room_sent as i64
+                    ])?;
+                }
                 stmt.execute(params![
                     *bucket_ms as i64,
                     d.msgs_sent as i64,
@@ -2432,6 +2459,21 @@ impl Store {
             params![MAX_AUDIT_EVENTS],
         )?;
         Ok(())
+    }
+
+    /// Read one row per active UTC hour, oldest first. No gap filling:
+    /// even a leap year contributes at most 8,784 rows.
+    pub(super) fn stats_hours(&self) -> Result<Vec<[u64; 4]>, StoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT hour_ms, msgs_sent, direct_sent, room_sent
+             FROM stats_hours WHERE msgs_sent > 0 ORDER BY hour_ms",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
+            Ok([g(0)?, g(1)?, g(2)?, g(3)?])
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Query a complete [`StatsReport`] for `window`, after flushing pending
@@ -2997,7 +3039,7 @@ fn refuse_newer_schema(path: &Path) -> Result<(), StoreError> {
 fn init_connection(
     conn: &Connection,
     file_backed: bool,
-    upgrading: bool,
+    opened_version: i64,
     staged: bool,
 ) -> Result<(), StoreError> {
     if file_backed {
@@ -3019,9 +3061,22 @@ fn init_connection(
         conn.execute_batch("BEGIN IMMEDIATE")?;
     }
     conn.execute_batch(SCHEMA_SQL)?;
-    if upgrading {
+    if opened_version < SCHEMA_VERSION {
+        // Never recreate missing key metadata on stores that already require it.
+        let keys = if opened_version < OPERATOR_KEYS_VERSION {
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('operator_keys', '[]');"
+        } else {
+            ""
+        };
         let steps = format!(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('operator_keys', '[]');
+            "{keys}
+             INSERT OR IGNORE INTO stats_hours(hour_ms, msgs_sent, direct_sent, room_sent)
+             SELECT bucket_ms / {HOUR_MS} * {HOUR_MS}, SUM(msgs_sent), SUM(direct_sent), SUM(room_sent)
+             FROM stats_buckets
+             WHERE msgs_sent > 0 AND NOT EXISTS
+                 (SELECT 1 FROM meta WHERE key = 'stats_hours_backfilled')
+             GROUP BY 1;
+             INSERT OR IGNORE INTO meta(key, value) VALUES('stats_hours_backfilled', '1');
              PRAGMA user_version = {SCHEMA_VERSION};"
         );
         if staged {

@@ -308,6 +308,13 @@ nav .nav-toggle { display: none; }
 .key { margin: 8px 0 0; font-size: var(--small); color: var(--text-2); }
 .key i { display: inline-block; width: 12px; height: 12px; margin: 0 6px 0 12px; vertical-align: -1px; }
 .key .sent { background: var(--brand); }
+.history-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.history-head h2 { margin: 0; }
+.history-head + p { margin: 12px 0; text-wrap: balance; }
+.history-head .layout-switch button { padding-inline: 8px; }
+.plot + .history-head { margin-top: 10px; }
+.chart .partial { fill: none; stroke: var(--amber); stroke-width: 2; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+.key .partial { border: 2px dashed var(--amber); }
 
 /* ── Tables ───────────────────────────────────────────────────────────── */
 .table-wrap { overflow-x: auto; margin-bottom: 4px; background: var(--well); border: 2px solid var(--edge-mid); border-radius: 4px; box-shadow: 0 0 0 2px var(--ink); }

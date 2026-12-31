@@ -647,7 +647,7 @@ fn older_zero_and_equal_schema_versions_open() {
         let now: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(now, 3, "version {version} migrated");
+        assert_eq!(now, 4, "version {version} migrated");
         let marker: i64 = conn
             .query_row("SELECT x FROM marker", [], |r| r.get(0))
             .unwrap();
@@ -688,4 +688,51 @@ async fn a_run_of_room_sends_counts_each_admitted_message_in_the_statistics() {
         .find(|a| a.agent == "Orion")
         .unwrap();
     assert_eq!((orion.msgs_sent, orion.room_sent), (3, 3));
+}
+
+/// Upgrading v3 aggregates retained sends once, skipping idle minutes.
+#[test]
+fn stats_history_backfill_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(STORE_FILE);
+    let open = || Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+    drop(open());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version=3;
+        DROP TABLE IF EXISTS stats_hours;
+        DELETE FROM meta WHERE key='stats_hours_backfilled';
+        INSERT INTO stats_buckets(bucket_ms,msgs_sent,direct_sent,room_sent)
+        VALUES (3600000,2,1,1),(3660000,3,0,3),(7200000,0,0,0);",
+    )
+    .unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        drop(open());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let row = conn
+            .query_row(
+                "SELECT count(*), min(hour_ms), sum(msgs_sent), sum(direct_sent), sum(room_sent)
+             FROM stats_hours",
+                [],
+                |r| {
+                    Ok([
+                        r.get::<_, i64>(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ])
+                },
+            )
+            .unwrap();
+        assert_eq!(row, [1, 3600000, 5, 1, 4]);
+        assert!(conn
+            .query_row(
+                "SELECT 1 FROM meta WHERE key='stats_hours_backfilled'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+    }
 }

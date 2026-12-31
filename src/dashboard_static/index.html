@@ -1834,6 +1834,96 @@ function renderTimelineSvg(points) {
   return `<div class="plot"><span class="y"><b>${maxY}</b><b>0</b></span><svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages a minute, at most ${maxY}, from ${at(first)} to ${at(last)}">${bars}</svg><span class="x"><b>${at(first)}</b><b>${at(last)}</b></span></div><p class="key"><i class="sent"></i>Sent <i class="got"></i>Delivered</p>`;
 }
 
+// Scale eligibility follows elapsed local calendar time. Clamp anniversaries
+// like January 31 to the last day of the destination month.
+function historyScales(first, now) {
+  const start = new Date(first);
+  return ['Day', 'Week', 'Month', 'Year'].filter(scale => {
+    const end = new Date(start);
+    if (scale === 'Day' || scale === 'Week') {
+      end.setDate(start.getDate() + (scale === 'Day' ? 1 : 7));
+    } else {
+      end.setMonth(start.getMonth() + (scale === 'Month' ? 2 : 13), 0);
+      end.setDate(Math.min(end.getDate(), start.getDate()));
+    }
+    return now > end;
+  });
+}
+
+// Consume the ordered UTC hours once. Step by calendar dates, including
+// silent periods and both occurrences of a repeated hour in autumn.
+function historyPeriods(hours, now, scale) {
+  const date = new Date(hours[0][0]);
+  date.setHours(0, 0, 0, 0);
+  if (scale === 'Week') date.setDate(date.getDate() - (date.getDay() + 6) % 7);
+  if (scale === 'Month') date.setDate(1);
+  if (scale === 'Year') date.setMonth(0, 1);
+  const periods = [];
+  let i = 0;
+  while (+date <= now) {
+    const start = +date;
+    if (scale === 'Year') date.setFullYear(date.getFullYear() + 1);
+    else if (scale === 'Month') date.setMonth(date.getMonth() + 1);
+    else date.setDate(date.getDate() + (scale === 'Week' ? 7 : 1));
+    date.setHours(0, 0, 0, 0);
+    const period = { start, sent: 0, direct: 0, room: 0, partial: +date > now };
+    while (i < hours.length && hours[i][0] < +date) {
+      const [, sent, direct, room] = hours[i++];
+      period.sent += sent;
+      period.direct += direct;
+      period.room += room;
+    }
+    periods.push(period);
+  }
+  return periods;
+}
+
+function renderHistory(s) {
+  const h = s.history;
+  const note = text => `<h2>Messages over time</h2><p class="muted">${esc(text)}</p>`;
+  if (!h) return note('History unavailable.');
+  if (!h.persistent) return note('History is unavailable in memory-only mode.');
+  if (!h.hours.length) return note('No messages recorded yet.');
+  const scales = historyScales(h.firstMs, h.nowMs);
+  if (!scales.length) {
+    const n = Math.floor((h.nowMs - h.firstMs) / 3600000);
+    return note(`${n < 1 ? 'Less than an hour' : n === 1 ? '1 hour' : n + ' hours'} of history. Daily comparisons start after one day.`);
+  }
+  const scale = scales.includes(s.scale) ? s.scale : scales[0];
+  const buttons = scales.map(k => `<button type="button" data-act="statsscale" data-scale="${esc(k)}" aria-pressed="${k === scale}">${esc(k)}</button>`).join('');
+  const periods = historyPeriods(h.hours, h.nowMs, scale);
+  const current = periods.at(-1).sent;
+  const previous = periods.at(-2).sent;
+  const when = scale === 'Day' ? 'yesterday' : 'last ' + scale.toLowerCase();
+  const pct = previous ? Math.round(100 * (current - previous) / previous) : 0;
+  const change = previous ? `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)}% on ${when}` : `0 ${when}`;
+  const pageSize = 12;
+  const end = Math.max(1, periods.length - (s.page || 0) * pageSize);
+  const shown = periods.slice(Math.max(0, end - pageSize), end);
+  const peak = Math.max(1, ...shown.map(p => p.sent));
+  const format = new Intl.DateTimeFormat('en-GB', scale === 'Year' ? { year: 'numeric' } :
+    { year: 'numeric', month: 'short', day: scale === 'Month' ? undefined : 'numeric' });
+  const label = p => (scale === 'Week' ? 'Week of ' : '') + format.format(p.start);
+  const bars = shown.map((p, i) => {
+    const tip = `${label(p)}${p.partial ? ' so far' : ''} · ${num(p.sent)} sent · ${num(p.direct)} direct · ${num(p.room)} in rooms`;
+    const x = i * 100 + 16;
+    const height = n => 100 * n / peak;
+    return `<g><title>${esc(tip)}</title>
+      <rect x="${x}" y="${100-height(p.direct)}" width="68" height="${height(p.direct)}"/>
+      <rect class="got" x="${x}" y="${100-height(p.sent)}" width="68" height="${height(p.room)}"/>
+      ${p.partial ? `<rect class="partial" x="${x}" y="0" width="68" height="100"/>` : ''}</g>`;
+  }).join('');
+  const summary = `${scale === 'Day' ? 'Today' : 'This ' + scale.toLowerCase()} so far · ${num(current)} sent · ${change}`;
+  return `<div class="history-head"><h2>Messages over time</h2><span class="layout-switch" role="group" aria-label="Group messages by">${buttons}</span></div>
+    <p>${esc(summary)}</p>
+    <div class="plot"><span class="y"><b>${esc(num(peak))}</b><b>0</b></span>
+      <svg class="chart" viewBox="0 0 ${100*shown.length} 100" preserveAspectRatio="none" role="img" aria-label="${esc(summary)}">${bars}</svg>
+      <span class="x"><b>${esc(label(shown[0]))}</b><b>${shown.length > 1 ? esc(label(shown.at(-1))) : ''}</b></span>
+    </div>
+    <div class="history-head"><p class="key"><i class="sent"></i>Direct <i class="got"></i>Room <i class="partial"></i>In progress</p>
+    ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" ${end <= pageSize ? 'disabled' : ''}>Older</button> <button class="btn" data-act="statsnewer" ${end === periods.length ? 'disabled' : ''}>Newer</button></span>` : ''}</div>`;
+}
+
 function renderStats() {
   const s = state.stats;
   const wins = ['1h', '24h', '7d', 'all'].map(w =>
@@ -1890,6 +1980,7 @@ function renderStats() {
       <div class="stat"><span class="label">Average delivery</span><span class="value">${fmtUs(lat.avgUs)}</span><span class="note">95% within ${lat.p95Ms} ms, slowest ${fmtUs(lat.maxUs)}</span></div>
       <div class="stat"><span class="label">Traffic</span><span class="value">${bytes(t.bytesSent)}</span><span class="note">at most ${t.peakMsgsPerMin} messages a minute</span></div>
     </div>
+    <div class="panel">${renderHistory(s)}</div>
     <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
     <div>
       <div class="panel"><h2>Top rooms</h2>
@@ -1909,9 +2000,16 @@ function renderStats() {
     </div>`;
 }
 
-async function loadStats() {
+async function loadStats(refresh = false) {
+  const s = state.stats;
   try {
     state.stats.data = await api('/stats?window=' + encodeURIComponent(state.stats.window));
+    // History is independent of the short window. Avoid fetching years of
+    // hourly rows on every two-second refresh of the minute chart.
+    if (refresh || !s.historyAt || Date.now() - s.historyAt >= 60000) {
+      s.historyAt = Date.now();
+      s.history = await api('/stats/history').catch(() => null);
+    }
     state.stats.error = null;
   } catch (e) { state.stats.error = e.message; }
   if (state.view === 'stats') renderStats();
@@ -2236,7 +2334,10 @@ const ACTIONS = {
     renderStats();
     loadStats();
   },
-  statsrefresh() { loadStats(); },
+  statsscale(el) { state.stats.scale = el.dataset.scale; state.stats.page = 0; renderStats(); },
+  statsolder() { state.stats.page = (state.stats.page || 0) + 1; renderStats(); },
+  statsnewer() { state.stats.page = Math.max(0, state.stats.page - 1); renderStats(); },
+  statsrefresh() { loadStats(true); },
   dismissalert() { $('alerts').hidden = true; },
   layout(el) { setPartyLayout(el.dataset.layout); if (state.view === 'overview') renderOverview(); },
   async restart() {

@@ -611,6 +611,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))
         .route("/stats", get(api_stats))
+        .route("/stats/history", get(api_stats_history))
         .route(
             "/env",
             get(api_env)
@@ -1235,6 +1236,19 @@ async fn api_stats(
 ) -> Response {
     let window = crate::bus::StatsWindow::parse(q.get("window").map(String::as_str));
     Json(ctx.bus.stats_report(window)).into_response()
+}
+
+/// `GET /dashboard/api/stats/history` returns nonempty UTC hours as
+/// `[hourMs, sent, direct, room]` for grouping in the viewer's calendar.
+async fn api_stats_history(State(ctx): State<Ctx>) -> Response {
+    match tokio::task::spawn_blocking(move || ctx.bus.stats_history()).await {
+        Ok(Ok(history)) => Json(history).into_response(),
+        _ => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage",
+            "message history could not be loaded",
+        ),
+    }
 }
 
 /// `GET /dashboard/api/env`: every `MENTISCHAT_*` environment variable with

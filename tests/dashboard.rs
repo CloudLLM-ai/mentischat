@@ -3117,3 +3117,86 @@ async fn remote_loopback_proxy_is_not_local_recovery() {
     assert_eq!(r.location(), "/dashboard?failedAttempts=5");
     assert!(send(&remote, login_form("424242")).await.cookie().is_some());
 }
+
+/// History has the same session and browser guards as the rest of Stats.
+#[tokio::test]
+async fn stats_history_guards_and_memory_only_shape() {
+    let (_dir, _, app) = app_with(Some("424242"));
+    let path = "/dashboard/api/stats/history";
+    assert_eq!(send(&app, get(path, None)).await.status, 401);
+    let cookie = login(&app).await;
+    let mut foreign = get(path, Some(&cookie));
+    foreign
+        .headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(send(&app, foreign).await.status, 403);
+    let reply = send(&app, get(path, Some(&cookie))).await;
+    assert_eq!(reply.status, 200);
+    let history = reply.json();
+    assert_eq!(history["persistent"], false);
+    assert_eq!(history["hours"], json!([]));
+    assert!(history["firstMs"].is_null());
+    assert!(history["nowMs"].is_u64());
+}
+
+/// Flushes add only new sends, including multiple minutes in one hour.
+/// Pruning the minutes leaves the sparse, chronological history intact.
+#[tokio::test]
+async fn stats_history_survives_pruning() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(mentischat::bus::STORE_FILE);
+    let hour = 3_600_000;
+    let start = 500_000 * hour;
+    let clock = Arc::new(AtomicU64::new(start));
+    let time = clock.clone();
+    let bus = Arc::new(
+        Bus::new(dir.path())
+            .unwrap()
+            .with_clock(move || time.load(Ordering::Relaxed))
+            .with_store(&db)
+            .unwrap(),
+    );
+    let app = router_over(&bus, dir.path(), Some("424242"));
+    let cookie = login(&app).await;
+    let (a, b) = (common::name("A"), common::name("B"));
+    bus.register(&a).await.unwrap();
+    bus.register(&b).await.unwrap();
+    bus.create_room(&a, &common::room("ops"), true, None)
+        .await
+        .unwrap();
+    for offset in [0, 60_000, 3 * hour] {
+        clock.store(start + offset, Ordering::Relaxed);
+        bus.send(&a, &b, "direct".into()).await.unwrap();
+        bus.flush_stats();
+    }
+    bus.send_room(&a, &common::room("ops"), "room".into())
+        .await
+        .unwrap();
+    let path = "/dashboard/api/stats/history";
+    // A failed flush must leave the pending room send for the retry.
+    bus.inject_store_fault(Some(mentischat::bus::StoreFault::Write));
+    let failed = send(&app, get(path, Some(&cookie))).await;
+    assert_eq!(failed.status, 503);
+    assert_eq!(failed.json()["error"], "storage");
+    bus.inject_store_fault(None);
+    let expected = json!([[start, 2, 2, 0], [start + 3 * hour, 2, 1, 1]]);
+    let history = send(&app, get(path, Some(&cookie))).await.json();
+    assert_eq!(history["persistent"], true);
+    assert_eq!(history["nowMs"], start + 3 * hour);
+    assert_eq!(history["firstMs"], start);
+    assert_eq!(history["hours"], expected);
+    clock.store(start + 32 * 24 * hour, Ordering::Relaxed);
+    bus.prune_stats();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM stats_buckets", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        send(&app, get(path, Some(&cookie))).await.json()["hours"],
+        expected
+    );
+}

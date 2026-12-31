@@ -849,6 +849,27 @@ impl Bus {
         }
     }
 
+    /// Flush pending sends and read the dashboard's complete hourly history.
+    /// Blocks on SQLite. Without a store, the history is empty and transient.
+    /// A failed flush or query returns a store error instead of reporting zero traffic.
+    pub(crate) fn stats_history(&self) -> Result<StatsHistory, StoreError> {
+        let hours = if let Some(store) = &self.store {
+            let next_id = self.state.next_id.0.load(Ordering::Relaxed);
+            store
+                .flush_telemetry(&self.telemetry, next_id)
+                .and_then(|()| store.stats_hours())
+                .inspect_err(|_| self.persist_health.telemetry_failed())?
+        } else {
+            Vec::new()
+        };
+        Ok(StatsHistory {
+            persistent: self.store.is_some(),
+            first_ms: hours.first().map(|row| row[0]),
+            now_ms: self.now_ms(),
+            hours,
+        })
+    }
+
     /// Query statistics for `window` (`1h`, `24h`, `7d`, `all`), flushing any
     /// pending in-memory deltas first when SQLite is attached.
     pub fn stats_report(&self, window: StatsWindow) -> StatsReport {
@@ -3369,4 +3390,18 @@ fn roster_row(state: &State, agent: &Agent, now_ms: u64) -> RosterRow {
             .presence()
             .with_activity(st.last_seen_ms, now_ms),
     }
+}
+
+/// Sparse message history for the dashboard, independent of the minute window.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StatsHistory {
+    /// Whether a SQLite store is attached.
+    persistent: bool,
+    /// Start of the first recorded send hour, or null until the first send.
+    first_ms: Option<u64>,
+    /// Server time at the end of the query, in Unix milliseconds.
+    now_ms: u64,
+    /// Rows of UTC hour start in Unix milliseconds, total, direct and room sends.
+    hours: Vec<[u64; 4]>,
 }

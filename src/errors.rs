@@ -77,7 +77,8 @@ pub enum MailboxError {
     InvalidDescription,
     /// Only the dashboard operator may appoint a Chief of Staff.
     OperatorOnly,
-    /// Assigning another agent requires a Chief of Staff.
+    /// Assigning another agent, or naming oneself a Leader, requires a Chief
+    /// of Staff (or the operator, through the dashboard).
     ChiefRequired,
     /// The operator and other Chiefs of Staff are protected.
     RoleProtected,

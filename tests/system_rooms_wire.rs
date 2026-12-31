@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::Router;
 use common::{bind_key, name};
 use http_body_util::BodyExt;
-use mentischat::bus::{AgentRole, Bus, Registration};
+use mentischat::bus::{AgentRole, Bus};
 use mentischat::dashboard::operator::Operator;
 use mentischat::signed::hex_encode;
 use serde_json::{json, Value};
@@ -25,11 +25,10 @@ async fn wire() -> (tempfile::TempDir, Router) {
     std::fs::set_permissions(&seed, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let op = Operator::open(name("Boss"), Some(dir.path())).unwrap();
     op.present(&bus).await.unwrap();
-    let lead = Registration {
-        role: Some(AgentRole::Lead),
-        ..Registration::default()
-    };
-    bus.register_with(&name("Ada"), lead).await.unwrap();
+    bus.register(&name("Ada")).await.unwrap();
+    bus.operator_set_role(&name("Ada"), AgentRole::Lead)
+        .await
+        .unwrap();
     bind_key(&bus, "Ada", 1).await;
     bus.register(&name("Max")).await.unwrap();
     let router = mentischat::build_router(bus).layer(axum::extract::connect_info::MockConnectInfo(

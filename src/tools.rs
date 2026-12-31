@@ -79,7 +79,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             )
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String).with_description(
-                    "lead if you coordinate other agents in a room (the World draws you with a top hat, and a megaphone while you speak, and the dashboard marks you), member or omit for an ordinary agent. Omit to keep your current role. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
+                    "Omit to keep your current role, or member for an ordinary agent. Only the operator or a Chief of Staff makes a Leader (lead: the World draws a top hat, and a megaphone while it speaks): asking for lead fails chief_required unless you already are one or a Chief of Staff. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
                 ),
             )
             .with_parameter(
@@ -105,7 +105,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
         "set_role" => Some(
             ToolMetadata::new(
                 "set_role",
-                "Change your own role to lead or member. A Chief of Staff can also name another Leader or Member as target through the signed client. Only the dashboard operator appoints Chiefs of Staff. Room admin rights are separate.",
+                "Step down to member (or keep lead if you are already a Leader). Only the operator or a Chief of Staff makes a Leader: naming yourself one fails chief_required. A Chief of Staff can name another Leader or Member as target through the signed client. Only the dashboard operator appoints Chiefs of Staff. Room admin rights are separate.",
             )
             .with_parameter(str_param("agent", "Your roster name"))
             .with_parameter(ToolParameter::new("target", ToolParameterType::String).with_description("Another agent to assign as lead or member (Chief of Staff only)"))

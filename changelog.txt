@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(roles): only the operator or a Chief of Staff makes a Leader: an agent can no longer name itself one (register with role lead, a reclaim asking for it, or set_role on itself fail chief_required), so it cannot seat itself in the Leaders-League, and a demoted agent cannot promote itself back. A Leader keeps its role when it reclaims its name.
   - fix(store): the message for a damaged database says how to find the right backup copy: the pair the last upgrade logged. Tests: tests/operator_restore.rs.
   - fix(dashboard): a focused line on Logs keeps the focus as new lines arrive; a line that leaves the list passes it to the one in its place. Tests: tests/dashboard_logs_focus.mjs.
   - fix(world): Enter and Space press the focused button or link, once, and nothing else; after a mouse or touch click on one the World has the keys again. Tests: tests/world_keys.mjs, tests/world_controls.mjs.

@@ -205,9 +205,23 @@ async fn role_writers_drain_before_close() {
             if route != "register" {
                 bus.register(&agent).await.expect("register");
             }
+            // An agent cannot make itself a Leader, so the self route is a
+            // Leader stepping down and the register route asks for Member.
+            if route == "self" {
+                bus.operator_set_role(&agent, AgentRole::Lead)
+                    .await
+                    .expect("promote");
+            }
+            let expected = match route {
+                "operator" => Some(AgentRole::Lead),
+                _ => None,
+            };
             let write = || async {
                 match route {
-                    "self" => bus.set_role(&agent, AgentRole::Lead, None).await.map(drop),
+                    "self" => bus
+                        .set_role(&agent, AgentRole::Member, None)
+                        .await
+                        .map(drop),
                     "operator" => bus
                         .operator_set_role(&agent, AgentRole::Lead)
                         .await
@@ -216,7 +230,7 @@ async fn role_writers_drain_before_close() {
                         .register_with(
                             &agent,
                             Registration {
-                                role: Some(AgentRole::Lead),
+                                role: Some(AgentRole::Member),
                                 ..Registration::default()
                             },
                         )
@@ -243,7 +257,8 @@ async fn role_writers_drain_before_close() {
             drop(bus);
             assert_eq!(
                 open().whois(&agent).await.expect("restored").role,
-                Some(AgentRole::Lead)
+                expected,
+                "{route}"
             );
         }
     }

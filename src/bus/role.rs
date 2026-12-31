@@ -46,7 +46,10 @@ impl Bus {
     ///
     /// `unregistered`; `proof_required` for a key-bound name without a proof;
     /// `invalid_signature` (also when the proof was made for another role) or
-    /// `stale_counter`; `operator_only`; `role_protected`; `shutting_down`.
+    /// `stale_counter`; `operator_only`; `chief_required` when an agent that
+    /// is not already a Leader or a Chief of Staff names itself a Leader (only
+    /// the operator or a Chief of Staff makes one); `role_protected`;
+    /// `shutting_down`.
     pub async fn set_role(
         &self,
         name: &AgentName,
@@ -61,7 +64,8 @@ impl Bus {
     /// # Errors
     ///
     /// As for [Self::set_role], plus `operator_only` for appointments,
-    /// `chief_required` for unauthorized assignments and `role_protected`
+    /// `chief_required` for unauthorized assignments (including naming
+    /// oneself a Leader) and `role_protected`
     /// for the operator or another Chief of Staff.
     pub async fn set_role_for(
         &self,
@@ -102,6 +106,11 @@ impl Bus {
             return Err(MailErr::RoleProtected);
         }
         let agent = if dest == key {
+            // Only the operator or a Chief of Staff makes a Leader: an agent
+            // may keep the role or step down to it from Chief, never take it.
+            if role == AgentRole::Lead && !may_keep_lead(caller.inner.lock().role) {
+                return Err(MailErr::ChiefRequired);
+            }
             caller.clone()
         } else {
             if caller.inner.lock().role != AgentRole::ChiefOfStaff {
@@ -168,6 +177,13 @@ impl Bus {
         outcome.warnings.extend(self.sync_system_agent(name));
         Ok(outcome)
     }
+}
+
+/// Whether an agent holding `current` may name itself a Leader: only when it
+/// already is one, or is a Chief of Staff stepping down. Anyone else needs
+/// the operator or a Chief of Staff to make it one.
+pub(super) fn may_keep_lead(current: AgentRole) -> bool {
+    matches!(current, AgentRole::Lead | AgentRole::ChiefOfStaff)
 }
 
 /// Called under the roster's holds lock.

@@ -8,7 +8,7 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use mentischat::bus::Bus;
+use mentischat::bus::{AgentRole, Bus};
 use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -643,6 +643,15 @@ async fn set_role_through_the_proxy_is_signed_and_only_for_its_own_name() {
     alice.ok("register", json!({ "agent": "alice" })).await;
     bob.ok("register", json!({ "agent": "bob" })).await;
 
+    // Alice cannot make herself a Leader; once the operator has, she keeps it.
+    let (err, refused) = alice
+        .tool("set_role", json!({ "agent": "alice", "role": "lead" }))
+        .await;
+    assert!(err && refused["error"] == "chief_required", "{refused}");
+    w.bus
+        .operator_set_role(&common::name("alice"), AgentRole::Lead)
+        .await
+        .unwrap();
     let up = alice
         .ok("set_role", json!({ "agent": "alice", "role": "lead" }))
         .await;

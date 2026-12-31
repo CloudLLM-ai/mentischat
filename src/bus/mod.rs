@@ -1328,7 +1328,10 @@ impl Bus {
     /// ([`AgentName::is_numbered`]); `invalid_signature` or `stale_counter`
     /// for a reclaim proof that does not verify or reuses a counter;
     /// `roster_full` when a new name would exceed [`MAX_ROSTER`];
-    /// `invalid_description`; `operator_only` for a Chief of Staff appointment.
+    /// `invalid_description`; `operator_only` for a Chief of Staff appointment;
+    /// `chief_required` for `role: lead` unless a reclaim proves a name that
+    /// already holds the Leader or Chief of Staff role (only the operator or a
+    /// Chief of Staff makes a Leader).
     pub async fn register_with(
         &self,
         name: &AgentName,
@@ -1376,6 +1379,11 @@ impl Bus {
                 };
                 let owned = ownership(self, name, bound, opts.proof, reclaim_payload_for)?;
                 if let Ownership::Proven(counter) = owned {
+                    if role_given == Some(AgentRole::Lead)
+                        && !role::may_keep_lead(agent.inner.lock().role)
+                    {
+                        return Err(MailErr::ChiefRequired);
+                    }
                     let mut outcome = refresh_agent(&agent, counter, now, meta, role_given)?;
                     if let Some(ring) = &state.keyring {
                         persist(ring.raise_counter(&key, counter));
@@ -1398,6 +1406,11 @@ impl Bus {
             }
             let stored = agent.name.to_string();
             return Err(state.name_taken(&holds, stored, TakenReason::Registered, now));
+        }
+        // A new or returning name starts without the Leader role: only the
+        // operator or a Chief of Staff makes a Leader.
+        if role_given == Some(AgentRole::Lead) {
+            return Err(MailErr::ChiefRequired);
         }
         let hold = holds.get(&key).filter(|h| h.until_ms > now).cloned();
         // A name the key registry holds is reserved for its key, held or not.

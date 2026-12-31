@@ -1210,8 +1210,9 @@ async fn remote_allowlist_routes_medium_bodies_percent_decode_and_query_creds_ru
 
 /// An agent changes its own role through the remote router: the route is the
 /// agent's own (HTTP signature of the named agent), and the role itself is
-/// signed by the name's key. Another agent's HTTP signature is refused, and a
-/// role signed by another key fails.
+/// signed by the name's key. It cannot make itself a Leader (only the operator
+/// or a Chief of Staff makes one). Another agent's HTTP signature is refused,
+/// and a role signed by another key fails.
 #[tokio::test]
 async fn an_agent_sets_its_own_role_through_the_remote_listener() {
     use mentischat::signed::set_role_payload;
@@ -1230,11 +1231,23 @@ async fn an_agent_sets_its_own_role_through_the_remote_listener() {
     let (status, v) = send(
         &s,
         call("PUT", "/agents/alice/role")
-            .body(body(&alice, 5, "lead"))
+            .body(body(&alice, 4, "lead"))
             .signed("alice", &alice, ts, 1),
     )
     .await;
-    assert_eq!((status, v["role"].as_str()), (200, Some("lead")), "{v}");
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (403, Some("chief_required")),
+        "{v}"
+    );
+    let (status, v) = send(
+        &s,
+        call("PUT", "/agents/alice/role")
+            .body(body(&alice, 5, "member"))
+            .signed("alice", &alice, ts, 9),
+    )
+    .await;
+    assert_eq!((status, &v["role"]), (200, &Value::Null), "{v}");
 
     // Bob's HTTP signature does not speak for alice's path.
     let (status, v) = send(

@@ -1,6 +1,6 @@
-//! An agent's role: announced at register, changed
-//! by the agent (signed when its name has a key) or by the dashboard's
-//! operator, shown by every listing, and kept across a restart.
+//! An agent's role: granted by the dashboard's operator or a Chief of Staff,
+//! kept or given up by the agent (signed when its name has a key), shown by
+//! every listing, and kept across a restart. No agent makes itself a Leader.
 
 mod common;
 
@@ -32,12 +32,31 @@ fn role_proof(keys: &Keypair, agent: &str, counter: u64, role: &str) -> KeyProof
     }
 }
 
-/// Registering with `role: lead` stores it and every listing reports it;
-/// without a role the agent is a plain member and the field is absent.
+/// Registering with `role: lead` is refused: only the operator or a Chief of
+/// Staff makes a Leader. The name stays free and nothing is stored.
 #[tokio::test]
-async fn test_register_with_role_lead_is_reported_everywhere() {
+async fn test_register_cannot_declare_a_lead() {
+    let (_d, bus) = common::fresh_bus("declare");
+    let err = bus.register_with(&name("Vega"), lead()).await.unwrap_err();
+    assert_eq!(err.code(), "chief_required");
+    assert!(
+        bus.whois(&name("Vega")).await.is_err(),
+        "nothing registered"
+    );
+    let out = bus.register(&name("Vega")).await.unwrap();
+    assert_eq!(out.role, None);
+}
+
+/// A Leader the operator made is reported by every listing; a plain member
+/// has no role field.
+#[tokio::test]
+async fn test_a_lead_is_reported_everywhere() {
     let (_d, bus) = common::fresh_bus("role");
-    let out = bus.register_with(&name("Vega"), lead()).await.unwrap();
+    bus.register(&name("Vega")).await.unwrap();
+    let out = bus
+        .operator_set_role(&name("Vega"), AgentRole::Lead)
+        .await
+        .unwrap();
     assert_eq!(out.role, Some(AgentRole::Lead));
     bus.register(&name("Rigel")).await.unwrap();
 
@@ -86,8 +105,9 @@ fn test_role_words_and_the_invalid_role_code() {
     assert_eq!(err.code(), "invalid_role");
 }
 
-/// Registering again with a proven reclaim changes the role; leaving it out
-/// keeps it; `member` clears it.
+/// A proven reclaim cannot make a Leader, but a Leader the operator made
+/// keeps the role by asking for it or leaving it out; `member` clears it, and
+/// the agent cannot then take it back.
 #[tokio::test]
 async fn test_reregistering_changes_the_role() {
     let (_d, bus) = common::fresh_bus("rereg");
@@ -97,11 +117,20 @@ async fn test_reregistering_changes_the_role() {
         role,
         ..proven_reclaim(&keys, "Vega", counter)
     };
+    let err = bus
+        .register_with(&name("Vega"), with(4, Some(AgentRole::Lead)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "chief_required");
+    assert_eq!(bus.whois(&name("Vega")).await.unwrap().role, None);
+    bus.operator_set_role(&name("Vega"), AgentRole::Lead)
+        .await
+        .unwrap();
     let out = bus
         .register_with(&name("Vega"), with(5, Some(AgentRole::Lead)))
         .await
         .unwrap();
-    assert_eq!(out.role, Some(AgentRole::Lead));
+    assert_eq!(out.role, Some(AgentRole::Lead), "a Leader keeps it");
     let out = bus
         .register_with(&name("Vega"), with(6, None))
         .await
@@ -112,24 +141,48 @@ async fn test_reregistering_changes_the_role() {
         .await
         .unwrap();
     assert_eq!(out.role, None, "member clears it");
+    let err = bus
+        .register_with(&name("Vega"), with(8, Some(AgentRole::Lead)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "chief_required", "no taking it back");
 }
 
-/// A keyless name changes its own role unproven; a key-bound one needs a proof
-/// made for that very role, so another agent's signature, a signature for the
-/// other role and a replayed counter are all refused.
+/// No agent makes itself a Leader, keyless or not. A Leader keeps or gives up
+/// its own role: a keyless name unproven, a key-bound one with a proof made
+/// for that very role, so another agent's signature, a signature for the
+/// other role and a replayed counter are all refused. Once it has stepped
+/// down it cannot take the role back.
 #[tokio::test]
 async fn test_an_agent_changes_its_own_role_and_nobody_else_can() {
     let (_d, bus) = common::fresh_bus("self");
     bus.register(&name("Free")).await.unwrap();
-    let out = bus
+    let err = bus
         .set_role(&name("Free"), AgentRole::Lead, None)
         .await
+        .unwrap_err();
+    assert_eq!(err.code(), "chief_required");
+    bus.operator_set_role(&name("Free"), AgentRole::Lead)
+        .await
         .unwrap();
-    assert_eq!(out.role, Some(AgentRole::Lead));
+    let out = bus
+        .set_role(&name("Free"), AgentRole::Member, None)
+        .await
+        .unwrap();
+    assert_eq!(out.role, None, "a keyless Leader steps down unproven");
 
     bus.register(&name("Vega")).await.unwrap();
     bus.register(&name("Orion")).await.unwrap();
     let vega = bind_key(&bus, "Vega", 1).await;
+    let early = role_proof(&vega, "Vega", 8, "lead");
+    let err = bus
+        .set_role(&name("Vega"), AgentRole::Lead, Some(early))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "chief_required", "a valid proof is not a grant");
+    bus.operator_set_role(&name("Vega"), AgentRole::Lead)
+        .await
+        .unwrap();
     let orion = bind_key(&bus, "Orion", 2).await;
     let err = bus
         .set_role(&name("Vega"), AgentRole::Lead, None)
@@ -172,6 +225,16 @@ async fn test_an_agent_changes_its_own_role_and_nobody_else_can() {
             .role,
         None
     );
+    let back = role_proof(&vega, "Vega", 11, "lead");
+    let err = bus
+        .set_role(&name("Vega"), AgentRole::Lead, Some(back))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        "chief_required",
+        "a demoted agent stays demoted"
+    );
     let err = bus
         .set_role(&name("Nobody"), AgentRole::Lead, None)
         .await
@@ -188,7 +251,10 @@ async fn test_the_role_survives_a_restart() {
     let db = data.join("mentischat.db");
     {
         let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
-        bus.register_with(&name("Vega"), lead()).await.unwrap();
+        bus.register(&name("Vega")).await.unwrap();
+        bus.operator_set_role(&name("Vega"), AgentRole::Lead)
+            .await
+            .unwrap();
         bus.register(&name("Rigel")).await.unwrap();
         bus.operator_set_role(&name("Rigel"), AgentRole::Lead)
             .await
@@ -333,6 +399,16 @@ async fn test_put_role_route_takes_a_signed_request() {
     );
     let signature = keys.sign(&set_role_payload("Vega", 4, "lead")).to_hex();
     let (status, body) = put(json!({ "role": "lead", "counter": 4, "signature": signature })).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("chief_required")),
+        "{body}"
+    );
+    bus.operator_set_role(&name("Vega"), AgentRole::Lead)
+        .await
+        .unwrap();
+    let signature = keys.sign(&set_role_payload("Vega", 5, "lead")).to_hex();
+    let (status, body) = put(json!({ "role": "lead", "counter": 5, "signature": signature })).await;
     assert_eq!((status, &body["role"]), (200, &json!("lead")), "{body}");
     let (status, body) = put(json!({ "role": "x", "counter": 5, "signature": signature })).await;
     assert_eq!(
@@ -460,7 +536,7 @@ async fn role_save_warnings() {
     let (status, demoted) = post_role(&app, Some(&cookie), "Orion", json!({"role":"member"})).await;
     assert_eq!(status, 200);
     assert_eq!(bus.whois(&name("Orion")).await.unwrap().role, None);
-    let own = mentischat::tools::set_role(&bus, &json!({"agent":"Rigel","role":"lead"}))
+    let own = mentischat::tools::set_role(&bus, &json!({"agent":"Rigel","role":"member"}))
         .await
         .unwrap();
     let payload = set_target_role_payload_for(Binding::V1, "Vega", 3, "member", "Rigel");
@@ -473,8 +549,12 @@ async fn role_save_warnings() {
     )
     .await
     .unwrap();
+    let member = Registration {
+        role: Some(AgentRole::Member),
+        ..Registration::default()
+    };
     let registered =
-        serde_json::to_value(bus.register_with(&name("Deneb"), lead()).await.unwrap()).unwrap();
+        serde_json::to_value(bus.register_with(&name("Deneb"), member).await.unwrap()).unwrap();
     let reclaimed = serde_json::to_value(
         bus.register_with(
             &name("Vega"),

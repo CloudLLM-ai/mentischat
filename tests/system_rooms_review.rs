@@ -48,11 +48,18 @@ struct Actor {
 
 impl Actor {
     async fn enroll(bus: &Bus, name_: &str, seed: u8, role: Option<AgentRole>) -> Self {
+        // Only the operator or a Chief of Staff makes a Leader, so a Leader
+        // registers plain and the operator promotes it.
         let opts = Registration {
-            role,
+            role: role.filter(|r| *r != AgentRole::Lead),
             ..Registration::default()
         };
         bus.register_with(&name(name_), opts).await.unwrap();
+        if role == Some(AgentRole::Lead) {
+            bus.operator_set_role(&name(name_), AgentRole::Lead)
+                .await
+                .unwrap();
+        }
         let keys = bind_key(bus, name_, seed).await;
         Self {
             name: name_.to_string(),
@@ -911,7 +918,9 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
         .expect("old promotion reached publication gap");
 
     // Deregister keeping the key hold (so old Ada's seat stays in `leaders-league`
-    // while `Ada1.rooms` was still empty), then reclaim with the SAME key as Lead.
+    // while `Ada1.rooms` was still empty), then reclaim with the SAME key. A
+    // reclaim cannot ask for the Leader role (only the operator or a Chief of
+    // Staff makes one), so the operator promotes the new registration below.
     bus.operator_deregister(&name("Ada"), false).await.unwrap();
     let reclaim_counter = old_ada.next();
     let reclaim_proof = KeyProof {
@@ -921,7 +930,6 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
     bus.register_with(
         &name("Ada"),
         Registration {
-            role: Some(AgentRole::Lead),
             reclaim: true,
             proof: Some(reclaim_proof),
             ..Registration::default()
@@ -937,6 +945,10 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
         .expect("old promotion spun after same-key reclaim");
     promote_thread.join().unwrap();
     assert!(result.is_ok());
+    Bus::set_system_seat_publish_hook(None);
+    bus.operator_set_role(&name("Ada"), AgentRole::Lead)
+        .await
+        .unwrap();
 
     // The reclaimed registration must have its own Member signal and room link.
     op.act(
@@ -1039,11 +1051,10 @@ async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
         let label = label_of(i);
         let mut seed = [0u8; 32];
         seed[..4].copy_from_slice(&(i as u32 + 100).to_le_bytes());
-        let opts = Registration {
-            role: Some(AgentRole::Lead),
-            ..Registration::default()
-        };
-        bus.register_with(&name(&label), opts).await.unwrap();
+        bus.register(&name(&label)).await.unwrap();
+        bus.operator_set_role(&name(&label), AgentRole::Lead)
+            .await
+            .unwrap();
         let keys = Keypair::from_seed(seed);
         let pub_key = keys.public();
         let sig = keys.sign(&mentischat::signed::register_key_payload(&label, &pub_key));

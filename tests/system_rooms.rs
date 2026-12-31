@@ -49,11 +49,18 @@ struct Actor {
 impl Actor {
     /// Register `name` (with `role` if given), then bind its key.
     async fn enroll(bus: &Bus, name_: &'static str, seed: u8, role: Option<AgentRole>) -> Self {
+        // Only the operator or a Chief of Staff makes a Leader, so a Leader
+        // registers plain and the operator promotes it.
         let opts = Registration {
-            role,
+            role: role.filter(|r| *r != AgentRole::Lead),
             ..Registration::default()
         };
         bus.register_with(&name(name_), opts).await.unwrap();
+        if role == Some(AgentRole::Lead) {
+            bus.operator_set_role(&name(name_), AgentRole::Lead)
+                .await
+                .unwrap();
+        }
         let keys = bind_key(bus, name_, seed).await;
         Self {
             name: name_,
@@ -252,20 +259,27 @@ async fn test_a_fresh_data_folder_founds_the_league() {
 }
 
 /// Every path that makes an agent a Leader seats it at once, and every path
-/// that makes it a plain member unseats it: register with a role (the key is
-/// bound after), a signed self role change, a Chief's signed assignment, the
-/// operator's change from the dashboard, and a Chief's appointment.
+/// that makes it a plain member unseats it: the operator's promotion before
+/// the key is bound, a Chief's signed assignment, the operator's change from
+/// the dashboard, a Chief's appointment, and a Leader stepping down by its own
+/// signed role change. An agent cannot make itself a Leader.
 #[tokio::test]
 async fn test_promotion_seats_and_demotion_unseats_on_every_path() {
     let (_d, bus, _kd, _op) = bus_with_league().await;
-    // Registered as a lead (key bound afterwards).
+    // Promoted by the operator, key bound afterwards.
     let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
     assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
-    // Self role change, signed.
+    // A signed self role change cannot make a Leader; the operator can.
     let bea = Actor::enroll(&bus, "Bea", 2, None).await;
     assert_eq!(members_seen_by(&bus, "Bea").await, None, "not a Leader yet");
     let proof = bea.role_proof(AgentRole::Lead);
-    bus.set_role(&name("Bea"), AgentRole::Lead, Some(proof))
+    let err = bus
+        .set_role(&name("Bea"), AgentRole::Lead, Some(proof))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "chief_required");
+    assert_eq!(members_seen_by(&bus, "Bea").await, None, "still not seated");
+    bus.operator_set_role(&name("Bea"), AgentRole::Lead)
         .await
         .unwrap();
     assert_eq!(league_members(&bus).await, vec!["Ada", "Bea", "Boss"]);
@@ -312,11 +326,10 @@ async fn test_promotion_seats_and_demotion_unseats_on_every_path() {
 #[tokio::test]
 async fn test_a_leader_is_seated_once_its_key_is_bound() {
     let (_d, bus, _kd, _op) = bus_with_league().await;
-    let opts = Registration {
-        role: Some(AgentRole::Lead),
-        ..Registration::default()
-    };
-    bus.register_with(&name("Fay"), opts).await.unwrap();
+    bus.register(&name("Fay")).await.unwrap();
+    bus.operator_set_role(&name("Fay"), AgentRole::Lead)
+        .await
+        .unwrap();
     assert_eq!(league_members(&bus).await, vec!["Boss"]);
     let _keys = bind_key(&bus, "Fay", 6).await;
     assert_eq!(league_members(&bus).await, vec!["Boss", "Fay"]);

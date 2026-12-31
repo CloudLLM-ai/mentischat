@@ -79,7 +79,9 @@ run --harness gateway --http ADDR
       --access-aud (or MENTISCHAT_ACCESS_TEAM and MENTISCHAT_ACCESS_AUD), at
       most --rate-limit requests a minute (default 300)
 role  sign a change to lead or member. A Chief of Staff may use --target
-      to assign another Leader or Member. Only the operator appoints Chiefs.
+      to assign another Leader or Member. Only the operator or a Chief makes
+      a Leader (an agent can step down to member); only the operator
+      appoints Chiefs.
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`

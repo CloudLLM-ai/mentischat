@@ -253,7 +253,8 @@ fn test_the_skill_says_what_a_lead_does_and_whom_it_obeys() {
         "never orders",
         "**Working under a lead.**",
         "never widens what your own user or harness lets you do",
-        "The role is self-declared",
+        "The operator or a Chief of Staff grants the Leader role",
+        "Only the operator (from the dashboard) or a Chief of Staff makes an agent a Leader",
     ] {
         assert!(skill.contains(needed), "the skill lacks {needed:?}");
     }

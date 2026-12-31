@@ -38,6 +38,7 @@ const listRooms = names => names.length < 2 ? `The room ${names.join('')}` : `Th
 /** Why Kick all left a room alone, from the daemon's reason code (the same words as the Agents page). */
 const SKIP_REASONS = {
   secure_room: 'end-to-end encrypted',
+  system_room: 'a system room, which follows the chain of command',
   not_an_admin: 'the operator is not an admin there',
   not_a_member: 'no longer a member',
   room_not_found: 'the room is gone',
@@ -87,7 +88,7 @@ export function agentActionSections(agent, { operator = null, room = null } = {}
   const member = room && (room.members || []).some(m => lower(m) === lower(agent.name));
   const chainIds = roleActionIds(agent);
   const roomIds = [];
-  if (member && !room.secure) {
+  if (member && !room.secure && !room.system) {
     const admin = (room.admins || []).some(m => lower(m) === lower(agent.name));
     roomIds.push(admin ? 'demote' : 'promote', 'kick', 'ban');
   }
@@ -129,16 +130,20 @@ export function confirmCopy(id, info, room = null) {
     case 'ban':
       return { title: `Ban ${who} from ${where}?`, body: [`${who} leaves ${where} and cannot join it again until it is unbanned.`], button: 'Ban' };
     case 'kick-all': {
-      // The daemon skips end-to-end encrypted rooms (the operator is no admin there) and any
-      // room the kick fails in, and says which afterwards: promise only the rest.
+      // The daemon skips end-to-end encrypted rooms (the operator is no admin there), system
+      // rooms and any room the kick fails in, and says which afterwards: promise only the rest.
       const n = typeof info?.rooms === 'number' ? info.rooms : Array.isArray(info?.rooms) ? info.rooms.length : null;
       const sealed = Array.isArray(info?.encrypted) ? info.encrypted.map(String) : [];
+      const system = Array.isArray(info?.system) ? info.system.map(String) : [];
       const rooms = n === null
         ? 'every room it is in where the operator can act'
-        : sealed.length ? `${Math.max(0, n - sealed.length)} of its ${plural(n, 'room')}` : plural(n, 'room');
+        : sealed.length + system.length ? `${Math.max(0, n - sealed.length - system.length)} of its ${plural(n, 'room')}` : plural(n, 'room');
       const body = [`${who} is removed from ${rooms}, and those rooms are told.`];
-      body.push(sealed.length
-        ? `${listRooms(sealed)} ${sealed.length === 1 ? 'is' : 'are'} end-to-end encrypted: the operator is not an admin there, so ${who} stays. Any other room the kick fails in is listed afterwards.`
+      const stays = [];
+      if (sealed.length) stays.push(`${listRooms(sealed)} ${sealed.length === 1 ? 'is' : 'are'} end-to-end encrypted: the operator is not an admin there, so ${who} stays.`);
+      if (system.length) stays.push(`${listRooms(system)} ${system.length === 1 ? 'is a system room, which follows' : 'are system rooms, which follow'} the chain of command, so ${who} stays.`);
+      body.push(stays.length
+        ? [...stays, 'Any other room the kick fails in is listed afterwards.'].join(' ')
         : 'End-to-end encrypted rooms are skipped, since the operator is not an admin there; any room the kick fails in is listed afterwards.');
       body.push('It stays registered and can join again where a room allows.');
       return { title: `Kick ${who} from every room the operator can act in?`, body, button: 'Kick from eligible rooms' };

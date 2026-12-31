@@ -30,7 +30,7 @@ const View = new Function('el', 'parseInput', 'requestFor', 'HELP', 'confirmCopy
   `return class { ${['send', 'perform', 'command', 'whisper', 'askFirst', 'dropAsk', 'closeSay'].map(method).join('')} };`,
 )(el, parseInput, requestFor, HELP, confirmCopy, roleResultText, s => String(s ?? '').toLowerCase());
 
-const lobby = { key: 'lobby', name: 'lobby', members: ['Operator', 'Vega'], admins: ['Operator'], secure: false };
+const lobby = { key: 'lobby', name: 'lobby', title: 'lobby', members: ['Operator', 'Vega'], admins: ['Operator'], secure: false };
 
 // A view in `lobby` (or on the island) with a card open on Vega; `fail` makes the daemon refuse.
 function view({ hall = 'lobby', fail = false } = {}) {

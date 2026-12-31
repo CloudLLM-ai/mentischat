@@ -206,9 +206,8 @@ test('robots.js typing poses keep the avatar face, no legs, no ground shadow, an
 });
 
 test('halls.js draws a distinct keyboard with bright keycaps in front of every seat', () => {
-  const MARK = { runs: [[0, 0, 4]], width: 56, height: 36 };
   const seats = 6;
-  const { fixed } = hallFor('tower', Array.from({ length: seats }, (_, i) => 0x204060 + i), {}, MARK);
+  const { fixed } = hallFor('tower', Array.from({ length: seats }, (_, i) => 0x204060 + i), {});
   const table = hallSize(seats).table * TILE;
   const keyRgb = [(WHITE >> 16) / 255, ((WHITE >> 8) & 255) / 255, (WHITE & 255) / 255];
   for (let i = 0; i < seats; i++) {

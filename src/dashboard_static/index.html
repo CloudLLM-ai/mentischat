@@ -136,7 +136,7 @@ function paletteContext(id) {
   const everywhere = { inRoom: false, operator: me(), agents: agents.map(a => a.name), chiefs: named('chief_of_staff'), leads: named('lead') };
   const r = id === 'chat' && state.overview.rooms.find(x => lower(x.room) === lower(state.room));
   if (!r) return everywhere;
-  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted,
+  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted, system: !!r.system,
     members: r.members.map(m => m.agent), invited: r.invited, banned: r.banned.map(b => b.agent) };
 }
 // What a line typed in a box in `room` (null for none) is; `to` is who a direct message box
@@ -165,6 +165,7 @@ async function runCommand(cmd, room) {
       return roomOp('send', null, { text: `/broadcast ${cmd.text}` }, via);
     }
     case 'op':
+      if (state.overview.rooms.find(r => lower(r.room) === lower(room))?.system) { toast(CMD.SYSTEM_ROOM_REFUSAL, false); return false; }
       if ((cmd.op === 'kick' || cmd.op === 'ban') && !window.confirm(removalQuestion(cmd.op, cmd.agent, room))) return false;
       return roomOp(cmd.op, cmd.agent, cmd.reason ? { reason: cmd.reason } : undefined, room);
     default: return false;
@@ -207,7 +208,8 @@ async function api(path, opts = {}) {
     throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {
-    const err = new Error((body && (body.message || body.error)) || text || r.statusText);
+    const said = body?.error === 'system_room' && CMD ? CMD.SYSTEM_ROOM_REFUSAL : body && (body.message || body.error);
+    const err = new Error(said || text || r.statusText);
     err.code = body && body.error;
     throw err;
   }
@@ -334,10 +336,8 @@ function role(r) {
 // System rooms are the daemon's own (the room's `system` field): its members follow the chain of
 // command and nobody joins, leaves, invites, kicks, bans or deletes by hand, so no management
 // controls are offered for them. The operator posts there as the Conductor.
-const SYSTEM_ROOMS = {
-  'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
-};
-const systemOf = r => SYSTEM_ROOMS[r.system] || null;
+// Their titles and notes are MentisAgents.SYSTEM_ROOMS (ui/agents.js), which the World reads too.
+const systemOf = r => (r.system && MentisAgents.SYSTEM_ROOMS[r.system]) || null;
 // A room's name as people read it: a system room has its own title.
 const roomLabel = r => systemOf(r)?.title || r.room;
 function roomBadges(r) {
@@ -645,7 +645,7 @@ function agentButtons(a) {
   const n = esc(a.name);
   const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
   const chain = menuSection(chainTitle(), roleItems(a));
-  const room = menuSection(roomTitle(), act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true));
+  const room = menuSection(roomTitle(), act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted and system rooms are skipped', true));
   const other = menuPlain([
     act('watch', 'Traffic', 'Follow its messages in Activity'),
     act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),
@@ -1812,9 +1812,10 @@ function roomChanges(r) {
   return parts.length ? `<br><small class="muted">${parts.join(', ')}</small>` : '';
 }
 
-// The description stays in plain text, including room and agent names.
-function statsMark(text) {
-  return `tabindex="0" aria-describedby="stats-tip" data-stats-tip="${esc(text)}"`;
+// The description stays in plain text, including room and agent names. `key` names a bar or row that
+// can move between draws, so that the focus follows it.
+function statsMark(text, key) {
+  return `tabindex="0" aria-describedby="stats-tip" data-stats-tip="${esc(text)}"${key ? ` data-key="${esc(key)}"` : ''}`;
 }
 
 function statsKey(kind, label, description) {
@@ -1899,7 +1900,7 @@ function renderTimelineSvg(points) {
       const bh = Math.max(1, Math.round((n / maxY) * (h - pad * 2)));
       return `<rect${kind && ` class="${kind}"`} x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}"></rect>`;
     }).join('');
-    return `<g ${statsMark(tip)}><path fill="transparent" d="M${x} 0h${bw+1}v${h}H${x}Z"/><g>${drawn}</g></g>`;
+    return `<g ${statsMark(tip, 'minute:' + p.bucketMs)}><path fill="transparent" d="M${x} 0h${bw+1}v${h}H${x}Z"/><g>${drawn}</g></g>`;
   }).join('');
   // The ends of the scale name their day when they are not on the same one.
   const [first, last] = [points[0], points[points.length - 1]].map(p => new Date(p.bucketMs));
@@ -2012,7 +2013,7 @@ function renderHistory(s) {
     const tip = sentTip(label(p), p.sent, p.direct, p.room, p.partial);
     const x = i * 100 + 16;
     const height = n => 100 * n / peak;
-    return `<g ${statsMark(tip)}>
+    return `<g ${statsMark(tip, `${scale}:${+p.start}`)}>
       <path fill="transparent" d="M${i*100} 0h100v100h-100Z"/>
       <rect x="${x}" y="${100-height(p.direct)}" width="68" height="${height(p.direct)}"/>
       <rect class="got" x="${x}" y="${100-height(p.sent)}" width="68" height="${height(p.room)}"/>
@@ -2028,10 +2029,14 @@ function renderHistory(s) {
       <span class="x"><b>${esc(label(shown[0]))}</b><b>${shown.length > 1 ? esc(label(shown.at(-1))) : ''}</b></span>
     </div>
     <div class="history-head"><p class="key">${statsKey('sent', 'Direct', 'Direct messages sent to one agent.')} ${statsKey('got', 'Room', 'Messages posted in rooms, counted once per post.')} ${statsKey('partial', 'In progress', 'This period is still counting.')}</p>
-    ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" ${end <= pageSize ? 'disabled' : ''}>Older</button> <button class="btn" data-act="statsnewer" ${end === periods.length ? 'disabled' : ''}>Newer</button></span>` : ''}</div>`;
+    ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" aria-disabled="${end <= pageSize}">Older</button> <button class="btn" data-act="statsnewer" aria-disabled="${end === periods.length}">Newer</button></span>` : ''}</div>`;
 }
 
 function renderStats() {
+  keepingFocus(drawStats);
+}
+
+function drawStats() {
   const s = state.stats;
   const wins = ['1h', '24h', '7d', 'all'].map(w =>
     `<button type="button" data-act="statswin" data-win="${w}" aria-pressed="${s.window === w}">${{ '1h': '1 hour', '24h': '24 hours', '7d': '7 days', all: 'All' }[w]}</button>`
@@ -2053,10 +2058,10 @@ function renderStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr ${statsMark(`Delivery time ${lbl} · ${statsNumber(c)} of ${statsNumber(lat.samples)} deliveries`)}><td class="n mono">${esc(lbl)}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
+    return `<tr ${statsMark(`Delivery time ${lbl} · ${statsNumber(c)} of ${statsNumber(lat.samples)} deliveries`, 'delay:' + lbl)}><td class="n mono">${esc(lbl)}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
-    <tr ${statsMark(`Room ${r.room} · ${statsNumber(r.msgsSent)} sent · ${statsNumber(r.msgsDelivered)} delivered · ${statsNumber(r.bytesSent)} bytes · ${statsNumber(r.joins)} joins · ${statsNumber(r.invites)} invites · ${statsNumber(r.kicks)} kicks · ${statsNumber(r.bans)} bans`)}>
+    <tr ${statsMark(`Room ${r.room} · ${statsNumber(r.msgsSent)} sent · ${statsNumber(r.msgsDelivered)} delivered · ${statsNumber(r.bytesSent)} bytes · ${statsNumber(r.joins)} joins · ${statsNumber(r.invites)} invites · ${statsNumber(r.kicks)} kicks · ${statsNumber(r.bans)} bans`, 'room:' + r.room)}>
       <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
       <td class="n mono" data-label="Sent">${r.msgsSent}</td>
       <td class="n mono" data-label="Delivered">${r.msgsDelivered}</td>
@@ -2064,7 +2069,7 @@ function renderStats() {
       <td class="n mono" data-label="Joins">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
-    <tr ${statsMark(`Agent ${a.agent} · ${statsNumber(a.msgsSent)} sent · ${statsNumber(a.msgsReceived)} received · ${statsNumber(a.wsConnects)} live connections · ${statsNumber(a.bytesSent)} bytes`)}>
+    <tr ${statsMark(`Agent ${a.agent} · ${statsNumber(a.msgsSent)} sent · ${statsNumber(a.msgsReceived)} received · ${statsNumber(a.wsConnects)} live connections · ${statsNumber(a.bytesSent)} bytes`, 'agent:' + a.agent)}>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
       <td class="n mono" data-label="Sent">${a.msgsSent}</td>
       <td class="n mono" data-label="Received">${a.msgsReceived}</td>
@@ -2445,8 +2450,16 @@ const ACTIONS = {
     loadStats();
   },
   statsscale(el) { state.stats.scale = el.dataset.scale; state.stats.page = 0; renderStats(); },
-  statsolder() { state.stats.page = (state.stats.page || 0) + 1; renderStats(); },
-  statsnewer() { state.stats.page = Math.max(0, state.stats.page - 1); renderStats(); },
+  statsolder(el) {
+    if (el?.getAttribute('aria-disabled') === 'true') return;
+    state.stats.page = (state.stats.page || 0) + 1;
+    renderStats();
+  },
+  statsnewer(el) {
+    if (el?.getAttribute('aria-disabled') === 'true') return;
+    state.stats.page = Math.max(0, state.stats.page - 1);
+    renderStats();
+  },
   statsrefresh() { loadStats(true); },
   dismissalert() { $('alerts').hidden = true; },
   layout(el) { setPartyLayout(el.dataset.layout); if (state.view === 'overview') renderOverview(); },
@@ -2528,23 +2541,28 @@ function unsentFields() {
     .filter(f => f.tagName === 'SELECT' ? f.selectedIndex > 0 && !f.options[f.selectedIndex].defaultSelected : f.value !== f.defaultValue)
     .map(f => [f.form.id, f.name, f.value]);
 }
-// Draws the page again, keeping what was typed and not sent, and giving the
-// focus back to the control that had it.
-function redraw() {
-  const unsent = unsentFields();
+// Draws the page with `draw`, and gives the focus back to the control that had it.
+function keepingFocus(draw) {
   const active = document.activeElement;
   const held = active && active !== app && app.contains?.(active);
   const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, textarea, [tabindex]')];
   const key = held && focusKey(active), nth = held ? all().filter(el => focusKey(el) === key).indexOf(active) : 0;
   const caret = held && active.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null;
-  render();
-  for (const [form, name, value] of unsent) {
-    const field = $(form)?.elements[name];
-    if (field) field.value = value;
-  }
+  draw();
   const again = held ? all().filter(el => focusKey(el) === key)[nth] : null;
   again?.focus({ preventScroll: true });
   if (caret) again?.setSelectionRange(...caret);
+}
+// Draws the page again, keeping what was typed and not sent, and the focus.
+function redraw() {
+  const unsent = unsentFields();
+  keepingFocus(() => {
+    render();
+    for (const [form, name, value] of unsent) {
+      const field = $(form)?.elements[name];
+      if (field) field.value = value;
+    }
+  });
 }
 
 // Say that the overview could not be refreshed (`message`), or nothing more

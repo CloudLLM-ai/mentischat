@@ -13,6 +13,14 @@
   const text = v => String(v == null ? '' : v).toLowerCase();
   const display = a => (a.directory && a.directory.display) || a.name;
 
+  // What the dashboard says of each system room (the overview's `system` field): the title people
+  // read in place of its name, and why it has no management controls. The World reads it too.
+  const SYSTEM_ROOMS = {
+    'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
+  };
+  // A room's name as people read it, for a system room's `system` field or its name.
+  const titleOf = (system, room) => (SYSTEM_ROOMS[system] && SYSTEM_ROOMS[system].title) || room;
+
   const ROLE_ORDER = { chief_of_staff: 0, lead: 1, member: 2 };
   const ROLE_SEARCH = { chief_of_staff: 'chief_of_staff chief of staff', lead: 'lead leader', member: 'member' };
   // The agent's chain-of-command role: `chief_of_staff`, `lead`, or `member` for every other
@@ -103,6 +111,7 @@
   // Why Kick all left a room alone, from the daemon's reason code.
   const SKIP_REASONS = {
     secure_room: 'end-to-end encrypted',
+    system_room: 'a system room, which follows the chain of command',
     not_an_admin: 'the operator is not an admin there',
     not_a_member: 'no longer a member',
     room_not_found: 'the room is gone',
@@ -116,24 +125,29 @@
   // What a destructive action says before it is confirmed: a title, the
   // paragraphs and the button's label. Names the agent and what cannot be undone.
   // `rooms` is the overview's room list, when known: Kick all names the
-  // end-to-end encrypted rooms it will leave alone.
+  // end-to-end encrypted and system rooms it will leave alone.
   function confirmCopy(action, a, rooms) {
     const who = a.name;
     const mail = n => `${n} waiting message${n === 1 ? ' is' : 's are'}`;
     const queued = a.queued || 0;
     if (action === 'kick-all') {
       // The daemon skips end-to-end encrypted rooms (their members' clients run the group, the
-      // operator is no admin there) and any room the kick fails in, and says which afterwards.
-      const sealed = (Array.isArray(rooms) ? rooms : [])
-        .filter(r => r.encrypted && (r.members || []).some(m => lower(m.agent ?? m) === lower(who)))
-        .map(r => r.room);
+      // operator is no admin there), system rooms (nobody kicks there) and any room the kick
+      // fails in, and says which afterwards.
+      const its = (Array.isArray(rooms) ? rooms : [])
+        .filter(r => (r.members || []).some(m => lower(m.agent ?? m) === lower(who)));
+      const sealed = its.filter(r => r.encrypted).map(r => r.room);
+      const system = its.filter(r => r.system).map(r => titleOf(r.system, r.room));
       const n = typeof a.rooms === 'number' ? a.rooms : null;
       const where = n === null
         ? 'every room it is in where the operator can act'
-        : sealed.length ? `${Math.max(0, n - sealed.length)} of its ${plural(n, 'room')}` : plural(n, 'room');
+        : sealed.length + system.length ? `${Math.max(0, n - sealed.length - system.length)} of its ${plural(n, 'room')}` : plural(n, 'room');
       const paragraphs = [`${who} is removed from ${where}, and those rooms are told.`];
-      paragraphs.push(sealed.length
-        ? `${listRooms(sealed)} ${sealed.length === 1 ? 'is' : 'are'} end-to-end encrypted: the operator is not an admin there, so ${who} stays. Any other room the kick fails in is listed afterwards.`
+      const stays = [];
+      if (sealed.length) stays.push(`${listRooms(sealed)} ${sealed.length === 1 ? 'is' : 'are'} end-to-end encrypted: the operator is not an admin there, so ${who} stays.`);
+      if (system.length) stays.push(`${listRooms(system)} ${system.length === 1 ? 'is a system room, which follows' : 'are system rooms, which follow'} the chain of command, so ${who} stays.`);
+      paragraphs.push(stays.length
+        ? [...stays, 'Any other room the kick fails in is listed afterwards.'].join(' ')
         : 'End-to-end encrypted rooms are skipped, since the operator is not an admin there; any room the kick fails in is listed afterwards.');
       paragraphs.push('It stays registered and can join again where a room allows.');
       return { title: `Kick ${who} from every room the operator can act in?`, paragraphs, button: 'Kick from eligible rooms' };
@@ -169,7 +183,7 @@
     const skipped = Array.isArray(r.skipped) ? r.skipped : [];
     let text = `${r.agent} kicked from ${plural(kicked.length, 'room')}`;
     if (kicked.length) text += ': ' + kicked.join(', ');
-    if (skipped.length) text += '. Skipped ' + skipped.map(s => `${s.room} (${skipReason(s.reason)})`).join(', ');
+    if (skipped.length) text += '. Skipped ' + skipped.map(s => `${s.reason === 'system_room' ? titleOf(s.room, s.room) : s.room} (${skipReason(s.reason)})`).join(', ');
     return text;
   }
 
@@ -207,5 +221,5 @@
     return `The daemon did not answer. ${all ? 'Some agents' : 'The agent'} may have the message: check Mail before you send it again.`;
   }
 
-  return { COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, sendAllCopy, sendAllResult, sendFailure, noteTakeovers };
+  return { SYSTEM_ROOMS, COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, sendAllCopy, sendAllResult, sendFailure, noteTakeovers };
 });

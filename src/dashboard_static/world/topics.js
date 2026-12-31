@@ -24,18 +24,21 @@ export const MIN_READ_PX = 9;
  * title keeps the rest. */
 export const COMPACT_ROW_EM = 15;
 /** The panel's own width in CSS pixels before it is laid onto the screen; it is drawn at this size
- * and the screen's projection scales and slants it. */
-export const BOARD_PX = 360;
+ * and the screen's projection scales and slants it. About 4.9 for each art unit of TOPIC_AREA's
+ * width, which makes it 204 high. */
+export const BOARD_PX = 486;
+/** The rows a compact board always has room for, which bounds its text size. */
+export const COMPACT_ROWS = 4;
 /** A row's height, and the heading's with the panel's padding, in text sizes (world.css). */
 const ROW_EM = 1.5, HEAD_EM = 2.1;
 
 /** The topics area of the big screen, in art units: across the back wall's face from the middle
  * (`left`, `right`) and up from the floor (`bottom`, `top`); `face` is how far the screen's face
  * stands out from the wall's inner side. halls.js draws the screen round it. */
-export const TOPIC_AREA = { left: -24, right: 50, bottom: 17, top: 59, face: 2.6 };
+export const TOPIC_AREA = { left: -50, right: 50, bottom: 17, top: 59, face: 2.6 };
 
-/** The whole big screen, measured as `TOPIC_AREA`: the Mentis mark (and a members-only room's
- * padlock) fill its left part. A click anywhere on it opens the topics. */
+/** The whole big screen, measured as `TOPIC_AREA`, which fills it inside a frame. A click anywhere
+ * on it opens the topics. */
 export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
 
 /** `progress` as the daemon allows it: a whole percentage 0..100, or null for none. */
@@ -142,7 +145,7 @@ export function boardPlacement(corners, stage, rows) {
   // How many page pixels a panel pixel takes, from the screen's top and bottom edges.
   const scale = (Math.hypot(tr.x - tl.x, tr.y - tl.y) + Math.hypot(br.x - bl.x, br.y - bl.y)) / (2 * w);
   if (full * scale >= MIN_READ_PX) return { w, h, font: full, transform, compact: false, shown: rows, more: 0 };
-  const font = Math.min(w / COMPACT_ROW_EM, Math.max(full, MIN_READ_PX / scale));
+  const font = Math.min(w / COMPACT_ROW_EM, h / (HEAD_EM + COMPACT_ROWS * ROW_EM), Math.max(full, MIN_READ_PX / scale));
   const fit = Math.max(1, Math.floor((h / font - HEAD_EM) / ROW_EM + 1e-9));
   const shown = rows <= fit ? rows : Math.max(1, fit - 1);
   return { w, h, font, transform, compact: true, shown, more: rows - shown };

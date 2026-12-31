@@ -12,7 +12,7 @@ import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from '
 import { isStadium } from './layout.js';
 import { courts, stands } from './stadium.js';
 import { CLOCK_HEIGHT, CLOCK_WIDTH } from './clock.js';
-import { BIG_SCREEN, TOPIC_AREA } from './topics.js';
+import { BIG_SCREEN } from './topics.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
 const HALF = 104, WALL = 66;
@@ -109,7 +109,7 @@ const PIECES = {
   },
   kitchen(g, x) {
     g.box(x - 20, 0, 0, 40, 14, 14, 0xf0ead8).box(x - 20.5, 14, 0, 41, 2, 15, 0x8a5a34).box(x - 8, 3, 14, 13, 9, 0.7, INK)
-      .box(x + 9, 16, 4, 7, 8, 7, 0xc8443c).box(x - 16, 16, 5, 5, 4, 5, WHITE).box(x - 20, 36, 0, 40, 12, 8, 0xe0d6b8);
+      .box(x + 9, 16, 4, 7, 8, 7, 0xc8443c).box(x - 16, 16, 5, 5, 4, 5, WHITE);
   },
   flag(g, x) {
     g.box(x - 1, 0, 6, 2, 54, 2, GOLD).box(x + 1, 34, 6.5, 18, 18, 1, 0x22368f).box(x + 5, 40, 7.5, 10, 6, 0.5, TEAL, glow(0.4));
@@ -262,21 +262,20 @@ function furnishings(look, size, colors, seats) {
 
 export { BIG_SCREEN };
 
-/** The big screen: the Mentis mark on a dark screen, a padlock under it in a members-only room,
- * and the dark area the topics are laid over. `mark` is `{ runs, width, height }`, runs
- * `[x, y, length]` of lit cells. */
-function sign(g, mark, z, locked) {
+/** The big screen: a dark screen with the area the topics are laid over. */
+function sign(g, z) {
   const { left, right, bottom, top } = BIG_SCREEN;
   g.box(left, bottom, z + 5, right - left, top - bottom, 2, 0x101a50).box(left + 2, bottom + 2, z + 7, right - left - 4, top - bottom - 4, 0.6, 0x16246c, glow(0.12));
-  // The mark's panel, between the screen's left edge and the topics, and a rule beside it.
-  const from = left + 4, to = TOPIC_AREA.left - 3, mid = (from + to) / 2, cell = (to - from) / mark.width;
-  const base = locked ? 36 : 30;
-  for (const [x, y, n] of mark.runs) g.box(mid + (x - mark.width / 2) * cell, base + (mark.height - y) * cell * 0.77, z + 7.6, n * cell, cell * 0.77, 0.8, TEAL, glow(0.8));
-  g.box(TOPIC_AREA.left - 1.6, bottom + 4, z + 7.6, 0.6, top - bottom - 8, 0.4, TEAL, glow(0.3));
-  if (locked) padlock(g, mid, z);
-  // A narrow casing above the screen, also on the stadium's scoreboard.
+}
+
+/** Where the foot of the clock's casing is on a hall's left wall: its head is level with the
+ * windows' heads. The casing fits between the two windows nearest the middle. */
+const CLOCK_FOOT = 34;
+
+/** The clock's casing in the middle of the wall face at `z`, its foot at `foot`. */
+function casing(g, z, foot) {
   const edge = CLOCK_WIDTH / 2 + 1;
-  g.box(-edge, top, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
+  g.box(-edge, foot, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
 }
 
 function window_(g, x, z, paused) {
@@ -288,27 +287,26 @@ function window_(g, x, z, paused) {
   }
 }
 
-/** A members-only room shows a padlock on the screen, under the mark, at `x` across it. */
-function padlock(g, x, z) {
-  g.box(x - 5.5, 19, z + 7.6, 11, 9, 2.4, 0xffc83c, glow(0.45)).ring(x, 28, z + 8.8, 3.8, 2, SILVER, glow(0.12), 0, 9)
-    .box(x - 1, 21.5, z + 10, 2, 4, 0.6, 0x2a1a00);
-}
-
-/** What stands against a wall is drawn in front of it: move pieces to the wall's face. */
-function against(g, name, x, z) {
+/** What stands against a wall is drawn in front of it: move pieces to the wall's face. A piece
+ * that would reach the height `below` is left out. */
+function against(g, name, x, z, below = Infinity) {
   const piece = new Geo();
   PIECES[name](piece, x);
+  if (piece.position.some((v, i) => i % 3 === 1 && v >= below)) return;
   g.add(piece.place(0, 0, z + 5));
 }
 
 /** Wall `w` (0 the back, 1 the left, 2 the front with the door, 3 the right) with all on it,
  * drawn along x at the back and then turned to its side. */
-function wall(w, look, half, room, mark) {
+function wall(w, look, half, room) {
   const angle = (w * Math.PI) / 2;
   const face = geo => ({ geo: geo.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) });
   if (isStadium(room)) {
     const bank = stands(w, half);
-    if (w === 0) sign(bank, mark, -5, !!room.private);
+    if (w === 0) {
+      sign(bank, -5);
+      casing(bank, -5, BIG_SCREEN.top);
+    }
     return face(bank);
   }
   const g = new Geo(), z = -5, { paper, fit } = look, front = w === 2;
@@ -321,17 +319,19 @@ function wall(w, look, half, room, mark) {
   g.box(-half - 5, WALL, z - 1, half * 2 + 10, 3, 7, WHITE, EDGE);
   const far = half - HALF;
   if (w === 0) {
-    sign(g, mark, z, !!room.private);
+    sign(g, z);
     against(g, fit[0], -72 - far, z);
     against(g, fit[1], 72 + far, z);
   } else {
+    if (w === 1) casing(g, z, CLOCK_FOOT);
     for (const x of front ? [-60, 60] : [-44, 44]) window_(g, x, z, room.paused);
     if (front) {
       against(g, 'plant', -88 - far, z);
       against(g, 'plant', 88 + far, z);
     } else {
       against(g, fit[2], (w === 1 ? -80 : 80) + (w === 1 ? -far : far), z);
-      against(g, fit[w === 1 ? 0 : 1], 0, z);
+      // The middle of the left wall is the clock's: a piece as tall as that gives way to it.
+      against(g, fit[w === 1 ? 0 : 1], 0, z, w === 1 ? CLOCK_FOOT : Infinity);
       against(g, fit[3], (w === 1 ? 82 : -82) + (w === 1 ? far : -far), z);
     }
   }
@@ -344,15 +344,20 @@ function wall(w, look, half, room, mark) {
 
 /**
  * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, sitting in
- * seat `seats[i]` (as `seatHall` gives them; by default in turn), `room` is `{ private, paused }`.
- * Returns `{ fixed, clock, walls }`, with the clock centre in art units.
+ * seat `seats[i]` (as `seatHall` gives them; by default in turn), `room` is `{ paused, system }`.
+ * Returns `{ fixed, clock, walls }`; `clock` is `{ wall, at, turn }`: the wall it hangs on, its centre in art
+ * units and its turn round the up axis.
  * `walls` lists `{ geo, x, z }` with the way each wall faces from the middle of the room.
  */
-export function hallFor(type, colors, room, mark, seats = null) {
+export function hallFor(type, colors, room, seats = null) {
   const look = INTERIORS[type], size = hallSize(colors.length, room), half = size.half * TILE;
   const fixed = isStadium(room)
     ? courts(size, colors.map((color, i) => ({ ...seatAt(size, seats ? seats[i] : i), color })))
     : furnishings(look, size, colors, seats);
-  const clock = [0, BIG_SCREEN.top + 1 + CLOCK_HEIGHT / 2, -half + 3.1];
-  return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
+  // The clock hangs on the left wall, seen beside the screen as a hall opens. The stadium's side
+  // walls are stands, so its clock is on the scoreboard.
+  const on = isStadium(room) ? 0 : 1, turn = (on * Math.PI) / 2, out = 3.1 - half;
+  const y = (on ? CLOCK_FOOT : BIG_SCREEN.top) + 1 + CLOCK_HEIGHT / 2;
+  const clock = { wall: on, turn, at: [Math.sin(turn) * out, y, Math.cos(turn) * out] };
+  return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room)) };
 }

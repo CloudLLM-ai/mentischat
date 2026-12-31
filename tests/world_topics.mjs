@@ -59,7 +59,7 @@ test('the topics area lies on the face of the back wall, inside the big screen, 
     }
   }
   // The back wall's screen face is drawn where the area says: nothing of the wall stands in front.
-  const back = hallFor('library', [1, 2], {}, { runs: [[0, 0, 2]], width: 56, height: 36 }).walls[0].geo;
+  const back = hallFor('library', [1, 2], {}).walls[0].geo;
   let nearest = -Infinity;
   for (let i = 0; i < back.position.length; i += 3) {
     const [x, y, z] = back.position.slice(i, i + 3);
@@ -214,10 +214,10 @@ test('the board hides when the screen is behind the camera, seen from behind, or
 });
 
 test('far away, the board turns compact: no owner column, larger text, and as many topics as fit', () => {
-  // The hall's usual zoom: the screen is about 150 px wide on the page.
-  const small = boardPlacement(box(700, 220, 150, 85), stage, 8);
+  // The hall's usual zoom: the topics area is about 200 px wide on the page.
+  const small = boardPlacement(box(700, 220, 203, 85), stage, 8);
   assert.equal(small.compact, true);
-  const scale = 150 / small.w;
+  const scale = 203 / small.w;
   assert.ok(small.font * scale >= MIN_READ_PX - 0.01, `text is ${small.font * scale}px on the page`);
   assert.ok(small.w / small.font >= COMPACT_ROW_EM - 0.01, 'a compact row keeps room for its title');
   assert.ok(small.shown >= 1 && small.shown < 8);
@@ -228,6 +228,17 @@ test('far away, the board turns compact: no owner column, larger text, and as ma
   assert.equal(near.compact, false);
   assert.equal(near.shown, 8);
   assert.equal(near.more, 0);
+});
+
+test('the topics have the whole screen, and even a far board keeps room for three of them', () => {
+  assert.equal(TOPIC_AREA.left - BIG_SCREEN.left, BIG_SCREEN.right - TOPIC_AREA.right);
+  for (let width = MIN_SCREEN_PX; width <= 900; width += 3) {
+    for (let rows = 1; rows <= 8; rows++) {
+      const at = boardPlacement(box(100, 100, width, width * 0.42), stage, rows);
+      assert.equal(at.h, 204, 'as high as it has always been, so the text is as large');
+      assert.ok(at.shown >= Math.min(rows, 3), `${width}px, ${rows} topics: ${at.shown} shown`);
+    }
+  }
 });
 
 test('a compact board hides the owners and the topics past what fits, and says how many more', () => {

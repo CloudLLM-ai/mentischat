@@ -20,7 +20,7 @@ import { hallFor, hallSize, seatAt, seatHall, tableAway } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
-import { parseInput, requestFor, HELP } from './commands.js';
+import { parseInput, requestFor, HELP, SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { attachPalette } from './palette.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -101,8 +101,9 @@ function freeSpot(placed, x, w, h, want, top, bottom) {
   return spots[0] ?? start;
 }
 
-export function mount(root, { api, room = null }) {
-  const view = new WorldView(root, api);
+/** `systemRooms` is the dashboard's table of the daemon's own rooms (ui/agents.js). */
+export function mount(root, { api, room = null, systemRooms = {} }) {
+  const view = new WorldView(root, api, systemRooms);
   view.start(room);
   return view;
 }
@@ -117,15 +118,18 @@ function clock(ts) {
 const logState = log => log.map(m => `${m.id}:${m.body?.length ?? -1}:${+m.verified}`).join();
 
 class WorldView {
-  constructor(root, api) {
+  constructor(root, api, systemRooms = {}) {
     this.root = root;
     this.api = api;
+    this.systemRooms = systemRooms;
     this.stop = new AbortController();
-    this.world = createWorld();
+    this.world = createWorld(systemRooms);
     this.orbit = new OrbitCamera();
     this.mode = 'island';
     this.tips = [];
     this.hall = null;
+    // The island's view to come back to from a hall; null when the island has not been shown.
+    this.islandView = null;
     this.layoutKey = null;
     // When each building began to rise; rooms already there at the first build do not.
     this.made = null;
@@ -195,7 +199,7 @@ class WorldView {
     const d = this.dom = buildHud(this.root, {
       goTo: key => this.enterRoom(key),
       follow: key => this.setFollow(key),
-      controls: () => { this.held.clear(); this.roomPanel.open(this.hall); },
+      controls: () => { this.held.clear(); this.roomPanel.open(this.hall, this.world.rooms.get(this.hall)?.title); },
       back: () => this.leaveRoom(),
       topics: () => this.toggleTopics(),
       speak: () => this.openSay(),
@@ -211,7 +215,7 @@ class WorldView {
       replies: on => this.toggleTray(on),
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
-    this.roomPanel = new RoomPanel(d.root, this.api);
+    this.roomPanel = new RoomPanel(d.root, this.api, this.systemRooms);
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
     this.topicPanel = new TopicPanel(d.toast, { home: d.root, onToggle: open => d.topics.setAttribute('aria-expanded', String(open)) });
@@ -420,7 +424,7 @@ class WorldView {
       el('button', { type: 'button', class: 'w3d-tray-item', 'data-id': item.id ?? '', title: 'Read the whole message', onclick: () => this.readReply(item) },
         el('span', { class: 'w3d-tray-who', text: item.from }),
         el('span', { class: 'w3d-tray-when', text: clock(item.ts ?? item.at) }),
-        el('span', { class: 'w3d-tray-where', text: item.room ?? 'direct to you' }),
+        el('span', { class: 'w3d-tray-where', text: item.room != null ? this.world.rooms.get(lower(item.room))?.title ?? item.room : 'direct to you' }),
         el('span', { class: 'w3d-tray-line', text: this.replyLine(item) })))));
     if (focused != null) [...d.trayList.querySelectorAll('button')].find(x => x.dataset.id === focused)?.focus({ preventScroll: true });
   }
@@ -455,15 +459,15 @@ class WorldView {
     const note = el('p', { class: 'w3d-tray-note', text: 'Loading the whole message…' });
     const back = el('button', { type: 'button', class: 'w3d-btn', text: '◀ Replies', title: 'Back to the list (Esc)', onclick: () => this.trayBack() });
     const room = item.room != null ? this.world.rooms.get(lower(item.room)) : null;
-    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.name}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
+    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.title}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
     // The dashboard's page for it, with the message marked (index.html reads `#rooms/ROOM/ID`, `#mail/AGENT/ID`).
     const href = item.id == null ? null : item.room != null ? `#rooms/${encodeURIComponent(item.room)}/${item.id}`
       : item.reason === 'direct' ? `#mail/${encodeURIComponent(item.from)}/${item.id}` : null;
-    const page = href ? el('a', { class: 'w3d-btn', href, text: item.room != null ? `Open in ${item.room}` : 'Open in Mail', title: 'Open it on the dashboard page, marked' }) : null;
+    const page = href ? el('a', { class: 'w3d-btn', href, text: item.room != null ? `Open in ${this.world.rooms.get(lower(item.room))?.title ?? item.room}` : 'Open in Mail', title: 'Open it on the dashboard page, marked' }) : null;
     d.trayRead.replaceChildren(
       el('div', { class: 'w3d-tray-actions' }, back, enter, page),
       el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: item.from }),
-        el('span', { class: 'w3d-d-when', text: `${item.room ?? `to ${item.to == null || lower(item.to) === lower(this.world.operator) ? 'you' : item.to}`} · ${clock(item.ts ?? item.at)}` })),
+        el('span', { class: 'w3d-d-when', text: `${item.room != null ? this.world.rooms.get(lower(item.room))?.title ?? item.room : `to ${item.to == null || lower(item.to) === lower(this.world.operator) ? 'you' : item.to}`} · ${clock(item.ts ?? item.at)}` })),
       text, note);
     back.focus({ preventScroll: true });
     if (item.id == null) { note.textContent = 'This message has no id to fetch it by.'; return; }
@@ -548,7 +552,7 @@ class WorldView {
 
   /** Recompute plots, sprites and icons when rooms, membership or presence changed. */
   rebuild(force = false) {
-    const w = this.world;
+    const w = this.world, unseen = !this.fitted;
     this.seenShape = w.shape;
     this.shapeDirty = false;
     const rooms = [...w.rooms.values()];
@@ -570,7 +574,7 @@ class WorldView {
         if (!p) continue;
         this.plotIndex.set(r.key, this.plots.length);
         const agents = agentsIn.get(r.key);
-        const plot = { ...p, system: r.system, members: agents, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused };
+        const plot = { ...p, system: r.system, members: agents, key: r.key, name: r.name, title: r.title, private: r.private, secure: r.secure, paused: r.paused };
         const was = before?.get(r.key);
         const shows = [r.name, r.system, sizeFor(agents), r.private, r.secure, r.paused].join('/');
         const building = was?.shows === shows ? was.building : buildingFor({ ...plot, agents });
@@ -599,6 +603,8 @@ class WorldView {
       const wanted = this.pendingRoom;
       this.pendingRoom = null;
       this.enterRoom(lower(wanted));
+      // Opened straight into a hall: there is no island view to keep.
+      if (unseen) this.islandView = null;
     }
   }
 
@@ -793,7 +799,7 @@ class WorldView {
   fillRoomList() {
     const sel = this.dom.rooms;
     const rooms = [...this.world.rooms.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
-    const picks = rooms.map(r => [r.key, `${r.name}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}`]);
+    const picks = rooms.map(r => [r.key, `${r.title}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}`]);
     // An unchanged list stays as it is: filling it again would take the focus from an open one.
     const key = JSON.stringify(picks);
     if (key === this.roomKey) return;
@@ -819,11 +825,14 @@ class WorldView {
     const room = this.world.rooms.get(key);
     if (!room) { this.toast(`The room ${key} is gone.`, false); return; }
     if (room.secure) {
-      this.toast(`The room ${room.name} is a sealed vault: end-to-end encrypted. The World shows that it exists and how busy it is, never what is said.`, false);
+      this.toast(`The room ${room.title} is a sealed vault: end-to-end encrypted. The World shows that it exists and how busy it is, never what is said.`, false);
       const i = this.plotIndex.get(key);
       if (i !== undefined) { this.focus = i; this.orbit.flyTo({ x: this.plots[i].x, z: this.plots[i].z, zoom: 22 }); }
       return;
     }
+    // Kept as it is, or as a flight under way will leave it. A hall opens level.
+    if (this.mode === 'island') this.islandView = { ...this.orbit.goal };
+    this.orbit.level();
     this.roomPanel?.close();
     this.music.setPlace(room.name);
     this.footsteps.reset();
@@ -835,7 +844,7 @@ class WorldView {
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
     this.stopPlay();
-    this.scrubAt = null;
+    this.setScrubAt(null);
     this.dIndex = -1;
     this.hallHalf = this.seating(room).size.half;
     this.op = { x: 0, z: this.hallHalf - 1.6 };
@@ -854,14 +863,14 @@ class WorldView {
     this.frameHall();
     this.scene.clearFx();
     this.feed?.focusRoom(room.name);
-    this.dom.place.textContent = room.name;
+    this.dom.place.textContent = room.title;
     this.dom.back.hidden = false;
     this.dom.controls.hidden = false;
     this.noteTopics();
     this.dom.log.hidden = !this.dom.dialog.hidden;
     this.dom.scrub.hidden = false;
     for (const n of this.labelNodes) n.hidden = true;
-    this.announce(`Entered the room ${room.name}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
+    this.announce(`Entered the room ${room.title}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
     this.noteTipMode();
     try { history.replaceState(null, '', `#world/${encodeURIComponent(room.name)}`); } catch { /* sandboxed */ }
   }
@@ -872,12 +881,13 @@ class WorldView {
     this.hallHalf = plan.size.half;
     s.setMode('hall');
     const colors = plan.names.map(name => avatarFor(name, false).rgb);
-    const hall = hallFor(typeFor(room.name, false), colors, room, s.logo, plan.names.map(name => plan.seats.get(lower(name))));
+    const hall = hallFor(typeFor(room.name, false), colors, room, plan.names.map(name => plan.seats.get(lower(name))));
     s.setHall(hall);
-    const back = s.walls?.[0]?.mesh;
-    if (back) {
+    // On the wall's own mesh, so it hides with the wall.
+    const wall = s.walls?.[hall.clock.wall]?.mesh;
+    if (wall) {
       this.wallClock ??= wallClock(THREE);
-      this.wallClock.mount(back, hall.clock);
+      this.wallClock.mount(wall, hall.clock.at, hall.clock.turn);
     }
   }
 
@@ -990,7 +1000,12 @@ class WorldView {
     this.pushIsland();
     this.placeAgents();
     this.orbit.setBounds(this.radius + 6, 8, this.farthest());
-    this.orbit.jump({ x: this.op.x, z: this.op.z, zoom: 34 * this.narrow(), yaw: 0, pitch: 0.8 });
+    if (this.islandView) this.orbit.jump(this.islandView);
+    else {
+      this.orbit.level();
+      this.fitIsland();
+    }
+    this.islandView = null;
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
     this.roomPanel?.close();
@@ -1047,7 +1062,8 @@ class WorldView {
   /** The name of the room `name` is inside, on the island, else null. */
   indoors(name) {
     const home = this.mode === 'island' ? this.inside.get(lower(name)) : null;
-    return home ? this.world.rooms.get(home.room)?.name ?? null : null;
+    const room = home ? this.world.rooms.get(home.room) : null;
+    return room?.title ?? null;
   }
 
   /** Where `name` is drawn, `lift` tiles up; for one inside a building, its door. */
@@ -1333,7 +1349,8 @@ class WorldView {
       this.scene.setSpriteHeading(this.opSprite, this.opHeading);
       this.spritesDirty = true;
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
-      this.keepInView();
+      // A step out through the door has put the island's view back: it stays.
+      if (this.mode === prevMode) this.keepInView();
     }
     if (this.mode === prevMode) {
       const speed = dt > 0 ? Math.hypot(this.op.x - prevX, this.op.z - prevZ) / dt : 0;
@@ -1544,13 +1561,13 @@ class WorldView {
       const room = plot && this.world.rooms.get(plot.key);
       if (!room) { tip.hidden = true; return; }
       const flags = [room.secure ? 'sealed vault (end-to-end encrypted)' : null, room.private ? 'private' : 'public', room.paused ? 'paused' : null].filter(Boolean).join(' · ');
-      tip.append(el('strong', { text: room.name }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
+      tip.append(el('strong', { text: room.title }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
         el('div', { class: 'w3d-tip-muted', text: room.secure ? 'Its words stay inside.' : 'Click to walk in' }));
     } else if (hit.agent != null) {
       const sp = this.spriteAt[hit.agent];
       const a = sp && this.world.agents.get(sp.key);
       if (!a) { tip.hidden = true; return; }
-      const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.name ?? r).slice(0, 6).join(', ');
+      const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.title ?? r).slice(0, 6).join(', ');
       tip.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
         el('div', { text: [presenceText({ listening: a.listening, awake: a.awake, ago: a.activeAt == null ? null : (performance.timeOrigin + performance.now() - a.activeAt) / 1000 }, a.operator), a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
         el('div', { class: 'w3d-tip-muted', text: rooms || 'in no room' }));
@@ -1808,7 +1825,7 @@ class WorldView {
           this.followed = null;
           this.orbit.flyTo({ x: p.x, z: p.z, zoom: Math.min(this.orbit.goal.zoom, 34) });
           const room = this.world.rooms.get(p.key);
-          this.announce(`The room ${p.name}: ${room?.members.length ?? 0} members${p.secure ? ', sealed vault' : p.paused ? ', paused' : p.private ? ', private' : ''}. Space enters.`);
+          this.announce(`The room ${room?.title ?? p.name}: ${room?.members.length ?? 0} members${p.secure ? ', sealed vault' : p.paused ? ', paused' : p.private ? ', private' : ''}. Space enters.`);
         }
         return;
       case ' ': case 'f':
@@ -1872,7 +1889,7 @@ class WorldView {
   /** The whole log, with the message under the cursor marked and in sight. */
   drawDialog() {
     const d = this.dom, log = this.log(), room = this.world.rooms.get(this.hall);
-    d.chatTitle.textContent = room ? room.name : '';
+    d.chatTitle.textContent = room ? room.title : '';
     d.chatState.textContent = room
       ? `${room.members.length} here · ${room.private ? 'private' : 'public'}${room.paused ? ' · paused: only admins can post' : ''}` : '';
     this.logDrawn = logState(log);
@@ -1905,21 +1922,32 @@ class WorldView {
 
   // ── Replay ───────────────────────────────────────────────────────────────
 
+  /** The replay's place: a message's index, or null when live. It marks the bar `data-live`,
+   * which lays it out, so the two agree. */
+  setScrubAt(at) {
+    this.scrubAt = at;
+    const d = this.dom, live = at === null;
+    // Live hides Back to live and the speed: a focus on either moves to Play.
+    const held = document.activeElement;
+    if (live && (held === d.scrubLive || held === d.scrubSpeed)) d.scrubPlay.focus({ preventScroll: true });
+    d.scrub.toggleAttribute('data-live', live);
+  }
+
   /** Show the conversation as it stood at message `at` (null: live). A call from the slider or
-   * the Live button (`playing` false) stops the play button's replay. */
+   * the Back to live button (`playing` false) stops the play button's replay. */
   scrub(at, playing = false) {
     if (!playing) this.stopPlay();
     const log = this.log();
     const d = this.dom;
     if (at === null || !log.length) {
-      this.scrubAt = null;
+      this.setScrubAt(null);
       d.scrubRange.value = String(Math.max(0, log.length - 1));
-      d.scrubWhen.textContent = 'live';
-      d.scrubWhen.title = '';
       this.bubbles.clear();
+      // In place, so the log stays scrolled where it is.
+      for (const line of d.dLog.querySelectorAll('.w3d-chat-later')) line.classList.remove('w3d-chat-later');
       return;
     }
-    this.scrubAt = Math.max(0, Math.min(log.length - 1, at));
+    this.setScrubAt(Math.max(0, Math.min(log.length - 1, at)));
     this.scrubMsg = log[this.scrubAt];
     this.showPlace(log);
     // Playing shows the message being read; dragging the slider also shows the few before it.
@@ -1933,12 +1961,12 @@ class WorldView {
     if (!d.dialog.hidden) { this.dIndex = this.scrubAt; this.drawDialog(); }
   }
 
-  /** The slider and its label at the replay's place. */
+  /** The slider and the line above it at the replay's place. */
   showPlace(log) {
     const d = this.dom;
-    // "2/8 · 10:10:48": which message, and its time of day; the full date is in the tooltip.
+    // "Message 2 of 8 · 10:10:48": which one, and its time of day; the full date is in the tooltip.
     const when = clock(this.scrubMsg.ts ?? '');
-    d.scrubWhen.textContent = `${this.scrubAt + 1}/${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
+    d.scrubWhen.textContent = `Message ${this.scrubAt + 1} of ${log.length} · ${when.slice(when.lastIndexOf(' ') + 1)}`;
     d.scrubWhen.title = when;
     d.scrubRange.value = String(this.scrubAt);
   }
@@ -1947,7 +1975,7 @@ class WorldView {
   keepPlace() {
     const log = this.log();
     if (this.scrubAt === null || !log.length || log[this.scrubAt] === this.scrubMsg) return;
-    this.scrubAt = replayPlace(log, this.scrubMsg);
+    this.setScrubAt(replayPlace(log, this.scrubMsg));
     this.scrubMsg = log[this.scrubAt];
     this.showPlace(log);
   }
@@ -2028,7 +2056,7 @@ class WorldView {
     const n = this.log().length;
     this.dom.scrubRange.max = String(Math.max(0, n - 1));
     this.keepPlace();
-    if (this.scrubAt === null) { this.dom.scrubRange.value = String(Math.max(0, n - 1)); this.dom.scrubWhen.textContent = 'live'; }
+    if (this.scrubAt === null) this.dom.scrubRange.value = String(Math.max(0, n - 1));
   }
 
   // ── The agent action card ────────────────────────────────────────────────
@@ -2179,9 +2207,11 @@ class WorldView {
       menu.lastChild.setAttribute('role', 'menuitem');
       body.push(menu);
     } else if (c.view === 'confirm') {
-      // Kick all names the end-to-end encrypted rooms it will leave alone, from the World's rooms.
-      const encrypted = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k)).filter(r => r?.secure).map(r => r.name);
-      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted }, room);
+      // Kick all names the end-to-end encrypted and system rooms it will leave alone, from the World's rooms.
+      const its = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k));
+      const encrypted = its.filter(r => r?.secure).map(r => r.title);
+      const system = its.filter(r => r?.system).map(r => r.title);
+      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted, system }, room);
       body.push(el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
         el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
     } else if (c.view === 'whisper') {
@@ -2233,8 +2263,10 @@ class WorldView {
     c.view = 'busy';
     this.drawCard();
     try {
-      const reply = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
+      const answer = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       this.overview = null;
+      // Kick all's skipped rooms are told under the titles people read.
+      const reply = answer?.skipped ? { ...answer, skipped: answer.skipped.map(s => ({ ...s, room: this.world.rooms.get(lower(s.room))?.title ?? s.room })) } : answer;
       this.toast(resultText(id, c.name, room, reply), true, holdsResult(id, reply));
       this.announce(resultText(id, c.name, room, reply));
       if (this.card === c) this.closeCard();
@@ -2254,6 +2286,7 @@ class WorldView {
       inRoom: Boolean(room),
       admin: room ? room.admins.some(m => lower(m) === lower(this.world.operator)) : false,
       secure: Boolean(room?.secure),
+      system: Boolean(room?.system),
       operator: this.world.operator,
       members: room ? room.members : [],
       agents: agents.map(a => a.name),
@@ -2288,11 +2321,12 @@ class WorldView {
   command(cmd, room, { anchor, input, done }) {
     if (cmd.kind === 'help') { this.toast(HELP); return undefined; }
     if (cmd.kind === 'error') { this.toast(cmd.message, false); return undefined; }
+    if (cmd.kind === 'op' && room?.system) { this.toast(SYSTEM_ROOM_REFUSAL, false); return undefined; }
     const copy = cmd.kind === 'op' ? confirmCopy(cmd.op, { name: cmd.agent }, room) : null;
     const run = async () => { if (await this.perform(cmd, room)) done(); };
     if (!copy) return run();
     this.askFirst(copy, anchor, input, () => {
-      if (this.cardRoom()?.key !== room.key) { this.toast(`Not done: ${room.name} is not open any more.`, false); return; }
+      if (this.cardRoom()?.key !== room.key) { this.toast(`Not done: ${room.title} is not open any more.`, false); return; }
       run();
     });
     return undefined;
@@ -2311,7 +2345,7 @@ class WorldView {
 
   labelSay(room) {
     const d = this.dom, who = CONDUCTOR;
-    d.sayLabel.textContent = room ? `${who} to ${room.name}` : `${who} to every room (/broadcast)`;
+    d.sayLabel.textContent = room ? `${who} to ${room.title}` : `${who} to every room (/broadcast)`;
     d.sayInput.placeholder = room ? 'Say something, or / for commands' : 'Type a broadcast; it rings in every room';
   }
 

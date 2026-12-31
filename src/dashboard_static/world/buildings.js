@@ -532,14 +532,14 @@ function groundOf(geo) {
 
 /**
  * The building of `room` (`{ name, agents, private, secure, paused }`, `agents` not counting the
- * Operator): `{ type, size, geo, moving, height, ground }`. `moving` lists the parts
+ * Operator; a system room's `title` is its sign): `{ type, size, geo, moving, height, ground }`. `moving` lists the parts
  * that are drawn on their own, `{ move, geo, at, turn?, phase? }`; `height` is its top, in
  * tiles; `ground` is where its walls, steps and fence stand.
  */
 export function buildingFor(room) {
   if (isStadium(room)) {
     const geo = stadium();
-    return { type: 'stadium', sign: 'Leaders-League Stadium', size: SIZES.length - 1,
+    return { type: 'stadium', sign: room.title ?? room.name, size: SIZES.length - 1,
       geo, moving: [], height: 61 / TILE, ground: groundOf(geo) };
   }
   const hash = seedOf(room.name), type = typeFor(room.name, room.secure), size = sizeFor(room.agents ?? 0);

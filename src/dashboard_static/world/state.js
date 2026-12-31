@@ -19,8 +19,11 @@ const TRAFFIC_CAP = 240;
 
 export const lower = s => String(s ?? '').toLowerCase();
 
-export function createWorld() {
+/** An empty model. A room's `title` is what people read and its `name` what commands and addresses
+ * use; `systemRooms`, the dashboard's table of system rooms, gives those their own titles. */
+export function createWorld(systemRooms = {}) {
   return {
+    systemRooms,
     operator: null,
     rooms: new Map(),
     agents: new Map(),
@@ -37,7 +40,7 @@ export function createWorld() {
 
 function roomRecord(name) {
   return {
-    name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
+    name, title: name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
     setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [], topics: [],
   };
 }
@@ -102,6 +105,12 @@ function effect(world, e) {
   if (world.effects.length > EFFECT_CAP) world.effects.splice(0, world.effects.length - EFFECT_CAP);
 }
 
+/** Make `room` the system room `system`, or none, with the title that goes with it. */
+function setSystem(world, room, system) {
+  room.system = system ?? null;
+  room.title = world.systemRooms?.[room.system]?.title ?? room.name;
+}
+
 function setMembers(world, room, members, admins) {
   for (const a of world.agents.values()) a.rooms.delete(room.key);
   room.members = [...new Set((members || []).map(String))];
@@ -131,10 +140,11 @@ function applySnapshot(world, data, now) {
     const prev = oldRooms.get(lower(name));
     const room = roomRecord(name);
     Object.assign(room, {
-      system: r.system ?? null, private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
+      private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
       lastId: Number(r.lastId) || 0, lot: lotOf(r), basePerMinute: Number(r.perMinute) || 0, baseAt: now,
       traffic: prev ? prev.traffic : [], log: prev ? prev.log : [], topics: normalizeTopics(r.topics),
     });
+    setSystem(world, room, r.system);
     // A room that turned secure forgets every body it had.
     if (room.secure) room.log = room.log.map(seal);
     world.rooms.set(room.key, room);
@@ -280,7 +290,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
       if (data.change === 'created') {
         if (!world.rooms.has(key)) {
           const room = roomRecord(String(data.room));
-          room.system = data.system ?? null;
+          setSystem(world, room, data.system);
           room.private = !!data.private; room.secure = !!data.secure; room.lot = lotOf(data); room.baseAt = now;
           room.topics = normalizeTopics(data.topics);
           world.rooms.set(key, room);

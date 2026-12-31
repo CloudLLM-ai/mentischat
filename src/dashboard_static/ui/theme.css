@@ -419,9 +419,9 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 }
 .btn-primary { --face: var(--brand); --lit: var(--brand-hi); --shade: var(--brand-dk); color: var(--brand-ink); }
 .btn-danger { --face: #6d1732; --lit: var(--coral); --shade: #a02a48; color: #ffe3e8; }
-.btn:hover:not(:disabled) { --face: var(--amber); --lit: #ffe9a8; --shade: #c48e00; color: var(--amber-ink); }
-.btn:active:not(:disabled) { transform: translate(1px, 1px); }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn:hover:not(:disabled, [aria-disabled="true"]) { --face: var(--amber); --lit: #ffe9a8; --shade: #c48e00; color: var(--amber-ink); }
+.btn:active:not(:disabled, [aria-disabled="true"]) { transform: translate(1px, 1px); }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 .btn-sm { padding: 4px 11px; }
 .actions { white-space: nowrap; text-align: right; }
 .actions .btn { margin: 3px 0 3px 6px; }

@@ -1951,10 +1951,14 @@ function renderHistory(s) {
       <span class="x"><b>${esc(label(shown[0]))}</b><b>${shown.length > 1 ? esc(label(shown.at(-1))) : ''}</b></span>
     </div>
     <div class="history-head"><p class="key"><i class="sent"></i>Direct <i class="got"></i>Room <i class="partial"></i>In progress</p>
-    ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" ${end <= pageSize ? 'disabled' : ''}>Older</button> <button class="btn" data-act="statsnewer" ${end === periods.length ? 'disabled' : ''}>Newer</button></span>` : ''}</div>`;
+    ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" aria-disabled="${end <= pageSize}">Older</button> <button class="btn" data-act="statsnewer" aria-disabled="${end === periods.length}">Newer</button></span>` : ''}</div>`;
 }
 
 function renderStats() {
+  keepingFocus(drawStats);
+}
+
+function drawStats() {
   const s = state.stats;
   const wins = ['1h', '24h', '7d', 'all'].map(w =>
     `<button type="button" data-act="statswin" data-win="${w}" aria-pressed="${s.window === w}">${{ '1h': '1 hour', '24h': '24 hours', '7d': '7 days', all: 'All' }[w]}</button>`
@@ -2365,8 +2369,16 @@ const ACTIONS = {
     loadStats();
   },
   statsscale(el) { state.stats.scale = el.dataset.scale; state.stats.page = 0; renderStats(); },
-  statsolder() { state.stats.page = (state.stats.page || 0) + 1; renderStats(); },
-  statsnewer() { state.stats.page = Math.max(0, state.stats.page - 1); renderStats(); },
+  statsolder(el) {
+    if (el?.getAttribute('aria-disabled') === 'true') return;
+    state.stats.page = (state.stats.page || 0) + 1;
+    renderStats();
+  },
+  statsnewer(el) {
+    if (el?.getAttribute('aria-disabled') === 'true') return;
+    state.stats.page = Math.max(0, state.stats.page - 1);
+    renderStats();
+  },
   statsrefresh() { loadStats(true); },
   dismissalert() { $('alerts').hidden = true; },
   layout(el) { setPartyLayout(el.dataset.layout); if (state.view === 'overview') renderOverview(); },
@@ -2448,23 +2460,28 @@ function unsentFields() {
     .filter(f => f.tagName === 'SELECT' ? f.selectedIndex > 0 && !f.options[f.selectedIndex].defaultSelected : f.value !== f.defaultValue)
     .map(f => [f.form.id, f.name, f.value]);
 }
-// Draws the page again, keeping what was typed and not sent, and giving the
-// focus back to the control that had it.
-function redraw() {
-  const unsent = unsentFields();
+// Draws the page with `draw`, and gives the focus back to the control that had it.
+function keepingFocus(draw) {
   const active = document.activeElement;
   const held = active && active !== app && app.contains?.(active);
   const all = () => [...app.querySelectorAll('button, a[href], summary, select, input, textarea, [tabindex]')];
   const key = held && focusKey(active), nth = held ? all().filter(el => focusKey(el) === key).indexOf(active) : 0;
   const caret = held && active.tagName === 'TEXTAREA' ? [active.selectionStart, active.selectionEnd] : null;
-  render();
-  for (const [form, name, value] of unsent) {
-    const field = $(form)?.elements[name];
-    if (field) field.value = value;
-  }
+  draw();
   const again = held ? all().filter(el => focusKey(el) === key)[nth] : null;
   again?.focus({ preventScroll: true });
   if (caret) again?.setSelectionRange(...caret);
+}
+// Draws the page again, keeping what was typed and not sent, and the focus.
+function redraw() {
+  const unsent = unsentFields();
+  keepingFocus(() => {
+    render();
+    for (const [form, name, value] of unsent) {
+      const field = $(form)?.elements[name];
+      if (field) field.value = value;
+    }
+  });
 }
 
 // Say that the overview could not be refreshed (`message`), or nothing more

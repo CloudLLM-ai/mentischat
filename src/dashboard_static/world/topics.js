@@ -1,10 +1,11 @@
-// A room's active topics on the big screen of its hall: what each team is working on, who opened
-// it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
+// A room's active topics on the big screen of its hall, and in a window over the World: what each
+// team is working on, who opened it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
 // event stream's snapshot and in `room` events (`change: "topics"`, and with `created`).
 //
 // The screen is drawn by halls.js; this lays an HTML panel over the part of it `topicScreen` names,
-// projected each frame, because text reads far better as HTML than as 3D art. The functions are
-// pure (node-testable); `TopicBoard` is the only part that touches the DOM.
+// projected each frame, because text reads far better as HTML than as 3D art. `TopicPanel` is the
+// same list opened to be read. The functions are pure (node-testable); the two classes are the only
+// parts that touch the DOM.
 import { TILE } from './geo.js';
 
 /** The most topics a room holds, and the longest title and note the daemon accepts. */
@@ -32,6 +33,10 @@ const ROW_EM = 1.5, HEAD_EM = 2.1;
  * (`left`, `right`) and up from the floor (`bottom`, `top`); `face` is how far the screen's face
  * stands out from the wall's inner side. halls.js draws the screen round it. */
 export const TOPIC_AREA = { left: -24, right: 50, bottom: 17, top: 59, face: 2.6 };
+
+/** The whole big screen, measured as `TOPIC_AREA`: the Mentis mark (and a members-only room's
+ * padlock) fill its left part. A click anywhere on it opens the topics. */
+export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
 
 /** `progress` as the daemon allows it: a whole percentage 0..100, or null for none. */
 export function progressOf(value) {
@@ -80,10 +85,10 @@ export function topicRows(topics) {
   }));
 }
 
-/** The corners of the topics area in a hall whose walls stand `half` tiles from its middle, in
- * world coordinates (tiles): on the back wall, facing the room. */
-export function topicScreen(half) {
-  const z = -half + TOPIC_AREA.face / TILE, { left, right, bottom, top } = TOPIC_AREA;
+/** The corners of `area` (the topics area, or the whole `BIG_SCREEN`) in a hall whose walls stand
+ * `half` tiles from its middle, in world coordinates (tiles): on the back wall, facing the room. */
+export function topicScreen(half, area = TOPIC_AREA) {
+  const z = -half + TOPIC_AREA.face / TILE, { left, right, bottom, top } = area;
   return [[left, bottom], [right, bottom], [right, top], [left, top]].map(([x, y]) => [x / TILE, y / TILE, z]);
 }
 
@@ -143,6 +148,18 @@ export function boardPlacement(corners, stage, rows) {
   return { w, h, font, transform, compact: true, shown, more: rows - shown };
 }
 
+/** Whether the stage point `{ x, y }` is inside the convex four-sided shape `corners`, given in
+ * order round it, either way. */
+export function inQuad(corners, { x, y }) {
+  let turn = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i], b = corners[(i + 1) % 4], side = Math.sign((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x));
+    if (side && turn && side !== turn) return false;
+    turn ||= side;
+  }
+  return turn !== 0;
+}
+
 /** A key that changes whenever what the board shows changes. */
 export const rowsKey = rows => JSON.stringify(rows);
 
@@ -160,9 +177,12 @@ export class TopicBoard {
     this.list = this.make('ol', 'w3d-board-list');
     this.more = this.make('div', 'w3d-board-more');
     this.more.hidden = true;
-    this.node.append(this.head, this.list, this.more);
+    this.mark = this.make('span', 'w3d-board-mark', '\u2922');
+    this.mark.setAttribute('aria-hidden', 'true');
+    this.node.append(this.head, this.list, this.more, this.mark);
     before.before(this.node);
     this.key = null;
+    this.screen = null;
   }
 
   make(tag, cls, text) {
@@ -189,6 +209,7 @@ export class TopicBoard {
       fillNode.style.width = `${Math.round((r.fill ?? 0) * 100)}%`;
       bar.append(fillNode);
       bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-label', r.title);
       bar.setAttribute('aria-valuemin', '0');
       bar.setAttribute('aria-valuemax', '100');
       if (r.pct !== null) bar.setAttribute('aria-valuenow', String(r.pct));
@@ -209,6 +230,7 @@ export class TopicBoard {
     const rows = this.fill(room.topics);
     const at = boardPlacement(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
     if (!at) { this.hide(); return; }
+    this.screen = topicScreen(half, BIG_SCREEN).map(p => scene.project(...p));
     const style = this.node.style;
     style.transform = at.transform;
     style.width = `${at.w}px`;
@@ -224,6 +246,117 @@ export class TopicBoard {
 
   hide() {
     this.node.hidden = true;
+    this.point(false);
+  }
+
+  /** Whether the stage point `at` is on the big screen, while the topics are shown on it. */
+  covers(at) {
+    return !this.node.hidden && this.screen.every(Boolean) && inQuad(this.screen, at);
+  }
+
+  /** Light the panel's edge while the pointer is on the screen. */
+  point(on) {
+    this.node.classList.toggle('w3d-board-hover', on);
+  }
+}
+
+/** A hall's topics as a window over the World's stage: each title whole, with its owner, progress
+ * and note. It keeps the focus until its Close button, Escape or T closes it. */
+export class TopicPanel {
+  /** `before` is the stage's node the window goes in front of; `home` takes the focus back when
+   * what had it is gone; `onToggle(open)` hears of every opening and closing. */
+  constructor(before, { home, onToggle }) {
+    const doc = before.ownerDocument;
+    Object.assign(this, { doc, home, onToggle, key: null, opener: null });
+    this.node = this.make('section', 'w3d-topics');
+    this.node.setAttribute('role', 'dialog');
+    this.node.setAttribute('aria-label', 'Active topics');
+    this.node.setAttribute('tabindex', '-1');
+    this.node.hidden = true;
+    this.closer = this.make('button', 'w3d-btn', 'Close');
+    this.closer.setAttribute('type', 'button');
+    this.closer.setAttribute('aria-label', 'Close the list of topics (Esc)');
+    this.closer.addEventListener('click', () => this.close());
+    const head = this.make('div', 'w3d-topics-head');
+    head.append(this.make('h2', 'w3d-topics-heading', 'Active topics'), this.closer);
+    this.list = this.make('ol', 'w3d-topics-list');
+    this.list.setAttribute('tabindex', '0');
+    this.list.setAttribute('aria-label', 'Topics');
+    this.node.append(head, this.list);
+    this.node.addEventListener('keydown', e => this.press(e));
+    before.before(this.node);
+  }
+
+  make(tag, cls, text) {
+    const node = this.doc.createElement(tag);
+    node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  get isOpen() {
+    return !this.node.hidden;
+  }
+
+  open(topics) {
+    this.opener = this.doc.activeElement;
+    this.fill(topics);
+    this.node.hidden = false;
+    this.list.scrollTop = 0;
+    this.closer.focus();
+    this.onToggle(true);
+  }
+
+  /** Hide the window. The focus goes back to what had it, or to `home` when that is out of sight;
+   * a focus that is already elsewhere stays where it is. */
+  close() {
+    if (!this.isOpen) return;
+    const held = this.node.contains(this.doc.activeElement);
+    this.node.hidden = true;
+    this.onToggle(false);
+    if (!held) return;
+    const back = this.opener, seen = back && this.home.contains(back) && back.getClientRects().length;
+    (seen ? back : this.home).focus({ preventScroll: true });
+  }
+
+  /** Keys stay in the window: none of them walks or turns the World behind it. */
+  press(e) {
+    e.stopPropagation();
+    const t = e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat;
+    if (e.key === 'Escape' || t) { e.preventDefault(); this.close(); return; }
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    const stops = [this.closer, this.list], at = stops.indexOf(e.target);
+    stops[at < 0 ? 0 : (at + 1) % stops.length].focus();
+  }
+
+  /** Show `topics` (the room's list as the world state holds it). */
+  fill(topics) {
+    const rows = topicRows(topics), key = rowsKey(rows);
+    if (key === this.key) return;
+    this.key = key;
+    if (!rows.length) {
+      this.list.replaceChildren(this.make('li', 'w3d-topics-empty', 'No active topics'));
+      return;
+    }
+    this.list.replaceChildren(...rows.map(r => {
+      const item = this.make('li', 'w3d-topics-row'), progress = this.make('div', 'w3d-topics-progress');
+      if (r.pct === null) progress.append(this.make('span', 'w3d-topics-none', 'No estimate'));
+      else {
+        const bar = this.make('span', 'w3d-topics-bar'), fill = this.make('span', 'w3d-topics-fill');
+        fill.style.width = `${r.pct}%`;
+        bar.append(fill);
+        bar.setAttribute('role', 'progressbar');
+        bar.setAttribute('aria-label', r.title);
+        bar.setAttribute('aria-valuemin', '0');
+        bar.setAttribute('aria-valuemax', '100');
+        bar.setAttribute('aria-valuenow', String(r.pct));
+        progress.append(bar, this.make('span', 'w3d-topics-pct', r.label));
+      }
+      item.append(this.make('h3', 'w3d-topics-title', r.title), this.make('div', 'w3d-topics-owner', r.owner), progress);
+      if (r.note) item.append(this.make('p', 'w3d-topics-note', r.note));
+      return item;
+    }));
   }
 }
 

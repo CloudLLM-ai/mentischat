@@ -73,3 +73,17 @@ test('// sends a leading slash, but never one the daemon would read as a broadca
   assert.deepEqual(parseInput('//shrug', 'lobby'), { kind: 'send', text: '/shrug' });
   assert.equal(parseInput('//broadcast x', 'lobby').kind, 'error');
 });
+
+test('in a box that writes to one agent, plain text is for that agent and commands act on the room', () => {
+  const direct = text => ({ kind: 'direct', to: 'Vega', text });
+  for (const room of ['lobby', null]) {
+    assert.deepEqual(parseInput('hello', room, 'Vega'), direct('hello'));
+    assert.deepEqual(parseInput('//kick me', room, 'Vega'), direct('/kick me'));
+    // Only a room send is read as a broadcast; to one agent these are its words.
+    assert.deepEqual(parseInput('//broadcast hi', room, 'Vega'), direct('/broadcast hi'));
+    assert.equal(parseInput('/nope', room, 'Vega').kind, 'error');
+    assert.equal(parseInput('/broadcast all', room, 'Vega').kind, 'broadcast');
+  }
+  assert.deepEqual(parseInput('/kick Vega', 'lobby', 'Vega'), { kind: 'op', op: 'kick', agent: 'Vega' });
+  assert.match(parseInput('/kick Vega', null, 'Vega').message, /works inside a room/);
+});

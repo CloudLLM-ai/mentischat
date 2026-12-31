@@ -44,7 +44,7 @@ export const ROLE_ACTIONS = Object.freeze({
   lead: Object.freeze({
     role: 'lead',
     label: 'Make Leader',
-    hint: 'Runs a project\'s agents; wears the top hat and megaphone in the World',
+    hint: 'Runs a project\'s agents; wears the top hat in the World and raises a megaphone to speak',
   }),
   member: Object.freeze({
     role: 'member',

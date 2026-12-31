@@ -242,9 +242,7 @@ export function presenceText(p, operator = false) {
  * listening, shared).
  */
 export function describeAgent(info, seen = {}) {
-  const join = (...xs) => xs.filter(Boolean).join(' ');
-  const runs = [join(info?.harnessName, info?.harnessVersion), join(info?.modelName, info?.modelVersion), info?.provider ?? seen.provider]
-    .filter(Boolean).join(' · ');
+  const given = (...xs) => xs.filter(Boolean).join(' ') || 'not given';
   const presence = info?.presence
     ? { listening: !!info.presence.listening, awake: !!(info.presence.listening || info.presence.recentlyActive), ago: info.presence.activeAgoSecs }
     : { listening: !!seen.listening, awake: !!(seen.listening || seen.awake), ago: seen.activeAt == null ? null : (Date.now() - seen.activeAt) / 1000 };
@@ -252,11 +250,12 @@ export function describeAgent(info, seen = {}) {
   const role = seen.operator
     ? 'member'
     : (info && (info.role != null || info.lead !== undefined)) ? agentRole(info) : agentRole(seen);
-  const roleTag = role === 'chief_of_staff' ? 'Chief of Staff' : role === 'lead' ? 'Leader' : null;
   return {
     role,
     lead: role === 'lead',
-    runs: [roleTag, runs || 'harness and model not given'].filter(Boolean).join(' · '),
+    harness: given(info?.harnessName, info?.harnessVersion),
+    model: given(info?.modelName, info?.modelVersion),
+    provider: given(info?.provider ?? seen.provider),
     status: [presenceText(presence, !!seen.operator), shared ? 'name shared by two sessions' : null].filter(Boolean).join(' · '),
     key: info?.fingerprint || 'no key on file',
     waiting: typeof info?.queued === 'number' ? plural(info.queued, 'waiting message') : '',

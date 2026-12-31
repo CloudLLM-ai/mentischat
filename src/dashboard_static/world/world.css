@@ -22,6 +22,7 @@
 .w3d-mode[data-mode="live"] { color: #04201b; background: var(--w-brand); }
 .w3d-mode[data-mode="offline"] { color: #2a0010; background: var(--w-coral); }
 .w3d-counts { font-family: var(--w-px-sm); font-size: 11px; color: var(--w-text-2); }
+.w3d-bar > .w3d-place, .w3d-bar > .w3d-counts { margin-left: 4px; }
 .w3d-grow { flex: 1; }
 .w3d-bar > *, .w3d-picks > * { flex-shrink: 0; white-space: nowrap; }
 .w3d-bar > .w3d-place { flex-shrink: 1; min-width: 80px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
@@ -36,7 +37,7 @@
 }
 .w3d-btn:hover, .w3d-select:hover { background: #1c2d78; }
 .w3d-btn:focus-visible, .w3d-select:focus-visible { outline: 2px solid var(--w-brand); outline-offset: 2px; }
-.w3d-btn[aria-pressed="true"] { color: #04201b; background: var(--w-brand); }
+.w3d-btn[aria-pressed="true"], .w3d-topics-btn[aria-expanded="true"] { color: #04201b; background: var(--w-brand); }
 .w3d-stage { position: relative; flex: 1; min-height: 300px; overflow: hidden; border-radius: 4px; box-shadow: var(--w-rim); background: #02040c; }
 .w3d-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 .w3d-pixels { image-rendering: pixelated; }
@@ -116,12 +117,15 @@
 .w3d-chat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .w3d-chat-title { margin: 0; font-family: var(--w-px); font-size: 13px; color: var(--w-gold); overflow-wrap: anywhere; }
 .w3d-chat-state, .w3d-d-keys { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
+.w3d-chat-log:focus-visible { outline: 2px solid var(--w-brand); outline-offset: -2px; }
 .w3d-chat-log { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .w3d-chat-line { display: flex; flex: none; gap: 8px; padding: 6px; border-radius: 3px; cursor: pointer; }
 .w3d-chat-line[aria-current] { background: rgba(143, 176, 255, 0.18); }
 .w3d-chat-later { opacity: 0.4; }
 .w3d-chat-none { font-size: 13px; color: var(--w-text-2); }
-.w3d-chat-foot .w3d-say { position: relative; padding: 0; box-shadow: none; background: none; }
+/* In the panel the box sits in its flow: the floating box's offsets would push Send past the panel's
+   edge and its label up into the replay slider. */
+.w3d-chat-foot .w3d-say { position: relative; inset: auto; padding: 0; box-shadow: none; background: none; }
 .w3d-chat-foot .w3d-say-hint { display: none; }
 .w3d-portrait { flex: none; image-rendering: pixelated; box-shadow: 0 0 0 2px #040818, 0 0 0 4px #8fb0ff; border-radius: 2px; align-self: flex-start; }
 .w3d-d-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -180,21 +184,24 @@
   box-shadow: var(--w-rim), 5px 5px 0 1px rgba(4, 8, 24, 0.75); border-radius: 4px;
 }
 .w3d-card[hidden] { display: none; }
-.w3d-card-head { display: flex; gap: 12px; align-items: flex-start; }
-.w3d-card-who { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.w3d-card-head { display: flex; gap: 12px; align-items: center; }
+.w3d-card-who { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .w3d-card-name { margin: 0; font-family: var(--w-px); font-size: 12px; color: var(--w-gold); overflow-wrap: anywhere; }
 .w3d-card-line { font-size: 12px; color: var(--w-text-2); overflow-wrap: anywhere; }
-.w3d-card-quals { display: grid; grid-template-columns: auto 20px 1fr; align-items: center; gap: 4px 6px; margin: 4px 0 2px; }
-.w3d-qual { display: contents; font-size: 12px; }
-.w3d-qual-title { font-size: 8px; letter-spacing: 0.06em; text-transform: uppercase; font-family: var(--w-px-sm); color: var(--w-gold, #f4c63a); opacity: 0.85; }
-.w3d-qual-text { font-size: 12px; color: var(--w-text, #eef2ff); overflow-wrap: anywhere; }
-.w3d-insignia-slot { display: inline-flex; justify-content: center; width: 20px; }
-.w3d-insignia { image-rendering: pixelated; width: 18px; height: 14px; }
+/* The card's facts, in two columns. */
+.w3d-card-facts {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 12px; margin: 0; padding: 9px 10px;
+  background: rgba(6, 10, 32, 0.45); border: 1px solid rgba(143, 176, 255, 0.28); border-radius: 3px;
+}
+.w3d-card-facts dt { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; font-family: var(--w-px-sm); color: var(--w-gold); opacity: 0.85; }
+.w3d-card-facts dd { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; line-height: 1.35; color: var(--w-text); overflow-wrap: anywhere; }
+.w3d-card-facts dd span { min-width: 0; }
+.w3d-insignia { flex: none; image-rendering: pixelated; width: 18px; height: 14px; }
 /* A role button's badge, before its label; faded on a button that takes the role away. */
 .w3d-card-item:has(> .w3d-insignia) { display: flex; align-items: center; gap: 8px; }
 .w3d-card-item .w3d-insignia { flex: none; }
 .w3d-insignia-gone { opacity: 0.35; }
-.w3d-card-key { font-family: var(--w-px-sm); font-size: 10px; }
+.w3d-card-facts .w3d-card-key { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
 .w3d-card-menu { display: flex; flex-direction: column; gap: 4px; }
 .w3d-card-section { display: flex; flex-direction: column; gap: 4px; }
 .w3d-card-section + .w3d-card-section { margin-top: 4px; padding-top: 6px; border-top: 1px solid rgba(143, 176, 255, 0.28); }
@@ -207,7 +214,9 @@
 .w3d-card-row .w3d-card-item { width: auto; }
 .w3d-card-q { margin: 0; font-family: var(--w-px); font-size: 12px; color: #ffb0b8; line-height: 1.5; }
 .w3d-card-p { margin: 0; font-size: 13px; line-height: 1.4; }
-.w3d-card-whisper { display: flex; flex-direction: column; gap: 6px; }
+.w3d-card-whisper { position: relative; display: flex; flex-direction: column; gap: 6px; }
+/* The question a typed command asks before it removes someone. */
+.w3d-ask { display: flex; flex-direction: column; gap: 6px; }
 .w3d-toast {
   position: absolute; left: calc((100% - var(--w3d-panel, 0px)) / 2); top: 52px; transform: translateX(-50%); z-index: 8;
   width: max-content; max-width: min(560px, calc(100% - var(--w3d-panel, 0px) - 24px));
@@ -325,9 +334,9 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 
 /* Hall controls */
 .w3d-room {
-  box-sizing: border-box; width: min(490px, 94vw); max-height: 88dvh; overflow: auto;
-  padding: 0 16px 16px; border: 0; border-radius: 4px; color: var(--w-text);
-  background: var(--w-window); box-shadow: var(--w-rim); overflow-wrap: anywhere;
+  box-sizing: border-box; width: min(600px, 94vw); max-height: 88dvh; overflow: auto;
+  padding: 0 16px 16px; border: 2px solid #5268b8; border-radius: 4px; color: var(--w-text);
+  background: var(--w-window); box-shadow: 0 0 0 2px var(--w-ink); overflow-wrap: anywhere;
 }
 .w3d-room::backdrop { background: rgb(4 8 24 / 65%); }
 .w3d-room header, .w3d-room fieldset > div, .w3d-room .w3d-room-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 0; }
@@ -338,6 +347,8 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 .w3d-room h2, .w3d-room span, .w3d-room .w3d-select { flex: 1 1 135px; min-width: 0; }
 .w3d-room fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .w3d-room fieldset > div, .w3d-room .w3d-room-row { border-top: 1px solid #5268b8; }
+/* Where a name and two buttons do not fit a line, the name takes one and the buttons stay together under it. */
+@media (max-width: 600px) { .w3d-room .w3d-room-row:has(> button + button) > span { flex-basis: 100%; } }
 .w3d-room strong, .w3d-room [role=status] { color: var(--w-brand); }
 .w3d-room input::placeholder { color: var(--w-text-2); }
 .w3d-room button:disabled { opacity: .6; }
@@ -398,3 +409,37 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
 .w3d-board-still .w3d-board-fill { transition: none; }
 html[data-motion="off"] .w3d-board-fill { transition: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-board-fill { transition: none; } }
+/* The mark that the screen opens, and its edge while the pointer is on it. */
+.w3d-board-mark {
+  position: absolute; top: 0.08em; right: 0.12em; width: 1em; font-size: 1.9em; line-height: 0.95; font-weight: 700; text-align: center;
+  color: #04201b; background: var(--w-brand); border-radius: 0.12em;
+}
+.w3d-board-hover { box-shadow: 0 0 0 0.25em var(--w-brand); }
+/* The list opened over the stage, at the size of the dashboard's text. */
+.w3d-topics-count { margin-left: 2px; color: var(--w-gold); }
+.w3d-topics-btn[aria-expanded="true"] .w3d-topics-count { color: inherit; }
+.w3d-topics {
+  position: absolute; inset: 8px; z-index: 8; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 14px 16px;
+  font: 1rem/1.5 var(--w-font); color: var(--w-text); background: var(--w-window); box-shadow: var(--w-rim); border-radius: 4px; outline: none;
+}
+.w3d-topics[hidden] { display: none; }
+.w3d-topics-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.w3d-topics-heading { margin: 0; font-family: var(--w-px); font-size: 13px; color: var(--w-gold); }
+.w3d-topics-list { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 0 4px; list-style: none; }
+.w3d-topics-list:focus-visible { outline: 2px solid var(--w-brand); outline-offset: -2px; }
+.w3d-topics-row, .w3d-topics-empty { max-width: 46em; margin: 0 auto; padding: 14px 0; border-top: 1px solid #5268b8; overflow-wrap: anywhere; }
+.w3d-topics-title, .w3d-topics-note { margin: 0; font-size: 1rem; }
+.w3d-topics-title { font-family: var(--w-font); font-weight: 700; line-height: 1.4; letter-spacing: normal; text-transform: none; text-shadow: none; }
+.w3d-topics-owner, .w3d-topics-none { color: var(--w-text-2); }
+.w3d-topics-progress { display: flex; align-items: center; gap: 12px; margin: 6px 0; }
+.w3d-topics-bar { flex: 1; height: 10px; overflow: hidden; background: rgba(255, 255, 255, 0.14); border-radius: 2px; }
+.w3d-topics-fill { display: block; height: 100%; background: #5ad0f0; }
+.w3d-topics-pct { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+.w3d-topics-empty { color: var(--w-text-2); }
+
+/* On a phone nothing that is read is under 11px (the wall's list zooms, so it is left). */
+@media (max-width: 640px) {
+  .w3d-chat-state, .w3d-bubble-name, .w3d-tray-when, .w3d-tray-where, .w3d-card-facts dt, .w3d-card-facts .w3d-card-key,
+  .w3d-card-section-title, .w3d-card-item { font-size: 11px; }
+  .w3d-card-facts dt { letter-spacing: 0; }
+}

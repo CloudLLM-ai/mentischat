@@ -3,7 +3,7 @@
 // COMMANDS table in commands.js, plus a small accessible listbox widget built with DOM text nodes
 // only (never HTML strings).
 
-import { COMMANDS } from './commands.js';
+import { COMMANDS, commandWorks } from './commands.js';
 
 const lower = s => String(s ?? '').toLowerCase();
 const compareNames = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' });
@@ -11,13 +11,11 @@ const compareNames = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'bas
 let nextPaletteId = 0;
 
 /**
- * The commands a chat box accepts in `ctx`:
- * - `ctx.surface === 'dashboard'`: only commands the daemon runs on `POST /rooms/{room}/send` (`/broadcast`).
- * - otherwise (`'world'`): all commands in a room (`ctx.inRoom`), or the island commands when outside.
+ * The commands a message box offers in `ctx`: in a room (`ctx.inRoom`) those that can work there
+ * (`ctx.admin`, `ctx.secure`; see `commandWorks`), elsewhere those that need no room.
  */
 export function commandsFor(ctx = {}) {
-  if (ctx.surface === 'dashboard') return COMMANDS.filter(c => c.dashboard);
-  return ctx.inRoom ? [...COMMANDS] : COMMANDS.filter(c => c.scope === 'any');
+  return COMMANDS.filter(c => (ctx.inRoom ? commandWorks(c, ctx) : c.scope === 'any'));
 }
 
 /** Deduplicate `names` (case-insensitive), drop blanks and any in `exclude`, and sort by name. */
@@ -147,6 +145,8 @@ export function matchPalette(value, ctx = {}) {
     }
     matched = [...prefix, ...contains];
   }
+  // A box that writes to one agent (`ctx.first`) suggests that agent first.
+  if (ctx.first) matched = [...matched].sort((a, b) => (lower(b) === lower(ctx.first)) - (lower(a) === lower(ctx.first)));
   if (!matched.length) return null;
   return {
     mode: 'agent',

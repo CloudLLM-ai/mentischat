@@ -4,28 +4,27 @@
 // Three marks, for the chain of command and room management. A Chief of Staff (`role:
 // chief_of_staff`) wears a dark-charcoal and silver single-ear comms headset with a small boom
 // mic and holds a clipboard at its side, keeping its own head top. A Leader (`role: lead`) wears
-// a tall black top hat and holds a brass megaphone. A room admin (the TUI stars them) wears a
-// police badge on its chest. A Chief of Staff is never a Leader, and either can also be a room
+// a tall black top hat and raises a brass megaphone when it speaks. A room admin (the TUI stars
+// them) wears a police badge on its chest. A Chief of Staff is never a Leader, and either can also be a room
 // admin (wearing the badge on the chest as well). In a hall the Chiefs of Staff and Leaders that
 // are members of that room, and its admins, are marked and sit at the head table; on the island a
 // Chief of Staff anywhere, a Leader in any room it is a member of, and an admin of any room it is
 // in. The Operator is never any of them: the Conductor has his own look.
 //
-// The hat has a gold band where the antenna would be; the brass megaphone has a flared bell rim
-// and a dark pistol grip held up at the shoulder, tipped up and out beside the head, where a
-// chair's back or a table's edge does not hide it. While a bubble of its own is up a Leader
-// brings the megaphone level to its mouth, pointing out, as the Conductor raises his arms. The
-// Chief of Staff's headset and clipboard are marked the same way so they stay clear of chairs and
-// table edges. The badge is a small gold star on the chest, under the face and clear of the arm,
-// megaphone and clipboard; seen from the side a sliver of it shows at the chest's edge, from the
-// back none.
+// The hat has a gold band where the antenna would be. A Leader at rest shows the hat alone, with
+// its own arms; while a bubble of its own is up it raises the megaphone, brass with a flared bell
+// rim and a dark pistol grip, level to its mouth, pointing out, as the Conductor raises his arms.
+// The hat and the megaphone stay clear of a chair's back or a table's edge, and so do the Chief of
+// Staff's headset and clipboard. The badge is a small gold star on the chest, under the face and
+// clear of the arm, megaphone and clipboard; seen from the side a sliver of it shows at the chest's
+// edge, from the back none.
 //
 // The marks are drawn at the atlas's own size, outlined, over the robot's finished picture, in
 // ink letters of their own whose colours are fixed (as the Conductor's are); `O` is the robots'
 // outline and `p P q` their joints, in the agent's colour.
 
-/** The sprite flag of a Leader, in the hat with the megaphone. A Leader whose megaphone is up has
- * the Conductor's raised flag too, 64. A room admin's robot has `BADGE`, 256. A Chief of Staff
+/** The sprite flag of a Leader, in the hat. A Leader whose megaphone is up has the Conductor's
+ * raised flag too, 64. A room admin's robot has `BADGE`, 256. A Chief of Staff
  * has `CHIEF`, 512, which combines with `BADGE` and never with `LEADER`. */
 export const LEADER = 128;
 export const RAISED = 64;
@@ -98,37 +97,11 @@ export const SPEAKING = [
   '...OkKO......',
   '....OO.......',
 ];
-/** The megaphone held lower at the side while resting: the same long bullhorn with widening brass
- * cone, bright flared rim, dark hollow opening and separated dark pistol grip below the cone. */
-export const HELD = [
-  '.........OOO.',
-  '.......OORRKO',
-  '.....OOYYRYKO',
-  '...OOYYyyRYKO',
-  'OOOYYyyyyRYKO',
-  'OkKYyyyyyRYKO',
-  'OKKyyyyynRYKO',
-  'OOOnnnnnnRYKO',
-  '...OOkKOnRYKO',
-  '....OkKOORYKO',
-  '....OkKO.RRKO',
-  '....OKKO.OOO.',
-  '...OkKO......',
-  '...OkKO......',
-  '....OO.......',
-];
-
-/** Each prop of a view, `[rows, x, y]` with `x, y` where its top left goes in the robot's
- * picture (which is `ART` in robots.js, 24 by 42); `rows` may run past the picture into the cell's
- * border. The arm reaches out from the shoulder and closes its hand over the middle of the dark
- * pistol grip, leaving the grip visible both above (under the cone) and below the fist. `down`
- * holds the megaphone lowered at the shoulder; `up` raises it to the mouth. Back mirrors front. */
-const armDown = [
-  '.OOOO.',
-  'OPPPqO',
-  'OPqqOO',
-  '.OO...',
-];
+/** The raised megaphone of each view, `[rows, x, y]` with `x, y` where its top left goes in the
+ * robot's picture (which is `ART` in robots.js, 24 by 42); `rows` may run past the picture into the
+ * cell's border. The arm reaches up from the shoulder and closes its hand over the middle of the
+ * dark pistol grip, leaving the grip visible both above (under the cone) and below the fist. Back
+ * mirrors front. */
 const armUp = [
   '...OOO',
   '..OPqO',
@@ -137,11 +110,6 @@ const armUp = [
   'OPqO..',
   'OqO...',
   '.O....',
-];
-const sideArmDown = [
-  '.OOOO..',
-  'OPPPqOO',
-  '.OOOOOO',
 ];
 const sideArmUp = [
   '....OOO',
@@ -158,14 +126,8 @@ const gripHand = [
 ];
 const ART_W = 24;
 const behind = props => props.map(([rows, x, y]) => [mirror(rows), ART_W - x - rows[0].length, y]);
-const FRONT = {
-  down: [[armDown, 18, 21], [HELD, 18, 10], [gripHand, 21, 20]],
-  up: [[armUp, 18, 16], [SPEAKING, 18, 5], [gripHand, 21, 15]],
-};
-export const PROPS = {
-  down: { front: FRONT.down, side: [[sideArmDown, 16, 20], [HELD, 18, 10], [gripHand, 21, 20]], back: behind(FRONT.down) },
-  up: { front: FRONT.up, side: [[sideArmUp, 16, 15], [SPEAKING, 18, 5], [gripHand, 21, 15]], back: behind(FRONT.up) },
-};
+const FRONT_UP = [[armUp, 18, 16], [SPEAKING, 18, 5], [gripHand, 21, 15]];
+export const MEGAPHONE = { front: FRONT_UP, side: [[sideArmUp, 16, 15], [SPEAKING, 18, 5], [gripHand, 21, 15]], back: behind(FRONT_UP) };
 
 /** The arm that holds the megaphone is raised: `[row, column, ink]` puts `ink` at that place of
  * the robot's body rows (coarse, before `finer`), in place of the hanging arm and its hand. */

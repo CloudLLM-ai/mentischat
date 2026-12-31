@@ -59,7 +59,10 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
-  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
+  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { 'aria-label': 'Manage: room controls (G)', class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
+  d.topicsCount = el('span', { class: 'w3d-topics-count' });
+  d.topics = button('Topics', 'Active topics (T)', () => handlers.topics(), { class: 'w3d-btn w3d-topics-btn', hidden: true, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-keyshortcuts': 'T' });
+  d.topics.append(' ', d.topicsCount);
   d.sound = button('♪ Off', 'Chiptune blips and Conductor footsteps (M)', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.music = button('Music Off', 'Background music (N)', () => handlers.music(), { 'aria-pressed': 'false', 'aria-keyshortcuts': 'N' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
@@ -82,8 +85,9 @@ export function buildHud(root, handlers) {
   d.rooms.addEventListener('change', d.closeMenu);
   d.follow.addEventListener('change', d.closeMenu);
   d.helpBtn.addEventListener('click', d.closeMenu);
+  d.topics.addEventListener('click', d.closeMenu);
   d.bar = el('div', { class: 'w3d-bar' }, d.back, d.place, d.mode, d.counts,
-    el('span', { class: 'w3d-grow' }), d.picks, d.controls, d.speak, d.menuBtn, d.menu);
+    el('span', { class: 'w3d-grow' }), d.picks, d.topics, d.controls, d.speak, d.menuBtn, d.menu);
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
@@ -91,7 +95,7 @@ export function buildHud(root, handlers) {
     d.scrubPlay = button('▶', 'Play the conversation (P)', () => handlers.play(), { class: 'w3d-btn w3d-scrub-play', 'aria-pressed': 'false' }),
     d.scrubRange = el('input', { id: 'w3d-scrub-range', type: 'range', min: '0', max: '0', value: '0', step: '1', 'aria-label': 'Replay the conversation: drag to a message' }),
     d.scrubWhen = el('span', { class: 'w3d-scrub-when' }),
-    d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed' }),
+    d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed', 'aria-label': '1× replay speed' }),
     d.scrubLive = button('Live', 'Back to live', () => handlers.scrub(null)));
   d.scrubRange.addEventListener('input', () => handlers.scrub(Number(d.scrubRange.value)));
 
@@ -99,10 +103,10 @@ export function buildHud(root, handlers) {
 
   // The conversation, beside a hall: the whole log, the replay and the Operator's text box.
   // Closed, a button in the corner it leaves opens it again.
-  d.log = button('Open chat', 'Open the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true, 'aria-expanded': 'false', 'aria-controls': 'w3d-dialog' });
+  d.log = button('Open chat', 'Open the conversation (Tab)', () => handlers.dialog(), { 'aria-label': 'Open chat: the conversation (Tab)', class: 'w3d-btn w3d-log', hidden: true, 'aria-expanded': 'false', 'aria-controls': 'w3d-dialog' });
   d.chatTitle = el('h2', { class: 'w3d-chat-title' });
   d.chatState = el('div', { class: 'w3d-chat-state' });
-  d.dLog = el('ol', { class: 'w3d-chat-log', 'aria-label': 'Messages', 'aria-live': 'polite' });
+  d.dLog = el('ol', { class: 'w3d-chat-log', tabindex: '0', 'aria-label': 'Messages', 'aria-live': 'polite' });
   d.chatFoot = el('div', { class: 'w3d-chat-foot' });
   d.dialog = el('section', { id: 'w3d-dialog', class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
     el('div', { class: 'w3d-chat-head' }, d.chatTitle, button('✕', 'Close the conversation (Esc)', () => handlers.dialog())),
@@ -112,7 +116,7 @@ export function buildHud(root, handlers) {
   // The text box: the Operator speaks.
   d.sayLabel = el('label', { class: 'w3d-say-label', for: 'w3d-say-input' });
   d.sayInput = el('input', { id: 'w3d-say-input', class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', spellcheck: 'true' });
-  d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · /help for commands' });
+  d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · / or /help for commands' });
   d.say = el('form', { class: 'w3d-say', hidden: true }, d.sayLabel,
     el('div', { class: 'w3d-say-row' }, d.sayInput, el('button', { type: 'submit', class: 'w3d-btn', title: 'Send (Enter)', text: 'Send' })),
     d.sayHint);
@@ -128,6 +132,7 @@ export function buildHud(root, handlers) {
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['G', 'manage the room in a hall'],
+        ['T', 'open or close the list of a hall\u2019s active topics (or click its big screen, or Topics in the top bar)'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
@@ -137,9 +142,9 @@ export function buildHud(root, handlers) {
     el('dl', { class: 'w3d-help-touch' },
       ...[
         ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
-        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'],
+        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'], ['Tap the big screen', 'the list of active topics; Topics in the top bar, or under ☰, opens it too'],
         ['Open chat', 'the conversation; type and press Send'], ['◀ Island', 'leave the room'],
-        ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
+        ['☰', 'go to a room, follow an agent, the topics, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
     el('div', { class: 'w3d-help-actions' },
@@ -149,15 +154,13 @@ export function buildHud(root, handlers) {
   // The agent action card: who it is, then what the Operator may do (view.js fills the body).
   d.cardPortrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
   d.cardName = el('h2', { class: 'w3d-card-name' });
-  d.cardRuns = el('div', { class: 'w3d-card-line' });
   d.cardStatus = el('div', { class: 'w3d-card-line' });
   // What it holds: its chain-of-command role and the rooms it administers, with the marks it wears.
-  d.cardQuals = el('div', { class: 'w3d-card-quals' });
-  d.cardKey = el('div', { class: 'w3d-card-line w3d-card-key' });
+  d.cardFacts = el('dl', { class: 'w3d-card-facts' });
   d.cardBody = el('div', { class: 'w3d-card-body' });
   d.card = el('section', { class: 'w3d-card', hidden: true, role: 'dialog', 'aria-label': 'Agent', 'aria-modal': 'false' },
-    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardRuns, d.cardStatus, d.cardQuals, d.cardKey)),
-    d.cardBody);
+    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardStatus)),
+    d.cardFacts, d.cardBody);
 
   d.toast = el('div', { class: 'w3d-toast', role: 'status', 'aria-live': 'polite' });
   d.live = el('div', { class: 'w3d-sr', 'aria-live': 'polite' });

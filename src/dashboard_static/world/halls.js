@@ -11,7 +11,7 @@
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
 import { isStadium } from './layout.js';
 import { courts, stands } from './stadium.js';
-import { TOPIC_AREA } from './topics.js';
+import { BIG_SCREEN, TOPIC_AREA } from './topics.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
 const HALF = 104, WALL = 66;
@@ -249,10 +249,7 @@ function furnishings(look, size, colors, seats) {
   return g;
 }
 
-/** The big screen on the back wall, in art units across its face from the middle and up from the
- * floor. The Mentis mark (and a members-only room's padlock) fill its left part; the room's
- * active topics are shown over the rest (`TOPIC_AREA`, topics.js). */
-export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
+export { BIG_SCREEN };
 
 /** The big screen: the Mentis mark on a dark screen, a padlock under it in a members-only room,
  * and the dark area the topics are laid over. `mark` is `{ runs, width, height }`, runs

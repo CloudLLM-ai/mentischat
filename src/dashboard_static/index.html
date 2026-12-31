@@ -119,22 +119,56 @@ import('/dashboard/assets/world/topics.js').then(m => { TOPICS = m; if (typeof s
 // The mark of the maker of each agent's model on its avatar is the World's (world/providers.js).
 let PROVIDERS = null;
 import('/dashboard/assets/world/providers.js').then(m => { PROVIDERS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
-// The slash-command palette is shared with the 3D World (world/palette.js).
-let PALETTE = null, chatPalette = null, chatPaletteInput = null;
-import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; wireChatPalette(); }, () => {});
-function wireChatPalette() {
-  const form = $('chat-form'), text = $('chat-text');
-  if (!PALETTE || !form || !text) {
-    if (chatPalette && !text) { chatPalette.dispose(); chatPalette = null; chatPaletteInput = null; }
-    return;
+// Every message box reads a typed line with the World's command table (world/commands.js) and
+// offers its slash-command palette (world/palette.js).
+let CMD = null, PALETTE = null;
+import('/dashboard/assets/world/commands.js').then(m => { CMD = m; }, () => {});
+import('/dashboard/assets/world/palette.js').then(m => { PALETTE = m; ['chat', 'note', 'mail'].forEach(wirePalette); }, () => {});
+// The box `<id>-text` of the form `<id>-form`, once each.
+function wirePalette(id) {
+  const form = $(id + '-form'), text = $(id + '-text');
+  if (PALETTE && form && text && !text.palette) text.palette = PALETTE.attachPalette(text, { anchor: form, context: () => paletteContext(id) });
+}
+// What a box's palette offers and suggests: the room page's box is in its room, the others in none.
+function paletteContext(id) {
+  const agents = state.overview.agents;
+  const named = role => agents.filter(a => MentisAgents.role(a) === role).map(a => a.name);
+  const everywhere = { inRoom: false, operator: me(), agents: agents.map(a => a.name), chiefs: named('chief_of_staff'), leads: named('lead') };
+  const r = id === 'chat' && state.overview.rooms.find(x => lower(x.room) === lower(state.room));
+  if (!r) return everywhere;
+  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted,
+    members: r.members.map(m => m.agent), invited: r.invited, banned: r.banned.map(b => b.agent) };
+}
+// What a line typed in a box in `room` (null for none) is; `to` is who a direct message box
+// writes to. Until the command table has loaded, a line that starts with "/" waits.
+function readLine(value, room, to = null) {
+  if (CMD) return CMD.parseInput(value, room, to);
+  if (value.trimStart().startsWith('/')) return { kind: 'error', message: 'Commands are still loading. Try again.' };
+  return to ? { kind: 'direct', to, text: value } : { kind: 'send', text: value };
+}
+// A broadcast goes out through any room the operator is seated in.
+const broadcastRoom = () => state.overview.rooms.find(r => r.signed && !r.encrypted && r.members.some(m => isMe(m.agent)))?.room;
+// What Kick and Ban ask first, from a member's menu and from a typed command.
+const removalQuestion = (op, agent, room) => op === 'kick'
+  ? `Kick ${agent} from the room ${room}? ${agent} leaves the room and the room is told. It can join again unless the room is private.`
+  : `Ban ${agent} from the room ${room}? It is removed and its name and key cannot join again until unbanned.`;
+// Run a slash command typed in a box, through what the buttons run. True when it was done, so the
+// box empties; a cancelled or refused one keeps its text.
+async function runCommand(cmd, room) {
+  switch (cmd.kind) {
+    case 'help': toast(CMD.HELP); return false;
+    case 'error': toast(cmd.message, false); return false;
+    case 'role': return roleAction(cmd.id, cmd.agent);
+    case 'broadcast': {
+      const via = room || broadcastRoom();
+      if (!via) { toast('There is no room the Operator can post in.', false); return false; }
+      return roomOp('send', null, { text: `/broadcast ${cmd.text}` }, via);
+    }
+    case 'op':
+      if ((cmd.op === 'kick' || cmd.op === 'ban') && !window.confirm(removalQuestion(cmd.op, cmd.agent, room))) return false;
+      return roomOp(cmd.op, cmd.agent, cmd.reason ? { reason: cmd.reason } : undefined, room);
+    default: return false;
   }
-  if (chatPaletteInput === text) return;
-  if (chatPalette) chatPalette.dispose();
-  chatPaletteInput = text;
-  chatPalette = PALETTE.attachPalette(text, {
-    anchor: form,
-    context: () => ({ surface: 'dashboard', inRoom: true, operator: me() }),
-  });
 }
 const chainTitle = () => ROLE?.CHAIN_SECTION_TITLE || 'Chain of command';
 const roomTitle = () => ROLE?.ROOM_SECTION_TITLE || 'Chatroom Management';
@@ -150,12 +184,13 @@ function roleItems(a) {
 }
 async function roleAction(id, name) {
   const req = ROLE?.roleRequest(id, name);
-  if (!req) return;
+  if (!req) return false;
   try {
     await post(req.path, req.body);
     toast(ROLE.roleResultText(id, name));
     await refreshOverview(true);
-  } catch (e) { toast(ROLE.roleFailureText(id, name, e), false); }
+    return true;
+  } catch (e) { toast(ROLE.roleFailureText(id, name, e), false); return false; }
 }
 
 // Every request goes through here: one fetch, the CSRF header, and a 401
@@ -549,7 +584,7 @@ function portrait(name) {
 // An agent's role as a badge: purple for Chief of Staff, gold for Leader, quiet grey for Member.
 const ROLE_BADGES = {
   chief_of_staff: '<span class="badge badge-purple" title="Chief of Staff: speaks for the human and may make Leaders and Members">chief of staff</span>',
-  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat and a megaphone in the World)">lead</span>',
+  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat in the World, and a megaphone while it speaks)">lead</span>',
   member: '<span class="badge badge-gray" title="An ordinary agent">member</span>',
 };
 const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];
@@ -728,11 +763,12 @@ function messageForm(id, to, { text = '', busy = false, hint = '' } = {}) {
   return `<form id="${id}-form" class="fields message-form">${to}
         <label class="grow">Message<textarea id="${id}-text" name="text" rows="1" maxlength="65536" aria-describedby="${id}-hint">${esc(text)}</textarea></label>
         <button class="btn btn-primary" type="submit" id="${id}-send"${busy ? ' disabled' : ''}>Send</button></form>
-      <p class="hint" id="${id}-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line.${hint}</p>`;
+      <p class="hint" id="${id}-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. Type <code>/</code> for the commands.${hint}</p>`;
 }
 function wireMessageForm(id, send) {
   const form = $(id + '-form'), text = $(id + '-text');
-  text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); } });
+  wirePalette(id);
+  text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.defaultPrevented && !text.palette?.isOpen()) { ev.preventDefault(); form.requestSubmit(); } });
   form.addEventListener('submit', ev => { ev.preventDefault(); if (text.value.trim()) send(text.value); });
 }
 
@@ -762,16 +798,31 @@ function drawNote() {
 function sendNote(text) {
   const to = state.note.to;
   if (state.note.sending || !to) return;
-  if (to === EVERY_AGENT) return askEveryAgent(text);
+  const cmd = readLine(text, null, to);
+  if (cmd.kind !== 'direct') return noteCommand(text, cmd);
+  if (to === EVERY_AGENT) return askEveryAgent(text, cmd.text);
   const agent = state.overview.agents.find(a => a.name === to);
   return deliverNote(text, async () => {
-    await post('/direct', { to, text });
+    await post('/direct', { to, text: cmd.text });
     return { ok: true, text: `Sent to ${agent ? agentLabel(agent) : to}.` };
   });
 }
 
-// Ask before messaging everyone, with the number of agents the daemon has now.
-async function askEveryAgent(text) {
+// A slash command typed in the Overview's box. The text stays unless it was done.
+async function noteCommand(typed, cmd) {
+  const n = state.note;
+  n.sending = true;
+  n.result = null;
+  drawNote();
+  const done = await runCommand(cmd, null);
+  n.sending = false;
+  if (done && n.text === typed) n.text = '';
+  drawNote();
+}
+
+// Ask before messaging everyone, with the number of agents the daemon has now. `typed` is what the
+// box holds, `text` what they get.
+async function askEveryAgent(typed, text) {
   const n = state.note;
   n.sending = true;
   n.result = null;
@@ -784,7 +835,7 @@ async function askEveryAgent(text) {
   n.sending = false;
   drawNote();
   if (!total || state.view !== 'overview') return;
-  askFirst(MentisAgents.sendAllCopy(total), () => deliverNote(text, async () => {
+  askFirst(MentisAgents.sendAllCopy(total), () => deliverNote(typed, async () => {
     const result = MentisAgents.sendAllResult(await post('/direct/all', { text }));
     // The next message to everyone, or a second try, is a new choice.
     n.to = '';
@@ -1015,7 +1066,7 @@ function renderRoom() {
     const chain = god || self ? '' : menuSection(chainTitle(), roleItems(known));
     const roomActions = god || !manage ? '' : menuSection(roomTitle(),
       (m.role === 'admin' ? act('demote', roomDemoteLabel(), 'It can post but not run the room') : act('promote', roomPromoteLabel(), 'It can invite, kick, ban and pause'))
-      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true, ` data-confirm="Kick ${a} from the room ${esc(r.room)}? ${a} leaves the room and the room is told. It can join again unless the room is private."`) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="Ban ${a} from the room ${esc(r.room)}? It is removed and its name and key cannot join again until unbanned."`) : ''));
+      + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true, ` data-confirm="${esc(removalQuestion('kick', m.agent, r.room))}"`) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="${esc(removalQuestion('ban', m.agent, r.room))}"`) : ''));
     const items = chain + roomActions;
     const actions = god || !items ? '' : menu('Manage', items, m.agent);
     const badge = known && MentisAgents.role(known) !== 'member' ? ` ${roleBadge(known)}` : '';
@@ -1148,12 +1199,8 @@ async function roomOp(op, agent, extra, inRoom) {
   const room = inRoom || state.room;
   try {
     const done = await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
-    if (op === 'send' && done && done.summary) toast(done.summary);
-    if (op === 'send') {
-      const key = lower(room);
-      if (state.drafts[key] === extra.text) delete state.drafts[key];
-      if (lower(state.room || '') === key && $('chat-text')?.value === extra.text) $('chat-text').value = '';
-    } else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} the room ${room}`));
+    if (op === 'send') { if (done && done.summary) toast(done.summary); }
+    else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} the room ${room}`));
     await refreshOverview(true);
     loadChat(false);
     return true;
@@ -1290,27 +1337,32 @@ function drawChat(r, st, held = null) {
     if (lower(c.room || '') === lower(r.room)) markShown(r.room, c.messages);
     return;
   }
-  slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}">${log}</div>
+  slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}" tabindex="0" role="region" aria-label="Messages">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
       <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message ${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
       <button class="btn btn-primary" type="submit">Send</button></form>
-      <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
+      <p class="hint" id="chat-hint"><kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> breaks a line. Type <code>/</code> for the commands; <code>/broadcast TEXT</code> posts to every signed room that is not end-to-end encrypted.</p>`}</div>`;
   const logEl = $('chat-log'); logEl.scrollTop = held ?? logEl.scrollHeight;
   if (lower(c.room || '') === lower(r.room)) markShown(r.room, c.messages);
   const form = $('chat-form');
   if (form) {
     const text = $('chat-text');
-    wireChatPalette();
+    wirePalette('chat');
     text.addEventListener('input', () => { state.drafts[lower(r.room)] = text.value; });
-    text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.defaultPrevented && !chatPalette?.isOpen()) { ev.preventDefault(); form.requestSubmit(); } });
+    text.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey && !ev.defaultPrevented && !text.palette?.isOpen()) { ev.preventDefault(); form.requestSubmit(); } });
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       const value = text.value;
       const key = lower(r.room);
-      if (!value.trim() || state.sending.has(key)) return;
+      const cmd = readLine(value, r.room);
+      if (cmd.kind === 'none' || state.sending.has(key)) return;
       state.sending.add(key);
       try {
-        await roomOp('send', null, { text: value }, r.room);
+        const done = cmd.kind === 'send' ? await roomOp('send', null, { text: cmd.text }, r.room) : await runCommand(cmd, r.room);
+        if (done) {
+          if (state.drafts[key] === value) delete state.drafts[key];
+          if (lower(state.room || '') === key && $('chat-text')?.value === value) $('chat-text').value = '';
+        }
       } finally {
         state.sending.delete(key);
         if (state.view === 'rooms' && lower(state.room || '') === key) $('chat-text')?.focus();
@@ -1378,19 +1430,23 @@ function renderMail() {
   const m = state.mail;
   const held = heldScroll('mail-log', 'mail');
   app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
-    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" data-of="mail" tabindex="0" aria-label="Messages"></div>
+    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" data-of="mail" tabindex="0" role="region" aria-label="Messages"></div>
       ${messageForm('mail', `<label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>`, { hint: ' "Bad signature" marks a message that does not match its sender\'s key.' })}</div></section>`;
   drawMail();
   if (held !== null) $('mail-log').scrollTop = held;
   $('mail-to').addEventListener('input', ev => { state.mailTo = ev.target.value; });
   wireMessageForm('mail', async value => {
     const to = $('mail-to').value.trim(), text = $('mail-text');
-    if (!to) return;
+    if (!to || state.sending.has('mail:')) return;
+    const cmd = readLine(value, null, to);
+    state.sending.add('mail:');
     try {
-      await post('/direct', { to, text: value });
-      text.value = '';
-      loadMail(false);
-    } catch (e) { toast(e.message, false); }
+      const done = cmd.kind === 'direct' ? Boolean(await post('/direct', { to, text: cmd.text })) : await runCommand(cmd, null);
+      if (done) {
+        if (text.value === value) text.value = '';
+        loadMail(false);
+      }
+    } catch (e) { toast(e.message, false); } finally { state.sending.delete('mail:'); }
     text.focus();
   });
 }
@@ -1793,18 +1849,18 @@ function renderStats() {
   const rooms = (d.topRooms || []).map(r => `
     <tr>
       <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
-      <td class="n mono">${r.msgsSent}</td>
-      <td class="n mono">${r.msgsDelivered}</td>
-      <td class="n mono">${bytes(r.bytesSent)}</td>
-      <td class="n mono">${r.joins}${roomChanges(r)}</td>
+      <td class="n mono" data-label="Sent">${r.msgsSent}</td>
+      <td class="n mono" data-label="Delivered">${r.msgsDelivered}</td>
+      <td class="n mono" data-label="Bytes">${bytes(r.bytesSent)}</td>
+      <td class="n mono" data-label="Joins">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
     <tr>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
-      <td class="n mono">${a.msgsSent}</td>
-      <td class="n mono">${a.msgsReceived}</td>
-      <td class="n mono">${a.wsConnects}</td>
-      <td class="n mono">${bytes(a.bytesSent)}</td>
+      <td class="n mono" data-label="Sent">${a.msgsSent}</td>
+      <td class="n mono" data-label="Received">${a.msgsReceived}</td>
+      <td class="n mono" data-label="Connects">${a.wsConnects}</td>
+      <td class="n mono" data-label="Bytes">${bytes(a.bytesSent)}</td>
     </tr>`).join('');
   const events = (d.recentEvents || []).slice(0, 25).map(ev => `
     <tr>
@@ -1825,18 +1881,18 @@ function renderStats() {
     <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
     <div>
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Top rooms"><table class="count-table"><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Top agents"><table class="count-table"><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
     <div>
       <div class="panel"><h2>How long delivery took</h2><p class="hint">${num(lat.samples)} deliver${lat.samples === 1 ? 'y' : 'ies'} measured.</p>
-        <div class="table-wrap"><table><tbody>${latRows}</tbody></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Latency"><table><tbody>${latRows}</tbody></table></div>
       </div>
       <div class="panel"><h2>Recent events</h2>
-        ${events ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
+        ${events ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Events"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
       </div>
     </div>`;
 }
@@ -2208,7 +2264,8 @@ document.addEventListener('click', ev => {
 function typing() {
   if (document.querySelector('details.menu[open]')) return true;
   const a = document.activeElement;
-  return a && app.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName)
+  // An OPTION holds the focus while a list the page styles itself is open.
+  return a && app.contains(a) && ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'].includes(a.tagName)
     && (a.type !== 'checkbox' || a.id === 'previews');
 }
 
@@ -2364,6 +2421,8 @@ setInterval(() => {
 }, 2000);
 
 document.addEventListener('keydown', ev => {
+  // The keys of an open list are the list's: Escape closes it and nothing behind it.
+  if (ev.target.tagName === 'OPTION') return;
   if (ev.key === 'Escape' && state.openMsg && state.view === 'activity' && $('log-modal').hidden && $('agent-modal').hidden && !document.body.classList.contains('nav-open')) { closeMessage(); return; }
   if (ev.key === 'Escape' && document.body.classList.contains('nav-open')) { closeNav(); document.querySelector('.nav-toggle').focus(); }
   if (ev.key === 'Escape' && !$('log-modal').hidden) $('log-modal').hidden = true;

@@ -1820,18 +1820,18 @@ function renderStats() {
   const rooms = (d.topRooms || []).map(r => `
     <tr>
       <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
-      <td class="n mono">${r.msgsSent}</td>
-      <td class="n mono">${r.msgsDelivered}</td>
-      <td class="n mono">${bytes(r.bytesSent)}</td>
-      <td class="n mono">${r.joins}${roomChanges(r)}</td>
+      <td class="n mono" data-label="Sent">${r.msgsSent}</td>
+      <td class="n mono" data-label="Delivered">${r.msgsDelivered}</td>
+      <td class="n mono" data-label="Bytes">${bytes(r.bytesSent)}</td>
+      <td class="n mono" data-label="Joins">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
     <tr>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
-      <td class="n mono">${a.msgsSent}</td>
-      <td class="n mono">${a.msgsReceived}</td>
-      <td class="n mono">${a.wsConnects}</td>
-      <td class="n mono">${bytes(a.bytesSent)}</td>
+      <td class="n mono" data-label="Sent">${a.msgsSent}</td>
+      <td class="n mono" data-label="Received">${a.msgsReceived}</td>
+      <td class="n mono" data-label="Connects">${a.wsConnects}</td>
+      <td class="n mono" data-label="Bytes">${bytes(a.bytesSent)}</td>
     </tr>`).join('');
   const events = (d.recentEvents || []).slice(0, 25).map(ev => `
     <tr>

@@ -811,3 +811,15 @@ test('Log out is the last control in the sidebar, with a pixel exit door left of
   assert.doesNotMatch(nav, /\sstyle="/, 'the sidebar takes its look from the shared theme');
   assert.match(theme, /#logout\[hidden\] \{ display: none; \}/);
 });
+
+test('each figure of a Stats table is named, for the rows a phone shows as blocks', () => {
+  const { app, context, state } = page();
+  state.stats.data = {
+    totals: {}, persistent: false,
+    topRooms: [{ room: 'app-team', msgsSent: 1, msgsDelivered: 2, bytesSent: 3, joins: 4 }],
+    topAgents: [{ agent: 'Vega', msgsSent: 1, msgsReceived: 2, wsConnects: 3, bytesSent: 4 }],
+  };
+  context.renderStats();
+  assert.deepEqual([...app.innerHTML.matchAll(/data-label="(\w+)"/g)].map(m => m[1]),
+    ['Sent', 'Delivered', 'Bytes', 'Joins', 'Sent', 'Received', 'Connects', 'Bytes']);
+});

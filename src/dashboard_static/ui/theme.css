@@ -634,7 +634,9 @@ a.stat-link:focus-visible { outline-offset: -3px; }
   .agents-table th, .agents-table .sort-btn { white-space: normal; text-align: left; }
   .agents-table .row-actions { flex-direction: column; align-items: stretch; gap: 6px; }
   .agents-table .row-actions .menu > summary { width: 100%; }
-  .agents-table td.runs { white-space: nowrap; }
+  /* A harness and a model keep their own lines, and a long one wraps between its parts before the table outgrows the page. */
+  .agents-table td.runs { min-width: 200px; overflow-wrap: anywhere; }
+  .overview-table td.runs { min-width: 150px; }
   .agents-table td.n small { display: block; min-width: 84px; white-space: normal; }
   .overview-table td.details { width: 96px; }
   .overview-table .more summary { justify-content: flex-start; }
@@ -648,6 +650,8 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 @media (min-width: 1200px) and (max-width: 1439px) {
   .agents-table .wide { display: none; }
   .agents-table .under-name { display: block; font-size: var(--small); color: var(--text-2); }
+  .overview-table:has(details.more[open]) td.agent-name { min-width: 150px; }
+  .overview-table tr:has(details.more[open]) td.details { width: 136px; min-width: 136px; }
 }
 @media (min-width: 821px) and (max-width: 1439px) {
   .rooms-table .wide { display: none; }
@@ -689,9 +693,13 @@ a.stat-link:focus-visible { outline-offset: -3px; }
 @media (max-width: 600px) {
   .agents-sort { flex: 1 1 100%; }
   .count-table small { display: block; white-space: normal; }
-  .env-table, .env-table tbody, .env-table tr, .env-table td { display: block; }
-  .env-table thead { display: none; }
-  .env-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }
+  .env-table, .env-table tbody, .env-table tr, .env-table td, .count-table, .count-table tbody, .count-table tr, .count-table td { display: block; }
+  .env-table thead, .count-table thead { display: none; }
+  .count-table td { padding: 3px 0; border: 0; }
+  .count-table td[data-label] { display: grid; grid-template-columns: 1fr auto; justify-items: end; gap: 0 12px; }
+  .count-table td[data-label]::before { content: attr(data-label); justify-self: start; font-family: var(--px-sm); font-size: 0.88rem; color: var(--blue); }
+  .count-table td[data-label] > small { grid-column: 1 / -1; }
+  .env-table tr, .count-table tr { padding: 12px; border-bottom: 2px solid var(--edge-mid); }
   .env-table td { padding: 5px 0; border: 0; }
   .env-table tr[class] > td { background: none; box-shadow: none; }
   .env-row-live { box-shadow: inset 4px 0 0 var(--green); }

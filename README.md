@@ -425,6 +425,8 @@ commands that need none. `/kick` and `/ban` ask first, and `//` sends a message
 that starts with `/`. The arrow
 keys scroll the log while it has the focus, and Esc closes it; with the focus
 elsewhere Esc, or walking out through the door, goes back to the island.
+The **Camera** button (or **C**) opens a pad to rotate, tilt, roll, zoom, drag
+and reset the view, which stays open or hidden as you left it in this browser.
 The minimap moves the camera, an agent can be followed,
 and chiptune blips (off by default, **♪** in the bar or **M**) mark new messages
 and play quiet synthesized footsteps for the Conductor that change with the

@@ -1,6 +1,9 @@
 // The camera pad shares the World's frame clock, including its pause when the view closes.
 import { el } from './hud.js';
 
+/** `localStorage` key remembering whether the camera pad is open (`'open'` or `'closed'`). */
+export const PAD_KEY = 'mentis-world-camera-pad';
+
 export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
   const pad = el('div', { class: 'w3d-pad', role: 'group', 'aria-label': 'Camera controls' });
   const grid = el('div', { class: 'w3d-pad-grid' });
@@ -89,8 +92,14 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
     toggle.setAttribute('aria-expanded', String(open));
   };
   const focus = () => (grid.hidden ? toggle : grid.firstChild).focus({ preventScroll: true });
-  toggle.onclick = () => { expand(true); focus(); };
-  fold.onclick = () => { expand(false); focus(); };
+  // Opening or hiding it is remembered in this browser.
+  const choose = open => {
+    expand(open);
+    try { localStorage.setItem(PAD_KEY, open ? 'open' : 'closed'); } catch { /* for this visit */ }
+    focus();
+  };
+  toggle.onclick = () => choose(true);
+  fold.onclick = () => choose(false);
   // The keys that work the pad's own buttons stay here; every other key is the World's.
   const toWorld = () => stage.parentElement.focus({ preventScroll: true });
   pad.addEventListener('keydown', e => {
@@ -101,7 +110,9 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
   // A mouse or touch click hands the keys straight back; a keyboard press, which has no click
   // count, keeps the focus where it is.
   pad.addEventListener('click', e => { if (e.detail) toWorld(); });
-  expand(stage.clientWidth > 640);
+  let kept = null;
+  try { kept = localStorage.getItem(PAD_KEY); } catch { /* storage is off: start closed */ }
+  expand(kept === 'open');
   pad.append(toggle, grid);
   stage.append(pad);
   return {

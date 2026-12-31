@@ -153,3 +153,33 @@ test('a mouse or touch click gives the keys back to the World, and the keyboard 
   pad.fire('click', { detail: 1 });
   assert.equal(stage.parentElement.focused, true);
 });
+
+test('the camera pad is closed on a first visit and then stays as it was left', t => {
+  const kept = new Map();
+  globalThis.localStorage = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) };
+  t.after(() => { delete globalThis.localStorage; });
+  const wide = () => {
+    const stage = Object.assign(new Element(), { clientWidth: 1440, clientHeight: 900, parentElement: new Element() });
+    cameraPad(stage, new OrbitCamera(), { stopFollowing() {}, reset() {}, signal: new AbortController().signal });
+    return stage.firstChild.children;
+  };
+  globalThis.document = { createElement: () => new Element() };
+  globalThis.window = new EventTarget();
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  let [toggle, grid] = wide();
+  assert.ok(grid.hidden && !toggle.hidden, 'closed on a first visit, on a wide screen too');
+  toggle.fire('click');
+  [toggle, grid] = wide();
+  assert.ok(!grid.hidden && toggle.hidden, 'left open');
+  grid.children.find(b => b['aria-label'] === 'Hide camera controls').fire('click');
+  [toggle, grid] = wide();
+  assert.ok(grid.hidden && !toggle.hidden, 'left hidden');
+});
+
+test('the camera pad still opens and closes when the browser refuses storage', t => {
+  globalThis.localStorage = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+  t.after(() => { delete globalThis.localStorage; });
+  const { grid } = mount(t);
+  grid.children.find(b => b['aria-label'] === 'Hide camera controls').fire('click');
+  assert.ok(grid.hidden);
+});

@@ -3,16 +3,17 @@
 import { el } from './hud.js';
 import { requestFor, SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { confirmCopy } from './agentmenu.js';
+import { insigniaCells } from './leaders.js';
 import {
   CHAIN_SECTION_TITLE,
   ROOM_SECTION_TITLE,
-  ROLE_LABELS,
   ROOM_ROLE_LABELS,
   ROLE_ACTIONS,
   agentRole,
   isRoleAction,
   roleActionIds,
   roleActionLabel,
+  roleBadges,
   roleRequest,
   roleResultText,
   roleFailureText,
@@ -72,6 +73,35 @@ const labels = {
 
 function button(text, onclick, label = text) {
   return el('button', { type: 'button', class: 'w3d-btn', text, onclick, 'aria-label': label });
+}
+
+function badgeCanvas(kind) {
+  const art = insigniaCells(kind);
+  if (!art) return null;
+  const px = 2, c = el('canvas', { class: 'w3d-insignia', 'aria-hidden': 'true' });
+  c.width = art.width * px;
+  c.height = art.height * px;
+  const g = c.getContext?.('2d');
+  if (g) for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
+  return c;
+}
+
+function badgeNode(b) {
+  const count = b.count != null ? el('span', { class: 'role-badge-count w3d-role-badge-count', 'aria-hidden': 'true', text: String(b.count) }) : null;
+  return el('span', {
+    class: `role-badge w3d-role-badge role-badge-${b.id}`,
+    tabindex: '0',
+    role: 'img',
+    'aria-label': b.label,
+    'aria-describedby': 'role-tip',
+    'data-role-tip': b.tip,
+  }, badgeCanvas(b.icon), count);
+}
+
+function memberSpan(agent, spec) {
+  const badges = roleBadges(spec);
+  return el('span', { class: 'w3d-room-who' }, el('span', { text: agent }),
+    badges.length ? el('span', { class: 'role-badges w3d-role-badges' }, ...badges.map(badgeNode)) : null);
 }
 
 /** A native modal keeps Tab and Escape local to the hall controls. */
@@ -183,7 +213,7 @@ export class RoomPanel {
     if (chainMembers.length) {
       for (const { agent, chainRole, chainActions } of chainMembers) {
         const row = el('div', { class: 'w3d-room-row' },
-          el('span', { text: `${agent} · ${ROLE_LABELS[chainRole]}` }),
+          memberSpan(agent, { chainRole }),
           ...chainActions.map(op => {
             const text = roleActionLabel(op, chainRole);
             return button(text, () => this.run(op, { agent }), `${text} ${agent}`);
@@ -221,7 +251,7 @@ export class RoomPanel {
     if (m.invited.length) roomSection.append(el('p', { text: 'Invited · ' + m.invited.join(', ') }));
     roomSection.append(el('h4', { text: `Members (${m.members.length})` }));
     for (const { agent, role, actions } of m.members) {
-      const row = el('div', { class: 'w3d-room-row' }, el('span', { text: `${agent} · ${role}` }));
+      const row = el('div', { class: 'w3d-room-row' }, memberSpan(agent, { chainRole: null, roomRole: role, room: m.room }));
       const buttons = actions.map(op => button(labels[op], () => {
         if (op !== 'kick' && op !== 'ban') return this.run(op, { agent });
         const cancel = button('Cancel', () => { row.replaceChildren(...original); buttons[actions.indexOf(op)].focus(); });

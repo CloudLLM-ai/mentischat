@@ -154,3 +154,226 @@ export function roleFailureText(id, name, error) {
     default: return `Could not change ${name}'s role: ${why}`;
   }
 }
+
+const plural = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Which rooms `name` administers and how many others it is a participant in, from either the
+ * World's `Map` of rooms (`{ name, members: string[], admins: string[] }`) or the dashboard
+ * overview's array (`{ room, members: [{ agent, role }] }`). Sorted case-insensitively.
+ */
+export function agentRoomStanding(rooms, name) {
+  const key = String(name ?? '').toLowerCase();
+  const admin = [];
+  let other = 0;
+  const list = rooms instanceof Map ? [...rooms.values()] : Array.isArray(rooms) ? rooms : [];
+  for (const r of list) {
+    const roomName = r?.name ?? r?.room;
+    const members = r?.members || [];
+    if (members.length && typeof members[0] === 'object') {
+      const seat = members.find(m => String(m?.agent ?? '').toLowerCase() === key);
+      if (!seat) continue;
+      if (seat.role === 'admin') admin.push(roomName);
+      else if (seat.role === 'participant') other += 1;
+    } else {
+      if (!members.some(m => String(m).toLowerCase() === key)) continue;
+      if ((r?.admins || []).some(m => String(m).toLowerCase() === key)) admin.push(roomName);
+      else other += 1;
+    }
+  }
+  admin.sort((a, b) => String(a).toLowerCase().localeCompare(String(b).toLowerCase()));
+  return { admin, other };
+}
+
+/**
+ * Plain-text overlay explanation (one or two lines, no emoji) for a role badge: what the role is,
+ * who granted it or who can, and what it lets the agent do.
+ */
+/** The Leaders' system room by its title, read from the one place that writes it (ui/agents.js). */
+function stadiumTitle() {
+  return globalThis.MentisAgents?.SYSTEM_ROOMS?.['leaders-league']?.title || 'Leaders-League';
+}
+
+export function roleOverlayText(kind, info = {}) {
+  switch (kind) {
+    case 'chief_of_staff':
+      return 'Chief of Staff — appointed by the operator.\nSpeaks for the human and can make Leaders and Members.';
+    case 'lead':
+      return `Leader — granted by the operator or a Chief of Staff.\nRuns a project's agents and sits in the ${stadiumTitle()}.`;
+    case 'operator':
+      return 'Operator (Conductor) — the daemon\'s administrator.\nAdmin of every signed, unencrypted room; can appoint Chiefs of Staff, Leaders and room admins, and cannot be removed.';
+    case 'admin': {
+      const rooms = Array.isArray(info.rooms) ? info.rooms.filter(Boolean) : [];
+      const other = Number(info.other) || 0;
+      if (rooms.length) {
+        const extra = other > 0 ? ` (participant in ${plural(other, 'other room')})` : '';
+        return `Admin of ${rooms.join(', ')}${extra} — granted by the operator or a room admin.\nCan invite, kick, ban, promote, demote and pause there.`;
+      }
+      if (info.room) {
+        return `Admin of ${info.room} — granted by the operator or a room admin.\nCan invite, kick, ban, promote, demote and pause this room.`;
+      }
+      return 'Room Admin — granted by the operator or a room admin.\nCan invite, kick, ban, promote, demote and pause the room.';
+    }
+    case 'participant': {
+      if (info.room) return `Participant in ${info.room} — ordinary room member.\nCan read and post in this room.`;
+      const n = Number(info.count ?? info.other) || 0;
+      if (n > 0) return `Participant in ${plural(n, 'room')} — ordinary room member.\nCan read and post there.`;
+      return 'Participant — ordinary room member.\nCan read and post in the room.';
+    }
+    default:
+      return '';
+  }
+}
+
+/**
+ * Compact role badges for an agent or room member: `[{ id, icon, label, count, tip }]`.
+ * Chain-of-command insignia (`headset` for Chief of Staff, `hat` for Leader, none for Member)
+ * and room-management insignia (`operator` for Operator/Conductor, `badge` for room Admin, with a
+ * count when admin of more than one room). Plain members with no admin seats get `[]`.
+ */
+export function roleBadges(spec = {}) {
+  if (!spec) return [];
+  if (spec.operator || spec.roomRole === 'operator') {
+    return [{
+      id: 'operator',
+      icon: 'operator',
+      label: 'Operator (Conductor)',
+      count: null,
+      tip: roleOverlayText('operator'),
+    }];
+  }
+  const out = [];
+  const chain = spec.chainRole === null ? 'member' : agentRole(spec.chainRole ?? spec);
+  if (chain === 'chief_of_staff') {
+    out.push({
+      id: 'chief_of_staff',
+      icon: 'headset',
+      label: 'Chief of Staff',
+      count: null,
+      tip: roleOverlayText('chief_of_staff'),
+    });
+  } else if (chain === 'lead') {
+    out.push({
+      id: 'lead',
+      icon: 'hat',
+      label: 'Leader',
+      count: null,
+      tip: roleOverlayText('lead'),
+    });
+  }
+  if (spec.roomRole === 'admin') {
+    out.push({
+      id: 'admin',
+      icon: 'badge',
+      label: spec.room ? `Admin of ${spec.room}` : 'Room Admin',
+      count: null,
+      tip: roleOverlayText('admin', { room: spec.room }),
+    });
+  } else if (Array.isArray(spec.adminRooms) && spec.adminRooms.length > 0) {
+    const rooms = spec.adminRooms;
+    const other = Number(spec.otherRooms) || 0;
+    out.push({
+      id: 'admin',
+      icon: 'badge',
+      label: rooms.length > 1 ? `Admin in ${rooms.length} rooms` : `Admin of ${rooms[0]}`,
+      count: rooms.length > 1 ? rooms.length : null,
+      tip: roleOverlayText('admin', { rooms, other }),
+    });
+  }
+  return out;
+}
+
+/**
+ * Clamp a floating role overlay of `width`×`height` inside a `vw`×`vh` viewport, placed above
+ * `anchor` (`{ left, top, bottom, width }` or `{ x, y }`) when room allows, else below it.
+ */
+export function roleTipPosition(anchor, width, height, vw, vh) {
+  const gap = 8;
+  const cx = anchor.left != null ? anchor.left + (anchor.width || 0) / 2 : anchor.x;
+  const topRef = anchor.top != null ? anchor.top : anchor.y;
+  const botRef = anchor.bottom != null ? anchor.bottom : anchor.y;
+  const left = Math.max(gap, Math.min(Math.round(cx - width / 2), vw - width - gap));
+  const above = Math.round(topRef - height - 10);
+  const below = Math.round(botRef + 10);
+  const top = above >= gap ? above : Math.min(below, Math.max(gap, vh - height - gap));
+  return { left, top: Math.max(gap, top) };
+}
+
+/**
+ * Shared hover, focus and tap overlay controller for `[data-role-tip]` badges when the World runs
+ * outside index.html. Moves the tooltip into an open modal `<dialog>` when needed so it never sits
+ * behind the top layer, closes on Escape before underlying controls, and hides on tap elsewhere.
+ */
+export function bindRoleTips(root, tipEl) {
+  if (!root || root.__mentisRoleTips) return () => {};
+  const tip = tipEl || root.getElementById?.('role-tip');
+  if (!tip) return () => {};
+  root.__mentisRoleTips = true;
+  let active = null;
+  const mark = target => {
+    if (!target) return null;
+    const direct = target.closest?.('[data-role-tip]');
+    if (direct && !direct.hidden && direct.dataset?.roleTip) return direct;
+    const nested = target.matches?.('.nav-links a') && target.querySelector?.('.nav-count[data-role-tip]:not([hidden])');
+    return nested && nested.dataset?.roleTip ? nested : null;
+  };
+  const hide = () => {
+    if (active) tip.hidden = true;
+    active = null;
+  };
+  const show = el => {
+    if (!el || !el.dataset?.roleTip) return hide();
+    const host = el.closest?.('dialog[open]') || root.body;
+    if (host && tip.parentNode !== host) host.appendChild(tip);
+    if (active !== el) {
+      active = el;
+      tip.textContent = el.dataset.roleTip;
+      tip.hidden = false;
+    }
+    const box = el.getBoundingClientRect();
+    const docEl = root.documentElement || {};
+    const vw = docEl.clientWidth || globalThis.innerWidth || 800;
+    const vh = docEl.clientHeight || globalThis.innerHeight || 600;
+    const pos = roleTipPosition(box, tip.offsetWidth, tip.offsetHeight, vw, vh);
+    tip.style.left = pos.left + 'px';
+    tip.style.top = pos.top + 'px';
+  };
+  root.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'touch' && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target));
+  });
+  root.addEventListener('pointerout', e => {
+    if (e.pointerType !== 'touch' && active && mark(e.relatedTarget) !== active) hide();
+  });
+  root.addEventListener('pointerdown', e => {
+    const m = mark(e.target);
+    if (!m) { hide(); return; }
+    if (e.pointerType === 'touch' && active === m) { hide(); return; }
+    show(m);
+  });
+  root.addEventListener('focusin', e => {
+    const m = mark(e.target);
+    if (m) show(m);
+    else hide();
+  });
+  root.addEventListener('focusout', e => {
+    if (active && !mark(e.relatedTarget)) hide();
+  });
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && active && !tip.hidden) {
+      hide();
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  globalThis.addEventListener?.('resize', hide);
+  globalThis.addEventListener?.('scroll', () => {
+    if (!active) return;
+    if (root.activeElement && (root.activeElement === active || root.activeElement.contains?.(active))) {
+      const r = active.getBoundingClientRect();
+      const vh = root.documentElement?.clientHeight || globalThis.innerHeight || 600;
+      if (r.bottom > 0 && r.top < vh) { show(active); return; }
+    }
+    hide();
+  }, true);
+  return hide;
+}

@@ -190,8 +190,31 @@
 }
 .w3d-card[hidden] { display: none; }
 .w3d-card-head { display: flex; gap: 12px; align-items: center; }
-.w3d-card-who { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.w3d-card-who { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.w3d-card-name-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .w3d-card-name { margin: 0; font-family: var(--w-px); font-size: 12px; color: var(--w-gold); overflow-wrap: anywhere; }
+.w3d-card-badges, .w3d-role-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.w3d-card-badges[hidden] { display: none; }
+.w3d-role-badge {
+  display: inline-flex; align-items: center; gap: 3px; padding: 2px 4px; cursor: help;
+  background: #060a20; border: 1px solid #3a54b4; border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--w-ink); line-height: 1;
+}
+.w3d-role-badge.role-badge-chief_of_staff { border-color: #c3a6ff; }
+.w3d-role-badge.role-badge-lead { border-color: var(--w-gold); }
+.w3d-role-badge.role-badge-admin { border-color: #ffc83c; }
+.w3d-role-badge.role-badge-operator { border-color: var(--w-brand); }
+.w3d-role-badge:hover, .w3d-role-badge:focus-visible { border-color: var(--w-gold); background: #1c2d78; }
+.w3d-role-badge:focus-visible { outline: 2px solid var(--w-gold); outline-offset: 1px; }
+.w3d-role-badge-count { font-family: var(--w-px-sm); font-size: 10px; line-height: 1; color: var(--w-gold); }
+.w3d-role-tip {
+  position: fixed; z-index: 1200; pointer-events: none; width: max-content; max-width: min(36ch, calc(100vw - 16px));
+  overflow-wrap: anywhere; white-space: pre-line; padding: 9px 11px;
+  background: #142058; color: var(--w-text); border: 2px solid var(--w-brand); border-radius: 3px;
+  box-shadow: 0 0 0 2px var(--w-ink), 4px 4px 0 1px rgba(4, 8, 24, 0.75);
+  font: 13px/1.45 var(--w-font);
+}
+.w3d-room-who { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .w3d-card-line { font-size: 12px; color: var(--w-text-2); overflow-wrap: anywhere; }
 /* The card's facts, in two columns. */
 .w3d-card-facts {
@@ -247,6 +270,7 @@ html[data-motion="off"] .w3d-toast { transition: none; }
   .w3d-btn, .w3d-select, .w3d-say-input { min-height: 44px; min-width: 44px; }
   .w3d-card-item, .w3d-chat-line { min-height: 44px; }
   .w3d-scrub input { height: 44px; }
+  .w3d-role-badge { padding: 4px 6px; }
 }
 
 /* A narrow bar: see fitBar in view.js. */
@@ -446,7 +470,7 @@ html[data-motion="off"] .w3d-board-fill { transition: none; }
 /* On a phone nothing that is read is under 11px (the wall's list zooms, so it is left). */
 @media (max-width: 640px) {
   .w3d-chat-state, .w3d-bubble-name, .w3d-tray-when, .w3d-tray-where, .w3d-card-facts dt, .w3d-card-facts .w3d-card-key,
-  .w3d-card-section-title, .w3d-card-item { font-size: 11px; }
+  .w3d-card-section-title, .w3d-card-item, .w3d-role-badge-count { font-size: 11px; }
   .w3d-card-facts dt { letter-spacing: 0; }
 }
 

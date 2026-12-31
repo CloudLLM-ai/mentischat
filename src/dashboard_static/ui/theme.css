@@ -157,7 +157,7 @@ nav { position: sticky; top: 0; z-index: 100; display: flex; flex-wrap: wrap; al
 #version { font-family: var(--px-sm); font-size: 0.75rem; font-weight: 400; line-height: 1; letter-spacing: 0.04em; color: var(--text-3); text-shadow: none; white-space: nowrap; }
 #version[hidden] { display: none; }
 .nav-links { display: flex; flex-wrap: wrap; }
-.nav-links a { position: relative; display: flex; align-items: center; min-height: var(--tap); padding: 6px 12px 6px 26px; font-family: var(--px-sm); font-size: 0.93rem; font-weight: 700; color: var(--text-2); white-space: nowrap; }
+.nav-links a { position: relative; display: flex; align-items: center; gap: 6px; min-height: var(--tap); padding: 6px 12px 6px 26px; font-family: var(--px-sm); font-size: 0.93rem; font-weight: 700; color: var(--text-2); white-space: nowrap; }
 .nav-links a:hover { color: var(--amber); }
 .nav-links a.active { color: var(--text); text-shadow: 2px 2px 0 var(--ink); }
 /* The arrow points at what is chosen and, fainter, at what would be. */
@@ -408,6 +408,32 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .badge-gold { --c: var(--gold); }
 .pill-btn { --c: var(--amber); min-height: var(--tap); cursor: pointer; font-weight: 700; }
 .pill-btn:hover { color: var(--amber-ink); background: var(--amber); }
+/* Compact role insignia badges (Chief of Staff headset, Leader top hat, Admin star, Operator bow tie) and their overlay. */
+.role-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; vertical-align: middle; }
+.role-badge {
+  display: inline-flex; align-items: center; gap: 3px; padding: 2px 4px; cursor: help;
+  background: var(--well); border: 1px solid var(--edge-mid); border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--ink); line-height: 1; vertical-align: middle;
+}
+.role-badge-chief_of_staff { border-color: var(--violet); }
+.role-badge-lead { border-color: var(--gold); }
+.role-badge-admin { border-color: var(--amber); }
+.role-badge-operator { border-color: var(--brand); }
+.role-badge:hover, .role-badge:focus-visible { border-color: var(--amber); background: var(--panel-hi); }
+.role-badge:focus-visible { outline: 2px solid var(--amber); outline-offset: 1px; }
+.role-insignia { display: block; flex: none; width: 18px; height: 14px; image-rendering: pixelated; }
+.role-badge-count { font-family: var(--px-sm); font-size: 0.72rem; line-height: 1; color: var(--gold); }
+.member-name { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.role-tip {
+  position: fixed; z-index: 1200; pointer-events: none; width: max-content; max-width: min(36ch, calc(100vw - 16px));
+  overflow-wrap: anywhere; white-space: pre-line; padding: 9px 11px;
+  background: var(--panel); color: var(--text); border: 2px solid var(--brand); border-radius: 3px;
+  box-shadow: 0 0 0 2px var(--ink), 4px 4px 0 1px rgba(4, 8, 24, 0.75);
+  font: var(--small)/1.45 var(--font);
+}
+@media (pointer: coarse) {
+  .role-badge { padding: 4px 6px; }
+}
 
 /* ── Buttons ──────────────────────────────────────────────────────────── */
 .btn {
@@ -617,7 +643,7 @@ dialog textarea { display: block; width: calc(100% - 32px); margin: 16px; font-f
 
 /* ── Agents page, the totals' links and the confirm window ────────────── */
 .hud-row { position: relative; }
-.nav-count { margin-left: 8px; color: var(--amber); }
+.nav-links .nav-count { margin: 0 0 0 4px; padding: 0 5px 1px; font-size: 0.72rem; line-height: 1.45; flex: none; }
 .hud-link { color: inherit; text-decoration: none; }
 .hud-link::after { content: ""; position: absolute; inset: -4px -6px; }
 .hud-row:hover, .hud-row:focus-within { background: rgba(143, 176, 255, 0.16); }
@@ -689,6 +715,9 @@ a.stat-link:focus-visible { outline-offset: -3px; }
   .agents-table th[scope="rowgroup"] { padding: 6px 0; background: none; border: 0; }
   .agents-table td { padding: 4px 0; border: 0; white-space: normal; }
   .agents-table td[data-label] { display: flex; justify-content: space-between; gap: 12px; text-align: right; }
+  .agents-table td.agent-role { justify-content: flex-start; text-align: left; }
+  .agents-table td.agent-role::before { display: none; }
+  .agents-table td.role-empty { display: none; }
   .agents-table td.details { display: block; text-align: left; }
   .agents-table td.actions { width: auto; margin-top: auto; padding-top: 10px; }
   .agents-table .statuses { justify-content: flex-end; }

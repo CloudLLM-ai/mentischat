@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 import * as roleaction from '../src/dashboard_static/world/roleaction.js';
+import * as leaders from '../src/dashboard_static/world/leaders.js';
 
 const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
@@ -24,7 +25,8 @@ function overview({ withRole = false } = {}) {
   vm.runInContext(script, context);
   if (withRole) {
     context.__role = roleaction;
-    vm.runInContext('ROLE = __role;', context);
+    context.__leaders = leaders;
+    vm.runInContext('ROLE = __role; LEADERS = __leaders;', context);
   }
   const state = vm.runInContext('state', context);
   state.overview = {
@@ -81,17 +83,29 @@ test('the Overview filters and groups by Chief of Staff, Leader and Member in ch
   assert.doesNotMatch(leads, /Chief-Alpha|Claude-Rigel|aria-label="Worker"/);
 });
 
-test('every row of both agent tables shows CHIEF OF STAFF, LEAD or MEMBER in a column of its own', () => {
-  const {state, context} = overview();
+test('both agent tables show compact role insignia badges (none for plain members) and keep directory roles', () => {
+  const {state, context} = overview({ withRole: true });
+  state.overview.rooms = [
+    { room: 'ops', members: [{ agent: 'Vega', role: 'admin' }, { agent: 'Rigel', role: 'participant' }] },
+    { room: 'studio', members: [{ agent: 'Vega', role: 'admin' }, { agent: 'Alpha', role: 'participant' }] },
+  ];
   const [chief, lead, member, silent] = state.overview.agents;
   for (const keys of ['OVERVIEW_COLUMNS', 'AGENT_COLUMNS'].map(name => vm.runInContext(name, context))) {
     assert.equal(keys[1], 'role');
-    const cell = a => context.agentCells(a, keys).match(/<td data-label="Role">([\s\S]*?)<\/td>/)[1];
-    assert.match(cell(chief), /badge-purple"[^>]*>chief of staff<\/span><small[^>]*>director<\/small>/);
-    assert.match(cell(lead), /badge-yellow"[^>]*>lead<\/span><small[^>]*>maintainer<\/small>/, 'the directory role is under the badge');
-    assert.match(cell(member), /badge-gray"[^>]*>member<\/span><small[^>]*>editor<\/small>/);
-    assert.match(cell(silent), /badge-gray"[^>]*>member<\/span><\/span>$/, 'no directory role, no second line');
-    assert.doesNotMatch(context.agentCells(chief, keys).split('</td>')[0], /badge/, 'no badge in the name cell');
+    const row = a => context.agentCells(a, keys);
+    const cell = a => row(a).match(/<td data-label="Role"[^>]*>([\s\S]*?)<\/td>/)[1];
+    assert.match(cell(chief), /role-badge-chief_of_staff[^>]*aria-label="Chief of Staff"[^>]*aria-describedby="role-tip"/);
+    assert.match(cell(chief), /<svg class="role-insignia"[^>]*>[\s\S]*<\/svg>/);
+    assert.match(cell(chief), /<small[^>]*>director<\/small>/);
+    assert.match(cell(lead), /role-badge-lead[^>]*aria-label="Leader"/);
+    assert.match(cell(lead), /role-badge-admin[^>]*aria-label="Admin in 2 rooms"[^>]*data-role-tip="Admin of ops, studio/);
+    assert.match(cell(lead), /<span class="role-badge-count" aria-hidden="true">2<\/span>/);
+    assert.match(cell(lead), /<small[^>]*>maintainer<\/small>/, 'the directory role stays under the badges');
+    assert.doesNotMatch(cell(member), /role-badge/, 'plain member has no role badge');
+    assert.match(cell(member), /<small[^>]*>editor<\/small>/);
+    assert.equal(cell(silent), '', 'plain member with no directory role shows nothing extra');
+    assert.match(row(silent), /class="agent-role role-empty"/, 'empty role cell hidden in mobile card layout');
+    assert.doesNotMatch(row(chief).split('</td>')[0], /role-badge/, 'no badge in the name cell');
   }
   assert.match(context.agentHeads(vm.runInContext('AGENT_COLUMNS', context), {key: 'role', dir: 'asc'}), /aria-sort="ascending"><button[^>]*data-key="role"/);
 });

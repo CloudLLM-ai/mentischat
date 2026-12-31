@@ -113,7 +113,7 @@ function fakePanel(t, api) {
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 
-test('panel renders two titled sections (Chain of command, Chatroom Management) with exact labels per role', t => {
+test('panel renders two titled sections (Chain of command, Chatroom Management) with compact role badges and exact labels per role', t => {
   const panel = fakePanel(t, null);
   panel.render(roomControls(overview(), 'main hall'));
   const sections = panel.body.children.filter(c => c['aria-label'] === 'Chain of command' || c['aria-label'] === 'Chatroom Management');
@@ -122,21 +122,28 @@ test('panel renders two titled sections (Chain of command, Chatroom Management) 
   assert.equal(chainSec.children[0].textContent, 'Chain of command');
   assert.equal(roomSec.children[0].textContent, 'Chatroom Management');
 
-  // Chain of command rows: One (Chief of Staff), Two (Leader), Seven (Member); no Conductor.
+  const rowSummary = r => [
+    r.children[0].children[0]?.textContent,
+    r.children[0].all().filter(n => n['data-role-tip']).map(n => n['aria-label']),
+    ...r.children.slice(1).map(b => b.textContent),
+  ];
+
+  // Chain of command rows: One (Chief of Staff badge), Two (Leader badge), Seven (Member: no badge); no Conductor.
   const chainRows = chainSec.children.slice(1);
-  assert.deepEqual(chainRows.map(r => [r.children[0].textContent, ...r.children.slice(1).map(b => b.textContent)]), [
-    ['One · Chief of Staff', 'Make Leader', 'Demote Chief of Staff to Member'],
-    ['Two · Leader', 'Make Chief of Staff', 'Demote Leader to Member'],
-    ['Seven · Member', 'Make Chief of Staff', 'Make Leader'],
+  assert.deepEqual(chainRows.map(rowSummary), [
+    ['One', ['Chief of Staff'], 'Make Leader', 'Demote Chief of Staff to Member'],
+    ['Two', ['Leader'], 'Make Chief of Staff', 'Demote Leader to Member'],
+    ['Seven', [], 'Make Chief of Staff', 'Make Leader'],
   ]);
 
-  // Chatroom Management member buttons use Make Admin / Demote Admin to Participant.
-  const oneRow = roomSec.all().find(x => x.children[0]?.textContent === 'One · admin');
-  const twoRow = roomSec.all().find(x => x.children[0]?.textContent === 'Two · participant');
-  const opRow = roomSec.all().find(x => x.children[0]?.textContent === 'conductor · operator');
-  assert.deepEqual(oneRow.children.slice(1).map(b => b.textContent), ['Demote Admin to Participant', 'Kick', 'Ban']);
-  assert.deepEqual(twoRow.children.slice(1).map(b => b.textContent), ['Make Admin', 'Kick', 'Ban']);
-  assert.deepEqual(opRow.children.slice(1).map(b => b.textContent), []);
+  // Chatroom Management member rows show compact badges (Operator, Admin, none for Participant).
+  const byName = name => roomSec.all().find(x => x.className === 'w3d-room-row' && x.children[0]?.children?.[0]?.textContent === name);
+  const oneRow = byName('One');
+  const twoRow = byName('Two');
+  const opRow = byName('conductor');
+  assert.deepEqual(rowSummary(oneRow), ['One', ['Admin of Main hall'], 'Demote Admin to Participant', 'Kick', 'Ban']);
+  assert.deepEqual(rowSummary(twoRow), ['Two', [], 'Make Admin', 'Kick', 'Ban']);
+  assert.deepEqual(rowSummary(opRow), ['conductor', ['Operator (Conductor)']]);
 });
 
 test('kick and ban require an explicit second click, and cancel restores the row', t => {
@@ -145,7 +152,8 @@ test('kick and ban require an explicit second click, and cancel restores the row
   panel.run = (...args) => calls.push(args);
   for (const op of ['Kick', 'Ban']) {
     panel.render(roomControls(overview(), 'main hall'));
-    const row = panel.body.all().find(x => x.children[0]?.textContent === 'Two · participant');
+    const roomSec = panel.body.children.find(c => c['aria-label'] === 'Chatroom Management');
+    const row = roomSec.all().find(x => x.className === 'w3d-room-row' && x.children[0]?.children?.[0]?.textContent === 'Two');
     row.press(op);
     row.press('Cancel');
     row.press(op);

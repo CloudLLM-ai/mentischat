@@ -40,8 +40,8 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
     <a class="link" href="#world" data-view="world" title="The rooms and agents in 3D, live: walk into a room to watch it and speak as the Conductor">World</a>
     <a class="link" href="#agents" data-view="agents" title="Every agent in a sortable table, with the operator's actions: disconnect, kick, deregister, delete">Agents</a>
-    <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms<span class="nav-count" id="rooms-count" hidden></span></a>
-    <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail<span class="nav-count" id="mail-count" hidden></span></a>
+    <a class="link" href="#rooms" data-view="rooms" title="Every room: create one, open it to read and post, and run it as its admin">Rooms<span class="badge badge-yellow nav-count" id="rooms-count" hidden aria-describedby="role-tip"></span></a>
+    <a class="link" href="#mail" data-view="mail" title="The operator's signed direct messages, both ways">Mail<span class="badge badge-yellow nav-count" id="mail-count" hidden aria-describedby="role-tip"></span></a>
     <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
     <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
     <a class="link" href="#stats" data-view="stats" title="Traffic, delivery latency and the busiest rooms and agents">Stats</a>
@@ -104,15 +104,17 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
   </div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="role-tip" class="role-tip" role="tooltip" hidden></div>
 <script>
 'use strict';
 
-// Chain-of-command actions on an agent are defined once, in the World's roleaction.js (also used
-// by the World's card, its Hall Manage panel, and /chief, /lead, /member, /unlead), loaded as a
-// module before the first draw.
-let ROLE = null;
-// A page drawn before it arrives is drawn again once it has.
+// Chain-of-command actions and role badge overlays are defined once, in the World's roleaction.js
+// and leaders.js (shared with the World's card, its Hall Manage panel, and /chief, /lead, /member,
+// /unlead), loaded as modules before the first draw.
+let ROLE = null, LEADERS = null;
+// A page drawn before they arrive is drawn again once they have.
 import('/dashboard/assets/world/roleaction.js').then(m => { ROLE = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
+import('/dashboard/assets/world/leaders.js').then(m => { LEADERS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
 // A room's active topics are shown as the World's big screen shows them (world/topics.js).
 let TOPICS = null;
 import('/dashboard/assets/world/topics.js').then(m => { TOPICS = m; if (typeof state !== 'undefined' && state.overview) redraw(); }, () => {});
@@ -327,12 +329,6 @@ function bytes(n) {
 }
 function clock(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString(); }
 function fp(f) { return f ? `<span class="fp" title="${esc(f)}">${esc(f.split(' ').slice(0, 2).join(' '))}…</span>` : '<span class="muted">no key</span>'; }
-function role(r) {
-  if (r === 'operator') return '<span class="badge badge-gold" title="The daemon\'s administrator: admin of every signed room that is not end-to-end encrypted, and cannot be removed there">operator</span>';
-  if (r === 'admin') return '<span class="badge badge-orange">admin</span>';
-  if (r === 'participant') return '<span class="badge badge-gray">participant</span>';
-  return '<span class="badge badge-gray">unsigned</span>';
-}
 // System rooms are the daemon's own (the room's `system` field): its members follow the chain of
 // command and nobody joins, leaves, invites, kicks, bans or deletes by hand, so no management
 // controls are offered for them. The operator posts there as the Conductor.
@@ -591,13 +587,30 @@ function portrait(name) {
   return `<span class="portrait" aria-hidden="true">${avatarSvg(name)}</span>`;
 }
 
-// An agent's role as a badge: purple for Chief of Staff, gold for Leader, quiet grey for Member.
-const ROLE_BADGES = {
-  chief_of_staff: '<span class="badge badge-purple" title="Chief of Staff: speaks for the human and may make Leaders and Members">chief of staff</span>',
-  lead: '<span class="badge badge-yellow" title="A Leader: coordinates other agents (a top hat in the World, and a megaphone while it speaks)">lead</span>',
-  member: '<span class="badge badge-gray" title="An ordinary agent">member</span>',
+// Compact role insignia with hover/focus/tap overlays (world/roleaction.js + world/leaders.js).
+// Plain members with no chain-of-command or room-admin standing render nothing extra.
+function renderRoleBadges(badges) {
+  if (!badges || !badges.length) return '';
+  return `<span class="role-badges">${badges.map(b => {
+    const icon = LEADERS ? LEADERS.insigniaSvg(b.icon) : '';
+    const count = b.count != null ? `<span class="role-badge-count" aria-hidden="true">${esc(b.count)}</span>` : '';
+    return `<span class="role-badge role-badge-${esc(b.id)}" tabindex="0" role="img" aria-label="${esc(b.label)}" aria-describedby="role-tip" data-role-tip="${esc(b.tip)}">${icon}${count}</span>`;
+  }).join('')}</span>`;
+}
+const roleBadge = a => {
+  if (!ROLE) return '';
+  const standing = ROLE.agentRoomStanding(state.overview?.rooms || [], a.name);
+  return renderRoleBadges(ROLE.roleBadges({ role: MentisAgents.role(a), adminRooms: standing.admin, otherRooms: standing.other }));
 };
-const roleBadge = a => ROLE_BADGES[MentisAgents.role(a)];
+function memberRoleBadges(m, known, roomName) {
+  if (!ROLE) return '';
+  return renderRoleBadges(ROLE.roleBadges({
+    operator: m.role === 'operator',
+    role: known ? MentisAgents.role(known) : 'member',
+    roomRole: m.role,
+    room: roomName,
+  }));
+}
 
 // The columns of the agent tables (Agents, and the Overview's table), each defined once: its
 // label, the class of its cells and what a cell shows. `agentHeads` and `agentCells` draw the
@@ -606,7 +619,16 @@ const dash = '<span class="muted">—</span>';
 const AGENT_CELLS = {
   name: { label: 'Name', cls: 'agent-name', cell: (a, keys) => `<span class="who">${avatarSvg(a.name)}<strong>${esc(agentLabel(a))}</strong></span>${a.directory ? `<small class="route muted">Route · ${esc(a.name)}</small>` : ''}${underName(a, keys)}` },
   about: { label: 'Name', cls: 'agent-name', cell: (a, keys) => `${AGENT_CELLS.name.cell(a, keys)}${a.description ? `<small class="about muted">${esc(a.description)}</small>` : ''}` },
-  role: { label: 'Role', cell: a => `<span>${roleBadge(a)}${a.directory?.role ? `<small class="dir-role muted" title="Its role in the local directory">${esc(a.directory.role)}</small>` : ''}</span>` },
+  role: {
+    label: 'Role',
+    cls: 'agent-role',
+    empty: a => !roleBadge(a) && !a.directory?.role,
+    cell: a => {
+      const badges = roleBadge(a);
+      const dir = a.directory?.role ? `<small class="dir-role muted" title="Its role in the local directory">${esc(a.directory.role)}</small>` : '';
+      return badges || dir ? `<span>${badges}${dir}</span>` : '';
+    },
+  },
   project: { label: 'Project', cls: 'wide', cell: a => a.directory?.project ? esc(a.directory.project) : dash },
   provider: { label: 'Provider', cls: 'wide', cell: a => a.provider ? esc(a.provider) : dash },
   harness: { label: 'Harness / model', cls: 'runs', cell: a => `<span>${formatMeta(a.harnessName, a.harnessVersion)}<br>${formatMeta(a.modelName, a.modelVersion)}</span>` },
@@ -628,7 +650,8 @@ function agentHeads(keys, sort) {
 }
 function agentCells(a, keys) {
   return keys.map(key => {
-    const { label, cls, has, cell } = AGENT_CELLS[key], classes = [cls, has && has(a) ? 'has' : ''].filter(Boolean).join(' ');
+    const { label, cls, has, empty, cell } = AGENT_CELLS[key];
+    const classes = [cls, has && has(a) ? 'has' : '', empty && empty(a) ? 'role-empty' : ''].filter(Boolean).join(' ');
     return `<td${cls === 'agent-name' ? '' : ` data-label="${label}"`}${classes ? ` class="${classes}"` : ''}>${cell(a, keys)}</td>`;
   }).join('');
 }
@@ -1080,8 +1103,13 @@ function renderRoom() {
       + (!self && groupOk ? act('kick', 'Kick', 'Removes it. It can join again', true, ` data-confirm="${esc(removalQuestion('kick', m.agent, r.room))}"`) + act('ban', 'Ban', 'Removes it, and its name and key cannot join again', true, ` data-confirm="${esc(removalQuestion('ban', m.agent, r.room))}"`) : ''));
     const items = chain + roomActions;
     const actions = god || !items ? '' : menu('Manage', items, m.agent);
-    const badge = known && MentisAgents.role(known) !== 'member' ? ` ${roleBadge(known)}` : '';
-    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><strong>${self ? `You (${a})` : a}</strong>${badge}<small title="${esc(m.fingerprint || '')}">${{ operator: 'Operator', admin: 'Admin', participant: 'Participant' }[m.role] || 'Unsigned'}${m.unread && !self ? ` · ${unreadLink(m.agent, `${m.unread} unread`)}` : ''} · ${m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key'}</small></span></span>${actions}</li>`;
+    const badge = memberRoleBadges(m, known, r.room);
+    const meta = [
+      m.role === 'unsigned' ? 'Unsigned' : '',
+      m.unread && !self ? unreadLink(m.agent, `${m.unread} unread`) : '',
+      m.fingerprint ? esc(m.fingerprint.split(' ').slice(0, 2).join(' ')) + '…' : 'no key',
+    ].filter(Boolean).join(' · ');
+    return `<li><span class="who">${avatarSvg(m.agent, god || self)}<span><span class="member-name"><strong>${self ? `You (${a})` : a}</strong>${badge ? ` ${badge}` : ''}</span><small title="${esc(m.fingerprint || '')}">${meta}</small></span></span>${actions}</li>`;
   }).join('');
   const inRoom = new Set(r.members.map(m => lower(m.agent)).concat(r.invited.map(lower)));
   const standingText = {
@@ -1863,50 +1891,102 @@ function statsTipPosition(x, y, width, height, vw, vh) {
   return { left, top: Math.max(8, top) };
 }
 
-function bindStatsTips(root) {
+function bindOverlayTips(root, { tipId, attr, match, useAnchorBox = false, captureEscape = false }) {
   let active;
-  const mark = target => target?.closest?.('[data-stats-tip]');
   function hide() {
-    if (active && $('stats-tip')) $('stats-tip').hidden = true;
+    const tip = $(tipId);
+    if (active && tip) tip.hidden = true;
     active = null;
   }
   function show(el, pointer) {
-    if (!el) return hide();
-    const tip = $('stats-tip');
+    const text = el?.dataset?.[attr];
+    if (!el || !text) return hide();
+    const tip = $(tipId);
+    if (!tip) return;
+    const host = useAnchorBox && (el.closest?.('dialog[open]') || document.body);
+    if (host && tip.parentNode !== host) host.appendChild?.(tip);
     if (active !== el) {
       active = el;
-      tip.textContent = el.dataset.statsTip;
+      tip.textContent = text;
       tip.hidden = false;
     }
-    const box = pointer ? null : el.getBoundingClientRect();
-    const x = pointer ? pointer.clientX : box.left + box.width / 2;
-    const y = pointer ? pointer.clientY : box.top;
+    const box = (useAnchorBox || !pointer) ? el.getBoundingClientRect() : null;
+    const x = box ? box.left + box.width / 2 : pointer.clientX;
+    const y = box ? box.top : pointer.clientY;
     // innerWidth includes a desktop scrollbar that can obscure the right edge.
     const { clientWidth, clientHeight } = document.documentElement;
     const pos = statsTipPosition(x, y, tip.offsetWidth, tip.offsetHeight, clientWidth, clientHeight);
-    if (box && pos.top > box.top) pos.top = Math.min(box.bottom + 14, clientHeight - tip.offsetHeight - 8);
+    if (box && pos.top > box.top) pos.top = Math.min(box.bottom + (useAnchorBox ? 10 : 14), clientHeight - tip.offsetHeight - 8);
     tip.style.left = pos.left + 'px';
     tip.style.top = pos.top + 'px';
   }
   root.addEventListener('pointerover', e => {
-    if (e.pointerType !== 'touch' && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target), e);
+    if (e.pointerType !== 'touch' && match(e.target) !== match(e.relatedTarget)) show(match(e.target), e);
   });
-  root.addEventListener('pointermove', e => {
-    if (active && e.pointerType !== 'touch' && mark(e.target) === active) show(active, e);
-  });
+  if (!useAnchorBox) {
+    root.addEventListener('pointermove', e => {
+      if (active && e.pointerType !== 'touch' && match(e.target) === active) show(active, e);
+    });
+  }
   root.addEventListener('pointerout', e => {
-    if (e.pointerType !== 'touch' && active && mark(e.relatedTarget) !== active) hide();
+    if (e.pointerType !== 'touch' && active && match(e.relatedTarget) !== active) hide();
   });
-  root.addEventListener('pointerdown', e => show(mark(e.target), e));
+  root.addEventListener('pointerdown', e => {
+    const m = match(e.target);
+    if (useAnchorBox && e.pointerType === 'touch' && active && m === active) { hide(); return; }
+    show(m, e);
+  });
   root.addEventListener('focusin', e => {
-    if (mark(e.target) !== active) show(mark(e.target));
+    const m = match(e.target);
+    if (m !== active) show(m);
   });
-  root.addEventListener('focusout', e => { if (mark(e.target) === active) hide(); });
-  root.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
+  root.addEventListener('focusout', e => {
+    if (active && (!useAnchorBox ? match(e.target) === active : !match(e.relatedTarget))) hide();
+  });
+  root.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && active) {
+      const wasOpen = !$(tipId)?.hidden;
+      hide();
+      if (captureEscape && wasOpen) { e.preventDefault?.(); e.stopPropagation?.(); }
+    }
+  }, captureEscape);
   window.addEventListener('resize', hide);
-  window.addEventListener('scroll', hide, true);
+  window.addEventListener('scroll', () => {
+    if (!active) return;
+    if (useAnchorBox && document.activeElement && (document.activeElement === active || document.activeElement.contains?.(active))) {
+      const r = active.getBoundingClientRect();
+      if (r.bottom > 0 && r.top < document.documentElement.clientHeight) { show(active); return; }
+    }
+    hide();
+  }, true);
+  return hide;
+}
+
+function bindStatsTips(root) {
+  return bindOverlayTips(root, {
+    tipId: 'stats-tip',
+    attr: 'statsTip',
+    match: target => target?.closest?.('[data-stats-tip]'),
+  });
+}
+
+function bindRoleTips(root) {
+  root.__mentisRoleTips = true;
+  return bindOverlayTips(root, {
+    tipId: 'role-tip',
+    attr: 'roleTip',
+    match: target => {
+      const direct = target?.closest?.('[data-role-tip]');
+      if (direct && !direct.hidden && direct.dataset?.roleTip) return direct;
+      const nested = target?.matches?.('.nav-links a') && target.querySelector?.('.nav-count[data-role-tip]:not([hidden])');
+      return nested && nested.dataset?.roleTip ? nested : null;
+    },
+    useAnchorBox: true,
+    captureEscape: true,
+  });
 }
 bindStatsTips(document);
+bindRoleTips(document);
 
 function renderTimelineSvg(points) {
   if (!points || !points.length) return '<p class="muted">No traffic buckets recorded in this window yet.</p>';
@@ -2709,8 +2789,24 @@ function showTotals(o) {
   $('hud-rooms').textContent = n((o.rooms || []).length);
   $('hud-unread').textContent = n(o.unread);
   const badge = (id, waiting, what) => {
-    $(id).hidden = !waiting;
-    $(id).innerHTML = waiting ? `<span aria-hidden="true">${n(waiting)}</span><span class="visually-hidden">, ${n(waiting)} unread ${what}${waiting === 1 ? '' : 's'}</span>` : '';
+    const el = $(id);
+    if (!el) return;
+    const tip = waiting ? `${n(waiting)} unread ${what}${waiting === 1 ? '' : 's'}` : '';
+    el.hidden = !waiting;
+    if (waiting) {
+      if (el.setAttribute) el.setAttribute('data-role-tip', tip);
+      else (el.dataset ??= {}).roleTip = tip;
+      el.innerHTML = `<span aria-hidden="true">${n(waiting)} unread</span><span class="visually-hidden">, ${tip}</span>`;
+    } else {
+      if (el.removeAttribute) el.removeAttribute('data-role-tip');
+      else if (el.dataset) delete el.dataset.roleTip;
+      el.innerHTML = '';
+    }
+    const link = el.parentElement;
+    if (link?.setAttribute) {
+      if (waiting) link.setAttribute('aria-describedby', 'role-tip');
+      else link.removeAttribute('aria-describedby');
+    }
   };
   badge('mail-count', o.you ? o.you.direct : 0, 'direct message');
   badge('rooms-count', (o.rooms || []).reduce((sum, r) => sum + roomUnread(r), 0), 'room post');

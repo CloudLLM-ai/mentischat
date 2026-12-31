@@ -65,7 +65,7 @@ test('the operator is You: a tile and a line for its direct mail, and no count w
   assert.doesNotMatch(app.innerHTML, /<span class="label">You<\/span>/);
 });
 
-test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
+test('the menu shows unread direct mail as an unread badge beside Mail with an overlay, and nothing at zero', () => {
   const els = new Map();
   const context = vm.createContext({
     document: {getElementById: id => els.get(id) ?? els.set(id, {addEventListener() {}, querySelectorAll() { return []; }}).get(id), addEventListener() {}},
@@ -75,10 +75,12 @@ test('the menu counts the direct mail beside Mail, and nothing at zero', () => {
   vm.runInContext(script, context);
   context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 2}});
   assert.equal(els.get('mail-count').hidden, false);
-  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2<\/span><span class="visually-hidden">, 2 unread direct messages</);
+  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2 unread<\/span><span class="visually-hidden">, 2 unread direct messages</);
+  assert.equal(els.get('mail-count').dataset.roleTip, '2 unread direct messages');
   context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 0}});
   assert.equal(els.get('mail-count').hidden, true);
   assert.equal(els.get('mail-count').innerHTML, '');
+  assert.equal(els.get('mail-count').dataset.roleTip, undefined);
 });
 
 // The page against a daemon in memory whose answers the test hands out, in any
@@ -138,11 +140,12 @@ function roomsPage(rooms) {
   return {context, state, daemon, overview, reply, next, read, said, shown, typeInto, waiting, actions: vm.runInContext('ACTIONS', context)};
 }
 
-test('unread room posts are counted for the operator, and nothing at zero', () => {
+test('unread room posts are counted for the operator as an unread badge, and nothing at zero', () => {
   const {context, state, daemon, overview, shown} = roomsPage({lobby: [1, 2, 3], ops: [4], quiet: []});
   context.showTotals(state.overview);
   assert.equal(shown().count.hidden, false);
-  assert.match(shown().count.innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
+  assert.match(shown().count.innerHTML, /aria-hidden="true">4 unread<\/span><span class="visually-hidden">, 4 unread room posts</);
+  assert.equal(shown().count.dataset.roleTip, '4 unread room posts');
   context.renderRooms();
   assert.match(shown().page, />lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);
   assert.match(shown().page, /Mark all read/);
@@ -152,6 +155,7 @@ test('unread room posts are counted for the operator, and nothing at zero', () =
   state.overview = overview();
   context.showTotals(state.overview);
   assert.equal(shown().count.hidden, true);
+  assert.equal(shown().count.dataset.roleTip, undefined);
   context.renderRooms();
   assert.doesNotMatch(shown().page, /Mark all read|unread/);
 });
@@ -368,10 +372,12 @@ test('a room lists the operator first as You, without a count, and does not coun
   assert.doesNotMatch(app.innerHTML, /19 unread/);
 });
 
-test('a room marks Chief of Staff and Leader beside room roles, and sections each member Manage menu', () => {
+test('a room marks Chief of Staff, Leader, Admin and Operator with compact insignia badges, none for plain members, and sections each member Manage menu', async () => {
+  const leaders = await import('../src/dashboard_static/world/leaders.js');
   const { app, context, state } = page();
   context.__role = roleaction;
-  vm.runInContext('ROLE = __role;', context);
+  context.__leaders = leaders;
+  vm.runInContext('ROLE = __role; LEADERS = __leaders;', context);
   state.overview.agents.push(
     {name: 'Alpha', role: 'chief_of_staff', queued: 0, rooms: 1},
     {name: 'Heron', role: 'lead', queued: 0, rooms: 1},
@@ -395,9 +401,12 @@ test('a room marks Chief of Staff and Leader beside room roles, and sections eac
   const titles = html => [...html.matchAll(/<div class="menu-title">([^<]+)<\/div>/g)].map(m => m[1]);
   const labels = html => [...html.matchAll(/<button[^>]*class="menu-item[^"]*"[^>]*><strong>([^<]+)<\/strong>/g)].map(m => m[1]);
 
-  assert.match(row('Alpha'), /<span class="badge badge-purple"[^>]*>chief of staff<\/span><small[^>]*>Participant/);
-  assert.match(row('Heron'), /<span class="badge badge-yellow"[^>]*>lead<\/span><small[^>]*>Participant/);
-  for (const name of ['Rigel', 'Gone']) assert.doesNotMatch(row(name), /class="badge/, name);
+  assert.match(row('You (Operator)'), /role-badge-operator[^>]*aria-label="Operator \(Conductor\)"/);
+  assert.match(row('Alpha'), /role-badge-chief_of_staff[^>]*aria-label="Chief of Staff"/);
+  assert.match(row('Heron'), /role-badge-lead[^>]*aria-label="Leader"/);
+  assert.match(row('Rigel'), /role-badge-admin[^>]*aria-label="Admin of lobby"/);
+  assert.doesNotMatch(row('Gone'), /role-badge/, 'plain participant has no badge');
+  assert.doesNotMatch(row('Gone').split('<details')[0], /Participant|Admin|Operator/, 'no redundant role label text');
 
   assert.deepEqual(titles(row('Alpha')), ['Chain of command', 'Chatroom Management']);
   assert.deepEqual(labels(row('Alpha')), ['Make Leader', 'Demote Chief of Staff to Member', 'Make Admin', 'Kick', 'Ban']);

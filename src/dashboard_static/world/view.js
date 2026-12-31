@@ -32,7 +32,7 @@ import { WorldMusic } from './music.js';
 import { WorldFootsteps, surfaceAt } from './footsteps.js';
 import { Replies, MAX_FLIGHTS, firstLine, flightPoint } from './replies.js';
 import { TIPS, fits, takeTip } from './tips.js';
-import { agentRole, roleResultText } from './roleaction.js';
+import { agentRole, bindRoleTips, roleBadges, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
 import { TopicBoard, TopicPanel } from './topics.js';
@@ -216,6 +216,19 @@ class WorldView {
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
     this.roomPanel = new RoomPanel(d.root, this.api, this.systemRooms);
+    // Compact role badges sit beside the agent's name in the card head (created here so hud.js stays untouched).
+    d.cardBadges = el('span', { class: 'role-badges w3d-card-badges', hidden: true });
+    if (d.cardName?.parentElement) {
+      const row = el('div', { class: 'w3d-card-name-row' });
+      d.cardName.parentElement.insertBefore(row, d.cardName);
+      row.append(d.cardName, d.cardBadges);
+    }
+    // When World runs standalone without index.html, attach the shared role tooltip overlay once.
+    if (!document.__mentisRoleTips) {
+      const tip = document.getElementById('role-tip') || el('div', { id: 'role-tip', class: 'role-tip w3d-role-tip', role: 'tooltip', hidden: true });
+      if (!tip.parentNode) document.body.append(tip);
+      bindRoleTips(document, tip);
+    }
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
     this.topicPanel = new TopicPanel(d.toast, { home: d.root, onToggle: open => d.topics.setAttribute('aria-expanded', String(open)) });
@@ -2095,6 +2108,8 @@ class WorldView {
     if (!this.card) return;
     this.card = null;
     this.dom.card.hidden = true;
+    const tip = document.getElementById('role-tip');
+    if (tip) tip.hidden = true;
     this.dom.root.focus({ preventScroll: true });
   }
 
@@ -2146,29 +2161,38 @@ class WorldView {
     this.dom.cardStatus.textContent = [about.status, about.waiting, home && `inside the room ${home}`].filter(Boolean).join(' · ');
   }
 
-  /** The card's box of facts: what the agent runs on, what it holds (each with the mark the World
-   * draws for it: the Leader's hat, the Chief of Staff's headset, the admin's badge) and its key.
-   * `q` is null for the Conductor, a person: their card holds the key alone. */
-  drawFacts(about, q) {
-    const mark = icon => {
-      const c = icon && this.insigniaCanvas(icon);
-      return c ? [c] : [];
-    };
-    const row = (title, text, icon, cls) => [el('dt', { text: title }), el('dd', cls ? { class: cls } : {}, ...mark(icon), el('span', { text }))];
-    const held = () => {
-      const { admin, other } = q.rooms;
-      const rooms = admin.length
-        ? `Admin of ${admin.join(', ')}${other ? ` · participant in ${other} more` : ''}`
-        : other ? `Participant in ${other} room${other === 1 ? '' : 's'}` : 'In no room';
-      return [...row('Chain of command', q.chain.label, q.chain.icon), ...row('Chatroom Management', rooms, admin.length ? 'badge' : null)];
-    };
-    const agent = () => [...row('Harness', about.harness), ...row('Model', about.model), ...row('Provider', about.provider), ...held()];
-    this.dom.cardFacts.replaceChildren(...(q ? agent() : []), ...row('Key', about.key, null, 'w3d-card-key'));
+  /** Compact role insignia beside the agent's name on its card; hidden for a plain member. */
+  drawCardBadges(spec) {
+    const box = this.dom.cardBadges;
+    if (!box) return;
+    const badges = roleBadges(spec);
+    box.hidden = !badges.length;
+    box.replaceChildren(...badges.map(b => {
+      const icon = this.insigniaCanvas(b.icon);
+      const count = b.count != null ? el('span', { class: 'role-badge-count w3d-role-badge-count', 'aria-hidden': 'true', text: String(b.count) }) : null;
+      return el('span', {
+        class: `role-badge w3d-role-badge role-badge-${b.id}`,
+        tabindex: '0',
+        role: 'img',
+        'aria-label': b.label,
+        'aria-describedby': 'role-tip',
+        'data-role-tip': b.tip,
+      }, icon, count);
+    }));
   }
 
-  /** Insignia `kind` (`hat`, `headset` or `badge`) as a small canvas, or null for another kind;
-   * `gone` fades it (a button that takes the role away). Decorative: the text beside it says what
-   * it means. Painted cell by cell at 2 pixels a cell, kept crisp by CSS. */
+  /** The card's box of facts: what the agent runs on and its key. Role insignia sit beside the
+   * agent's name instead of taking labelled rows here. `q` is null for the Conductor, a person:
+   * their card holds the key alone. */
+  drawFacts(about, q) {
+    const row = (title, text, cls) => [el('dt', { text: title }), el('dd', cls ? { class: cls } : {}, el('span', { text }))];
+    const agent = () => [...row('Harness', about.harness), ...row('Model', about.model), ...row('Provider', about.provider)];
+    this.dom.cardFacts.replaceChildren(...(q ? agent() : []), ...row('Key', about.key, 'w3d-card-key'));
+  }
+
+  /** Insignia `kind` (`hat`, `headset`, `badge` or `operator`) as a small canvas, or null for
+   * another kind; `gone` fades it (a button that takes the role away). Decorative: the badge's
+   * label or the text beside it says what it means. Painted cell by cell at 2 pixels a cell. */
   insigniaCanvas(kind, gone = false) {
     const art = insigniaCells(kind);
     if (!art) return null;
@@ -2190,7 +2214,9 @@ class WorldView {
     paintAvatar(d.cardPortrait, c.name, operator, 56, providerOf(a));
     d.cardName.textContent = operator ? `${CONDUCTOR} (you)` : c.name;
     this.showCardStatus();
-    this.drawFacts(about, operator ? null : qualifications(this.world, c.key, about.role));
+    const q = operator ? null : qualifications(this.world, c.key, about.role);
+    this.drawCardBadges(operator ? { operator: true } : { role: about.role, adminRooms: q.rooms.admin, otherRooms: q.rooms.other });
+    this.drawFacts(about, q);
     const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     const body = [];
     const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });

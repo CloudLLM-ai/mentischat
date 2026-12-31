@@ -338,10 +338,10 @@ export function leaderKeys(world, hall) {
   return new Set([...chiefKeys(world, hall), ...leadKeys(world, hall), ...adminKeys(world, hall)]);
 }
 
-/** The three marks as small icons, for the agent card's "Chain of command" and "Chatroom
- * Management" lines: the Leader's top hat with its gold band, the Chief of Staff's headset with
- * its boom mic and cyan light, and the room admin's gold star badge. Rows of `PROP_INKS` letters,
- * `.` clear, all nine wide. */
+/** The four marks as small icons: the Leader's top hat with its gold band, the Chief of Staff's
+ * headset with its boom mic and cyan light, the room admin's gold star badge, and the Operator
+ * (Conductor)'s white bow tie with its gold knot. Rows of `PROP_INKS` letters, `.` clear, all
+ * nine wide. */
 export const INSIGNIA = Object.freeze({
   hat: [
     '..KKKKK..',
@@ -370,17 +370,36 @@ export const INSIGNIA = Object.freeze({
     '.GGg.gGG.',
     '.Gg...gG.',
   ],
+  operator: [
+    '.........',
+    'rr.....rr',
+    'rRR...RRr',
+    'rRRGGGRRr',
+    'rRRGgGRRr',
+    'rRR...RRr',
+    'rr.....rr',
+  ],
 });
 
-/** Icon `kind` (`hat`, `headset` or `badge`) as the cells to paint: `{ width, height, cells:
- * [{ x, y, fill }] }`, `fill` a `#rrggbb` colour; `null` for another kind. The card draws them
- * as an SVG built element by element (the World never parses markup). */
+/** Icon `kind` (`hat`, `headset`, `badge` or `operator`) as the cells to paint: `{ width, height,
+ * cells: [{ x, y, fill }] }`, `fill` a `#rrggbb` colour; `null` for another kind. The World and
+ * dashboard draw them cell by cell without parsing untrusted markup. */
 export function insigniaCells(kind) {
   const art = INSIGNIA[kind];
   if (!art) return null;
   const inks = new Map(PROP_INKS.map(([letter, n]) => [letter, '#' + (n >>> 0).toString(16).padStart(6, '0')]));
   const cells = art.flatMap((row, y) => [...row].flatMap((ch, x) => (inks.has(ch) ? [{ x, y, fill: inks.get(ch) }] : [])));
   return { width: art[0].length, height: art.length, cells };
+}
+
+/** Icon `kind` (`hat`, `headset`, `badge` or `operator`) as an inline SVG string built only from
+ * coordinates and hex colours, or `''` for another kind. */
+export function insigniaSvg(kind, { cls = 'role-insignia', gone = false } = {}) {
+  const art = insigniaCells(kind);
+  if (!art) return '';
+  const rects = art.cells.map(c => `<rect x="${c.x}" y="${c.y}" width="1" height="1" fill="${c.fill}"/>`).join('');
+  const classes = gone ? `${cls} ${cls}-gone` : cls;
+  return `<svg class="${classes}" width="${art.width * 2}" height="${art.height * 2}" viewBox="0 0 ${art.width} ${art.height}" shape-rendering="crispEdges" aria-hidden="true">${rects}</svg>`;
 }
 
 /**

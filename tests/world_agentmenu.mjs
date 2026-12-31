@@ -242,34 +242,54 @@ test('the World holds Kick all results with skipped rooms, renders sectioned car
   assert.equal(ACTIONS.demote.label, 'Demote Admin to Participant');
 });
 
-// The card's box of facts (view.js imports three.js, so the method is lifted out of its source).
-const [drawFacts, insigniaCanvas] = ['drawFacts', 'insigniaCanvas'].map(name => viewSrc.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0]);
-const element = (tag, props = {}, ...children) => ({ tag, ...props, children, getContext: () => ({ fillRect() {} }) });
-const Card = new Function('el', 'insigniaCells', `return class { ${drawFacts}${insigniaCanvas} };`)(element, kind => (kind ? { width: 9, height: 7, cells: [] } : null));
+// The card's box of facts and compact badges (view.js imports three.js, so the methods are lifted out of its source).
+import { roleBadges } from '../src/dashboard_static/world/roleaction.js';
+const [drawCardBadges, drawFacts, insigniaCanvas] = ['drawCardBadges', 'drawFacts', 'insigniaCanvas']
+  .map(name => viewSrc.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0]);
+const element = (tag, props = {}, ...children) => ({ tag, ...props, children: children.filter(Boolean), getContext: () => ({ fillRect() {} }) });
+const Card = new Function('el', 'insigniaCells', 'roleBadges', `return class { ${drawCardBadges}${drawFacts}${insigniaCanvas} };`)(
+  element, kind => (kind ? { width: 9, height: 7, cells: [] } : null), roleBadges);
 
-/** The card's rows as `[title, value, has a mark]`. */
+/** The card's rows as `[title, value]`. */
 function facts(about, q) {
   const card = Object.assign(new Card(), { dom: { cardFacts: { replaceChildren(...kids) { this.kids = kids; } } } });
   card.drawFacts(about, q);
   const { kids } = card.dom.cardFacts;
   return Array.from({ length: kids.length / 2 }, (_, i) => {
     const [dt, dd] = kids.slice(i * 2, i * 2 + 2);
-    return [dt.text, dd.children.at(-1).text, dd.children.some(c => c.tag === 'canvas')];
+    return [dt.text, dd.children.at(-1).text];
   });
 }
 
-test('the card lists harness, model, provider, chain of command, chatroom management and key, in that order', () => {
+test('the card shows compact role badges beside the name and keeps only harness, model, provider and key in facts', () => {
   const about = describeAgent({ harnessName: 'claude_code', modelName: 'claude-opus', modelVersion: '5.6', role: 'lead' }, {});
   const q = { chain: { role: 'lead', label: 'Leader', icon: 'hat' }, rooms: { admin: ['ops', 'studio'], other: 1 } };
   assert.deepEqual(facts(about, q), [
-    ['Harness', 'claude_code', false], ['Model', 'claude-opus 5.6', false], ['Provider', 'not given', false],
-    ['Chain of command', 'Leader', true], ['Chatroom Management', 'Admin of ops, studio · participant in 1 more', true],
-    ['Key', 'no key on file', false],
-  ]);
-  const member = { chain: { role: 'member', label: 'Member', icon: null }, rooms: { admin: [], other: 2 } };
-  assert.deepEqual(facts(about, member).slice(3, 5), [['Chain of command', 'Member', false], ['Chatroom Management', 'Participant in 2 rooms', false]]);
+    ['Harness', 'claude_code'], ['Model', 'claude-opus 5.6'], ['Provider', 'not given'], ['Key', 'no key on file'],
+  ], 'no labelled Chain of command or Chatroom Management rows');
   assert.deepEqual(facts(about, null).map(row => row[0]), ['Key'], 'the Conductor is a person');
-  assert.match(viewSrc, /this\.drawFacts\(about, operator \? null : qualifications\(/);
+
+  const card = Object.assign(new Card(), { dom: { cardBadges: { hidden: true, replaceChildren(...kids) { this.kids = kids; } } } });
+  card.drawCardBadges({ role: 'lead', adminRooms: ['ops', 'studio'], otherRooms: 1 });
+  assert.equal(card.dom.cardBadges.hidden, false);
+  assert.deepEqual(card.dom.cardBadges.kids.map(b => [b['aria-label'], b['aria-describedby'], b.role, b.tabindex]), [
+    ['Leader', 'role-tip', 'img', '0'],
+    ['Admin in 2 rooms', 'role-tip', 'img', '0'],
+  ]);
+  assert.match(card.dom.cardBadges.kids[0]['data-role-tip'], /granted by the operator or a Chief of Staff/);
+  assert.match(card.dom.cardBadges.kids[1]['data-role-tip'], /Admin of ops, studio \(participant in 1 other room\)/);
+  assert.equal(card.dom.cardBadges.kids[1].children[1].text, '2');
+
+  // A plain member has no badges and hides the badge container.
+  card.drawCardBadges({ role: 'member', adminRooms: [], otherRooms: 2 });
+  assert.equal(card.dom.cardBadges.hidden, true);
+  assert.deepEqual(card.dom.cardBadges.kids, []);
+
+  // The Conductor gets the Operator badge.
+  card.drawCardBadges({ operator: true });
+  assert.equal(card.dom.cardBadges.hidden, false);
+  assert.equal(card.dom.cardBadges.kids[0]['aria-label'], 'Operator (Conductor)');
+  assert.match(viewSrc, /this\.drawFacts\(about, q\)/);
 });
 
 test('long values on the card wrap inside their column', () => {

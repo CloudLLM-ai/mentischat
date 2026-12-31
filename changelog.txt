@@ -1,4 +1,5 @@
 UNRELEASED
+  - Dashboard: it opens where you left it. The page you were on (a view and the room, agent or World hall it showed) is kept in this browser, and opening the dashboard with no page in the address, after the PIN, after closing the browser or after a session lapsed, goes back there instead of to the Overview; a link that names a page still goes to that page. Tests: tests/dashboard_last_page.mjs.
   - feat(world): a hall's topics list now stays on its wall screen when the view turns or zooms, and opens over the World to be read: click the screen, press T or use Topics in the top bar (under the menu on a phone). Tests: tests/world_topics.mjs.
   - feat(dashboard, world): a line that starts with `/` is now a command in every message box, with the commands shown as you type; `//` sends a leading slash, and a typed /kick or /ban asks first. Tests: tests/world_palette.mjs.
   - fix(world): hovering a building or an agent shows its card again; our pull request #100 had broken it. Tests: tests/world_methods.mjs.

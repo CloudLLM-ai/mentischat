@@ -44,14 +44,17 @@ const ROLE_VERBS = Object.fromEntries(
     .flatMap(c => [[c.name, c.name], ...(c.aliases || []).map(alias => [alias, c.name])]),
 );
 
+/** What is said instead of the daemon's `system_room` refusal, or of sending what it would refuse. */
+export const SYSTEM_ROOM_REFUSAL = 'This is a system room: its members follow the chain of command, so nobody can invite, kick, ban, promote, pause or delete there by hand.';
+
 /**
- * Whether `command` can do anything in the room a box is in: `room` is `{ admin, secure }`. A room
- * command needs the operator's admin seat, and in an end-to-end encrypted room the members'
- * clients run the group.
+ * Whether `command` can do anything in the room a box is in: `room` is `{ admin, secure, system }`.
+ * A room command needs the operator's admin seat, in an end-to-end encrypted room the members'
+ * clients run the group, and nobody manages a system room.
  */
 export function commandWorks(command, room) {
   if (command.scope === 'any') return true;
-  return room.admin !== false && (!room.secure || !!command.sealed);
+  return !room.system && room.admin !== false && (!room.secure || !!command.sealed);
 }
 
 const formatCommand = c => `/${c.name}${c.arg ? ' ' + c.arg : ''}`;

@@ -136,7 +136,7 @@ function paletteContext(id) {
   const everywhere = { inRoom: false, operator: me(), agents: agents.map(a => a.name), chiefs: named('chief_of_staff'), leads: named('lead') };
   const r = id === 'chat' && state.overview.rooms.find(x => lower(x.room) === lower(state.room));
   if (!r) return everywhere;
-  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted,
+  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted, system: !!r.system,
     members: r.members.map(m => m.agent), invited: r.invited, banned: r.banned.map(b => b.agent) };
 }
 // What a line typed in a box in `room` (null for none) is; `to` is who a direct message box
@@ -165,6 +165,7 @@ async function runCommand(cmd, room) {
       return roomOp('send', null, { text: `/broadcast ${cmd.text}` }, via);
     }
     case 'op':
+      if (state.overview.rooms.find(r => lower(r.room) === lower(room))?.system) { toast(CMD.SYSTEM_ROOM_REFUSAL, false); return false; }
       if ((cmd.op === 'kick' || cmd.op === 'ban') && !window.confirm(removalQuestion(cmd.op, cmd.agent, room))) return false;
       return roomOp(cmd.op, cmd.agent, cmd.reason ? { reason: cmd.reason } : undefined, room);
     default: return false;
@@ -207,7 +208,8 @@ async function api(path, opts = {}) {
     throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {
-    const err = new Error((body && (body.message || body.error)) || text || r.statusText);
+    const said = body?.error === 'system_room' && CMD ? CMD.SYSTEM_ROOM_REFUSAL : body && (body.message || body.error);
+    const err = new Error(said || text || r.statusText);
     err.code = body && body.error;
     throw err;
   }
@@ -338,6 +340,8 @@ const SYSTEM_ROOMS = {
   'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
 };
 const systemOf = r => SYSTEM_ROOMS[r.system] || null;
+// The World is a module of its own: this is how it reads the same titles and notes.
+window.SYSTEM_ROOMS = SYSTEM_ROOMS;
 // A room's name as people read it: a system room has its own title.
 const roomLabel = r => systemOf(r)?.title || r.room;
 function roomBadges(r) {
@@ -645,7 +649,7 @@ function agentButtons(a) {
   const n = esc(a.name);
   const act = (name, label, text, danger) => menuItem(`data-act="${name}" data-name="${n}"`, label, text, danger);
   const chain = menuSection(chainTitle(), roleItems(a));
-  const room = menuSection(roomTitle(), act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted rooms are skipped', true));
+  const room = menuSection(roomTitle(), act('agentkick', 'Kick all', 'Removes it from every room the operator can act in; end-to-end encrypted and system rooms are skipped', true));
   const other = menuPlain([
     act('watch', 'Traffic', 'Follow its messages in Activity'),
     act('agentdisconnect', 'Disconnect', 'Closes its connections. It stays registered and can reconnect'),

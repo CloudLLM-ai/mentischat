@@ -350,6 +350,7 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 /* Where a name and two buttons do not fit a line, the name takes one and the buttons stay together under it. */
 @media (max-width: 600px) { .w3d-room .w3d-room-row:has(> button + button) > span { flex-basis: 100%; } }
 .w3d-room strong, .w3d-room [role=status] { color: var(--w-brand); }
+.w3d-room [role=status].w3d-bad { color: #ffb0b8; }
 .w3d-room input::placeholder { color: var(--w-text-2); }
 .w3d-room button:disabled { opacity: .6; }
 .w3d-small .w3d-bar:has(.w3d-controls:not([hidden])) { flex-wrap: wrap; }

@@ -3,6 +3,7 @@
 // the view into the slot, takes it down when the page leaves `#world`, and mounts it again
 // when the page comes back (a module runs once, so it watches for the slot itself).
 // `#world/<room>` opens that room's hall directly.
+import { SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { mount } from './view.js';
 
 const CSS = '/dashboard/assets/world/world.css';
@@ -20,7 +21,8 @@ export async function api(path, opts = {}) {
     throw new Error('login required');
   }
   if (!r.ok) {
-    const err = new Error((body && (body.message || body.error)) || text || r.statusText);
+    const said = body?.error === 'system_room' ? SYSTEM_ROOM_REFUSAL : body && (body.message || body.error);
+    const err = new Error(said || text || r.statusText);
     err.code = body && body.error;
     throw err;
   }
@@ -53,7 +55,7 @@ function sync() {
     styles();
     slot.replaceChildren();
     shown = roomFromHash();
-    current = mount(slot, { api, room: shown });
+    current = mount(slot, { api, room: shown, systemRooms: window.SYSTEM_ROOMS });
   } else if (current && wanted) {
     // Already open: a new `#world/ROOM` (the Rooms page's View in World) walks into that room.
     const room = roomFromHash();

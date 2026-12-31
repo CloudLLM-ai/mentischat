@@ -1,7 +1,7 @@
 // The stream tells us when to look again. Only the dashboard overview has the
 // description, invitations, bans, chain-of-command roles and the operator's standing in a room.
 import { el } from './hud.js';
-import { requestFor } from './commands.js';
+import { requestFor, SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { confirmCopy } from './agentmenu.js';
 import {
   CHAIN_SECTION_TITLE,
@@ -21,14 +21,15 @@ import {
 const lower = name => String(name).toLowerCase();
 
 /** Project an overview onto the controls the seated operator can use here. The World lets nobody
- * into an end-to-end encrypted room; if one came here all the same, it would have no room controls. */
+ * into an end-to-end encrypted room; if one came here all the same, it would have no room controls,
+ * and nobody has any in a system room. */
 export function roomControls(overview, hall) {
   const r = overview.rooms.find(room => lower(room.room) === lower(hall));
   if (!r) return null;
   const me = overview.dashboard.operator?.name;
   const self = name => me != null && lower(name) === lower(me);
   const seat = r.members.find(m => self(m.agent));
-  const manage = !!r.signed && !r.encrypted && ['operator', 'admin'].includes(seat?.role);
+  const manage = !r.system && !!r.signed && !r.encrypted && ['operator', 'admin'].includes(seat?.role);
   const banned = r.banned.map(b => b.agent);
   const excluded = new Set([...r.members.map(m => m.agent), ...r.invited, ...banned].map(lower));
   const invitees = manage ? overview.agents.filter(a => a.fingerprint && !excluded.has(lower(a.name))).map(a => a.name) : [];
@@ -45,7 +46,7 @@ export function roomControls(overview, hall) {
   });
   const state = [r.paused ? 'Paused' : 'Active', r.public ? 'Public' : 'Private'];
   if (!r.signed) state.push('Unsigned');
-  return { room: r.room, description: r.description, state, paused: r.paused, manage,
+  return { room: r.room, system: r.system ?? null, description: r.description, state, paused: r.paused, manage,
     members, banned, invited: r.invited, invitees };
 }
 
@@ -75,8 +76,10 @@ function button(text, onclick, label = text) {
 
 /** A native modal keeps Tab and Escape local to the hall controls. */
 export class RoomPanel {
-  constructor(root, api) {
+  constructor(root, api, systemRooms = {}) {
     this.api = api;
+    // The dashboard's table of system rooms: what each is called, and why it has no room controls.
+    this.systemRooms = systemRooms;
     this.title = el('h2', { id: 'w3d-room-title' });
     this.status = el('div', { role: 'status' });
     this.body = el('fieldset');
@@ -94,6 +97,7 @@ export class RoomPanel {
     this.body.replaceChildren();
     this.body.disabled = false;
     this.status.textContent = 'Loading…';
+    this.status.className = '';
     this.title.textContent = hall;
     this.dialog.showModal();
     this.refresh();
@@ -144,13 +148,18 @@ export class RoomPanel {
     if (!req) return;
     s.writing = this.body.disabled = true;
     this.status.textContent = 'Saving…';
+    this.status.className = '';
     try {
       await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       if (s !== this.session) return;
       this.status.textContent = isChain ? roleResultText(op, who.agent) : `${labels[op]} succeeded.`;
       if (op === 'pause') this.reason.value = '';
     } catch (err) {
-      if (s === this.session) this.status.textContent = isChain ? roleFailureText(op, who.agent, err) : err.message;
+      if (s !== this.session) return;
+      this.status.textContent = isChain ? roleFailureText(op, who.agent, err) : err.message;
+      this.status.className = 'w3d-bad';
+      // Drawn again, so a row that was asking to confirm closes.
+      if (s.model) this.render(s.model);
     } finally {
       if (s === this.session) {
         s.writing = this.body.disabled = false;
@@ -185,6 +194,12 @@ export class RoomPanel {
       chainSection.append(el('p', { text: 'No registered agents to assign here.' }));
     }
     this.body.append(chainSection);
+
+    if (m.system) {
+      this.body.append(el('p', { text: this.systemRooms[m.system]?.note ?? SYSTEM_ROOM_REFUSAL }));
+      this.refocus(focus);
+      return;
+    }
 
     // Section 2: Chatroom Management (room-local powers: pause, invite, admin/participant, kick, ban, unban).
     const roomSection = el('section', { class: 'w3d-room-section', 'aria-label': ROOM_SECTION_TITLE },
@@ -222,7 +237,11 @@ export class RoomPanel {
     for (const agent of m.banned) roomSection.append(el('div', { class: 'w3d-room-row' }, el('span', { text: agent }),
       m.manage ? button('Unban', () => this.run('unban', { agent }), 'Unban ' + agent) : null));
     this.body.append(roomSection);
+    this.refocus(focus);
+  }
 
-    if (focus) [...this.body.elements].find(x => x.getAttribute('aria-label') === focus)?.focus({ preventScroll: true });
+  /** Give the focus back to the control labelled `label`, if it had it before a redraw. */
+  refocus(label) {
+    if (label) [...this.body.elements].find(x => x.getAttribute('aria-label') === label)?.focus({ preventScroll: true });
   }
 }

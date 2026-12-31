@@ -20,7 +20,7 @@ import { hallFor, hallSize, seatAt, seatHall, tableAway } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
-import { parseInput, requestFor, HELP } from './commands.js';
+import { parseInput, requestFor, HELP, SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { attachPalette } from './palette.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -101,8 +101,10 @@ function freeSpot(placed, x, w, h, want, top, bottom) {
   return spots[0] ?? start;
 }
 
-export function mount(root, { api, room = null }) {
-  const view = new WorldView(root, api);
+/** Show the World in `root`. `api(path, opts)` is the dashboard's JSON fetch, and `systemRooms`
+ * its table of the daemon's own rooms. */
+export function mount(root, { api, room = null, systemRooms = {} }) {
+  const view = new WorldView(root, api, systemRooms);
   view.start(room);
   return view;
 }
@@ -117,9 +119,10 @@ function clock(ts) {
 const logState = log => log.map(m => `${m.id}:${m.body?.length ?? -1}:${+m.verified}`).join();
 
 class WorldView {
-  constructor(root, api) {
+  constructor(root, api, systemRooms = {}) {
     this.root = root;
     this.api = api;
+    this.systemRooms = systemRooms;
     this.stop = new AbortController();
     this.world = createWorld();
     this.orbit = new OrbitCamera();
@@ -213,7 +216,7 @@ class WorldView {
       replies: on => this.toggleTray(on),
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
     });
-    this.roomPanel = new RoomPanel(d.root, this.api);
+    this.roomPanel = new RoomPanel(d.root, this.api, this.systemRooms);
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
     this.topicPanel = new TopicPanel(d.toast, { home: d.root, onToggle: open => d.topics.setAttribute('aria-expanded', String(open)) });
@@ -2192,9 +2195,11 @@ class WorldView {
       menu.lastChild.setAttribute('role', 'menuitem');
       body.push(menu);
     } else if (c.view === 'confirm') {
-      // Kick all names the end-to-end encrypted rooms it will leave alone, from the World's rooms.
-      const encrypted = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k)).filter(r => r?.secure).map(r => r.name);
-      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted }, room);
+      // Kick all names the end-to-end encrypted and system rooms it will leave alone, from the World's rooms.
+      const its = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k));
+      const encrypted = its.filter(r => r?.secure).map(r => r.name);
+      const system = its.filter(r => r?.system).map(r => r.name);
+      const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted, system }, room);
       body.push(el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
         el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
     } else if (c.view === 'whisper') {
@@ -2267,6 +2272,7 @@ class WorldView {
       inRoom: Boolean(room),
       admin: room ? room.admins.some(m => lower(m) === lower(this.world.operator)) : false,
       secure: Boolean(room?.secure),
+      system: Boolean(room?.system),
       operator: this.world.operator,
       members: room ? room.members : [],
       agents: agents.map(a => a.name),
@@ -2301,6 +2307,7 @@ class WorldView {
   command(cmd, room, { anchor, input, done }) {
     if (cmd.kind === 'help') { this.toast(HELP); return undefined; }
     if (cmd.kind === 'error') { this.toast(cmd.message, false); return undefined; }
+    if (cmd.kind === 'op' && room?.system) { this.toast(SYSTEM_ROOM_REFUSAL, false); return undefined; }
     const copy = cmd.kind === 'op' ? confirmCopy(cmd.op, { name: cmd.agent }, room) : null;
     const run = async () => { if (await this.perform(cmd, room)) done(); };
     if (!copy) return run();

@@ -799,8 +799,12 @@ class WorldView {
   fillRoomList() {
     const sel = this.dom.rooms;
     const rooms = [...this.world.rooms.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
-    sel.replaceChildren(el('option', { value: '', text: 'Go to room…' }),
-      ...rooms.map(r => el('option', { value: r.key, text: `${r.name}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}` })));
+    const picks = rooms.map(r => [r.key, `${r.name}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}`]);
+    // An unchanged list stays as it is: filling it again would take the focus from an open one.
+    const key = JSON.stringify(picks);
+    if (key === this.roomKey) return;
+    this.roomKey = key;
+    sel.replaceChildren(el('option', { value: '', text: 'Go to room…' }), ...picks.map(([value, text]) => el('option', { value, text })));
   }
 
   fillFollowList() {
@@ -1664,7 +1668,7 @@ class WorldView {
 
   key(e) {
     const t = e.target;
-    const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement;
+    const typing = t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t instanceof HTMLSelectElement || t.tagName === 'OPTION';
     if (typing) {
       if (e.key === 'Escape' && t === this.dom.sayInput) { e.preventDefault(); e.stopPropagation(); this.closeSay(); }
       if (e.key === 'Escape' && this.card && this.dom.card.contains(t)) { e.preventDefault(); this.cardBack(); }

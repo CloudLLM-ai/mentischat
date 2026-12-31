@@ -425,6 +425,32 @@ select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h10v2H8v2H6v2H4V4H2V2H0z' fill='%23ffc83c'/%3E%3C/svg%3E");
 }
 select option { background: var(--panel); }
+/* Where the browser can style a list's open part, it is one of the app's windows. The closed control
+   keeps its own look and one line; other browsers keep their own list. */
+@supports (appearance: base-select) {
+  select, select::picker(select) { appearance: base-select; }
+  select { flex-direction: column; justify-content: center; align-items: stretch; gap: 0; overflow: hidden; line-height: normal; white-space: nowrap; }
+  select::picker-icon { display: none; }
+  select::picker(select) {
+    margin-block: 6px; padding: 6px; overflow: auto; color: var(--text); background: var(--window);
+    border: 0; border-radius: 4px; box-shadow: var(--rim), var(--drop); font-family: var(--font); white-space: normal; scrollbar-color: var(--edge-mid) var(--well);
+  }
+  select option {
+    display: flex; flex: none; align-items: center; gap: 8px; min-height: 32px; padding: 4px 12px 4px 6px; overflow-wrap: anywhere;
+    background: none; border-radius: 2px; cursor: pointer;
+  }
+  select option::checkmark { content: ""; flex: none; width: 8px; height: 10px; background: var(--amber); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+  select option:hover, select option:focus-visible { background: var(--panel-hi); outline: 1px solid var(--amber); outline-offset: -1px; }
+  select option:checked { color: var(--gold); }
+  @media (pointer: coarse), (max-width: 720px) { select option { min-height: 44px; } }
+  /* The closed list's options lie flat inside the control, unseen, so that it stays as wide as the
+     longest of them rather than as wide as its choice. */
+  select:not(:open)::picker(select) {
+    display: block; position: static; visibility: hidden; height: 0; min-height: 0; min-width: 0; margin: 0; padding: 0; overflow: hidden; border: 0; box-shadow: none; font: inherit;
+  }
+  select:not(:open) option { min-height: 0; padding: 0; white-space: nowrap; }
+  select:not(:open) option::checkmark { display: none; }
+}
 .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .form-row input, .form-row textarea { width: auto; flex: 0 1 220px; }
 .form-row .grow { flex: 1 1 240px; }

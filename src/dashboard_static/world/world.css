@@ -121,7 +121,9 @@
 .w3d-chat-line[aria-current] { background: rgba(143, 176, 255, 0.18); }
 .w3d-chat-later { opacity: 0.4; }
 .w3d-chat-none { font-size: 13px; color: var(--w-text-2); }
-.w3d-chat-foot .w3d-say { position: relative; padding: 0; box-shadow: none; background: none; }
+/* In the panel the box sits in its flow: the floating box's offsets would push Send past the panel's
+   edge and its label up into the replay slider. */
+.w3d-chat-foot .w3d-say { position: relative; inset: auto; padding: 0; box-shadow: none; background: none; }
 .w3d-chat-foot .w3d-say-hint { display: none; }
 .w3d-portrait { flex: none; image-rendering: pixelated; box-shadow: 0 0 0 2px #040818, 0 0 0 4px #8fb0ff; border-radius: 2px; align-self: flex-start; }
 .w3d-d-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }

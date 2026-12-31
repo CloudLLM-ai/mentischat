@@ -10,6 +10,8 @@
 import { cameraPad } from './controls.js';
 import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
+import * as THREE from './vendor/three.module.min.js';
+import { wallClock } from './clock.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
 import { planIsland, hallStep, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
@@ -263,6 +265,7 @@ class WorldView {
     this.stop.abort();
     cancelAnimationFrame(this.request);
     this.feed?.stop();
+    this.wallClock?.dispose();
     this.scene?.dispose();
     this.blips.dispose();
     this.music.dispose();
@@ -869,7 +872,13 @@ class WorldView {
     this.hallHalf = plan.size.half;
     s.setMode('hall');
     const colors = plan.names.map(name => avatarFor(name, false).rgb);
-    s.setHall(hallFor(typeFor(room.name, false), colors, room, s.logo, plan.names.map(name => plan.seats.get(lower(name)))));
+    const hall = hallFor(typeFor(room.name, false), colors, room, s.logo, plan.names.map(name => plan.seats.get(lower(name))));
+    s.setHall(hall);
+    const back = s.walls?.[0]?.mesh;
+    if (back) {
+      this.wallClock ??= wallClock(THREE);
+      this.wallClock.mount(back, hall.clock);
+    }
   }
 
   /** The island's camera goes with the Operator. A hall is framed whole and stays, unless the
@@ -969,6 +978,8 @@ class WorldView {
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
     this.board.hide();
+    this.wallClock?.dispose();
+    this.wallClock = null;
     this.feed?.focusRoom(null);
     const i = this.plotIndex.get(key);
     const p = i !== undefined ? this.plots[i] : null;
@@ -1219,9 +1230,13 @@ class WorldView {
     u.uFocus.value = this.mode === 'island' ? this.focus : -1;
     if (now - (this.glowAt ?? 0) > 200) { this.glowAt = now; this.updateGlow(now); }
     s.aim(this.orbit, this.mode === 'island' ? this.radius ?? 30 : this.hallHalf ?? 10);
+    this.wallClock?.frame(this.reduced);
     s.render();
     if (this.mode === 'island') this.placeLabels();
-    else { this.board.frame(s, this.hallHalf, this.world.rooms.get(this.hall) ?? null, this.reduced); this.placeBubbles(now); }
+    else {
+      this.board.frame(s, this.hallHalf, this.world.rooms.get(this.hall) ?? null, this.reduced);
+      this.placeBubbles(now);
+    }
     this.moveFlights(now);
     if (now - (this.mapAt ?? 0) > 250) { this.mapAt = now; this.drawMap(); this.tick(); }
     if (this.pointer && now - (this.pickAt ?? 0) > 60) { this.pickAt = now; this.updateHover(); }

@@ -11,6 +11,7 @@
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
 import { isStadium } from './layout.js';
 import { courts, stands } from './stadium.js';
+import { CLOCK_HEIGHT, CLOCK_WIDTH } from './clock.js';
 import { BIG_SCREEN, TOPIC_AREA } from './topics.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
@@ -273,6 +274,9 @@ function sign(g, mark, z, locked) {
   for (const [x, y, n] of mark.runs) g.box(mid + (x - mark.width / 2) * cell, base + (mark.height - y) * cell * 0.77, z + 7.6, n * cell, cell * 0.77, 0.8, TEAL, glow(0.8));
   g.box(TOPIC_AREA.left - 1.6, bottom + 4, z + 7.6, 0.6, top - bottom - 8, 0.4, TEAL, glow(0.3));
   if (locked) padlock(g, mid, z);
+  // A narrow casing above the screen, also on the stadium's scoreboard.
+  const edge = CLOCK_WIDTH / 2 + 1;
+  g.box(-edge, top, z + 5, 2 * edge, CLOCK_HEIGHT + 2, 3, 0x202338);
 }
 
 function window_(g, x, z, paused) {
@@ -341,13 +345,14 @@ function wall(w, look, half, room, mark) {
 /**
  * The hall of a room of building `type`: `colors` has one `0xrrggbb` per agent in it, sitting in
  * seat `seats[i]` (as `seatHall` gives them; by default in turn), `room` is `{ private, paused }`.
- * Returns `{ fixed, walls }`; `walls` lists `{ geo, x, z }` with the way each wall faces from the
- * middle of the room.
+ * Returns `{ fixed, clock, walls }`, with the clock centre in art units.
+ * `walls` lists `{ geo, x, z }` with the way each wall faces from the middle of the room.
  */
 export function hallFor(type, colors, room, mark, seats = null) {
   const look = INTERIORS[type], size = hallSize(colors.length, room), half = size.half * TILE;
   const fixed = isStadium(room)
     ? courts(size, colors.map((color, i) => ({ ...seatAt(size, seats ? seats[i] : i), color })))
     : furnishings(look, size, colors, seats);
-  return { fixed, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
+  const clock = [0, BIG_SCREEN.top + 1 + CLOCK_HEIGHT / 2, -half + 3.1];
+  return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
 }

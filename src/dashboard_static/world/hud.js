@@ -60,6 +60,9 @@ export function buildHud(root, handlers) {
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
   d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
+  d.topicsCount = el('span', { class: 'w3d-topics-count' });
+  d.topics = button('Topics', 'Active topics (T)', () => handlers.topics(), { class: 'w3d-btn w3d-topics-btn', hidden: true, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-keyshortcuts': 'T' });
+  d.topics.append(d.topicsCount);
   d.sound = button('♪ Off', 'Chiptune blips and Conductor footsteps (M)', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.music = button('Music Off', 'Background music (N)', () => handlers.music(), { 'aria-pressed': 'false', 'aria-keyshortcuts': 'N' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
@@ -82,8 +85,9 @@ export function buildHud(root, handlers) {
   d.rooms.addEventListener('change', d.closeMenu);
   d.follow.addEventListener('change', d.closeMenu);
   d.helpBtn.addEventListener('click', d.closeMenu);
+  d.topics.addEventListener('click', d.closeMenu);
   d.bar = el('div', { class: 'w3d-bar' }, d.back, d.place, d.mode, d.counts,
-    el('span', { class: 'w3d-grow' }), d.picks, d.controls, d.speak, d.menuBtn, d.menu);
+    el('span', { class: 'w3d-grow' }), d.picks, d.topics, d.controls, d.speak, d.menuBtn, d.menu);
 
   d.map = el('canvas', { class: 'w3d-map', title: 'Minimap: click to go there', role: 'img', 'aria-label': 'Minimap of the island' });
   d.scrub = el('div', { class: 'w3d-scrub', hidden: true },
@@ -128,7 +132,7 @@ export function buildHud(root, handlers) {
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
         ['Enter', 'speak as the Conductor (in a hall, or /broadcast on the island); while following an agent: its card'],
         ['G', 'manage the room in a hall'],
-        ['T', 'face the active topics on a hall\u2019s big screen, or go back (or click the screen)'],
+        ['T', 'open or close the list of a hall\u2019s active topics (or click its big screen, or Topics in the top bar)'],
         ['Tab', 'open or close the conversation in a hall'], ['PgUp, PgDn', 'scroll a long speech bubble (or the wheel over it)'], ['↑ ↓, Home End', 'scroll the conversation while it has the focus'], ['Esc', 'close what has the focus or is open over the view; otherwise back to the island'],
         ['Look', 'the list in the top bar or on the Settings page: Mentis or Mentis night; Day & Night follows the clock (Mentis from 07:00 to 19:00); kept in this browser'],
         ['P', 'play or pause the replay of the conversation (▶ in the conversation; 1× sets the speed)'],
@@ -138,9 +142,9 @@ export function buildHud(root, handlers) {
     el('dl', { class: 'w3d-help-touch' },
       ...[
         ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
-        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'], ['Tap the big screen', 'face the active topics; tap again to go back'],
+        ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'], ['Tap the big screen', 'the list of active topics; Topics in the top bar, or under ☰, opens it too'],
         ['Open chat', 'the conversation; type and press Send'], ['◀ Island', 'leave the room'],
-        ['☰', 'go to a room, follow an agent, the look, Day & Night, sound and this card'],
+        ['☰', 'go to a room, follow an agent, the topics, the look, Day & Night, sound and this card'],
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('p', { text: 'Secure rooms are sealed vaults: the World shows that they exist and how busy they are, never what is said. The Rooms page remains the full dashboard.' }),
     el('div', { class: 'w3d-help-actions' },

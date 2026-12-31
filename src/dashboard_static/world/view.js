@@ -32,7 +32,7 @@ import { TIPS, fits, takeTip } from './tips.js';
 import { agentRole, roleResultText } from './roleaction.js';
 import { agentActionSections, confirmCopy, actionRequest, resultText, failureText, describeAgent, presenceText, holdsResult } from './agentmenu.js';
 import { CONDUCTOR, worldName } from './operator.js';
-import { TopicBoard, screenView } from './topics.js';
+import { TopicBoard, TopicPanel } from './topics.js';
 import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
@@ -193,6 +193,7 @@ class WorldView {
       follow: key => this.setFollow(key),
       controls: () => { this.held.clear(); this.roomPanel.open(this.hall); },
       back: () => this.leaveRoom(),
+      topics: () => this.toggleTopics(),
       speak: () => this.openSay(),
       dialog: () => this.toggleDialog(),
       sound: () => this.toggleSound(),
@@ -209,6 +210,7 @@ class WorldView {
     this.roomPanel = new RoomPanel(d.root, this.api);
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
+    this.topicPanel = new TopicPanel(d.toast, { home: d.root, onToggle: open => d.topics.setAttribute('aria-expanded', String(open)) });
     this.palette = attachPalette(d.sayInput, {
       anchor: d.say,
       context: () => this.paletteContext(this.hall ? this.world.rooms.get(this.hall) : null),
@@ -806,6 +808,7 @@ class WorldView {
   // ── Rooms: entering and leaving ──────────────────────────────────────────
 
   enterRoom(key) {
+    this.topicPanel?.close();
     this.closeCard();
     const room = this.world.rooms.get(key);
     if (!room) { this.toast(`The room ${key} is gone.`, false); return; }
@@ -848,6 +851,7 @@ class WorldView {
     this.dom.place.textContent = room.name;
     this.dom.back.hidden = false;
     this.dom.controls.hidden = false;
+    this.noteTopics();
     this.dom.log.hidden = !this.dom.dialog.hidden;
     this.dom.scrub.hidden = false;
     for (const n of this.labelNodes) n.hidden = true;
@@ -875,34 +879,37 @@ class WorldView {
     this.orbit.constrain(goal);
   }
 
-  /** Face the hall's big screen, or go back to the view of the hall. */
-  toggleScreen() {
-    if (this.facingScreen()) { this.leaveScreen(); return; }
-    if (!this.hasTopics()) return;
-    this.setFollow(null);
-    this.orbit.flyTo(screenView(this.hallHalf, this.scene.size, this.panelRoom(), this.orbit.bounds));
-    this.screenGoal = { ...this.orbit.goal };
-    this.announce('Looking at the active topics. Escape or T goes back.');
+  /** Open the list of the hall's active topics over the stage, or close it. */
+  toggleTopics() {
+    if (this.topicPanel.isOpen) {
+      this.topicPanel.close();
+      // Pressed behind the menu, the button goes out of sight with it: the World keeps the keys.
+      const { menu, root } = this.dom;
+      if (menu.contains(menu.ownerDocument.activeElement)) root.focus({ preventScroll: true });
+      return;
+    }
+    if (this.mode !== 'hall') return;
+    this.closeCard();
+    if (this.trayOpen) this.toggleTray(false);
+    this.dom.help.hidden = true;
+    this.dom.tip.hidden = true;
+    this.board.point(false);
+    this.held.clear();
+    this.topicPanel.open(this.world.rooms.get(this.hall)?.topics);
   }
 
-  /** Whether the view still stands as `toggleScreen` put it: a drag, the wheel or a turn moves it. */
-  facingScreen() {
-    const at = this.screenGoal;
-    return this.mode === 'hall' && !!at && Object.keys(at).every(k => this.orbit.goal[k] === at[k]);
-  }
-
-  hasTopics() {
-    return !!this.world.rooms.get(this.hall)?.topics.length;
-  }
-
-  /** Whether a click at `at` faces the screen or leaves it: an empty screen is not faced. */
-  screenAt(at) {
-    return this.board.covers(at) && (this.facingScreen() || this.hasTopics());
-  }
-
-  leaveScreen() {
-    this.screenGoal = null;
-    this.orbit.flyTo({ ...this.hallView, yaw: HALL_YAW, pitch: HALL_PITCH });
+  /** The bar's Topics button, shown in a hall with how many topics are active; the open list
+   * follows them. */
+  noteTopics() {
+    const room = this.mode === 'hall' ? this.world.rooms.get(this.hall) : null;
+    this.dom.topics.hidden = !room;
+    if (!room) return;
+    const count = String(room.topics.length);
+    if (this.dom.topicsCount.textContent !== count) {
+      this.dom.topicsCount.textContent = count;
+      this.dom.topics.setAttribute('aria-label', `Topics: ${count} active (T)`);
+    }
+    if (this.topicPanel?.isOpen) this.topicPanel.fill(room.topics);
   }
 
   /** Look into the hall from a corner above, the whole room in the part of the stage that the
@@ -940,6 +947,7 @@ class WorldView {
 
   leaveRoom() {
     if (this.mode !== 'hall') return;
+    this.topicPanel?.close();
     this.music.setPlace(null);
     this.footsteps.reset();
     const key = this.hall;
@@ -973,6 +981,7 @@ class WorldView {
     this.dom.back.hidden = true;
     this.roomPanel?.close();
     this.dom.controls.hidden = true;
+    this.dom.topics.hidden = true;
     this.dom.scrub.hidden = true;
     this.dom.hint.hidden = true;
     this.noteTipMode();
@@ -1146,20 +1155,21 @@ class WorldView {
   /** Keep the bar on one row: where it has not the width for everything, the look, sound and
    * help go behind the menu button, and where even that is not enough the room lists too. */
   fitBar() {
-    const { root, bar, picks, menu, controls, place, mode, counts, back } = this.dom;
+    const { root, bar, picks, menu, controls, topics, place, mode, counts, back } = this.dom;
     // Measure again only when the width or what the bar says has changed.
-    const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, controls.hidden].join('|');
+    const shows = [root.clientWidth, place.textContent, mode.textContent, counts.textContent, back.hidden, controls.hidden, topics.textContent].join('|');
     if (shows === this.barShows) return;
     this.barShows = shows;
     root.classList.remove('w3d-tight', 'w3d-small');
     bar.insertBefore(picks, controls);
+    bar.insertBefore(topics, controls);
     // A room's name cut short counts too: it matters more than what can go behind the button.
     const overflows = () => bar.scrollWidth > bar.clientWidth || place.scrollWidth > place.clientWidth;
     if (!overflows()) return;
     root.classList.add('w3d-tight');
     if (!overflows()) return;
     root.classList.add('w3d-small');
-    menu.prepend(picks);
+    menu.prepend(topics, picks);
   }
 
   /** On a small screen the World takes what is visible below the page's header; all of the screen
@@ -1282,8 +1292,6 @@ class WorldView {
       this.opHeading = Math.atan2(dx, dz);
       this.scene.setSpriteHeading(this.opSprite, this.opHeading);
       this.spritesDirty = true;
-      // Walking gives the camera back.
-      if (this.facingScreen()) this.leaveScreen();
       if (this.mode === 'island') this.walkIsland(next); else this.walkHall(next);
       this.keepInView();
     }
@@ -1482,10 +1490,14 @@ class WorldView {
 
   showTip(hit, p) {
     const tip = this.dom.tip;
-    if (!hit || this.card) { tip.hidden = true; this.dom.canvas.style.cursor = hit || this.screenAt(p) ? 'pointer' : ''; return; }
+    // A robot in front of the screen wins the click, so it wins the pointer too.
+    const onScreen = hit?.agent == null && !this.card && this.board.covers(p) && !this.agentNear(p);
+    this.board.point(onScreen);
+    if (!onScreen && (!hit || this.card)) { tip.hidden = true; this.dom.canvas.style.cursor = hit ? 'pointer' : ''; return; }
     this.dom.canvas.style.cursor = 'pointer';
     tip.replaceChildren();
-    if (hit.building != null && this.mode === 'island') {
+    if (onScreen) tip.append(el('div', { text: 'Click to open the topics' }));
+    else if (hit.building != null && this.mode === 'island') {
       const plot = this.plots[hit.building];
       const room = plot && this.world.rooms.get(plot.key);
       if (!room) { tip.hidden = true; return; }
@@ -1555,7 +1567,7 @@ class WorldView {
       this.followed = null;
       if (drag.pan) this.orbit.pan(dx, dy, r.height); else this.orbit.orbit(dx, dy);
     });
-    on(canvas, 'pointerleave', () => { this.pointer = null; this.dom.tip.hidden = true; });
+    on(canvas, 'pointerleave', () => { this.pointer = null; this.dom.tip.hidden = true; this.board.point(false); });
     on(canvas, 'pointercancel', lift);
     on(canvas, 'lostpointercapture', lift);
     on(canvas, 'pointerup', async e => {
@@ -1613,7 +1625,7 @@ class WorldView {
       const p = this.plots[building];
       if (p) { this.focus = building; this.enterRoom(p.key); }
     } else if (agent) this.openCard(agent);
-    else if (this.screenAt(at)) this.toggleScreen();
+    else if (this.board.covers(at)) this.toggleTopics();
   }
 
   buildingNear(at) {
@@ -1687,7 +1699,7 @@ class WorldView {
         else if (!this.dom.help.hidden) this.toggleHelp(false);
         else if (this.trayOpen) this.toggleTray(false);
         else if (!this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
-        else if (this.facingScreen()) this.leaveScreen();
+        else if (this.topicPanel?.isOpen) this.topicPanel.close();
         else if (dialogOpen) this.closeDialog();
         else if (this.followed) this.setFollow(null);
         else this.leaveRoom();
@@ -1722,7 +1734,7 @@ class WorldView {
         if (this.mode === 'hall') { e.preventDefault(); this.togglePlay(); }
         return;
       case 't':
-        if (this.mode === 'hall' && !e.repeat) { e.preventDefault(); this.toggleScreen(); }
+        if (this.mode === 'hall' && !e.repeat) { e.preventDefault(); this.toggleTopics(); }
         return;
       case '+': case '=':
         this.orbit.zoomBy(0.85);
@@ -2235,6 +2247,7 @@ class WorldView {
   }
 
   openSay() {
+    this.topicPanel?.close();
     const d = this.dom;
     const room = this.hall ? this.world.rooms.get(this.hall) : null;
     this.labelSay(room);
@@ -2351,6 +2364,7 @@ class WorldView {
   }
 
   toggleHelp(on = this.dom.help.hidden) {
+    if (on) this.topicPanel?.close();
     this.dom.help.hidden = !on;
     if (on) (this.dom.helpClose ?? this.dom.help.querySelector('button'))?.focus();
     else this.dom.root.focus({ preventScroll: true });
@@ -2384,6 +2398,7 @@ class WorldView {
 
   /** A few times a second: follow the log in the scrubber and the open dialogue window. */
   tick() {
+    this.noteTopics();
     this.fitBar();
     this.updateScrub();
     if (this.dom.dialog.hidden || this.mode !== 'hall') return;

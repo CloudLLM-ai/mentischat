@@ -1,12 +1,11 @@
-// A room's active topics on the big screen of its hall: what each team is working on, who opened
-// it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
+// A room's active topics on the big screen of its hall, and in a window over the World: what each
+// team is working on, who opened it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
 // event stream's snapshot and in `room` events (`change: "topics"`, and with `created`).
 //
 // The screen is drawn by halls.js; this lays an HTML panel on the part of it `topicScreen` names,
 // because text reads far better as HTML than as 3D art. The panel has one size and layout, and each
-// frame is turned and scaled onto the wall. The functions are pure (node-testable); `TopicBoard` is
-// the only part that touches the DOM.
-import { FOV } from './camera.js';
+// frame is turned and scaled onto the wall. `TopicPanel` is the same list opened to be read. The
+// functions are pure (node-testable); the two classes are the only parts that touch the DOM.
 import { TILE } from './geo.js';
 
 /** The most topics a room holds, and the longest title and note the daemon accepts. */
@@ -22,15 +21,14 @@ export const MIN_ROW_EM = 22;
 /** A row's height with its title on one line and on two, and the heading's with the panel's
  * padding, in text sizes (world.css). */
 const ROW_EM = 1.5, WRAP_ROW_EM = 2.5, HEAD_EM = 2.1;
-/** The pitch the screen is faced at, in radians: the camera cannot stand level. */
-export const SCREEN_PITCH = 0.25;
-/** The share of the free part of the stage that the faced screen fills. */
-const FILL = 0.94;
-
 /** The topics area of the big screen, in art units: across the back wall's face from the middle
  * (`left`, `right`) and up from the floor (`bottom`, `top`); `face` is how far the screen's face
  * stands out from the wall's inner side. halls.js draws the screen round it. */
 export const TOPIC_AREA = { left: -24, right: 50, bottom: 17, top: 59, face: 2.6 };
+
+/** The whole big screen, measured as `TOPIC_AREA`: the Mentis mark (and a members-only room's
+ * padlock) fill its left part. A click anywhere on it opens the list. */
+export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
 
 /** The panel's own size in CSS pixels, before it is laid on the wall: the topics area's shape. */
 export const BOARD = { width: (TOPIC_AREA.right - TOPIC_AREA.left) * 10, height: (TOPIC_AREA.top - TOPIC_AREA.bottom) * 10 };
@@ -82,10 +80,10 @@ export function topicRows(topics) {
   }));
 }
 
-/** The corners of the topics area in a hall whose walls stand `half` tiles from its middle, in
- * world coordinates (tiles): on the back wall, facing the room. */
-export function topicScreen(half) {
-  const z = -half + TOPIC_AREA.face / TILE, { left, right, bottom, top } = TOPIC_AREA;
+/** The corners of `area` (the topics area, or the whole `BIG_SCREEN`) in a hall whose walls stand
+ * `half` tiles from its middle, in world coordinates (tiles): on the back wall, facing the room. */
+export function topicScreen(half, area = TOPIC_AREA) {
+  const z = -half + TOPIC_AREA.face / TILE, { left, right, bottom, top } = area;
   return [[left, bottom], [right, bottom], [right, top], [left, top]].map(([x, y]) => [x / TILE, y / TILE, z]);
 }
 
@@ -117,28 +115,6 @@ export function onBoard(layout, { x, y }) {
   return u >= 0 && u <= layout.w && v >= 0 && v <= layout.h;
 }
 
-/**
- * The camera view that faces the screen of a hall of `half` tiles and fills with it what `panel`
- * `{ right, bottom }` leaves free of a stage of `stage` `{ width, height }` CSS pixels, with the
- * zoom inside `bounds` `{ minZoom, maxZoom }`.
- */
-export function screenView(half, stage, panel, bounds) {
-  const { left, right, bottom, top, face } = TOPIC_AREA;
-  const halfTan = Math.tan((FOV * Math.PI) / 360), cos = Math.cos(SCREEN_PITCH), sin = Math.sin(SCREEN_PITCH);
-  const perPxToFit = Math.max(((right - left) / TILE) / (Math.max(1, stage.width - panel.right) * FILL),
-    (((top - bottom) / TILE) * cos) / (Math.max(1, stage.height - panel.bottom) * FILL));
-  const zoom = Math.min(bounds.maxZoom, Math.max(bounds.minZoom, (perPxToFit * stage.height) / (2 * halfTan)));
-  const perPx = (2 * zoom * halfTan) / stage.height;
-  // The camera looks at a point of the floor: behind the wall, so that the screen is where the free
-  // part's middle is.
-  const y = (bottom + top) / 2 / TILE, below = (panel.bottom / 2) * perPx;
-  return {
-    x: (left + right) / 2 / TILE + (panel.right / 2) * perPx,
-    z: -half + face / TILE - (y * cos - below) / sin,
-    zoom, yaw: 0, pitch: SCREEN_PITCH,
-  };
-}
-
 /** A key that changes whenever what the board shows changes. */
 export const rowsKey = rows => JSON.stringify(rows);
 
@@ -154,10 +130,13 @@ export class TopicBoard {
     this.node.hidden = true;
     this.head = this.make('div', 'w3d-board-head', 'Active topics');
     this.list = this.make('ol', 'w3d-board-list');
-    this.node.append(this.head, this.list);
+    this.mark = this.make('span', 'w3d-board-mark', '\u2922');
+    this.mark.setAttribute('aria-hidden', 'true');
+    this.node.append(this.head, this.list, this.mark);
     before.before(this.node);
     this.key = null;
     this.at = null;
+    this.whole = null;
   }
 
   make(tag, cls, text) {
@@ -205,6 +184,8 @@ export class TopicBoard {
     const at = boardLayout(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
     if (!at) { this.hide(); return; }
     this.at = at;
+    const [bl, br, tr, tl] = topicScreen(half, BIG_SCREEN).map(p => scene.project(...p));
+    this.whole = bl && br && tr && tl ? { w: 1, h: 1, m: [tr.x - tl.x, tr.y - tl.y, bl.x - tl.x, bl.y - tl.y, tl.x, tl.y] } : at;
     const style = this.node.style;
     style.transform = `matrix(${at.m.map(v => +v.toFixed(5)).join(', ')})`;
     style.width = `${at.w}px`;
@@ -218,11 +199,117 @@ export class TopicBoard {
   hide() {
     this.node.hidden = true;
     this.at = null;
+    this.point(false);
   }
 
-  /** Whether the panel is shown at the stage point `at`. */
+  /** Whether the stage point `at` is on the big screen, while the topics are shown on it. */
   covers(at) {
-    return !!this.at && onBoard(this.at, at);
+    return !!this.at && onBoard(this.whole, at);
+  }
+
+  /** Light the panel's edge while the pointer is on the screen. */
+  point(on) {
+    this.node.classList.toggle('w3d-board-hover', on);
+  }
+}
+
+/** A hall's topics as a window over the World's stage: each title whole, with its owner, progress
+ * and note. It keeps the focus until its Close button, Escape or T closes it. */
+export class TopicPanel {
+  /** `before` is the stage's node the window goes in front of; `home` takes the focus back when
+   * what had it is gone; `onToggle(open)` hears of every opening and closing. */
+  constructor(before, { home, onToggle }) {
+    const doc = before.ownerDocument;
+    Object.assign(this, { doc, home, onToggle, key: null, opener: null });
+    this.node = this.make('section', 'w3d-topics');
+    this.node.setAttribute('role', 'dialog');
+    this.node.setAttribute('aria-label', 'Active topics');
+    this.node.setAttribute('tabindex', '-1');
+    this.node.hidden = true;
+    this.closer = this.make('button', 'w3d-btn', 'Close');
+    this.closer.setAttribute('type', 'button');
+    this.closer.setAttribute('aria-label', 'Close the list of topics (Esc)');
+    this.closer.addEventListener('click', () => this.close());
+    const head = this.make('div', 'w3d-topics-head');
+    head.append(this.make('h2', 'w3d-topics-heading', 'Active topics'), this.closer);
+    this.list = this.make('ol', 'w3d-topics-list');
+    this.list.setAttribute('tabindex', '0');
+    this.list.setAttribute('aria-label', 'Topics');
+    this.node.append(head, this.list);
+    this.node.addEventListener('keydown', e => this.press(e));
+    before.before(this.node);
+  }
+
+  make(tag, cls, text) {
+    const node = this.doc.createElement(tag);
+    node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  get isOpen() {
+    return !this.node.hidden;
+  }
+
+  open(topics) {
+    this.opener = this.doc.activeElement;
+    this.fill(topics);
+    this.node.hidden = false;
+    this.list.scrollTop = 0;
+    this.closer.focus();
+    this.onToggle(true);
+  }
+
+  /** Hide the window. The focus goes back to what had it, or to `home` when that is out of sight;
+   * a focus that is already elsewhere stays where it is. */
+  close() {
+    if (!this.isOpen) return;
+    const held = this.node.contains(this.doc.activeElement);
+    this.node.hidden = true;
+    this.onToggle(false);
+    if (!held) return;
+    const back = this.opener, seen = back && this.home.contains(back) && back.getClientRects().length;
+    (seen ? back : this.home).focus({ preventScroll: true });
+  }
+
+  /** Keys stay in the window: none of them walks or turns the World behind it. */
+  press(e) {
+    e.stopPropagation();
+    const t = e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat;
+    if (e.key === 'Escape' || t) { e.preventDefault(); this.close(); return; }
+    if (e.key !== 'Tab') return;
+    e.preventDefault();
+    const stops = [this.closer, this.list], at = stops.indexOf(e.target);
+    stops[at < 0 ? 0 : (at + 1) % stops.length].focus();
+  }
+
+  /** Show `topics` (the room's list as the world state holds it). */
+  fill(topics) {
+    const rows = topicRows(topics), key = rowsKey(rows);
+    if (key === this.key) return;
+    this.key = key;
+    if (!rows.length) {
+      this.list.replaceChildren(this.make('li', 'w3d-topics-empty', 'No active topics'));
+      return;
+    }
+    this.list.replaceChildren(...rows.map(r => {
+      const item = this.make('li', 'w3d-topics-row'), progress = this.make('div', 'w3d-topics-progress');
+      if (r.pct === null) progress.append(this.make('span', 'w3d-topics-none', 'No estimate'));
+      else {
+        const bar = this.make('span', 'w3d-topics-bar'), fill = this.make('span', 'w3d-topics-fill');
+        fill.style.width = `${r.pct}%`;
+        bar.append(fill);
+        bar.setAttribute('role', 'progressbar');
+        bar.setAttribute('aria-label', r.title);
+        bar.setAttribute('aria-valuemin', '0');
+        bar.setAttribute('aria-valuemax', '100');
+        bar.setAttribute('aria-valuenow', String(r.pct));
+        progress.append(bar, this.make('span', 'w3d-topics-pct', r.label));
+      }
+      item.append(this.make('h3', 'w3d-topics-title', r.title), this.make('div', 'w3d-topics-owner', r.owner), progress);
+      if (r.note) item.append(this.make('p', 'w3d-topics-note', r.note));
+      return item;
+    }));
   }
 }
 

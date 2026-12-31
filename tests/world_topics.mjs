@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_FONT_PX, MAX_FONT_PX, MIN_BOARD_PX, MIN_SCREEN_PX, TOPIC_AREA,
-  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, TopicBoard, MIN_ROW_EM,
+  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_SCREEN_PX, TOPIC_AREA, BOARD_PX,
+  progressOf, normalizeTopics, topicRows, topicScreen, boardPlacement, TopicBoard, MIN_ROW_EM, MIN_READ_PX, COMPACT_ROW_EM,
 } from '../src/dashboard_static/world/topics.js';
 import { BIG_SCREEN, hallFor, hallSize } from '../src/dashboard_static/world/halls.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
@@ -72,43 +72,20 @@ test('the topics area lies on the face of the back wall, inside the big screen, 
 const box = (x, y, w, h) => [{ x, y: y + h }, { x: x + w, y: y + h }, { x: x + w, y }, { x, y }];
 const stage = { width: 1200, height: 800 };
 
-test('the board fills the screen with text sized to its rows, between the smallest and largest', () => {
-  const big = boardLayout(box(100, 100, 600, 400), stage, 3);
-  assert.deepEqual([big.x, big.y, big.w, big.h], [100, 100, 600, 400]);
-  assert.equal(big.font, MAX_FONT_PX);
-  const fit = boardLayout(box(100, 100, 400, 200), stage, 8);
-  assert.ok(fit.font >= MIN_FONT_PX && fit.font < MAX_FONT_PX);
-  assert.equal(fit.h, 200);
-});
-
-test('a narrow screen sizes the text to its width too, so every row keeps room for its title', () => {
-  // The hall's default view: the screen is about as wide as tall, and four rows fit its height at a
-  // large size, but owner, bar and % would then leave the title no width at all.
-  const at = boardLayout(box(740, 240, 135, 135), stage, 4);
-  assert.ok(at.w / at.font >= MIN_ROW_EM, `${at.w}px at ${at.font}px is under ${MIN_ROW_EM} text sizes wide`);
-  assert.ok(at.font >= MIN_FONT_PX);
-  assert.equal(at.x + at.w / 2, 740 + 135 / 2, 'centred on the screen');
-  for (const [w, h, rows] of [[600, 400, 3], [400, 200, 8], [100, 40, 8], [300, 600, 1], [160, 500, 8]]) {
-    const b = boardLayout(box(100, 100, w, h), stage, rows);
-    assert.ok(b.w / b.font >= MIN_ROW_EM, `${w}x${h} with ${rows} rows: ${b.w}px at ${b.font}px`);
+test('the board is drawn at its own size, with text sized to its rows and room for each title', () => {
+  for (const rows of [1, 3, 8]) {
+    const at = boardPlacement(box(100, 100, 400, 230), stage, rows);
+    assert.equal(at.w, BOARD_PX);
+    assert.ok(at.w / at.font >= MIN_ROW_EM, `${rows} rows: ${at.w}px at ${at.font}px`);
+    assert.ok(at.h >= at.font * (2.1 + rows * 1.5) - 0.01, `${rows} rows fit the panel's height`);
   }
 });
 
-test('a small screen grows the board past it, up from its bottom, so the text stays readable', () => {
-  const at = boardLayout(box(500, 300, 100, 40), stage, 8);
-  assert.equal(at.font, MIN_FONT_PX);
-  assert.ok(at.h > 40);
-  assert.equal(at.y + at.h, 340, 'bottom edge kept');
-  assert.equal(at.w, MIN_BOARD_PX);
-  assert.equal(at.x + at.w / 2, 550, 'centred on the screen');
-});
-
-test('the board hides when the screen is behind the camera, off the stage or too small to read', () => {
-  assert.equal(boardLayout([null, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }], stage, 1), null);
-  assert.equal(boardLayout(box(1300, 100, 200, 100), stage, 1), null);
-  assert.equal(boardLayout(box(-400, 100, 200, 100), stage, 1), null);
-  assert.equal(boardLayout(box(100, 100, MIN_SCREEN_PX - 1, 100), stage, 1), null);
-  assert.equal(boardLayout(null, stage, 1), null);
+test('the board hides when the screen is off the stage or too small to read', () => {
+  assert.equal(boardPlacement([null, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }], stage, 1), null);
+  assert.equal(boardPlacement(box(1300, 100, 200, 100), stage, 1), null);
+  assert.equal(boardPlacement(box(-400, 100, 200, 100), stage, 1), null);
+  assert.equal(boardPlacement(box(100, 100, MIN_SCREEN_PX - 1, 100), stage, 1), null);
 });
 
 test('the snapshot, a new room and the topics event keep each room\'s topics, and only topics change', () => {
@@ -175,7 +152,7 @@ test('each frame lays the board over the projected screen, and hides it with the
   const room = { topics: [topic(1, { progress: 50 })] };
   board.frame(scene, 6, room, true);
   assert.equal(board.node.hidden, false);
-  assert.equal(board.node.style.width, `${Math.round(((TOPIC_AREA.right - TOPIC_AREA.left) / TILE) * 60)}px`);
+  assert.equal(board.node.style.width, `${BOARD_PX}px`);
   assert.match(board.node.className, /w3d-board-still/, 'reduced motion: the bars do not ease');
   board.frame(scene, 6, room, false);
   assert.doesNotMatch(board.node.className, /w3d-board-still/);
@@ -185,4 +162,90 @@ test('each frame lays the board over the projected screen, and hides it with the
   wall.mesh.visible = true;
   board.frame(scene, 6, null, false);
   assert.equal(board.node.hidden, true, 'no room, no board');
+});
+
+/** Where `transform` (a CSS matrix3d, origin at the top left) puts the point (x, y). */
+function mapped(transform, x, y) {
+  const m = transform.match(/^matrix3d\(([^)]*)\)$/);
+  assert.ok(m, `not a matrix3d: ${transform}`);
+  const v = m[1].split(',').map(Number);
+  const X = v[0] * x + v[4] * y + v[12], Y = v[1] * x + v[5] * y + v[13], W = v[3] * x + v[7] * y + v[15];
+  return { x: X / W, y: Y / W };
+}
+
+test('the board lies on the screen itself, corner on corner, however the wall is seen', () => {
+  // A hall seen from a corner, as the World draws it: the back wall runs across the page at a
+  // slant, so the screen's outline on the page is a slanted four-sided shape, not a box.
+  const views = [
+    (x, y, z) => ({ x: 600 + (x - z) * 40, y: 400 - y * 40 + (x + z) * 20 }),
+    (x, y, z) => ({ x: 600 + (x + z) * 35, y: 380 - y * 45 + (z - x) * 15 }),
+    (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }),
+  ];
+  for (const project of views) {
+    const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+    stageNode.append(bubbles);
+    const board = new TopicBoard(bubbles);
+    const scene = { size: stage, walls: [{ mesh: { visible: true } }], project };
+    board.frame(scene, 6, { topics: [topic(1, { title: 'Rust IceBreaker', progress: 60 })] }, false);
+    assert.equal(board.node.hidden, false);
+    const w = parseFloat(board.node.style.width), h = parseFloat(board.node.style.height);
+    const [bl, br, tr, tl] = topicScreen(6).map(p => project(...p));
+    for (const [[x, y], want, name] of [[[0, 0], tl, 'top left'], [[w, 0], tr, 'top right'], [[w, h], br, 'bottom right'], [[0, h], bl, 'bottom left']]) {
+      const got = mapped(board.node.style.transform, x, y);
+      assert.ok(Math.abs(got.x - want.x) < 0.5 && Math.abs(got.y - want.y) < 0.5, `${name}: ${JSON.stringify(got)} is not on the screen's ${JSON.stringify(want)}`);
+    }
+    const least = /w3d-board-compact/.test(board.node.className) ? COMPACT_ROW_EM : MIN_ROW_EM;
+    assert.ok(w / parseFloat(board.node.style.fontSize) >= least, 'each row keeps room for its title');
+  }
+});
+
+test('the board hides when the screen is behind the camera, seen from behind, or a speck', () => {
+  const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+  stageNode.append(bubbles);
+  const board = new TopicBoard(bubbles);
+  const room = { topics: [topic(1)] };
+  const show = project => { board.frame({ size: stage, walls: [{ mesh: { visible: true } }], project }, 6, room, false); return !board.node.hidden; };
+  assert.equal(show((x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 })), true);
+  assert.equal(show(() => null), false, 'behind the camera');
+  assert.equal(show((x, y) => ({ x: 600 - x * 60, y: 400 - y * 60 })), false, 'mirrored: the wall is seen from behind');
+  assert.equal(show((x, y) => ({ x: 600 + x * 2, y: 400 - y * 2 })), false, 'too far away to read');
+});
+
+test('far away, the board turns compact: no owner column, larger text, and as many topics as fit', () => {
+  // The hall's usual zoom: the screen is about 150 px wide on the page.
+  const small = boardPlacement(box(700, 220, 150, 85), stage, 8);
+  assert.equal(small.compact, true);
+  const scale = 150 / small.w;
+  assert.ok(small.font * scale >= MIN_READ_PX - 0.01, `text is ${small.font * scale}px on the page`);
+  assert.ok(small.w / small.font >= COMPACT_ROW_EM - 0.01, 'a compact row keeps room for its title');
+  assert.ok(small.shown >= 1 && small.shown < 8);
+  assert.equal(small.more, 8 - small.shown);
+  assert.ok(small.h >= small.font * (2.1 + (small.shown + (small.more ? 1 : 0)) * 1.5) - 0.01, 'the rows shown and the "+N more" line fit');
+  // Close up: the full rows, every topic, the owner shown.
+  const near = boardPlacement(box(300, 100, 700, 400), stage, 8);
+  assert.equal(near.compact, false);
+  assert.equal(near.shown, 8);
+  assert.equal(near.more, 0);
+});
+
+test('a compact board hides the owners and the topics past what fits, and says how many more', () => {
+  const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+  stageNode.append(bubbles);
+  const board = new TopicBoard(bubbles);
+  // As in a browser, a list's children are a live collection, not an array: no forEach or map.
+  const realChildren = board.list.replaceChildren.bind(board.list);
+  board.list.replaceChildren = (...kids) => { realChildren(...kids); board.list.children.forEach = undefined; board.list.children.map = undefined; };
+  const topics = Array.from({ length: 8 }, (_, i) => topic(i + 1, { title: `Topic ${i + 1}`, progress: 10 * i }));
+  const far = { size: stage, walls: [{ mesh: { visible: true } }], project: (x, y) => ({ x: 600 + x * 30, y: 400 - y * 30 }) };
+  board.frame(far, 6, { topics }, false);
+  assert.match(board.node.className, /w3d-board-compact/);
+  const hidden = board.list.children.filter(li => li.hidden).length;
+  assert.ok(hidden > 0, 'not every topic fits');
+  assert.equal(board.more.hidden, false);
+  assert.equal(board.more.text(), `+${hidden} more`);
+  const near = { ...far, project: (x, y) => ({ x: 600 + x * 140, y: 400 - y * 140 }) };
+  board.frame(near, 6, { topics }, false);
+  assert.doesNotMatch(board.node.className, /w3d-board-compact/);
+  assert.equal(board.list.children.filter(li => li.hidden).length, 0);
+  assert.equal(board.more.hidden, true);
 });

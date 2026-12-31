@@ -11,17 +11,20 @@ import { TILE } from './geo.js';
 export const MAX_TOPICS = 8;
 export const TITLE_CHARS = 120;
 export const NOTE_CHARS = 200;
-/** The panel's text size in CSS pixels: never smaller (it grows past the screen instead), never
- * larger. */
-export const MIN_FONT_PX = 10;
-export const MAX_FONT_PX = 18;
 /** Below this projected width the screen is too far away to read: the panel hides. */
 export const MIN_SCREEN_PX = 48;
-/** The panel's width at the smallest text size, when the screen is narrower. */
-export const MIN_BOARD_PX = 240;
 /** The narrowest a row may be, in text sizes: owner, bar, % and gaps take about 13 (world.css),
  * and the title keeps the rest, at least about 9. */
 export const MIN_ROW_EM = 22;
+/** Below this size on the page, text is too small to read: the board turns compact (no owner
+ * column, larger text, as many topics as fit and "+N more"). */
+export const MIN_READ_PX = 9;
+/** The narrowest a compact row may be, in text sizes: bar, % and gaps take about 8.3, and the
+ * title keeps the rest. */
+export const COMPACT_ROW_EM = 15;
+/** The panel's own width in CSS pixels before it is laid onto the screen; it is drawn at this size
+ * and the screen's projection scales and slants it. */
+export const BOARD_PX = 360;
 /** A row's height, and the heading's with the panel's padding, in text sizes (world.css). */
 const ROW_EM = 1.5, HEAD_EM = 2.1;
 
@@ -84,26 +87,60 @@ export function topicScreen(half) {
   return [[left, bottom], [right, bottom], [right, top], [left, top]].map(([x, y]) => [x / TILE, y / TILE, z]);
 }
 
+/** The projective transform that takes the rectangle `w` x `h` (top left at 0, 0) onto the
+ * four-sided shape `tl`, `tr`, `br`, `bl` (CSS pixels), as a CSS `matrix3d` with its origin at the
+ * top left: the panel then lies on the screen as the camera sees it. */
+export function quadMatrix(w, h, tl, tr, br, bl) {
+  const dx1 = tr.x - br.x, dx2 = bl.x - br.x, dx3 = tl.x - tr.x + br.x - bl.x;
+  const dy1 = tr.y - br.y, dy2 = bl.y - br.y, dy3 = tl.y - tr.y + br.y - bl.y;
+  let g = 0, k = 0;
+  if (Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) {
+    const den = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(den) < 1e-12) return null;
+    g = (dx3 * dy2 - dx2 * dy3) / den;
+    k = (dx1 * dy3 - dx3 * dy1) / den;
+  }
+  // The unit square onto the shape, then the panel's rectangle onto the unit square.
+  const a = (tr.x - tl.x + g * tr.x) / w, b = (bl.x - tl.x + k * bl.x) / h;
+  const d = (tr.y - tl.y + g * tr.y) / w, e = (bl.y - tl.y + k * bl.y) / h;
+  const values = [a, d, 0, g / w, b, e, 0, k / h, 0, 0, 1, 0, tl.x, tl.y, 0, 1];
+  if (values.some(v => !Number.isFinite(v))) return null;
+  return `matrix3d(${values.map(v => +v.toPrecision(10)).join(',')})`;
+}
+
 /**
- * Where the panel goes on a stage of `stage` `{ width, height }` CSS pixels, given the topics
- * area's corners as projected (`{ x, y }` each, null behind the camera) and how many `rows` it
- * shows: `{ x, y, w, h, font }` (left, top, size and text size in CSS pixels), or null when the
- * screen is out of sight or too far away to read. The text fills the screen between MIN_FONT_PX
- * and MAX_FONT_PX, and is never so large that a row is narrower than MIN_ROW_EM text sizes; where it would be smaller the panel grows past the screen, up from its
- * bottom edge and out from its middle, so it stays readable.
+ * How the panel lies on the screen, given the topics area's corners as projected (`{ x, y }`
+ * each, in topicScreen's order: bottom left, bottom right, top right, top left; null behind the
+ * camera), a stage of `stage` `{ width, height }` CSS pixels, and how many `rows` it shows:
+ * `{ w, h, font, transform, compact, shown, more }`: the panel's own size and text size, the CSS
+ * transform that lays it on the screen corner on corner, whether it is compact (the screen is so
+ * small on the page that full rows would be unreadable: no owner column and larger text), how many
+ * topics it shows and how many more there are past those. Null when the screen is behind the
+ * camera, seen from behind, off the stage or too far away to read.
  */
-export function boardLayout(corners, stage, rows) {
-  if (!Array.isArray(corners) || corners.length < 2 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
+export function boardPlacement(corners, stage, rows) {
+  if (!Array.isArray(corners) || corners.length !== 4 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
+  const [bl, br, tr, tl] = corners;
   const xs = corners.map(c => c.x), ys = corners.map(c => c.y);
-  const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
-  const w0 = right - left, h0 = bottom - top;
-  if (w0 < MIN_SCREEN_PX || h0 <= 0) return null;
-  if (right < 0 || bottom < 0 || left > stage.width || top > stage.height) return null;
-  const ems = HEAD_EM + Math.max(1, rows) * ROW_EM;
-  const font = Math.min(MAX_FONT_PX, h0 / ems, w0 / MIN_ROW_EM);
-  if (font >= MIN_FONT_PX) return { x: left, y: top, w: w0, h: h0, font };
-  const h = MIN_FONT_PX * ems, w = Math.max(w0, MIN_BOARD_PX, MIN_FONT_PX * MIN_ROW_EM), mid = (left + right) / 2;
-  return { x: mid - w / 2, y: bottom - h, w, h, font: MIN_FONT_PX };
+  if (Math.max(...xs) - Math.min(...xs) < MIN_SCREEN_PX) return null;
+  if (Math.max(...xs) < 0 || Math.max(...ys) < 0 || Math.min(...xs) > stage.width || Math.min(...ys) > stage.height) return null;
+  // Facing the camera: top left, top right, bottom right, bottom left turn clockwise on the page.
+  const ring = [tl, tr, br, bl];
+  const turn = ring.reduce((sum, p, i) => { const q = ring[(i + 1) % 4]; return sum + p.x * q.y - q.x * p.y; }, 0);
+  if (turn <= 0) return null;
+  const { left, right, bottom, top } = TOPIC_AREA;
+  const w = BOARD_PX, h = Math.round((BOARD_PX * (top - bottom)) / (right - left));
+  const transform = quadMatrix(w, h, tl, tr, br, bl);
+  if (!transform) return null;
+  const count = Math.max(1, rows);
+  const full = Math.min(w / MIN_ROW_EM, h / (HEAD_EM + count * ROW_EM));
+  // How many page pixels a panel pixel takes, from the screen's top and bottom edges.
+  const scale = (Math.hypot(tr.x - tl.x, tr.y - tl.y) + Math.hypot(br.x - bl.x, br.y - bl.y)) / (2 * w);
+  if (full * scale >= MIN_READ_PX) return { w, h, font: full, transform, compact: false, shown: rows, more: 0 };
+  const font = Math.min(w / COMPACT_ROW_EM, Math.max(full, MIN_READ_PX / scale));
+  const fit = Math.max(1, Math.floor((h / font - HEAD_EM) / ROW_EM + 1e-9));
+  const shown = rows <= fit ? rows : Math.max(1, fit - 1);
+  return { w, h, font, transform, compact: true, shown, more: rows - shown };
 }
 
 /** A key that changes whenever what the board shows changes. */
@@ -121,7 +158,9 @@ export class TopicBoard {
     this.node.hidden = true;
     this.head = this.make('div', 'w3d-board-head', 'Active topics');
     this.list = this.make('ol', 'w3d-board-list');
-    this.node.append(this.head, this.list);
+    this.more = this.make('div', 'w3d-board-more');
+    this.more.hidden = true;
+    this.node.append(this.head, this.list, this.more);
     before.before(this.node);
     this.key = null;
   }
@@ -168,13 +207,17 @@ export class TopicBoard {
     const back = scene.walls?.[0];
     if (!room || !Number.isFinite(half) || (back && !back.mesh.visible)) { this.hide(); return; }
     const rows = this.fill(room.topics);
-    const at = boardLayout(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
+    const at = boardPlacement(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
     if (!at) { this.hide(); return; }
     const style = this.node.style;
-    style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px)`;
-    style.width = `${Math.round(at.w)}px`;
-    style.height = `${Math.round(at.h)}px`;
-    style.fontSize = `${at.font.toFixed(1)}px`;
+    style.transform = at.transform;
+    style.width = `${at.w}px`;
+    style.height = `${at.h}px`;
+    style.fontSize = `${Math.floor(at.font * 10) / 10}px`;
+    this.node.classList.toggle('w3d-board-compact', at.compact);
+    if (rows.length) Array.from(this.list.children, (item, i) => { item.hidden = i >= at.shown; });
+    this.more.hidden = !at.more;
+    this.more.textContent = at.more ? `+${at.more} more` : '';
     this.node.classList.toggle('w3d-board-still', !!reduced);
     this.node.hidden = false;
   }

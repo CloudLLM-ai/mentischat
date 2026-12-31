@@ -180,6 +180,8 @@ test('the board lies on the screen itself, corner on corner, however the wall is
     (x, y, z) => ({ x: 600 + (x - z) * 40, y: 400 - y * 40 + (x + z) * 20 }),
     (x, y, z) => ({ x: 600 + (x + z) * 35, y: 380 - y * 45 + (z - x) * 15 }),
     (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }),
+    // The top recedes from the camera, making it narrower than the base.
+    (x, y) => ({ x: 600 + 80 * x / (1 + y / 8), y: 400 - 80 * y / (1 + y / 8) }),
   ];
   for (const project of views) {
     const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');

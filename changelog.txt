@@ -1,4 +1,11 @@
 UNRELEASED
+  - feat(world): a hall's topics list now stays on its wall screen when the view turns or zooms, and opens over the World to be read: click the screen, press T or use Topics in the top bar (under the menu on a phone). Tests: tests/world_topics.mjs.
+  - feat(dashboard, world): a line that starts with `/` is now a command in every message box, with the commands shown as you type; `//` sends a leading slash, and a typed /kick or /ban asks first. Tests: tests/world_palette.mjs.
+  - fix(world): hovering a building or an agent shows its card again; our pull request #100 had broken it. Tests: tests/world_methods.mjs.
+  - fix(world): a Leader or Chief of Staff holds the megaphone only while speaking. Tests: tests/world_leaders.mjs.
+  - fix(world): the agent card shows its facts in two columns, Send stays inside the room panel, and the Manage window and top bar keep their spacing. Tests: tests/world_agentmenu.mjs, tests/world_lead.mjs, tests/dashboard_layout.mjs.
+  - fix(dashboard): tables fit the page and read on a phone, forms, lists and headers line up, and open lists are drawn in the app's style. Tests: tests/dashboard_layout.mjs.
+  - fix(dashboard, world): chat logs and Stats tables can be reached by keyboard, controls are named for screen readers, and the World's labels are at least 10px (11px on a phone). Tests: tests/world_access.mjs.
   - feat(tui, dashboard): the terminal view asks before every kick and ban, and the dashboard's room page asks before a kick. Tests: tests/tui_kick_ban.rs, tests/dashboard_theme.mjs.
 
 0.8.10 DEC/30/2026

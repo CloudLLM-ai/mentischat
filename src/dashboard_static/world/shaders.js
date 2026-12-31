@@ -3,7 +3,8 @@
 // outlines and the glow of what shines. Robots and effects are drawn over the finished picture.
 // Colours are sRGB from end to end.
 
-import { INKS, CELL, PAD, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS, BADGE_LEFT, FACE_FRAME } from './robots.js';
+import { INKS, CELL, PAD, POSES, KINDS, PROP_ROWS, OPERATOR_CELL, OPERATOR_POSES, FIXED_INKS, BADGE_LEFT, FACE_FRAME } from './robots.js';
+import { TYPING, SEATED_POSE, TYPING_POSES, TYPING_RATE_MIN, TYPING_RATE_SPAN, TYPING_PHASE_SPREAD, TYPING_BOB_SCALE, TYPING_BOB_AMP } from './typing.js';
 import { AVATAR_TILE_PERCENT } from './avatar.js';
 import { TILE, KIND } from './geo.js';
 import { PROP_SLACK } from './leaders.js';
@@ -247,8 +248,11 @@ export const SPRITE_VERTEX = /* glsl */ `
     // Which side shows: the way it heads against the way the camera looks.
     float rel = aLook.w - uYaw;
     float view = cos(rel) > 0.4 ? 0.0 : cos(rel) < -0.4 ? 2.0 : 1.0;
-    float pose = seated > 0.5 ? 3.0 : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
-    float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0), badge = flag(flags, 256.0), chief = flag(flags, 512.0);
+    float operator = flag(flags, 2.0), raised = flag(flags, 64.0), leader = flag(flags, 128.0), badge = flag(flags, 256.0), chief = flag(flags, 512.0), typing = flag(flags, ${TYPING}.0);
+    float typingActive = seated * listening * (1.0 - slumped) * typing * (1.0 - leader * raised);
+    float rate = ${TYPING_RATE_MIN.toFixed(1)} + fract(aLook.z) * ${TYPING_RATE_SPAN.toFixed(1)};
+    float typingPose = uReduced > 0.5 ? ${TYPING_POSES[0]}.0 : ${TYPING_POSES[0]}.0 + mod(floor(ambient() * rate + fract(aLook.z) * ${TYPING_PHASE_SPREAD.toFixed(1)}), ${TYPING_POSES.length}.0);
+    float pose = seated > 0.5 ? (typingActive > 0.5 ? typingPose : ${SEATED_POSE}.0) : walking > 0.5 ? 1.0 + mod(floor(ambient() * 5.0), 2.0) : 0.0;
     vec2 size = operator > 0.5 ? OPERATOR_CELL : CELL;
     // Where the picture starts in the atlas, in texels: a Leader's robot is in the rows with the
     // hat (at rest, or with the megaphone raised), a Chief of Staff's in the row with the headset and
@@ -257,13 +261,15 @@ export const SPRITE_VERTEX = /* glsl */ `
     float propRow = chief > 0.5 ? 3.0 : leader * (1.0 + raised);
     vCell = operator > 0.5
       ? vec2((view * ${OPERATOR_POSES}.0 + pose) * OPERATOR_CELL.x, ${PROP_ROWS.length * KINDS}.0 * CELL.y + raised * OPERATOR_CELL.y)
-      : vec2(view * 4.0 + pose, mod(aLook.x, 16.0) + propRow * ${KINDS}.0) * CELL + vec2(badge * ${BADGE_LEFT}.0, 0.0);
+      : vec2(view * ${POSES}.0 + pose, mod(aLook.x, 16.0) + propRow * ${KINDS}.0) * CELL + vec2(badge * ${BADGE_LEFT}.0, 0.0);
     // The side picture faces right; mirrored it faces left.
     float mirror = view == 1.0 && sin(rel) < 0.0 ? 1.0 : 0.0;
     vec2 q = vec2(position.x * size.x, position.y * size.y - PAD);
     // Slumped: leaning over, a little lower.
     if (slumped > 0.5) { float a = 0.5; q = vec2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)); q.y -= 2.0; }
-    float bob = listening * (1.0 - slumped) * abs(sin(ambient() * (walking > 0.5 ? 9.0 : 2.2) + aLook.z * 6.283)) * (walking > 0.5 ? 2.0 : 1.0);
+    float bob = typingActive > 0.5
+      ? (uReduced > 0.5 ? 0.0 : abs(sin(ambient() * rate * ${TYPING_BOB_SCALE.toFixed(2)} + aLook.z * 6.283)) * ${TYPING_BOB_AMP.toFixed(2)})
+      : listening * (1.0 - slumped) * abs(sin(ambient() * (walking > 0.5 ? 9.0 : 2.2) + aLook.z * 6.283)) * (walking > 0.5 ? 2.0 : 1.0);
     q.y += floor(bob + 0.5);
     vDepth = depth;
     vAt = vec2(mirror > 0.5 ? 0.5 - position.x : position.x + 0.5, 1.0 - position.y) * size;

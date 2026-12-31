@@ -240,10 +240,20 @@ function furnishings(look, size, colors, seats) {
     const [x, z] = seat.out, turn = seat.heading, cx = mid.x * TILE, cz = mid.z * TILE;
     g.add(new Geo().box(-6, 0, -5, 12, 6, 10, DARK_WOOD).box(-6, 6, -7, 12, 13, 2.4, 0x7a5636)
       .place(turn, cx + x * (table + 14), cz + z * (table + 14)));
-    // The table's middle is toward +z, so the lid stands beyond the keys: dark behind, with its
-    // screen lit in the agent's colour toward the agent.
-    const laptop = new Geo().box(-5, 13.2, -3, 10, 0.8, 6, SILVER).box(-4, 14, -2.2, 8, 0.4, 3, INK)
-      .box(-5, 14, 2.4, 10, 7, 1, LID).box(-4.2, 14.8, 1.9, 8.4, 5.4, 0.5, color, glow(0.5)).box(8, 13.2, -1, 3, 3.4, 3, WHITE);
+    // The table's middle is toward +z, so the lid stands beyond the keyboard: dark behind, with
+    // its screen lit in the agent's colour toward the agent, and a distinct dark-framed keyboard
+    // with bright key rows and spacebar right in front of the seat so it reads at hall zoom.
+    const laptop = new Geo()
+      .box(-5, 13.2, -0.8, 10, 0.8, 4.2, SILVER)
+      .box(-5, 14, 2.4, 10, 7, 1, LID).box(-4.2, 14.8, 1.9, 8.4, 5.4, 0.5, color, glow(0.5))
+      .box(-5, 13.2, -4.8, 10, 0.8, 3.8, INK)
+      .box(-4.4, 14.0, -2.0, 8.8, 0.55, 0.7, SILVER)
+      .box(-4.4, 14.0, -3.0, 8.8, 0.55, 0.7, WHITE)
+      .box(-4.4, 14.0, -4.0, 1.8, 0.55, 0.7, SILVER)
+      .box(-2.2, 14.0, -4.0, 4.4, 0.55, 0.7, WHITE)
+      .box(2.6, 14.0, -4.0, 1.8, 0.55, 0.7, SILVER)
+      .box(3.6, 14.0, -1.4, 0.8, 0.4, 0.4, TEAL, glow(0.4))
+      .box(8, 13.2, -1, 3, 3.4, 3, WHITE);
     g.add(laptop.place(turn, cx + x * (table - 7), cz + z * (table - 7)));
   });
   return g;

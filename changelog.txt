@@ -1,4 +1,5 @@
 UNRELEASED
+  - World hall agents that own an active topic or posted in the room within the last 3 minutes type quickly at a keyboard in front of them while awake, with per-agent rhythm, a still pose under reduced motion, and the Leader speaking megaphone still winning while speaking.
   - World has a collapsible camera pad to rotate, tilt, roll, zoom, drag and reset the map by mouse, touch or keyboard. Twist two fingers to roll.
   - Stats now compares direct and room message counts by local day, week, month and year as history grows, keeping hourly counts beyond 30 days. The period in progress is compared with the one before over completed hours up to the same local clock point ("+10% on yesterday up to 12:00"), across daylight-saving changes and short months, so a morning never reads as a drop.
   - feat(tui): the terminal view's Rooms tab shows the Leaders-League Stadium as a system room: a `sys` tag in the list, a `[SYSTEM] Leaders-League Stadium` badge, no Invite/Token/Revoke/Del buttons, and every management key (invite, token, revoke, roles, kick, ban, pause, join, leave, delete) says why instead of sending a request the daemon refuses.

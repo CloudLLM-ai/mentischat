@@ -35,6 +35,7 @@ import { agentActionSections, confirmCopy, actionRequest, resultText, failureTex
 import { CONDUCTOR, worldName } from './operator.js';
 import { TopicBoard, TopicPanel } from './topics.js';
 import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
+import { TYPING, isWorking } from './typing.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -697,6 +698,7 @@ class WorldView {
     this.opSprite = operator ? list.length - 1 : -1;
     this.leaderSprites = list.flatMap((sp, i) => (sp.flags & LEADER ? [i] : []));
     this.raiseMegaphones(performance.now(), list);
+    this.syncTyping?.(Date.now(), list);
     s.setSprites(list);
     this.stats.rooms = w.rooms.size;
     this.stats.agents = w.agents.size;
@@ -1260,6 +1262,25 @@ class WorldView {
     for (const i of this.leaderSprites ?? []) {
       const sp = sprites[i], up = this.mode === 'hall' && this.bubbles.speaking(sp.key, now);
       const flags = up ? sp.flags | RAISED : sp.flags & ~RAISED;
+      if (flags === sp.flags) continue;
+      sp.flags = flags;
+      if (!list) { this.scene.setSpriteFlags(i, flags); changed = true; }
+    }
+    if (changed) this.scene.commitSprites();
+  }
+
+  /** Mark seated working agents in the open hall with `TYPING` so the sprite shader animates
+   * their hands over the keyboard; clears it when they stop working or outside a hall. Zero
+   * per-call allocations; `list` is the sprites being placed, else those already drawn. */
+  syncTyping(now, list) {
+    const sprites = list ?? this.spriteAt;
+    if (!sprites?.length) return;
+    const room = this.mode === 'hall' ? this.world.rooms.get(this.hall) : null;
+    let changed = false;
+    for (let i = 0; i < sprites.length; i++) {
+      const sp = sprites[i];
+      const working = room != null && (sp.flags & 8) !== 0 && isWorking(this.world.agents.get(sp.key), room, now);
+      const flags = working ? sp.flags | TYPING : sp.flags & ~TYPING;
       if (flags === sp.flags) continue;
       sp.flags = flags;
       if (!list) { this.scene.setSpriteFlags(i, flags); changed = true; }
@@ -2432,6 +2453,7 @@ class WorldView {
   /** A few times a second: follow the log in the scrubber and the open dialogue window. */
   tick() {
     this.noteTopics();
+    this.syncTyping(Date.now());
     this.fitBar();
     this.updateScrub();
     if (this.dom.dialog.hidden || this.mode !== 'hall') return;

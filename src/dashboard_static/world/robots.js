@@ -76,13 +76,29 @@ const LEGS = {
 };
 
 export const VIEWS = ['front', 'side', 'back'];
-/** Standing, the two steps of a walk, and seated (no legs). */
-export const POSES = 4;
+/** Standing, the two steps of a walk, seated idle, and the two alternating seated typing poses. */
+export const POSES = 6;
 /** The robots of each view and pose: every shape with every top. */
 export const KINDS = SHAPES.length * TOPS.length;
 /** Each robot plain, as a Leader at rest, then with the megaphone up, then as a Chief of Staff: the
  * atlas's rows of robots, `KINDS` each. */
 export const PROP_ROWS = [null, 'down', 'up', 'chief'];
+
+/** Arm overlays for the two alternating seated typing poses (poses 4 and 5), in coarse body rows:
+ * hands move quickly up and down over the table keyboard in front of the robot while keeping the
+ * chest intact for any admin badge. */
+const TYPING_ARMS = [
+  {
+    front: [[2, 0, 'hj'], [2, 9, '..'], [3, 0, 'Pq'], [3, 9, 'Pq'], [4, 0, '..'], [4, 9, 'Pq'], [5, 0, '..'], [5, 9, 'hj']],
+    side: [[2, 4, 'pPTThj'], [3, 4, 'PqTTPq'], [4, 4, 'TTTTuhj'], [5, 3, 'uTTTu...']],
+    back: [[2, 0, '..'], [2, 9, 'hj'], [3, 0, 'pP'], [3, 9, 'Pq'], [4, 0, 'pP'], [4, 9, '..'], [5, 0, 'hj'], [5, 9, '..']],
+  },
+  {
+    front: [[2, 0, '..'], [2, 9, 'hj'], [3, 0, 'pP'], [3, 9, 'Pq'], [4, 0, 'pP'], [4, 9, '..'], [5, 0, 'hj'], [5, 9, '..']],
+    side: [[2, 4, 'TpPTu'], [3, 4, 'TPqThj'], [4, 4, 'TTTuPq'], [5, 3, 'uTTTu.hj']],
+    back: [[2, 0, 'hj'], [2, 9, '..'], [3, 0, 'Pq'], [3, 9, 'Pq'], [4, 0, '..'], [4, 9, 'Pq'], [5, 0, '..'], [5, 9, 'hj']],
+  },
+];
 
 /** The rows of one picture before it is made finer; `prop` is null, `down` or `up` for a Leader
  * (whose head is bare under its hat, `up` with its arm raised for the megaphone), or `chief` for a
@@ -92,11 +108,15 @@ export function rowsFor(view, pose, kind, prop = null) {
   const isLead = prop === 'down' || prop === 'up';
   const top = isLead ? BARE : TOPS[kind % TOPS.length];
   const body = shape.body[view].slice();
+  const typing = pose >= 4 ? TYPING_ARMS[pose - 4]?.[view] : null;
+  if (typing) {
+    for (const [row, column, ink] of typing) body[row] = body[row].slice(0, column) + ink + body[row].slice(column + ink.length);
+  }
   const arm = prop === 'up' ? RAISED_ARM[view] : prop === 'chief' ? CHIEF_ARM[view] : null;
   if (arm) {
     for (const [row, column, ink] of arm) body[row] = body[row].slice(0, column) + ink + body[row].slice(column + ink.length);
   }
-  return [...top, ...shape.head[view], ...body, ...(pose === 3 ? [] : LEGS[view][pose])];
+  return [...top, ...shape.head[view], ...body, ...(pose >= 3 ? [] : LEGS[view][pose])];
 }
 
 /** The ink number of `letter` in a prop: a robot's own ink, or one of the props' fixed ones. */
@@ -201,7 +221,7 @@ export function cellFor(view, pose, kind, prop = null, badge = false) {
   const ink = (x, y, letter) => { data[(y * CELL.w + x) * 4] = INKS.indexOf(letter) + 1; };
 
   // A shadow on the ground under a standing robot, behind its feet.
-  if (pose !== 3) shadow(ink, CELL);
+  if (pose < 3) shadow(ink, CELL);
   art.forEach((row, y) => {
     for (let x = 0; x < row.length; x++) if (row[x] !== '.') ink(PAD + x, top + y, row[x]);
   });

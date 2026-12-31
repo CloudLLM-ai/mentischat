@@ -1,5 +1,5 @@
 // Run with node --test tests/dashboard_stats_focus.mjs. The Stats page draws itself again every two
-// seconds; the control that had the keyboard focus still has it afterwards.
+// seconds; the control or described mark that had the keyboard focus still has it afterwards.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -13,16 +13,29 @@ const hour = 3600000;
 // makes new controls, the focus leaves with the old ones, and a disabled control takes none.
 function page() {
   const body = { tagName: 'BODY' };
-  const document = { activeElement: body, addEventListener() {}, getElementById: () => app };
+  const handlers = {};
+  // The page's one tooltip: written hidden with each draw.
+  let tip;
+  const document = {
+    activeElement: body, documentElement: { clientWidth: 800, clientHeight: 600 },
+    addEventListener: (name, fn) => { (handlers[name] ??= []).push(fn); },
+    getElementById: id => (id === 'stats-tip' ? tip : app),
+  };
   let controls = [], written = '';
   const control = (tag, text) => {
     const attrs = Object.fromEntries([...text.matchAll(/([a-z][\w-]*)(?:="([^"]*)")?/g)].map(m => [m[1], m[2] ?? '']));
     return {
       tagName: tag.toUpperCase(), id: attrs.id ?? '', attrs,
-      dataset: Object.fromEntries(Object.entries(attrs).filter(([k]) => k.startsWith('data-')).map(([k, v]) => [k.slice(5), v])),
+      dataset: Object.fromEntries(Object.entries(attrs).filter(([k]) => k.startsWith('data-'))
+        .map(([k, v]) => [k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v])),
       getAttribute: name => attrs[name] ?? null,
-      closest: () => null,
-      focus() { if (!('disabled' in attrs)) document.activeElement = this; },
+      closest(selector) { return selector === '[data-stats-tip]' && 'data-stats-tip' in attrs ? this : null; },
+      getBoundingClientRect: () => ({ left: 10, top: 100, width: 40, bottom: 130 }),
+      focus() {
+        if ('disabled' in attrs) return;
+        document.activeElement = this;
+        for (const fn of handlers.focusin ?? []) fn({ target: this });
+      },
     };
   };
   const app = {
@@ -30,8 +43,9 @@ function page() {
     get innerHTML() { return written; },
     set innerHTML(value) {
       written = value;
+      tip = { hidden: true, textContent: '', style: {}, offsetWidth: 100, offsetHeight: 40 };
       if (controls.includes(document.activeElement)) document.activeElement = body;
-      controls = [...value.matchAll(/<(button|a|div)\b([^>]*)>/g)]
+      controls = [...value.matchAll(/<(button|a|div|g|tr|p|span)\b([^>]*)>/g)]
         .filter(([, tag, rest]) => tag === 'button' || /\s(href|tabindex)=/.test(rest))
         .map(([, tag, rest]) => control(tag, rest));
     },
@@ -63,7 +77,8 @@ function page() {
   const find = act => controls.find(c => c.dataset.act === act);
   // As the page's click listener does.
   const press = act => actions[act](find(act), {});
-  return { context, document, state, controls: () => controls, find, press };
+  const scale = name => actions.statsscale({ dataset: { scale: name } });
+  return { context, document, state, controls: () => controls, find, press, scale, tip: () => tip };
 }
 
 const same = c => [c.tagName, JSON.stringify(c.attrs)];
@@ -98,6 +113,62 @@ test('Older and Newer keep the focus when there is nothing further, say so, and 
   assert.equal(p.find('statsnewer').getAttribute('aria-disabled'), 'true');
   p.press('statsnewer');
   assert.equal(p.state.stats.page, 0);
+});
+
+// The minute chart and both rankings, with something in each.
+function filled() {
+  const p = page(), bucketMs = +new Date(2026, 2, 21, 11);
+  const minute = i => ({ bucketMs: bucketMs + i * 60000, msgsSent: i + 1, msgsDelivered: i, directSent: 1, roomSent: i });
+  const room = name => ({ room: name, msgsSent: 1, msgsDelivered: 1, bytesSent: 9, joins: 0 });
+  p.state.stats.data.timeline = [0, 1, 2].map(minute);
+  p.state.stats.data.topRooms = ['ops', 'studio'].map(room);
+  p.state.stats.data.topAgents = [{ agent: 'Red', msgsSent: 1, msgsReceived: 1, wsConnects: 1, bytesSent: 9 }];
+  p.context.renderStats();
+  return p;
+}
+const described = (p, text) => p.controls().find(c => c.dataset.statsTip?.includes(text));
+const holds = (p, text, message) => {
+  assert.equal(p.document.activeElement, described(p, text), message);
+  assert.equal(p.tip().hidden, false, `${message}: its tip shows`);
+  assert.equal(p.tip().textContent, described(p, text).dataset.statsTip);
+};
+
+test('a focused bar, tile or row keeps the focus and its tip through a change of scale', () => {
+  const p = filled();
+  for (const text of ['2 sent · 1 direct · 1 in rooms · 1 delivered', 'bytes sent · peak', 'Room studio', 'Agent Red']) {
+    p.state.stats.scale = 'Day';
+    p.context.renderStats();
+    described(p, text).focus();
+    p.scale('Week');
+    holds(p, text, text);
+  }
+});
+
+test('a focused row follows its room when the ranking changes', () => {
+  const p = filled();
+  described(p, 'Room studio').focus();
+  p.state.stats.data.topRooms.reverse();
+  p.context.renderStats();
+  holds(p, 'Room studio', 'the same room, now first');
+});
+
+test('the two-second poll waits for a focused mark, and Refresh redraws and returns to it', async () => {
+  const p = filled(), { data, history } = p.state.stats;
+  p.context.api = async path => structuredClone(path.startsWith('/stats/history') ? history : data);
+  described(p, 'Room studio').focus();
+  const row = p.document.activeElement;
+  await p.context.loadStats();
+  assert.equal(p.document.activeElement, row, 'not drawn again');
+  await p.context.loadStats(true);
+  assert.notEqual(p.document.activeElement, row, 'drawn again');
+  holds(p, 'Room studio', 'Refresh');
+
+  p.find('statsrefresh').focus();
+  p.tip().hidden = true;
+  const button = p.document.activeElement;
+  await p.context.loadStats();
+  assert.notEqual(p.document.activeElement, button, 'a focused button does not hold back the poll');
+  assert.equal(p.document.activeElement, p.find('statsrefresh'));
 });
 
 test('a control that cannot act looks disabled', () => {

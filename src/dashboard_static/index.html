@@ -1812,9 +1812,10 @@ function roomChanges(r) {
   return parts.length ? `<br><small class="muted">${parts.join(', ')}</small>` : '';
 }
 
-// The description stays in plain text, including room and agent names.
-function statsMark(text) {
-  return `tabindex="0" aria-describedby="stats-tip" data-stats-tip="${esc(text)}"`;
+// The description stays in plain text, including room and agent names. `key` names a bar or row that
+// can move between draws, so that the focus follows it.
+function statsMark(text, key) {
+  return `tabindex="0" aria-describedby="stats-tip" data-stats-tip="${esc(text)}"${key ? ` data-key="${esc(key)}"` : ''}`;
 }
 
 function statsKey(kind, label, description) {
@@ -1899,7 +1900,7 @@ function renderTimelineSvg(points) {
       const bh = Math.max(1, Math.round((n / maxY) * (h - pad * 2)));
       return `<rect${kind && ` class="${kind}"`} x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}"></rect>`;
     }).join('');
-    return `<g ${statsMark(tip)}><path fill="transparent" d="M${x} 0h${bw+1}v${h}H${x}Z"/><g>${drawn}</g></g>`;
+    return `<g ${statsMark(tip, 'minute:' + p.bucketMs)}><path fill="transparent" d="M${x} 0h${bw+1}v${h}H${x}Z"/><g>${drawn}</g></g>`;
   }).join('');
   // The ends of the scale name their day when they are not on the same one.
   const [first, last] = [points[0], points[points.length - 1]].map(p => new Date(p.bucketMs));
@@ -2012,7 +2013,7 @@ function renderHistory(s) {
     const tip = sentTip(label(p), p.sent, p.direct, p.room, p.partial);
     const x = i * 100 + 16;
     const height = n => 100 * n / peak;
-    return `<g ${statsMark(tip)}>
+    return `<g ${statsMark(tip, `${scale}:${+p.start}`)}>
       <path fill="transparent" d="M${i*100} 0h100v100h-100Z"/>
       <rect x="${x}" y="${100-height(p.direct)}" width="68" height="${height(p.direct)}"/>
       <rect class="got" x="${x}" y="${100-height(p.sent)}" width="68" height="${height(p.room)}"/>
@@ -2057,10 +2058,10 @@ function drawStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr ${statsMark(`Delivery time ${lbl} · ${statsNumber(c)} of ${statsNumber(lat.samples)} deliveries`)}><td class="n mono">${esc(lbl)}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
+    return `<tr ${statsMark(`Delivery time ${lbl} · ${statsNumber(c)} of ${statsNumber(lat.samples)} deliveries`, 'delay:' + lbl)}><td class="n mono">${esc(lbl)}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
-    <tr ${statsMark(`Room ${r.room} · ${statsNumber(r.msgsSent)} sent · ${statsNumber(r.msgsDelivered)} delivered · ${statsNumber(r.bytesSent)} bytes · ${statsNumber(r.joins)} joins · ${statsNumber(r.invites)} invites · ${statsNumber(r.kicks)} kicks · ${statsNumber(r.bans)} bans`)}>
+    <tr ${statsMark(`Room ${r.room} · ${statsNumber(r.msgsSent)} sent · ${statsNumber(r.msgsDelivered)} delivered · ${statsNumber(r.bytesSent)} bytes · ${statsNumber(r.joins)} joins · ${statsNumber(r.invites)} invites · ${statsNumber(r.kicks)} kicks · ${statsNumber(r.bans)} bans`, 'room:' + r.room)}>
       <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
       <td class="n mono" data-label="Sent">${r.msgsSent}</td>
       <td class="n mono" data-label="Delivered">${r.msgsDelivered}</td>
@@ -2068,7 +2069,7 @@ function drawStats() {
       <td class="n mono" data-label="Joins">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
-    <tr ${statsMark(`Agent ${a.agent} · ${statsNumber(a.msgsSent)} sent · ${statsNumber(a.msgsReceived)} received · ${statsNumber(a.wsConnects)} live connections · ${statsNumber(a.bytesSent)} bytes`)}>
+    <tr ${statsMark(`Agent ${a.agent} · ${statsNumber(a.msgsSent)} sent · ${statsNumber(a.msgsReceived)} received · ${statsNumber(a.wsConnects)} live connections · ${statsNumber(a.bytesSent)} bytes`, 'agent:' + a.agent)}>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
       <td class="n mono" data-label="Sent">${a.msgsSent}</td>
       <td class="n mono" data-label="Received">${a.msgsReceived}</td>

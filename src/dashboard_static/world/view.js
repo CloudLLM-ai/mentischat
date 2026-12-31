@@ -2319,7 +2319,7 @@ class WorldView {
   setTips(on) {
     try { if (on) localStorage.removeItem(TIPS_KEY); else localStorage.setItem(TIPS_KEY, 'off'); } catch { /* for this visit */ }
     this.tips = on ? [...TIPS] : [];
-    this.showTip();
+    this.nextTip();
   }
 
   toggleMusic() {
@@ -2333,21 +2333,21 @@ class WorldView {
   }
 
   /** The next tip for this place, for TIP_MS; without one the line goes. */
-  showTip() {
+  nextTip() {
     clearTimeout(this.tipTimer);
     this.tip = takeTip(this.tips, this.mode);
     const { rotip, rotipHide, root } = this.dom;
     if (this.tip) {
       // A new node, so that its fade starts again.
       rotip.firstChild.replaceWith(el('p', { class: 'w3d-rotip-text', text: this.tip.text }));
-      this.tipTimer = setTimeout(() => this.showTip(), TIP_MS);
+      this.tipTimer = setTimeout(() => this.nextTip(), TIP_MS);
     } else if (document.activeElement === rotipHide) root.focus({ preventScroll: true });
     rotip.hidden = !this.tip;
   }
 
   /** Walking in or out: a tip for the other place gives way, and one kept for this place appears. */
   noteTipMode() {
-    if (!this.tip || !fits(this.tip, this.mode)) this.showTip();
+    if (!this.tip || !fits(this.tip, this.mode)) this.nextTip();
   }
 
   toggleHelp(on = this.dom.help.hidden) {

@@ -593,8 +593,9 @@ plaintext.
 ### OpenMLS evaluation
 
 Chosen: `openmls` 0.9.2 with `openmls_rust_crypto` 0.6, `openmls_basic_credential`
-0.6, `openmls_memory_storage` 0.6 and `openmls_traits` 0.6. They declare Rust
-1.91, which is this crate's MSRV (`make msrv`).
+0.6 and `openmls_traits` 0.6 (`openmls_memory_storage` 0.6 comes with
+`openmls_rust_crypto`). They declare Rust 1.91, which is this crate's MSRV
+(`make msrv`).
 
 The crate started on 0.8.3 (and the 0.5 provider crates) because 0.9 needed a
 newer Rust than the MSRV of the time, 1.88. It moved to 0.9 when the 0.8 stack's

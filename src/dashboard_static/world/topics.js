@@ -163,6 +163,7 @@ export class TopicBoard {
       fillNode.style.width = `${Math.round((r.fill ?? 0) * 100)}%`;
       bar.append(fillNode);
       bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-label', r.title);
       bar.setAttribute('aria-valuemin', '0');
       bar.setAttribute('aria-valuemax', '100');
       if (r.pct !== null) bar.setAttribute('aria-valuenow', String(r.pct));

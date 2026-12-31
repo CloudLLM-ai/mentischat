@@ -59,10 +59,10 @@ export function buildHud(root, handlers) {
   d.follow.addEventListener('change', () => handlers.follow(d.follow.value || null));
   d.back = button('◀ Island', 'Back to the island (Esc)', () => handlers.back(), { hidden: true });
   d.speak = button('Speak', 'Speak as the Conductor (Enter)', () => handlers.speak(), { class: 'w3d-btn w3d-speak' });
-  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
+  d.controls = button('Manage', 'Room controls (G)', () => handlers.controls(), { 'aria-label': 'Manage: room controls (G)', class: 'w3d-btn w3d-controls', hidden: true, 'aria-haspopup': 'dialog', 'aria-keyshortcuts': 'G' });
   d.topicsCount = el('span', { class: 'w3d-topics-count' });
   d.topics = button('Topics', 'Active topics (T)', () => handlers.topics(), { class: 'w3d-btn w3d-topics-btn', hidden: true, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-keyshortcuts': 'T' });
-  d.topics.append(d.topicsCount);
+  d.topics.append(' ', d.topicsCount);
   d.sound = button('♪ Off', 'Chiptune blips and Conductor footsteps (M)', () => handlers.sound(), { 'aria-pressed': 'false' });
   d.music = button('Music Off', 'Background music (N)', () => handlers.music(), { 'aria-pressed': 'false', 'aria-keyshortcuts': 'N' });
   d.look = el('select', { class: 'w3d-select w3d-look', 'aria-label': 'Look of the World', title: 'Look of the World' },
@@ -95,7 +95,7 @@ export function buildHud(root, handlers) {
     d.scrubPlay = button('▶', 'Play the conversation (P)', () => handlers.play(), { class: 'w3d-btn w3d-scrub-play', 'aria-pressed': 'false' }),
     d.scrubRange = el('input', { id: 'w3d-scrub-range', type: 'range', min: '0', max: '0', value: '0', step: '1', 'aria-label': 'Replay the conversation: drag to a message' }),
     d.scrubWhen = el('span', { class: 'w3d-scrub-when' }),
-    d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed' }),
+    d.scrubSpeed = button('1×', 'Replay speed', () => handlers.speed(), { class: 'w3d-btn w3d-scrub-speed', 'aria-label': '1× replay speed' }),
     d.scrubLive = button('Live', 'Back to live', () => handlers.scrub(null)));
   d.scrubRange.addEventListener('input', () => handlers.scrub(Number(d.scrubRange.value)));
 
@@ -103,10 +103,10 @@ export function buildHud(root, handlers) {
 
   // The conversation, beside a hall: the whole log, the replay and the Operator's text box.
   // Closed, a button in the corner it leaves opens it again.
-  d.log = button('Open chat', 'Open the conversation (Tab)', () => handlers.dialog(), { class: 'w3d-btn w3d-log', hidden: true, 'aria-expanded': 'false', 'aria-controls': 'w3d-dialog' });
+  d.log = button('Open chat', 'Open the conversation (Tab)', () => handlers.dialog(), { 'aria-label': 'Open chat: the conversation (Tab)', class: 'w3d-btn w3d-log', hidden: true, 'aria-expanded': 'false', 'aria-controls': 'w3d-dialog' });
   d.chatTitle = el('h2', { class: 'w3d-chat-title' });
   d.chatState = el('div', { class: 'w3d-chat-state' });
-  d.dLog = el('ol', { class: 'w3d-chat-log', 'aria-label': 'Messages', 'aria-live': 'polite' });
+  d.dLog = el('ol', { class: 'w3d-chat-log', tabindex: '0', 'aria-label': 'Messages', 'aria-live': 'polite' });
   d.chatFoot = el('div', { class: 'w3d-chat-foot' });
   d.dialog = el('section', { id: 'w3d-dialog', class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
     el('div', { class: 'w3d-chat-head' }, d.chatTitle, button('✕', 'Close the conversation (Esc)', () => handlers.dialog())),

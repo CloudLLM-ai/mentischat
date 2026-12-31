@@ -117,6 +117,7 @@
 .w3d-chat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .w3d-chat-title { margin: 0; font-family: var(--w-px); font-size: 13px; color: var(--w-gold); overflow-wrap: anywhere; }
 .w3d-chat-state, .w3d-d-keys { font-family: var(--w-px-sm); font-size: 10px; color: var(--w-text-2); }
+.w3d-chat-log:focus-visible { outline: 2px solid var(--w-brand); outline-offset: -2px; }
 .w3d-chat-log { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
 .w3d-chat-line { display: flex; flex: none; gap: 8px; padding: 6px; border-radius: 3px; cursor: pointer; }
 .w3d-chat-line[aria-current] { background: rgba(143, 176, 255, 0.18); }
@@ -192,7 +193,7 @@
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 7px 12px; margin: 0; padding: 9px 10px;
   background: rgba(6, 10, 32, 0.45); border: 1px solid rgba(143, 176, 255, 0.28); border-radius: 3px;
 }
-.w3d-card-facts dt { font-size: 8px; letter-spacing: 0.06em; text-transform: uppercase; font-family: var(--w-px-sm); color: var(--w-gold); opacity: 0.85; }
+.w3d-card-facts dt { font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; font-family: var(--w-px-sm); color: var(--w-gold); opacity: 0.85; }
 .w3d-card-facts dd { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; line-height: 1.35; color: var(--w-text); overflow-wrap: anywhere; }
 .w3d-card-facts dd span { min-width: 0; }
 .w3d-insignia { flex: none; image-rendering: pixelated; width: 18px; height: 14px; }
@@ -407,7 +408,7 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
 }
 .w3d-board-hover { box-shadow: 0 0 0 0.25em var(--w-brand); }
 /* The list opened over the stage, at the size of the dashboard's text. */
-.w3d-topics-count { margin-left: 6px; color: var(--w-gold); }
+.w3d-topics-count { margin-left: 2px; color: var(--w-gold); }
 .w3d-topics-btn[aria-expanded="true"] .w3d-topics-count { color: inherit; }
 .w3d-topics {
   position: absolute; inset: 8px; z-index: 8; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 14px 16px;
@@ -430,3 +431,10 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
 .w3d-board-still .w3d-board-fill { transition: none; }
 html[data-motion="off"] .w3d-board-fill { transition: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-board-fill { transition: none; } }
+
+/* On a phone nothing that is read is under 11px (the wall's list zooms, so it is left). */
+@media (max-width: 640px) {
+  .w3d-chat-state, .w3d-bubble-name, .w3d-tray-when, .w3d-tray-where, .w3d-card-facts dt, .w3d-card-facts .w3d-card-key,
+  .w3d-card-section-title, .w3d-card-item { font-size: 11px; }
+  .w3d-card-facts dt { letter-spacing: 0; }
+}

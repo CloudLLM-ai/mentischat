@@ -1960,6 +1960,7 @@ class WorldView {
       this.scheduleReplay(left * was / this.replaySpeed);
     }
     this.dom.scrubSpeed.textContent = `${this.replaySpeed}×`;
+    this.dom.scrubSpeed.setAttribute('aria-label', `${this.replaySpeed}× replay speed`);
     this.announce(`Replay speed ${this.replaySpeed}×.`);
   }
 
@@ -2108,6 +2109,7 @@ class WorldView {
             ...items);
         }),
         btn('Close', 'close', () => this.closeCard()));
+      menu.lastChild.setAttribute('role', 'menuitem');
       body.push(menu);
     } else if (c.view === 'confirm') {
       // Kick all names the end-to-end encrypted rooms it will leave alone, from the World's rooms.

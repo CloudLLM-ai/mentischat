@@ -1308,7 +1308,7 @@ function drawChat(r, st, held = null) {
     if (lower(c.room || '') === lower(r.room)) markShown(r.room, c.messages);
     return;
   }
-  slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}">${log}</div>
+  slot.innerHTML = `<div class="chat"><div class="log" id="chat-log" data-of="${esc(lower(r.room))}" tabindex="0" role="region" aria-label="Messages">${log}</div>
     ${r.encrypted ? '<p class="muted">Posting needs an MLS client.</p>' : `<form id="chat-form" class="form-row">
       <textarea id="chat-text" class="grow" rows="1" maxlength="65536" placeholder="Message ${esc(r.room)} as ${esc(me())}" aria-label="Message" aria-describedby="chat-hint">${esc(state.drafts[lower(r.room)] || '')}</textarea>
       <button class="btn btn-primary" type="submit">Send</button></form>
@@ -1401,7 +1401,7 @@ function renderMail() {
   const m = state.mail;
   const held = heldScroll('mail-log', 'mail');
   app.innerHTML = `${pageHead('Mail', `Signed direct messages, sent and received as ${esc(me() || 'the operator')}.`)}
-    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" data-of="mail" tabindex="0" aria-label="Messages"></div>
+    <section class="card chat-card" aria-label="Direct messages"><div class="chat"><div class="log" id="mail-log" data-of="mail" tabindex="0" role="region" aria-label="Messages"></div>
       ${messageForm('mail', `<label>To<input type="text" id="mail-to" name="to" list="recipients" required autocomplete="off" value="${esc(state.mailTo)}"></label><datalist id="recipients">${agentOptions()}</datalist>`, { hint: ' "Bad signature" marks a message that does not match its sender\'s key.' })}</div></section>`;
   drawMail();
   if (held !== null) $('mail-log').scrollTop = held;
@@ -1852,18 +1852,18 @@ function renderStats() {
     <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
     <div>
       <div class="panel"><h2>Top rooms</h2>
-        ${rooms ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
+        ${rooms ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Top rooms"><table class="count-table"><thead><tr><th>Room</th><th class="n">Sent</th><th class="n">Delivered</th><th class="n">Bytes</th><th class="n">Joins</th></tr></thead><tbody>${rooms}</tbody></table></div>` : '<p class="muted">No room traffic recorded yet.</p>'}
       </div>
       <div class="panel"><h2>Top agents</h2>
-        ${agents ? `<div class="table-wrap"><table class="count-table"><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
+        ${agents ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Top agents"><table class="count-table"><thead><tr><th>Agent</th><th class="n">Sent</th><th class="n">Received</th><th class="n">Connects</th><th class="n">Bytes</th></tr></thead><tbody>${agents}</tbody></table></div>` : '<p class="muted">No agent traffic recorded yet.</p>'}
       </div>
     </div>
     <div>
       <div class="panel"><h2>How long delivery took</h2><p class="hint">${num(lat.samples)} deliver${lat.samples === 1 ? 'y' : 'ies'} measured.</p>
-        <div class="table-wrap"><table><tbody>${latRows}</tbody></table></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Latency"><table><tbody>${latRows}</tbody></table></div>
       </div>
       <div class="panel"><h2>Recent events</h2>
-        ${events ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
+        ${events ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Events"><table><thead><tr><th>Time</th><th>Event</th><th>Actor</th><th>Room</th><th>Detail</th></tr></thead><tbody>${events}</tbody></table></div>` : '<p class="muted">No events recorded yet.</p>'}
       </div>
     </div>`;
 }

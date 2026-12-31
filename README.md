@@ -854,6 +854,7 @@ up to the same local clock point ("+10% on yesterday up to 12:00"; a week compar
 the same weekday and time, a month or year the same day and time, and a day the
 previous month lacks compares the whole previous month). The hour in progress is
 left out of the comparison on both sides.
+Hover over, tap or focus a Stats bar, legend, comparison, tile or ranked row to see its details, then press Escape or tap elsewhere to close them.
 
 The operator is you, so the dashboard shows it apart from the agents. A **You**
 tile on the overview and a count beside **Mail** in the menu give the direct

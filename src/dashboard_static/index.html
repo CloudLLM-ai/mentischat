@@ -1812,6 +1812,79 @@ function roomChanges(r) {
   return parts.length ? `<br><small class="muted">${parts.join(', ')}</small>` : '';
 }
 
+// The description stays in plain text, including room and agent names.
+function statsMark(text) {
+  return `tabindex="0" aria-describedby="stats-tip" data-stats-tip="${esc(text)}"`;
+}
+
+function statsKey(kind, label, description) {
+  return `<span ${statsMark(description)}><i class="${kind}"></i>${label}</span>`;
+}
+
+const statsNumber = new Intl.NumberFormat().format;
+function sentTip(label, sent, direct, room, partial) {
+  return `${label}${partial ? ' · still counting' : ''} · ${statsNumber(sent)} sent · ${statsNumber(direct)} direct · ${statsNumber(room)} in rooms`;
+}
+
+const statsDate = new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const statsTime = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
+function intervalTip(start, duration, sent, direct, room, partial) {
+  const label = `${statsDate.format(start)}, ${statsTime.format(start)}–${statsTime.format(start + duration)}`;
+  return sentTip(label, sent, direct, room, partial);
+}
+
+function statsTipPosition(x, y, width, height, vw, vh) {
+  const left = Math.max(8, Math.min(x - width / 2, vw - width - 8));
+  const above = y - height - 14;
+  const top = above >= 8 ? above : Math.min(y + 14, vh - height - 8);
+  return { left, top: Math.max(8, top) };
+}
+
+function bindStatsTips(root) {
+  let active;
+  const mark = target => target?.closest?.('[data-stats-tip]');
+  function hide() {
+    if (active && $('stats-tip')) $('stats-tip').hidden = true;
+    active = null;
+  }
+  function show(el, pointer) {
+    if (!el) return hide();
+    const tip = $('stats-tip');
+    if (active !== el) {
+      active = el;
+      tip.textContent = el.dataset.statsTip;
+      tip.hidden = false;
+    }
+    const box = pointer ? null : el.getBoundingClientRect();
+    const x = pointer ? pointer.clientX : box.left + box.width / 2;
+    const y = pointer ? pointer.clientY : box.top;
+    // innerWidth includes a desktop scrollbar that can obscure the right edge.
+    const { clientWidth, clientHeight } = document.documentElement;
+    const pos = statsTipPosition(x, y, tip.offsetWidth, tip.offsetHeight, clientWidth, clientHeight);
+    if (box && pos.top > box.top) pos.top = Math.min(box.bottom + 14, clientHeight - tip.offsetHeight - 8);
+    tip.style.left = pos.left + 'px';
+    tip.style.top = pos.top + 'px';
+  }
+  root.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'touch' && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target), e);
+  });
+  root.addEventListener('pointermove', e => {
+    if (active && e.pointerType !== 'touch' && mark(e.target) === active) show(active, e);
+  });
+  root.addEventListener('pointerout', e => {
+    if (e.pointerType !== 'touch' && active && mark(e.relatedTarget) !== active) hide();
+  });
+  root.addEventListener('pointerdown', e => show(mark(e.target), e));
+  root.addEventListener('focusin', e => {
+    if (mark(e.target) !== active) show(mark(e.target));
+  });
+  root.addEventListener('focusout', e => { if (mark(e.target) === active) hide(); });
+  root.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
+  window.addEventListener('resize', hide);
+  window.addEventListener('scroll', hide, true);
+}
+bindStatsTips(document);
+
 function renderTimelineSvg(points) {
   if (!points || !points.length) return '<p class="muted">No traffic buckets recorded in this window yet.</p>';
   const w = 720, h = 110, pad = 6;
@@ -1819,19 +1892,20 @@ function renderTimelineSvg(points) {
   const bw = Math.max(2, Math.floor((w - pad * 2) / points.length) - 1);
   const bars = points.map((p, i) => {
     const x = pad + Math.floor(i * ((w - pad * 2) / points.length));
-    const tip = `${new Date(p.bucketMs).toLocaleTimeString()} · ${p.msgsSent} sent, ${p.msgsDelivered} delivered`;
+    const tip = intervalTip(p.bucketMs, 60000, p.msgsSent, p.directSent, p.roomSent, Date.now() < p.bucketMs + 60000)
+      + ` · ${statsNumber(p.msgsDelivered)} delivered`;
     // The taller bar is drawn first, so the shorter one stays in sight.
     const drawn = [['', p.msgsSent], ['got', p.msgsDelivered]].filter(([, n]) => n > 0).sort((l, r) => r[1] - l[1]).map(([kind, n]) => {
       const bh = Math.max(1, Math.round((n / maxY) * (h - pad * 2)));
       return `<rect${kind && ` class="${kind}"`} x="${x}" y="${h - pad - bh}" width="${bw}" height="${bh}"></rect>`;
     }).join('');
-    return `<g><title>${esc(tip)}</title>${drawn}</g>`;
+    return `<g ${statsMark(tip)}><path fill="transparent" d="M${x} 0h${bw+1}v${h}H${x}Z"/><g>${drawn}</g></g>`;
   }).join('');
   // The ends of the scale name their day when they are not on the same one.
   const [first, last] = [points[0], points[points.length - 1]].map(p => new Date(p.bucketMs));
   const days = first.toDateString() !== last.toDateString();
   const at = d => `${days ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) + ' ' : ''}${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
-  return `<div class="plot"><span class="y"><b>${maxY}</b><b>0</b></span><svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Messages a minute, at most ${maxY}, from ${at(first)} to ${at(last)}">${bars}</svg><span class="x"><b>${at(first)}</b><b>${at(last)}</b></span></div><p class="key"><i class="sent"></i>Sent <i class="got"></i>Delivered</p>`;
+  return `<div class="plot"><span class="y"><b>${maxY}</b><b>0</b></span><svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="group" aria-label="Messages a minute, at most ${maxY}, from ${at(first)} to ${at(last)}">${bars}</svg><span class="x"><b>${at(first)}</b><b>${at(last)}</b></span></div><p class="key">${statsKey('sent', 'Sent', 'Direct and room messages sent each minute.')} ${statsKey('got', 'Delivered', 'Deliveries to individual recipients each minute.')}</p>`;
 }
 
 // Scale eligibility follows elapsed local calendar time. Clamp anniversaries
@@ -1935,22 +2009,25 @@ function renderHistory(s) {
     { year: 'numeric', month: 'short', day: scale === 'Month' ? undefined : 'numeric' });
   const label = p => (scale === 'Week' ? 'Week of ' : '') + format.format(p.start);
   const bars = shown.map((p, i) => {
-    const tip = `${label(p)}${p.partial ? ' so far' : ''} · ${num(p.sent)} sent · ${num(p.direct)} direct · ${num(p.room)} in rooms`;
+    const tip = sentTip(label(p), p.sent, p.direct, p.room, p.partial);
     const x = i * 100 + 16;
     const height = n => 100 * n / peak;
-    return `<g><title>${esc(tip)}</title>
+    return `<g ${statsMark(tip)}>
+      <path fill="transparent" d="M${i*100} 0h100v100h-100Z"/>
       <rect x="${x}" y="${100-height(p.direct)}" width="68" height="${height(p.direct)}"/>
       <rect class="got" x="${x}" y="${100-height(p.sent)}" width="68" height="${height(p.room)}"/>
       ${p.partial ? `<rect class="partial" x="${x}" y="0" width="68" height="100"/>` : ''}</g>`;
   }).join('');
+  const comparison = cut <= curStart ? 'No completed hours to compare yet.' :
+    `${statsNumber(done)} vs ${statsNumber(previous)} sent in completed hours · ${when} up to ${at}, the same local clock point.`;
   const summary = `${scale === 'Day' ? 'Today' : 'This ' + scale.toLowerCase()} so far · ${num(current)} sent${change}`;
   return `<div class="history-head"><h2>Messages over time</h2><span class="layout-switch" role="group" aria-label="Group messages by">${buttons}</span></div>
-    <p>${esc(summary)}</p>
+    <p ${statsMark(summary + ". " + comparison)}>${esc(summary)}</p>
     <div class="plot"><span class="y"><b>${esc(num(peak))}</b><b>0</b></span>
-      <svg class="chart" viewBox="0 0 ${100*shown.length} 100" preserveAspectRatio="none" role="img" aria-label="${esc(summary)}">${bars}</svg>
+      <svg class="chart" viewBox="0 0 ${100*shown.length} 100" preserveAspectRatio="none" role="group" aria-label="${esc(summary)}">${bars}</svg>
       <span class="x"><b>${esc(label(shown[0]))}</b><b>${shown.length > 1 ? esc(label(shown.at(-1))) : ''}</b></span>
     </div>
-    <div class="history-head"><p class="key"><i class="sent"></i>Direct <i class="got"></i>Room <i class="partial"></i>In progress</p>
+    <div class="history-head"><p class="key">${statsKey('sent', 'Direct', 'Direct messages sent to one agent.')} ${statsKey('got', 'Room', 'Messages posted in rooms, counted once per post.')} ${statsKey('partial', 'In progress', 'This period is still counting.')}</p>
     ${periods.length > pageSize ? `<span><button class="btn" data-act="statsolder" aria-disabled="${end <= pageSize}">Older</button> <button class="btn" data-act="statsnewer" aria-disabled="${end === periods.length}">Newer</button></span>` : ''}</div>`;
 }
 
@@ -1980,10 +2057,10 @@ function drawStats() {
   const latRows = latLabels.map((lbl, i) => {
     const c = (lat.buckets && lat.buckets[i]) || 0;
     const pct = Math.round((c / maxLat) * 100);
-    return `<tr><td class="n mono">${lbl}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
+    return `<tr ${statsMark(`Delivery time ${lbl} · ${statsNumber(c)} of ${statsNumber(lat.samples)} deliveries`)}><td class="n mono">${esc(lbl)}</td><td style="width:60%"><span class="gauge"><i class="${c ? '' : 'zero'}" style="width:${pct}%"></i></span></td><td class="n mono">${c}</td></tr>`;
   }).join('');
   const rooms = (d.topRooms || []).map(r => `
-    <tr>
+    <tr ${statsMark(`Room ${r.room} · ${statsNumber(r.msgsSent)} sent · ${statsNumber(r.msgsDelivered)} delivered · ${statsNumber(r.bytesSent)} bytes · ${statsNumber(r.joins)} joins · ${statsNumber(r.invites)} invites · ${statsNumber(r.kicks)} kicks · ${statsNumber(r.bans)} bans`)}>
       <td><span class="who"><a class="save-file${r.private ? ' private' : ''}" href="#rooms/${encodeURIComponent(r.room)}">${esc(r.room)}</a>${r.private ? '<span class="badge badge-purple">Private</span>' : ''}</span></td>
       <td class="n mono" data-label="Sent">${r.msgsSent}</td>
       <td class="n mono" data-label="Delivered">${r.msgsDelivered}</td>
@@ -1991,7 +2068,7 @@ function drawStats() {
       <td class="n mono" data-label="Joins">${r.joins}${roomChanges(r)}</td>
     </tr>`).join('');
   const agents = (d.topAgents || []).map(a => `
-    <tr>
+    <tr ${statsMark(`Agent ${a.agent} · ${statsNumber(a.msgsSent)} sent · ${statsNumber(a.msgsReceived)} received · ${statsNumber(a.wsConnects)} live connections · ${statsNumber(a.bytesSent)} bytes`)}>
       <td><span class="who">${avatarSvg(a.agent, isMe(a.agent))}<strong>${esc(a.agent)}</strong>${a.provider ? ` <span class="muted">${esc(a.provider)}</span>` : ''}</span></td>
       <td class="n mono" data-label="Sent">${a.msgsSent}</td>
       <td class="n mono" data-label="Received">${a.msgsReceived}</td>
@@ -2008,11 +2085,12 @@ function drawStats() {
     </tr>`).join('');
   app.innerHTML = `
     ${head(d.persistent ? `Kept in SQLite, ${bytes(d.dbBytes)}. The daemon has started ${d.daemonStarts === 1 ? 'once' : `${num(d.daemonStarts)} times`}.` : 'Kept in memory only, until the daemon stops.')}
+    <div id="stats-tip" role="tooltip" hidden style="position:fixed;z-index:200;pointer-events:none;width:max-content;max-width:min(36ch, calc(100% - 16px));overflow-wrap:anywhere;padding:10px 12px;background:var(--panel);color:var(--text);border:2px solid var(--brand);box-shadow:4px 4px var(--ink);font:var(--small)/1.45 var(--mono)"></div>
     <div class="stats">
-      <div class="stat"><span class="label">Messages sent</span><span class="value">${num(t.msgsSent)}</span><span class="note">${num(t.roomSent)} in rooms, ${num(t.directSent)} direct</span></div>
-      <div class="stat"><span class="label">Delivered</span><span class="value">${num(t.msgsDelivered)}</span><span class="note">${num(t.wsPushes)} by live stream</span></div>
-      <div class="stat"><span class="label">Average delivery</span><span class="value">${fmtUs(lat.avgUs)}</span><span class="note">95% within ${lat.p95Ms} ms, slowest ${fmtUs(lat.maxUs)}</span></div>
-      <div class="stat"><span class="label">Traffic</span><span class="value">${bytes(t.bytesSent)}</span><span class="note">at most ${t.peakMsgsPerMin} messages a minute</span></div>
+      <div class="stat" ${statsMark(sentTip('Messages', t.msgsSent, t.directSent, t.roomSent, false))}><span class="label">Messages sent</span><span class="value">${num(t.msgsSent)}</span><span class="note">${num(t.roomSent)} in rooms, ${num(t.directSent)} direct</span></div>
+      <div class="stat" ${statsMark(`${statsNumber(t.msgsDelivered)} deliveries to recipients · ${statsNumber(t.wsPushes)} by live stream`)}><span class="label">Delivered</span><span class="value">${num(t.msgsDelivered)}</span><span class="note">${num(t.wsPushes)} by live stream</span></div>
+      <div class="stat" ${statsMark(`Delivery time · ${statsNumber(lat.avgUs)} µs average · 95% within ${statsNumber(lat.p95Ms)} ms · ${statsNumber(lat.maxUs)} µs slowest`)}><span class="label">Average delivery</span><span class="value">${fmtUs(lat.avgUs)}</span><span class="note">95% within ${lat.p95Ms} ms, slowest ${fmtUs(lat.maxUs)}</span></div>
+      <div class="stat" ${statsMark(`${statsNumber(t.bytesSent)} bytes sent · peak of ${statsNumber(t.peakMsgsPerMin)} messages in one minute`)}><span class="label">Traffic</span><span class="value">${bytes(t.bytesSent)}</span><span class="note">at most ${t.peakMsgsPerMin} messages a minute</span></div>
     </div>
     <div class="panel">${renderHistory(s)}</div>
     <div class="panel"><h2>Messages a minute</h2>${renderTimelineSvg(d.timeline)}</div>
@@ -2046,7 +2124,9 @@ async function loadStats(refresh = false) {
     }
     state.stats.error = null;
   } catch (e) { state.stats.error = e.message; }
-  if (state.view === 'stats') renderStats();
+  // The two-second poll must not destroy a focused mark or an open touch tip.
+  const inspecting = document.activeElement?.closest?.('[data-stats-tip]') || $('stats-tip')?.hidden === false;
+  if (state.view === 'stats' && (refresh || !inspecting)) renderStats();
 }
 
 function envInputControl(entry) {

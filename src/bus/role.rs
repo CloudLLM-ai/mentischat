@@ -19,8 +19,10 @@ pub struct RoleOutcome {
     pub agent: String,
     /// The role now stored, or `None` for a plain member.
     pub role: Option<AgentRole>,
-    /// A role change took effect in memory but a required roster write failed.
-    /// A crash before reconciliation can undo the change.
+    /// Warnings attached to the role change, such as a failed roster write
+    /// (`role_not_committed`, where a crash before reconciliation can undo the
+    /// change) or a system room at capacity (`system_room_full`, where the
+    /// role applies but the agent could not yet be seated).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -134,7 +136,7 @@ impl Bus {
             self.save_role(&key, &mut outcome.warnings);
         }
         self.save_role(&dest, &mut outcome.warnings);
-        self.sync_system_agent(recipient);
+        outcome.warnings.extend(self.sync_system_agent(recipient));
         Ok(outcome)
     }
 
@@ -163,7 +165,7 @@ impl Bus {
         let mut outcome = store_role(&agent, role);
         drop(holds);
         self.save_role(&key, &mut outcome.warnings);
-        self.sync_system_agent(name);
+        outcome.warnings.extend(self.sync_system_agent(name));
         Ok(outcome)
     }
 }

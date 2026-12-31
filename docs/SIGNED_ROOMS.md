@@ -678,16 +678,32 @@ not. Nothing in the room's records can be forged to seat anyone.
   other `create` or `create_secure` of the name fails `room_exists`). Every other
   signed op on the name except `send` and `adopt` fails `system_room` or
   `room_not_found`.
-- **Seats.** A member is seated by `seat_unjournaled` when the roster says the
-  role is `lead` or `chief_of_staff` and the agent has a bound key, and unseated
-  when it is not. The operator's seat is its adopted seat and is never moved. No
-  `drop` record and no `rotate_key` record is written for a system room, so a key
-  rotation just re-pins the seat to the new key.
+- **Seats and administration.** A member is seated by `seat_unjournaled` when
+  the roster says the role is `lead` or `chief_of_staff` and the agent has a
+  bound key, and unseated when it is not. Only the daemon's **live** operator
+  is admin of a system room (no explicit admin grants and no succession to a
+  Leader or retired operator); a retired operator loses its seat when a new
+  operator takes over unless its role admits it as a participant. No `drop`
+  record, no `rotate_key` record and no MLS Commit record is written for a
+  system room: system rooms are never end-to-end encrypted, so a message body
+  shaped like an MLS Commit is delivered as an ordinary message without
+  advancing `epoch` or appending to the journal, and a key rotation just
+  re-pins the seat to the new key.
+- **Capacity.** A system room shares the ordinary per-room caps (1,024 live
+  members and 4,096 lifetime key watermarks). When a role change happens while
+  a system room is at either cap, the role change still succeeds and reports a
+  `system_room_full` warning naming the agent and room, and the keeper logs the
+  unseated agents until space opens.
 - **Restore.** Replay rebuilds only the operator seat (the journal's records).
-  Saved members that the roster still admits are then re-seated under their
-  current key with their cursors and unread counts, and a whole-roster sync after
-  the operator's adoption seats everyone else; the rooms it changed are saved
-  again.
+  Any legacy unsigned, public, or end-to-end encrypted room named
+  `leaders-league` is set aside intact in quarantine so the operator founds a
+  fresh private signed system room; a pre-existing private signed one is
+  normalized on restore (clearing pause, invitations, welcomes, bans and
+  explicit admins, keeping only the operator's seat) without adding `drop`
+  records to its journal. Saved members that the roster still admits are then
+  re-seated under their current key with their cursors and unread counts, and a
+  whole-roster sync after the operator's adoption seats everyone else; the
+  rooms it changed are saved again.
 - **Retained messages.** Each message kept for a system room must be a valid
   envelope signed by a key the roster or the key registry vouches for (the
   current key or one in its lineage). One that is not is dropped, rather than the
@@ -695,9 +711,7 @@ not. Nothing in the room's records can be forged to seat anyone.
   left with no key on record can be gone after a restart. Counter watermarks are
   kept, so an old signed message cannot be replayed (`stale_counter`).
 - **Lifecycle.** The room is never reaped when empty, and system rooms do not
-  count against `MAX_ROOMS_PER_AGENT`. A user room already named
-  `leaders-league` from before this rule is treated as the system room by name,
-  and only its operator seat is kept on restore.
+  count against `MAX_ROOMS_PER_AGENT`.
 
 ### Detecting a rolled-back room (client side)
 

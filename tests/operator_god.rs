@@ -733,8 +733,9 @@ async fn test_operator_seats_do_not_count_against_the_agent_room_cap() {
         .await
         .unwrap_err();
     assert_eq!(code(err), "too_many_rooms");
-    // The retired identity still holds the system room's seat too.
-    assert_eq!(renamed.operator_rooms(&name("Boss")).len(), 258);
+    // A retired operator keeps its 257 ordinary rooms, and loses its seat in
+    // the system room `leaders-league` once another operator takes over.
+    assert_eq!(renamed.operator_rooms(&name("Boss")).len(), 257);
 }
 
 /// Review #13: a full room is reported, and gets the operator once space opens.

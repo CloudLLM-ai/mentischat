@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 const read = p => readFileSync(new URL(`../src/dashboard_static/${p}`, import.meta.url), 'utf8');
 const theme = read('ui/theme.css');
 const world = read('world/world.css');
+const page = read('index.html');
 const has = (css, ...rules) => rules.forEach(rule => assert.ok(css.includes(rule), rule));
 
 test('a long harness or model wraps in the Agents table, and open Details get room', () => {
@@ -18,7 +19,6 @@ test('a long harness or model wraps in the Agents table, and open Details get ro
 test('forms and lists: labels stay whole, a topic and a room name line up, settings read in a narrow column', () => {
   has(theme,
     '.fields label { display: grid; grid-template-columns: auto 1fr;',
-    '.fields label > :is(input, select) { grid-column: 1 / -1; }',
     '#create-room label { flex: 1 1 100%; }',
     '@container (max-width: 400px) { .kv {',
     'input[type="checkbox"]:not(:checked) { appearance: none; background: var(--well);',
@@ -32,4 +32,11 @@ test('the Manage window keeps its header inside the frame, and a name makes way 
   assert.match(world, /\.w3d-room \{[^}]*width: min\(600px, 94vw\)[^}]*border: 2px solid/);
   has(world, '.w3d-room .w3d-room-row:has(> button + button) > span { flex-basis: 100%; }',
     '.w3d-bar > .w3d-place, .w3d-bar > .w3d-counts { margin-left: 4px; }');
+});
+
+test('every control a label holds takes the whole width under its words', () => {
+  const spans = /\.fields label > :is\(([^)]*)\) \{ grid-column: 1 \/ -1; \}/.exec(theme)[1].split(', ');
+  const held = [...page.matchAll(/<label[^>]*>[^<]*(?:<span[^>]*>[^<]*<\/span>\s*)?<(\w+)/g)].map(m => m[1]);
+  assert.ok(held.includes('textarea') && held.includes('select') && held.includes('input'));
+  assert.deepEqual([...new Set(held)].filter(tag => !spans.includes(tag)), []);
 });

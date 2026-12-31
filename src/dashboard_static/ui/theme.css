@@ -118,7 +118,7 @@ kbd { padding: 0 5px; font-size: var(--small); color: var(--text); background: v
 .card p.muted { margin: 10px 0 0; }
 .fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .fields label { display: grid; grid-template-columns: auto 1fr; gap: 5px 0.3em; font-size: 0.95rem; color: var(--text-2); }
-.fields label > :is(input, select) { grid-column: 1 / -1; }
+.fields label > :is(input, select, textarea) { grid-column: 1 / -1; }
 .fields .grow { flex: 1 1 180px; }
 .form-stack label, .card > label:not(.switch) { display: grid; gap: 5px; font-size: 0.95rem; color: var(--text-2); }
 .card > label select { width: 100%; }

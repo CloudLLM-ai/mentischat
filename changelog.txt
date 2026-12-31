@@ -1,4 +1,6 @@
 UNRELEASED
+
+0.10.12 UNRELEASED, on dbtc3 since DEC/31/2026
   - fix(rooms): the Leaders-League stays sound: a message body can no longer quarantine it at restart, a retired operator loses its seat there, Leaders never become its admins, an old room already named leaders-league is quarantined so a clean one is founded, members past the caps are named in a warning, and setting or closing a topic no longer reveals whether a private room exists.
   - Hover over, tap or focus Stats charts, tiles and rankings to see exact values and how comparisons work.
   - A red digital wall clock in every World hall shows your local time in 24-hour format.

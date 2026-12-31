@@ -70,6 +70,32 @@ export function roleActionLabel(id, agent) {
   return (key === 'member' && DEMOTE_LABELS[agentRole(agent)]) || ROLE_ACTIONS[key].label;
 }
 
+/** The badge each chain-of-command role wears in the World: the Leader's top hat and the Chief of
+ * Staff's headset (leaders.js draws them). */
+const ROLE_INSIGNIA = Object.freeze({ lead: 'hat', chief_of_staff: 'headset' });
+
+/**
+ * The badge a chain-of-command button shows beside its label, for `agent` (as roleActionLabel
+ * takes it): `{ icon, gone }`, `icon` a leaders.js insignia (`hat`, `headset`) and `gone` true when
+ * the button takes that role away (Demote Leader to Member shows the hat, faded). Null for an
+ * unknown id, or Member on an agent that holds no role.
+ */
+export function roleActionInsignia(id, agent) {
+  const key = normalizeRoleAction(id);
+  if (!key) return null;
+  if (key === 'member') {
+    const icon = ROLE_INSIGNIA[agentRole(agent)];
+    return icon ? { icon, gone: true } : null;
+  }
+  return { icon: ROLE_INSIGNIA[ROLE_ACTIONS[key].role], gone: false };
+}
+
+/** The badge the room buttons show: the admin's star, faded on the one that takes it away. */
+export const ROOM_ROLE_INSIGNIA = Object.freeze({
+  promote: Object.freeze({ icon: 'badge', gone: false }),
+  demote: Object.freeze({ icon: 'badge', gone: true }),
+});
+
 /**
  * Read an agent's wire role (`'chief_of_staff' | 'lead' | 'member'`) from an agent record
  * (`{ role?, lead? }`) or a raw role string, falling back to the legacy `lead` boolean when

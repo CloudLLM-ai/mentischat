@@ -190,6 +190,10 @@
 .w3d-qual-text { font-size: 12px; color: var(--w-text, #eef2ff); overflow-wrap: anywhere; }
 .w3d-insignia-slot { display: inline-flex; justify-content: center; width: 20px; }
 .w3d-insignia { image-rendering: pixelated; width: 18px; height: 14px; }
+/* A role button's badge, before its label; faded on a button that takes the role away. */
+.w3d-card-item:has(> .w3d-insignia) { display: flex; align-items: center; gap: 8px; }
+.w3d-card-item .w3d-insignia { flex: none; }
+.w3d-insignia-gone { opacity: 0.35; }
 .w3d-card-key { font-family: var(--w-px-sm); font-size: 10px; }
 .w3d-card-menu { display: flex; flex-direction: column; gap: 4px; }
 .w3d-card-section { display: flex; flex-direction: column; gap: 4px; }

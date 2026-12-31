@@ -241,3 +241,32 @@ test('the World holds Kick all results with skipped rooms, renders sectioned car
   assert.equal(ACTIONS.promote.label, 'Make Admin');
   assert.equal(ACTIONS.demote.label, 'Demote Admin to Participant');
 });
+
+test('each role button carries the badge it gives, and a demote button the badge it takes away, faded', () => {
+  const badges = list => Object.fromEntries(list.flatMap(s => s.actions).filter(a => a.insignia).map(a => [a.id, a.insignia]));
+  const ctx = { operator: 'Operator', room: lobby };
+  // Rigel is a Member and a participant: every button gives.
+  assert.deepEqual(badges(agentActionSections({ name: 'Rigel', role: 'member' }, ctx)), {
+    chief: { icon: 'headset', gone: false },
+    lead: { icon: 'hat', gone: false },
+    promote: { icon: 'badge', gone: false },
+  });
+  // Vega is a Leader and the room's admin: the demote buttons show what they take away.
+  assert.deepEqual(badges(agentActionSections({ name: 'Vega', role: 'lead' }, ctx)), {
+    chief: { icon: 'headset', gone: false },
+    member: { icon: 'hat', gone: true },
+    demote: { icon: 'badge', gone: true },
+  });
+  const chief = agentActionSections({ name: 'Alpha', role: 'chief_of_staff' }, ctx).flatMap(s => s.actions);
+  assert.deepEqual(chief.find(a => a.id === 'member').insignia, { icon: 'headset', gone: true });
+  assert.equal(chief.find(a => a.id === 'member').label, 'Demote Chief of Staff to Member');
+  // Kick, Ban and the plain actions have no badge.
+  for (const a of chief) if (!['chief', 'lead', 'member', 'promote', 'demote'].includes(a.id)) assert.equal(a.insignia, undefined, a.id);
+});
+
+test('the card draws a role button\'s badge before its label, faded when it is taken away', () => {
+  assert.match(viewSrc, /x\.insignia && this\.insigniaCanvas\(x\.insignia\.icon, x\.insignia\.gone\)/);
+  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
+  assert.match(css, /\.w3d-insignia-gone \{[^}]*opacity: 0\.35/);
+  assert.match(css, /\.w3d-card-item \.w3d-insignia \{/);
+});

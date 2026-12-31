@@ -22,6 +22,8 @@ import {
   isRoleAction,
   roleActionIds,
   roleActionLabel,
+  roleActionInsignia,
+  ROOM_ROLE_INSIGNIA,
   roleRequest,
   roleResultText,
   roleFailureText,
@@ -66,12 +68,14 @@ export const ACTIONS = {
 };
 
 const action = id => ({ id, ...ACTIONS[id] });
+const withInsignia = (a, insignia) => (insignia ? { ...a, insignia: { ...insignia } } : a);
 const isOperator = (agent, operator) => !!agent?.operator || (operator != null && lower(agent?.name) === lower(operator));
 
 /**
  * The sectioned actions for `agent` (`{ name, operator?, role?, lead? }`) seen from `ctx`:
  * `{ operator, room }`, where `room` is the open hall (`{ name, members, admins, secure }`) or
- * null on the island. Returns `[{ id: 'chain' | 'room' | 'other', title: string | null, actions }]`.
+ * null on the island. Returns `[{ id: 'chain' | 'room' | 'other', title: string | null, actions }]`;
+ * a role or admin button's action also has `insignia: { icon, gone }`, the badge it shows.
  * The Operator's own sprite only offers Follow in a single plain group. In a sealed vault
  * (end-to-end encrypted) the operator moderates nothing in that room, while chain-of-command
  * actions and Kick from all eligible rooms stay available.
@@ -93,8 +97,9 @@ export function agentActionSections(agent, { operator = null, room = null } = {}
   otherIds.push('follow', 'disconnect', 'deregister', 'delete');
   return [
     // The Member button names the role it takes away (Demote Leader to Member).
-    { id: 'chain', title: CHAIN_SECTION_TITLE, actions: chainIds.map(id => ({ ...action(id), label: roleActionLabel(id, agent) })) },
-    { id: 'room', title: ROOM_SECTION_TITLE, actions: roomIds.map(action) },
+    // Role buttons carry the badge they give, or the one they take away (shown faded).
+    { id: 'chain', title: CHAIN_SECTION_TITLE, actions: chainIds.map(id => withInsignia({ ...action(id), label: roleActionLabel(id, agent) }, roleActionInsignia(id, agent))) },
+    { id: 'room', title: ROOM_SECTION_TITLE, actions: roomIds.map(id => withInsignia(action(id), ROOM_ROLE_INSIGNIA[id])) },
     { id: 'other', title: null, actions: otherIds.map(action) },
   ];
 }

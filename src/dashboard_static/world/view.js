@@ -2019,17 +2019,8 @@ class WorldView {
     if (!q) { box.replaceChildren(); return; }
     const line = (title, icon, text) => {
       const mark = el('span', { class: 'w3d-insignia-slot' });
-      const art = icon && insigniaCells(icon);
-      if (art) {
-        // Decorative (the text beside it says what it means), painted cell by cell at 2 pixels a
-        // cell, kept crisp by CSS.
-        const px = 2, c = el('canvas', { class: 'w3d-insignia', 'aria-hidden': 'true' });
-        c.width = art.width * px;
-        c.height = art.height * px;
-        const g = c.getContext('2d');
-        for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
-        mark.append(c);
-      }
+      const c = icon && this.insigniaCanvas(icon);
+      if (c) mark.append(c);
       return el('div', { class: 'w3d-qual' },
         el('span', { class: 'w3d-qual-title', text: title }), mark, el('span', { class: 'w3d-qual-text', text }));
     };
@@ -2040,6 +2031,20 @@ class WorldView {
     box.replaceChildren(
       line('Chain of command', q.chain.icon, q.chain.label),
       line('Chatroom Management', admin.length ? 'badge' : null, rooms));
+  }
+
+  /** Insignia `kind` (`hat`, `headset` or `badge`) as a small canvas, or null for another kind;
+   * `gone` fades it (a button that takes the role away). Decorative: the text beside it says what
+   * it means. Painted cell by cell at 2 pixels a cell, kept crisp by CSS. */
+  insigniaCanvas(kind, gone = false) {
+    const art = insigniaCells(kind);
+    if (!art) return null;
+    const px = 2, c = el('canvas', { class: gone ? 'w3d-insignia w3d-insignia-gone' : 'w3d-insignia', 'aria-hidden': 'true' });
+    c.width = art.width * px;
+    c.height = art.height * px;
+    const g = c.getContext('2d');
+    for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
+    return c;
   }
 
   drawCard(keepFocus = false) {
@@ -2065,6 +2070,8 @@ class WorldView {
         ...sections.map(sec => {
           const items = sec.actions.map(x => {
             const b = btn(x.label + (x.confirm ? '…' : ''), x.id, () => this.cardAction(x.id), x.confirm ? 'w3d-danger' : '');
+            const badge = x.insignia && this.insigniaCanvas(x.insignia.icon, x.insignia.gone);
+            if (badge) { b.textContent = ''; b.append(badge, el('span', { text: x.label })); }
             b.setAttribute('role', 'menuitem');
             return b;
           });

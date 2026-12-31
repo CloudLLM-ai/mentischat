@@ -2,36 +2,41 @@
 // team is working on, who opened it, and how far along it is. The daemon keeps at most MAX_TOPICS per room and sends them in the
 // event stream's snapshot and in `room` events (`change: "topics"`, and with `created`).
 //
-// The screen is drawn by halls.js; this lays an HTML panel on the part of it `topicScreen` names,
-// because text reads far better as HTML than as 3D art. The panel has one size and layout, and each
-// frame is turned and scaled onto the wall. `TopicPanel` is the same list opened to be read. The
-// functions are pure (node-testable); the two classes are the only parts that touch the DOM.
+// The screen is drawn by halls.js; this lays an HTML panel over the part of it `topicScreen` names,
+// projected each frame, because text reads far better as HTML than as 3D art. `TopicPanel` is the
+// same list opened to be read. The functions are pure (node-testable); the two classes are the only
+// parts that touch the DOM.
 import { TILE } from './geo.js';
 
 /** The most topics a room holds, and the longest title and note the daemon accepts. */
 export const MAX_TOPICS = 8;
 export const TITLE_CHARS = 120;
 export const NOTE_CHARS = 200;
-/** A screen covering less than a square half this wide and this high, in CSS pixels, is too small
- * to draw on. */
+/** Below this projected width the screen is too far away to read: the panel hides. */
 export const MIN_SCREEN_PX = 48;
 /** The narrowest a row may be, in text sizes: owner, bar, % and gaps take about 13 (world.css),
  * and the title keeps the rest, at least about 9. */
 export const MIN_ROW_EM = 22;
-/** A row's height with its title on one line and on two, and the heading's with the panel's
- * padding, in text sizes (world.css). */
-const ROW_EM = 1.5, WRAP_ROW_EM = 2.5, HEAD_EM = 2.1;
+/** Below this size on the page, text is too small to read: the board turns compact (no owner
+ * column, larger text, as many topics as fit and "+N more"). */
+export const MIN_READ_PX = 9;
+/** The narrowest a compact row may be, in text sizes: bar, % and gaps take about 8.3, and the
+ * title keeps the rest. */
+export const COMPACT_ROW_EM = 15;
+/** The panel's own width in CSS pixels before it is laid onto the screen; it is drawn at this size
+ * and the screen's projection scales and slants it. */
+export const BOARD_PX = 360;
+/** A row's height, and the heading's with the panel's padding, in text sizes (world.css). */
+const ROW_EM = 1.5, HEAD_EM = 2.1;
+
 /** The topics area of the big screen, in art units: across the back wall's face from the middle
  * (`left`, `right`) and up from the floor (`bottom`, `top`); `face` is how far the screen's face
  * stands out from the wall's inner side. halls.js draws the screen round it. */
 export const TOPIC_AREA = { left: -24, right: 50, bottom: 17, top: 59, face: 2.6 };
 
 /** The whole big screen, measured as `TOPIC_AREA`: the Mentis mark (and a members-only room's
- * padlock) fill its left part. A click anywhere on it opens the list. */
+ * padlock) fill its left part. A click anywhere on it opens the topics. */
 export const BIG_SCREEN = { left: -54, right: 54, bottom: 14, top: 62 };
-
-/** The panel's own size in CSS pixels, before it is laid on the wall: the topics area's shape. */
-export const BOARD = { width: (TOPIC_AREA.right - TOPIC_AREA.left) * 10, height: (TOPIC_AREA.top - TOPIC_AREA.bottom) * 10 };
 
 /** `progress` as the daemon allows it: a whole percentage 0..100, or null for none. */
 export function progressOf(value) {
@@ -87,32 +92,72 @@ export function topicScreen(half, area = TOPIC_AREA) {
   return [[left, bottom], [right, bottom], [right, top], [left, top]].map(([x, y]) => [x / TILE, y / TILE, z]);
 }
 
-/**
- * How the panel lies on a stage of `stage` `{ width, height }` CSS pixels, given the topics area's
- * corners as projected (`topicScreen`'s order; `{ x, y }` each, null behind the camera) and how
- * many `rows` it shows: `{ w, h, font, lines, m }`, its size and text size in its own pixels, the
- * lines a title may take (two where every row has room for two, else one) and the CSS `matrix()`
- * that puts its corners on the screen's. The camera is orthographic, so the screen is
- * always a parallelogram and one matrix fits it exactly. Null when the screen is out of sight,
- * seen from behind, or too small to draw on.
- */
-export function boardLayout(corners, stage, rows) {
-  if (!Array.isArray(corners) || corners.length < 4 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
-  const [bl, br, tr, tl] = corners, xs = corners.map(c => c.x), ys = corners.map(c => c.y);
-  if (Math.max(...xs) < 0 || Math.max(...ys) < 0 || Math.min(...xs) > stage.width || Math.min(...ys) > stage.height) return null;
-  const across = [tr.x - tl.x, tr.y - tl.y], down = [bl.x - tl.x, bl.y - tl.y];
-  if (across[0] * down[1] - across[1] * down[0] < MIN_SCREEN_PX * MIN_SCREEN_PX / 2) return null;
-  const { width: w, height: h } = BOARD;
-  const shown = Math.max(1, rows), font = Math.min(h / (HEAD_EM + shown * ROW_EM), w / MIN_ROW_EM);
-  const lines = (HEAD_EM + shown * WRAP_ROW_EM) * font <= h ? 2 : 1;
-  return { w, h, font, lines, m: [across[0] / w, across[1] / w, down[0] / h, down[1] / h, tl.x, tl.y] };
+/** The projective transform that takes the rectangle `w` x `h` (top left at 0, 0) onto the
+ * four-sided shape `tl`, `tr`, `br`, `bl` (CSS pixels), as a CSS `matrix3d` with its origin at the
+ * top left: the panel then lies on the screen as the camera sees it. */
+export function quadMatrix(w, h, tl, tr, br, bl) {
+  const dx1 = tr.x - br.x, dx2 = bl.x - br.x, dx3 = tl.x - tr.x + br.x - bl.x;
+  const dy1 = tr.y - br.y, dy2 = bl.y - br.y, dy3 = tl.y - tr.y + br.y - bl.y;
+  let g = 0, k = 0;
+  if (Math.abs(dx3) > 1e-9 || Math.abs(dy3) > 1e-9) {
+    const den = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(den) < 1e-12) return null;
+    g = (dx3 * dy2 - dx2 * dy3) / den;
+    k = (dx1 * dy3 - dx3 * dy1) / den;
+  }
+  // The unit square onto the shape, then the panel's rectangle onto the unit square.
+  const a = (tr.x - tl.x + g * tr.x) / w, b = (bl.x - tl.x + k * bl.x) / h;
+  const d = (tr.y - tl.y + g * tr.y) / w, e = (bl.y - tl.y + k * bl.y) / h;
+  const values = [a, d, 0, g / w, b, e, 0, k / h, 0, 0, 1, 0, tl.x, tl.y, 0, 1];
+  if (values.some(v => !Number.isFinite(v))) return null;
+  return `matrix3d(${values.map(v => +v.toPrecision(10)).join(',')})`;
 }
 
-/** Whether the stage point `{ x, y }` is on the panel as `layout` lays it. */
-export function onBoard(layout, { x, y }) {
-  const [a, b, c, d, e, f] = layout.m, det = a * d - b * c;
-  const u = (d * (x - e) - c * (y - f)) / det, v = (a * (y - f) - b * (x - e)) / det;
-  return u >= 0 && u <= layout.w && v >= 0 && v <= layout.h;
+/**
+ * How the panel lies on the screen, given the topics area's corners as projected (`{ x, y }`
+ * each, in topicScreen's order: bottom left, bottom right, top right, top left; null behind the
+ * camera), a stage of `stage` `{ width, height }` CSS pixels, and how many `rows` it shows:
+ * `{ w, h, font, transform, compact, shown, more }`: the panel's own size and text size, the CSS
+ * transform that lays it on the screen corner on corner, whether it is compact (the screen is so
+ * small on the page that full rows would be unreadable: no owner column and larger text), how many
+ * topics it shows and how many more there are past those. Null when the screen is behind the
+ * camera, seen from behind, off the stage or too far away to read.
+ */
+export function boardPlacement(corners, stage, rows) {
+  if (!Array.isArray(corners) || corners.length !== 4 || corners.some(c => !c || !Number.isFinite(c.x) || !Number.isFinite(c.y))) return null;
+  const [bl, br, tr, tl] = corners;
+  const xs = corners.map(c => c.x), ys = corners.map(c => c.y);
+  if (Math.max(...xs) - Math.min(...xs) < MIN_SCREEN_PX) return null;
+  if (Math.max(...xs) < 0 || Math.max(...ys) < 0 || Math.min(...xs) > stage.width || Math.min(...ys) > stage.height) return null;
+  // Facing the camera: top left, top right, bottom right, bottom left turn clockwise on the page.
+  const ring = [tl, tr, br, bl];
+  const turn = ring.reduce((sum, p, i) => { const q = ring[(i + 1) % 4]; return sum + p.x * q.y - q.x * p.y; }, 0);
+  if (turn <= 0) return null;
+  const { left, right, bottom, top } = TOPIC_AREA;
+  const w = BOARD_PX, h = Math.round((BOARD_PX * (top - bottom)) / (right - left));
+  const transform = quadMatrix(w, h, tl, tr, br, bl);
+  if (!transform) return null;
+  const count = Math.max(1, rows);
+  const full = Math.min(w / MIN_ROW_EM, h / (HEAD_EM + count * ROW_EM));
+  // How many page pixels a panel pixel takes, from the screen's top and bottom edges.
+  const scale = (Math.hypot(tr.x - tl.x, tr.y - tl.y) + Math.hypot(br.x - bl.x, br.y - bl.y)) / (2 * w);
+  if (full * scale >= MIN_READ_PX) return { w, h, font: full, transform, compact: false, shown: rows, more: 0 };
+  const font = Math.min(w / COMPACT_ROW_EM, Math.max(full, MIN_READ_PX / scale));
+  const fit = Math.max(1, Math.floor((h / font - HEAD_EM) / ROW_EM + 1e-9));
+  const shown = rows <= fit ? rows : Math.max(1, fit - 1);
+  return { w, h, font, transform, compact: true, shown, more: rows - shown };
+}
+
+/** Whether the stage point `{ x, y }` is inside the convex four-sided shape `corners`, given in
+ * order round it, either way. */
+export function inQuad(corners, { x, y }) {
+  let turn = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i], b = corners[(i + 1) % 4], side = Math.sign((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x));
+    if (side && turn && side !== turn) return false;
+    turn ||= side;
+  }
+  return turn !== 0;
 }
 
 /** A key that changes whenever what the board shows changes. */
@@ -130,13 +175,14 @@ export class TopicBoard {
     this.node.hidden = true;
     this.head = this.make('div', 'w3d-board-head', 'Active topics');
     this.list = this.make('ol', 'w3d-board-list');
+    this.more = this.make('div', 'w3d-board-more');
+    this.more.hidden = true;
     this.mark = this.make('span', 'w3d-board-mark', '\u2922');
     this.mark.setAttribute('aria-hidden', 'true');
-    this.node.append(this.head, this.list, this.mark);
+    this.node.append(this.head, this.list, this.more, this.mark);
     before.before(this.node);
     this.key = null;
-    this.at = null;
-    this.whole = null;
+    this.screen = null;
   }
 
   make(tag, cls, text) {
@@ -175,37 +221,37 @@ export class TopicBoard {
   }
 
   /**
-   * Lay the panel on the screen of the hall drawn by `scene`, whose walls stand `half` tiles
+   * Lay the panel over the screen of the hall drawn by `scene`, whose walls stand `half` tiles
    * from its middle, for `room` (null: none); `reduced` stops the bars from easing.
    */
   frame(scene, half, room, reduced) {
     const back = scene.walls?.[0];
     if (!room || !Number.isFinite(half) || (back && !back.mesh.visible)) { this.hide(); return; }
     const rows = this.fill(room.topics);
-    const at = boardLayout(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
+    const at = boardPlacement(topicScreen(half).map(p => scene.project(...p)), scene.size, rows.length);
     if (!at) { this.hide(); return; }
-    this.at = at;
-    const [bl, br, tr, tl] = topicScreen(half, BIG_SCREEN).map(p => scene.project(...p));
-    this.whole = bl && br && tr && tl ? { w: 1, h: 1, m: [tr.x - tl.x, tr.y - tl.y, bl.x - tl.x, bl.y - tl.y, tl.x, tl.y] } : at;
+    this.screen = topicScreen(half, BIG_SCREEN).map(p => scene.project(...p));
     const style = this.node.style;
-    style.transform = `matrix(${at.m.map(v => +v.toFixed(5)).join(', ')})`;
+    style.transform = at.transform;
     style.width = `${at.w}px`;
     style.height = `${at.h}px`;
-    style.fontSize = `${at.font.toFixed(1)}px`;
+    style.fontSize = `${Math.floor(at.font * 10) / 10}px`;
+    this.node.classList.toggle('w3d-board-compact', at.compact);
+    if (rows.length) Array.from(this.list.children, (item, i) => { item.hidden = i >= at.shown; });
+    this.more.hidden = !at.more;
+    this.more.textContent = at.more ? `+${at.more} more` : '';
     this.node.classList.toggle('w3d-board-still', !!reduced);
-    this.node.classList.toggle('w3d-board-wrap', at.lines > 1);
     this.node.hidden = false;
   }
 
   hide() {
     this.node.hidden = true;
-    this.at = null;
     this.point(false);
   }
 
   /** Whether the stage point `at` is on the big screen, while the topics are shown on it. */
   covers(at) {
-    return !!this.at && onBoard(this.whole, at);
+    return !this.node.hidden && this.screen.every(Boolean) && inQuad(this.screen, at);
   }
 
   /** Light the panel's edge while the pointer is on the screen. */

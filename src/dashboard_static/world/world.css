@@ -373,9 +373,8 @@ html[data-motion="off"] .w3d-replies-new { animation: none; }
 html[data-motion="off"] .w3d-rotip-text { animation: none; }
 @media (prefers-reduced-motion: reduce) { .w3d-rotip-text { animation: none; } }
 
-/* A hall's big screen: the room's active topics (topics.js sets its size and font-size, and each
-   frame the matrix that lays it on the wall). A row is title, owner, a progress bar and its %; the
-   title takes two lines where the rows leave room. Clicks and drags go through it to the canvas. */
+/* A hall's big screen: the room's active topics (topics.js lays it onto the screen each frame,
+   corner on corner, with a matrix3d transform, and sets its size and font-size). Rows are one line: title, owner, a progress bar and its %. */
 .w3d-board {
   position: absolute; left: 0; top: 0; transform-origin: 0 0; box-sizing: border-box; pointer-events: none; overflow: hidden;
   font-family: var(--w-font); line-height: 1.5; color: #e8f6ff; background: rgba(10, 20, 72, 0.86);
@@ -391,16 +390,21 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
   white-space: nowrap;
 }
 .w3d-board-title { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-.w3d-board-wrap .w3d-board-row { padding-bottom: 0.1em; }
-.w3d-board-wrap .w3d-board-title {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; line-height: 1.2; overflow-wrap: anywhere;
-}
 .w3d-board-owner { overflow: hidden; text-overflow: ellipsis; max-width: 9em; color: #9fb4e8; font-size: 0.9em; }
 .w3d-board-bar { position: relative; height: 0.55em; background: rgba(255, 255, 255, 0.14); border-radius: 1px; overflow: hidden; }
 .w3d-board-bar-none { visibility: hidden; }
 .w3d-board-fill { position: absolute; left: 0; top: 0; bottom: 0; background: #5ad0f0; transition: width 0.6s ease-out; }
 .w3d-board-pct { text-align: right; font-variant-numeric: tabular-nums; color: #c8f0ff; }
 .w3d-board-empty { color: #9fb4e8; font-style: italic; }
+/* Far away: no owner column, and a line for the topics that do not fit. */
+.w3d-board-compact .w3d-board-row { grid-template-columns: minmax(0, 1fr) 4.5em 2.8em; }
+.w3d-board-compact .w3d-board-owner { display: none; }
+.w3d-board-row[hidden] { display: none; }
+.w3d-board-more { line-height: 1.5; color: #9fb4e8; white-space: nowrap; }
+.w3d-board-more[hidden] { display: none; }
+.w3d-board-still .w3d-board-fill { transition: none; }
+html[data-motion="off"] .w3d-board-fill { transition: none; }
+@media (prefers-reduced-motion: reduce) { .w3d-board-fill { transition: none; } }
 /* The mark that the screen opens, and its edge while the pointer is on it. */
 .w3d-board-mark {
   position: absolute; top: 0.08em; right: 0.12em; width: 1em; font-size: 1.9em; line-height: 0.95; font-weight: 700; text-align: center;
@@ -428,9 +432,6 @@ html[data-motion="off"] .w3d-rotip-text { animation: none; }
 .w3d-topics-fill { display: block; height: 100%; background: #5ad0f0; }
 .w3d-topics-pct { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
 .w3d-topics-empty { color: var(--w-text-2); }
-.w3d-board-still .w3d-board-fill { transition: none; }
-html[data-motion="off"] .w3d-board-fill { transition: none; }
-@media (prefers-reduced-motion: reduce) { .w3d-board-fill { transition: none; } }
 
 /* On a phone nothing that is read is under 11px (the wall's list zooms, so it is left). */
 @media (max-width: 640px) {

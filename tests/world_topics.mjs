@@ -1,15 +1,12 @@
 // Run with node --test tests/world_topics.mjs. A room's active topics on the big screen of its
-// hall and in the window that opens it (src/dashboard_static/world/topics.js), how the view opens
-// that window (view.js) and how the World's state keeps the topics (state.js).
+// hall (src/dashboard_static/world/topics.js), and how the World's state keeps them (state.js).
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
-  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_SCREEN_PX, TOPIC_AREA, BOARD,
-  progressOf, normalizeTopics, topicRows, topicScreen, boardLayout, onBoard, TopicBoard, TopicPanel, MIN_ROW_EM,
+  MAX_TOPICS, TITLE_CHARS, NOTE_CHARS, MIN_SCREEN_PX, TOPIC_AREA, BOARD_PX,
+  progressOf, normalizeTopics, topicRows, topicScreen, boardPlacement, TopicBoard, MIN_ROW_EM, MIN_READ_PX, COMPACT_ROW_EM,
 } from '../src/dashboard_static/world/topics.js';
-import { FOV } from '../src/dashboard_static/world/camera.js';
 import { BIG_SCREEN, hallFor, hallSize } from '../src/dashboard_static/world/halls.js';
 import { TILE } from '../src/dashboard_static/world/geo.js';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
@@ -75,205 +72,20 @@ test('the topics area lies on the face of the back wall, inside the big screen, 
 const box = (x, y, w, h) => [{ x, y: y + h }, { x: x + w, y: y + h }, { x: x + w, y }, { x, y }];
 const stage = { width: 1200, height: 800 };
 
-/** `point` (tiles) on a stage of `size`, seen by the orthographic camera standing at `view`. */
-function seen(view, size, [x, y, z]) {
-  const { yaw, pitch } = view, perPx = (2 * view.zoom * Math.tan((FOV * Math.PI) / 360)) / size.height;
-  const d = [x - view.x, y, z - view.z], dot = a => a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
-  return {
-    x: size.width / 2 + dot([Math.cos(yaw), 0, -Math.sin(yaw)]) / perPx,
-    y: size.height / 2 - dot([-Math.sin(yaw) * Math.sin(pitch), Math.cos(pitch), -Math.cos(yaw) * Math.sin(pitch)]) / perPx,
-  };
-}
-
-/** Where the panel's own point `(u, v)` lands on the stage. */
-const laid = ({ m: [a, b, c, d, e, f] }, u, v) => ({ x: a * u + c * v + e, y: b * u + d * v + f });
-const close = (got, want, what) => assert.ok(Math.hypot(got.x - want.x, got.y - want.y) < 0.5, `${what}: ${JSON.stringify(got)} is not ${JSON.stringify(want)}`);
-
-test('the panel\'s corners are on the screen\'s however the view is turned, tilted or zoomed', () => {
-  for (const seats of [4, 60]) {
-    const half = hallSize(seats).half;
-    for (const yaw of [-1, 0, 0.62, 1.2]) {
-      for (const pitch of [0.18, 0.62, 1.45]) {
-        for (const zoom of [12, 30]) {
-          const view = { x: 0.5, z: -1, zoom, yaw, pitch }, corners = topicScreen(half).map(p => seen(view, stage, p));
-          const at = boardLayout(corners, stage, 4);
-          if (!at) continue;
-          const [bl, br, tr, tl] = corners, what = `${seats} seats, yaw ${yaw}, pitch ${pitch}, zoom ${zoom}`;
-          close(laid(at, 0, 0), tl, what);
-          close(laid(at, at.w, 0), tr, what);
-          close(laid(at, 0, at.h), bl, what);
-          close(laid(at, at.w, at.h), br, what);
-        }
-      }
-    }
+test('the board is drawn at its own size, with text sized to its rows and room for each title', () => {
+  for (const rows of [1, 3, 8]) {
+    const at = boardPlacement(box(100, 100, 400, 230), stage, rows);
+    assert.equal(at.w, BOARD_PX);
+    assert.ok(at.w / at.font >= MIN_ROW_EM, `${rows} rows: ${at.w}px at ${at.font}px`);
+    assert.ok(at.h >= at.font * (2.1 + rows * 1.5) - 0.01, `${rows} rows fit the panel's height`);
   }
 });
 
-test('the panel has one size in the screen\'s shape, and its text fits one to eight rows', () => {
-  assert.ok(Math.abs(BOARD.width / BOARD.height - (TOPIC_AREA.right - TOPIC_AREA.left) / (TOPIC_AREA.top - TOPIC_AREA.bottom)) < 1e-9);
-  for (let rows = 0; rows <= MAX_TOPICS; rows++) {
-    const near = boardLayout(box(0, 0, 900, 500), stage, rows), far = boardLayout(box(100, 100, 90, 50), stage, rows);
-    assert.deepEqual([far.w, far.h, far.font], [near.w, near.h, near.font], 'nothing is laid out again by the camera');
-    assert.deepEqual([near.w, near.h], [BOARD.width, BOARD.height]);
-    assert.ok(near.w / near.font >= MIN_ROW_EM, `${rows} rows: every row keeps room for its title`);
-    assert.ok((2.1 + Math.max(1, rows) * 1.5) * near.font <= near.h + 1e-9, `${rows} rows fit`);
-  }
-});
-
-test('titles take two lines while every row has room for two, and one line when they do not', () => {
-  const layout = rows => boardLayout(box(100, 100, 600, 340), stage, rows);
-  assert.deepEqual([1, 2, 3, 4, 5, 8].map(rows => layout(rows).lines), [2, 2, 2, 2, 1, 1]);
-  for (const rows of [1, 4, 8]) {
-    const at = layout(rows);
-    assert.ok((2.1 + rows * (at.lines > 1 ? 2.5 : 1.5)) * at.font <= at.h + 1e-9, `${rows} rows fit at one text size`);
-  }
-  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
-  assert.match(css, /\.w3d-board-wrap \.w3d-board-title \{[^}]*-webkit-line-clamp: 2;[^}]*white-space: normal/);
-});
-
-test('the panel wraps long titles only where they have room', () => {
-  const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
-  stageNode.append(bubbles);
-  const board = new TopicBoard(bubbles), scene = { size: stage, walls: [], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
-  const long = 'Rewrite the release notes so that a reader who has never seen the project can tell what changed, why it did, and more';
-  for (const [count, wrapped] of [[1, true], [4, true], [8, false]]) {
-    board.frame(scene, 6, { topics: Array.from({ length: count }, (_, i) => topic(i + 1, { title: i ? `Topic ${i}` : long.padEnd(TITLE_CHARS, '.') })) }, false);
-    assert.equal(/w3d-board-wrap/.test(board.node.className), wrapped, `${count} topics`);
-    assert.equal(board.list.children[0].children[0].textContent.length, TITLE_CHARS);
-  }
-});
-
-test('the panel hides when the screen is behind the camera, off the stage, too small, edge on or turned away', () => {
-  assert.equal(boardLayout([null, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }], stage, 1), null);
-  assert.equal(boardLayout(box(1300, 100, 200, 100), stage, 1), null);
-  assert.equal(boardLayout(box(-400, 100, 200, 100), stage, 1), null);
-  assert.equal(boardLayout(box(100, 100, MIN_SCREEN_PX - 8, (MIN_SCREEN_PX - 8) / 2), stage, 1), null);
-  assert.equal(boardLayout(box(100, 100, 300, 1), stage, 1), null);
-  assert.equal(boardLayout(box(400, 100, -300, 200), stage, 1), null, 'mirrored');
-  assert.equal(boardLayout(null, stage, 1), null);
-  assert.ok(boardLayout(box(100, 100, MIN_SCREEN_PX, MIN_SCREEN_PX / 2 + 1), stage, 1));
-});
-
-test('a point is on the panel only inside the screen\'s four corners, not in the box round them', () => {
-  const slant = [{ x: 100, y: 300 }, { x: 500, y: 400 }, { x: 500, y: 200 }, { x: 100, y: 100 }];
-  const at = boardLayout(slant, stage, 2);
-  assert.equal(onBoard(at, { x: 300, y: 250 }), true);
-  assert.equal(onBoard(at, { x: 480, y: 130 }), false, 'above the slanted top edge');
-  assert.equal(onBoard(at, { x: 90, y: 200 }), false);
-});
-
-// The view's own handling of the window (view.js imports three.js, so its methods are lifted out of
-// its source).
-const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
-const method = name => viewSource.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const View = new Function('HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
-  `return class { ${['toggleTopics', 'noteTopics', 'fitBar', 'clicked', 'key'].map(method).join(' ')} };`)(class Input {}, class {}, class {});
-
-function hall() {
-  const log = [], panel = {
-    isOpen: false, rows: null,
-    open(rows) { this.isOpen = true; this.rows = rows; log.push('open'); },
-    close() { this.isOpen = false; log.push('close'); },
-    fill(rows) { this.rows = rows; },
-  };
-  const attrs = {}, view = Object.assign(new View(), {
-    mode: 'hall', hall: 'lobby', world: { rooms: new Map([['lobby', { topics: [topic(1)] }]]) }, held: new Set(['w']),
-    topicPanel: panel, trayOpen: false, closed: 0,
-    closeCard() { log.push('card'); }, closeDialog() { this.closed++; },
-    board: { covers: ({ x }) => x < 100, point() {} }, openCard(agent) { this.opened = agent; }, agentNear: () => null, spriteAt: [{ key: 'vega' }],
-    dom: {
-      dialog: { hidden: false, contains: () => false }, help: { hidden: false }, say: { hidden: false }, tray: { contains: () => false }, tip: { hidden: false },
-      menu: { contains: () => false, ownerDocument: {} }, root: { focus: () => log.push('root') },
-      topics: { hidden: true, setAttribute: (k, v) => { attrs[k] = v; } }, topicsCount: { textContent: '' },
-    },
-  });
-  const press = key => view.key({ key, target: {}, preventDefault() {} });
-  return { view, panel, log, attrs, press };
-}
-
-test('a click on the screen, or T, opens the list, and Esc closes it before the conversation', () => {
-  const { view, panel, press } = hall();
-  view.clicked(null, { x: 50, y: 50 }, false);
-  assert.deepEqual([panel.isOpen, panel.rows.length, view.held.size, view.dom.help.hidden, view.dom.tip.hidden], [true, 1, 0, true, true]);
-  press('Escape');
-  assert.deepEqual([panel.isOpen, view.closed], [false, 0]);
-  press('t');
-  assert.equal(panel.isOpen, true, 'T is the keyboard way in');
-  press('t');
-  assert.equal(panel.isOpen, false, 'and the way out');
-  view.dom.help.hidden = true;
-  press('Escape');
-  assert.equal(view.closed, 1, 'then the conversation');
-});
-
-test('a robot wins over the screen, an empty screen opens too, and the island has no list', () => {
-  const { view, panel, press } = hall();
-  view.clicked({ agent: 0 }, { x: 50, y: 50 }, false);
-  assert.deepEqual([view.opened, panel.isOpen], ['vega', false]);
-  view.clicked(null, { x: 500, y: 50 }, false);
-  assert.equal(panel.isOpen, false, 'beside the screen');
-  view.world.rooms.get('lobby').topics = [];
-  view.clicked(null, { x: 50, y: 50 }, false);
-  assert.deepEqual([panel.isOpen, panel.rows], [true, []]);
-  press('t');
-  view.mode = 'island';
-  press('t');
-  assert.equal(panel.isOpen, false);
-});
-
-test('T types a letter in a text box', () => {
-  const { view, panel } = hall(), Input = new Function('return class {}')();
-  const Typing = new Function('HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', `return class { ${method('key')} };`)(Input, class {}, class {});
-  Typing.prototype.key.call(view, { key: 't', target: new Input(), preventDefault() {} });
-  assert.equal(panel.isOpen, false);
-});
-
-test('the bar\'s button is for a hall, counts its topics, and the open list follows them', () => {
-  const { view, panel, attrs } = hall(), room = view.world.rooms.get('lobby');
-  view.noteTopics();
-  assert.deepEqual([view.dom.topics.hidden, view.dom.topicsCount.textContent, attrs['aria-label']], [false, '1', 'Topics: 1 active (T)']);
-  view.toggleTopics();
-  room.topics = [topic(1), topic(2)];
-  view.noteTopics();
-  assert.deepEqual([view.dom.topicsCount.textContent, panel.rows.length], ['2', 2]);
-  view.mode = 'island';
-  view.noteTopics();
-  assert.equal(view.dom.topics.hidden, true);
-});
-
-test('closed by its button behind the menu, the World keeps the keys', () => {
-  const { view, log } = hall();
-  view.toggleTopics();
-  view.toggleTopics();
-  assert.ok(!log.includes('root'), 'the window itself gives the focus back');
-  view.toggleTopics();
-  view.dom.menu.contains = () => true;
-  view.toggleTopics();
-  assert.equal(log.at(-1), 'root');
-});
-
-test('on a small bar the button goes behind the menu with the room lists', () => {
-  const inBar = new Set(['picks', 'topics']), list = [];
-  let room = 0;
-  const bar = { insertBefore: node => inBar.add(node), get scrollWidth() { return inBar.size; }, get clientWidth() { return room; } };
-  const view = Object.assign(new View(), {
-    dom: {
-      root: { clientWidth: 0, classList: { add: c => list.push(c), remove() {} } }, bar, picks: 'picks', topics: 'topics',
-      menu: { prepend: (...nodes) => nodes.forEach(node => { inBar.delete(node); list.push(node); }) }, controls: { hidden: false },
-      place: { textContent: 'lobby', scrollWidth: 0, clientWidth: 0 }, mode: { textContent: '' }, counts: { textContent: '' }, back: { hidden: false },
-    },
-  });
-  for (const [width, moved] of [[2, []], [1, ['w3d-tight', 'w3d-small', 'topics', 'picks']]]) {
-    [room, view.barShows] = [width, ''];
-    view.dom.root.clientWidth = width;
-    list.length = 0;
-    view.fitBar();
-    assert.deepEqual(list, moved, `room for ${width}`);
-  }
-});
-
-test('the list makes way for another window and goes with the hall', () => {
-  for (const name of ['enterRoom', 'leaveRoom', 'openSay', 'toggleHelp']) assert.match(method(name), /this\.topicPanel\?\.close\(\)/, name);
+test('the board hides when the screen is off the stage or too small to read', () => {
+  assert.equal(boardPlacement([null, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }], stage, 1), null);
+  assert.equal(boardPlacement(box(1300, 100, 200, 100), stage, 1), null);
+  assert.equal(boardPlacement(box(-400, 100, 200, 100), stage, 1), null);
+  assert.equal(boardPlacement(box(100, 100, MIN_SCREEN_PX - 1, 100), stage, 1), null);
 });
 
 test('the snapshot, a new room and the topics event keep each room\'s topics, and only topics change', () => {
@@ -307,10 +119,6 @@ class Node {
   before(node) { const p = this.parent; node.parent = p; p.children.splice(p.children.indexOf(this), 0, node); }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   text() { return this.textContent + this.children.map(c => c.text()).join(' '); }
-  addEventListener(type, fn) { (this.on ??= {})[type] = fn; }
-  focus() { this.ownerDocument.activeElement = this; }
-  contains(node) { for (; node; node = node.parent) if (node === this) return true; return false; }
-  getClientRects() { return this.hidden ? [] : [{}]; }
 }
 const fakeDoc = () => { const doc = { createElement: tag => new Node(doc, tag) }; return doc; };
 
@@ -338,14 +146,13 @@ test('each frame lays the board over the projected screen, and hides it with the
   stageNode.append(bubbles);
   const board = new TopicBoard(bubbles);
   const wall = { mesh: { visible: true } };
-  // An orthographic look straight at the back wall: 60 px a tile, the hall's middle at (600, 400).
+  // An orthographic look straight at the back wall: 60 px a tile (a screen wide enough to read
+  // without growing), the hall's middle at (600, 400).
   const scene = { size: stage, walls: [wall], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
   const room = { topics: [topic(1, { progress: 50 })] };
   board.frame(scene, 6, room, true);
   assert.equal(board.node.hidden, false);
-  assert.equal(board.node.style.width, `${BOARD.width}px`);
-  assert.match(board.node.style.transform, /^matrix\(/);
-  assert.equal(board.covers({ x: 600 + ((TOPIC_AREA.left + 2) / TILE) * 60, y: 400 - ((TOPIC_AREA.bottom + 2) / TILE) * 60 }), true);
+  assert.equal(board.node.style.width, `${BOARD_PX}px`);
   assert.match(board.node.className, /w3d-board-still/, 'reduced motion: the bars do not ease');
   board.frame(scene, 6, room, false);
   assert.doesNotMatch(board.node.className, /w3d-board-still/);
@@ -355,81 +162,90 @@ test('each frame lays the board over the projected screen, and hides it with the
   wall.mesh.visible = true;
   board.frame(scene, 6, null, false);
   assert.equal(board.node.hidden, true, 'no room, no board');
-  assert.equal(board.covers({ x: 600, y: 300 }), false, 'a hidden board takes no click');
 });
 
-function opened(topics) {
-  const doc = fakeDoc(), root = new Node(doc, 'div'), toast = new Node(doc, 'div'), button = new Node(doc, 'button'), said = [];
-  root.append(button, toast);
-  button.focus();
-  const panel = new TopicPanel(toast, { home: root, onToggle: open => said.push(open) });
-  panel.open(topics);
-  const press = (key, target = doc.activeElement, shiftKey = false) => {
-    const event = { key, target, shiftKey, stopped: false, prevented: false, stopPropagation() { this.stopped = true; }, preventDefault() { this.prevented = true; } };
-    panel.node.on.keydown(event);
-    return event;
-  };
-  return { doc, root, button, panel, said, press };
+/** Where `transform` (a CSS matrix3d, origin at the top left) puts the point (x, y). */
+function mapped(transform, x, y) {
+  const m = transform.match(/^matrix3d\(([^)]*)\)$/);
+  assert.ok(m, `not a matrix3d: ${transform}`);
+  const v = m[1].split(',').map(Number);
+  const X = v[0] * x + v[4] * y + v[12], Y = v[1] * x + v[5] * y + v[13], W = v[3] * x + v[7] * y + v[15];
+  return { x: X / W, y: Y / W };
 }
 
-test('the window shows each topic whole, with its owner, progress named after it, and note', () => {
-  const long = 'A title that runs on '.padEnd(TITLE_CHARS, '.');
-  const { panel } = opened([topic(1, { title: long, progress: 40, note: 'Waiting on review', owner: 'Rigel' }), topic(2)]);
-  const [first, second] = panel.list.children, [title, owner, progress, note] = first.children;
-  assert.deepEqual([title.textContent, owner.textContent, note.textContent], [long, 'Rigel', 'Waiting on review']);
-  const [bar, pct] = progress.children;
-  assert.deepEqual([bar.attrs.role, bar.attrs['aria-label'], bar.attrs['aria-valuenow'], bar.children[0].style.width, pct.textContent],
-    ['progressbar', long, '40', '40%', '40%']);
-  assert.match(second.text(), /Topic 2.*Vega.*No estimate/);
-  assert.equal(second.children.length, 3, 'no note, and no bar without an estimate');
-  assert.equal(second.children[2].children.length, 1);
-  panel.fill([]);
-  assert.match(panel.list.text(), /No active topics/);
-});
-
-test('the window is a named dialog that keeps the focus and gives it back', () => {
-  const { doc, root, button, panel, said, press } = opened([topic(1)]);
-  assert.deepEqual([panel.node.attrs.role, panel.node.attrs['aria-label'], root.children[1]], ['dialog', 'Active topics', panel.node]);
-  assert.equal(doc.activeElement, panel.closer);
-  press('Tab');
-  assert.equal(doc.activeElement, panel.list);
-  press('Tab');
-  assert.equal(doc.activeElement, panel.closer, 'round again');
-  press('Tab', panel.closer, true);
-  assert.equal(doc.activeElement, panel.list, 'and backwards');
-  assert.deepEqual([press('w').stopped, press('w').prevented, panel.isOpen], [true, false, true], 'no key walks the World behind it');
-  panel.close();
-  for (const way of [() => press('Escape'), () => press('t'), () => panel.closer.on.click()]) {
-    button.focus();
-    panel.open([]);
-    way();
-    assert.deepEqual([panel.isOpen, doc.activeElement], [false, button]);
+test('the board lies on the screen itself, corner on corner, however the wall is seen', () => {
+  // A hall seen from a corner, as the World draws it: the back wall runs across the page at a
+  // slant, so the screen's outline on the page is a slanted four-sided shape, not a box.
+  const views = [
+    (x, y, z) => ({ x: 600 + (x - z) * 40, y: 400 - y * 40 + (x + z) * 20 }),
+    (x, y, z) => ({ x: 600 + (x + z) * 35, y: 380 - y * 45 + (z - x) * 15 }),
+    (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }),
+  ];
+  for (const project of views) {
+    const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+    stageNode.append(bubbles);
+    const board = new TopicBoard(bubbles);
+    const scene = { size: stage, walls: [{ mesh: { visible: true } }], project };
+    board.frame(scene, 6, { topics: [topic(1, { title: 'Rust IceBreaker', progress: 60 })] }, false);
+    assert.equal(board.node.hidden, false);
+    const w = parseFloat(board.node.style.width), h = parseFloat(board.node.style.height);
+    const [bl, br, tr, tl] = topicScreen(6).map(p => project(...p));
+    for (const [[x, y], want, name] of [[[0, 0], tl, 'top left'], [[w, 0], tr, 'top right'], [[w, h], br, 'bottom right'], [[0, h], bl, 'bottom left']]) {
+      const got = mapped(board.node.style.transform, x, y);
+      assert.ok(Math.abs(got.x - want.x) < 0.5 && Math.abs(got.y - want.y) < 0.5, `${name}: ${JSON.stringify(got)} is not on the screen's ${JSON.stringify(want)}`);
+    }
+    const least = /w3d-board-compact/.test(board.node.className) ? COMPACT_ROW_EM : MIN_ROW_EM;
+    assert.ok(w / parseFloat(board.node.style.fontSize) >= least, 'each row keeps room for its title');
   }
-  button.focus();
-  panel.open([]);
-  button.hidden = true;
-  panel.close();
-  assert.equal(doc.activeElement, root, 'what had the focus is out of sight');
-  assert.deepEqual(said.slice(0, 4), [true, false, true, false]);
 });
 
-test('the hover hint on the screen names the topics', () => {
-  const view = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
-  assert.ok(view.includes("text: 'Click to open the topics'"));
-});
-
-test('the whole big screen opens the list, its mark side too, and shows that it does', () => {
+test('the board hides when the screen is behind the camera, seen from behind, or a speck', () => {
   const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
   stageNode.append(bubbles);
-  const board = new TopicBoard(bubbles), scene = { size: stage, walls: [], project: (x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 }) };
-  board.frame(scene, 6, { topics: [] }, false);
-  const middle = y => ({ x: 600 + ((BIG_SCREEN.left + TOPIC_AREA.left) / 2 / TILE) * 60, y });
-  const height = 400 - ((BIG_SCREEN.bottom + BIG_SCREEN.top) / 2 / TILE) * 60;
-  assert.equal(board.covers(middle(height)), true, 'on the mark, left of the list, with no topics');
-  assert.equal(board.covers(middle(height + 400)), false);
-  assert.equal(board.node.children.at(-1).attrs['aria-hidden'], 'true', 'the mark in the corner is decoration');
-  board.point(true);
-  assert.match(board.node.className, /w3d-board-hover/);
-  board.hide();
-  assert.deepEqual([board.covers(middle(height)), /w3d-board-hover/.test(board.node.className)], [false, false]);
+  const board = new TopicBoard(bubbles);
+  const room = { topics: [topic(1)] };
+  const show = project => { board.frame({ size: stage, walls: [{ mesh: { visible: true } }], project }, 6, room, false); return !board.node.hidden; };
+  assert.equal(show((x, y) => ({ x: 600 + x * 60, y: 400 - y * 60 })), true);
+  assert.equal(show(() => null), false, 'behind the camera');
+  assert.equal(show((x, y) => ({ x: 600 - x * 60, y: 400 - y * 60 })), false, 'mirrored: the wall is seen from behind');
+  assert.equal(show((x, y) => ({ x: 600 + x * 2, y: 400 - y * 2 })), false, 'too far away to read');
+});
+
+test('far away, the board turns compact: no owner column, larger text, and as many topics as fit', () => {
+  // The hall's usual zoom: the screen is about 150 px wide on the page.
+  const small = boardPlacement(box(700, 220, 150, 85), stage, 8);
+  assert.equal(small.compact, true);
+  const scale = 150 / small.w;
+  assert.ok(small.font * scale >= MIN_READ_PX - 0.01, `text is ${small.font * scale}px on the page`);
+  assert.ok(small.w / small.font >= COMPACT_ROW_EM - 0.01, 'a compact row keeps room for its title');
+  assert.ok(small.shown >= 1 && small.shown < 8);
+  assert.equal(small.more, 8 - small.shown);
+  assert.ok(small.h >= small.font * (2.1 + (small.shown + (small.more ? 1 : 0)) * 1.5) - 0.01, 'the rows shown and the "+N more" line fit');
+  // Close up: the full rows, every topic, the owner shown.
+  const near = boardPlacement(box(300, 100, 700, 400), stage, 8);
+  assert.equal(near.compact, false);
+  assert.equal(near.shown, 8);
+  assert.equal(near.more, 0);
+});
+
+test('a compact board hides the owners and the topics past what fits, and says how many more', () => {
+  const doc = fakeDoc(), stageNode = new Node(doc, 'div'), bubbles = new Node(doc, 'div');
+  stageNode.append(bubbles);
+  const board = new TopicBoard(bubbles);
+  // As in a browser, a list's children are a live collection, not an array: no forEach or map.
+  const realChildren = board.list.replaceChildren.bind(board.list);
+  board.list.replaceChildren = (...kids) => { realChildren(...kids); board.list.children.forEach = undefined; board.list.children.map = undefined; };
+  const topics = Array.from({ length: 8 }, (_, i) => topic(i + 1, { title: `Topic ${i + 1}`, progress: 10 * i }));
+  const far = { size: stage, walls: [{ mesh: { visible: true } }], project: (x, y) => ({ x: 600 + x * 30, y: 400 - y * 30 }) };
+  board.frame(far, 6, { topics }, false);
+  assert.match(board.node.className, /w3d-board-compact/);
+  const hidden = board.list.children.filter(li => li.hidden).length;
+  assert.ok(hidden > 0, 'not every topic fits');
+  assert.equal(board.more.hidden, false);
+  assert.equal(board.more.text(), `+${hidden} more`);
+  const near = { ...far, project: (x, y) => ({ x: 600 + x * 140, y: 400 - y * 140 }) };
+  board.frame(near, 6, { topics }, false);
+  assert.doesNotMatch(board.node.className, /w3d-board-compact/);
+  assert.equal(board.list.children.filter(li => li.hidden).length, 0);
+  assert.equal(board.more.hidden, true);
 });

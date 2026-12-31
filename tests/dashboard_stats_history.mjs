@@ -117,3 +117,62 @@ test('rows from a clock that once ran decades behind do not stall the page', () 
   assert.ok(Date.now() - t0 < 500, 'rendered in under half a second');
   assert.match(html, /Today so far · 3 sent/);
 });
+
+test('local intervals, minute deliveries and legend explain exact counts', () => {
+  const start = local(12,31,14);
+  assert.match(page.intervalTip(start, hour, 1234, 34, 1200, true),
+    /Wed,? 31 Dec 2025, 14:00–15:00 · still counting · 1,234 sent · 34 direct · 1,200 in rooms/);
+  const svg = page.renderTimelineSvg([{bucketMs: start, msgsSent: 9, directSent: 7, roomSent: 2, msgsDelivered: 15}]);
+  assert.match(svg, /14:00–14:01 · 9 sent · 7 direct · 2 in rooms · 15 delivered/);
+  assert.match(svg, /Deliveries to individual recipients/);
+});
+
+test('day bars and comparison distinguish live totals from completed hours', () => {
+  const chart = page.renderHistory({history: {persistent: true, firstMs: local(3,8), nowMs: local(3,10,12)+60000,
+    hours: [[local(3,8),5,5,0],[local(3,9),10,10,0],[local(3,10),11,0,11],[local(3,10,12),2,1,1]]}});
+  assert.match(chart, /9 Mar 2025 · 10 sent · 10 direct · 0 in rooms/);
+  assert.match(chart, /10 Mar 2025 · still counting · 13 sent · 1 direct · 12 in rooms/);
+  assert.match(chart, /11 vs 10.*yesterday.*12:00.*same local clock point/i);
+  assert.match(chart, /Direct messages sent to one agent/);
+  assert.match(chart, /<g tabindex="0" aria-describedby="stats-tip"/);
+});
+
+test('overlay clears the pointer and clamps to both edges and the top', () => {
+  const place = (x,y) => page.statsTipPosition(x,y,200,60,320,480);
+  assert.equal(place(0,0).left, 8);
+  assert.equal(place(320,0).left, 112);
+  assert.ok(place(160,5).top > 5);
+  assert.ok(place(160,480).top + 60 < 480);
+});
+
+test('focus shows a description, Escape dismisses it and tapping elsewhere closes it', () => {
+  const handlers = {};
+  const tip = {hidden: true, style: {}, offsetWidth: 120, offsetHeight: 50};
+  const mark = {dataset: {statsTip: 'Room messages'}, closest: () => mark,
+    getBoundingClientRect: () => ({left: 20, width: 40, top: 100, bottom: 130})};
+  page.document.getElementById = id => id === 'stats-tip' ? tip : app;
+  Object.assign(page.window, {innerWidth: 320, innerHeight: 480});
+  page.document.documentElement = {clientWidth: 305, clientHeight: 480};
+  page.bindStatsTips({addEventListener: (name, fn) => { handlers[name] = fn; }});
+  handlers.focusin({target: mark});
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, 'Room messages');
+  handlers.keydown({key: 'Escape'});
+  assert.equal(tip.hidden, true);
+  handlers.pointerdown({target: mark, pointerType: 'touch', clientX: 300, clientY: 100});
+  assert.equal(tip.style.left, '177px', 'clear the scrollbar and the gutter');
+  assert.equal(tip.hidden, false);
+  handlers.pointerdown({target: {closest: () => null}});
+  assert.equal(tip.hidden, true);
+});
+
+test('tiles, rankings and gauges describe unrounded values and escape names', () => {
+  const stats = vm.runInContext('state.stats', page);
+  stats.data = {totals: {bytesSent: 4321, latency: {samples: 3, buckets: [2,1]}},
+    topRooms: [{room: 'A&B', msgsSent: 1234, msgsDelivered: 2345, bytesSent: 3456, joins: 5}]};
+  page.renderStats();
+  assert.match(app.innerHTML, /id="stats-tip" role="tooltip" hidden/);
+  assert.match(app.innerHTML, /4,321 bytes sent/);
+  assert.match(app.innerHTML, /Room A&amp;B · 1,234 sent · 2,345 delivered · 3,456 bytes · 5 joins/);
+  assert.match(app.innerHTML, /Delivery time &lt;1ms · 2 of 3 deliveries/);
+});

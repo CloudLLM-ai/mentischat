@@ -495,12 +495,19 @@ impl SignedState {
         self.adopted.contains_key(name)
     }
 
-    /// Whether a daemon-derived seat under `key` fits (see
+    /// Whether a daemon-derived seat for `name` (folded) under `key` fits (see
     /// [`seat_unjournaled`](Self::seat_unjournaled)): the key has a watermark
-    /// already or there is a free one, and the seat count stays in bounds.
-    pub(super) fn can_seat_unjournaled(&self, key: &PublicKey) -> bool {
-        (self.watermarks.contains_key(key) || self.watermarks.len() < MAX_WATERMARKS)
-            && self.pins.len() < MAX_ROOM_MEMBERS + 1
+    /// already or there is a free one, and the seat count stays within
+    /// [`MAX_ROOM_MEMBERS`].
+    pub(super) fn can_seat_unjournaled(&self, name: &str, key: &PublicKey) -> bool {
+        self.has_watermark_space(key)
+            && (self.pins.contains_key(name) || self.pins.len() < MAX_ROOM_MEMBERS)
+    }
+
+    /// Whether `key` already has a watermark or the watermark table still has
+    /// room for another distinct key.
+    pub(super) fn has_watermark_space(&self, key: &PublicKey) -> bool {
+        self.watermarks.contains_key(key) || self.watermarks.len() < MAX_WATERMARKS
     }
 
     /// Pin `key` for `name` (folded) in a system room without a journal
@@ -542,10 +549,15 @@ impl SignedState {
     }
 
     /// Whether the member `name` (folded) is an admin: one made admin, or,
-    /// while no member is, the member seated first.
+    /// while no member is, the member seated first. In a system room only the
+    /// daemon's live operator is admin (no explicit admin grants and no
+    /// succession to a Leader or retired operator).
     pub(super) fn is_admin(&self, name: &str) -> bool {
         if !self.pins.contains_key(name) {
             return false;
+        }
+        if self.system {
+            return self.operator_admin(name);
         }
         if self.operator_admin(name) {
             return true;
@@ -838,6 +850,9 @@ impl RoomState {
                     });
                 }
                 signed.check(room, **key, *counter)?;
+                // System rooms are never end-to-end encrypted: never treat a
+                // message body as an MLS Commit there.
+                let commit_epoch = (!signed.system).then_some(*commit_epoch).flatten();
                 if commit_epoch.is_some() {
                     signed.reserve_slot()?;
                 }
@@ -845,7 +860,7 @@ impl RoomState {
                     signed.limits.check_send(**key, *now_ms)?;
                 }
                 match commit_epoch {
-                    Some(epoch) if *epoch != signed.epoch => Err(MailErr::StaleEpoch {
+                    Some(epoch) if epoch != signed.epoch => Err(MailErr::StaleEpoch {
                         room: room.name.to_string(),
                         epoch: signed.epoch,
                     }),
@@ -873,7 +888,7 @@ impl RoomState {
             if signed.public {
                 signed.limits.note_send(**key, *now_ms);
             }
-            if commit_epoch.is_some() {
+            if !signed.system && commit_epoch.is_some() {
                 signed.epoch += 1;
                 if let Some(entry) = entry {
                     signed.record(entry);
@@ -960,7 +975,9 @@ impl RoomState {
             if signed.invitations.remove(folded).is_some() {
                 signed.welcomes.remove(folded);
                 signed.forget_welcomes(folded);
-                signed.record(&OpRec::dropped(folded));
+                if !signed.system {
+                    signed.record(&OpRec::dropped(folded));
+                }
             }
         }
     }
@@ -1501,10 +1518,13 @@ impl Bus {
         let (room, counter) = (&req.room, req.counter);
         self.guard_system_op(state, &agent, key, (room, &req.op), founding)?;
         // The journal record, built for every operation but a plain message
-        // (only Commits among sends are journaled), so ordinary sends copy nothing.
+        // (only Commits among sends in non-system rooms are journaled), so
+        // ordinary sends copy nothing.
+        let system = super::SystemRoom::of(room).is_some();
         let entry = match &req.op {
-            SignedOp::Send { body } => crate::signed::mls_commit_epoch(body)
+            SignedOp::Send { body } if !system => crate::signed::mls_commit_epoch(body)
                 .map(|_| OpRec::new(req.agent.as_str(), &key, counter, &req.signature, &req.op)),
+            SignedOp::Send { .. } => None,
             op => Some(OpRec::new(
                 req.agent.as_str(),
                 &key,
@@ -1650,7 +1670,9 @@ impl Bus {
                 validate_body(&body)?;
                 let envelope = Envelope::encode(counter, &key, &req.signature, &body);
                 let json_len = super::log::json_len(&envelope);
-                let commit_epoch = crate::signed::mls_commit_epoch(&body);
+                let commit_epoch = (!system)
+                    .then(|| crate::signed::mls_commit_epoch(&body))
+                    .flatten();
                 let (msg, heard) = state.send_room(
                     &agent,
                     room,
@@ -1873,6 +1895,7 @@ impl Bus {
         };
         let now_ms = self.now_ms();
         let room = run[0].room.clone();
+        let system = super::SystemRoom::of(&room).is_some();
         // Verified and encoded with no lock held; a request that fails here
         // keeps its error and is left out of the batch.
         let mut slots: Vec<Option<Result<SignedOutcome, MailErr>>> = Vec::with_capacity(count);
@@ -1889,7 +1912,9 @@ impl Bus {
                 validate_body(body)?;
                 let envelope = Envelope::encode(req.counter, &key, &req.signature, body);
                 let json_len = super::log::json_len(&envelope);
-                let commit_epoch = crate::signed::mls_commit_epoch(body);
+                let commit_epoch = (!system)
+                    .then(|| crate::signed::mls_commit_epoch(body))
+                    .flatten();
                 let entry = commit_epoch.map(|_| {
                     Box::new(OpRec::new(
                         req.agent.as_str(),
@@ -1951,9 +1976,11 @@ impl Bus {
             .collect();
         self.telemetry
             .record_room_sends(&agent.name, room.as_str(), private, count, bytes, now_ms);
-        if run.iter().any(|req| {
-            matches!(&req.op, SignedOp::Send { body } if crate::signed::mls_commit_epoch(body).is_some())
-        }) {
+        if !system
+            && run.iter().any(|req| {
+                matches!(&req.op, SignedOp::Send { body } if crate::signed::mls_commit_epoch(body).is_some())
+            })
+        {
             self.persist_room_by_key(&room.folded());
         }
         if count > 0 {
@@ -2623,6 +2650,9 @@ impl State {
         let mut signed =
             SignedState::founded(founder.as_str(), key, (public, secure), counter, entry);
         signed.system = super::SystemRoom::of(room).is_some();
+        if signed.system {
+            signed.admins.clear();
+        }
         // A room the operator founds is its own: the signed `create` seats it,
         // so it is adopted from the start (a replay reads it the same way).
         if !secure && self.is_operator(agent, key) {

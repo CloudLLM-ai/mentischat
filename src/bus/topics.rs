@@ -177,10 +177,10 @@ impl Bus {
             .map_err(|reason| MailErr::InvalidTopic { reason })?;
         let _gate = self.send_gate.enter();
         let (state, caller) = self.active(agent)?;
-        let found = room_of(state, room)?;
         self.prove(state, agent, &caller, proof, |b, n, c| {
             set_topic_payload_for(b, room.as_str(), n, c, &edit)
         })?;
+        let found = room_of(state, room)?;
         let now = self.now_ms();
         let change = {
             let mut st = found.inner.lock();
@@ -217,10 +217,10 @@ impl Bus {
     ) -> Result<TopicClosed, MailErr> {
         let _gate = self.send_gate.enter();
         let (state, caller) = self.active(agent)?;
-        let found = room_of(state, room)?;
         self.prove(state, agent, &caller, proof, |b, n, c| {
             close_topic_payload_for(b, room.as_str(), n, c, topic_id)
         })?;
+        let found = room_of(state, room)?;
         let now = self.now_ms();
         let closed = {
             let mut st = found.inner.lock();

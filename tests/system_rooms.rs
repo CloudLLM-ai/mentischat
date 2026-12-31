@@ -618,11 +618,15 @@ async fn test_every_description_carries_the_system_field() {
     assert!(den.get("system").is_none());
 }
 
-/// The league does not count against an agent's own limit on rooms.
+/// The league does not count against an agent's own limit on rooms: Ada is
+/// seated in the league, creates `MAX_ROOMS_PER_AGENT` ordinary rooms, and
+/// only the next ordinary room hits `too_many_rooms`.
 #[tokio::test]
 async fn test_the_league_is_not_counted_against_the_room_limit() {
     let (_d, bus, _kd, _op) = bus_with_league().await;
     let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+    assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
+    assert_eq!(members_seen_by(&bus, "Ada").await, Some(2));
     for i in 0..mentischat::bus::MAX_ROOMS_PER_AGENT {
         let create = SignedOp::Create {
             description: String::new(),
@@ -632,6 +636,20 @@ async fn test_the_league_is_not_counted_against_the_room_limit() {
             .await
             .unwrap_or_else(|e| panic!("room {i}: {e}"));
     }
+    let overflow = SignedOp::Create {
+        description: String::new(),
+        public: true,
+    };
+    let err = ada
+        .op(
+            &bus,
+            &format!("room-{}", mentischat::bus::MAX_ROOMS_PER_AGENT),
+            overflow,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), "too_many_rooms");
+    assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
 }
 
 /// `SystemRoom` names, parses and displays as the contract says.

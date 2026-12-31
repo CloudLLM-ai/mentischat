@@ -969,26 +969,56 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     // records; one that does not verify is rejected whole, here, before it
     // claims anything.
     let system = super::SystemRoom::of(&room_name);
-    // A system room's members are not in its journal: the messages it keeps
-    // are the ones the roster and key registry vouch for, and the members are
-    // seated again from the roles on disk.
+    if system.is_some() && rec.signed.is_none() {
+        return set_aside(state, rec, "a system room must be signed");
+    }
+    // A system room's members are not in its journal: compute which retained
+    // messages the roster and key registry vouch for without mutating `rec`
+    // yet, so any room set aside below keeps its original record intact.
     let vouched = match (system, &rec.signed) {
-        (Some(_), Some(_)) => Some(keep_vouched(state, &key, &mut rec)),
+        (Some(_), Some(_)) => Some(vouch_retained(state, &key, &rec)),
         _ => None,
     };
     let replayed = match &rec.signed {
         None => None,
         Some(saved) => {
-            let retained: Vec<(&str, &str)> = rec
-                .messages
-                .iter()
-                .map(|m| (m.from.as_str(), m.body.as_str()))
-                .collect();
+            let retained: Vec<(&str, &str)> = match &vouched {
+                Some((verdicts, _)) => rec
+                    .messages
+                    .iter()
+                    .zip(verdicts.iter())
+                    .filter(|(_, keep)| keep.is_some())
+                    .map(|(m, _)| (m.from.as_str(), m.body.as_str()))
+                    .collect(),
+                None => rec
+                    .messages
+                    .iter()
+                    .map(|m| (m.from.as_str(), m.body.as_str()))
+                    .collect(),
+            };
             let operators = state.operator_keys.read().clone();
-            let extra = vouched.unwrap_or_default();
+            let extra = vouched
+                .as_ref()
+                .map(|(_, keys)| keys.clone())
+                .unwrap_or_default();
             match replay_with(&key, saved, &retained, &operators, &state.homes, &extra) {
                 Ok(mut replayed) => {
                     if let Some(which) = system {
+                        if replayed.state.secure {
+                            return set_aside(
+                                state,
+                                rec,
+                                "a system room cannot be end-to-end encrypted",
+                            );
+                        }
+                        if replayed.public || replayed.state.public {
+                            return set_aside(state, rec, "a system room must be private");
+                        }
+                        if let Some((verdicts, _)) = &vouched {
+                            let mut kept = verdicts.iter();
+                            rec.messages
+                                .retain(|_| kept.next().is_some_and(Option::is_some));
+                        }
                         let saved: Vec<String> =
                             rec.members.iter().map(|m| m.name.clone()).collect();
                         state.reseat_restored_system(&mut replayed.state, which, &saved);
@@ -1132,10 +1162,14 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
     }
 }
 
-/// A system room's retained messages, cut down to those the roster and key
-/// registry vouch for (see [`verified_retained`]); returns the keys they are
-/// signed with, which the replay accepts for them.
-fn keep_vouched(state: &State, key: &str, rec: &mut RoomRec) -> HashSet<PublicKey> {
+/// Determine which retained messages of a system room the roster and key
+/// registry vouch for (see [`verified_retained`]); returns per-message
+/// verdicts and the set of vouched keys without mutating `rec`.
+fn vouch_retained(
+    state: &State,
+    key: &str,
+    rec: &RoomRec,
+) -> (Vec<Option<PublicKey>>, HashSet<PublicKey>) {
     let retained: Vec<(&str, &str)> = rec
         .messages
         .iter()
@@ -1145,10 +1179,7 @@ fn keep_vouched(state: &State, key: &str, rec: &mut RoomRec) -> HashSet<PublicKe
         state.trusts_sender_key(from, k)
     });
     let keys: HashSet<PublicKey> = verdicts.iter().flatten().copied().collect();
-    let mut kept = verdicts.iter();
-    rec.messages
-        .retain(|_| kept.next().is_some_and(Option::is_some));
-    keys
+    (verdicts, keys)
 }
 
 /// Install a replayed signed room's state in `st`, trimmed to what is really
@@ -1177,7 +1208,9 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> (Option
     gone.sort_unstable();
     for name in gone {
         signed.unseat(&name);
-        signed.record(&crate::bus::signed_persist::OpRec::dropped(&name));
+        if !signed.system {
+            signed.record(&crate::bus::signed_persist::OpRec::dropped(&name));
+        }
     }
     let mut stale: Vec<String> = signed
         .invitations
@@ -1189,7 +1222,7 @@ fn seat_signed(state: &State, st: &mut RoomState, replayed: Replayed) -> (Option
     for name in stale {
         signed.invitations.remove(&name);
         signed.welcomes.remove(&name);
-        if state.roster.get(&name).is_none() {
+        if !signed.system && state.roster.get(&name).is_none() {
             signed.record(&crate::bus::signed_persist::OpRec::dropped(&name));
         }
     }

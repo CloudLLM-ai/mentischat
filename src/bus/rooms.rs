@@ -1012,7 +1012,11 @@ impl State {
         let folded = Key::fold(&agent.name);
         let member = || {
             let st = room.inner.lock();
-            !st.retired && st.members.contains_key(folded.as_str())
+            !st.retired
+                && st
+                    .members
+                    .get(folded.as_str())
+                    .is_some_and(|m| Arc::ptr_eq(&m.signal, &agent.signal))
         };
         loop {
             let want = member();

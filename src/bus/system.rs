@@ -32,6 +32,9 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(feature = "test-faults")]
+use parking_lot::Mutex;
+
 use serde::{Serialize, Serializer};
 
 use super::model::AgentRole;
@@ -40,6 +43,31 @@ use super::state::{Agent, Key, State};
 use super::{Bus, MailErr, MAX_ROOM_MEMBERS};
 use crate::names::{AgentName, RoomName};
 use crate::signed::PublicKey;
+
+#[cfg(feature = "test-faults")]
+type SystemHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(feature = "test-faults")]
+static SEAT_PUBLISH_HOOK: Mutex<Option<SystemHook>> = Mutex::new(None);
+
+#[cfg(feature = "test-faults")]
+static ROSTER_SCAN_HOOK: Mutex<Option<SystemHook>> = Mutex::new(None);
+
+#[cfg(feature = "test-faults")]
+fn run_seat_publish_hook() {
+    let hook = SEAT_PUBLISH_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(feature = "test-faults")]
+fn run_roster_scan_hook() {
+    let hook = ROSTER_SCAN_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 /// A room the daemon founds and keeps by itself.
 ///
@@ -209,10 +237,12 @@ impl State {
         current.is_some_and(|held| held == *key || self.key_lineage(held).contains(key))
     }
 
-    /// Restore of a system room: the replayed state keeps only the
-    /// operator's seat, and every saved member the roster still admits is
-    /// seated again under its current key, so cursors and unread counts
-    /// survive a restart. Anyone else is seated by the sync that follows.
+    /// Restore of a system room: normalize away any legacy ordinary-room
+    /// attributes (`public`, `paused`, `invitations`, `welcomes`, `banned`,
+    /// explicit `admins`), keep only the operator's adopted seat, and reseat
+    /// every saved member the roster still admits under its current key so
+    /// cursors and unread counts survive a restart. Anyone else is seated by
+    /// the sync that follows.
     pub(super) fn reseat_restored_system(
         &self,
         signed: &mut super::signed::SignedState,
@@ -220,6 +250,12 @@ impl State {
         saved: &[String],
     ) {
         signed.system = true;
+        signed.public = false;
+        signed.paused = false;
+        signed.invitations.clear();
+        signed.welcomes.clear();
+        signed.banned.clear();
+        signed.admins.clear();
         signed.keep_only_adopted_seats();
         for name in saved {
             let folded = name.to_ascii_lowercase();
@@ -227,108 +263,202 @@ impl State {
                 continue;
             };
             if let Some(key) = self.system_seat_key(&agent, which) {
-                if signed.can_seat_unjournaled(&key) {
+                if signed.can_seat_unjournaled(&folded, &key) {
                     signed.seat_unjournaled(&folded, key);
                 }
             }
         }
     }
 
-    /// Seat `agent` in the system room `room` under `key`, with no journal
-    /// record (see the module notes). False when nothing changed.
-    fn seat_system(&self, room: &Arc<Room>, agent: &Arc<Agent>, key: PublicKey) -> bool {
-        let folded = Key::fold(&agent.name);
-        let seated = {
-            let mut st = room.inner.lock();
-            if st.retired {
-                return false;
-            }
-            let held = st.members.len();
-            let Some(signed) = st.signed.as_ref() else {
-                return false;
-            };
-            if st.members.contains_key(folded.as_str())
-                && signed.pins.get(folded.as_str()) == Some(&key)
-            {
-                return false;
-            }
-            let fresh = !st.members.contains_key(folded.as_str());
-            if (fresh && held >= MAX_ROOM_MEMBERS) || !signed.can_seat_unjournaled(&key) {
-                tracing::warn!(room = %room.name, agent = %agent.name, "a system room has no space for this member");
-                return false;
-            }
-            let member = st.member_for(agent);
-            if let Some(signed) = st.signed.as_mut() {
-                signed.seat_unjournaled(folded.as_str(), key);
-            }
-            if fresh {
-                st.members.insert(folded.as_str().to_string(), member);
-            }
-            true
-        };
-        if seated {
-            self.remember_room(agent, room);
+    /// Reconcile `folded`'s seat in the system room `room` against the current
+    /// roster registration, role, and bound key under the documented lock
+    /// order (`holds` -> roster shard -> agent -> room), keeping link
+    /// reconciliation outside those locks.
+    ///
+    /// Re-checking under the locks prevents an older reconciliation pass from
+    /// undoing a completed promotion or acting on a replaced registration, and
+    /// checks signal identity before reusing an existing seat.
+    fn reconcile_system_member(
+        &self,
+        room: &Arc<Room>,
+        which: SystemRoom,
+        folded: &str,
+    ) -> MemberSync {
+        enum LinkAction {
+            None,
+            Remember(Arc<Agent>),
+            Reconcile(Arc<Agent>),
         }
-        seated
-    }
 
-    /// Take the member `name` (folded) out of the system room `room`, with no
-    /// journal record, and keep the room even if it is left empty (the daemon
-    /// founds it again only if it is gone).
-    fn unseat_system(&self, room: &Arc<Room>, name: &str) -> bool {
-        let removed = {
-            let mut st = room.inner.lock();
-            if st.retired || !st.members.contains_key(name) {
-                return false;
+        let (sync, link) = {
+            let _holds = self.holds.lock();
+            let current = self.roster.get(folded);
+            match current {
+                Some(agent) => {
+                    let agent_st = agent.inner.lock();
+                    let is_operator = self.operator.get().is_some_and(|op| op.name == folded);
+                    let want_key =
+                        (!agent_st.removed && !is_operator && which.admits(agent_st.role))
+                            .then_some(agent_st.key)
+                            .flatten();
+                    let mut st = room.inner.lock();
+                    if st.retired {
+                        (MemberSync::unchanged(), LinkAction::None)
+                    } else {
+                        if let Some(op) = self.operator.get() {
+                            if let Some(signed) = st.signed.as_mut() {
+                                if signed.operator.as_ref() != Some(op) {
+                                    signed.operator = Some(op.clone());
+                                }
+                            }
+                        }
+                        match want_key {
+                            Some(key) => {
+                                let held = st.members.len();
+                                let Some(signed) = st.signed.as_ref() else {
+                                    return MemberSync::unchanged();
+                                };
+                                let same_member = st
+                                    .members
+                                    .get(folded)
+                                    .is_some_and(|m| Arc::ptr_eq(&m.signal, &agent.signal));
+                                if same_member && signed.pins.get(folded) == Some(&key) {
+                                    (MemberSync::admitted_unchanged(), LinkAction::None)
+                                } else {
+                                    let fresh = !st.members.contains_key(folded);
+                                    if fresh && held >= MAX_ROOM_MEMBERS {
+                                        tracing::warn!(
+                                            room = %room.name,
+                                            agent = %agent.name,
+                                            reason = "member_cap",
+                                            members = held,
+                                            limit = MAX_ROOM_MEMBERS,
+                                            "a system room is at its live member cap; admitted agent left unseated"
+                                        );
+                                        (
+                                            MemberSync::unseated(
+                                                agent.name.to_string(),
+                                                SystemSeatCap::Members,
+                                            ),
+                                            LinkAction::None,
+                                        )
+                                    } else if !signed.has_watermark_space(&key) {
+                                        tracing::warn!(
+                                            room = %room.name,
+                                            agent = %agent.name,
+                                            reason = "watermark_cap",
+                                            keys = signed.watermarks.len(),
+                                            limit = super::signed::MAX_WATERMARKS,
+                                            "a system room is at its lifetime key watermark cap; admitted agent left unseated"
+                                        );
+                                        (
+                                            MemberSync::unseated(
+                                                agent.name.to_string(),
+                                                SystemSeatCap::Watermarks,
+                                            ),
+                                            LinkAction::None,
+                                        )
+                                    } else {
+                                        if let Some(signed) = st.signed.as_mut() {
+                                            signed.seat_unjournaled(folded, key);
+                                        }
+                                        // Replace a missing seat or one belonging to an earlier
+                                        // registration (different signal identity).
+                                        if !same_member {
+                                            let member = st.member_for(&agent);
+                                            st.members.insert(folded.to_string(), member);
+                                        }
+                                        (
+                                            MemberSync::admitted_changed(),
+                                            LinkAction::Remember(agent.clone()),
+                                        )
+                                    }
+                                }
+                            }
+                            None => {
+                                // Only protect the live operator (or an adopted seat during
+                                // startup before `set_operator` has run); retired operators
+                                // are unseated once a new operator is live.
+                                let keep_operator = st.signed.as_ref().is_some_and(|s| match self
+                                    .operator
+                                    .get()
+                                {
+                                    Some(_) => s.is_live_operator(folded),
+                                    None => s.holds_adopted_seat(folded),
+                                });
+                                if keep_operator || !st.members.contains_key(folded) {
+                                    (MemberSync::unchanged(), LinkAction::None)
+                                } else {
+                                    if let Some(signed) = st.signed.as_mut() {
+                                        signed.unseat(folded);
+                                    }
+                                    st.members.remove(folded);
+                                    (MemberSync::changed(), LinkAction::Reconcile(agent.clone()))
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let mut st = room.inner.lock();
+                    if st.retired || !st.members.contains_key(folded) {
+                        (MemberSync::unchanged(), LinkAction::None)
+                    } else {
+                        let keep_operator =
+                            st.signed
+                                .as_ref()
+                                .is_some_and(|s| match self.operator.get() {
+                                    Some(_) => s.is_live_operator(folded),
+                                    None => s.holds_adopted_seat(folded),
+                                });
+                        if keep_operator {
+                            (MemberSync::unchanged(), LinkAction::None)
+                        } else {
+                            if let Some(signed) = st.signed.as_mut() {
+                                signed.unseat(folded);
+                            }
+                            st.members.remove(folded);
+                            (MemberSync::changed(), LinkAction::None)
+                        }
+                    }
+                }
             }
-            // The operator's seat is its own signed `adopt`, not the
-            // roster's to move.
-            if st
-                .signed
-                .as_ref()
-                .is_some_and(|s| s.holds_adopted_seat(name))
-            {
-                return false;
-            }
-            if let Some(signed) = st.signed.as_mut() {
-                signed.unseat(name);
-            }
-            st.members.remove(name);
-            true
         };
-        if removed {
-            if let Ok(agent) = self.agent(name, name) {
+        match link {
+            LinkAction::Remember(agent) => {
+                #[cfg(feature = "test-faults")]
+                run_seat_publish_hook();
+                self.remember_room(&agent, room);
+            }
+            LinkAction::Reconcile(agent) => {
                 self.reconcile_link(&agent, room);
             }
+            LinkAction::None => {}
         }
-        removed
+        sync
     }
 
     /// Make `agent`'s seat in every system room follow its role: seated when
     /// its role is admitted and it has a key, out otherwise. Returns the
-    /// folded names of the rooms that changed, for the caller to save.
-    pub(super) fn sync_system_agent(&self, agent: &Arc<Agent>) -> Vec<String> {
+    /// folded names of the rooms that changed (for the caller to save) and
+    /// any warnings for system rooms at capacity.
+    pub(super) fn sync_system_agent(&self, agent: &Arc<Agent>) -> (Vec<String>, Vec<String>) {
         let folded = Key::fold(&agent.name);
         let mut changed = Vec::new();
+        let mut warnings = Vec::new();
         for which in SystemRoom::ALL {
             let Some(room) = self.system_room(which) else {
                 continue;
             };
-            let moved = match self.system_seat_key(agent, which) {
-                Some(key) => self.seat_system(&room, agent, key),
-                None => {
-                    let is_operator = self
-                        .operator
-                        .get()
-                        .is_some_and(|op| op.name == folded.as_str());
-                    !is_operator && self.unseat_system(&room, folded.as_str())
-                }
-            };
-            if moved {
+            let res = self.reconcile_system_member(&room, which, folded.as_str());
+            if res.changed {
                 changed.push(which.as_str().to_string());
             }
+            if let Some((who, cap)) = res.unseated {
+                warnings.push(cap.warning(room.name.as_ref(), &who));
+            }
         }
-        changed
+        (changed, warnings)
     }
 
     /// Make every system room's members exactly the agents whose role it
@@ -345,12 +475,21 @@ impl State {
             };
             let mut keep: HashSet<String> = operator.iter().cloned().collect();
             let mut moved = false;
-            for (folded, agent) in self.roster.entries() {
-                if let Some(key) = self.system_seat_key(&agent, which) {
+            let mut unseated: Vec<(String, SystemSeatCap)> = Vec::new();
+            for (folded, _) in self.roster.entries() {
+                let res = self.reconcile_system_member(&room, which, &folded);
+                if res.admitted {
                     keep.insert(folded);
-                    moved |= self.seat_system(&room, &agent, key);
+                }
+                moved |= res.changed;
+                if let Some(miss) = res.unseated {
+                    unseated.push(miss);
                 }
             }
+            #[cfg(feature = "test-faults")]
+            run_roster_scan_hook();
+            // Revalidate every stale candidate individually under the locks so
+            // an older roster scan can never undo a newer promotion.
             let stale: Vec<String> = room
                 .inner
                 .lock()
@@ -360,13 +499,110 @@ impl State {
                 .cloned()
                 .collect();
             for name in stale {
-                moved |= self.unseat_system(&room, &name);
+                let res = self.reconcile_system_member(&room, which, &name);
+                moved |= res.changed;
+                if let Some(miss) = res.unseated {
+                    unseated.push(miss);
+                }
+            }
+            if !unseated.is_empty() {
+                unseated.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                unseated.dedup_by(|a, b| a.0 == b.0);
+                let sample: Vec<&str> = unseated.iter().take(16).map(|(n, _)| n.as_str()).collect();
+                let member_caps = unseated
+                    .iter()
+                    .filter(|(_, c)| *c == SystemSeatCap::Members)
+                    .count();
+                let watermark_caps = unseated
+                    .iter()
+                    .filter(|(_, c)| *c == SystemSeatCap::Watermarks)
+                    .count();
+                tracing::warn!(
+                    room = %room.name,
+                    unseated_count = unseated.len(),
+                    member_cap_count = member_caps,
+                    watermark_cap_count = watermark_caps,
+                    agents = ?sample,
+                    "admitted agents could not be seated in system room"
+                );
             }
             if moved {
                 changed.push(which.as_str().to_string());
             }
         }
         changed
+    }
+}
+
+/// Why an admitted agent could not be seated in a system room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemSeatCap {
+    /// Live member limit ([`MAX_ROOM_MEMBERS`]) reached.
+    Members,
+    /// Distinct lifetime key watermark limit ([`super::signed::MAX_WATERMARKS`]) reached.
+    Watermarks,
+}
+
+impl SystemSeatCap {
+    fn warning(self, room: &str, agent: &str) -> String {
+        match self {
+            Self::Members => format!(
+                "system_room_full: {agent} holds its role, but could not be seated in {room} (live member cap {MAX_ROOM_MEMBERS} reached)"
+            ),
+            Self::Watermarks => format!(
+                "system_room_full: {agent} holds its role, but could not be seated in {room} (lifetime key watermark cap {} reached)",
+                super::signed::MAX_WATERMARKS
+            ),
+        }
+    }
+}
+
+/// Result of reconciling one agent's seat in a system room.
+struct MemberSync {
+    changed: bool,
+    admitted: bool,
+    unseated: Option<(String, SystemSeatCap)>,
+}
+
+impl MemberSync {
+    fn unchanged() -> Self {
+        Self {
+            changed: false,
+            admitted: false,
+            unseated: None,
+        }
+    }
+
+    fn changed() -> Self {
+        Self {
+            changed: true,
+            admitted: false,
+            unseated: None,
+        }
+    }
+
+    fn admitted_unchanged() -> Self {
+        Self {
+            changed: false,
+            admitted: true,
+            unseated: None,
+        }
+    }
+
+    fn admitted_changed() -> Self {
+        Self {
+            changed: true,
+            admitted: true,
+            unseated: None,
+        }
+    }
+
+    fn unseated(agent: String, cap: SystemSeatCap) -> Self {
+        Self {
+            changed: false,
+            admitted: true,
+            unseated: Some((agent, cap)),
+        }
     }
 }
 
@@ -396,14 +632,35 @@ impl Bus {
     }
 
     /// [`sync_system_rooms`](Self::sync_system_rooms) for one agent, called
-    /// after anything that changes its role or key.
-    pub(super) fn sync_system_agent(&self, name: &AgentName) {
-        let Ok(state) = self.open() else { return };
-        let Ok(agent) = state.agent(name.as_str(), &name.folded()) else {
-            return;
+    /// after anything that changes its role or key. Returns warnings for any
+    /// system room that could not seat the agent due to capacity limits.
+    pub(super) fn sync_system_agent(&self, name: &AgentName) -> Vec<String> {
+        let Ok(state) = self.open() else {
+            return Vec::new();
         };
-        for room in state.sync_system_agent(&agent) {
+        let Ok(agent) = state.agent(name.as_str(), &name.folded()) else {
+            return Vec::new();
+        };
+        let (changed, warnings) = state.sync_system_agent(&agent);
+        for room in changed {
             self.persist_room_by_key(&room);
         }
+        warnings
+    }
+
+    /// Install a one-shot hook run after seating a member in a system room
+    /// and before publishing the agent's reverse link. Test-only.
+    #[cfg(feature = "test-faults")]
+    #[doc(hidden)]
+    pub fn set_system_seat_publish_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+        *SEAT_PUBLISH_HOOK.lock() = hook;
+    }
+
+    /// Install a one-shot hook run in [`sync_system_rooms`](Self::sync_system_rooms)
+    /// after scanning the roster and before pruning stale seats. Test-only.
+    #[cfg(feature = "test-faults")]
+    #[doc(hidden)]
+    pub fn set_system_roster_scan_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+        *ROSTER_SCAN_HOOK.lock() = hook;
     }
 }

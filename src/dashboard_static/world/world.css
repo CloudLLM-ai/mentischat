@@ -443,3 +443,35 @@ html[data-motion="off"] .w3d-board-fill { transition: none; }
   .w3d-card-section-title, .w3d-card-item { font-size: 11px; }
   .w3d-card-facts dt { letter-spacing: 0; }
 }
+
+/* Keep the camera below Replies, inside the portion of the stage left by chat. */
+.w3d-pad {
+  position: absolute; z-index: 4; top: 64px; left: 10px;
+  width: min(318px, calc(100% - var(--w3d-panel, 0px) - 28px));
+  max-height: calc(100% - 76px); overflow: auto; pointer-events: none;
+  font: 12px var(--w-px-sm); color: var(--w-gold);
+}
+.w3d-pad > * { pointer-events: auto; }
+.w3d-pad > button { margin: 5px; }
+.w3d-pad-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) 54px minmax(0, 1fr);
+  gap: 6px; align-items: center; text-align: center;
+  margin: 2px; padding: 8px; background: var(--w-window); box-shadow: var(--w-rim); border-radius: 4px;
+}
+.w3d-pad-grid[hidden] { display: none; }
+.w3d-pad-grid button {
+  min-width: 0; min-height: 38px; padding: 0; font: bold 20px system-ui, sans-serif;
+  touch-action: none; user-select: none; -webkit-touch-callout: none;
+}
+.w3d-pad-grid .w3d-pad-word { font: 11px var(--w-px-sm); }
+.w3d-pad .w3d-drag { cursor: grab; color: var(--w-brand); }
+.w3d-pad button:active { background: var(--w-brand); color: var(--w-ink); cursor: grabbing; }
+.w3d-pad button:focus-visible { outline: 2px solid var(--w-gold); outline-offset: 1px; }
+@media (pointer: coarse) {
+  .w3d-pad-grid button { min-height: 44px; }
+}
+@media (width <= 640px) {
+  .w3d-map:not([hidden]) ~ .w3d-pad:has(.w3d-pad-grid:not([hidden])) { top: 116px; max-height: calc(100% - 128px); }
+  .w3d-stage:has(> .w3d-dialog:not([hidden])) .w3d-pad { max-height: calc(40% - 78px); }
+  .w3d-stage:has(> .w3d-dialog:not([hidden])):has(.w3d-pad-grid:not([hidden])) .w3d-rotip { visibility: hidden; }
+}

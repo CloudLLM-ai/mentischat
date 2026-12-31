@@ -126,7 +126,7 @@ export function buildHud(root, handlers) {
     el('h2', { text: 'World controls' }),
     el('dl', { class: 'w3d-help-keys' },
       ...[
-        ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'],
+        ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'], ['C', 'focus camera controls; Tab between buttons, Escape to return'],
         ['Arrows, WASD', 'walk the Conductor (the person in white tie and tails: you); walk into a door to enter'],
         ['Q, E', 'turn'], ['[ ]', 'choose a building'], ['Space, F', 'enter the chosen building'],
         ['Click', 'a building: enter it; an agent: its card (whisper, kick, ban, follow, deregister…); a bubble: open the conversation'],
@@ -141,7 +141,7 @@ export function buildHud(root, handlers) {
       ].flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })])),
     el('dl', { class: 'w3d-help-touch' },
       ...[
-        ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, drag to move'],
+        ['One finger', 'drag to turn the view'], ['Two fingers', 'pinch to zoom, twist to roll, drag to move'],
         ['Tap a building', 'enter the room'], ['Tap an agent', 'its card (whisper, kick, ban, follow, deregister…)'], ['Tap the big screen', 'the list of active topics; Topics in the top bar, or under ☰, opens it too'],
         ['Open chat', 'the conversation; type and press Send'], ['◀ Island', 'leave the room'],
         ['☰', 'go to a room, follow an agent, the topics, the look, Day & Night, sound and this card'],

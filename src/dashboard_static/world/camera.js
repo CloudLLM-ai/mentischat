@@ -5,14 +5,14 @@
 export const FOV = 36;
 const MIN_PITCH = 0.18, MAX_PITCH = 1.45;
 const HALF_TAN = Math.tan((FOV * Math.PI) / 360);
-const KEYS = ['x', 'z', 'zoom', 'yaw', 'pitch'];
+const KEYS = ['x', 'z', 'zoom', 'yaw', 'pitch', 'roll'];
 
 const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
 const ease = t => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 
 export class OrbitCamera {
   constructor() {
-    this.goal = { x: 0, z: 0, zoom: 60, yaw: 0.6, pitch: 0.85 };
+    this.goal = { x: 0, z: 0, zoom: 60, yaw: 0.6, pitch: 0.85, roll: 0 };
     this.now = { ...this.goal };
     /** The target stays within `radius` of the centre; zoom within [minZoom, maxZoom]. */
     this.bounds = { radius: 40, minZoom: 6, maxZoom: 260 };
@@ -29,6 +29,7 @@ export class OrbitCamera {
     const b = this.bounds;
     s.zoom = clamp(s.zoom, b.minZoom, b.maxZoom);
     s.pitch = clamp(s.pitch, MIN_PITCH, MAX_PITCH);
+    s.roll = clamp(s.roll, -Math.PI / 2, Math.PI / 2);
     const r = Math.hypot(s.x, s.z);
     if (r > b.radius) { s.x *= b.radius / r; s.z *= b.radius / r; }
     return s;
@@ -42,7 +43,7 @@ export class OrbitCamera {
 
   /** Glide to a view; long trips rise on the way. */
   flyTo(view, seconds = 0) {
-    const to = this.constrain({ ...this.now, ...view });
+    const to = this.constrain({ ...this.now, roll: this.goal.roll, ...view });
     to.yaw = this.now.yaw + Math.atan2(Math.sin(to.yaw - this.now.yaw), Math.cos(to.yaw - this.now.yaw));
     if (this.instant) { this.jump(to); return; }
     const from = { ...this.now };
@@ -68,13 +69,37 @@ export class OrbitCamera {
     this.constrain(this.goal);
   }
 
+  /** Positive angles turn the map clockwise on the screen. */
+  rollBy(radians) {
+    this.grab();
+    this.goal.roll += radians;
+    this.constrain(this.goal);
+  }
+
+  level() {
+    this.jump({ roll: 0 });
+  }
+
+  /** The lookAt up vector: rotate the level screen's up toward its left. */
+  up() {
+    const { yaw, pitch, roll } = this.now;
+    const tilt = Math.sin(pitch) * Math.cos(roll), left = Math.sin(roll);
+    return [
+      -Math.sin(yaw) * tilt - Math.cos(yaw) * left,
+      Math.cos(pitch) * Math.cos(roll),
+      -Math.cos(yaw) * tilt + Math.sin(yaw) * left,
+    ];
+  }
+
   /** Move the target with the pointer: `dx`, `dy` in pixels of a view `height` high. */
   pan(dx, dy, height) {
     this.grab();
     const { goal, now } = this;
     const unit = (2 * HALF_TAN * now.zoom) / height;
     const cos = Math.cos(now.yaw), sin = Math.sin(now.yaw);
-    const right = -dx * unit, ahead = (dy * unit) / Math.max(0.35, Math.sin(now.pitch));
+    const c = Math.cos(now.roll), s = Math.sin(now.roll);
+    const right = -(dx * c + dy * s) * unit;
+    const ahead = (dy * c - dx * s) * unit / Math.max(0.35, Math.sin(now.pitch));
     goal.x += right * cos - ahead * sin;
     goal.z += -right * sin - ahead * cos;
     this.constrain(goal);

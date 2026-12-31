@@ -7,6 +7,7 @@
 // Data comes from feed.js (live stream, or the polled APIs), goes through state.js, and is
 // drawn by scene.js. Everything that comes from the chat (names, texts) reaches the page
 // through textContent only.
+import { cameraPad } from './controls.js';
 import { OrbitCamera, FOV } from './camera.js';
 import { TILE } from './geo.js';
 import { WorldScene, rgb } from './scene.js';
@@ -1014,6 +1015,7 @@ class WorldView {
     const across = tall && !few ? 0.6 : 1;
     for (let pass = 0; pass < 6; pass++) {
       this.orbit.jump(view);
+      s.camera.up.set(...this.orbit.up());
       s.aim(this.orbit, this.radius);
       const seen = wanted.map(([x, y, z]) => s.project(x, y, z));
       if (seen.some(p => !p)) { view.zoom *= 1.3; continue; }
@@ -1207,7 +1209,9 @@ class WorldView {
       if (p) { this.orbit.goal.x = p[0]; this.orbit.goal.z = p[2]; this.orbit.constrain(this.orbit.goal); }
     }
     this.playEffects();
+    this.pad.update(dt);
     this.orbit.update(dt);
+    s.camera.up.set(...this.orbit.up());
     u.uTime.value = this.time;
     u.uReduced.value = this.reduced ? 1 : 0;
     u.uFocus.value = this.mode === 'island' ? this.focus : -1;
@@ -1525,12 +1529,21 @@ class WorldView {
   bindInput() {
     const { canvas, root, map } = this.dom, { signal } = this.stop;
     const on = (target, type, fn, opts = {}) => target.addEventListener(type, fn, { signal, ...opts });
-    // The pointers that are down: one turns the view, two zoom and move it.
+    this.pad = cameraPad(this.dom.stage, this.orbit, {
+      stopFollowing: () => this.setFollow(null),
+      reset: () => {
+        this.orbit.level();
+        if (this.mode === 'hall') this.frameHall();
+        else if (this.radius) this.fitIsland();
+      },
+      signal,
+    });
+    // One pointer turns the view, two zoom, twist and move it.
     const pointers = new Map();
     let drag = null;
     const span = () => {
       const [p, q] = [...pointers.values()];
-      return { length: Math.hypot(p.x - q.x, p.y - q.y), x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+      return { angle: Math.atan2(p.y - q.y, p.x - q.x), length: Math.hypot(p.x - q.x, p.y - q.y), x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
     };
     const lift = e => {
       if (!pointers.delete(e.pointerId)) return null;
@@ -1559,7 +1572,11 @@ class WorldView {
       if (before) {
         const after = span();
         this.followed = null;
-        if (after.length > 0) this.orbit.zoomBy(before.length / after.length);
+        if (before.length && after.length) this.orbit.zoomBy(before.length / after.length);
+        if (Math.min(before.length, after.length) > 12) {
+          const turn = after.angle - before.angle;
+          this.orbit.rollBy(Math.atan2(Math.sin(turn), Math.cos(turn)));
+        }
         this.orbit.pan(after.x - before.x, after.y - before.y, r.height);
         return;
       }
@@ -1714,6 +1731,10 @@ class WorldView {
         return;
       case 'Tab':
         if (this.mode === 'hall') { e.preventDefault(); this.toggleDialog(); }
+        return;
+      case 'c':
+        e.preventDefault();
+        this.pad.focus();
         return;
       case '?':
         e.preventDefault();

@@ -14,24 +14,24 @@ import { ROLE_ACTIONS, ROOM_ROLE_LABELS, roleRequest } from './roleaction.js';
  * and the slash-command palette (`palette.js`) so they cannot drift.
  *
  * `scope` is `'any'` (works in a room or on the island) or `'room'` (inside a room only).
- * `dashboard` is true when the Rooms page's `#chat-form` (`POST /rooms/{room}/send`) handles it.
+ * `sealed` marks a room command that also works in an end-to-end encrypted room.
  * `suggest` names which agent list to offer after `/verb `, or null when none applies.
  * `aliases` lists accepted synonym verbs for the same command (e.g. `/unlead` for `/member`).
  */
 export const COMMANDS = Object.freeze([
-  { name: 'broadcast', arg: 'TEXT',  desc: 'Post to every non-encrypted room',     scope: 'any',  dashboard: true,  suggest: null },
-  { name: 'invite',    arg: 'NAME',  desc: 'Invite a registered agent to this room', scope: 'room', dashboard: false, suggest: 'invitees' },
-  { name: 'kick',      arg: 'NAME',  desc: 'Remove a member from this room',        scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'ban',       arg: 'NAME',  desc: 'Remove and block an agent in this room', scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'unban',     arg: 'NAME',  desc: 'Lift a ban in this room',               scope: 'room', dashboard: false, suggest: 'banned' },
-  { name: 'promote',   arg: 'NAME',  desc: ROOM_ROLE_LABELS.promote,                scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'demote',    arg: 'NAME',  desc: ROOM_ROLE_LABELS.demote,                 scope: 'room', dashboard: false, suggest: 'members' },
-  { name: 'chief',     arg: 'NAME',  desc: ROLE_ACTIONS.chief.label,                scope: 'any',  dashboard: false, suggest: 'chief' },
-  { name: 'lead',      arg: 'NAME',  desc: ROLE_ACTIONS.lead.label,                 scope: 'any',  dashboard: false, suggest: 'lead' },
-  { name: 'member',    arg: 'NAME',  desc: ROLE_ACTIONS.member.label,               scope: 'any',  dashboard: false, suggest: 'member', aliases: Object.freeze(['unlead']) },
-  { name: 'pause',     arg: '[WHY]', desc: 'Pause the room (only admins can post)', scope: 'room', dashboard: false, suggest: null },
-  { name: 'resume',    arg: '',      desc: 'Resume a paused room',                  scope: 'room', dashboard: false, suggest: null },
-  { name: 'help',      arg: '',      desc: 'List the available slash commands',     scope: 'any',  dashboard: false, suggest: null },
+  { name: 'broadcast', arg: 'TEXT',  desc: 'Post to every non-encrypted room',     scope: 'any',   suggest: null },
+  { name: 'invite',    arg: 'NAME',  desc: 'Invite a registered agent to this room', scope: 'room', suggest: 'invitees' },
+  { name: 'kick',      arg: 'NAME',  desc: 'Remove a member from this room',        scope: 'room', suggest: 'members' },
+  { name: 'ban',       arg: 'NAME',  desc: 'Remove and block an agent in this room', scope: 'room', suggest: 'members' },
+  { name: 'unban',     arg: 'NAME',  desc: 'Lift a ban in this room',               scope: 'room', suggest: 'banned' },
+  { name: 'promote',   arg: 'NAME',  desc: ROOM_ROLE_LABELS.promote,                scope: 'room', suggest: 'members', sealed: true },
+  { name: 'demote',    arg: 'NAME',  desc: ROOM_ROLE_LABELS.demote,                 scope: 'room', suggest: 'members', sealed: true },
+  { name: 'chief',     arg: 'NAME',  desc: ROLE_ACTIONS.chief.label,                scope: 'any',  suggest: 'chief' },
+  { name: 'lead',      arg: 'NAME',  desc: ROLE_ACTIONS.lead.label,                 scope: 'any',  suggest: 'lead' },
+  { name: 'member',    arg: 'NAME',  desc: ROLE_ACTIONS.member.label,               scope: 'any',  suggest: 'member', aliases: Object.freeze(['unlead']) },
+  { name: 'pause',     arg: '[WHY]', desc: 'Pause the room (only admins can post)', scope: 'room', suggest: null, sealed: true },
+  { name: 'resume',    arg: '',      desc: 'Resume a paused room',                  scope: 'room', suggest: null, sealed: true },
+  { name: 'help',      arg: '',      desc: 'List the available slash commands',     scope: 'any',  suggest: null },
 ].map(Object.freeze));
 
 /** Commands that name one agent, and the room action they call. */
@@ -44,6 +44,16 @@ const ROLE_VERBS = Object.fromEntries(
     .flatMap(c => [[c.name, c.name], ...(c.aliases || []).map(alias => [alias, c.name])]),
 );
 
+/**
+ * Whether `command` can do anything in the room a box is in: `room` is `{ admin, secure }`. A room
+ * command needs the operator's admin seat, and in an end-to-end encrypted room the members'
+ * clients run the group.
+ */
+export function commandWorks(command, room) {
+  if (command.scope === 'any') return true;
+  return room.admin !== false && (!room.secure || !!command.sealed);
+}
+
 const formatCommand = c => `/${c.name}${c.arg ? ' ' + c.arg : ''}`;
 
 /** One-line summary of the World's slash commands, derived from `COMMANDS`. */
@@ -52,22 +62,25 @@ export const HELP = `Commands: ${COMMANDS.map(formatCommand).join(', ')}. Start 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /**
- * Parse `input` typed in `room` (null in the overworld). Returns one of
- * `{ kind: 'send', text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`,
+ * Parse `input` typed in `room` (null in the overworld). `to` is the agent a direct message box
+ * writes to: its plain text goes to that agent, whatever the room. Returns one of
+ * `{ kind: 'send', text }`, `{ kind: 'direct', to, text }`, `{ kind: 'broadcast', text }`, `{ kind: 'op', op, agent? }`,
  * `{ kind: 'role', id: 'chief' | 'lead' | 'member', agent }`,
  * `{ kind: 'help' }`, `{ kind: 'none' }` (nothing to do) or `{ kind: 'error', message }`.
  */
-export function parseInput(input, room) {
+export function parseInput(input, room, to = null) {
   const raw = String(input ?? '');
   if (!raw.trim()) return { kind: 'none' };
   const trimmed = raw.trimStart();
   if (trimmed.startsWith('//')) {
     const text = trimmed.slice(1);
+    if (to) return { kind: 'direct', to, text };
     // The daemon reads any send that starts with /broadcast as a broadcast.
     if (/^\/broadcast(\s|$)/i.test(text)) return { kind: 'error', message: 'A message cannot start with /broadcast; reword it.' };
     return room ? { kind: 'send', text } : { kind: 'error', message: 'Walk into a room to talk, or use /broadcast TEXT.' };
   }
   if (!trimmed.startsWith('/')) {
+    if (to) return { kind: 'direct', to, text: raw };
     return room ? { kind: 'send', text: raw } : { kind: 'error', message: 'Walk into a room to talk, or use /broadcast TEXT.' };
   }
   const [verbRaw, ...rest] = trimmed.slice(1).split(/\s+/);

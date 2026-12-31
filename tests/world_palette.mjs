@@ -17,7 +17,6 @@ import {
 } from '../src/dashboard_static/world/palette.js';
 
 const WORLD_HALL = {
-  surface: 'world',
   inRoom: true,
   operator: 'Operator',
   members: ['Operator', 'Vega', 'Heron', 'Alpha'],
@@ -28,7 +27,6 @@ const WORLD_HALL = {
 };
 
 const WORLD_ISLAND = {
-  surface: 'world',
   inRoom: false,
   operator: 'Operator',
   members: [],
@@ -37,13 +35,6 @@ const WORLD_ISLAND = {
   leads: ['Heron'],
 };
 
-const DASHBOARD_ROOM = {
-  surface: 'dashboard',
-  inRoom: true,
-  operator: 'Operator',
-  members: ['Operator', 'Vega'],
-  agents: ['Operator', 'Vega', 'Rigel'],
-};
 
 test('COMMANDS is the single source for HELP and every entry has name, desc and valid parse', () => {
   const names = COMMANDS.map(c => c.name);
@@ -63,10 +54,21 @@ test('COMMANDS is the single source for HELP and every entry has name, desc and 
   }
 });
 
-test('each surface exposes only the commands that box actually supports', () => {
-  assert.deepEqual(commandsFor(WORLD_HALL).map(c => c.name), COMMANDS.map(c => c.name));
-  assert.deepEqual(commandsFor(WORLD_ISLAND).map(c => c.name), ['broadcast', 'chief', 'lead', 'member', 'help']);
-  assert.deepEqual(commandsFor(DASHBOARD_ROOM).map(c => c.name), ['broadcast']);
+test('a box offers the commands that can work where it is', () => {
+  const names = ctx => commandsFor(ctx).map(c => c.name);
+  const all = COMMANDS.map(c => c.name), noRoom = ['broadcast', 'chief', 'lead', 'member', 'help'];
+  assert.deepEqual(names(WORLD_HALL), all);
+  assert.deepEqual(names(WORLD_ISLAND), noRoom);
+  // Encrypted: its members' clients run the group, so only what changes no group.
+  assert.deepEqual(names({ ...WORLD_HALL, secure: true }), ['broadcast', 'promote', 'demote', 'chief', 'lead', 'member', 'pause', 'resume', 'help']);
+  // Unsigned, or otherwise no admin seat: nothing that moderates the room.
+  assert.deepEqual(names({ ...WORLD_HALL, admin: false }), noRoom);
+});
+
+test('a box that writes to one agent suggests that agent first where a name is wanted', () => {
+  const items = ctx => matchPalette('/kick ', ctx).items.map(i => i.name);
+  assert.deepEqual(items(WORLD_HALL), ['Alpha', 'Heron', 'Vega']);
+  assert.deepEqual(items({ ...WORLD_HALL, first: 'vega' }), ['Vega', 'Alpha', 'Heron']);
 });
 
 test('typing / at the start opens commands and filters as you type; // or plain text never opens', () => {
@@ -93,11 +95,6 @@ test('typing / at the start opens commands and filters as you type; // or plain 
   assert.deepEqual(m.items.map(i => [i.label, i.desc]), [['/member', 'Demote to Member']]);
 
   assert.equal(matchPalette('/zzz', WORLD_HALL), null);
-
-  // Dashboard Rooms page only offers /broadcast.
-  const dash = matchPalette('/', DASHBOARD_ROOM);
-  assert.deepEqual(dash.items.map(i => i.label), ['/broadcast']);
-  assert.equal(matchPalette('/kick', DASHBOARD_ROOM), null);
 
   // Overworld only offers island-capable commands.
   const island = matchPalette('/k', WORLD_ISLAND);
@@ -410,16 +407,15 @@ test('click, mouseenter, blur, Shift+Enter/Tab, Escape-then-edit, and /resume + 
   pal.dispose();
 });
 
-test('Rooms page #chat-form wires the shared palette in dashboard mode without innerHTML', () => {
+test('Rooms page #chat-form offers the whole list, built without innerHTML', () => {
   const html = readFileSync(new URL('../src/dashboard_static/index.html', import.meta.url), 'utf8');
   assert.match(html, /import\('\/dashboard\/assets\/world\/palette\.js'\)/);
-  assert.match(html, /surface:\s*'dashboard'/);
-  assert.match(html, /wireChatPalette\(\)/);
-  assert.match(html, /!ev\.defaultPrevented\s*&&\s*!chatPalette\?\.isOpen\(\)/);
+  assert.match(html, /wirePalette\('chat'\)/);
+  assert.match(html, /!ev\.defaultPrevented\s*&&\s*!text\.palette\?\.isOpen\(\)/);
   const src = readFileSync(new URL('../src/dashboard_static/world/palette.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /innerHTML/);
 
-  // Run index.html's real drawChat + wireChatPalette in a VM context to verify Enter fills
+  // Run index.html's real drawChat + wirePalette in a VM context to verify Enter fills
   // `/broadcast ` without submitting while the palette is open, and submits once closed.
   const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
   const script = html.split('<script>')[1].split('</script>')[0];
@@ -465,11 +461,14 @@ test('Rooms page #chat-form wires the shared palette in dashboard mode without i
   vm.runInContext(script, context);
   const state = vm.runInContext('state', context);
   state.overview = { dashboard: { operator: { name: 'Operator' } }, rooms: [], agents: [] };
+  state.room = 'lobby';
   // Inject the real palette module and draw the room chat form.
   context.__pal = { attachPalette };
+  context.MentisAgents = MentisAgents;
   vm.runInContext('PALETTE = __pal;', context);
   // First drawChat creates the form before or after PALETTE; verify both listeners cooperate.
-  const room = { room: 'lobby', signed: true, encrypted: false, members: [{ agent: 'Operator', role: 'operator' }] };
+  const room = { room: 'lobby', signed: true, encrypted: false, invited: [], banned: [], members: [{ agent: 'Operator', role: 'operator' }] };
+  state.overview.rooms = [room];
   // Need chat-log element only after innerHTML is set; temporarily return a stub for logEl.scrollTop.
   context.document.getElementById = id => {
     if (id === 'chat-log' && !getEl('chat-slot').innerHTML) return null;
@@ -482,20 +481,13 @@ test('Rooms page #chat-form wires the shared palette in dashboard mode without i
   const listbox = form.children.find(c => c.getAttribute('role') === 'listbox');
   assert.ok(listbox, 'palette listbox attached to #chat-form');
 
-  // Typing / shows only /broadcast.
   text.value = '/';
   text.dispatch('input');
   assert.equal(listbox.hidden, false);
-  assert.equal(listbox.children.length, 1);
-  assert.equal(listbox.children[0].children[0].textContent, '/broadcast');
+  assert.equal(listbox.children.length, COMMANDS.length);
 
-  // Typing /kick hides it (Rooms page send path does not run /kick).
-  text.value = '/kick';
-  text.dispatch('input');
-  assert.equal(listbox.hidden, true);
-
-  // Typing /b and pressing Enter fills `/broadcast ` and does NOT submit.
-  text.value = '/b';
+  // Typing /br and pressing Enter fills `/broadcast ` and does NOT submit.
+  text.value = '/br';
   text.dispatch('input');
   text.dispatch('keydown', { key: 'Enter', shiftKey: false });
   assert.equal(text.value, '/broadcast ');
@@ -513,7 +505,7 @@ test('World view.js and dashboard/world.rs wire and embed palette.js', () => {
   const view = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
   assert.match(view, /import\s*\{\s*attachPalette\s*\}\s*from\s*'\.\/palette\.js'/);
   assert.match(view, /attachPalette\(d\.sayInput,/);
-  assert.match(view, /surface:\s*'world'/);
+  assert.match(view, /attachPalette\(input,/, 'the whisper box too');
   assert.match(view, /this\.palette\?\.dispose\(\)/);
   const rust = readFileSync(new URL('../src/dashboard/world.rs', import.meta.url), 'utf8');
   assert.match(rust, /world_asset!\("palette\.js"/);

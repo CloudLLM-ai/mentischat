@@ -112,7 +112,7 @@ export function buildHud(root, handlers) {
   // The text box: the Operator speaks.
   d.sayLabel = el('label', { class: 'w3d-say-label', for: 'w3d-say-input' });
   d.sayInput = el('input', { id: 'w3d-say-input', class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', spellcheck: 'true' });
-  d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · /help for commands' });
+  d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · / or /help for commands' });
   d.say = el('form', { class: 'w3d-say', hidden: true }, d.sayLabel,
     el('div', { class: 'w3d-say-row' }, d.sayInput, el('button', { type: 'submit', class: 'w3d-btn', title: 'Send (Enter)', text: 'Send' })),
     d.sayHint);

@@ -415,11 +415,14 @@ the whole log, a replay (▶ or P plays it by itself, one message at a time,
 staying on each long enough to read it, at 1×, 2× or 4×, then returns to live;
 paused, the words stay up; the slider steps through it by hand), and a text box
 that speaks as the Operator through the same signed send as the Rooms page
-(`/chief`, `/lead`, `/member`, `/kick`, `/pause`, `/broadcast` and the other commands work; `/unlead` stays a synonym for `/member`). Typing `/`
-in it (or on the Rooms page, where `/broadcast` is the one command) opens a
-palette of the commands that box takes, filtered as you type: Up and Down move,
-Tab or Enter fills one in, Escape closes, and a command that takes `NAME`
-suggests agents. The arrow
+(`/chief`, `/lead`, `/member`, `/kick`, `/pause`, `/broadcast` and the other commands work; `/unlead` stays a synonym for `/member`). Every message box
+reads them: this one, the whisper box on an agent's card, and on the dashboard the
+room page's, Mail's and the Overview's. Typing `/` opens a palette of the commands
+that can work there, filtered as you type: Up and Down move, Tab or Enter fills
+one in, Escape closes, and a command that takes `NAME` suggests agents. A box that
+writes to one agent sends it plain text and, outside a room, takes only the
+commands that need none. `/kick` and `/ban` ask first, and `//` sends a message
+that starts with `/`. The arrow
 keys scroll the log while it has the focus, and Esc closes it; with the focus
 elsewhere Esc, or walking out through the door, goes back to the island.
 The minimap moves the camera, an agent can be followed,

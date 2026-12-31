@@ -257,6 +257,8 @@ nav .nav-toggle { display: none; }
 
 /* The form that writes a direct message, in Mail and in a card of its own on the Overview. */
 .message-form textarea { min-height: var(--tap); max-height: 200px; field-sizing: content; }
+/* The slash palette opens over its box. */
+.message-form, #chat-form { position: relative; }
 .message-card { margin-bottom: 20px; }
 .message-card select { max-width: 280px; }
 .message-card .hint { margin: 6px 0 0; font-size: var(--small); color: var(--text-2); }

@@ -211,21 +211,7 @@ class WorldView {
     this.board = new TopicBoard(d.bubbles);
     this.palette = attachPalette(d.sayInput, {
       anchor: d.say,
-      context: () => {
-        const cur = this.hall ? this.world.rooms.get(this.hall) : null;
-        const agents = [...this.world.agents.values()];
-        const ov = cur ? this.overview?.body?.rooms?.find(r => lower(r.room) === cur.key) : null;
-        return {
-          surface: 'world',
-          inRoom: Boolean(cur),
-          operator: this.world.operator,
-          members: cur ? cur.members : [],
-          agents: agents.map(a => a.name),
-          chiefs: agents.filter(a => agentRole(a) === 'chief_of_staff').map(a => a.name),
-          leads: agents.filter(a => agentRole(a) === 'lead').map(a => a.name),
-          banned: ov ? ov.banned.map(b => b.agent) : undefined,
-        };
-      },
+      context: () => this.paletteContext(this.hall ? this.world.rooms.get(this.hall) : null),
     });
     if (!hasWebGL2()) {
       this.status('This browser has no WebGL 2, which the World needs. The Rooms page shows everything.', true);
@@ -853,6 +839,7 @@ class WorldView {
     this.dom.say.hidden = false;
     this.dom.sayInput.value = '';
     this.palette?.close();
+    this.dropAsk();
     this.labelSay(room);
     if (this.dom.stage.clientWidth > PHONE_WIDTH) this.openDialog(null, false);
     this.frameHall();
@@ -966,6 +953,7 @@ class WorldView {
     this.dom.say.hidden = true;
     this.dom.sayInput.value = '';
     this.palette?.close();
+    this.dropAsk();
     this.bubbles.clear();
     for (const n of this.bubbleNodes.values()) n.remove();
     this.bubbleNodes.clear();
@@ -2117,9 +2105,15 @@ class WorldView {
         el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
     } else if (c.view === 'whisper') {
       const input = el('input', { class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', 'aria-label': `Whisper to ${c.name}`, placeholder: `A signed direct message to ${c.name}` });
+      // The typed line outlives a redraw of the card and a refused send.
+      input.value = c.draft ?? '';
+      input.addEventListener('input', () => { c.draft = input.value; });
       const form = el('form', { class: 'w3d-card-whisper' }, el('label', { class: 'w3d-say-label', text: `Whisper to ${c.name}` }), input,
-        el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), el('button', { type: 'submit', class: 'w3d-btn w3d-card-item', text: 'Send', 'data-action': 'send' })));
-      form.addEventListener('submit', ev => { ev.preventDefault(); this.runAction('whisper', input.value); });
+        el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), el('button', { type: 'submit', class: 'w3d-btn w3d-card-item', text: 'Send', 'data-action': 'send' })),
+        el('div', { class: 'w3d-say-hint', text: '/ lists the commands' }));
+      form.addEventListener('submit', ev => { ev.preventDefault(); this.whisper(input.value, form, input); });
+      this.cardPalette?.dispose();
+      this.cardPalette = attachPalette(input, { anchor: form, context: () => ({ ...this.paletteContext(this.cardRoom()), first: c.name }) });
       body.push(form);
     } else {
       body.push(el('p', { class: 'w3d-card-p', text: 'Working…' }));
@@ -2165,16 +2159,79 @@ class WorldView {
       if (this.card === c) this.closeCard();
     } catch (err) {
       this.toast(failureText(id, c.name, err), false);
-      if (this.card === c) { c.view = 'menu'; c.pending = null; this.drawCard(); }
+      if (this.card === c) { c.view = id === 'whisper' ? 'whisper' : 'menu'; c.pending = null; this.drawCard(); }
     }
   }
 
   // ── Speaking ─────────────────────────────────────────────────────────────
 
+  /** What a box's slash palette offers and suggests in `room` (null on the island). */
+  paletteContext(room) {
+    const agents = [...this.world.agents.values()];
+    const ov = room ? this.overview?.body?.rooms?.find(r => lower(r.room) === room.key) : null;
+    return {
+      inRoom: Boolean(room),
+      admin: room ? room.admins.some(m => lower(m) === lower(this.world.operator)) : false,
+      secure: Boolean(room?.secure),
+      operator: this.world.operator,
+      members: room ? room.members : [],
+      agents: agents.map(a => a.name),
+      chiefs: agents.filter(a => agentRole(a) === 'chief_of_staff').map(a => a.name),
+      leads: agents.filter(a => agentRole(a) === 'lead').map(a => a.name),
+      banned: ov ? ov.banned.map(b => b.agent) : undefined,
+    };
+  }
+
+  /** A typed command that removes someone asks first, under `anchor`, as its button does; `yes`
+   * runs on the confirming button, and Cancel or Esc gives the focus back to `input`. */
+  askFirst(copy, anchor, input, yes) {
+    this.dropAsk();
+    const btn = (text, cls, onclick) => el('button', { type: 'button', class: `w3d-btn ${cls}`.trim(), text, onclick });
+    const cancel = () => { this.dropAsk(); input.focus(); };
+    this.ask = el('div', { class: 'w3d-ask', role: 'alertdialog', 'aria-label': copy.title },
+      el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
+      el('div', { class: 'w3d-card-row' }, btn('Cancel', '', cancel), btn(copy.button, 'w3d-danger', () => { this.dropAsk(); yes(); })));
+    this.ask.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); } });
+    anchor.append(this.ask);
+    this.ask.querySelector('button').focus();
+  }
+
+  dropAsk() {
+    this.ask?.remove();
+    this.ask = null;
+  }
+
+  /** Run the parsed line `cmd` typed in a box in `room`: ask first where its button asks, then
+   * send. `done` empties the box; it is not called when the question is cancelled or the request
+   * fails, so the text stays. */
+  command(cmd, room, { anchor, input, done }) {
+    if (cmd.kind === 'help') { this.toast(HELP); return undefined; }
+    if (cmd.kind === 'error') { this.toast(cmd.message, false); return undefined; }
+    const copy = cmd.kind === 'op' ? confirmCopy(cmd.op, { name: cmd.agent }, room) : null;
+    const run = async () => { if (await this.perform(cmd, room)) done(); };
+    if (!copy) return run();
+    this.askFirst(copy, anchor, input, () => {
+      if (this.cardRoom()?.key !== room.key) { this.toast(`Not done: ${room.name} is not open any more.`, false); return; }
+      run();
+    });
+    return undefined;
+  }
+
+  /** A line typed in the card's whisper box: text for the agent, or a command. */
+  whisper(typed, form, input) {
+    const c = this.card;
+    if (!c) return undefined;
+    const room = this.cardRoom();
+    const cmd = parseInput(typed, room?.name ?? null, c.name);
+    if (cmd.kind === 'none') { this.toast('Type something to whisper.', false); return undefined; }
+    if (cmd.kind === 'direct') return this.runAction('whisper', cmd.text);
+    return this.command(cmd, room, { anchor: form, input, done: () => { if (this.card === c) this.closeCard(); } });
+  }
+
   labelSay(room) {
     const d = this.dom, who = CONDUCTOR;
     d.sayLabel.textContent = room ? `${who} to ${room.name}` : `${who} to every room (/broadcast)`;
-    d.sayInput.placeholder = room ? 'Say something, or /kick NAME, /pause, /broadcast TEXT' : 'Type a broadcast; it rings in every room';
+    d.sayInput.placeholder = room ? 'Say something, or / for commands' : 'Type a broadcast; it rings in every room';
   }
 
   openSay() {
@@ -2191,29 +2248,35 @@ class WorldView {
   /** Leave the text box; beside a hall it stays in the conversation. */
   closeSay() {
     this.palette?.close();
+    this.dropAsk();
     if (this.mode !== 'hall') this.dom.say.hidden = true;
     this.dom.root.focus({ preventScroll: true });
   }
 
-  async send(input) {
+  send(input) {
     const room = this.hall ? this.world.rooms.get(this.hall) : null;
     const cmd = parseInput(input, room?.name ?? null);
-    if (cmd.kind === 'none') { this.closeSay(); return; }
-    if (cmd.kind === 'help') { this.toast(HELP); return; }
-    if (cmd.kind === 'error') { this.toast(cmd.message, false); return; }
+    if (cmd.kind === 'none') { this.closeSay(); return undefined; }
+    return this.command(cmd, room, {
+      anchor: this.dom.say,
+      input: this.dom.sayInput,
+      done: () => { this.dom.sayInput.value = ''; this.closeSay(); },
+    });
+  }
+
+  /** Send `cmd` to the daemon and show what came of it. True when it was taken. */
+  async perform(cmd, room) {
     const via = [...this.world.rooms.values()].find(r => !r.secure && r.members.some(m => lower(m) === lower(this.world.operator)))?.name ?? null;
     const req = requestFor(cmd, room?.name ?? null, via);
-    if (!req && (cmd.kind === 'role' || cmd.kind === 'lead')) { this.toast(`Cannot change ${cmd.agent}'s role.`, false); return; }
-    if (!req) { this.toast('There is no room the Conductor can post in.', false); return; }
-    if (this.sending) return;
+    if (!req && (cmd.kind === 'role' || cmd.kind === 'lead')) { this.toast(`Cannot change ${cmd.agent}'s role.`, false); return false; }
+    if (!req) { this.toast('There is no room the Conductor can post in.', false); return false; }
+    if (this.sending) return false;
     this.sending = true;
     // Noted before the request, so a reply quicker than the answer still counts.
     const broadcast = cmd.kind === 'broadcast' ? this.replies.noteBroadcast(this.operatorRooms(), Date.now()) : null;
     try {
       const done = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       if (broadcast && Array.isArray(done?.broadcast?.sent)) broadcast.rooms = done.broadcast.sent.map(lower);
-      this.dom.sayInput.value = '';
-      this.closeSay();
       if (cmd.kind === 'send') {
         this.echoes.push({ room: this.hall, text: cmd.text, at: this.time });
         if (this.echoes.length > 20) this.echoes.shift();
@@ -2228,9 +2291,11 @@ class WorldView {
       } else {
         this.toast(`${cmd.op}${cmd.agent ? ' ' + cmd.agent : ''}: done.`);
       }
+      return true;
     } catch (e) {
       if (broadcast) broadcast.rooms = [];
       this.toast(e.message || String(e), false);
+      return false;
     } finally {
       this.sending = false;
     }

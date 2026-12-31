@@ -208,7 +208,9 @@
 .w3d-card-row .w3d-card-item { width: auto; }
 .w3d-card-q { margin: 0; font-family: var(--w-px); font-size: 12px; color: #ffb0b8; line-height: 1.5; }
 .w3d-card-p { margin: 0; font-size: 13px; line-height: 1.4; }
-.w3d-card-whisper { display: flex; flex-direction: column; gap: 6px; }
+.w3d-card-whisper { position: relative; display: flex; flex-direction: column; gap: 6px; }
+/* The question a typed command asks before it removes someone. */
+.w3d-ask { display: flex; flex-direction: column; gap: 6px; }
 .w3d-toast {
   position: absolute; left: calc((100% - var(--w3d-panel, 0px)) / 2); top: 52px; transform: translateX(-50%); z-index: 8;
   width: max-content; max-width: min(560px, calc(100% - var(--w3d-panel, 0px) - 24px));

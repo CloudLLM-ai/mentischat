@@ -1892,11 +1892,15 @@ function renderHistory(s) {
   const scale = scales.includes(s.scale) ? s.scale : scales[0];
   const buttons = scales.map(k => `<button type="button" data-act="statsscale" data-scale="${esc(k)}" aria-pressed="${k === scale}">${esc(k)}</button>`).join('');
   const periods = historyPeriods(h.hours, h.nowMs, scale);
+  // The period in progress is compared with the one before up to the same
+  // point (yesterday by this hour), so a morning never reads as a drop.
   const current = periods.at(-1).sent;
-  const previous = periods.at(-2).sent;
-  const when = scale === 'Day' ? 'yesterday' : 'last ' + scale.toLowerCase();
+  const prevStart = periods.at(-2).start;
+  const samePoint = prevStart + (h.nowMs - periods.at(-1).start);
+  const previous = h.hours.reduce((n, [at, sent]) => at >= prevStart && at < samePoint ? n + sent : n, 0);
+  const when = scale === 'Day' ? 'yesterday at this time' : `last ${scale.toLowerCase()} at this point`;
   const pct = previous ? Math.round(100 * (current - previous) / previous) : 0;
-  const change = previous ? `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)}% on ${when}` : `0 ${when}`;
+  const change = previous ? `${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)}% on ${when}` : `none ${when}`;
   const pageSize = 12;
   const end = Math.max(1, periods.length - (s.page || 0) * pageSize);
   const shown = periods.slice(Math.max(0, end - pageSize), end);

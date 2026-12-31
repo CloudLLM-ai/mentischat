@@ -41,13 +41,13 @@ test('local midnight, Monday, month and year boundaries survive short and long d
 
 test('latest comparison labels partial totals and avoids division by zero', () => {
   const nowMs = local(3,10,12);
-  const chart = (days, prev, current, scale) => page.renderHistory({ scale, history: {
+  const chart = (days, prev, current, scale, prevAt = local(3,9)) => page.renderHistory({ scale, history: {
     persistent: true, firstMs: nowMs - days*24*hour, nowMs,
-    hours: [[nowMs-days*24*hour,1,1,0],[local(3,9),prev,prev,0],[local(3,10),current,0,current]],
+    hours: [[nowMs-days*24*hour,1,1,0],[prevAt,prev,prev,0],[local(3,10),current,0,current]],
   }});
-  assert.match(chart(3,100,118), /\+18% on yesterday/);
-  assert.match(chart(10,100,95,'Week'), /−5% on last week/);
-  assert.match(chart(3,0,2), /0 yesterday/);
+  assert.match(chart(3,100,118), /\+18% on yesterday at this time/);
+  assert.match(chart(10,100,95,'Week',local(3,3)), /−5% on last week at this point/);
+  assert.match(chart(3,0,2), /none yesterday at this time/);
   assert.doesNotMatch(chart(3,0,0), /NaN|Infinity/);
   assert.match(chart(3,100,0), /so far/);
   assert.match(chart(20/24,0,0), /20 hours/);
@@ -72,4 +72,14 @@ test('browse older days, return to the latest, and switch to years without refet
   actions.statsscale({dataset: {scale: 'Year'}});
   assert.match(app.innerHTML, /This year so far · 7 sent/);
   assert.match(app.innerHTML, /aria-pressed="true">Year/);
+});
+
+test('a period in progress is compared with the previous one up to the same point', () => {
+  // Noon: yesterday had 10 by noon and 90 after; today has 11 so far.
+  const nowMs = local(3,10,12);
+  const html = page.renderHistory({ history: { persistent: true, firstMs: local(3,8), nowMs, hours: [
+    [local(3,8),5,5,0], [local(3,9,9),10,10,0], [local(3,9,18),90,90,0], [local(3,10,8),11,0,11],
+  ]}});
+  assert.match(html, /Today so far · 11 sent · \+10% on yesterday at this time/);
+  assert.doesNotMatch(html, /−89%/);
 });

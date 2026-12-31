@@ -736,3 +736,107 @@ fn stats_history_backfill_is_idempotent() {
             .unwrap());
     }
 }
+
+/// A one-shot final telemetry failure must survive both kinds of clean stop.
+#[tokio::test]
+async fn stats_history_retries_at_shutdown() {
+    for persist in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(STORE_FILE);
+        let bus = Arc::new(Bus::new(dir.path()).unwrap().with_store(&db).unwrap());
+        bus.register(&name("A")).await.unwrap();
+        bus.register(&name("B")).await.unwrap();
+        bus.send(&name("A"), &name("B"), "one".into())
+            .await
+            .unwrap();
+        bus.inject_store_fault(Some(mentischat::bus::StoreFault::Busy));
+        let worker = bus.clone();
+        bus.inject_before_store_write(Box::new(move || worker.inject_store_fault(None)));
+        if persist {
+            bus.close_checked(std::time::Duration::from_secs(1))
+                .await
+                .unwrap();
+        } else {
+            bus.shutdown().await.unwrap();
+        }
+        drop(bus);
+        let conn = rusqlite::Connection::open(db).unwrap();
+        for table in ["stats_hours", "stats_buckets"] {
+            let sent: i64 = conn
+                .query_row(
+                    &format!("SELECT coalesce(sum(msgs_sent),0) FROM {table}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sent, 1, "{table} with persist={persist}");
+        }
+    }
+}
+
+/// A minute insert that sees the updated hour must roll back both increments.
+#[tokio::test]
+async fn stats_history_rolls_back_hour_on_minute_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(STORE_FILE);
+    let bus = Bus::new(dir.path())
+        .unwrap()
+        .with_clock(|| 1_800_000_000_000)
+        .with_store(&db)
+        .unwrap();
+    bus.register(&name("A")).await.unwrap();
+    bus.register(&name("B")).await.unwrap();
+    let (a, b) = (name("A"), name("B"));
+    let send = || bus.send(&a, &b, "one".into());
+    send().await.unwrap();
+    bus.flush_stats();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let counts = || {
+        conn.query_row(
+            "SELECT (SELECT msgs_sent FROM stats_hours), (SELECT msgs_sent FROM stats_buckets)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(counts(), (1, 1));
+    conn.execute_batch(
+        "CREATE TRIGGER fail_minute BEFORE INSERT ON stats_buckets
+        WHEN (SELECT msgs_sent FROM stats_hours) = 2
+        BEGIN SELECT RAISE(ABORT,'minute failed'); END;",
+    )
+    .unwrap();
+    send().await.unwrap();
+    bus.flush_stats();
+    assert_eq!(counts(), (1, 1));
+    conn.execute_batch("DROP TRIGGER fail_minute").unwrap();
+    bus.flush_stats();
+    assert_eq!(counts(), (2, 2));
+}
+
+/// Exhausting the telemetry budget reports loss independently of mailbox success.
+#[tokio::test]
+async fn stats_history_failed_stop_counts_telemetry_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(STORE_FILE);
+    let bus = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+    bus.register(&name("A")).await.unwrap();
+    bus.register(&name("B")).await.unwrap();
+    bus.send(&name("A"), &name("B"), "one".into())
+        .await
+        .unwrap();
+    bus.inject_store_fault(Some(mentischat::bus::StoreFault::Write));
+    bus.close_checked(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(bus.persistence_health().telemetry_failures, 1);
+    drop(bus);
+    let reopened = Bus::new(dir.path()).unwrap().with_store(&db).unwrap();
+    assert_eq!(
+        reopened
+            .check_inbox(&name("B"), 0)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+}

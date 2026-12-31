@@ -1240,9 +1240,17 @@ async fn api_stats(
 
 /// `GET /dashboard/api/stats/history` returns nonempty UTC hours as
 /// `[hourMs, sent, direct, room]` for grouping in the viewer's calendar.
+/// Includes the current UTC hour and the preceding 87,599 hour slots.
+/// Older counts remain on disk. Serialize on the blocking pool as well.
 async fn api_stats_history(State(ctx): State<Ctx>) -> Response {
-    match tokio::task::spawn_blocking(move || ctx.bus.stats_history()).await {
-        Ok(Ok(history)) => Json(history).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        ctx.bus
+            .stats_history()
+            .map(|history| Json(history).into_response())
+    })
+    .await
+    {
+        Ok(Ok(response)) => response,
         _ => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage",

@@ -849,15 +849,16 @@ impl Bus {
         }
     }
 
-    /// Flush pending sends and read the dashboard's complete hourly history.
+    /// Flush pending sends and read the dashboard's latest 87,600 UTC hour slots.
     /// Blocks on SQLite. Without a store, the history is empty and transient.
     /// A failed flush or query returns a store error instead of reporting zero traffic.
     pub(crate) fn stats_history(&self) -> Result<StatsHistory, StoreError> {
+        let now_ms = self.now_ms();
         let hours = if let Some(store) = &self.store {
             let next_id = self.state.next_id.0.load(Ordering::Relaxed);
             store
-                .flush_telemetry(&self.telemetry, next_id)
-                .and_then(|()| store.stats_hours())
+                .flush_pending(&self.telemetry, next_id)
+                .and_then(|()| store.stats_hours(now_ms))
                 .inspect_err(|_| self.persist_health.telemetry_failed())?
         } else {
             Vec::new()
@@ -865,7 +866,7 @@ impl Bus {
         Ok(StatsHistory {
             persistent: self.store.is_some(),
             first_ms: hours.first().map(|row| row[0]),
-            now_ms: self.now_ms(),
+            now_ms,
             hours,
         })
     }
@@ -2996,26 +2997,65 @@ impl Bus {
             .collect()
     }
 
-    /// Mark the bus closed: every parked waiter fails `shutting_down` and no
-    /// further operations are accepted. Then discard the whole mailbox,
-    /// roster and every message, read or not, so nothing outlives the server
-    /// run. Nothing was ever written to disk, so there is nothing to scrub.
-    ///
-    /// Never fails; it returns a `Result` to keep the signature of the
-    /// engine it replaced.
+    /// Close the bus, wake waiters and discard the runtime mailbox. With
+    /// SQLite attached, retain telemetry and retry its final write for the
+    /// ordinary database wait. See [`Self::shutdown_with_retry`].
     pub async fn shutdown(&self) -> Result<(), MailErr> {
+        self.shutdown_with_retry(db::DEFAULT_BUSY_TIMEOUT).await
+    }
+
+    /// Like [`Self::shutdown`], with a budget for retrying final telemetry.
+    /// A zero budget still makes one attempt. The daemon uses its configured
+    /// shutdown budget here even when mailbox persistence is disabled.
+    ///
+    /// # Errors
+    ///
+    /// Currently always returns success for compatibility. SQLite cleanup
+    /// failures are logged separately from any unsaved telemetry.
+    pub async fn shutdown_with_retry(&self, retry_for: Duration) -> Result<(), MailErr> {
         self.state.closed.store(true, Ordering::Relaxed);
+        self.send_gate.wait_for_all();
         self.state.release_all_streams();
         self.state.clear();
         if let Some(store) = &self.store {
-            if let Err(e) = store.flush_telemetry(&self.telemetry, 1) {
-                tracing::warn!(error = %e, "could not flush telemetry on shutdown");
-            }
+            let started = Instant::now();
+            store.set_busy_timeout(SAVE_RETRY_EVERY.min(retry_for));
+            let flush = store.flush_pending(&self.telemetry, 1);
+            store.set_busy_timeout(db::DEFAULT_BUSY_TIMEOUT);
             if let Err(e) = store.clear_runtime_state() {
                 tracing::warn!(error = %e, "could not clear sqlite runtime state on shutdown");
             }
+            self.retry_telemetry(store, flush, started, retry_for).await;
         }
         Ok(())
+    }
+
+    // Give the mailbox its save or wipe attempt before spending any
+    // remaining time on optional telemetry. The snapshot saves next_id,
+    // so retries need only write counts restored by the failed flush.
+    async fn retry_telemetry(
+        &self,
+        store: &Store,
+        mut flush: Result<(), StoreError>,
+        started: Instant,
+        retry_for: Duration,
+    ) {
+        while let Err(error) = flush {
+            self.persist_health.telemetry_failed();
+            let remaining = retry_for.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(%error, "pending telemetry was not saved at shutdown");
+                break;
+            }
+            store.set_busy_timeout(SAVE_RETRY_EVERY.min(remaining));
+            flush = store.flush_pending(&self.telemetry, 1);
+            if flush.is_err() {
+                tokio::time::sleep(
+                    SAVE_RETRY_EVERY.min(retry_for.saturating_sub(started.elapsed())),
+                )
+                .await;
+            }
+        }
     }
 
     /// Mark the bus closed like [`shutdown`](Self::shutdown) but keep the
@@ -3036,7 +3076,9 @@ impl Bus {
     /// `retry_for` (every [`SAVE_RETRY_EVERY`], each attempt waiting at most
     /// that long for a locked database) and reports a save that never
     /// worked. The daemon uses it so a stop that could not save its unread
-    /// mail does not look like a clean one.
+    /// mail does not look like a clean one. Failed telemetry is retried
+    /// within the same budget and reported separately via the log and
+    /// [`Self::persistence_health`].
     ///
     /// # Errors
     ///
@@ -3057,9 +3099,8 @@ impl Bus {
         self.state.release_all_streams();
         let (mut snapshot, unsaved_rooms) = snapshot::capture_checked(&self.state);
         let started = Instant::now();
-        // Only a quarantine pass runs on the short wait (a locked database
-        // must not hold the stop past its budget room by room); the journal,
-        // telemetry and snapshot writes keep the ordinary wait below.
+        // Bound the wait per quarantined room, restoring the ordinary
+        // timeout for the journal before the final flush and snapshot.
         let short_wait = self.store.as_ref().filter(|_| !unsaved_rooms.is_empty());
         if let Some(store) = short_wait {
             store.set_busy_timeout(SAVE_RETRY_EVERY);
@@ -3089,7 +3130,19 @@ impl Bus {
         // Queued ops are already in the snapshot; committing them keeps the
         // journal and the snapshot agreeing if the snapshot write fails.
         let journaled = self.journal.is_some() && self.flush_journal().is_ok();
+        let pending = self.store.as_ref().map(|store| {
+            store.set_busy_timeout(
+                SAVE_RETRY_EVERY.min(retry_for.saturating_sub(started.elapsed())),
+            );
+            (
+                store,
+                store.flush_pending(&self.telemetry, snapshot.next_id),
+            )
+        });
         if !stuck.is_empty() {
+            if let Some((store, flush)) = pending {
+                self.retry_telemetry(store, flush, started, retry_for).await;
+            }
             // A live room that cannot be serialized must not be left out of a
             // replacement of the durable state, nor swapped for an older copy
             // that may still hold a member who left: keep what is durable.
@@ -3107,7 +3160,7 @@ impl Bus {
                 unsaved_rooms: stuck.len(),
             });
         }
-        let Some(store) = &self.store else {
+        let Some((store, flush)) = pending else {
             let saved = loop {
                 match snapshot::save(&self.data_dir, &snapshot) {
                     Ok(()) => break true,
@@ -3128,9 +3181,6 @@ impl Bus {
                 unsaved_rooms: 0,
             });
         };
-        if let Err(e) = store.flush_telemetry(&self.telemetry, snapshot.next_id) {
-            tracing::warn!(error = %e, "could not flush telemetry on close");
-        }
         let receipts = self.uncommitted_receipts();
         store.set_busy_timeout(SAVE_RETRY_EVERY);
         let saved = loop {
@@ -3143,6 +3193,7 @@ impl Bus {
                 Err(_) => tokio::time::sleep(SAVE_RETRY_EVERY).await,
             }
         };
+        self.retry_telemetry(store, flush, started, retry_for).await;
         let unsaved_unread = if journaled {
             0
         } else {
@@ -3398,9 +3449,9 @@ fn roster_row(state: &State, agent: &Agent, now_ms: u64) -> RosterRow {
 pub(crate) struct StatsHistory {
     /// Whether a SQLite store is attached.
     persistent: bool,
-    /// Start of the first recorded send hour, or null until the first send.
+    /// First returned send hour, or null when the window is empty.
     first_ms: Option<u64>,
-    /// Server time at the end of the query, in Unix milliseconds.
+    /// Server time defining the query window, in Unix milliseconds.
     now_ms: u64,
     /// Rows of UTC hour start in Unix milliseconds, total, direct and room sends.
     hours: Vec<[u64; 4]>,

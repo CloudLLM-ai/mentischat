@@ -3200,3 +3200,102 @@ async fn stats_history_survives_pruning() {
         expected
     );
 }
+
+async fn dashboard_with_pending_send() -> (tempfile::TempDir, Arc<Bus>, Router, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(
+        Bus::new(dir.path())
+            .unwrap()
+            .with_store(&dir.path().join(mentischat::bus::STORE_FILE))
+            .unwrap(),
+    );
+    let app = router_over(&bus, dir.path(), Some("424242"));
+    let cookie = login(&app).await;
+    let (a, b) = (common::name("A"), common::name("B"));
+    bus.register(&a).await.unwrap();
+    bus.register(&b).await.unwrap();
+    bus.send(&a, &b, "one".into()).await.unwrap();
+    (dir, bus, app, cookie)
+}
+
+/// A taken batch is still owed to a history reader until commit or restoration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_history_waits_for_taken_batch() {
+    use std::time::Duration;
+    for fail in [false, true] {
+        let (_dir, bus, app, cookie) = dashboard_with_pending_send().await;
+        if fail {
+            bus.inject_store_fault(Some(mentischat::bus::StoreFault::Busy));
+        }
+        let (taken, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        bus.inject_before_store_write(Box::new(move || {
+            taken.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let worker = bus.clone();
+        let flush = tokio::task::spawn_blocking(move || worker.flush_stats());
+        ready.await.unwrap();
+        // The paused write has already sampled its fault. A reader must
+        // wait for the restored batch before it can retry that write.
+        bus.inject_store_fault(None);
+        let read = send(&app, get("/dashboard/api/stats/history", Some(&cookie)));
+        tokio::pin!(read);
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut read).await;
+        resume.send(()).unwrap();
+        flush.await.unwrap();
+        let reply = match early {
+            Ok(reply) => reply,
+            Err(_) => read.await,
+        };
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.json()["hours"][0][1], 1);
+    }
+}
+
+/// A nonzero message watermark alone must not turn a history read into a write.
+#[tokio::test]
+async fn stats_history_idle_read_skips_write() {
+    let (_dir, bus, app, cookie) = dashboard_with_pending_send().await;
+    bus.flush_stats();
+    bus.inject_store_fault(Some(mentischat::bus::StoreFault::Write));
+    let reply = send(&app, get("/dashboard/api/stats/history", Some(&cookie))).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["hours"][0][1], 1);
+}
+
+/// Only the latest ten 365-day years of hourly slots are served, oldest first.
+#[tokio::test]
+async fn stats_history_bounds_dense_and_ancient_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(mentischat::bus::STORE_FILE);
+    let bus = Arc::new(
+        Bus::new(dir.path())
+            .unwrap()
+            .with_clock(|| 100_000 * 3_600_000 + 123)
+            .with_store(&db)
+            .unwrap(),
+    );
+    let app = router_over(&bus, dir.path(), Some("424242"));
+    let cookie = login(&app).await;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE hours(h) AS (VALUES(12400) UNION ALL SELECT h+1 FROM hours WHERE h<100000)
+        INSERT INTO stats_hours SELECT h*3600000,1,1,0 FROM hours;
+        INSERT INTO stats_hours VALUES(0,1,1,0);",
+    )
+    .unwrap();
+    let history = send(&app, get("/dashboard/api/stats/history", Some(&cookie)))
+        .await
+        .json();
+    let rows = history["hours"].as_array().unwrap();
+    assert_eq!(rows.len(), 87_600);
+    assert_eq!(history["firstMs"], 12_401_u64 * 3_600_000);
+    assert_eq!(rows.last().unwrap()[0], 100_000_u64 * 3_600_000);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM stats_hours", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        87602
+    );
+}

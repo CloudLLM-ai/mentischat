@@ -1384,16 +1384,12 @@ async fn shutdown_signal(
     }
     tracing::info!("shutting down");
     stop_gateway(gateway).await;
+    let retry_for = Duration::from_millis(SHUTDOWN_SAVE_RETRY_MS.load(Ordering::Relaxed));
     if persist.load(Ordering::Relaxed) {
-        if let Err(e) = bus
-            .close_checked(Duration::from_millis(
-                SHUTDOWN_SAVE_RETRY_MS.load(Ordering::Relaxed),
-            ))
-            .await
-        {
+        if let Err(e) = bus.close_checked(retry_for).await {
             status.record_close_error(e);
         }
-    } else if let Err(e) = bus.shutdown().await {
+    } else if let Err(e) = bus.shutdown_with_retry(retry_for).await {
         tracing::error!(error = %e, "mailbox wipe failed during shutdown");
         status.record_wipe_failed();
     }

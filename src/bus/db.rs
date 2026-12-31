@@ -13,6 +13,8 @@
 //!   buffer and flushes to SQLite in batched transactions (every few seconds,
 //!   on stats queries, and on shutdown) for time-series charts, latency
 //!   histograms, per-room/per-agent leaderboards and lifecycle audit events.
+//!   Flushers take the flush mutex first, then individual telemetry shards
+//!   or the connection, never both together. Recorders take only a shard.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -1222,6 +1224,7 @@ pub struct Store {
     /// older release never wrote may be absent.
     opened_version: i64,
     conn: Mutex<Connection>,
+    flush: Mutex<()>,
     path: Option<std::path::PathBuf>,
     /// Held while a caller reads live state and writes it here, so two
     /// concurrent changes to one room cannot land out of order and leave the
@@ -1357,6 +1360,7 @@ impl Store {
         Ok(Self {
             opened_version,
             conn: Mutex::new(conn),
+            flush: Mutex::new(()),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
             before_write: Mutex::new(None),
@@ -1378,6 +1382,7 @@ impl Store {
         Ok(Self {
             opened_version: 0,
             conn: Mutex::new(conn),
+            flush: Mutex::new(()),
             gate: Mutex::new(()),
             fault: Mutex::new(None),
             before_write: Mutex::new(None),
@@ -2249,7 +2254,27 @@ impl Store {
         telemetry: &Telemetry,
         next_id: u64,
     ) -> Result<(), StoreError> {
-        if !telemetry.has_pending() && next_id <= 1 {
+        self.flush_batch(telemetry, next_id, next_id > 1)
+    }
+
+    /// History needs the watermark only alongside new counts. Wait even
+    /// when the shards look empty, since another flush may own their data.
+    pub(super) fn flush_pending(
+        &self,
+        telemetry: &Telemetry,
+        next_id: u64,
+    ) -> Result<(), StoreError> {
+        self.flush_batch(telemetry, next_id, false)
+    }
+
+    fn flush_batch(
+        &self,
+        telemetry: &Telemetry,
+        next_id: u64,
+        write_watermark_if_idle: bool,
+    ) -> Result<(), StoreError> {
+        let _flush = self.flush.lock();
+        if !write_watermark_if_idle && !telemetry.has_pending() {
             return Ok(());
         }
         let batch = telemetry.take();
@@ -2461,19 +2486,26 @@ impl Store {
         Ok(())
     }
 
-    /// Read one row per active UTC hour, oldest first. No gap filling:
-    /// even a leap year contributes at most 8,784 rows.
-    pub(super) fn stats_hours(&self) -> Result<Vec<[u64; 4]>, StoreError> {
+    /// Return active hours in the last ten 365-day years including this
+    /// UTC hour. Bound the indexed range and row count independently so
+    /// even malformed timestamps cannot inflate the response.
+    pub(super) fn stats_hours(&self, now_ms: u64) -> Result<Vec<[u64; 4]>, StoreError> {
+        const HOURS: u64 = 10 * 365 * 24;
+        let current = now_ms / HOUR_MS * HOUR_MS;
+        let first = current.saturating_sub((HOURS - 1) * HOUR_MS);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT hour_ms, msgs_sent, direct_sent, room_sent
-             FROM stats_hours WHERE msgs_sent > 0 ORDER BY hour_ms",
+             FROM stats_hours WHERE hour_ms BETWEEN ?1 AND ?2 AND msgs_sent > 0
+             ORDER BY hour_ms DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([first as i64, current as i64, HOURS as i64], |row| {
             let g = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
             Ok([g(0)?, g(1)?, g(2)?, g(3)?])
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut hours = rows.collect::<Result<Vec<_>, _>>()?;
+        hours.reverse();
+        Ok(hours)
     }
 
     /// Query a complete [`StatsReport`] for `window`, after flushing pending

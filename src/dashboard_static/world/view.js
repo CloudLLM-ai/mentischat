@@ -2045,36 +2045,32 @@ class WorldView {
     this.dom.cardStatus.textContent = [about.status, about.waiting, home && `inside the room ${home}`].filter(Boolean).join(' · ');
   }
 
-  /** The card's two lines of what its agent holds, each with the mark the World draws on it:
-   * its chain-of-command role (the Leader's hat, the Chief of Staff's headset) and the rooms it
-   * administers (the badge). Nothing for the Conductor. */
-  drawQualifications(q) {
-    const box = this.dom.cardQuals;
-    box.hidden = !q;
-    if (!q) { box.replaceChildren(); return; }
-    const line = (title, icon, text) => {
-      const mark = el('span', { class: 'w3d-insignia-slot' });
+  /** The card's box of facts: what the agent runs on, what it holds (each with the mark the World
+   * draws for it: the Leader's hat, the Chief of Staff's headset, the admin's badge) and its key.
+   * `q` is null for the Conductor, a person: their card holds the key alone. */
+  drawFacts(about, q) {
+    const mark = icon => {
       const art = icon && insigniaCells(icon);
-      if (art) {
-        // Decorative (the text beside it says what it means), painted cell by cell at 2 pixels a
-        // cell, kept crisp by CSS.
-        const px = 2, c = el('canvas', { class: 'w3d-insignia', 'aria-hidden': 'true' });
-        c.width = art.width * px;
-        c.height = art.height * px;
-        const g = c.getContext('2d');
-        for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
-        mark.append(c);
-      }
-      return el('div', { class: 'w3d-qual' },
-        el('span', { class: 'w3d-qual-title', text: title }), mark, el('span', { class: 'w3d-qual-text', text }));
+      if (!art) return [];
+      // Decorative (the text beside it says what it means), painted cell by cell at 2 pixels a
+      // cell, kept crisp by CSS.
+      const px = 2, c = el('canvas', { class: 'w3d-insignia', 'aria-hidden': 'true' });
+      c.width = art.width * px;
+      c.height = art.height * px;
+      const g = c.getContext('2d');
+      for (const cell of art.cells) { g.fillStyle = cell.fill; g.fillRect(cell.x * px, cell.y * px, px, px); }
+      return [c];
     };
-    const { admin, other } = q.rooms;
-    const rooms = admin.length
-      ? `Admin of ${admin.join(', ')}${other ? ` · participant in ${other} more` : ''}`
-      : other ? `Participant in ${other} room${other === 1 ? '' : 's'}` : 'In no room';
-    box.replaceChildren(
-      line('Chain of command', q.chain.icon, q.chain.label),
-      line('Chatroom Management', admin.length ? 'badge' : null, rooms));
+    const row = (title, text, icon, cls) => [el('dt', { text: title }), el('dd', cls ? { class: cls } : {}, ...mark(icon), el('span', { text }))];
+    const held = () => {
+      const { admin, other } = q.rooms;
+      const rooms = admin.length
+        ? `Admin of ${admin.join(', ')}${other ? ` · participant in ${other} more` : ''}`
+        : other ? `Participant in ${other} room${other === 1 ? '' : 's'}` : 'In no room';
+      return [...row('Chain of command', q.chain.label, q.chain.icon), ...row('Chatroom Management', rooms, admin.length ? 'badge' : null)];
+    };
+    const agent = () => [...row('Harness', about.harness), ...row('Model', about.model), ...row('Provider', about.provider), ...held()];
+    this.dom.cardFacts.replaceChildren(...(q ? agent() : []), ...row('Key', about.key, null, 'w3d-card-key'));
   }
 
   drawCard(keepFocus = false) {
@@ -2086,10 +2082,8 @@ class WorldView {
     const about = describeAgent(c.info, { ...a, operator });
     paintAvatar(d.cardPortrait, c.name, operator, 56, providerOf(a));
     d.cardName.textContent = operator ? `${CONDUCTOR} (you)` : c.name;
-    d.cardRuns.textContent = about.runs;
     this.showCardStatus();
-    d.cardKey.textContent = `key ${about.key}`;
-    this.drawQualifications(operator ? null : qualifications(this.world, c.key, about.role));
+    this.drawFacts(about, operator ? null : qualifications(this.world, c.key, about.role));
     const focused = keepFocus && d.card.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     const body = [];
     const btn = (text, action, onclick, cls = '') => el('button', { type: 'button', class: `w3d-btn w3d-card-item ${cls}`.trim(), text, 'data-action': action, onclick });

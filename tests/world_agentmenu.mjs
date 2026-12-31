@@ -171,7 +171,7 @@ test('the card describes the agent from what the overview knows, including Chief
   const d = describeAgent({ name: 'Rigel', harnessName: 'codex', harnessVersion: '0.9', modelName: 'gpt-6', modelVersion: '1', provider: 'openai',
     presence: { listening: true }, fingerprint: 'ab:cd', queued: 3 }, { listening: false });
   assert.equal(d.role, 'member');
-  assert.equal(d.runs, 'codex 0.9 · gpt-6 1 · openai');
+  assert.deepEqual([d.harness, d.model, d.provider], ['codex 0.9', 'gpt-6 1', 'openai']);
   assert.equal(d.status, 'listening');
   assert.equal(d.key, 'ab:cd');
   assert.equal(d.waiting, '3 waiting messages');
@@ -179,11 +179,11 @@ test('the card describes the agent from what the overview knows, including Chief
   const chief = describeAgent({ name: 'Alpha', role: 'chief_of_staff', modelName: 'opus' }, {});
   assert.equal(chief.role, 'chief_of_staff');
   assert.equal(chief.lead, false);
-  assert.equal(chief.runs, 'Chief of Staff · opus');
+  assert.deepEqual([chief.harness, chief.model, chief.provider], ['not given', 'opus', 'not given'], 'the role has a row of its own');
 
   const bare = describeAgent(null, { name: 'Vega', listening: false, shared: true, lead: true });
   assert.equal(bare.role, 'lead');
-  assert.equal(bare.runs, 'Leader · harness and model not given');
+  assert.deepEqual([bare.harness, bare.model, bare.provider], ['not given', 'not given', 'not given']);
   assert.equal(bare.status, 'away (asleep) · name shared by two sessions');
   assert.equal(bare.key, 'no key on file');
 });
@@ -240,4 +240,40 @@ test('the World holds Kick all results with skipped rooms, renders sectioned car
   assert.match(css, /\.w3d-card-section-title \{/);
   assert.equal(ACTIONS.promote.label, 'Make Admin');
   assert.equal(ACTIONS.demote.label, 'Demote Admin to Participant');
+});
+
+// The card's box of facts (view.js imports three.js, so the method is lifted out of its source).
+const drawFacts = viewSrc.match(/\n  drawFacts\(.*\) \{[\s\S]*?\n  \}\n/)[0];
+const element = (tag, props = {}, ...children) => ({ tag, ...props, children, getContext: () => ({ fillRect() {} }) });
+const Card = new Function('el', 'insigniaCells', `return class { ${drawFacts} };`)(element, kind => (kind ? { width: 9, height: 7, cells: [] } : null));
+
+/** The card's rows as `[title, value, has a mark]`. */
+function facts(about, q) {
+  const card = Object.assign(new Card(), { dom: { cardFacts: { replaceChildren(...kids) { this.kids = kids; } } } });
+  card.drawFacts(about, q);
+  const { kids } = card.dom.cardFacts;
+  return Array.from({ length: kids.length / 2 }, (_, i) => {
+    const [dt, dd] = kids.slice(i * 2, i * 2 + 2);
+    return [dt.text, dd.children.at(-1).text, dd.children.some(c => c.tag === 'canvas')];
+  });
+}
+
+test('the card lists harness, model, provider, chain of command, chatroom management and key, in that order', () => {
+  const about = describeAgent({ harnessName: 'claude_code', modelName: 'claude-opus', modelVersion: '5.6', role: 'lead' }, {});
+  const q = { chain: { role: 'lead', label: 'Leader', icon: 'hat' }, rooms: { admin: ['ops', 'studio'], other: 1 } };
+  assert.deepEqual(facts(about, q), [
+    ['Harness', 'claude_code', false], ['Model', 'claude-opus 5.6', false], ['Provider', 'not given', false],
+    ['Chain of command', 'Leader', true], ['Chatroom Management', 'Admin of ops, studio · participant in 1 more', true],
+    ['Key', 'no key on file', false],
+  ]);
+  const member = { chain: { role: 'member', label: 'Member', icon: null }, rooms: { admin: [], other: 2 } };
+  assert.deepEqual(facts(about, member).slice(3, 5), [['Chain of command', 'Member', false], ['Chatroom Management', 'Participant in 2 rooms', false]]);
+  assert.deepEqual(facts(about, null).map(row => row[0]), ['Key'], 'the Conductor is a person');
+  assert.match(viewSrc, /this\.drawFacts\(about, operator \? null : qualifications\(/);
+});
+
+test('long values on the card wrap inside their column', () => {
+  const css = readFileSync(new URL('../src/dashboard_static/world/world.css', import.meta.url), 'utf8');
+  assert.match(css, /\.w3d-card-facts \{[^}]*grid-template-columns: auto minmax\(0, 1fr\)/);
+  assert.match(css, /\.w3d-card-facts dd \{[^}]*min-width: 0[^}]*overflow-wrap: anywhere/);
 });

@@ -562,8 +562,7 @@ test('the card says what an agent holds: its chain-of-command mark and the rooms
     assert.ok(art.cells.every(c => /^#[0-9a-f]{6}$/.test(c.fill) && c.x >= 0 && c.x < 9 && c.y >= 0 && c.y < 7), kind);
   }
   assert.equal(insigniaCells('crown'), null);
-  // The card draws them under its status line.
+  // The card's box of facts is between its head and its actions.
   const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
-  assert.match(read('../src/dashboard_static/world/hud.js'), /d\.cardStatus, d\.cardQuals, d\.cardKey/);
-  assert.match(read('../src/dashboard_static/world/view.js'), /drawQualifications\(operator \? null : qualifications\(/);
+  assert.match(read('../src/dashboard_static/world/hud.js'), /d\.cardFacts, d\.cardBody/);
 });

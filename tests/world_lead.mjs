@@ -174,13 +174,14 @@ test('the card sends the shared requests and speaks the shared words', () => {
   assert.match(failureText('lead', 'Vega', { message: 'nope' }), /Could not make Vega a Leader: nope/);
 });
 
-test('the card says Chief of Staff or Leader beside harness and model, with fallback to lead boolean', () => {
-  assert.match(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'chief_of_staff' }, {}).runs, /^Chief of Staff · claude_code · opus/);
-  assert.match(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'lead' }, {}).runs, /^Leader · claude_code · opus/);
-  assert.match(describeAgent(null, { role: 'chief_of_staff' }).runs, /^Chief of Staff · /);
-  assert.match(describeAgent(null, { lead: true }).runs, /^Leader · /);
-  assert.doesNotMatch(describeAgent({ modelName: 'opus' }, {}).runs, /Leader|Chief of Staff/);
-  assert.doesNotMatch(describeAgent({ role: 'chief_of_staff', modelName: 'opus' }, { operator: true }).runs, /Chief of Staff/);
+test('the card takes the role from the record, with fallback to the lead boolean, and says it in no other fact', () => {
+  assert.equal(describeAgent({ harnessName: 'claude_code', modelName: 'opus', role: 'chief_of_staff' }, {}).role, 'chief_of_staff');
+  assert.equal(describeAgent({ role: 'lead' }, {}).role, 'lead');
+  assert.equal(describeAgent(null, { role: 'chief_of_staff' }).role, 'chief_of_staff');
+  assert.equal(describeAgent(null, { lead: true }).role, 'lead');
+  assert.equal(describeAgent({ role: 'chief_of_staff' }, { operator: true }).role, 'member');
+  const { role, ...facts } = describeAgent({ modelName: 'opus', role: 'lead' }, {});
+  assert.doesNotMatch(Object.values(facts).join(' '), /Leader|Chief of Staff/);
 });
 
 test('/chief, /lead, /member (and /unlead synonym) parse, are in /help, work on the island, and call the same endpoint', () => {

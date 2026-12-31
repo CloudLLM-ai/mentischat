@@ -55,7 +55,7 @@ function sync() {
     styles();
     slot.replaceChildren();
     shown = roomFromHash();
-    current = mount(slot, { api, room: shown, systemRooms: window.SYSTEM_ROOMS });
+    current = mount(slot, { api, room: shown, systemRooms: window.MentisAgents?.SYSTEM_ROOMS });
   } else if (current && wanted) {
     // Already open: a new `#world/ROOM` (the Rooms page's View in World) walks into that room.
     const room = roomFromHash();

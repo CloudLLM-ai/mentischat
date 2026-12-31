@@ -30,7 +30,7 @@ test('only the system room gets the fixed stadium, with no private fence or movi
   for (const name of [system, 'Leaders-League Stadium']) {
     for (const value of [undefined, null, 'other']) assert.notEqual(buildingFor({ name, system: value }).type, 'stadium');
   }
-  const b = buildingFor(league);
+  const b = buildingFor({ ...league, title: 'Leaders-League Stadium' });
   assert.equal(b.type, 'stadium');
   assert.equal(b.sign, 'Leaders-League Stadium');
   assert.equal(b.moving.length, 0);

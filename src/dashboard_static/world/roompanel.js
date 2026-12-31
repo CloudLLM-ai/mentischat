@@ -90,7 +90,7 @@ export class RoomPanel {
     root.append(this.dialog);
   }
 
-  open(hall) {
+  open(hall, title = hall) {
     if (!hall || this.dialog.open) return;
     this.session = { hall };
     this.reason = this.picker = null;
@@ -98,7 +98,7 @@ export class RoomPanel {
     this.body.disabled = false;
     this.status.textContent = 'Loading…';
     this.status.className = '';
-    this.title.textContent = hall;
+    this.title.textContent = title;
     this.dialog.showModal();
     this.refresh();
   }
@@ -172,7 +172,7 @@ export class RoomPanel {
     const focused = document.activeElement;
     const focus = this.body.contains(focused) && focused.getAttribute('aria-label');
     const selected = this.picker?.value;
-    this.title.textContent = m.room;
+    this.title.textContent = this.systemRooms[m.system]?.title ?? m.room;
     this.body.replaceChildren(el('strong', { text: m.state.join(' · ') }), el('p', { text: m.description }));
     if (m.paused) this.body.append(el('p', { text: 'Only admins can post. Nobody can join.' }));
 

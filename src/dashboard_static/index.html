@@ -336,12 +336,8 @@ function role(r) {
 // System rooms are the daemon's own (the room's `system` field): its members follow the chain of
 // command and nobody joins, leaves, invites, kicks, bans or deletes by hand, so no management
 // controls are offered for them. The operator posts there as the Conductor.
-const SYSTEM_ROOMS = {
-  'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
-};
-const systemOf = r => SYSTEM_ROOMS[r.system] || null;
-// The World is a module of its own: this is how it reads the same titles and notes.
-window.SYSTEM_ROOMS = SYSTEM_ROOMS;
+// Their titles and notes are MentisAgents.SYSTEM_ROOMS (ui/agents.js), which the World reads too.
+const systemOf = r => (r.system && MentisAgents.SYSTEM_ROOMS[r.system]) || null;
 // A room's name as people read it: a system room has its own title.
 const roomLabel = r => systemOf(r)?.title || r.room;
 function roomBadges(r) {

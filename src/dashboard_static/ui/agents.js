@@ -13,6 +13,14 @@
   const text = v => String(v == null ? '' : v).toLowerCase();
   const display = a => (a.directory && a.directory.display) || a.name;
 
+  // What the dashboard says of each system room (the overview's `system` field): the title people
+  // read in place of its name, and why it has no management controls. The World reads it too.
+  const SYSTEM_ROOMS = {
+    'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
+  };
+  // A room's name as people read it, for a system room's `system` field or its name.
+  const titleOf = (system, room) => (SYSTEM_ROOMS[system] && SYSTEM_ROOMS[system].title) || room;
+
   const ROLE_ORDER = { chief_of_staff: 0, lead: 1, member: 2 };
   const ROLE_SEARCH = { chief_of_staff: 'chief_of_staff chief of staff', lead: 'lead leader', member: 'member' };
   // The agent's chain-of-command role: `chief_of_staff`, `lead`, or `member` for every other
@@ -129,7 +137,7 @@
       const its = (Array.isArray(rooms) ? rooms : [])
         .filter(r => (r.members || []).some(m => lower(m.agent ?? m) === lower(who)));
       const sealed = its.filter(r => r.encrypted).map(r => r.room);
-      const system = its.filter(r => r.system).map(r => r.room);
+      const system = its.filter(r => r.system).map(r => titleOf(r.system, r.room));
       const n = typeof a.rooms === 'number' ? a.rooms : null;
       const where = n === null
         ? 'every room it is in where the operator can act'
@@ -175,7 +183,7 @@
     const skipped = Array.isArray(r.skipped) ? r.skipped : [];
     let text = `${r.agent} kicked from ${plural(kicked.length, 'room')}`;
     if (kicked.length) text += ': ' + kicked.join(', ');
-    if (skipped.length) text += '. Skipped ' + skipped.map(s => `${s.room} (${skipReason(s.reason)})`).join(', ');
+    if (skipped.length) text += '. Skipped ' + skipped.map(s => `${s.reason === 'system_room' ? titleOf(s.room, s.room) : s.room} (${skipReason(s.reason)})`).join(', ');
     return text;
   }
 
@@ -213,5 +221,5 @@
     return `The daemon did not answer. ${all ? 'Some agents' : 'The agent'} may have the message: check Mail before you send it again.`;
   }
 
-  return { COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, sendAllCopy, sendAllResult, sendFailure, noteTakeovers };
+  return { SYSTEM_ROOMS, COLUMNS, role, status, sortAgents, nextSort, filterAgents, confirmCopy, kickAllResult, holdsResult, sendAllCopy, sendAllResult, sendFailure, noteTakeovers };
 });

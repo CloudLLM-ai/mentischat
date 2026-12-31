@@ -101,8 +101,7 @@ function freeSpot(placed, x, w, h, want, top, bottom) {
   return spots[0] ?? start;
 }
 
-/** Show the World in `root`. `api(path, opts)` is the dashboard's JSON fetch, and `systemRooms`
- * its table of the daemon's own rooms. */
+/** `systemRooms` is the dashboard's table of the daemon's own rooms (ui/agents.js). */
 export function mount(root, { api, room = null, systemRooms = {} }) {
   const view = new WorldView(root, api, systemRooms);
   view.start(room);
@@ -124,7 +123,7 @@ class WorldView {
     this.api = api;
     this.systemRooms = systemRooms;
     this.stop = new AbortController();
-    this.world = createWorld();
+    this.world = createWorld(systemRooms);
     this.orbit = new OrbitCamera();
     this.mode = 'island';
     this.tips = [];
@@ -200,7 +199,7 @@ class WorldView {
     const d = this.dom = buildHud(this.root, {
       goTo: key => this.enterRoom(key),
       follow: key => this.setFollow(key),
-      controls: () => { this.held.clear(); this.roomPanel.open(this.hall); },
+      controls: () => { this.held.clear(); this.roomPanel.open(this.hall, this.world.rooms.get(this.hall)?.title); },
       back: () => this.leaveRoom(),
       topics: () => this.toggleTopics(),
       speak: () => this.openSay(),
@@ -425,7 +424,7 @@ class WorldView {
       el('button', { type: 'button', class: 'w3d-tray-item', 'data-id': item.id ?? '', title: 'Read the whole message', onclick: () => this.readReply(item) },
         el('span', { class: 'w3d-tray-who', text: item.from }),
         el('span', { class: 'w3d-tray-when', text: clock(item.ts ?? item.at) }),
-        el('span', { class: 'w3d-tray-where', text: item.room ?? 'direct to you' }),
+        el('span', { class: 'w3d-tray-where', text: item.room != null ? this.world.rooms.get(lower(item.room))?.title ?? item.room : 'direct to you' }),
         el('span', { class: 'w3d-tray-line', text: this.replyLine(item) })))));
     if (focused != null) [...d.trayList.querySelectorAll('button')].find(x => x.dataset.id === focused)?.focus({ preventScroll: true });
   }
@@ -460,15 +459,15 @@ class WorldView {
     const note = el('p', { class: 'w3d-tray-note', text: 'Loading the whole message…' });
     const back = el('button', { type: 'button', class: 'w3d-btn', text: '◀ Replies', title: 'Back to the list (Esc)', onclick: () => this.trayBack() });
     const room = item.room != null ? this.world.rooms.get(lower(item.room)) : null;
-    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.name}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
+    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.title}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
     // The dashboard's page for it, with the message marked (index.html reads `#rooms/ROOM/ID`, `#mail/AGENT/ID`).
     const href = item.id == null ? null : item.room != null ? `#rooms/${encodeURIComponent(item.room)}/${item.id}`
       : item.reason === 'direct' ? `#mail/${encodeURIComponent(item.from)}/${item.id}` : null;
-    const page = href ? el('a', { class: 'w3d-btn', href, text: item.room != null ? `Open in ${item.room}` : 'Open in Mail', title: 'Open it on the dashboard page, marked' }) : null;
+    const page = href ? el('a', { class: 'w3d-btn', href, text: item.room != null ? `Open in ${this.world.rooms.get(lower(item.room))?.title ?? item.room}` : 'Open in Mail', title: 'Open it on the dashboard page, marked' }) : null;
     d.trayRead.replaceChildren(
       el('div', { class: 'w3d-tray-actions' }, back, enter, page),
       el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: item.from }),
-        el('span', { class: 'w3d-d-when', text: `${item.room ?? `to ${item.to == null || lower(item.to) === lower(this.world.operator) ? 'you' : item.to}`} · ${clock(item.ts ?? item.at)}` })),
+        el('span', { class: 'w3d-d-when', text: `${item.room != null ? this.world.rooms.get(lower(item.room))?.title ?? item.room : `to ${item.to == null || lower(item.to) === lower(this.world.operator) ? 'you' : item.to}`} · ${clock(item.ts ?? item.at)}` })),
       text, note);
     back.focus({ preventScroll: true });
     if (item.id == null) { note.textContent = 'This message has no id to fetch it by.'; return; }
@@ -575,7 +574,7 @@ class WorldView {
         if (!p) continue;
         this.plotIndex.set(r.key, this.plots.length);
         const agents = agentsIn.get(r.key);
-        const plot = { ...p, system: r.system, members: agents, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused };
+        const plot = { ...p, system: r.system, members: agents, key: r.key, name: r.name, title: r.title, private: r.private, secure: r.secure, paused: r.paused };
         const was = before?.get(r.key);
         const shows = [r.name, r.system, sizeFor(agents), r.private, r.secure, r.paused].join('/');
         const building = was?.shows === shows ? was.building : buildingFor({ ...plot, agents });
@@ -800,7 +799,7 @@ class WorldView {
   fillRoomList() {
     const sel = this.dom.rooms;
     const rooms = [...this.world.rooms.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
-    const picks = rooms.map(r => [r.key, `${r.name}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}`]);
+    const picks = rooms.map(r => [r.key, `${r.title}${r.secure ? ' (sealed)' : r.paused ? ' (paused)' : r.private ? ' (private)' : ''}`]);
     // An unchanged list stays as it is: filling it again would take the focus from an open one.
     const key = JSON.stringify(picks);
     if (key === this.roomKey) return;
@@ -826,7 +825,7 @@ class WorldView {
     const room = this.world.rooms.get(key);
     if (!room) { this.toast(`The room ${key} is gone.`, false); return; }
     if (room.secure) {
-      this.toast(`The room ${room.name} is a sealed vault: end-to-end encrypted. The World shows that it exists and how busy it is, never what is said.`, false);
+      this.toast(`The room ${room.title} is a sealed vault: end-to-end encrypted. The World shows that it exists and how busy it is, never what is said.`, false);
       const i = this.plotIndex.get(key);
       if (i !== undefined) { this.focus = i; this.orbit.flyTo({ x: this.plots[i].x, z: this.plots[i].z, zoom: 22 }); }
       return;
@@ -864,14 +863,14 @@ class WorldView {
     this.frameHall();
     this.scene.clearFx();
     this.feed?.focusRoom(room.name);
-    this.dom.place.textContent = room.name;
+    this.dom.place.textContent = room.title;
     this.dom.back.hidden = false;
     this.dom.controls.hidden = false;
     this.noteTopics();
     this.dom.log.hidden = !this.dom.dialog.hidden;
     this.dom.scrub.hidden = false;
     for (const n of this.labelNodes) n.hidden = true;
-    this.announce(`Entered the room ${room.name}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
+    this.announce(`Entered the room ${room.title}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
     this.noteTipMode();
     try { history.replaceState(null, '', `#world/${encodeURIComponent(room.name)}`); } catch { /* sandboxed */ }
   }
@@ -1062,7 +1061,8 @@ class WorldView {
   /** The name of the room `name` is inside, on the island, else null. */
   indoors(name) {
     const home = this.mode === 'island' ? this.inside.get(lower(name)) : null;
-    return home ? this.world.rooms.get(home.room)?.name ?? null : null;
+    const room = home ? this.world.rooms.get(home.room) : null;
+    return room?.title ?? null;
   }
 
   /** Where `name` is drawn, `lift` tiles up; for one inside a building, its door. */
@@ -1560,13 +1560,13 @@ class WorldView {
       const room = plot && this.world.rooms.get(plot.key);
       if (!room) { tip.hidden = true; return; }
       const flags = [room.secure ? 'sealed vault (end-to-end encrypted)' : null, room.private ? 'private' : 'public', room.paused ? 'paused' : null].filter(Boolean).join(' · ');
-      tip.append(el('strong', { text: room.name }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
+      tip.append(el('strong', { text: room.title }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
         el('div', { class: 'w3d-tip-muted', text: room.secure ? 'Its words stay inside.' : 'Click to walk in' }));
     } else if (hit.agent != null) {
       const sp = this.spriteAt[hit.agent];
       const a = sp && this.world.agents.get(sp.key);
       if (!a) { tip.hidden = true; return; }
-      const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.name ?? r).slice(0, 6).join(', ');
+      const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.title ?? r).slice(0, 6).join(', ');
       tip.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
         el('div', { text: [presenceText({ listening: a.listening, awake: a.awake, ago: a.activeAt == null ? null : (performance.timeOrigin + performance.now() - a.activeAt) / 1000 }, a.operator), a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
         el('div', { class: 'w3d-tip-muted', text: rooms || 'in no room' }));
@@ -1824,7 +1824,7 @@ class WorldView {
           this.followed = null;
           this.orbit.flyTo({ x: p.x, z: p.z, zoom: Math.min(this.orbit.goal.zoom, 34) });
           const room = this.world.rooms.get(p.key);
-          this.announce(`The room ${p.name}: ${room?.members.length ?? 0} members${p.secure ? ', sealed vault' : p.paused ? ', paused' : p.private ? ', private' : ''}. Space enters.`);
+          this.announce(`The room ${room?.title ?? p.name}: ${room?.members.length ?? 0} members${p.secure ? ', sealed vault' : p.paused ? ', paused' : p.private ? ', private' : ''}. Space enters.`);
         }
         return;
       case ' ': case 'f':
@@ -1888,7 +1888,7 @@ class WorldView {
   /** The whole log, with the message under the cursor marked and in sight. */
   drawDialog() {
     const d = this.dom, log = this.log(), room = this.world.rooms.get(this.hall);
-    d.chatTitle.textContent = room ? room.name : '';
+    d.chatTitle.textContent = room ? room.title : '';
     d.chatState.textContent = room
       ? `${room.members.length} here · ${room.private ? 'private' : 'public'}${room.paused ? ' · paused: only admins can post' : ''}` : '';
     this.logDrawn = logState(log);
@@ -2197,8 +2197,8 @@ class WorldView {
     } else if (c.view === 'confirm') {
       // Kick all names the end-to-end encrypted and system rooms it will leave alone, from the World's rooms.
       const its = [...(a.rooms ?? [])].map(k => this.world.rooms.get(k));
-      const encrypted = its.filter(r => r?.secure).map(r => r.name);
-      const system = its.filter(r => r?.system).map(r => r.name);
+      const encrypted = its.filter(r => r?.secure).map(r => r.title);
+      const system = its.filter(r => r?.system).map(r => r.title);
       const copy = confirmCopy(c.pending, { ...(c.info ?? {}), name: c.name, rooms: c.info?.rooms ?? a.rooms?.size, encrypted, system }, room);
       body.push(el('h3', { class: 'w3d-card-q', text: copy.title }), ...copy.body.map(t => el('p', { class: 'w3d-card-p', text: t })),
         el('div', { class: 'w3d-card-row' }, btn('Cancel', 'cancel', () => this.cardBack()), btn(copy.button, 'confirm', () => this.runAction(c.pending), 'w3d-danger')));
@@ -2251,8 +2251,10 @@ class WorldView {
     c.view = 'busy';
     this.drawCard();
     try {
-      const reply = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
+      const answer = await this.api(req.path, { method: 'POST', body: JSON.stringify(req.body) });
       this.overview = null;
+      // Kick all's skipped rooms are told under the titles people read.
+      const reply = answer?.skipped ? { ...answer, skipped: answer.skipped.map(s => ({ ...s, room: this.world.rooms.get(lower(s.room))?.title ?? s.room })) } : answer;
       this.toast(resultText(id, c.name, room, reply), true, holdsResult(id, reply));
       this.announce(resultText(id, c.name, room, reply));
       if (this.card === c) this.closeCard();
@@ -2312,7 +2314,7 @@ class WorldView {
     const run = async () => { if (await this.perform(cmd, room)) done(); };
     if (!copy) return run();
     this.askFirst(copy, anchor, input, () => {
-      if (this.cardRoom()?.key !== room.key) { this.toast(`Not done: ${room.name} is not open any more.`, false); return; }
+      if (this.cardRoom()?.key !== room.key) { this.toast(`Not done: ${room.title} is not open any more.`, false); return; }
       run();
     });
     return undefined;
@@ -2331,7 +2333,7 @@ class WorldView {
 
   labelSay(room) {
     const d = this.dom, who = CONDUCTOR;
-    d.sayLabel.textContent = room ? `${who} to ${room.name}` : `${who} to every room (/broadcast)`;
+    d.sayLabel.textContent = room ? `${who} to ${room.title}` : `${who} to every room (/broadcast)`;
     d.sayInput.placeholder = room ? 'Say something, or / for commands' : 'Type a broadcast; it rings in every room';
   }
 

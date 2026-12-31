@@ -1,14 +1,16 @@
 // Run with node --test tests/world_system_room.mjs. In a system room the daemon refuses every change
 // to members, so neither the World nor the dashboard's boxes offer or send one.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
 import { agentActionSections, confirmCopy, resultText } from '../src/dashboard_static/world/agentmenu.js';
+import { buildingFor } from '../src/dashboard_static/world/buildings.js';
 import * as commands from '../src/dashboard_static/world/commands.js';
 import { roomControls, RoomPanel } from '../src/dashboard_static/world/roompanel.js';
+import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
 
 const MentisAgents = createRequire(import.meta.url)('../src/dashboard_static/ui/agents.js');
 const read = path => readFileSync(new URL(`../src/dashboard_static/${path}`, import.meta.url), 'utf8');
@@ -92,7 +94,7 @@ test('the agent card offers no room change there, and keeps the rest', () => {
 test('Kick all says why it left a system room, in words', () => {
   const reply = { agent: 'Ada', kicked: ['ops'], skipped: [{ room: 'leaders-league', reason: 'system_room' }] };
   for (const text of [resultText('kick-all', 'Ada', null, reply), MentisAgents.kickAllResult(reply)]) {
-    assert.match(text, /leaders-league \(a system room, which follows the chain of command\)/);
+    assert.match(text, /\(a system room, which follows the chain of command\)/);
   }
 });
 
@@ -146,17 +148,16 @@ test('the Rooms page box offers no room command there and sends none', async () 
   assert.deepEqual(said, [[commands.SYSTEM_ROOM_REFUSAL, false]]);
 });
 
-test('a system_room answer is a sentence on both pages, and the World gets the page\'s table', async () => {
+test('a system_room answer is a sentence on both pages, and the World gets the shared table', async () => {
   const refused = async () => ({ ok: false, status: 403, text: async () => '{"error":"system_room","room":"leaders-league"}' });
   const context = page();
   context.fetch = refused; // only now, so that the page's own first requests stay unanswered
   await assert.rejects(context.api('/rooms/leaders-league/kick'), e => e.message === commands.SYSTEM_ROOM_REFUSAL && e.code === 'system_room');
-  assert.equal(context.window.SYSTEM_ROOMS['leaders-league'].title, 'Leaders-League Stadium');
 
   const source = read('world/world.js');
   const api = new Function('fetch', 'SYSTEM_ROOM_REFUSAL', `return ${source.match(/async function api[\s\S]*?\n}\n/)[0]}`)(refused, commands.SYSTEM_ROOM_REFUSAL);
   await assert.rejects(api('/x'), e => e.message === commands.SYSTEM_ROOM_REFUSAL && e.code === 'system_room');
-  assert.match(source, /systemRooms: window\.SYSTEM_ROOMS/);
+  assert.match(source, /systemRooms: window\.MentisAgents\?\.SYSTEM_ROOMS/);
 });
 
 // Kick all asks only about the rooms it can leave: the daemon refuses the system room, so the
@@ -173,7 +174,7 @@ test('the Agents page Kick all question leaves the system room out of the count 
   const said = asked(MentisAgents.confirmCopy('kick-all', { name: 'Ada', rooms: 3 }, rooms).paragraphs);
   assert.match(said, /removed from 1 of its 3 rooms/);
   assert.match(said, /The room vault is end-to-end encrypted: the operator is not an admin there, so Ada stays\./);
-  assert.match(said, /The room leaders-league is a system room, which follows the chain of command, so Ada stays\./);
+  assert.match(said, /The room Leaders-League Stadium is a system room, which follows the chain of command, so Ada stays\./);
   assert.match(said, /Any other room the kick fails in is listed afterwards\./);
 });
 
@@ -183,4 +184,100 @@ test('the World card Kick all question does the same, from the rooms the World k
   assert.match(said, /The room leaders-league is a system room, which follows the chain of command, so Ada stays\./);
   assert.doesNotMatch(said, /encrypted/);
   assert.match(read('world/view.js'), /confirmCopy\(c\.pending, \{.*\bsystem \}, room\)/);
+});
+
+// One title, written once, wherever a person reads the room's name. Commands and addresses keep
+// the real name.
+const TITLE = 'Leaders-League Stadium';
+
+test('the title is written in one file, and both pages read it from there', () => {
+  const root = new URL('../src/dashboard_static/', import.meta.url);
+  const written = readdirSync(root, { recursive: true })
+    .filter(f => /\.(js|html)$/.test(f) && !f.includes('vendor') && readFileSync(new URL(f, root), 'utf8').includes(TITLE));
+  assert.deepEqual(written, ['ui/agents.js']);
+  assert.equal(MentisAgents.SYSTEM_ROOMS['leaders-league'].title, TITLE);
+  assert.match(read('index.html'), /const systemOf = r => \(r\.system && MentisAgents\.SYSTEM_ROOMS\[r\.system\]\) \|\| null;/);
+});
+
+const viewSource = read('world/view.js');
+const Hall = new Function('el', 'lower', 'CONDUCTOR', 'logState', 'actionRequest', 'resultText', 'holdsResult',
+  `return class { ${['labelSay', 'fillRoomList', 'indoors', 'drawDialog'].map(n => method(viewSource, n)).join('')}
+    async ${method(viewSource.replace('  async runAction(', '  runAction('), 'runAction').trimStart()} };`)(
+  (tag, props = {}, ...children) => ({ tag, ...props, children }), name => String(name).toLowerCase(), 'Conductor', () => '',
+  () => ({ path: '/agents/Ada/kick-all', body: {} }), resultText, () => true);
+
+// The World's own model of a league and an ordinary room, as the feed's snapshot makes it.
+function world() {
+  const w = createWorld(MentisAgents.SYSTEM_ROOMS);
+  reduce(w, { type: 'snapshot', data: { rooms: [{ room: 'leaders-league', system: 'leaders-league', private: true }, { room: 'ops' }] } });
+  return w;
+}
+
+function hallView() {
+  const picks = [], said = [];
+  return Object.assign(new Hall(), {
+    picks, said,
+    world: world(),
+    mode: 'island', hall: 'leaders-league', inside: new Map([['ada', { room: 'leaders-league' }]]),
+    log: () => [],
+    dom: {
+      sayLabel: {}, sayInput: {}, chatTitle: {}, chatState: {}, dLog: { replaceChildren() {} },
+      rooms: { replaceChildren: (...nodes) => picks.push(...nodes) },
+    },
+  });
+}
+
+test('a system room in the World carries the title and keeps its name, from a snapshot and when founded', () => {
+  const league = world().rooms.get('leaders-league');
+  assert.deepEqual([league.title, league.name], [TITLE, 'leaders-league']);
+  assert.equal(world().rooms.get('ops').title, 'ops');
+  const w = createWorld(MentisAgents.SYSTEM_ROOMS);
+  reduce(w, { type: 'room', data: { room: 'leaders-league', change: 'created', system: 'leaders-league' } });
+  assert.equal(w.rooms.get('leaders-league').title, TITLE);
+});
+
+test('the hall, the room list and the box call it by its title, and other rooms by their names', () => {
+  const v = hallView();
+  v.labelSay(v.world.rooms.get('leaders-league'));
+  assert.equal(v.dom.sayLabel.textContent, `Conductor to ${TITLE}`);
+  v.fillRoomList();
+  assert.deepEqual(v.picks.slice(1).map(o => [o.value, o.text]), [['leaders-league', `${TITLE} (private)`], ['ops', 'ops']]);
+  assert.equal(v.indoors('Ada'), TITLE);
+  v.drawDialog();
+  assert.equal(v.dom.chatTitle.textContent, TITLE);
+  assert.match(viewSource, /this\.dom\.place\.textContent = room\.title;/);
+  assert.match(viewSource, /history\.replaceState\(null, '', `#world\/\$\{encodeURIComponent\(room\.name\)\}`\)/);
+});
+
+test('the World card tells the Kick all result with the title', async () => {
+  const v = hallView();
+  Object.assign(v, {
+    card: { key: 'ada', name: 'Ada' }, cardRoom: () => null, drawCard() {}, closeCard() {}, announce() {},
+    toast: text => v.said.push(text),
+    api: async () => ({ agent: 'Ada', kicked: [], skipped: [{ room: 'leaders-league', reason: 'system_room' }] }),
+  });
+  await v.runAction('kick-all');
+  assert.match(v.said[0], new RegExp(`skipped ${TITLE} \\(a system room`));
+});
+
+test('the Manage panel is titled with it while it loads and once drawn', t => {
+  const p = panel(t, () => new Promise(() => {}));
+  p.systemRooms = MentisAgents.SYSTEM_ROOMS;
+  p.open('leaders-league', TITLE);
+  assert.equal(p.title.textContent, TITLE);
+  p.render(roomControls(overview('leaders-league'), 'leaders-league'));
+  assert.equal(p.title.textContent, TITLE);
+});
+
+test('the stadium sign is the title the room carries', () => {
+  assert.equal(buildingFor({ name: 'leaders-league', system: 'leaders-league', title: TITLE }).sign, TITLE);
+  assert.match(viewSource, /name: r\.name, title: r\.title,/);
+});
+
+test('the Agents page asks and answers Kick all with the title, and the World asks with it', () => {
+  const league = { room: 'leaders-league', system: 'leaders-league', members: [{ agent: 'ada' }] };
+  assert.match(asked(MentisAgents.confirmCopy('kick-all', { name: 'Ada', rooms: 1 }, [league]).paragraphs), /The room Leaders-League Stadium is a system room/);
+  const reply = { agent: 'Ada', kicked: [], skipped: [{ room: 'leaders-league', reason: 'system_room' }] };
+  assert.match(MentisAgents.kickAllResult(reply), new RegExp(`${TITLE} \\(a system room`));
+  assert.match(viewSource, /const system = its\.filter\(r => r\?\.system\)\.map\(r => r\.title\);/);
 });

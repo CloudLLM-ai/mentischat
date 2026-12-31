@@ -351,9 +351,38 @@ function setNav() {
 }
 
 const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings', 'unread'];
+
+// Where the dashboard was last, kept in this browser: a view and the room, agent or hall it
+// showed (never a highlighted message). It opens there again when it is opened with no page in
+// the address: after the PIN, after the browser was closed, or after a session lapsed.
+const LAST_PAGE_KEY = 'mentis-last-page';
+function pageToRemember(hash) {
+  const parts = String(hash || '').replace(/^#/, '').split('/');
+  if (!parts[0] || !VIEWS.includes(parts[0])) return null;
+  if (!parts[1]) return parts[0];
+  let arg;
+  try { arg = decodeURIComponent(parts[1]); } catch (_) { return null; }
+  return arg ? `${parts[0]}/${enc(arg)}` : parts[0];
+}
+function rememberPage() {
+  const page = pageToRemember(location.hash);
+  if (page) try { localStorage.setItem(LAST_PAGE_KEY, page); } catch (_) {}
+}
+function restorePage() {
+  if (String(location.hash || '').replace(/^#/, '')) return;
+  try {
+    const page = pageToRemember(localStorage.getItem(LAST_PAGE_KEY));
+    if (!page || page === 'overview') return;
+    const url = new URL(location.href);
+    url.hash = page;
+    history.replaceState(null, '', url.pathname + url.search + url.hash);
+  } catch (_) {}
+}
+
 function route() {
   renderSeq++;
   state.newRoom = false;
+  rememberPage();
   const { view, arg, msg } = parseHash(location.hash);
   if (state.note.result?.ok) state.note.result = null;
   state.view = VIEWS.includes(view) ? view : view === 'operator' ? 'settings' : 'overview';
@@ -2394,6 +2423,7 @@ function showSignInAlert() {
   try { history.replaceState(null, '', location.pathname + location.hash); } catch (_) {}
 }
 showSignInAlert();
+restorePage();
 
 document.addEventListener('toggle', ev => {
   const d = ev.target;

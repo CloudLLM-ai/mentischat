@@ -284,9 +284,11 @@ impl fmt::Display for StoreError {
             ),
             Self::Corrupt(what) => write!(
                 f,
-                "the database is damaged: {what}. It was left as it was; restore a copy \
-                 (mentischat.db.pre-0.6.0 is the one made before the upgrade) or move the file \
-                 away to start fresh"
+                "the database is damaged: {what}. It was left as it was; restore a copy or move \
+                 the file away to start fresh. Upgrades leave mentischat.db.pre-0.6.0, then .2, \
+                 .3 and so on beside it, with keys.jsonl copies of the same numbers: use the pair \
+                 the last upgrade's log line names (backup=, registry_backup=), as the highest \
+                 number is not always the latest"
             ),
             Self::AfterCommit(what) => write!(
                 f,

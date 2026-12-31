@@ -215,9 +215,11 @@ function* streets(g, land, { plots, ways, lamps, stage }) {
   for (const p of plots) {
     yield;
     const x = p.x * TILE, z = p.z * TILE;
-    g.box(x - FOOTER, 0, z - FOOTER, 2 * FOOTER, 1.4, 2 * FOOTER, FOOTER_STONE, [KIND.roof, 0, 0, 0.4]);
-    if (!p.private) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) sapling(g, x + a * SAPLING, 1.4, z + b * SAPLING, GREENS[1]);
+    const width = p.halfWidth ?? FOOTER;
+    g.box(x - width, 0, z - FOOTER, 2 * width, 1.4, 2 * FOOTER, FOOTER_STONE, [KIND.roof, 0, 0, 0.4]);
+    if (!p.private && !p.halfWidth) for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) sapling(g, x + a * SAPLING, 1.4, z + b * SAPLING, GREENS[1]);
     land.take(x, z, FOOTER + 2);
+    if (width > FOOTER) for (const side of [-1, 1]) land.take(x + side * (width - FOOTER), z, FOOTER + 2);
   }
 }
 

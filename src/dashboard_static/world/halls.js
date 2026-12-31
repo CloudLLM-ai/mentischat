@@ -9,6 +9,8 @@
 // agents come and go: nobody moves for a newcomer, and only those whose table is gone, or a
 // leader going to the head table, change places.
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
+import { isStadium } from './layout.js';
+import { courts, stands } from './stadium.js';
 import { TOPIC_AREA } from './topics.js';
 
 /** The smallest hall reaches this far from its middle, and a wall stands this high. */
@@ -138,11 +140,12 @@ function middleOut(n) {
  * seat's; `tables` lists the middle `{ x, z }` of each table, the head table first, and `cap` how
  * many sit at one (with one table, all of them).
  */
-export function hallSize(seats) {
+export function hallSize(seats, room = {}) {
+  const bank = isStadium(room) ? { stands: 18 / TILE } : {};
   const count = Math.max(0, seats | 0), n = Math.max(1, Math.ceil(count / TABLE_SEATS));
   if (n === 1) {
     const table = tableOf(count);
-    return { half: Math.max(HALF, table + 44) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables: [{ x: 0, z: 0 }], cap: Math.max(1, count) };
+    return { ...bank, half: Math.max(HALF, table + (bank.stands ? 64 : 44)) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables: [{ x: 0, z: 0 }], cap: Math.max(1, count) };
   }
   const table = tableOf(TABLE_SEATS), ring = table + RING, pitch = ring * 2 + AISLE;
   const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols);
@@ -154,7 +157,7 @@ export function hallSize(seats) {
     const row = Math.floor(t / cols), col = order[t % cols];
     return { x: (-wide / 2 + ring + col * pitch) / TILE, z: (front - row * pitch) / TILE };
   });
-  return { half: half / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables, cap: TABLE_SEATS };
+  return { ...bank, half: half / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables, cap: TABLE_SEATS };
 }
 
 /** The way seat `i` of `seats` lies from the middle of the table: an angle from the x axis. The
@@ -290,6 +293,13 @@ function against(g, name, x, z) {
 /** Wall `w` (0 the back, 1 the left, 2 the front with the door, 3 the right) with all on it,
  * drawn along x at the back and then turned to its side. */
 function wall(w, look, half, room, mark) {
+  const angle = (w * Math.PI) / 2;
+  const face = geo => ({ geo: geo.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) });
+  if (isStadium(room)) {
+    const bank = stands(w, half);
+    if (w === 0) sign(bank, mark, -5, !!room.private);
+    return face(bank);
+  }
   const g = new Geo(), z = -5, { paper, fit } = look, front = w === 2;
   if (front) {
     g.box(-half, 0, z, half - 16, WALL, 5, paper, EDGE).box(16, 0, z, half - 16, WALL, 5, paper, EDGE).box(-16, 40, z, 32, WALL - 40, 5, paper, EDGE)
@@ -318,8 +328,7 @@ function wall(w, look, half, room, mark) {
   // their ends.
   const [inner, outer] = w === 0 ? [40, 72 + far] : front ? [60, 88 + far] : [44, 80 + far];
   for (let x = inner + 110; x < outer - 50; x += 110) for (const at of [-x, x]) window_(g, at, z, room.paused);
-  const angle = (w * Math.PI) / 2;
-  return { geo: g.place(angle, -Math.sin(angle) * half, -Math.cos(angle) * half), x: Math.sin(angle), z: Math.cos(angle) };
+  return face(g);
 }
 
 /**
@@ -329,6 +338,9 @@ function wall(w, look, half, room, mark) {
  * middle of the room.
  */
 export function hallFor(type, colors, room, mark, seats = null) {
-  const look = INTERIORS[type], size = hallSize(colors.length), half = size.half * TILE;
-  return { fixed: furnishings(look, size, colors, seats), walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
+  const look = INTERIORS[type], size = hallSize(colors.length, room), half = size.half * TILE;
+  const fixed = isStadium(room)
+    ? courts(size, colors.map((color, i) => ({ ...seatAt(size, seats ? seats[i] : i), color })))
+    : furnishings(look, size, colors, seats);
+  return { fixed, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room, mark)) };
 }

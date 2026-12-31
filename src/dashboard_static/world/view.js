@@ -561,7 +561,7 @@ class WorldView {
     const rooms = [...w.rooms.values()];
     // A building's plot and size go by the agents in its room; the Operator is not counted.
     const agentsIn = new Map(rooms.map(r => [r.key, r.members.filter(m => !w.agents.get(lower(m))?.operator).length]));
-    const key = rooms.map(r => `${r.key}:${r.lot}:${agentsIn.get(r.key)}:${+r.private}${+r.secure}${+r.paused}`).join('|');
+    const key = rooms.map(r => `${r.key}:${r.lot}:${r.system}:${agentsIn.get(r.key)}:${+r.private}${+r.secure}${+r.paused}`).join('|');
     if (key !== this.layoutKey || force) {
       this.layoutKey = key;
       const { plots, radius, ...plan } = this.planFor(rooms);
@@ -577,9 +577,9 @@ class WorldView {
         if (!p) continue;
         this.plotIndex.set(r.key, this.plots.length);
         const agents = agentsIn.get(r.key);
-        const plot = { ...p, members: agents, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused };
+        const plot = { ...p, system: r.system, members: agents, key: r.key, name: r.name, private: r.private, secure: r.secure, paused: r.paused };
         const was = before?.get(r.key);
-        const shows = [r.name, sizeFor(agents), r.private, r.secure, r.paused].join('/');
+        const shows = [r.name, r.system, sizeFor(agents), r.private, r.secure, r.paused].join('/');
         const building = was?.shows === shows ? was.building : buildingFor({ ...plot, agents });
         let { born, from } = was ?? { born: before ? this.time : -1e6, from: 0.02 };
         if (was && was.building.size !== building.size) [born, from] = [this.time, was.building.height / building.height];
@@ -619,7 +619,7 @@ class WorldView {
 
   /** The island's plan, worked out again only when the rooms or their lots change. */
   planFor(rooms) {
-    const names = rooms.map(r => `${r.name}:${r.lot}`).sort().join('\n');
+    const names = rooms.map(r => `${r.name}:${r.lot}:${r.system}`).sort().join('\n');
     if (names !== this.plotNames) {
       this.plotNames = names;
       this.laid = planIsland(rooms);
@@ -788,10 +788,10 @@ class WorldView {
    * when the room's members or leaders change. */
   seating(room) {
     const names = this.seated(room), leaders = leaderKeys(this.world, room.key);
-    const key = [names.map(lower).join('|'), [...leaders].join('|')].join('\n');
+    const key = [room.system, names.map(lower).join('|'), [...leaders].join('|')].join('\n');
     const was = this.seatings?.get(room.key);
     if (was?.key === key) return was;
-    const plan = { key, names, seats: seatHall(names, leaders, was?.seats), size: hallSize(names.length) };
+    const plan = { key, names, seats: seatHall(names, leaders, was?.seats), size: hallSize(names.length, room) };
     (this.seatings ??= new Map()).set(room.key, plan);
     return plan;
   }
@@ -1278,7 +1278,7 @@ class WorldView {
     if (Math.hypot(next.x, next.z) > this.radius + 1) return;
     for (let i = 0; i < this.plots.length; i++) {
       const p = this.plots[i], half = solidHalf(p.building.size);
-      if (Math.abs(next.x - p.x) < half && Math.abs(next.z - p.z) < half) {
+      if (Math.abs(next.x - p.x) < (p.halfWidth ? p.halfWidth / TILE : half) && Math.abs(next.z - p.z) < half) {
         // Walking into the front door goes in; any other wall stops.
         if (entersDoor(p, p.building.size, this.op, next)) {
           this.held.clear();
@@ -1292,7 +1292,7 @@ class WorldView {
 
   walkHall(next) {
     const H = this.hallHalf;
-    const step = hallStep(next.x, next.z, H);
+    const step = hallStep(next.x, next.z, H, this.hallPlan.size.stands);
     if (step === 'leave') { this.held.clear(); this.leaveRoom(); return; }
     if (step === 'blocked') return;
     // The tables of the hall as laid stand in the way; the aisles between them are walked.
@@ -1321,14 +1321,16 @@ class WorldView {
     for (const [i] of order) {
       if (used >= MAX_LABELS) break;
       const p = this.plots[i];
-      const at = s.project(p.x, p.height + 1.2, p.z);
+      const at = s.project(p.x, p.height + (p.halfWidth ? 2.6 : 1.2), p.z);
       if (!at || at.x < -60 || at.y < -20 || at.x > width + 60 || at.y > height + 20) continue;
       let node = this.labelNodes[used];
       if (!node) { node = el('div', { class: 'w3d-label' }); layer.append(node); this.labelNodes.push(node); }
-      if (node.dataset.key !== p.key) {
+      const sign = p.building.sign ?? p.name;
+      if (node.dataset.key !== p.key || node.dataset.sign !== sign) {
+        node.dataset.sign = sign;
         node.dataset.key = p.key;
         // The signs: locked, then paused; the stylesheet shows those the room's classes ask for.
-        node.replaceChildren(el('i', { class: 'w3d-sign-lock' }), el('i', { class: 'w3d-sign-pause' }), p.name);
+        node.replaceChildren(el('i', { class: 'w3d-sign-lock' }), el('i', { class: 'w3d-sign-pause' }), sign);
       }
       // A room can be paused or resumed while its tag stays on screen.
       node.classList.toggle('w3d-label-locked', !!(p.private || p.secure));

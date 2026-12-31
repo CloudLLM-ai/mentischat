@@ -131,7 +131,7 @@ function applySnapshot(world, data, now) {
     const prev = oldRooms.get(lower(name));
     const room = roomRecord(name);
     Object.assign(room, {
-      private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
+      system: r.system ?? null, private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
       lastId: Number(r.lastId) || 0, lot: lotOf(r), basePerMinute: Number(r.perMinute) || 0, baseAt: now,
       traffic: prev ? prev.traffic : [], log: prev ? prev.log : [], topics: normalizeTopics(r.topics),
     });
@@ -280,6 +280,7 @@ export function reduce(world, event, now = Date.now(), replay = false) {
       if (data.change === 'created') {
         if (!world.rooms.has(key)) {
           const room = roomRecord(String(data.room));
+          room.system = data.system ?? null;
           room.private = !!data.private; room.secure = !!data.secure; room.lot = lotOf(data); room.baseAt = now;
           room.topics = normalizeTopics(data.topics);
           world.rooms.set(key, room);

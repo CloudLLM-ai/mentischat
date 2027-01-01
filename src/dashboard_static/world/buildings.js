@@ -5,7 +5,8 @@
 // facing +z. Its type follows the room's name, its width and height the number of agents in it,
 // and its colours and rooftop a hash of the name, so two rooms of one type and size differ.
 import { stadium } from './stadium.js';
-import { isStadium, seedOf } from './layout.js';
+import { mansion, MANSION_HEIGHT } from './mansion.js';
+import { isMansion, isStadium, seedOf } from './layout.js';
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, GREENS, glow, widened, sapling } from './geo.js';
 
 /** The five sizes a building grows through, each holding up to `most` agents: `wide` scales the
@@ -541,6 +542,11 @@ export function buildingFor(room) {
     const geo = stadium();
     return { type: 'stadium', sign: room.title ?? room.name, size: SIZES.length - 1,
       geo, moving: [], height: 61 / TILE, ground: groundOf(geo) };
+  }
+  if (isMansion(room)) {
+    const geo = mansion();
+    return { type: 'mansion', sign: room.title ?? room.name, size: SIZES.length - 1,
+      geo, moving: [], height: MANSION_HEIGHT / TILE, ground: groundOf(geo) };
   }
   const hash = seedOf(room.name), type = typeFor(room.name, room.secure), size = sizeFor(room.agents ?? 0);
   const { wide, rise } = SIZES[size], shut = !!room.paused;

@@ -9,8 +9,9 @@
 // agents come and go: nobody moves for a newcomer, and only those whose table is gone, or a
 // leader going to the head table, change places.
 import { Geo, KIND, TILE, TEAL, GOLD, SILVER, CORAL, WHITE, STONE, glow } from './geo.js';
-import { isStadium } from './layout.js';
+import { isMansion, isStadium } from './layout.js';
 import { courts, stands } from './stadium.js';
+import { ovalFloor, ovalWall } from './mansion.js';
 import { CLOCK_HEIGHT, CLOCK_WIDTH } from './clock.js';
 import { BIG_SCREEN } from './topics.js';
 
@@ -142,16 +143,18 @@ function middleOut(n) {
  * many sit at one (with one table, all of them).
  */
 export function hallSize(seats, room = {}) {
-  const bank = isStadium(room) ? { stands: 18 / TILE } : {};
+  const mansion = isMansion(room);
+  const bank = isStadium(room) || mansion ? { stands: 18 / TILE } : {};
   const count = Math.max(0, seats | 0), n = Math.max(1, Math.ceil(count / TABLE_SEATS));
   if (n === 1) {
     const table = tableOf(count);
-    return { ...bank, half: Math.max(HALF, table + (bank.stands ? 64 : 44)) / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables: [{ x: 0, z: 0 }], cap: Math.max(1, count) };
+    const half = mansion ? Math.max(136, table + 90) : Math.max(HALF, table + (bank.stands ? 64 : 44));
+    return { ...bank, half: half / TILE, table: table / TILE, chair: (table + 12) / TILE, height: 6 / TILE, tables: [{ x: 0, z: 0 }], cap: Math.max(1, count) };
   }
   const table = tableOf(TABLE_SEATS), ring = table + RING, pitch = ring * 2 + AISLE;
   const cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols);
   const wide = cols * pitch - AISLE, deep = rows * pitch - AISLE;
-  const half = Math.max(HALF, wide / 2 + SIDE, (deep + FRONT + SIDE) / 2);
+  const half = Math.max(HALF, wide / 2 + SIDE, (deep + FRONT + SIDE) / 2) + (mansion ? 32 : 0);
   // The rows from the door back, in the middle of the room the door's side and the back leave.
   const front = (SIDE - FRONT) / 2 + deep / 2 - ring, order = middleOut(cols);
   const tables = Array.from({ length: n }, (_, t) => {
@@ -309,6 +312,9 @@ function wall(w, look, half, room) {
     }
     return face(bank);
   }
+  if (isMansion(room)) {
+    return { geo: ovalWall(w, half, room.paused, sign, casing), x: Math.sin(angle), z: Math.cos(angle) };
+  }
   const g = new Geo(), z = -5, { paper, fit } = look, front = w === 2;
   if (front) {
     g.box(-half, 0, z, half - 16, WALL, 5, paper, EDGE).box(16, 0, z, half - 16, WALL, 5, paper, EDGE).box(-16, 40, z, 32, WALL - 40, 5, paper, EDGE)
@@ -351,12 +357,16 @@ function wall(w, look, half, room) {
  */
 export function hallFor(type, colors, room, seats = null) {
   const look = INTERIORS[type], size = hallSize(colors.length, room), half = size.half * TILE;
-  const fixed = isStadium(room)
+  const stadium = isStadium(room), mansion = isMansion(room);
+  const fixed = stadium
     ? courts(size, colors.map((color, i) => ({ ...seatAt(size, seats ? seats[i] : i), color })))
-    : furnishings(look, size, colors, seats);
+    : mansion
+      ? ovalFloor(size, seats, colors, seatAt)
+      : furnishings(look, size, colors, seats);
   // The clock hangs on the left wall, seen beside the screen as a hall opens. The stadium's side
-  // walls are stands, so its clock is on the scoreboard.
-  const on = isStadium(room) ? 0 : 1, turn = (on * Math.PI) / 2, out = 3.1 - half;
+  // walls are stands and the mansion's left curved wall holds the tall bay windows behind the desk,
+  // so both hang their clock on the back wall above the screen.
+  const on = stadium || mansion ? 0 : 1, turn = (on * Math.PI) / 2, out = 3.1 - half;
   const y = (on ? CLOCK_FOOT : BIG_SCREEN.top) + 1 + CLOCK_HEIGHT / 2;
   const clock = { wall: on, turn, at: [Math.sin(turn) * out, y, Math.cos(turn) * out] };
   return { fixed, clock, walls: [0, 1, 2, 3].map(w => wall(w, look, half, room)) };

@@ -181,6 +181,11 @@ async fn test_overview_tags_the_league_and_the_conductor_posts() {
     assert_eq!(status, 200);
     let o = overview(&app, &cookie).await;
     let rooms = o["rooms"].as_array().unwrap();
+    let mansion = rooms
+        .iter()
+        .find(|r| r["room"] == "chiefs-mansion")
+        .unwrap();
+    assert_eq!(mansion["system"], "chiefs-mansion");
     let league = rooms
         .iter()
         .find(|r| r["room"] == "leaders-league")
@@ -304,6 +309,11 @@ async fn test_the_event_stream_carries_the_system_field() {
         .trim();
     let snapshot: Value = serde_json::from_str(data).unwrap();
     let rooms = snapshot["rooms"].as_array().unwrap();
+    let mansion = rooms
+        .iter()
+        .find(|r| r["room"] == "chiefs-mansion")
+        .unwrap();
+    assert_eq!(mansion["system"], "chiefs-mansion");
     let league = rooms
         .iter()
         .find(|r| r["room"] == "leaders-league")

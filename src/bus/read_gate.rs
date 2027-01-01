@@ -233,14 +233,14 @@ async fn check_draining_writer(route: &'static str) {
             bus.register_key(&agent, key, &signature).await.unwrap();
         }
         // An agent cannot make itself a Leader, so the self route is a
-        // Leader stepping down and the register route asks for Member.
+        // Chief stepping down and the register route asks for Member.
         if route == "self" {
-            bus.operator_set_role(&agent, AgentRole::Lead)
+            bus.operator_set_role(&agent, AgentRole::ChiefOfStaff)
                 .await
                 .expect("promote");
         }
         let expected = match route {
-            "operator" => Some(AgentRole::Lead),
+            "operator" => Some(AgentRole::ChiefOfStaff),
             _ => None,
         };
         let write = || async {
@@ -262,7 +262,7 @@ async fn check_draining_writer(route: &'static str) {
                     .await
                     .map(drop),
                 "operator" => bus
-                    .operator_set_role(&agent, AgentRole::Lead)
+                    .operator_set_role(&agent, AgentRole::ChiefOfStaff)
                     .await
                     .map(drop),
                 _ => bus
@@ -292,15 +292,14 @@ async fn check_draining_writer(route: &'static str) {
             .join()
             .expect("close");
         if matches!(route, "self" | "operator") {
-            let league = bus
-                .state
-                .system_room(super::SystemRoom::LeadersLeague)
-                .unwrap();
-            assert_eq!(
-                league.inner.lock().members.contains_key("vega"),
-                expected.is_some(),
-                "{route}"
-            );
+            for which in super::SystemRoom::ALL {
+                let room = bus.state.system_room(which).expect("founded");
+                assert_eq!(
+                    room.inner.lock().members.contains_key("vega"),
+                    expected.is_some_and(|role| which.admits(role)),
+                    "{route} in {which}"
+                );
+            }
         }
         if route != "keeper" {
             assert_eq!(write().await.unwrap_err().code(), "shutting_down");

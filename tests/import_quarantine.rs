@@ -101,12 +101,12 @@ async fn test_a_legacy_import_quarantines_a_room_that_fails_verification() {
     .unwrap();
     let bus = open(dir.path()).unwrap();
     // Without operator keys neither the lobby adoption nor the system
-    // room's founder can be confirmed.
-    assert_eq!(bus.quarantined_rooms(), 2);
+    // rooms' founder can be confirmed.
+    assert_eq!(bus.quarantined_rooms(), 3);
     bus.close().await;
     let kept = quarantined(dir.path());
-    assert_eq!(kept.len(), 2);
-    for room in ["lobby", "leaders-league"] {
+    assert_eq!(kept.len(), 3);
+    for room in ["lobby", "chiefs-mansion", "leaders-league"] {
         assert!(kept
             .iter()
             .any(|(name, raw)| name == room && raw.contains(room)));
@@ -150,7 +150,7 @@ async fn test_quarantine_is_idempotent_across_repeated_starts() {
         .map(|(name, _)| name)
         .collect();
     names.sort();
-    assert_eq!(names, ["leaders-league", "lobby"]);
+    assert_eq!(names, ["chiefs-mansion", "leaders-league", "lobby"]);
 }
 
 /// Push an unsigned `operator` grant record into the journal of the room

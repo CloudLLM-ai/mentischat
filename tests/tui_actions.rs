@@ -47,12 +47,16 @@ fn pause() -> RoomAction {
 async fn participants_can_chat_but_only_admins_can_pause_and_resume() {
     let (_dir, bus, admin) = setup().await;
     let op = Operator::open(name("MyOperator"), None).unwrap();
-    assert_eq!(
-        bus.operator_view().await.unwrap().rooms[0]
-            .description
-            .as_deref(),
-        Some("A shared space")
-    );
+    let lab = || async {
+        bus.operator_view()
+            .await
+            .unwrap()
+            .rooms
+            .into_iter()
+            .find(|room| room.room == "lab")
+            .expect("created lab")
+    };
+    assert_eq!(lab().await.description.as_deref(), Some("A shared space"));
     assert!(execute_room_action(&bus, &op, message("outside"))
         .await
         .is_err());
@@ -64,7 +68,7 @@ async fn participants_can_chat_but_only_admins_can_pause_and_resume() {
     execute_room_action(&bus, &op, message(text)).await.unwrap();
     assert!(execute_room_action(&bus, &op, pause()).await.is_err());
     execute_room_action(&bus, &admin, pause()).await.unwrap();
-    assert!(bus.operator_view().await.unwrap().rooms[0].paused);
+    assert!(lab().await.paused);
     assert!(
         execute_room_action(&bus, &op, RoomAction::ResumeRoom { room: "lab".into() })
             .await

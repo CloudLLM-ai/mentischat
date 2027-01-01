@@ -20,6 +20,7 @@ use mentischat::signed::{
 use serde_json::json;
 
 const LEAGUE: &str = "leaders-league";
+const MANSION: &str = "chiefs-mansion";
 
 /// A bus over `dir` with a store, so a restart can be tested.
 fn open(dir: &Path) -> Bus {
@@ -139,13 +140,13 @@ async fn members_seen_by(bus: &Bus, viewer: &str) -> Option<usize> {
 
 /// The member names of the league, from the operator's view.
 async fn league_members(bus: &Bus) -> Vec<String> {
+    room_members(bus, LEAGUE).await
+}
+
+async fn room_members(bus: &Bus, target: &str) -> Vec<String> {
     let view = bus.operator_view().await.unwrap();
-    let league = view
-        .rooms
-        .iter()
-        .find(|r| r.room == LEAGUE)
-        .expect("the league exists");
-    league.members.iter().map(|m| m.agent.clone()).collect()
+    let entry = view.rooms.iter().find(|r| r.room == target).expect(target);
+    entry.members.iter().map(|m| m.agent.clone()).collect()
 }
 
 fn code(e: MailboxError) -> &'static str {
@@ -223,7 +224,11 @@ async fn test_the_name_is_reserved_before_the_room_exists() {
         .create_room(&name("Vega"), &room("Leaders-League"), true, None)
         .await;
     assert_eq!(code(plain.unwrap_err()), "room_exists");
-    assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+    let mansion = bus
+        .create_room(&name("Vega"), &room("Chiefs-Mansion"), true, None)
+        .await;
+    assert_eq!(code(mansion.unwrap_err()), "room_exists");
+    assert_eq!(bus.missing_system_rooms(), SystemRoom::ALL);
 }
 
 /// A fresh data folder gets the league as soon as the operator is present:
@@ -419,10 +424,23 @@ async fn test_members_post_and_read_and_outsiders_cannot() {
 /// refused as well, even though it administers every other room.
 #[tokio::test]
 async fn test_manual_management_is_refused_for_everyone() {
+    check_management(LEAGUE, AgentRole::Lead).await;
+}
+
+/// A Chief and the operator cannot manually change mansion membership.
+#[tokio::test]
+async fn mansion_management_is_refused() {
+    check_management(MANSION, AgentRole::ChiefOfStaff).await;
+}
+
+async fn check_management(target: &str, role: AgentRole) {
     let (_d, bus, _kd, op) = bus_with_league().await;
-    let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
-    let bea = Actor::enroll(&bus, "Bea", 2, Some(AgentRole::Lead)).await;
+    let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+    let bea = Actor::enroll(&bus, "Bea", 2, None).await;
     let max = Actor::enroll(&bus, "Max", 3, None).await;
+    for who in ["Ada", "Bea"] {
+        bus.operator_set_role(&name(who), role).await.unwrap();
+    }
     let ops = |target: &str, key| {
         vec![
             SignedOp::Join,
@@ -457,36 +475,36 @@ async fn test_manual_management_is_refused_for_everyone() {
     for member in [&ada] {
         for op_ in ops("Bea", bea_key) {
             let kind = format!("{op_:?}");
-            let err = member.op(&bus, LEAGUE, op_).await.unwrap_err();
+            let err = member.op(&bus, target, op_).await.unwrap_err();
             assert_eq!(code(err), "system_room", "member: {kind}");
         }
     }
     for op_ in ops("Bea", bea_key) {
         let kind = format!("{op_:?}");
-        let err = max.op(&bus, LEAGUE, op_).await.unwrap_err();
+        let err = max.op(&bus, target, op_).await.unwrap_err();
         assert_eq!(code(err), "room_not_found", "outsider: {kind}");
     }
     for op_ in ops("Bea", bea_key) {
         let kind = format!("{op_:?}");
-        let err = op.act(&bus, &room(LEAGUE), op_).await.unwrap_err();
+        let err = op.act(&bus, &room(target), op_).await.unwrap_err();
         assert_eq!(code(err), "system_room", "operator: {kind}");
     }
     // The operator cannot issue an invite either.
-    let invite = op.issue_invite(&bus, &room(LEAGUE), None, None).await;
+    let invite = op.issue_invite(&bus, &room(target), None, None).await;
     assert_eq!(code(invite.unwrap_err()), "system_room");
     // Nothing moved.
-    assert_eq!(league_members(&bus).await, vec!["Ada", "Bea", "Boss"]);
+    assert_eq!(room_members(&bus, target).await, vec!["Ada", "Bea", "Boss"]);
     // The plain (unsigned) calls are refused the same way.
-    let plain = bus.join_room(&name("Ada"), &room(LEAGUE)).await;
+    let plain = bus.join_room(&name("Ada"), &room(target)).await;
     assert_eq!(code(plain.unwrap_err()), "system_room");
-    let plain = bus.leave_room(&name("Ada"), &room(LEAGUE)).await;
+    let plain = bus.leave_room(&name("Ada"), &room(target)).await;
     assert_eq!(code(plain.unwrap_err()), "system_room");
-    let plain = bus.invite(&name("Ada"), &room(LEAGUE), &name("Max")).await;
+    let plain = bus.invite(&name("Ada"), &room(target), &name("Max")).await;
     assert_eq!(code(plain.unwrap_err()), "system_room");
-    let plain = bus.join_room(&name("Max"), &room(LEAGUE)).await;
+    let plain = bus.join_room(&name("Max"), &room(target)).await;
     assert_eq!(code(plain.unwrap_err()), "room_not_found");
     // Members still post after all those refusals.
-    ada.say(&bus, LEAGUE, "still talking").await.unwrap();
+    ada.say(&bus, target, "still talking").await.unwrap();
 }
 
 /// Roles on disk become members again after a restart, with no seat in the
@@ -507,6 +525,7 @@ async fn test_a_restart_seats_the_members_from_the_roles_on_disk() {
         bus.operator_set_role(&name("Cyd"), AgentRole::ChiefOfStaff)
             .await
             .unwrap();
+        cyd.say(&bus, MANSION, "private agenda").await.unwrap();
         cyd.say(&bus, LEAGUE, "before the restart").await.unwrap();
         ada.say(&bus, LEAGUE, "ada before").await.unwrap();
         // Demoted while the daemon runs: not a member after the restart.
@@ -532,6 +551,13 @@ async fn test_a_restart_seats_the_members_from_the_roles_on_disk() {
     assert_eq!(members_seen_by(&bus, "Bea").await, None);
     op.present(&bus).await.unwrap();
     assert_eq!(league_members(&bus).await, vec!["Ada", "Boss", "Cyd"]);
+    assert_eq!(room_members(&bus, MANSION).await, ["Boss", "Cyd"]);
+    let agenda = bus
+        .room_history(&name("Cyd"), &room(MANSION), None)
+        .await
+        .unwrap();
+    assert_eq!(agenda.messages.len(), 1);
+    assert!(agenda.messages[0].body.ends_with("private agenda"));
     // Retained history verifies and survives, and everyone still posts.
     let page = bus
         .room_history(&name("Cyd"), &room(LEAGUE), None)
@@ -918,4 +944,61 @@ async fn appointment_migrates_from_legacy_roster_and_demotion_beats_stale_snapsh
         .unwrap();
     drop(bus);
     assert_eq!(load().whois(&name("Ada")).await.unwrap().role, None);
+}
+
+/// Chiefs have both seats. A demotion to Leader removes only mansion access.
+#[tokio::test]
+async fn mansion_tracks_appointment_and_demotion() {
+    let (_d, bus, _kd, _op) = bus_with_league().await;
+    assert_eq!(room_members(&bus, MANSION).await, ["Boss"]);
+    let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+    let who = name("Ada");
+    bus.operator_set_role(&who, AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    assert_eq!(room_members(&bus, MANSION).await, ["Ada", "Boss"]);
+    let listing = bus.list_rooms(&who).await.unwrap();
+    let entry = listing.rooms.iter().find(|r| r.room == MANSION).unwrap();
+    assert!(entry.joined);
+    assert_eq!(serde_json::to_value(entry).unwrap()["system"], MANSION);
+    assert_eq!(entry.system.unwrap().display_name(), "Chiefs-Mansion");
+    ada.say(&bus, MANSION, "agenda").await.unwrap();
+    bus.operator_set_role(&who, AgentRole::Lead).await.unwrap();
+    assert_eq!(league_members(&bus).await, ["Ada", "Boss"]);
+    assert_eq!(room_members(&bus, MANSION).await, ["Boss"]);
+    assert!(!bus
+        .list_rooms(&who)
+        .await
+        .unwrap()
+        .rooms
+        .iter()
+        .any(|r| r.room == MANSION));
+    assert_eq!(
+        bus.room_history(&who, &room(MANSION), None)
+            .await
+            .unwrap_err()
+            .code(),
+        "room_not_found"
+    );
+}
+
+/// Removing a Chief vacates both seats until a proven reclaim.
+#[tokio::test]
+async fn mansion_reclaim_restores_both_seats() {
+    let (_d, bus, _kd, _op) = bus_with_league().await;
+    let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+    let who = name("Ada");
+    bus.operator_set_role(&who, AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    bus.deregister_with(&who, Some(deregister_proof(&ada.keys, "Ada", ada.next())))
+        .await
+        .unwrap();
+    assert_eq!(room_members(&bus, MANSION).await, ["Boss"]);
+    bus.register_with(&who, common::proven_reclaim(&ada.keys, "Ada", ada.next()))
+        .await
+        .unwrap();
+    for target in [LEAGUE, MANSION] {
+        assert_eq!(room_members(&bus, target).await, ["Ada", "Boss"]);
+    }
 }

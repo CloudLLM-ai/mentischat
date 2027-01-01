@@ -2003,14 +2003,17 @@ async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
     )
     .await
     .unwrap();
-    // Only the daemon's own `leaders-league` is left.
+    // Only the two system rooms remain.
     let left = |view: mentischat::bus::OperatorView| {
         view.rooms
             .iter()
             .map(|r| r.room.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(left(bus.operator_view().await.unwrap()), ["leaders-league"]);
+    assert_eq!(
+        left(bus.operator_view().await.unwrap()),
+        ["chiefs-mansion", "leaders-league"]
+    );
     bus.close().await;
 
     let restarted = Bus::new(&data)
@@ -2020,7 +2023,7 @@ async fn rooms_tab_deletes_room_with_confirmation_and_persists_deletion() {
         .unwrap();
     assert_eq!(
         left(restarted.operator_view().await.unwrap()),
-        ["leaders-league"]
+        ["chiefs-mansion", "leaders-league"]
     );
 }
 

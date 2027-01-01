@@ -116,7 +116,7 @@ pub struct OperatorRoom {
     pub newest: u64,
     /// An admin paused it: only admins can speak and nobody can join.
     pub paused: bool,
-    /// Which system room this is (`"leaders-league"`); absent for an
+    /// The system designation (`"leaders-league"` or `"chiefs-mansion"`). Absent for an
     /// ordinary room. Its members follow the chain of command and nothing
     /// can be managed by hand in it.
     #[serde(skip_serializing_if = "Option::is_none")]

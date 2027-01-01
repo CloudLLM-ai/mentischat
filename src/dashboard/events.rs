@@ -43,10 +43,10 @@
 //!   `body`, nor a `verified`: it is `{kind, room, from, id, ts}` only. `id`
 //!   is the message id, `ts` is RFC 3339 UTC. Direct messages show `from`
 //!   and `to`, and a `body` under the same rule as a room message.
-//! * **`system`** is which system room the room is (`"leaders-league"`, the
-//!   Leaders-League Stadium: every Leader, Chief of Staff and the Conductor,
-//!   seated by the chain of command and managed by nobody) and `null` for an
-//!   ordinary room. A client draws a system room as its own building.
+//! * **`system`** is `"leaders-league"` for the Leaders-League Stadium,
+//!   `"chiefs-mansion"` for Chiefs-Mansion and `null` for an ordinary room.
+//!   Both seat the Conductor and Chiefs of Staff. Only the Stadium also
+//!   seats Leaders. Clients use this field to choose the building.
 //! * **`topics`** is the room's active topics, by id, each
 //!   `{id, title, progress, note, owner, createdMs, updatedMs}` (see
 //!   [`crate::topics::Topic`]; `progress` and `note` are `null` when not

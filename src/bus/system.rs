@@ -1,12 +1,11 @@
 //! System rooms: rooms the daemon itself founds and keeps, whose members
 //! follow a rule instead of invitations.
 //!
-//! The first is [`SystemRoom::LeadersLeague`]: every Leader, every Chief of
-//! Staff and the operator, and nobody else. Its name is reserved (no agent,
-//! room admin or operator can create it) and nobody joins, leaves, invites,
-//! kicks, bans or deletes by hand: the members are **derived from the
-//! roster**, so promotion seats an agent and demotion or deregistration
-//! unseats it at once.
+//! The operator and every Chief of Staff belong to both rooms. Leaders
+//! also belong to [`SystemRoom::LeadersLeague`]. Both names are reserved.
+//! Nobody joins, leaves, invites, kicks, bans or deletes by hand. The
+//! daemon derives membership from the roster after each role change,
+//! deregistration or proven reclaim.
 //!
 //! # How it sits in the signed-room journal
 //!
@@ -100,6 +99,10 @@ pub enum SystemRoom {
     /// once: its members are the chain-of-command Leaders, the Chiefs of
     /// Staff and the operator.
     LeadersLeague,
+    /// Private meeting room for the operator and all Chiefs of Staff.
+    /// A Chief stepping down to Leader loses this seat but keeps the
+    /// [`LeadersLeague`](Self::LeadersLeague) seat.
+    ChiefsMansion,
 }
 
 /// A string that names no system room.
@@ -116,12 +119,13 @@ impl std::error::Error for ParseSystemRoomError {}
 
 impl SystemRoom {
     /// Every system room the daemon founds.
-    pub const ALL: [SystemRoom; 1] = [SystemRoom::LeadersLeague];
+    pub const ALL: [SystemRoom; 2] = [Self::LeadersLeague, Self::ChiefsMansion];
 
     /// The room's name, lowercase: how it is created, listed and reserved.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LeadersLeague => "leaders-league",
+            Self::ChiefsMansion => "chiefs-mansion",
         }
     }
 
@@ -129,12 +133,14 @@ impl SystemRoom {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::LeadersLeague => "Leaders-League Stadium",
+            Self::ChiefsMansion => "Chiefs-Mansion",
         }
     }
 
     /// The short description the room is founded with.
     pub fn description(self) -> &'static str {
         match self {
+            Self::ChiefsMansion => "Only the Conductor and the Chiefs of Staff meet here. Membership follows appointments.",
             Self::LeadersLeague => {
                 "System room: the Conductor and the Chiefs of Staff address every Leader here. Members follow the chain of command."
             }
@@ -145,6 +151,7 @@ impl SystemRoom {
     /// always a member and is not decided by a role.
     pub fn admits(self, role: AgentRole) -> bool {
         match self {
+            Self::ChiefsMansion => role == AgentRole::ChiefOfStaff,
             Self::LeadersLeague => matches!(role, AgentRole::Lead | AgentRole::ChiefOfStaff),
         }
     }

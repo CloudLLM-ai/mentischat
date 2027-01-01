@@ -220,8 +220,8 @@ fn insert_legacy_room(
          (name_folded, name, private, signed, encrypted, description, record_json, created_ms, updated_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 1000, 1000)",
         rusqlite::params![
-            LEAGUE,
-            LEAGUE,
+            record["name"].as_str().unwrap().to_ascii_lowercase(),
+            record["name"].as_str().unwrap(),
             i64::from(private),
             i64::from(signed),
             i64::from(encrypted),
@@ -336,6 +336,13 @@ async fn test_retired_operator_is_unseated_and_leaders_never_inherit_admin() {
 
     // OldOp must be unseated by the live-operator check.
     assert_eq!(league_members(&bus).await, vec!["Ada", "NewOp"]);
+    let live = bus.live_view().unwrap();
+    let mansion = live
+        .rooms
+        .iter()
+        .find(|r| r.name == "chiefs-mansion")
+        .unwrap();
+    assert_eq!(mansion.members, ["NewOp"]);
     let old_op_keys = Keypair::from_seed([9; 32]);
     let send_op = SignedOp::Send {
         body: "retired op should be out".into(),
@@ -446,7 +453,7 @@ async fn test_legacy_incompatible_leaders_league_is_quarantined_and_refounded() 
             1,
             "unsigned legacy room quarantined"
         );
-        assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+        assert_eq!(bus.missing_system_rooms(), SystemRoom::ALL);
         op.present(&bus).await.unwrap();
         assert_eq!(bus.missing_system_rooms(), vec![]);
         assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
@@ -492,7 +499,7 @@ async fn test_legacy_incompatible_leaders_league_is_quarantined_and_refounded() 
 
         let bus = open(&data);
         assert_eq!(bus.quarantined_rooms(), 1, "public legacy room quarantined");
-        assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+        assert_eq!(bus.missing_system_rooms(), SystemRoom::ALL);
         // Verify quarantined record kept its message intact.
         let conn = rusqlite::Connection::open(data.join(STORE_FILE)).unwrap();
         let q_json: String = conn
@@ -542,7 +549,7 @@ async fn test_legacy_incompatible_leaders_league_is_quarantined_and_refounded() 
 
         let bus = open(&data);
         assert_eq!(bus.quarantined_rooms(), 1, "secure legacy room quarantined");
-        assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+        assert_eq!(bus.missing_system_rooms(), SystemRoom::ALL);
         op.present(&bus).await.unwrap();
         let view = bus.operator_view().await.unwrap();
         let league = view.rooms.iter().find(|r| r.room == LEAGUE).unwrap();
@@ -1137,6 +1144,16 @@ async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
 /// succeeds and reports a warning naming the unseated agent and room/reason.
 #[tokio::test]
 async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
+    check_watermark_cap(LEAGUE, AgentRole::Lead).await;
+}
+
+/// A full mansion must not prevent appointment or seating in the league.
+#[tokio::test]
+async fn mansion_cap_warns_without_blocking_the_league() {
+    check_watermark_cap("chiefs-mansion", AgentRole::ChiefOfStaff).await;
+}
+
+async fn check_watermark_cap(target: &str, role: AgentRole) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let (_kd, op) = operator_with("Boss", 9);
@@ -1147,14 +1164,14 @@ async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
         bus.close().await;
     }
 
-    // Fill the saved `leaders-league` watermark table to MAX_WATERMARKS (4,096):
+    // Fill the saved system room watermark table to MAX_WATERMARKS (4,096):
     // Boss's existing 1 key + 4,095 distinct historical keys.
     {
         let conn = rusqlite::Connection::open(data.join(STORE_FILE)).unwrap();
         let raw: String = conn
             .query_row(
                 "SELECT record_json FROM rooms WHERE name_folded = ?1",
-                [LEAGUE],
+                [target],
                 |r| r.get(0),
             )
             .unwrap();
@@ -1170,7 +1187,7 @@ async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
         }
         conn.execute(
             "UPDATE rooms SET record_json = ?1 WHERE name_folded = ?2",
-            rusqlite::params![record.to_string(), LEAGUE],
+            rusqlite::params![record.to_string(), target],
         )
         .unwrap();
         // Also clear clean snapshot so restore reads the modified `rooms` table.
@@ -1183,25 +1200,30 @@ async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
 
     // Promote ChurnLead: succeeds, but watermark cap prevents seating and emits a warning.
     let outcome = bus
-        .operator_set_role(&name("ChurnLead"), AgentRole::Lead)
+        .operator_set_role(&name("ChurnLead"), role)
         .await
         .unwrap();
-    assert_eq!(outcome.role, Some(AgentRole::Lead));
+    assert_eq!(outcome.role, Some(role));
     assert!(
         outcome
             .warnings
             .iter()
-            .any(|w| w.contains("ChurnLead") && w.contains(LEAGUE)),
-        "expected warning naming ChurnLead and {LEAGUE}, got {:?}",
+            .any(|w| w.contains("ChurnLead") && w.contains(target)),
+        "expected warning naming ChurnLead and {target}, got {:?}",
         outcome.warnings
     );
-    assert_eq!(league_members(&bus).await, vec!["Boss"]);
+    let live = bus.live_view().unwrap();
+    let full = live.rooms.iter().find(|r| r.name == target).unwrap();
+    assert_eq!(full.members, ["Boss"]);
+    if target != LEAGUE {
+        assert_eq!(league_members(&bus).await, ["Boss", "ChurnLead"]);
+    }
     let _ = deregister_proof;
 }
 
 /// A legacy founder's room stays whole in quarantine even if the old
-/// operator adopted it. A fresh league must have none of its history.
-async fn check_legacy_founder(adopted: bool) {
+/// operator adopted it. A fresh system room must have none of its history.
+async fn check_legacy_founder(adopted: bool, target: &str) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let (_kd, op) = operator_with("Boss", 9);
@@ -1212,7 +1234,7 @@ async fn check_legacy_founder(adopted: bool) {
     let mut journal = vec![op_record_json(
         "Founder",
         &founder.keys,
-        LEAGUE,
+        target,
         1,
         &SignedOp::Create {
             description: "legacy".into(),
@@ -1224,20 +1246,23 @@ async fn check_legacy_founder(adopted: bool) {
         journal.push(op_record_json(
             "Boss",
             &Keypair::from_seed([9; 32]),
-            LEAGUE,
+            target,
             1,
             &SignedOp::Adopt,
         ));
         members.push(json!({"name":"Boss","cursor":0,"skipped":0}));
     }
     // Even a message that would be filtered from the live log must survive.
-    let rec = json!({"name":LEAGUE,"private":true,"description":"legacy",
+    let rec = json!({"name":target,"private":true,"description":"legacy",
         "members":members,"invited":[],"messages":[{"id":1,"from":"Founder","to":"","body":"legacy","created_ms":1000,"read_ms":0}],
         "signed":{"journal":journal,"watermarks":[[founder.keys.public().to_hex(),1]]}});
     insert_legacy_room(&data.join(STORE_FILE), true, true, false, &rec);
     let bus = open(&data);
     assert_eq!(bus.quarantined_rooms(), 1);
-    assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+    assert_eq!(
+        bus.missing_system_rooms(),
+        vec![target.parse::<SystemRoom>().unwrap()]
+    );
     let raw: String = rusqlite::Connection::open(data.join(STORE_FILE))
         .unwrap()
         .query_row("SELECT record_json FROM quarantined_rooms", [], |r| {
@@ -1252,17 +1277,19 @@ async fn check_legacy_founder(adopted: bool) {
     assert_eq!(kept["messages"][0]["body"], "legacy");
     assert_eq!(kept["signed"]["journal"], rec["signed"]["journal"]);
     op.present(&bus).await.unwrap();
-    assert_eq!(league_members(&bus).await, vec!["Boss"]);
+    let live = bus.live_view().unwrap();
+    let fresh = live.rooms.iter().find(|r| r.name == target).unwrap();
+    assert_eq!(fresh.members, ["Boss"]);
 }
 
 #[tokio::test]
 async fn adopted_private_legacy_room_is_preserved() {
-    check_legacy_founder(true).await;
+    check_legacy_founder(true, LEAGUE).await;
 }
 
 #[tokio::test]
 async fn unadopted_private_legacy_room_is_preserved() {
-    check_legacy_founder(false).await;
+    check_legacy_founder(false, LEAGUE).await;
 }
 
 /// Founding alone is insufficient. A system room must also retain the
@@ -1308,5 +1335,13 @@ async fn private_legacy_room_requires_epoch_zero_and_operator_seat() {
         let bus = open(&data);
         assert_eq!(bus.quarantined_rooms(), 1, "commit={commit}");
         assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+    }
+}
+
+/// An ordinary private room remains the founder's data even after operator adoption.
+#[tokio::test]
+async fn mansion_preserves_legacy_user_rooms() {
+    for adopted in [false, true] {
+        check_legacy_founder(adopted, "chiefs-mansion").await;
     }
 }

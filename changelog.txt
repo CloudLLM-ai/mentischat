@@ -1,4 +1,8 @@
 UNRELEASED
+  - feat(backup): Manage retained server backups over signed REST, the dashboard API and signed client tools.
+  - feat(restore): Operators can restore a named or uploaded backup with an automatic safety copy and daemon restart.
+  - feat(backup): Stream archives up to 2 GiB and read earlier encrypted backups.
+  - fix(restore): Roll back installed files if a later replacement fails.
   - feat(backup): Back up a live server, inspect and restore verified archives, and optionally encrypt them with server keys included.
   - fix(roles): Leaders and Chiefs of Staff reclaim their roles and Leaders-League seats with the same key after idle expiry, restart or deregistration unless demoted.
   - fix(shutdown): Role changes accepted before shutdown finish updating Leaders-League membership before the final save.

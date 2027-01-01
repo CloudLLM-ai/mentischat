@@ -24,6 +24,16 @@ use serde_json::json;
 
 const LEAGUE: &str = "leaders-league";
 
+/// The seat-publication and roster-scan hooks are process-wide, so a test that
+/// installs one would fire it inside any other test of this file running in the
+/// same process (`cargo test` and coverage run them as threads; nextest runs
+/// each in its own process). Every test here holds this lock for its whole run.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
 fn open(dir: &Path) -> Bus {
     Bus::new(dir)
         .unwrap()
@@ -237,6 +247,7 @@ fn insert_legacy_room(
 /// the room on restart.
 #[tokio::test]
 async fn test_mls_commit_body_does_not_poison_system_room_on_restart() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let (kd, op) = operator_with("Boss", 9);
@@ -305,6 +316,7 @@ async fn test_mls_commit_body_does_not_poison_system_room_on_restart() {
 /// Leaders never inherit Admin via succession.
 #[tokio::test]
 async fn test_retired_operator_is_unseated_and_leaders_never_inherit_admin() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let (kd1, old_op) = operator_with("OldOp", 9);
@@ -423,6 +435,7 @@ async fn test_retired_operator_is_unseated_and_leaders_never_inherit_admin() {
 /// system room.
 #[tokio::test]
 async fn test_legacy_incompatible_leaders_league_is_quarantined_and_refounded() {
+    let _serial = serial().await;
     let founder_keys = Keypair::from_seed([21; 32]);
     let boss_keys = Keypair::from_seed([9; 32]);
 
@@ -566,6 +579,7 @@ async fn test_legacy_incompatible_leaders_league_is_quarantined_and_refounded() 
 /// added to its journal.
 #[tokio::test]
 async fn test_legacy_private_leaders_league_is_normalized_without_drop_records() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let (_kd, op) = operator_with("Boss", 9);
@@ -716,6 +730,7 @@ async fn test_legacy_private_leaders_league_is_normalized_without_drop_records()
 /// a private room (including `leaders-league`) exists.
 #[tokio::test]
 async fn test_topic_mutations_prove_before_revealing_private_room_existence() {
+    let _serial = serial().await;
     let (_d, bus, _kd, _op) = bus_with_league().await;
     let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
     let max = Actor::enroll(&bus, "Max", 2, None).await;
@@ -816,6 +831,7 @@ async fn test_topic_mutations_prove_before_revealing_private_room_existence() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_name_reuse_at_seat_publication_gap_does_not_spin_or_break_replacement() {
+    let _serial = serial().await;
     let (_d, bus, _kd, op) = bus_with_league().await;
     let bus = Arc::new(bus);
     let _old_ada = Actor::enroll(&bus, "Ada", 1, None).await;
@@ -893,6 +909,7 @@ async fn test_name_reuse_at_seat_publication_gap_does_not_spin_or_break_replacem
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("mail");
     let bus = Arc::new(
@@ -1008,6 +1025,7 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
 #[cfg(feature = "test-faults")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_older_keeper_scan_does_not_undo_completed_promotion() {
+    let _serial = serial().await;
     let (_d, bus, _kd, op) = bus_with_league().await;
     let bus = Arc::new(bus);
     let ada = Actor::enroll(&bus, "Ada", 1, None).await;
@@ -1069,6 +1087,7 @@ async fn test_older_keeper_scan_does_not_undo_completed_promotion() {
 /// `sync_system_rooms()` seats the waiting Leader.
 #[tokio::test]
 async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
+    let _serial = serial().await;
     let (_d, bus, _kd, _op) = bus_with_league().await;
     // Operator Boss holds 1 seat; enroll MAX_ROOM_MEMBERS - 1 Leaders to fill all 1,024 seats.
     let label_of = |i: usize| -> String {
@@ -1144,12 +1163,14 @@ async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
 /// succeeds and reports a warning naming the unseated agent and room/reason.
 #[tokio::test]
 async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
+    let _serial = serial().await;
     check_watermark_cap(LEAGUE, AgentRole::Lead).await;
 }
 
 /// A full mansion must not prevent appointment or seating in the league.
 #[tokio::test]
 async fn mansion_cap_warns_without_blocking_the_league() {
+    let _serial = serial().await;
     check_watermark_cap("chiefs-mansion", AgentRole::ChiefOfStaff).await;
 }
 
@@ -1284,11 +1305,13 @@ async fn check_legacy_founder(adopted: bool, target: &str) {
 
 #[tokio::test]
 async fn adopted_private_legacy_room_is_preserved() {
+    let _serial = serial().await;
     check_legacy_founder(true, LEAGUE).await;
 }
 
 #[tokio::test]
 async fn unadopted_private_legacy_room_is_preserved() {
+    let _serial = serial().await;
     check_legacy_founder(false, LEAGUE).await;
 }
 
@@ -1296,6 +1319,7 @@ async fn unadopted_private_legacy_room_is_preserved() {
 /// operator seat and never have advanced the MLS epoch.
 #[tokio::test]
 async fn private_legacy_room_requires_epoch_zero_and_operator_seat() {
+    let _serial = serial().await;
     for commit in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("mail");
@@ -1341,6 +1365,7 @@ async fn private_legacy_room_requires_epoch_zero_and_operator_seat() {
 /// An ordinary private room remains the founder's data even after operator adoption.
 #[tokio::test]
 async fn mansion_preserves_legacy_user_rooms() {
+    let _serial = serial().await;
     for adopted in [false, true] {
         check_legacy_founder(adopted, "chiefs-mansion").await;
     }

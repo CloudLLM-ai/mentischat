@@ -14,7 +14,7 @@ import * as THREE from './vendor/three.module.min.js';
 import { wallClock } from './clock.js';
 import { WorldScene, rgb } from './scene.js';
 import { createWorld, reduce, drainEffects, perMinute, quietFor, homeRoom, lower } from './state.js';
-import { planIsland, hallStep, coastAt, MIN_ISLAND, OPERATOR_START } from './layout.js';
+import { planIsland, hallStep, coastAt, labelAnchor, MIN_ISLAND, OPERATOR_START } from './layout.js';
 import { LOOKS, LOOK_KEY, DAY_NIGHT_KEY, lookAt, mixLook, storedLook, storeLook } from './looks.js';
 import { hallFor, hallSize, seatAt, seatHall, tableAway } from './halls.js';
 import { robotFor } from './robots.js';
@@ -1789,7 +1789,7 @@ class WorldView {
     for (const [i] of order) {
       if (used >= MAX_LABELS) break;
       const p = this.plots[i];
-      const at = s.project(p.x, p.height + (p.halfWidth ? 2.6 : 1.2), p.z);
+      const at = s.project(...labelAnchor(p));
       if (!at || at.x < -60 || at.y < -20 || at.x > width + 60 || at.y > height + 20) continue;
       let node = this.labelNodes[used];
       if (!node) { node = el('div', { class: 'w3d-label' }); layer.append(node); this.labelNodes.push(node); }

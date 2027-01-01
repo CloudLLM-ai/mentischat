@@ -224,6 +224,21 @@ function pathFrom(k, x, z) {
 const LEAGUE_PATH = 2, LEAGUE_WIDTH = 78;
 const MANSION_PATH = 0, MANSION_WIDTH = 78;
 
+/** How far up its own building a name tag's foot stands, as a share of the building's top. */
+export const LABEL_RISE = 0.75;
+
+/**
+ * Where the name tag of `plot` (`{ x, z, height }` in tiles, as the World lays it out) is pinned:
+ * `[x, y, z]` in tiles, over the middle of its own plot, three quarters of the way up its
+ * building. The tag hangs up from there, so its foot rests on that building's roof. Pinned
+ * above the top instead, it would float on screen over whatever stands behind, the Chiefs-Mansion's
+ * over the room north of it: the top of the mansion and of the stadium is a flagpole or a light
+ * mast far above the roof, and the same holds for a spire or chimney.
+ */
+export function labelAnchor(plot) {
+  return [plot.x, (plot.height ?? 0) * LABEL_RISE, plot.z];
+}
+
 /** Only a system designation from the daemon can award the stadium. */
 export const isStadium = room => room.system === 'leaders-league';
 

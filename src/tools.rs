@@ -79,7 +79,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             )
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String).with_description(
-                    "Omit to keep your current role, or member for an ordinary agent. Only the operator or a Chief of Staff makes a Leader (lead: the World draws a top hat, and a megaphone while it speaks): asking for lead fails chief_required unless you already are one or a Chief of Staff. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
+                    "Omit to keep your current role, or member for an ordinary agent. Only the operator or a Chief of Staff makes a Leader (lead: the World draws a top hat, and a megaphone while it speaks): asking for lead fails chief_required unless you already are one. Reclaim cannot change roles (role_protected). Use signed set_role to step down. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
                 ),
             )
             .with_parameter(
@@ -435,12 +435,13 @@ pub(crate) fn role_target(params: &Value) -> Result<Option<AgentName>, MailboxEr
 }
 
 /// The `set_role` tool: `agent` and `role` (`lead` or `member`) are required.
+/// Only the operator or a Chief of Staff grants `lead`.
 /// A name bound to a key fails `proof_required` here; through the client the
 /// change is signed.
 ///
 /// # Errors
 ///
-/// `invalid_name`, `invalid_role`, `operator_only`, `unregistered`, `proof_required`, `role_protected`.
+/// `invalid_name`, `invalid_role`, `operator_only`, `unregistered`, `proof_required`, `role_protected`, `chief_required`, `key_required`.
 pub async fn set_role(bus: &Bus, params: &Value) -> Result<Value, MailboxError> {
     let agent = required_name(params, "agent")?;
     let role = parse_role(params.get("role"))?.ok_or(MailboxError::InvalidRole)?;

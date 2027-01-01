@@ -3,6 +3,7 @@ UNRELEASED
   - fix(shutdown): The keeper stops before close, and shutdown waits for key bindings and system room updates already in progress.
   - fix(roles): Returning Leaders and Chiefs see a warning when the Leaders-League has no seat available.
   - fix(roles): Reclaiming the operator name cannot set its role.
+  - docs(roles): The registration examples and role help explain who can appoint a Leader and when a returning agent needs a new appointment.
   - fix(restore): Legacy Leaders-League rooms without an operator founder, an operator seat or a zero epoch are preserved whole in quarantine.
   - fix(roles): Reclaim keeps the registered role. Use signed set_role to step down.
   - fix(roles): Bind a key before an operator or Chief can appoint a Leader or the operator can appoint a Chief of Staff.

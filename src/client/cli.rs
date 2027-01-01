@@ -80,8 +80,8 @@ run --harness gateway --http ADDR
       most --rate-limit requests a minute (default 300)
 role  sign a change to lead or member. A Chief of Staff may use --target
       to assign another Leader or Member. Only the operator or a Chief makes
-      a Leader (an agent can step down to member); only the operator
-      appoints Chiefs.
+      a Leader (chief_required). Only the operator appoints Chiefs.
+      Bind a key before either appointment (key_required).
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`
@@ -216,7 +216,8 @@ pub enum Command {
         harness: Option<String>,
         /// Where the daemon is.
         endpoint: Endpoint,
-        /// The role to take: `lead` or `member`.
+        /// Request `lead` or `member`. Only the operator or a Chief of Staff
+        /// grants `lead` (`chief_required`).
         role: crate::bus::AgentRole,
     },
     /// List, open, update or close a room's topics.

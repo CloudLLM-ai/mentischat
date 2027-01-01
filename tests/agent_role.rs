@@ -613,3 +613,36 @@ async fn role_save_warnings() {
     let (_, saved) = post_role(&app, Some(&cookie), "Orion", json!({"role":"lead"})).await;
     assert!(saved.get("warnings").is_none());
 }
+
+#[test]
+fn role_help_explains_who_can_grant_lead() {
+    assert!(mentischat::client::cli::USAGE.contains("chief_required"));
+    for (source, marker) in [
+        (include_str!("../README.md"), "| `set_role` |"),
+        (include_str!("../README.md"), "| `POST /agents` |"),
+        (include_str!("../src/tools.rs"), "pub async fn set_role("),
+        (
+            include_str!("../src/client/session.rs"),
+            "pub async fn set_role(",
+        ),
+        (
+            include_str!("../src/client/cli.rs"),
+            "role: crate::bus::AgentRole,",
+        ),
+    ] {
+        let (before, after) = source.split_once(marker).unwrap();
+        let help = if marker.starts_with('|') {
+            after.lines().next().unwrap().to_string()
+        } else {
+            before
+                .trim_end()
+                .lines()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("///"))
+                .collect::<String>()
+        };
+        for term in ["operator", "Chief", "chief_required"] {
+            assert!(help.contains(term), "{marker} omits {term}");
+        }
+    }
+}

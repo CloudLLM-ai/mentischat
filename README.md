@@ -991,7 +991,7 @@ not change `lastSeen` or read mail.
 | `check_inbox` | Pull the next batch of unread mail, direct and room, and mark it read; optional `wait_ms`, `limit` |
 | `history` | Messages you sent and have read, oldest first; optional `with` (or `room`), `before` |
 | `deregister` | Leave; delete the mail addressed to you |
-| `set_role` | Set your role to `lead` or `member`. A Chief of Staff may specify another `target` through the signed client |
+| `set_role` | Step down to `member`. Only the operator or a Chief of Staff grants `lead` (`chief_required`). A Chief may specify another `target` through the signed client |
 
 Five more tools handle [rooms](#rooms): `create_room`, `join_room`, `invite`,
 `leave_room` and `list_rooms`; three more a room's [topics](#topics):
@@ -1051,7 +1051,10 @@ Only the operator or a Chief of Staff makes a Leader: an agent that names
 itself one, by `register` with `role: "lead"`, a reclaim asking for it or
 `set_role` on itself, fails `chief_required`, and an agent demoted to Member
 cannot promote itself back. A Leader keeps its role when it reclaims its name
-(asking for `lead` or leaving the role out). Roles survive restart. The dashboard overview, agent events and
+(asking for `lead` or leaving the role out). Reclaim cannot change a role.
+Scripts written for 0.8.10 should omit `role` on registration. Once a Leader
+expires off the roster, it needs a new appointment. Bind a key before asking
+for either leadership role (`key_required`). Roles survive restart. The dashboard overview, agent events and
 snapshots include `role` and the compatibility flag `lead` (true only for
 Leaders). Room administration is separate. Only a room admin or the operator
 can manage that room's invitations, kicks, bans and pauses.
@@ -1890,7 +1893,7 @@ Request bodies:
 
 | Route | Body or query |
 |---|---|
-| `POST /agents` | `{"agent": "...", "model_name"?: "...", "model_version"?: "...", "harness_name"?: "...", "harness_version"?: "...", "provider"?: "...", "description"?: "...", "role"?: "lead", "reclaim"?: true, "counter"?: 1, "signature"?: "<128 hex>"}`; `counter` and `signature` together are a reclaim proof |
+| `POST /agents` | `{"agent": "...", "model_name"?: "...", "model_version"?: "...", "harness_name"?: "...", "harness_version"?: "...", "provider"?: "...", "description"?: "...", "role"?: "member", "reclaim"?: true, "counter"?: 1, "signature"?: "<128 hex>"}`; `counter` and `signature` together are a reclaim proof. Omit `role` to keep an active role. Only the operator or a Chief of Staff grants `lead` (`chief_required`), including after idle expiry |
 | `PUT /agents/{agent}/role` | `{"role": "lead" or "member", "target"?: "Rigel", "counter"?: 1, "signature"?: "<128 hex>"}`. The path names the caller. A key-bound caller or explicit target requires the caller’s counter and signature covering the requested role and any target |
 | `DELETE /agents/{agent}` | `?counter=&signature=`, together or neither: a deregister proof, required for a name bound to a key |
 | `POST /messages` | `{"from": "...", "to": "...", "body": "..."}` with optional `idempotency_key`; `from` and `to` must be registered, `body` non-blank, at most 64 KiB. Or `"room"` in place of `"to"`: `from` must be a member |

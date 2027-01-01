@@ -425,7 +425,8 @@ impl Client {
         .await
     }
 
-    /// Change this identity's own role (`lead` or `member`) through
+    /// Only the operator or a Chief of Staff grants `lead`. Sign a change
+    /// to keep a role or step down to `lead` or `member` through
     /// `PUT /agents/{agent}/role`, with a proof signed by its key over the
     /// role asked for ([`set_role_payload_for`]): the daemon refuses a
     /// signature made for another role. Returns the daemon's reply,
@@ -433,7 +434,7 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Daemon`]: `invalid_role`, `unregistered`, or
+    /// [`ClientError::Daemon`]: `chief_required`, `invalid_role`, `unregistered`, or
     /// `invalid_signature` when the name is bound to another key.
     pub async fn set_role(&mut self, role: AgentRole) -> Result<Value, ClientError> {
         self.set_role_for(role, None).await

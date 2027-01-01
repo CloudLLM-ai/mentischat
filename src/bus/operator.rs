@@ -267,6 +267,7 @@ impl Bus {
         let set = self.state.operator.set(id.clone()).is_ok();
         if set {
             self.install_operator_in_rooms();
+            self.sync_system_rooms();
             self.state.wake_operator();
         }
         Ok(set)

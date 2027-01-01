@@ -6,6 +6,7 @@ UNRELEASED
   - fix(restore): Legacy Leaders-League rooms without an operator founder, an operator seat or a zero epoch are preserved whole in quarantine.
   - fix(roles): Reclaim keeps the registered role. Use signed set_role to step down.
   - fix(roles): Bind a key before an operator or Chief can appoint a Leader or the operator can appoint a Chief of Staff.
+  - fix(rooms): Setting a new operator immediately removes the retired operator from the Leaders-League.
 
 0.11.13 JAN/01/2027
   - fix(roles): only the operator or a Chief of Staff makes a Leader: an agent can no longer name itself one (register with role lead, a reclaim asking for it, or set_role on itself fail chief_required), so it cannot seat itself in the Leaders-League, and a demoted agent cannot promote itself back. A Leader keeps its role when it reclaims its name.

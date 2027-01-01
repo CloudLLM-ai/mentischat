@@ -329,6 +329,9 @@ async fn test_retired_operator_is_unseated_and_leaders_never_inherit_admin() {
 
     // Restart under NewOp while OldOp remains on the roster as a plain Member.
     let bus = open(&data);
+    bus.set_operator(&name("NewOp"), new_op.public_key())
+        .unwrap();
+    assert_eq!(league_members(&bus).await, vec!["Ada"]);
     new_op.present(&bus).await.unwrap();
 
     // OldOp must be unseated by the live-operator check.

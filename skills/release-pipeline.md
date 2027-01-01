@@ -41,20 +41,27 @@ pushed. Push it with the tag, not before.
 
 ## Versioning (the maintainer's rule, from 0.7.9)
 
-A MentisChat version is `MAJOR.MINOR.BUILD`, and **every release raises it by the
-same step, whatever is in it**:
+A MentisChat version is `MAJOR.MINOR.BUILD`, and **every build we ship raises it by
+the same step, whatever is in it**. A shipped build is a release, or a build of
+`master` deployed to the project's test server (maintainer's rule, 2026-12-31:
+every test-server rebuild shows a number it never ran, so the maintainer knows
+when there is something new to test):
 
-- **BUILD** counts releases. It is the number of this release: the first was
-  0.1.0, and 0.7.9 is the 9th. It goes up by one at every release and never resets.
-- **MINOR** goes up by one at every release, from 0 to 50.
+- **BUILD** goes up by one at every shipped build and never resets.
+- **MINOR** goes up by one at every shipped build, from 0 to 50.
 - **MAJOR** goes up when MINOR would pass 50: MINOR goes back to 0. So after
   `0.50.N` comes `1.0.N+1`.
 
 The release after `X.Y.N` is `X.(Y+1).(N+1)`, or `(X+1).0.(N+1)` when Y is 50.
 Examples: 0.7.9, then 0.8.10, 0.9.11, …, 0.50.52, then 1.0.53.
 
-- Count releases from crates.io (`versions` of the `mentischat` crate) or from the
-  `vX.Y.Z` tags; they agree. Before 0.7.9 the numbers followed semver: 0.1.0, 0.2.0,
+- A number that ran only on the test server is never published, so crates.io
+  skips it: 0.9.11 and 0.10.12 were test builds, and the release after 0.8.10 was
+  0.11.13. A test deploy bumps `master` to the next number right after it, and
+  splits the changelog with a `X.Y.Z UNRELEASED, on <server> since MON/DD/YYYY`
+  header (mentisdb.com and `release_data.py` skip lines containing UNRELEASED).
+  The release folds those headers into one `X.Y.Z MON/DD/YYYY` section.
+- Before 0.7.9 the numbers followed semver: 0.1.0, 0.2.0,
   0.2.1, 0.3.0, 0.4.0, 0.5.0, 0.6.0 and 0.6.1 are releases 1 to 8.
 - What a release contains (a fix, a feature, a break) does not change the step.
   Say what it contains in the changelog and the release notes, not in the number.
@@ -79,8 +86,9 @@ Examples: 0.7.9, then 0.8.10, 0.9.11, …, 0.50.52, then 1.0.53.
    `curl -s -A "mentischat-release" https://crates.io/api/v1/crates/mentischat`
    and read `max_version`.
 4. The version is already on `master` (see Versioning): check that
-   `Cargo.toml` holds the next number after crates.io's `max_version` under the
-   rule. Read the `UNRELEASED` block to describe the release (a security fix, a
+   `Cargo.toml` holds a number after crates.io's `max_version` under the rule
+   (later than the very next one when test-server builds used numbers up), or
+   that the release is the build the test server runs, as the maintainer names it. Read the `UNRELEASED` block to describe the release (a security fix, a
    wire or API break, features): that goes in the notes, not in the number.
 5. Generate the release packet (it is the single input for the notes and the
    post, and it proves no commit was forgotten):

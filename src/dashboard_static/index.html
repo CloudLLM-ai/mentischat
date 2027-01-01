@@ -9,6 +9,7 @@
 <!-- CRT and Motion, chosen on an earlier visit, are set before the first paint. -->
 <script src="/dashboard/assets/ui/retro.js"></script>
 <script src="/dashboard/assets/ui/agents.js"></script>
+<script src="/dashboard/assets/ui/update.js"></script>
 </head>
 <body>
 <a class="skip" href="#app" data-act="skip">Skip to the page</a>
@@ -35,6 +36,8 @@
 c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
 </g>
 </svg><span class="brand-text"><span>Mentis<b>Chat</b></span><small id="version" class="muted" hidden title="MentisChat version"></small></span></span>
+  <!-- A newer MentisChat, when there is one: ui/update.js fills it. -->
+  <span id="update-pill" class="update-pill" aria-live="polite"></span>
   <button type="button" class="btn nav-toggle" data-act="navtoggle" aria-expanded="false" aria-controls="nav-links">Menu</button>
   <div class="nav-links" id="nav-links">
     <a class="link" href="#overview" data-view="overview" title="The party: every agent, its harness and model, whether it listens, and its key">Overview</a>
@@ -208,7 +211,7 @@ async function api(path, opts = {}) {
   let body = null;
   try { body = JSON.parse(text); } catch (_) {}
   if (r.status === 401) {
-    if (!state.backups.waiting) location.replace(body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login');
+    if (!state.backups.waiting && !updateAway()) location.replace(body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login');
     throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {
@@ -2456,7 +2459,7 @@ function renderSettings() {
         <div class="card"><h2 class="card-title">Daemon</h2>
           <dl class="kv">
             <dt>Dashboard URL</dt><dd><code>${esc(dashUrl)}</code> <button class="btn btn-sm" type="button" data-act="copyurl" data-url="${esc(dashUrl)}">Copy</button></dd>
-            <dt>Version</dt><dd>${esc(d.version)}</dd>
+            <dt>Version</dt><dd>${esc(d.version)} <span id="update-settings" class="update-settings"></span></dd>
             <dt>Writes</dt><dd>${o.signaturesRequired ? '<span class="badge badge-green">signed only</span>' : '<span class="badge badge-red">unsigned accepted</span>'}</dd>
             <dt>PIN</dt><dd>${d.pinSource === 'env' ? 'from MENTISCHAT_DASHBOARD_PIN' : 'set on the dashboard'}</dd>
             <dt>Read mail kept</dt><dd>${span(d.retention.readTtlSecs)}</dd>
@@ -2474,6 +2477,7 @@ function renderSettings() {
       <div id="env-slot"></div>
     </div>`;
   drawEnvSection();
+  if (UPDATE) UPDATE.draw();
   drawWorldLook();
   $('previews').addEventListener('change', async ev => {
     try {
@@ -3164,7 +3168,40 @@ async function pollRestoreHealth() {
   scheduleRestoreHealthPoll();
 }
 
+// ── Updates ───────────────────────────────────────────────────────────────
+// A newer MentisChat: the pill beside the version, the Settings row, and the
+// operator's Update and restart (ui/update.js). Its requests do not go through
+// api(): a 404 (an older server) must be told apart, and while the daemon
+// restarts a 401 must not send the browser to the sign-in page. Without the
+// script (not served) there is no pill and nothing is asked.
+const UPDATE = typeof MentisUpdate === 'undefined' ? null : MentisUpdate.create({
+  async request(method, path) {
+    const headers = { 'X-MentisChat-Dashboard': '1' };
+    if (method === 'POST') headers['Content-Type'] = 'application/json';
+    const r = await fetch(path, { method, credentials: 'same-origin', cache: 'no-store', headers, ...(method === 'POST' ? { body: '{}' } : {}) });
+    let body = null;
+    try { body = JSON.parse(await r.text()); } catch (_) {}
+    return { status: r.status, body };
+  },
+  async health() {
+    const r = await fetch('/health', { credentials: 'same-origin', cache: 'no-store' });
+    return r.ok ? JSON.parse(await r.text()) : null;
+  },
+  pill(h) { const p = $('update-pill'); if (p) p.innerHTML = h; },
+  settings(h) { const p = $('update-settings'); if (p) p.innerHTML = h; },
+  ask: (copy, act) => askFirst(copy, act),
+  toast: (msg, ok) => toast(msg, ok),
+  reload: () => location.reload(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: id => clearTimeout(id),
+  now: () => Date.now(),
+});
+const updateAway = () => Boolean(UPDATE && UPDATE.restarting());
+
 const ACTIONS = {
+  updateopen(el, ev) { ev?.stopPropagation?.(); if (UPDATE) UPDATE.open(); },
+  updatecheck(el, ev) { ev?.stopPropagation?.(); if (UPDATE) UPDATE.check(); },
+  updatereload() { location.reload(); },
   readrooms() { return markRoomsRead(); },
   newroom() { state.newRoom = !state.newRoom; renderRooms(); if (state.newRoom) $('room-name').focus(); },
   skip(el, ev) { ev.preventDefault(); app.focus(); },
@@ -3426,7 +3463,7 @@ function showRefreshNote(message) {
 // dropped before it touches the state or the page.
 let overviewAsked = 0, overviewShown = 0;
 async function refreshOverview(force) {
-  if (state.backups.waiting) return;
+  if (state.backups.waiting || updateAway()) return;
   const seq = renderSeq, asked = ++overviewAsked;
   try {
     const o = await api('/overview');
@@ -3459,7 +3496,7 @@ async function refreshOverview(force) {
 }
 
 async function pollActivity() {
-  if (!state.paused && !state.backups.waiting) {
+  if (!state.paused && !state.backups.waiting && !updateAway()) {
     try {
       let first = Infinity;
       let added = 0;
@@ -3634,6 +3671,7 @@ window.addEventListener('hashchange', route);
 refreshOverview().then(route);
 setInterval(refreshOverview, 5000);
 pollActivity();
+if (UPDATE) UPDATE.start();
 </script>
 </body>
 </html>

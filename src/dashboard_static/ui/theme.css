@@ -408,6 +408,17 @@ tr.clickable:hover .save-file { text-decoration: underline; }
 .badge-gold { --c: var(--gold); }
 .pill-btn { --c: var(--amber); min-height: var(--tap); cursor: pointer; font-weight: 700; }
 .pill-btn:hover { color: var(--amber-ink); background: var(--amber); }
+/* A newer MentisChat (ui/update.js): under the version in the side menu, beside it in the top bar. */
+.update-pill { display: inline-flex; align-self: flex-start; align-items: center; margin-left: 4px; }
+.update-pill:empty { display: none; }
+.update-pill .pill-btn, .update-pill .badge { margin: 0; }
+.pill-busy { animation: pill-busy 1.2s steps(2, end) infinite; }
+@keyframes pill-busy { 50% { opacity: 0.55; } }
+.pill-failed { --c: var(--coral); }
+.pill-failed:hover { color: var(--ink); background: var(--coral); }
+.update-settings { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 6px; }
+.update-settings .badge { margin: 0; }
+.update-error { color: var(--coral); }
 /* Compact role insignia badges (Chief of Staff headset, Leader top hat, Admin star, Operator bow tie) and their overlay. */
 .role-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; vertical-align: middle; }
 .role-badge {

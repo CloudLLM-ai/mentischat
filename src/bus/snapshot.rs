@@ -251,6 +251,8 @@ pub(super) struct HoldRec {
     bound: Option<KeyRec>,
     #[serde(default)]
     key_counter: u64,
+    #[serde(default)]
+    role: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -429,6 +431,7 @@ pub(super) fn capture_checked(state: &State) -> (Snapshot, Vec<String>) {
                     signature: k.proof.to_hex(),
                 }),
                 key_counter: h.key.map_or(0, |k| k.counter),
+                role: h.key.and_then(|k| k.role).map(|r| r.to_string()),
             })
             .collect(),
         messages,
@@ -631,6 +634,7 @@ fn restore_holds(state: &State, holds: Vec<HoldRec>) {
                     key,
                     proof,
                     counter: rec.key_counter,
+                    role: rec.role.and_then(|r| r.parse().ok()),
                 }),
                 None => continue,
             },

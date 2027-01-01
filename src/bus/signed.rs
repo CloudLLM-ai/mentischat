@@ -2563,12 +2563,26 @@ impl State {
                 continue;
             };
             let mut st = agent.inner.lock();
+            // A committed demotion wins over an older roster row. Migrate an
+            // older appointment only when the restored key still matches.
+            let old_role = st.role;
+            if let Some(role) = bound.role {
+                st.role = role;
+            } else if st.key != Some(bound.key) {
+                st.role = super::AgentRole::Member;
+            } else if st.role != super::AgentRole::Member {
+                if let Some(ring) = &self.keyring {
+                    super::persist(ring.set_role(folded.as_str(), bound.key, st.role));
+                }
+            }
             if st.key != Some(bound.key) {
                 st.key = Some(bound.key);
                 st.key_proof = Some(bound.proof);
                 st.key_counter = st.key_counter.max(bound.counter);
                 st.key_packages.clear();
                 st.last_resort = None;
+                agents.push(folded.to_string());
+            } else if old_role != st.role {
                 agents.push(folded.to_string());
             }
         }

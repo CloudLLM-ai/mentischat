@@ -30,7 +30,8 @@
 //! - `counter` raises the highest counter the key has signed for its name
 //!   (reclaims, deregisters, KeyPackages), so a captured proof cannot be
 //!   replayed after a restart.
-//! - `release` deletes the binding (a signed deregister).
+//! - `role` records an appointment or demotion against the current key.
+//! - `release` frees the name but keeps an appointment for a signed return.
 //! - `rotate` replaces the key: `signature` is the old key's, over
 //!   [`rotate_key_payload`], and `proof` the new key's, over
 //!   [`register_key_payload`]. On load both are checked again and the old key
@@ -51,6 +52,7 @@
 //!
 //! [`Bus::with_key_registry`]: super::Bus::with_key_registry
 
+use super::AgentRole;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -74,6 +76,8 @@ pub(super) struct Bound {
     pub key: PublicKey,
     pub proof: Signature,
     pub counter: u64,
+    /// Absent for bindings predating durable appointments.
+    pub role: Option<AgentRole>,
 }
 
 /// What [`Bus::with_key_registry`](super::Bus::with_key_registry) found in an
@@ -98,8 +102,15 @@ enum Record {
         agent: String,
         counter: u64,
     },
+    Role {
+        agent: String,
+        key: String,
+        role: String,
+    },
     Release {
         agent: String,
+        #[serde(default)]
+        counter: u64,
     },
     Rotate {
         agent: String,
@@ -169,6 +180,8 @@ enum Sink {
 struct Inner {
     /// Folded name -> (name as registered, binding).
     entries: HashMap<String, (String, Bound)>,
+    /// Released names are free. Only a fresh proof can reclaim their appointment.
+    released: HashMap<String, Bound>,
     /// Folded name -> the verified rotations behind its current key.
     lineage: HashMap<String, Chain>,
     sink: Sink,
@@ -224,6 +237,7 @@ impl KeyRing {
         }
         let mut inner = Inner {
             entries: HashMap::new(),
+            released: HashMap::new(),
             lineage: HashMap::new(),
             sink: Sink::Staged,
             homes,
@@ -288,6 +302,34 @@ impl KeyRing {
     /// The binding for the folded name `key`, if any.
     pub fn get(&self, key: &str) -> Option<Bound> {
         self.inner.lock().entries.get(key).map(|(_, b)| *b)
+    }
+
+    /// The last appointed key for a freed name, if any.
+    pub fn released(&self, key: &str) -> Option<Bound> {
+        self.inner.lock().released.get(key).copied()
+    }
+
+    /// Caller holds the roster lock, so a role cannot race a replacement.
+    pub fn set_role(&self, key: &str, public: PublicKey, role: AgentRole) -> io::Result<()> {
+        let mut inner = self.inner.lock();
+        let Some((_, bound)) = inner.entries.get(key).filter(|(_, b)| b.key == public) else {
+            return Err(unavailable());
+        };
+        if bound.role == Some(role) {
+            return Ok(());
+        }
+        self.append(
+            &mut inner,
+            &Record::Role {
+                agent: key.to_string(),
+                key: public.to_hex(),
+                role: role.to_string(),
+            },
+        )?;
+        if let Some((_, bound)) = inner.entries.get_mut(key) {
+            bound.role = Some(role);
+        }
+        Ok(())
     }
 
     /// The name as it was bound, for the folded name `key`, if any.
@@ -358,18 +400,7 @@ impl KeyRing {
                 proof: proof.to_hex(),
             },
         )?;
-        inner.lineage.remove(&folded);
-        inner.entries.insert(
-            folded,
-            (
-                name.to_string(),
-                Bound {
-                    key,
-                    proof,
-                    counter: 0,
-                },
-            ),
-        );
+        install_binding(&mut inner, name.to_string(), key, proof);
         Ok(true)
     }
 
@@ -409,8 +440,10 @@ impl KeyRing {
     pub fn rotate(&self, name: &str, rotation: Rotation) -> io::Result<bool> {
         let folded = fold(name);
         let mut inner = self.inner.lock();
-        let base = match inner.entries.get(&folded) {
-            Some((_, b)) if b.key == rotation.old && rotation.counter > b.counter => b.proof,
+        let (base, role) = match inner.entries.get(&folded) {
+            Some((_, b)) if b.key == rotation.old && rotation.counter > b.counter => {
+                (b.proof, b.role)
+            }
             _ => return Ok(false),
         };
         self.append(
@@ -433,6 +466,7 @@ impl KeyRing {
                     key: rotation.new,
                     proof: rotation.proof,
                     counter: rotation.counter,
+                    role,
                 },
             ),
         );
@@ -447,7 +481,7 @@ impl KeyRing {
     }
 
     /// Delete the binding of the folded name `key`, durably.
-    pub fn release(&self, key: &str) -> io::Result<()> {
+    pub fn release(&self, key: &str, counter: u64) -> io::Result<()> {
         let mut inner = self.inner.lock();
         if !inner.entries.contains_key(key) {
             return Ok(());
@@ -456,10 +490,10 @@ impl KeyRing {
             &mut inner,
             &Record::Release {
                 agent: key.to_string(),
+                counter,
             },
         )?;
-        inner.entries.remove(key);
-        inner.lineage.remove(key);
+        release_binding(&mut inner, key, counter);
         Ok(())
     }
 
@@ -507,6 +541,41 @@ fn extend_chain(inner: &mut Inner, folded: &str, proof: Signature, rotation: Rot
     }
 }
 
+fn install_binding(inner: &mut Inner, agent: String, key: PublicKey, proof: Signature) {
+    let folded = fold(&agent);
+    if let Some((_, b)) = inner.entries.get(&folded).filter(|(_, b)| b.key == key) {
+        let bound = Bound { proof, ..*b };
+        inner.entries.insert(folded, (agent, bound));
+        return;
+    }
+    inner.lineage.remove(&folded);
+    let mut bound = Bound {
+        key,
+        proof,
+        counter: 0,
+        role: None,
+    };
+    if inner.released.get(&folded).is_some_and(|b| b.key == key) {
+        if let Some(previous) = inner.released.remove(&folded) {
+            bound.counter = previous.counter;
+            bound.role = previous.role;
+        }
+    }
+    inner.entries.insert(folded, (agent, bound));
+}
+
+fn release_binding(inner: &mut Inner, key: &str, counter: u64) -> bool {
+    inner.lineage.remove(key);
+    let Some((_, mut bound)) = inner.entries.remove(key) else {
+        return false;
+    };
+    if bound.role.and_then(AgentRole::listed).is_some() {
+        bound.counter = bound.counter.max(counter);
+        inner.released.insert(key.to_string(), bound);
+    }
+    true
+}
+
 /// Apply one log line to `inner`; `false` when it is dropped.
 fn apply(inner: &mut Inner, line: &str) -> bool {
     let Ok(record) = serde_json::from_str::<Record>(line) else {
@@ -525,26 +594,7 @@ fn apply(inner: &mut Inner, line: &str) -> bool {
             {
                 return false;
             }
-            let folded = fold(&agent);
-            let counter = inner
-                .entries
-                .get(&folded)
-                .filter(|(_, b)| b.key == key)
-                .map_or(0, |(_, b)| b.counter);
-            if inner.entries.get(&folded).is_none_or(|(_, b)| b.key != key) {
-                inner.lineage.remove(&folded);
-            }
-            inner.entries.insert(
-                folded,
-                (
-                    agent,
-                    Bound {
-                        key,
-                        proof,
-                        counter,
-                    },
-                ),
-            );
+            install_binding(inner, agent, key, proof);
             true
         }
         Record::Counter { agent, counter } => match inner.entries.get_mut(&fold(&agent)) {
@@ -554,10 +604,20 @@ fn apply(inner: &mut Inner, line: &str) -> bool {
             }
             None => false,
         },
-        Record::Release { agent } => {
-            inner.lineage.remove(&fold(&agent));
-            inner.entries.remove(&fold(&agent)).is_some()
+        Record::Role { agent, key, role } => {
+            let Some((_, bound)) = inner.entries.get_mut(&fold(&agent)) else {
+                return false;
+            };
+            let Ok(role) = role.parse() else {
+                return false;
+            };
+            if bound.key.to_hex() != key {
+                return false;
+            }
+            bound.role = Some(role);
+            true
         }
+        Record::Release { agent, counter } => release_binding(inner, &fold(&agent), counter),
         Record::Rotate {
             agent,
             old_key,
@@ -597,6 +657,7 @@ fn apply(inner: &mut Inner, line: &str) -> bool {
             if let Some((_, b)) = inner.entries.get_mut(&folded) {
                 *b = Bound {
                     key: new,
+                    role: b.role,
                     proof,
                     counter,
                 };
@@ -633,6 +694,25 @@ fn compact(path: &Path, inner: &Inner) -> io::Result<fs::File> {
 }
 
 fn write_entries(out: &mut fs::File, inner: &Inner) -> io::Result<()> {
+    // Replay the original binding proof before its appointment and release.
+    for (agent, b) in &inner.released {
+        write_record(
+            out,
+            &Record::Bind {
+                agent: agent.clone(),
+                key: b.key.to_hex(),
+                proof: b.proof.to_hex(),
+            },
+        )?;
+        write_role(out, agent, b)?;
+        write_record(
+            out,
+            &Record::Release {
+                agent: agent.clone(),
+                counter: b.counter,
+            },
+        )?;
+    }
     let mut names: Vec<&String> = inner.entries.keys().collect();
     names.sort();
     for folded in names {
@@ -668,12 +748,30 @@ fn write_entries(out: &mut fs::File, inner: &Inner) -> io::Result<()> {
                 counter: b.counter,
             });
         }
-        let mut lines = Vec::new();
-        for r in &records {
-            lines.extend(serde_json::to_vec(r).map_err(io::Error::other)?);
-            lines.push(b'\n');
+        for record in records {
+            write_record(out, &record)?;
         }
-        out.write_all(&lines)?;
+        write_role(out, agent, b)?;
     }
     Ok(())
+}
+
+fn write_role(out: &mut fs::File, agent: &str, b: &Bound) -> io::Result<()> {
+    if let Some(role) = b.role {
+        write_record(
+            out,
+            &Record::Role {
+                agent: agent.to_string(),
+                key: b.key.to_hex(),
+                role: role.to_string(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn write_record(out: &mut fs::File, record: &Record) -> io::Result<()> {
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    out.write_all(&line)
 }

@@ -49,7 +49,8 @@ impl Bus {
     /// `stale_counter`; `operator_only`; `chief_required` when an agent that
     /// is not already a Leader or a Chief of Staff names itself a Leader (only
     /// the operator or a Chief of Staff makes one); `role_protected`;
-    /// `key_required` for a Leader without a bound key; `shutting_down`.
+    /// `key_required` for a Leader without a bound key; `storage_unavailable`
+    /// if the registry cannot record the change; `shutting_down`.
     pub async fn set_role(
         &self,
         name: &AgentName,
@@ -140,7 +141,7 @@ impl Bus {
                 persist(ring.raise_counter(&key, counter));
             }
         }
-        let mut outcome = store_role(&agent, role);
+        let mut outcome = store_role(state, &agent, role)?;
         drop(holds);
         if dest != key {
             self.save_role(&key, &mut outcome.warnings);
@@ -157,7 +158,8 @@ impl Bus {
     /// # Errors
     ///
     /// `unregistered`; `role_protected` for the operator; `key_required` when
-    /// appointing a Leader or Chief without a bound key; `shutting_down`.
+    /// appointing a Leader or Chief without a bound key; `storage_unavailable`
+    /// if the registry cannot record the change; `shutting_down`.
     pub async fn operator_set_role(
         &self,
         name: &AgentName,
@@ -174,7 +176,7 @@ impl Bus {
         }
         let agent = state.agent(name.as_str(), &key)?;
         require_appointment_key(&agent, role)?;
-        let mut outcome = store_role(&agent, role);
+        let mut outcome = store_role(state, &agent, role)?;
         drop(holds);
         self.save_role(&key, &mut outcome.warnings);
         outcome.warnings.extend(self.sync_system_agent(name));
@@ -201,11 +203,22 @@ fn require_appointment_key(agent: &Agent, role: AgentRole) -> Result<(), MailErr
 }
 
 /// Called under the roster's holds lock.
-fn store_role(agent: &Agent, role: AgentRole) -> RoleOutcome {
+fn store_role(
+    state: &super::state::State,
+    agent: &Agent,
+    role: AgentRole,
+) -> Result<RoleOutcome, MailErr> {
+    let public = agent.inner.lock().key;
+    if let (Some(ring), Some(public)) = (&state.keyring, public) {
+        ring.set_role(&agent.name.to_ascii_lowercase(), public, role)
+            .map_err(|_| MailErr::StorageUnavailable {
+                fault: super::StoreFault::Write,
+            })?;
+    }
     agent.inner.lock().role = role;
-    RoleOutcome {
+    Ok(RoleOutcome {
         agent: agent.name.to_string(),
         role: role.listed(),
         warnings: Vec::new(),
-    }
+    })
 }

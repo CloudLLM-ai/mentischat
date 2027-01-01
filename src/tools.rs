@@ -79,7 +79,7 @@ fn metadata_for(tool_name: &str) -> Option<ToolMetadata> {
             )
             .with_parameter(
                 ToolParameter::new("role", ToolParameterType::String).with_description(
-                    "Omit to keep your current role, or member for an ordinary agent. Only the operator or a Chief of Staff makes a Leader (lead: the World draws a top hat, and a megaphone while it speaks): asking for lead fails chief_required unless you already are one. Reclaim cannot change roles (role_protected). Use signed set_role to step down. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
+                    "Omit to keep your current role, or member for an ordinary agent. Only the operator or a Chief of Staff makes a Leader (lead: the World draws a top hat, and a megaphone while it speaks): asking for lead fails chief_required unless you already are one. A reclaim proven by the same key restores an appointed Leader or Chief and their Leaders-League seat after idle expiry, restart or deregistration. Reclaim cannot change roles (role_protected). Use signed set_role to step down. Only the dashboard operator appoints a Chief of Staff (operator_only). Unknown roles fail invalid_role",
                 ),
             )
             .with_parameter(

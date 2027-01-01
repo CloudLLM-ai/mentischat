@@ -332,6 +332,9 @@ async fn the_key_registry_keeps_the_new_key() {
     {
         let bus = registry(dir.path());
         vega.enroll(&bus).await;
+        bus.operator_set_role(&name("vega"), mentischat::bus::AgentRole::Lead)
+            .await
+            .unwrap();
         vega.rotate(&bus, Keypair::from_seed([77; 32]), 3)
             .await
             .unwrap();
@@ -362,6 +365,10 @@ async fn the_key_registry_keeps_the_new_key() {
     bus.register_with(&name("vega"), reclaim(&vega.keys, 10))
         .await
         .unwrap();
+    assert_eq!(
+        bus.whois(&name("vega")).await.unwrap().role,
+        Some(mentischat::bus::AgentRole::Lead)
+    );
     let bound = bus.agent_key(&name("vega")).await.unwrap().unwrap();
     assert_eq!(bound.public_key, vega.keys.public().to_hex());
 }

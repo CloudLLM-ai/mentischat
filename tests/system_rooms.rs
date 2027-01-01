@@ -689,3 +689,233 @@ fn test_system_room_names_roundtrip() {
         "leaders-league"
     );
 }
+
+fn appointed_bus(dir: &Path, sqlite: bool) -> Bus {
+    let bus = if sqlite {
+        open(dir)
+    } else {
+        Bus::new(dir).unwrap()
+    };
+    bus.with_key_registry(&dir.join(mentischat::bus::KEY_REGISTRY_FILE))
+        .unwrap()
+        .0
+}
+
+async fn expire_roster(bus: &Bus) {
+    use std::time::{Duration, SystemTime};
+    let later = SystemTime::now() + Duration::from_secs(365 * 86400);
+    bus.sweep_at(later).await.unwrap();
+    bus.sweep_at(later + Duration::from_secs(365 * 86400))
+        .await
+        .unwrap();
+    assert!(!bus
+        .list_agents()
+        .await
+        .unwrap()
+        .agents
+        .iter()
+        .any(|a| a.name == "Ada"));
+}
+
+#[tokio::test]
+async fn appointment_survives_expiry_and_restart() {
+    for sqlite in [false, true] {
+        for role in [AgentRole::Lead, AgentRole::ChiefOfStaff] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = appointed_bus(dir.path(), sqlite);
+            let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+            bus.operator_set_role(&name("Ada"), role).await.unwrap();
+            expire_roster(&bus).await;
+            bus.close().await;
+            drop(bus);
+            let bus = appointed_bus(dir.path(), sqlite);
+            let (_kd, op) = boss();
+            op.present(&bus).await.unwrap();
+            let mut request = common::proven_reclaim(&ada.keys, "Ada", ada.next());
+            if role == AgentRole::Lead {
+                request.role = Some(role);
+            }
+            let back = bus.register_with(&name("Ada"), request).await.unwrap();
+            assert_eq!(back.role, Some(role));
+            assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
+            bus.operator_set_role(&name("Ada"), AgentRole::Member)
+                .await
+                .unwrap();
+            expire_roster(&bus).await;
+            let back = bus
+                .register_with(
+                    &name("Ada"),
+                    common::proven_reclaim(&ada.keys, "Ada", ada.next()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(back.role, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn appointment_survives_signed_deregister() {
+    let (_d, bus, _kd, _op) = bus_with_league().await;
+    let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+    bus.deregister_with(
+        &name("Ada"),
+        Some(deregister_proof(&ada.keys, "Ada", ada.next())),
+    )
+    .await
+    .unwrap();
+    let back = bus
+        .register_with(
+            &name("Ada"),
+            common::proven_reclaim(&ada.keys, "Ada", ada.next()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.role, Some(AgentRole::Lead));
+    assert!(bus.agent_key(&name("Ada")).await.unwrap().is_some());
+    assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
+}
+
+#[tokio::test]
+async fn appointment_is_unavailable_to_another_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = appointed_bus(dir.path(), false);
+    let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+    bus.deregister_with(
+        &name("Ada"),
+        Some(deregister_proof(&ada.keys, "Ada", ada.next())),
+    )
+    .await
+    .unwrap();
+    drop(bus);
+    let bus = appointed_bus(dir.path(), false);
+    let mut request = common::proven_reclaim(&Keypair::from_seed([2; 32]), "Ada", 20);
+    request.role = Some(AgentRole::Lead);
+    assert_eq!(
+        bus.register_with(&name("Ada"), request)
+            .await
+            .unwrap_err()
+            .code(),
+        "chief_required"
+    );
+    assert_eq!(bus.register(&name("Ada")).await.unwrap().role, None);
+    bind_key(&bus, "Ada", 2).await;
+    assert_eq!(bus.list_agents().await.unwrap().agents[0].role, None);
+}
+
+#[tokio::test]
+async fn appointment_survives_a_held_name_snapshot() {
+    let (_d, bus, _kd, op) = bus_with_league().await;
+    let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+    bus.operator_deregister(&name("Ada"), false).await.unwrap();
+    let restored = Bus::from_snapshot_bytes(&bus.snapshot_bytes()).unwrap();
+    op.present(&restored).await.unwrap();
+    let back = restored
+        .register_with(
+            &name("Ada"),
+            common::proven_reclaim(&ada.keys, "Ada", ada.next()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.role, Some(AgentRole::Lead));
+    assert_eq!(league_members(&restored).await, vec!["Ada", "Boss"]);
+}
+
+#[tokio::test]
+async fn appointment_requires_a_fresh_proof_after_release_and_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = appointed_bus(dir.path(), false);
+    let ada = Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+    let last = ada.next();
+    bus.deregister_with(&name("Ada"), Some(deregister_proof(&ada.keys, "Ada", last)))
+        .await
+        .unwrap();
+    drop(bus);
+    drop(appointed_bus(dir.path(), false));
+    let bus = appointed_bus(dir.path(), false);
+    let stale = common::proven_reclaim(&ada.keys, "Ada", last);
+    assert_eq!(
+        bus.register_with(&name("Ada"), stale)
+            .await
+            .unwrap_err()
+            .code(),
+        "stale_counter"
+    );
+    let back = bus
+        .register_with(
+            &name("Ada"),
+            common::proven_reclaim(&ada.keys, "Ada", ada.next()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.role, Some(AgentRole::Lead));
+}
+
+#[tokio::test]
+async fn appointment_ends_on_signed_demotion_or_step_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = appointed_bus(dir.path(), false);
+    let chief = Actor::enroll(&bus, "Bea", 2, None).await;
+    bus.operator_set_role(&name("Bea"), AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+    chief.assign(&bus, "Ada", AgentRole::Lead).await.unwrap();
+    chief.assign(&bus, "Ada", AgentRole::Member).await.unwrap();
+    bus.set_role(
+        &name("Bea"),
+        AgentRole::Member,
+        Some(chief.role_proof(AgentRole::Member)),
+    )
+    .await
+    .unwrap();
+    expire_roster(&bus).await;
+    drop(bus);
+    let bus = appointed_bus(dir.path(), false);
+    for actor in [chief, ada] {
+        let request = common::proven_reclaim(&actor.keys, actor.name, actor.next());
+        let back = bus.register_with(&name(actor.name), request).await.unwrap();
+        assert_eq!(back.role, None);
+    }
+}
+
+#[tokio::test]
+async fn appointment_migrates_from_legacy_roster_and_demotion_beats_stale_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = appointed_bus(dir.path(), false);
+    let ada = Actor::enroll(&bus, "Ada", 1, None).await;
+    let legacy = Bus::from_snapshot_bytes(&bus.snapshot_bytes()).unwrap();
+    legacy
+        .operator_set_role(&name("Ada"), AgentRole::Lead)
+        .await
+        .unwrap();
+    let snapshot = legacy.snapshot_bytes();
+    let load = || {
+        Bus::from_snapshot_bytes(&snapshot)
+            .unwrap()
+            .with_key_registry(&dir.path().join(mentischat::bus::KEY_REGISTRY_FILE))
+            .unwrap()
+            .0
+    };
+    drop(bus);
+    let restored = load();
+    assert_eq!(
+        restored.whois(&name("Ada")).await.unwrap().role,
+        Some(AgentRole::Lead)
+    );
+    drop(restored);
+    let bus = appointed_bus(dir.path(), false);
+    let back = bus
+        .register_with(
+            &name("Ada"),
+            common::proven_reclaim(&ada.keys, "Ada", ada.next()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back.role, Some(AgentRole::Lead));
+    bus.operator_set_role(&name("Ada"), AgentRole::Member)
+        .await
+        .unwrap();
+    drop(bus);
+    assert_eq!(load().whois(&name("Ada")).await.unwrap().role, None);
+}

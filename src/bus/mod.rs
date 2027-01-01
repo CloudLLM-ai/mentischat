@@ -1319,7 +1319,9 @@ impl Bus {
     ///   registered name with no key is never taken back.
     /// - A held name is created again with its previous registration's
     ///   history. If that registration had a key bound, `opts.proof` must be
-    ///   signed by it; if not, no proof is needed.
+    ///   signed by it; if not, no proof is needed. A signed return with
+    ///   the appointed key restores its role and system room membership.
+    ///   With a key registry this also works after the hold expires.
     ///
     /// # Errors
     ///
@@ -1415,58 +1417,72 @@ impl Bus {
             let stored = agent.name.to_string();
             return Err(state.name_taken(&holds, stored, TakenReason::Registered, now));
         }
-        // A new or returning name starts without the Leader role: only the
-        // operator or a Chief of Staff makes a Leader.
-        if role_given == Some(AgentRole::Lead) {
+        let hold = holds.get(&key).filter(|h| h.until_ms > now).cloned();
+        let registry = state.keyring.as_ref();
+        let ring = registry.and_then(|r| r.get(&key));
+        let held = hold.as_ref().and_then(|h| h.key);
+        // A released appointment does not reserve the name. Consult it only
+        // for a signed return, never for a fresh registration.
+        let released = registry
+            .filter(|_| opts.reclaim && opts.proof.is_some())
+            .and_then(|r| r.released(&key));
+        let mut binding = ring.or(held).or(released);
+        let wants_lead = role_given == Some(AgentRole::Lead);
+        if wants_lead
+            && (binding.and_then(|b| b.role) != Some(AgentRole::Lead)
+                || !opts.reclaim
+                || opts.proof.is_none())
+        {
             return Err(MailErr::ChiefRequired);
         }
-        let hold = holds.get(&key).filter(|h| h.until_ms > now).cloned();
-        // A name the key registry holds is reserved for its key, held or not.
-        let ring = state.keyring.as_ref().and_then(|r| r.get(&key));
-        let ring_spelling = ring.and(state.keyring.as_ref().and_then(|r| r.spelling(&key)));
-        let key_counter = match (&hold, ring) {
-            (_, Some(bound)) => {
-                let owned = if opts.reclaim {
-                    ownership(
-                        self,
-                        name,
-                        Some((bound.key, bound.counter)),
-                        opts.proof,
-                        reclaim_payload_for,
-                    )?
-                } else {
-                    Ownership::Unproven
-                };
-                match owned {
-                    Ownership::Proven(counter) => counter,
-                    Ownership::Keyless | Ownership::Unproven => {
-                        let reason = TakenReason::Bound {
-                            public_key: bound.key.to_hex(),
-                        };
-                        return Err(state.name_taken(&holds, name.to_string(), reason, now));
-                    }
+        let key_counter = if let Some(bound) = binding {
+            let proof = opts.reclaim.then_some(opts.proof).flatten();
+            match ownership(
+                self,
+                name,
+                Some((bound.key, bound.counter)),
+                proof,
+                reclaim_payload_for,
+            ) {
+                Ok(Ownership::Proven(counter)) => counter,
+                Err(MailErr::InvalidSignature) if wants_lead => return Err(MailErr::ChiefRequired),
+                Err(MailErr::InvalidSignature) if ring.is_none() && held.is_none() => {
+                    // An unrelated key may take a free name as a new Member.
+                    binding = None;
+                    0
                 }
-            }
-            (None, None) => 0,
-            (Some(h), None) => {
-                let owned = if opts.reclaim {
-                    let bound = h.key.map(|k| (k.key, k.counter));
-                    ownership(self, name, bound, opts.proof, reclaim_payload_for)?
-                } else {
-                    Ownership::Unproven
-                };
-                match owned {
-                    Ownership::Keyless => 0,
-                    Ownership::Proven(counter) => counter,
-                    Ownership::Unproven => {
-                        let reason = TakenReason::Held {
+                Err(e) => return Err(e),
+                _ => {
+                    let reason = match (&hold, ring) {
+                        (Some(h), None) => TakenReason::Held {
                             until: rfc3339_ms(h.until_ms),
-                        };
-                        return Err(state.name_taken(&holds, name.to_string(), reason, now));
-                    }
+                        },
+                        _ => TakenReason::Bound {
+                            public_key: bound.key.to_hex(),
+                        },
+                    };
+                    return Err(state.name_taken(&holds, name.to_string(), reason, now));
                 }
             }
+        } else {
+            if let Some(h) = &hold {
+                if !opts.reclaim {
+                    return Err(state.name_taken(
+                        &holds,
+                        name.to_string(),
+                        TakenReason::Held {
+                            until: rfc3339_ms(h.until_ms),
+                        },
+                        now,
+                    ));
+                }
+            }
+            0
         };
+        let role = binding.and_then(|b| b.role).unwrap_or_default();
+        if role_given.is_some_and(|requested| requested != role) {
+            return Err(MailErr::RoleProtected);
+        }
         if name.is_numbered() {
             return Err(MailErr::NumberedName {
                 agent: name.to_string(),
@@ -1488,26 +1504,43 @@ impl Bus {
             model_version: non_empty(meta.model_version),
             harness_name: non_empty(meta.harness_name),
             harness_version: non_empty(meta.harness_version),
-            role: meta.role,
+            role,
         };
         let gen = state.next_gen.fetch_add(1, Ordering::Relaxed);
         // A name the key registry holds keeps the spelling it was bound with;
         // any other new name is stored capitalised.
-        let spelling = ring_spelling.unwrap_or_else(|| name.capitalised());
+        let spelling = registry
+            .and_then(|r| r.spelling(&key))
+            .unwrap_or_else(|| name.capitalised());
+        // An ordinary released name retains its existing unbound semantics.
+        let binding = binding.filter(|_| ring.is_some() || role != AgentRole::Member);
+        if let (Some(r), Some(bound)) = (registry, binding) {
+            if ring.is_none() {
+                let unavailable = |_| MailErr::StorageUnavailable {
+                    fault: StoreFault::Write,
+                };
+                if !r
+                    .bind(&spelling, bound.key, bound.proof)
+                    .map_err(unavailable)?
+                {
+                    return Err(MailErr::InvalidSignature);
+                }
+                r.set_role(&key, bound.key, role).map_err(unavailable)?;
+            }
+            persist(r.raise_counter(&key, key_counter));
+        }
         let agent = Agent::new(spelling.into(), gen, meta, registered_ms, now);
         {
             let mut st = agent.inner.lock();
             // A proven reclaim used `key_counter`; the next one must go above it.
             st.key_counter = key_counter;
             // A name reclaimed from the registry comes back bound to its key.
-            if let Some(bound) = ring {
+            if let Some(bound) = binding {
                 st.key = Some(bound.key);
                 st.key_proof = Some(bound.proof);
             }
         }
-        if let (Some(r), Some(_)) = (&state.keyring, ring) {
-            persist(r.raise_counter(&key, key_counter));
-        }
+
         let mut outcome = register_outcome(&agent, true);
         let joined = agent.name.clone();
         state.add_agent(key.clone(), Arc::new(agent));
@@ -1531,7 +1564,7 @@ impl Bus {
             outcome.provider.as_deref(),
             now,
         );
-        self.sync_system_agent(name);
+        outcome.warnings.extend(self.sync_system_agent(name));
         if let Some(tx) = self.joined.get() {
             if let Ok(joined) = AgentName::parse(&joined) {
                 if tx.try_send(joined).is_err() && !tx.is_closed() {

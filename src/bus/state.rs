@@ -157,17 +157,8 @@ pub(super) struct Hold {
     pub key: Option<HeldKey>,
 }
 
-/// The key a registration had bound when its name left the roster.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HeldKey {
-    /// The bound key.
-    pub key: crate::signed::PublicKey,
-    /// The proof-of-possession signature that bound it, kept so a restored
-    /// snapshot can verify the key again.
-    pub proof: crate::signed::Signature,
-    /// The highest counter the key had signed.
-    pub counter: u64,
-}
+/// The previous binding, retained for signed reclaims during the hold.
+pub(super) type HeldKey = super::keyring::Bound;
 
 /// A message pushed to a stream and awaiting its acknowledgement.
 #[derive(Debug)]
@@ -1660,7 +1651,8 @@ impl State {
             drop(st);
             if fate != NameFate::Hold {
                 if let Some(ring) = &self.keyring {
-                    ring.release(key).map_err(RemoveFail::Io)?;
+                    ring.release(key, guard.counter.unwrap_or_default())
+                        .map_err(RemoveFail::Io)?;
                 }
             }
             // Test seam: between the release and the commit of the counter.
@@ -1692,6 +1684,7 @@ impl State {
                 key: bound,
                 proof,
                 counter: st.key_counter,
+                role: Some(st.role),
             });
             match fate {
                 NameFate::Hold | NameFate::HoldReleased => {

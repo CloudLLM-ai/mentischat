@@ -305,11 +305,35 @@ export function roleTipPosition(anchor, width, height, vw, vh) {
  * behind the top layer, closes on Escape before underlying controls, and hides on tap elsewhere.
  */
 export function bindRoleTips(root, tipEl) {
-  if (!root || root.__mentisRoleTips) return () => {};
-  const tip = tipEl || root.getElementById?.('role-tip');
+  if (!root || root.__mentisRoleTips) return root?.__hideRoleTip || (() => {});
+  let tip = tipEl || root.getElementById?.('role-tip');
   if (!tip) return () => {};
   root.__mentisRoleTips = true;
   let active = null;
+  const isLive = el => Boolean(el && el.isConnected !== false && !el.hidden && el.dataset?.roleTip);
+  const getTip = (create = false) => {
+    const hasLookup = typeof root.getElementById === 'function';
+    const found = hasLookup ? root.getElementById('role-tip') : null;
+    if (found) { tip = found; return found; }
+    if (!hasLookup && tip && tip.isConnected !== false) return tip;
+    if (create && root.body) {
+      if (root.createElement) {
+        const fresh = root.createElement('div');
+        fresh.id = 'role-tip';
+        fresh.className = 'role-tip w3d-role-tip';
+        fresh.setAttribute?.('role', 'tooltip');
+        fresh.hidden = true;
+        root.body.appendChild?.(fresh);
+        tip = fresh;
+        return fresh;
+      }
+      if (tip) {
+        root.body.appendChild?.(tip);
+        return tip;
+      }
+    }
+    return tip && tip.isConnected !== false ? tip : null;
+  };
   const mark = target => {
     if (!target) return null;
     const direct = target.closest?.('[data-role-tip]');
@@ -318,25 +342,32 @@ export function bindRoleTips(root, tipEl) {
     return nested && nested.dataset?.roleTip ? nested : null;
   };
   const hide = () => {
-    if (active) tip.hidden = true;
+    const t = getTip();
+    if (t) {
+      if (active || !t.hidden) t.hidden = true;
+      if (root.body && t.parentNode !== root.body) root.body.appendChild?.(t);
+    }
     active = null;
   };
+  root.__hideRoleTip = hide;
   const show = el => {
-    if (!el || !el.dataset?.roleTip) return hide();
+    if (!isLive(el)) return hide();
+    const t = getTip(true);
+    if (!t) return;
     const host = el.closest?.('dialog[open]') || root.body;
-    if (host && tip.parentNode !== host) host.appendChild(tip);
-    if (active !== el) {
+    if (host && t.parentNode !== host) host.appendChild?.(t);
+    if (active !== el || t.hidden || t.textContent !== el.dataset.roleTip) {
       active = el;
-      tip.textContent = el.dataset.roleTip;
-      tip.hidden = false;
+      t.textContent = el.dataset.roleTip;
+      t.hidden = false;
     }
     const box = el.getBoundingClientRect();
     const docEl = root.documentElement || {};
     const vw = docEl.clientWidth || globalThis.innerWidth || 800;
     const vh = docEl.clientHeight || globalThis.innerHeight || 600;
-    const pos = roleTipPosition(box, tip.offsetWidth, tip.offsetHeight, vw, vh);
-    tip.style.left = pos.left + 'px';
-    tip.style.top = pos.top + 'px';
+    const pos = roleTipPosition(box, t.offsetWidth, t.offsetHeight, vw, vh);
+    t.style.left = pos.left + 'px';
+    t.style.top = pos.top + 'px';
   };
   root.addEventListener('pointerover', e => {
     if (e.pointerType !== 'touch' && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target));
@@ -359,15 +390,20 @@ export function bindRoleTips(root, tipEl) {
     if (active && !mark(e.relatedTarget)) hide();
   });
   root.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && active && !tip.hidden) {
+    if (e.key === 'Escape' && active) {
+      const t = getTip();
+      const wasOpen = isLive(active) && Boolean(t && !t.hidden);
       hide();
-      e.preventDefault();
-      e.stopPropagation();
+      if (wasOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   }, true);
   globalThis.addEventListener?.('resize', hide);
   globalThis.addEventListener?.('scroll', () => {
     if (!active) return;
+    if (!isLive(active)) { hide(); return; }
     if (root.activeElement && (root.activeElement === active || root.activeElement.contains?.(active))) {
       const r = active.getBoundingClientRect();
       const vh = root.documentElement?.clientHeight || globalThis.innerHeight || 600;

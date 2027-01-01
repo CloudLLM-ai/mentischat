@@ -18,6 +18,12 @@ export class OrbitCamera {
     this.bounds = { radius: 40, minZoom: 6, maxZoom: 260 };
     this.flight = null;
     this.instant = false;
+    this._upYaw = NaN;
+    this._upPitch = NaN;
+    this._upRoll = NaN;
+    this._upX = 0;
+    this._upY = 1;
+    this._upZ = 0;
   }
 
   setBounds(radius, minZoom, maxZoom) {
@@ -89,6 +95,31 @@ export class OrbitCamera {
       Math.cos(pitch) * Math.cos(roll),
       -Math.cos(yaw) * tilt + Math.sin(yaw) * left,
     ];
+  }
+
+  /** Write the lookAt up vector into `vec` (`{ set(x, y, z) }` or `{ x, y, z }`) in place with
+   * zero allocations: fast-paths level views (`roll === 0`) to `(0, 1, 0)` and caches the rolled
+   * vector while `yaw`, `pitch` and `roll` are unchanged. */
+  writeUp(vec) {
+    const { yaw, pitch, roll } = this.now;
+    let x, y, z;
+    if (roll === 0) {
+      x = 0; y = 1; z = 0;
+    } else {
+      if (yaw !== this._upYaw || pitch !== this._upPitch || roll !== this._upRoll) {
+        const tilt = Math.sin(pitch) * Math.cos(roll), left = Math.sin(roll);
+        this._upX = -Math.sin(yaw) * tilt - Math.cos(yaw) * left;
+        this._upY = Math.cos(pitch) * Math.cos(roll);
+        this._upZ = -Math.cos(yaw) * tilt + Math.sin(yaw) * left;
+        this._upYaw = yaw;
+        this._upPitch = pitch;
+        this._upRoll = roll;
+      }
+      x = this._upX; y = this._upY; z = this._upZ;
+    }
+    if (typeof vec.set === 'function') vec.set(x, y, z);
+    else { vec.x = x; vec.y = y; vec.z = z; }
+    return vec;
   }
 
   /** Move the target with the pointer: `dx`, `dy` in pixels of a view `height` high. */

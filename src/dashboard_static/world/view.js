@@ -37,7 +37,7 @@ import { agentActionSections, confirmCopy, actionRequest, resultText, failureTex
 import { CONDUCTOR, worldName } from './operator.js';
 import { TopicBoard, TopicPanel } from './topics.js';
 import { adminKeys, chiefKeys, insigniaCells, leadKeys, leaderKeys, qualifications, BADGE, CHIEF, LEADER, RAISED } from './leaders.js';
-import { TYPING, isWorking } from './typing.js';
+import { TYPING, workingInRoom } from './typing.js';
 
 /** The milliseconds a frame spends at most on the graph the strollers walk on and their ways. */
 const STROLL_MS = 2;
@@ -227,7 +227,7 @@ class WorldView {
     if (!document.__mentisRoleTips) {
       const tip = document.getElementById('role-tip') || el('div', { id: 'role-tip', class: 'role-tip w3d-role-tip', role: 'tooltip', hidden: true });
       if (!tip.parentNode) document.body.append(tip);
-      bindRoleTips(document, tip);
+      document.__hideRoleTip = bindRoleTips(document, tip);
     }
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
@@ -277,6 +277,9 @@ class WorldView {
   dispose() {
     this.palette?.dispose();
     this.roomPanel?.close();
+    document.__hideRoleTip?.();
+    const tip = document.getElementById?.('role-tip');
+    if (tip && document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
     this.stopPlay();
     clearTimeout(this.tipTimer);
     this.stop.abort();
@@ -1056,7 +1059,7 @@ class WorldView {
     const across = tall && !few ? 0.6 : 1;
     for (let pass = 0; pass < 6; pass++) {
       this.orbit.jump(view);
-      s.camera.up.set(...this.orbit.up());
+      this.orbit.writeUp(s.camera.up);
       s.aim(this.orbit, this.radius);
       const seen = wanted.map(([x, y, z]) => s.project(x, y, z));
       if (seen.some(p => !p)) { view.zoom *= 1.3; continue; }
@@ -1260,7 +1263,7 @@ class WorldView {
     this.playEffects();
     this.pad.update(dt);
     this.orbit.update(dt);
-    s.camera.up.set(...this.orbit.up());
+    this.orbit.writeUp(s.camera.up);
     u.uTime.value = this.time;
     u.uReduced.value = this.reduced ? 1 : 0;
     u.uFocus.value = this.mode === 'island' ? this.focus : -1;
@@ -1321,16 +1324,19 @@ class WorldView {
   }
 
   /** Mark seated working agents in the open hall with `TYPING` so the sprite shader animates
-   * their hands over the keyboard; clears it when they stop working or outside a hall. Zero
-   * per-call allocations; `list` is the sprites being placed, else those already drawn. */
+   * their hands over the keyboard; clears it when they stop working or outside a hall. Scans the
+   * room's recent log tail once per tick into a reused Set; `list` is the sprites being placed,
+   * else those already drawn. */
   syncTyping(now, list) {
     const sprites = list ?? this.spriteAt;
     if (!sprites?.length) return;
     const room = this.mode === 'hall' ? this.world.rooms.get(this.hall) : null;
+    const active = room ? workingInRoom(room, now, this._workingSet ??= new Set()) : null;
     let changed = false;
     for (let i = 0; i < sprites.length; i++) {
       const sp = sprites[i];
-      const working = room != null && (sp.flags & 8) !== 0 && isWorking(this.world.agents.get(sp.key), room, now);
+      const agent = active && (sp.flags & 8) !== 0 ? this.world.agents.get(sp.key) : null;
+      const working = Boolean(agent && !agent.operator && (agent.listening || agent.awake) && active.has(agent.key || sp.key));
       const flags = working ? sp.flags | TYPING : sp.flags & ~TYPING;
       if (flags === sp.flags) continue;
       sp.flags = flags;
@@ -2108,8 +2114,11 @@ class WorldView {
     if (!this.card) return;
     this.card = null;
     this.dom.card.hidden = true;
-    const tip = document.getElementById('role-tip');
-    if (tip) tip.hidden = true;
+    if (document.__hideRoleTip) document.__hideRoleTip();
+    else {
+      const tip = document.getElementById?.('role-tip');
+      if (tip) tip.hidden = true;
+    }
     this.dom.root.focus({ preventScroll: true });
   }
 

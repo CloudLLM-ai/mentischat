@@ -177,3 +177,32 @@ test('a control that cannot act looks disabled', () => {
   assert.match(css, /\.btn:hover:not\(:disabled, \[aria-disabled="true"\]\)/);
   assert.match(css, /\.btn:active:not\(:disabled, \[aria-disabled="true"\]\)/);
 });
+
+test('L2: focusKey distinguishes data-win and data-scale so scale-list changes keep focus on the right button', () => {
+  const p = page();
+  // Distinct keys for every window and scale button.
+  const winButtons = p.controls().filter(c => c.dataset.act === 'statswin');
+  const scaleButtons = p.controls().filter(c => c.dataset.act === 'statsscale');
+  assert.equal(winButtons.length, 4);
+  assert.equal(scaleButtons.length, 2);
+  assert.equal(new Set(winButtons.map(c => p.context.focusKey(c))).size, 4, 'each time window has its own focusKey');
+  assert.equal(new Set(scaleButtons.map(c => p.context.focusKey(c))).size, 2, 'each scale has its own focusKey');
+
+  // If historyScales changes between draws so an earlier scale disappears or shifts position,
+  // focus still follows the exact data-scale button rather than DOM index.
+  p.context.historyScales = () => ['Day', 'Week', 'Month'];
+  p.context.renderStats();
+  const weekBtn = p.controls().find(c => c.dataset.act === 'statsscale' && c.dataset.scale === 'Week');
+  weekBtn.focus();
+  assert.equal(p.document.activeElement, weekBtn);
+
+  // Drop 'Day' from the available scales: 'Week' moves from index 1 to index 0, 'Month' is now index 1.
+  p.context.historyScales = () => ['Week', 'Month'];
+  p.context.renderStats();
+  assert.equal(p.document.activeElement.dataset.scale, 'Week', 'focus stayed on Week despite DOM index shifting');
+
+  // Restore ['Day', 'Week', 'Month']: 'Week' moves back to index 1, focus follows it there.
+  p.context.historyScales = () => ['Day', 'Week', 'Month'];
+  p.context.renderStats();
+  assert.equal(p.document.activeElement.dataset.scale, 'Week', 'focus followed Week back to index 1');
+});

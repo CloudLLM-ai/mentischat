@@ -266,3 +266,349 @@ test('dashboard index.html renders role badges on agent cards, hides badges for 
   assert.match(leadCard, /role-badge-admin[\s\S]*?<span class="role-badge-count" aria-hidden="true">2<\/span>/);
   assert.doesNotMatch(memberCard, /role-badge/, 'plain member card shows nothing extra');
 });
+
+test('H1: bindRoleTips restores #role-tip to body on hide and recreates it if a dialog removes it', () => {
+  const handlers = {};
+  const body = {
+    children: [],
+    appendChild(n) {
+      if (n.parentNode?.children) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+      n.parentNode = this;
+      n.isConnected = true;
+      this.children.push(n);
+    },
+  };
+  const dialog = {
+    open: true,
+    children: [],
+    appendChild(n) {
+      if (n.parentNode?.children) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+      n.parentNode = this;
+      n.isConnected = true;
+      this.children.push(n);
+    },
+    remove() {
+      this.open = false;
+      for (const c of this.children) c.isConnected = false;
+    },
+  };
+  const makeTip = () => ({
+    id: 'role-tip', hidden: true, style: {}, offsetWidth: 160, offsetHeight: 40,
+    parentNode: null, isConnected: false,
+    setAttribute(k, v) { this[k] = v; },
+  });
+  const tip = makeTip();
+  body.appendChild(tip);
+  const root = {
+    body,
+    documentElement: { clientWidth: 400, clientHeight: 600 },
+    getElementById(id) {
+      if (id !== 'role-tip') return null;
+      return [...body.children, ...(dialog.open ? dialog.children : [])].find(n => n.id === id && n.isConnected) || null;
+    },
+    createElement: () => makeTip(),
+    addEventListener(name, fn) { handlers[name] = fn; },
+  };
+  const modalBadge = {
+    hidden: false, isConnected: true,
+    dataset: { roleTip: roleOverlayText('lead') },
+    closest: sel => (sel === '[data-role-tip]' ? modalBadge : sel === 'dialog[open]' ? dialog : null),
+    getBoundingClientRect: () => ({ left: 100, top: 100, bottom: 120, width: 24 }),
+  };
+  const pageBadge = {
+    hidden: false, isConnected: true,
+    dataset: { roleTip: roleOverlayText('chief_of_staff') },
+    closest: sel => (sel === '[data-role-tip]' ? pageBadge : null),
+    getBoundingClientRect: () => ({ left: 80, top: 200, bottom: 220, width: 24 }),
+  };
+
+  const hide = bindRoleTips(root, tip);
+
+  // Focusing a badge inside the open dialog moves #role-tip into the dialog; hiding moves it back to body.
+  handlers.focusin({ target: modalBadge });
+  assert.equal(tip.parentNode, dialog);
+  hide();
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.parentNode, body, '#role-tip returns to body on hide');
+
+  // Even if the dialog is torn down while #role-tip is inside it, the next badge recovers #role-tip on body.
+  handlers.focusin({ target: modalBadge });
+  assert.equal(tip.parentNode, dialog);
+  dialog.remove();
+  assert.equal(root.getElementById('role-tip'), null, 'dialog removal took the old tip with it');
+  handlers.focusin({ target: pageBadge });
+  const recovered = root.getElementById('role-tip');
+  assert.ok(recovered, 'recreated #role-tip on body');
+  assert.equal(recovered.parentNode, body);
+  assert.equal(recovered.hidden, false);
+  assert.equal(recovered.textContent, roleOverlayText('chief_of_staff'));
+});
+
+test('H1 & M2: dashboard index.html restores/recreates #role-tip and clears it on redraw, route, unread=0, and detached target', () => {
+  const els = new Map();
+  const handlers = {};
+  const winHandlers = {};
+  const body = {
+    children: [],
+    classList: { contains: () => false, toggle() {} },
+    appendChild(n) {
+      if (n.parentNode?.children) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+      n.parentNode = this;
+      n.isConnected = true;
+      this.children.push(n);
+    },
+  };
+  const dialog = {
+    open: true,
+    children: [],
+    appendChild(n) {
+      if (n.parentNode?.children) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+      n.parentNode = this;
+      n.isConnected = true;
+      this.children.push(n);
+    },
+    remove() {
+      this.open = false;
+      for (const c of this.children) c.isConnected = false;
+    },
+  };
+  const makeTip = () => ({
+    id: 'role-tip', hidden: true, style: {}, offsetWidth: 160, offsetHeight: 40,
+    parentNode: null, isConnected: false,
+    setAttribute(k, v) { this[k] = v; },
+  });
+  let tip = makeTip();
+  body.appendChild(tip);
+
+  const makeEl = id => {
+    const attrs = {};
+    return {
+      id, hidden: true, isConnected: true, dataset: {}, style: {},
+      parentElement: { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } },
+      setAttribute(k, v) { attrs[k] = v; if (k === 'data-role-tip') this.dataset.roleTip = v; },
+      removeAttribute(k) { delete attrs[k]; if (k === 'data-role-tip') delete this.dataset.roleTip; },
+      getAttribute(k) { return attrs[k]; },
+      addEventListener() {},
+      querySelectorAll() { return []; },
+      contains() { return false; },
+    };
+  };
+  const doc = {
+    body,
+    activeElement: body,
+    documentElement: { clientWidth: 400, clientHeight: 600 },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: () => makeTip(),
+    getElementById: id => {
+      if (id === 'role-tip') {
+        const live = [...body.children, ...(dialog.open ? dialog.children : [])].find(n => n.id === 'role-tip' && n.isConnected);
+        if (live) tip = live;
+        return live || null;
+      }
+      if (!els.has(id)) els.set(id, makeEl(id));
+      return els.get(id);
+    },
+    addEventListener(name, fn) { (handlers[name] ??= []).push(fn); },
+  };
+  const context = vm.createContext({
+    document: doc,
+    window: { addEventListener(name, fn) { (winHandlers[name] ??= []).push(fn); } },
+    location: { hash: '#overview', pathname: '/dashboard/', search: '' },
+    setInterval() {},
+    fetch: () => new Promise(() => {}),
+    MentisAgents,
+    localStorage: { getItem: () => null, setItem() {} },
+  });
+  vm.runInContext(script, context);
+  context.__role = roleaction;
+  context.__leaders = leaders;
+  vm.runInContext('ROLE = __role; LEADERS = __leaders;', context);
+
+  const state = vm.runInContext('state', context);
+  state.overview = {
+    dashboard: { operator: { name: 'Operator' } },
+    agentsTotal: 1,
+    rooms: [{ room: 'ops', members: [{ agent: 'Operator', role: 'operator', unread: 1 }] }],
+    agents: [{ name: 'Vega', role: 'lead', rooms: 1, queued: 0, seenSecsAgo: 5 }],
+  };
+
+  // 1. Reparenting into a dialog returns to body on hide, and recovers if dialog is removed.
+  const modalBadge = {
+    hidden: false, isConnected: true,
+    dataset: { roleTip: roleOverlayText('lead') },
+    closest: sel => (sel === '[data-role-tip]' ? modalBadge : sel === 'dialog[open]' ? dialog : null),
+    getBoundingClientRect: () => ({ left: 100, top: 100, bottom: 120, width: 24 }),
+  };
+  const pageBadge = {
+    hidden: false, isConnected: true,
+    dataset: { roleTip: roleOverlayText('chief_of_staff') },
+    closest: sel => (sel === '[data-role-tip]' ? pageBadge : null),
+    getBoundingClientRect: () => ({ left: 80, top: 200, bottom: 220, width: 24 }),
+  };
+  for (const fn of handlers.pointerover || []) fn({ target: modalBadge, relatedTarget: null, pointerType: 'mouse' });
+  assert.equal(tip.parentNode, dialog);
+  doc.__hideRoleTip();
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.parentNode, body, 'hide restores #role-tip to body');
+
+  for (const fn of handlers.pointerover || []) fn({ target: modalBadge, relatedTarget: null, pointerType: 'mouse' });
+  dialog.remove();
+  assert.equal(doc.getElementById('role-tip'), null);
+  for (const fn of handlers.pointerover || []) fn({ target: pageBadge, relatedTarget: null, pointerType: 'mouse' });
+  assert.ok(doc.getElementById('role-tip'), 'recreated #role-tip after dialog wipe');
+  assert.equal(tip.parentNode, body);
+  assert.equal(tip.hidden, false);
+
+  // 2. redraw() dismisses a hovered badge's tooltip and does not swallow Escape afterwards.
+  context.redraw();
+  assert.equal(tip.hidden, true, 'redraw hides #role-tip');
+  let prevented = false, stopped = false;
+  for (const fn of handlers.keydown || []) {
+    fn({ key: 'Escape', target: body, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+  }
+  assert.equal(prevented, false, 'Escape not swallowed after redraw');
+  assert.equal(stopped, false);
+
+  // 3. route() (hashchange view switch) dismisses #role-tip.
+  for (const fn of handlers.pointerover || []) fn({ target: pageBadge, relatedTarget: null, pointerType: 'mouse' });
+  assert.equal(tip.hidden, false);
+  context.location.hash = '#agents';
+  context.route();
+  assert.equal(tip.hidden, true, 'route hides #role-tip');
+
+  // 4. showTotals() hides #role-tip when an active unread badge updates or drops to 0.
+  context.showTotals({ ...state.overview, unread: 1, you: { name: 'Operator', direct: 0 } });
+  const roomsBadge = els.get('rooms-count');
+  roomsBadge.closest = sel => (sel === '[data-role-tip]' ? roomsBadge : null);
+  roomsBadge.getBoundingClientRect = () => ({ left: 40, top: 120, bottom: 140, width: 50 });
+  for (const fn of handlers.pointerover || []) fn({ target: roomsBadge, relatedTarget: null, pointerType: 'mouse' });
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, '1 unread room post');
+  context.showTotals({
+    ...state.overview, unread: 2, you: { name: 'Operator', direct: 0 },
+    rooms: [{ room: 'ops', members: [{ agent: 'Operator', role: 'operator', unread: 2 }] }],
+  });
+  assert.equal(tip.hidden, true, 'unread count changing while hovered hides stale #role-tip');
+  for (const fn of handlers.pointerover || []) fn({ target: roomsBadge, relatedTarget: null, pointerType: 'mouse' });
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.textContent, '2 unread room posts');
+  context.showTotals({
+    ...state.overview, unread: 0, you: { name: 'Operator', direct: 0 },
+    rooms: [{ room: 'ops', members: [{ agent: 'Operator', role: 'operator', unread: 0 }] }],
+  });
+  assert.equal(tip.hidden, true, 'unread dropping to 0 hides active #role-tip');
+
+  // 5. If an active target is detached or hidden directly, Escape does not swallow and scroll hides.
+  const detached = {
+    hidden: false, isConnected: true,
+    dataset: { roleTip: 'Stale badge' },
+    closest: sel => (sel === '[data-role-tip]' ? detached : null),
+    getBoundingClientRect: () => ({ left: 80, top: 200, bottom: 220, width: 24 }),
+  };
+  for (const fn of handlers.pointerover || []) fn({ target: detached, relatedTarget: null, pointerType: 'mouse' });
+  assert.equal(tip.hidden, false);
+  detached.isConnected = false;
+  prevented = false; stopped = false;
+  for (const fn of handlers.keydown || []) {
+    fn({ key: 'Escape', target: body, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+  }
+  assert.equal(tip.hidden, true, 'detached target clears tooltip on Escape');
+  assert.equal(prevented, false, 'detached target does not swallow Escape');
+  assert.equal(stopped, false);
+
+  detached.isConnected = true;
+  for (const fn of handlers.focusin || []) fn({ target: detached });
+  doc.activeElement = detached;
+  assert.equal(tip.hidden, false);
+  detached.hidden = true;
+  for (const fn of winHandlers.scroll || []) fn();
+  assert.equal(tip.hidden, true, 'scroll hides tooltip when active target became hidden');
+});
+
+test('H1 & M2: WorldView.closeCard and WorldView.dispose use __hideRoleTip and restore #role-tip to body', () => {
+  const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
+  assert.match(viewSource, /closeCard\(\)[\s\S]*?__hideRoleTip/);
+  assert.match(viewSource, /dispose\(\)[\s\S]*?__hideRoleTip/);
+  assert.match(viewSource, /dispose\(\)[\s\S]*?role-tip[\s\S]*?appendChild/);
+});
+
+test('L2: rendered .role-badge elements carry per-agent data-key so focus follows the agent across redraws', () => {
+  const body = { tagName: 'BODY', classList: { contains: () => false, toggle() {} }, appendChild() {} };
+  let appControls = [], tableControls = [], written = '';
+  const allControls = () => [...appControls, ...tableControls];
+  const parseControls = markup => [...markup.matchAll(/<(button|a|span)\b([^>]*)>/g)]
+    .filter(([, tag, rest]) => tag === 'button' || /\s(href|tabindex)=/.test(rest))
+    .map(([, tag, rest]) => {
+      const attrs = Object.fromEntries([...rest.matchAll(/([a-z][\w-]*)(?:="([^"]*)")?/g)].map(m => [m[1], m[2] ?? '']));
+      return {
+        tagName: tag.toUpperCase(), id: attrs.id ?? '', attrs,
+        dataset: Object.fromEntries(Object.entries(attrs).filter(([k]) => k.startsWith('data-'))
+          .map(([k, v]) => [k.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v])),
+        getAttribute: name => attrs[name] ?? null,
+        closest: () => null,
+        focus() { doc.activeElement = this; },
+      };
+    });
+  const agentsTable = {
+    get innerHTML() { return ''; },
+    set innerHTML(v) {
+      if (tableControls.includes(doc.activeElement)) doc.activeElement = body;
+      tableControls = parseControls(v);
+    },
+  };
+  const app = {
+    addEventListener() {},
+    get innerHTML() { return written; },
+    set innerHTML(v) {
+      written = v;
+      if (allControls().includes(doc.activeElement)) doc.activeElement = body;
+      appControls = parseControls(v);
+      tableControls = [];
+    },
+    querySelectorAll: () => allControls(),
+    contains: el => allControls().includes(el),
+  };
+  const els = new Map([['app', app], ['agents-table', agentsTable]]);
+  const tip = { id: 'role-tip', hidden: true, style: {}, offsetWidth: 120, offsetHeight: 30 };
+  const doc = {
+    body, activeElement: body,
+    documentElement: { clientWidth: 800, clientHeight: 600 },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: id => (id === 'role-tip' ? tip : els.get(id) ?? { hidden: true, dataset: {}, style: {}, addEventListener() {}, querySelectorAll: () => [] }),
+    addEventListener() {},
+  };
+  const context = vm.createContext({
+    document: doc, window: { addEventListener() {} }, location: {}, setInterval() {},
+    fetch: () => new Promise(() => {}), MentisAgents, localStorage: { getItem: () => null, setItem() {} },
+  });
+  vm.runInContext(script, context);
+  context.__role = roleaction;
+  context.__leaders = leaders;
+  vm.runInContext('ROLE = __role; LEADERS = __leaders;', context);
+
+  const state = vm.runInContext('state', context);
+  state.view = 'agents';
+  state.agents.layout = 'table';
+  state.overview = {
+    dashboard: { operator: { name: 'Operator' } },
+    agentsTotal: 2,
+    rooms: [],
+    agents: [
+      { name: 'Alice', role: 'lead', rooms: 0, queued: 0, seenSecsAgo: 5 },
+      { name: 'Bob', role: 'lead', rooms: 0, queued: 0, seenSecsAgo: 10 },
+    ],
+  };
+  context.renderAgents();
+  const badges = allControls().filter(c => c.attrs.class?.includes('role-badge'));
+  assert.equal(badges.length, 2);
+  assert.notEqual(context.focusKey(badges[0]), context.focusKey(badges[1]), 'two Leader badges have distinct focusKeys');
+  assert.equal(badges[1].dataset.key, 'badge:bob:lead');
+
+  // Focus Bob's Leader badge, then drop Alice above Bob and redraw: focus stays on Bob's badge.
+  badges[1].focus();
+  state.overview.agents = [{ name: 'Bob', role: 'lead', rooms: 0, queued: 0, seenSecsAgo: 10 }];
+  context.redraw();
+  assert.equal(doc.activeElement.dataset.key, 'badge:bob:lead', 'focus stays on Bob after Alice leaves');
+});

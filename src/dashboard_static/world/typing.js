@@ -39,11 +39,13 @@ const lower = s => String(s ?? '').toLowerCase();
 const fract = x => x - Math.floor(x);
 
 /**
- * Timestamp in ms of a room log entry: prefers wall-clock `ts` (ISO string or ms number) so
- * replayed history and live events share one clock, falling back to `at` when `ts` is absent.
+ * Timestamp in ms of a room log entry: uses cached `tsMs` when present, else prefers wall-clock
+ * `ts` (ISO string or ms number) so replayed history and live events share one clock, falling
+ * back to `at` when `ts` is absent.
  */
 export function postTime(entry) {
   if (!entry || typeof entry !== 'object') return NaN;
+  if (typeof entry.tsMs === 'number' && Number.isFinite(entry.tsMs)) return entry.tsMs;
   if (typeof entry.ts === 'number' && Number.isFinite(entry.ts)) return entry.ts;
   if (typeof entry.ts === 'string' && entry.ts) {
     const parsed = Date.parse(entry.ts);
@@ -54,15 +56,52 @@ export function postTime(entry) {
 }
 
 /**
+ * Populate `out` (a `Set`, cleared in place for zero per-tick allocations) with lowercased agent
+ * keys that own an active topic in `room` or posted in `room.log` within `TYPING_WINDOW_MS` of
+ * `now`. Scans the recent tail once, stopping at the 3-minute cutoff when timestamps are monotonic.
+ */
+export function workingInRoom(room, now, out = new Set()) {
+  out.clear();
+  if (!room) return out;
+  const topics = room.topics;
+  if (Array.isArray(topics)) {
+    for (let i = 0; i < topics.length; i++) {
+      const owner = topics[i]?.owner;
+      if (owner) out.add(lower(owner));
+    }
+  }
+  const log = room.log;
+  if (Array.isArray(log) && Number.isFinite(now)) {
+    const monotonic = room.logMonotonic === true;
+    for (let i = log.length - 1; i >= 0; i--) {
+      const entry = log[i];
+      if (!entry) continue;
+      const at = postTime(entry);
+      if (!Number.isFinite(at)) continue;
+      const age = now - at;
+      if (age > TYPING_WINDOW_MS) {
+        if (monotonic) break;
+        continue;
+      }
+      if (age >= -FUTURE_SKEW_MS) {
+        const key = entry.fromKey ?? lower(entry.from);
+        if (key) out.add(key);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Whether `agent` is working in `room` at time `now` (wall-clock ms):
  * - must be a non-operator agent that is awake or listening;
  * - owns an active topic in `room.topics`, OR posted in `room.log` within the last 3 minutes.
- * Zero per-call allocations (no Sets, Maps or closures) so it stays cheap for 60+ seated agents.
+ * Zero per-call allocations on cached log entries (no Sets, Maps or closures).
  */
 export function isWorking(agent, room, now) {
   if (!agent || !room || agent.operator) return false;
   if (!(agent.listening || agent.awake)) return false;
-  const key = lower(agent.key ?? agent.name);
+  const key = agent.key || lower(agent.name);
   if (!key) return false;
 
   const topics = room.topics;
@@ -75,13 +114,18 @@ export function isWorking(agent, room, now) {
 
   const log = room.log;
   if (Array.isArray(log) && Number.isFinite(now)) {
+    const monotonic = room.logMonotonic === true;
     for (let i = log.length - 1; i >= 0; i--) {
       const entry = log[i];
-      if (!entry || lower(entry.from) !== key) continue;
+      if (!entry) continue;
       const at = postTime(entry);
       if (!Number.isFinite(at)) continue;
       const age = now - at;
-      if (age <= TYPING_WINDOW_MS && age >= -FUTURE_SKEW_MS) return true;
+      if (age > TYPING_WINDOW_MS) {
+        if (monotonic) break;
+        continue;
+      }
+      if (age >= -FUTURE_SKEW_MS && (entry.fromKey ?? lower(entry.from)) === key) return true;
     }
   }
   return false;

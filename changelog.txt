@@ -8,6 +8,9 @@ UNRELEASED
   - fix(roles): Reclaim keeps the registered role. Use signed set_role to step down.
   - fix(roles): Bind a key before an operator or Chief can appoint a Leader or the operator can appoint a Chief of Staff.
   - fix(rooms): Setting a new operator immediately removes the retired operator from the Leaders-League.
+  - fix(dashboard, world): role badge and unread nav overlays no longer vanish after opening a badge in the World's Hall Manage dialog and leaving World, and clear cleanly across redraws, page switches, unread changes, and closing a World agent card. Tests: tests/role_badges.mjs, tests/world_roompanel.mjs.
+  - fix(dashboard): keyboard focus stays on the same Stats window/scale button and the same agent's role badge when available scales or rows change on redraw. Tests: tests/dashboard_stats_focus.mjs, tests/role_badges.mjs.
+  - fix(world): the camera pad's Drag handle stops panning on pointer release, pointer cancel, window blur, and view disposal. Tests: tests/world_controls.mjs.
 
 0.11.13 JAN/01/2027
   - fix(roles): only the operator or a Chief of Staff makes a Leader: an agent can no longer name itself one (register with role lead, a reclaim asking for it, or set_role on itself fail chief_required), so it cannot seat itself in the Leaders-League, and a demoted agent cannot promote itself back. A Leader keeps its role when it reclaims its name.

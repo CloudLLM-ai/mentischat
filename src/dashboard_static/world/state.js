@@ -41,8 +41,24 @@ export function createWorld(systemRooms = {}) {
 function roomRecord(name) {
   return {
     name, title: name, key: lower(name), members: [], admins: [], private: false, secure: false, paused: false,
-    setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [], topics: [],
+    setAside: false, lastId: 0, lot: null, basePerMinute: 0, baseAt: 0, traffic: [], log: [], logMonotonic: true, topics: [],
   };
+}
+
+function parseTsMs(ts, fallback) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'string' && ts) {
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : NaN;
+}
+
+function isMonotonicLog(log) {
+  for (let i = 1; i < log.length; i++) {
+    if (!(log[i].tsMs >= log[i - 1].tsMs)) return false;
+  }
+  return true;
 }
 
 /** The room's place in the island (layout.js), from the dashboard's room record or event. */
@@ -142,7 +158,7 @@ function applySnapshot(world, data, now) {
     Object.assign(room, {
       private: !!r.private, secure: !!r.secure, paused: !!r.paused, setAside: !!r.setAside,
       lastId: Number(r.lastId) || 0, lot: lotOf(r), basePerMinute: Number(r.perMinute) || 0, baseAt: now,
-      traffic: prev ? prev.traffic : [], log: prev ? prev.log : [], topics: normalizeTopics(r.topics),
+      traffic: prev ? prev.traffic : [], log: prev ? prev.log : [], logMonotonic: prev ? prev.logMonotonic : true, topics: normalizeTopics(r.topics),
     });
     setSystem(world, room, r.system);
     // A room that turned secure forgets every body it had.
@@ -183,9 +199,10 @@ function roomMessage(world, data, now, broadcast, replay) {
   if (!room) return;
   room.lastId = Math.max(room.lastId, Number(data.id) || 0);
   const body = !room.secure && typeof data.body === 'string' ? data.body : undefined;
+  const fromKey = lower(from);
   // The same message twice (a resync, or a preview first and the full text later) is kept
   // once; a later copy only completes a cut body and brings the checked signature.
-  const known = data.id == null ? null : room.log.find(m => String(m.id) === String(data.id) && lower(m.from) === lower(from));
+  const known = data.id == null ? null : room.log.find(m => String(m.id) === String(data.id) && (m.fromKey ?? lower(m.from)) === fromKey);
   if (known) {
     let changed = false;
     if (body !== undefined && (known.body === undefined || known.partial) && !data.partial) {
@@ -200,15 +217,23 @@ function roomMessage(world, data, now, broadcast, replay) {
     }
     return;
   }
-  const entry = { id: data.id ?? null, from, ts: data.ts ?? null, verified: data.verified !== false, at: now };
+  const tsMs = parseTsMs(data.ts, now);
+  const entry = { id: data.id ?? null, from, fromKey, ts: data.ts ?? null, tsMs, verified: data.verified !== false, at: now };
   if (body !== undefined) { entry.body = body; if (data.partial) entry.partial = true; }
   if (broadcast) entry.broadcast = true;
   room.log.push(entry);
   const n = room.log.length;
   if (n > 1 && entry.id != null && room.log[n - 2].id != null && Number(room.log[n - 2].id) > Number(entry.id)) {
     room.log.sort((a, b) => Number(a.id ?? Infinity) - Number(b.id ?? Infinity));
+    if (n > LOG_CAP) room.log.splice(0, n - LOG_CAP);
+    room.logMonotonic = isMonotonicLog(room.log);
+  } else {
+    if (n > 1 && room.logMonotonic && !(entry.tsMs >= room.log[n - 2].tsMs)) room.logMonotonic = false;
+    if (n > LOG_CAP) {
+      room.log.splice(0, n - LOG_CAP);
+      if (!room.logMonotonic) room.logMonotonic = isMonotonicLog(room.log);
+    }
   }
-  if (n > LOG_CAP) room.log.splice(0, n - LOG_CAP);
   if (replay) return;
   room.traffic.push(now);
   if (room.traffic.length > TRAFFIC_CAP) room.traffic.splice(0, room.traffic.length - TRAFFIC_CAP);

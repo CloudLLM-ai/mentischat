@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 import {
   SEATED_POSE, TYPING, TYPING_POSES, TYPING_WINDOW_MS,
-  isTypingActive, isWorking, postTime, typingBob, typingPose, typingRate,
+  isTypingActive, isWorking, postTime, typingBob, typingPose, typingRate, workingInRoom,
 } from '../src/dashboard_static/world/typing.js';
 import { CELL, FACE, FACE_TOP, INKS, KINDS, PAD, POSES, PROP_ROWS, VIEWS, cellFor, finer, robotAtlas, rowsFor } from '../src/dashboard_static/world/robots.js';
 import { LEADER, RAISED, CHIEF, BADGE } from '../src/dashboard_static/world/leaders.js';
@@ -281,7 +281,7 @@ test('working check scales cleanly to 60 seated agents with a full 300-message r
 
 const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
 const method = name => viewSource.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const SyncView = new Function('TYPING', 'isWorking', `return class { ${method('syncTyping')} };`)(TYPING, isWorking);
+const SyncView = new Function('TYPING', 'workingInRoom', `return class { ${method('syncTyping')} };`)(TYPING, workingInRoom);
 
 test('view.js syncTyping sets and clears TYPING only on seated working agents and only commits when flags change', () => {
   const w = makeWorld();
@@ -323,4 +323,84 @@ test('SPRITE_VERTEX selects typing poses, per-agent cadence, reduced-motion stil
   assert.ok(SPRITE_VERTEX.includes('seated * listening * (1.0 - slumped) * typing * (1.0 - leader * raised)'));
   assert.ok(SPRITE_VERTEX.includes(`view * ${POSES}.0 + pose`));
   assert.ok(SPRITE_VERTEX.includes(`uReduced > 0.5 ? ${TYPING_POSES[0]}.0`));
+});
+
+test('M3: state.js caches fromKey/tsMs on room.log entries and isWorking/syncTyping scan only the recent tail without reparsing', async () => {
+  const { workingInRoom } = await import('../src/dashboard_static/world/typing.js');
+  assert.equal(typeof workingInRoom, 'function', 'exports workingInRoom for single-pass room tick');
+
+  const w = createWorld();
+  const count = 60;
+  const agents = Array.from({ length: count }, (_, i) => ({
+    agent: `Bot${String(i).padStart(2, '0')}`,
+    listening: true,
+    awake: true,
+  }));
+  reduce(w, {
+    type: 'snapshot',
+    data: {
+      operator: 'Operator',
+      agents: [...agents, { agent: 'Operator', listening: true, operator: true }],
+      rooms: [{ room: 'busy', lot: 0, members: [...agents.map(a => a.agent), 'Operator'], admins: ['Operator'], topics: [] }],
+    },
+  }, NOW);
+  for (let i = 0; i < 290; i++) {
+    reduce(w, {
+      type: 'message',
+      data: { kind: 'room', room: 'busy', from: `Bot${String(i % count).padStart(2, '0')}`, id: i + 1, ts: iso(-(TYPING_WINDOW_MS + 60_000) + i * 10), body: 'old' },
+    }, NOW - TYPING_WINDOW_MS - 60_000 + i * 10, true);
+  }
+  for (let i = 0; i < 10; i++) {
+    reduce(w, {
+      type: 'message',
+      data: { kind: 'room', room: 'busy', from: `Bot${String(i).padStart(2, '0')}`, id: 291 + i, ts: iso(-20_000 + i * 1000), body: 'fresh' },
+    }, NOW - 20_000 + i * 1000, true);
+  }
+
+  const room = w.rooms.get('busy');
+  assert.equal(room.logMonotonic, true);
+  assert.equal(room.log[0].fromKey, 'bot00');
+  assert.equal(room.log[0].tsMs, NOW - TYPING_WINDOW_MS - 60_000);
+
+  // Guard Date.parse to ensure zero reparsing on cached entries, and count log reads via Proxy.
+  const origParse = Date.parse;
+  let parseCalls = 0;
+  Date.parse = (...args) => { parseCalls++; return origParse(...args); };
+  let reads = 0;
+  const rawLog = room.log;
+  room.log = new Proxy(rawLog, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) reads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  try {
+    // isWorking breaks immediately on the first stale entry (reads only the 10 recent + 1 stale boundary).
+    assert.equal(isWorking(w.agents.get('bot59'), room, NOW), false);
+    assert.equal(parseCalls, 0, 'isWorking does not reparse cached timestamps');
+    assert.ok(reads <= 12, `isWorking stopped at the 3-minute boundary (${reads} reads)`);
+
+    // syncTyping scans the room log once per tick across all 60 seated agents.
+    reads = 0;
+    const Sync = new Function('TYPING', 'workingInRoom', `return class { ${method('syncTyping')} };`)(TYPING, workingInRoom);
+    const spriteAt = agents.map((_, i) => ({ key: `bot${String(i).padStart(2, '0')}`, flags: 1 | 8 }));
+    const scene = { setSpriteFlags() {}, commitSprites() {} };
+    const view = Object.assign(new Sync(), { mode: 'hall', hall: 'busy', world: w, scene, spriteAt });
+    view.syncTyping(NOW);
+    assert.equal(parseCalls, 0, 'syncTyping does not reparse cached timestamps');
+    assert.ok(reads <= 12, `syncTyping scanned the recent tail once for 60 agents (${reads} reads)`);
+    assert.equal(spriteAt.filter(sp => (sp.flags & TYPING) !== 0).length, 10);
+  } finally {
+    Date.parse = origParse;
+    room.log = rawLog;
+  }
+
+  // Non-monotonic logs (e.g. clock step or synthetic fixture) still find recent posts behind older ones.
+  const skew = makeWorld();
+  const lab = skew.rooms.get('lab');
+  assert.equal(lab.logMonotonic, false);
+  const found = workingInRoom(lab, NOW);
+  assert.equal(found.has('recent'), true);
+  assert.equal(found.has('owner'), true);
+  assert.equal(found.has('stale'), false);
 });

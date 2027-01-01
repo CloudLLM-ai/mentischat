@@ -135,6 +135,11 @@ export class RoomPanel {
 
   close() {
     this.session = null;
+    if (typeof document !== 'undefined') {
+      document.__hideRoleTip?.();
+      const tip = document.getElementById?.('role-tip');
+      if (tip && document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
+    }
     this.dialog.close();
   }
 

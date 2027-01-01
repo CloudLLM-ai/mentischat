@@ -304,3 +304,18 @@ test('without an admin seat the panel says so and offers no Chatroom Management 
   assert.equal(panel.dialog.open, false);
   assert.equal(panel.session, null);
 });
+
+test('closing the room panel hides #role-tip and moves it back from the dialog to document.body', t => {
+  const panel = fakePanel(t, null);
+  const body = { children: [], appendChild(n) { n.parentNode = this; this.children.push(n); } };
+  const tip = { id: 'role-tip', hidden: false, parentNode: panel.dialog };
+  let hideCalls = 0;
+  globalThis.document.body = body;
+  globalThis.document.getElementById = id => (id === 'role-tip' ? tip : null);
+  globalThis.document.__hideRoleTip = () => { hideCalls++; tip.hidden = true; };
+
+  panel.close();
+  assert.equal(hideCalls, 1, 'calls shared __hideRoleTip');
+  assert.equal(tip.hidden, true);
+  assert.equal(tip.parentNode, body, '#role-tip moved back to document.body');
+});

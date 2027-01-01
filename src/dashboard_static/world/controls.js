@@ -52,7 +52,8 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
     orbit.pan(x, y, Math.max(1, stage.clientHeight));
   };
   let held = null;
-  const stop = () => { held = null; };
+  let drag = null;
+  const stop = () => { held = null; drag = null; };
   signal.addEventListener('abort', stop);
   window.addEventListener('blur', stop, { signal });
 
@@ -85,7 +86,6 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
 
   const handle = button('Drag', 'Drag map or use arrow keys');
   handle.classList.add('w3d-drag');
-  let drag = null;
   handle.addEventListener('pointerdown', e => {
     if (!e.isPrimary || e.button !== 0) return;
     handle.setPointerCapture(e.pointerId);
@@ -96,7 +96,11 @@ export function cameraPad(stage, orbit, { stopFollowing, reset, signal }) {
     move(e.clientX - drag.clientX, e.clientY - drag.clientY);
     drag = e;
   });
-  handle.addEventListener('lostpointercapture', () => { drag = null; });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    handle.addEventListener(type, e => {
+      if (drag && (e.pointerId == null || drag.pointerId === e.pointerId)) drag = null;
+    });
+  }
   const arrows = { ArrowUp: [0, -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowDown: [0, 1] };
   handle.addEventListener('keydown', e => {
     if (!Object.hasOwn(arrows, e.key)) return;

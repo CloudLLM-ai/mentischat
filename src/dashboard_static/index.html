@@ -421,6 +421,7 @@ function restorePage() {
 }
 
 function route() {
+  hideRoleTip();
   renderSeq++;
   state.newRoom = false;
   rememberPage();
@@ -589,18 +590,20 @@ function portrait(name) {
 
 // Compact role insignia with hover/focus/tap overlays (world/roleaction.js + world/leaders.js).
 // Plain members with no chain-of-command or room-admin standing render nothing extra.
-function renderRoleBadges(badges) {
+function renderRoleBadges(badges, who = '') {
   if (!badges || !badges.length) return '';
+  const owner = who ? lower(who) : '';
   return `<span class="role-badges">${badges.map(b => {
     const icon = LEADERS ? LEADERS.insigniaSvg(b.icon) : '';
     const count = b.count != null ? `<span class="role-badge-count" aria-hidden="true">${esc(b.count)}</span>` : '';
-    return `<span class="role-badge role-badge-${esc(b.id)}" tabindex="0" role="img" aria-label="${esc(b.label)}" aria-describedby="role-tip" data-role-tip="${esc(b.tip)}">${icon}${count}</span>`;
+    const key = owner ? ` data-key="badge:${esc(owner)}:${esc(b.id)}"` : '';
+    return `<span class="role-badge role-badge-${esc(b.id)}" tabindex="0" role="img" aria-label="${esc(b.label)}" aria-describedby="role-tip" data-role-tip="${esc(b.tip)}"${key}>${icon}${count}</span>`;
   }).join('')}</span>`;
 }
 const roleBadge = a => {
   if (!ROLE) return '';
   const standing = ROLE.agentRoomStanding(state.overview?.rooms || [], a.name);
-  return renderRoleBadges(ROLE.roleBadges({ role: MentisAgents.role(a), adminRooms: standing.admin, otherRooms: standing.other }));
+  return renderRoleBadges(ROLE.roleBadges({ role: MentisAgents.role(a), adminRooms: standing.admin, otherRooms: standing.other }), a.name);
 };
 function memberRoleBadges(m, known, roomName) {
   if (!ROLE) return '';
@@ -609,7 +612,7 @@ function memberRoleBadges(m, known, roomName) {
     role: known ? MentisAgents.role(known) : 'member',
     roomRole: m.role,
     room: roomName,
-  }));
+  }), `${roomName}:${m.agent}`);
 }
 
 // The columns of the agent tables (Agents, and the Overview's table), each defined once: its
@@ -1892,20 +1895,37 @@ function statsTipPosition(x, y, width, height, vw, vh) {
 }
 
 function bindOverlayTips(root, { tipId, attr, match, useAnchorBox = false, captureEscape = false }) {
-  let active;
+  let active = null;
+  const isLive = el => Boolean(el && el.isConnected !== false && !el.hidden && el.dataset?.[attr]);
+  function getTip(create = false) {
+    let tip = $(tipId);
+    if (!tip && create && useAnchorBox && document.createElement && document.body) {
+      tip = document.createElement('div');
+      tip.id = tipId;
+      tip.className = 'role-tip';
+      tip.setAttribute?.('role', 'tooltip');
+      tip.hidden = true;
+      document.body.appendChild?.(tip);
+    }
+    return tip;
+  }
   function hide() {
-    const tip = $(tipId);
-    if (active && tip) tip.hidden = true;
+    const tip = getTip();
+    if (tip) {
+      if (active || !tip.hidden) tip.hidden = true;
+      if (useAnchorBox && document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
+    }
     active = null;
   }
+  hide.active = () => active;
   function show(el, pointer) {
-    const text = el?.dataset?.[attr];
-    if (!el || !text) return hide();
-    const tip = $(tipId);
+    if (!isLive(el)) return hide();
+    const text = el.dataset[attr];
+    const tip = getTip(true);
     if (!tip) return;
     const host = useAnchorBox && (el.closest?.('dialog[open]') || document.body);
     if (host && tip.parentNode !== host) host.appendChild?.(tip);
-    if (active !== el) {
+    if (active !== el || tip.hidden || tip.textContent !== text) {
       active = el;
       tip.textContent = text;
       tip.hidden = false;
@@ -1945,7 +1965,8 @@ function bindOverlayTips(root, { tipId, attr, match, useAnchorBox = false, captu
   });
   root.addEventListener('keydown', e => {
     if (e.key === 'Escape' && active) {
-      const wasOpen = !$(tipId)?.hidden;
+      const tip = getTip();
+      const wasOpen = isLive(active) && Boolean(tip && !tip.hidden);
       hide();
       if (captureEscape && wasOpen) { e.preventDefault?.(); e.stopPropagation?.(); }
     }
@@ -1953,6 +1974,7 @@ function bindOverlayTips(root, { tipId, attr, match, useAnchorBox = false, captu
   window.addEventListener('resize', hide);
   window.addEventListener('scroll', () => {
     if (!active) return;
+    if (!isLive(active)) { hide(); return; }
     if (useAnchorBox && document.activeElement && (document.activeElement === active || document.activeElement.contains?.(active))) {
       const r = active.getBoundingClientRect();
       if (r.bottom > 0 && r.top < document.documentElement.clientHeight) { show(active); return; }
@@ -1972,7 +1994,7 @@ function bindStatsTips(root) {
 
 function bindRoleTips(root) {
   root.__mentisRoleTips = true;
-  return bindOverlayTips(root, {
+  const hide = bindOverlayTips(root, {
     tipId: 'role-tip',
     attr: 'roleTip',
     match: target => {
@@ -1984,9 +2006,11 @@ function bindRoleTips(root) {
     useAnchorBox: true,
     captureEscape: true,
   });
+  root.__hideRoleTip = hide;
+  return hide;
 }
 bindStatsTips(document);
-bindRoleTips(document);
+const hideRoleTip = bindRoleTips(document);
 
 function renderTimelineSvg(points) {
   if (!points || !points.length) return '<p class="muted">No traffic buckets recorded in this window yet.</p>';
@@ -2635,7 +2659,7 @@ function renderWorld() {
 // What tells one control from another across a redraw.
 function focusKey(el) {
   const d = el.dataset || {};
-  return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), el.getAttribute('aria-label'), d.act, d.name, d.agent, d.room, d.layout, d.key, el.closest('[data-card]')?.dataset.card, el.closest('[data-fold]')?.dataset.fold]);
+  return JSON.stringify([el.tagName, el.id, el.getAttribute('href'), el.getAttribute('aria-label'), d.act, d.name, d.agent, d.room, d.layout, d.win, d.scale, d.key, el.closest('[data-card]')?.dataset.card, el.closest('[data-fold]')?.dataset.fold]);
 }
 // The named fields of the page's forms that hold something not yet sent.
 function unsentFields() {
@@ -2657,6 +2681,7 @@ function keepingFocus(draw) {
 }
 // Draws the page again, keeping what was typed and not sent, and the focus.
 function redraw() {
+  hideRoleTip();
   const unsent = unsentFields();
   keepingFocus(() => {
     render();
@@ -2791,6 +2816,8 @@ function showTotals(o) {
   const badge = (id, waiting, what) => {
     const el = $(id);
     if (!el) return;
+    const prevTip = el.dataset?.roleTip || '';
+    const wasHidden = !!el.hidden;
     const tip = waiting ? `${n(waiting)} unread ${what}${waiting === 1 ? '' : 's'}` : '';
     el.hidden = !waiting;
     if (waiting) {
@@ -2807,6 +2834,7 @@ function showTotals(o) {
       if (waiting) link.setAttribute('aria-describedby', 'role-tip');
       else link.removeAttribute('aria-describedby');
     }
+    if (hideRoleTip.active?.() === el && (!waiting || prevTip !== tip || wasHidden !== el.hidden)) hideRoleTip();
   };
   badge('mail-count', o.you ? o.you.direct : 0, 'direct message');
   badge('rooms-count', (o.rooms || []).reduce((sum, r) => sum + roomUnread(r), 0), 'room post');

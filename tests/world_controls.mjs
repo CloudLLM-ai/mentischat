@@ -183,3 +183,71 @@ test('the camera pad still opens and closes when the browser refuses storage', t
   grid.children.find(b => b['aria-label'] === 'Hide camera controls').fire('click');
   assert.ok(grid.hidden);
 });
+
+test('L3: cameraPad drag handle stops panning on pointerup, pointercancel, window blur and abort', t => {
+  const { orbit, get, controller } = mount(t);
+  const drag = get('Drag map or use arrow keys');
+
+  for (const stopEvent of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur', 'abort']) {
+    const sub = stopEvent === 'abort' ? mount(t) : { orbit, drag, controller };
+    const handle = stopEvent === 'abort' ? sub.get('Drag map or use arrow keys') : drag;
+    const cam = sub.orbit;
+    cam.jump({ x: 0, z: 0, yaw: 0 });
+
+    handle.fire('pointerdown', { isPrimary: true, button: 0, pointerId: 7, clientX: 10, clientY: 10 });
+    // An unrelated pointerup from another pointerId must not stop the active drag.
+    if (stopEvent === 'pointerup') {
+      handle.fire('pointerup', { pointerId: 99 });
+      handle.fire('pointermove', { pointerId: 7, clientX: 15, clientY: 15 });
+      assert.ok(cam.goal.x !== 0 || cam.goal.z !== 0, 'unrelated pointerId does not cancel drag');
+    }
+
+    if (stopEvent === 'blur') globalThis.window.dispatchEvent(new Event('blur'));
+    else if (stopEvent === 'abort') sub.controller.abort();
+    else handle.fire(stopEvent, { pointerId: 7 });
+
+    const stoppedAt = { x: cam.goal.x, z: cam.goal.z };
+    handle.fire('pointermove', { pointerId: 7, clientX: 80, clientY: 80 });
+    assert.deepEqual({ x: cam.goal.x, z: cam.goal.z }, stoppedAt, `drag stopped on ${stopEvent}`);
+  }
+});
+
+test('L4: OrbitCamera.writeUp writes in place with zero trig when level or stationary, and view.js uses it', () => {
+  const c = new OrbitCamera();
+  const vec = { x: 9, y: 9, z: 9, set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; } };
+  assert.equal(typeof c.writeUp, 'function', 'OrbitCamera exposes writeUp');
+
+  const origSin = Math.sin, origCos = Math.cos;
+  let trigCalls = 0;
+  Math.sin = x => { trigCalls++; return origSin(x); };
+  Math.cos = x => { trigCalls++; return origCos(x); };
+  try {
+    // Level camera (roll === 0): fast-path (0, 1, 0) with zero trig calls.
+    c.jump({ yaw: 0.7, pitch: 0.9, roll: 0 });
+    trigCalls = 0;
+    assert.equal(c.writeUp(vec), vec);
+    assert.deepEqual([vec.x, vec.y, vec.z], [0, 1, 0]);
+    assert.equal(trigCalls, 0, 'roll === 0 performs zero trig calls');
+
+    // Rolled camera: matches up() and caches while yaw/pitch/roll are unchanged.
+    c.jump({ yaw: 0.4, pitch: 0.8, roll: 0.5 });
+    const expected = c.up();
+    trigCalls = 0;
+    c.writeUp(vec);
+    assert.ok(trigCalls > 0, 'computes trig on first call after roll change');
+    for (const [actual, want] of [[vec.x, expected[0]], [vec.y, expected[1]], [vec.z, expected[2]]]) {
+      assert.ok(Math.abs(actual - want) < 1e-12);
+    }
+
+    trigCalls = 0;
+    c.writeUp(vec);
+    assert.equal(trigCalls, 0, 'stationary rolled camera reuses cached up without trig');
+  } finally {
+    Math.sin = origSin;
+    Math.cos = origCos;
+  }
+
+  const viewSource = readFileSync(new URL('../src/dashboard_static/world/view.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(viewSource, /s\.camera\.up\.set\(\.\.\.this\.orbit\.up\(\)\)/, 'view.js no longer spreads orbit.up()');
+  assert.match(viewSource, /this\.orbit\.writeUp\(s\.camera\.up\)/, 'view.js writes camera.up in place');
+});

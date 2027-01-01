@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(dashboard): The login and first-PIN forms have a "Keep me signed in on this device for 30 days" box (off by default): ticked, the session lasts 30 days and survives daemon restarts and self-updates, stored only as a token hash in dashboard-sessions.json (0600) and ended by Log out or a PIN change. Tests: tests/dashboard_remember.rs, tests/dashboard_remember.mjs.
   - MentisChat checks daily for stable releases and shows cached notices in interactive commands and the terminal dashboard. Set MENTISCHAT_UPDATE_CHECK=off to opt out.
   - Operators can run mentischat update or press U in the terminal dashboard to back up data, install while serving and restart after verification.
   - Signed REST and MCP now let the operator check update status and start an installation.

@@ -42,6 +42,10 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
         <label>Enter the dashboard PIN
           <input type="password" name="pin" autocomplete="current-password" autofocus required>
         </label>
+        <label class="remember-me" style="display:flex;align-items:center;gap:10px;cursor:pointer">
+          <input type="checkbox" name="remember" value="1">
+          <span>Keep me signed in on this device for 30 days</span>
+        </label>
         <button class="btn btn-primary" type="submit">Unlock</button>
       </form>
       <p class="hint">Whoever holds the PIN acts as the operator, the administrator of every signed room.</p>

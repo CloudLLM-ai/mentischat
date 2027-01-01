@@ -851,7 +851,14 @@ iterated SHA-256 verifier in `<data dir>/dashboard.pin` (mode `0600`). Change it
 under **Settings** to sign out every other browser. A fixed
 `MENTISCHAT_DASHBOARD_PIN` overrides that file and can only be changed in
 the environment. The `HttpOnly`, `SameSite=Strict` session cookie lasts eight
-hours or until **Log out**.
+hours (kept in memory) or until **Log out**. The login and first-PIN forms have
+an unchecked box, "Keep me signed in on this device for 30 days": ticked, the
+session lasts 30 days and survives a daemon restart or self-update. Remembered
+sessions are saved in `<data dir>/dashboard-sessions.json` (mode `0600`) as a
+SHA-256 of the cookie token, never the token or the PIN, and only the listener
+that issued one accepts it. **Log out**, changing the PIN (or starting with a
+different `MENTISCHAT_DASHBOARD_PIN`, or without `dashboard.pin`) ends them, and
+a damaged file is ignored. Tick it only on a device you trust.
 
 Login, setup-code and current-PIN checks share the same limits. The next
 successful login reports the number of failed checks since the previous login.

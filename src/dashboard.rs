@@ -23,12 +23,12 @@
 //! and always behind a PIN (see [`pin`]): `MENTISCHAT_DASHBOARD_PIN`, or the
 //! one set on the dashboard the first time it is opened, which the settings
 //! page can change. Logging in answers with an `HttpOnly`, `SameSite=Strict`
-//! session cookie, kept in memory for [`SESSION_TTL`]. Wrong PINs are counted
+//! session cookie, kept in memory for [`SESSION_TTL`]; a login that ticks "Keep me signed in on this device for 30 days" lasts [`REMEMBER_TTL`] and survives restarts. Wrong PINs are counted
 //! per client address on the remote listener, so one address that has used its
 //! misses does not lock out another; 96 remote failures in all, since the last
 //! good sign-in, stop the remote listener until a successful local login. The
 //! local listener answers misses with a short, capped backoff and is never
-//! locked out for good. Changing the PIN ends every other session.
+//! locked out for good. Changing the PIN ends every other session, remembered ones included.
 //!
 //! The address the copied agent prompt and a new invite point at is the
 //! configured URL or the listener's bound address, never the request's `Host`
@@ -47,6 +47,7 @@ pub(crate) mod lots;
 pub mod operator;
 pub mod pin;
 mod remote_url;
+mod sessions;
 pub mod ui;
 pub mod world;
 
@@ -89,6 +90,7 @@ pub const SESSION_COOKIE: &str = "mentischat_session";
 pub const CSRF_HEADER: &str = "x-mentischat-dashboard";
 /// How long a session lasts.
 pub const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+pub use sessions::{REMEMBER_TTL, SESSIONS_FILE};
 /// Five misses within a rolling day start exponential client backoff.
 pub const PIN_ATTEMPTS_PER_CLIENT: usize = 5;
 /// Initial client lockout, doubled for each further miss within a day.
@@ -242,7 +244,7 @@ impl DashboardConfig {
 pub(crate) struct Auth {
     pin: RwLock<Pin>,
     limiter: Mutex<limiter::Limiter>,
-    sessions: [Mutex<HashMap<String, Instant>>; 2],
+    sessions: Mutex<sessions::Sessions>,
 }
 
 /// The dashboard's shared state.
@@ -269,7 +271,7 @@ impl std::fmt::Debug for Dashboard {
         f.debug_struct("Dashboard")
             .field("pin", &self.auth.pin.read().source())
             .field("operator", &self.operator)
-            .field("sessions", &self.sessions().lock().len())
+            .field("sessions", &self.auth.sessions.lock().len(self.remote))
             .finish()
     }
 }
@@ -323,7 +325,11 @@ impl Dashboard {
                         config.dir.as_deref(),
                         limiter::now(),
                     )),
-                    sessions: Default::default(),
+                    sessions: Mutex::new(sessions::Sessions::load(
+                        config.dir.as_deref(),
+                        config.pin.clone().filter(|p| !p.is_empty()),
+                        sessions::now_unix(),
+                    )),
                 })
             })
             .clone();
@@ -414,27 +420,28 @@ impl Dashboard {
         format!("{scheme}://{}{DASHBOARD_PATH}", own_host(headers))
     }
 
-    fn sessions(&self) -> &Mutex<HashMap<String, Instant>> {
-        &self.auth.sessions[usize::from(self.remote)]
+    /// Start a session on this listener. `remember` keeps it for
+    /// [`REMEMBER_TTL`] and across restarts; otherwise [`SESSION_TTL`].
+    fn new_session(&self, remember: bool) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        self.auth.sessions.lock().insert(
+            self.remote,
+            &token,
+            remember,
+            Instant::now(),
+            sessions::now_unix(),
+        );
+        token
     }
 
-    fn new_session(&self) -> String {
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut sessions = self.sessions().lock();
-        let now = Instant::now();
-        sessions.retain(|_, born| now.duration_since(*born) < SESSION_TTL);
-        while sessions.len() >= MAX_SESSIONS {
-            let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, born)| **born)
-                .map(|(t, _)| t.clone())
-            else {
-                break;
-            };
-            sessions.remove(&oldest);
-        }
-        sessions.insert(token.clone(), now);
-        token
+    /// The session cookie for `token`, living as long as its session.
+    fn session_cookie(&self, token: &str, remember: bool) -> String {
+        let ttl = if remember { REMEMBER_TTL } else { SESSION_TTL };
+        format!(
+            "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
+            self.cookie_secure,
+            ttl.as_secs()
+        )
     }
 
     /// Whether the request may see the dashboard: a PIN is set and the
@@ -442,10 +449,12 @@ impl Dashboard {
     fn admitted(&self, headers: &HeaderMap) -> bool {
         self.auth.pin.read().source() != PinSource::Unset
             && session_token(headers).is_some_and(|token| {
-                self.sessions()
-                    .lock()
-                    .get(&token)
-                    .is_some_and(|born| born.elapsed() < SESSION_TTL)
+                self.auth.sessions.lock().is_live(
+                    self.remote,
+                    &token,
+                    Instant::now(),
+                    sessions::now_unix(),
+                )
             })
     }
 
@@ -787,13 +796,9 @@ async fn setup_page(State(ctx): State<Ctx>) -> Response {
 
 /// A response that logs the browser in with a fresh session and sends it to
 /// `location`.
-fn session_response(ctx: &Dashboard, location: &str) -> Response {
-    let token = ctx.new_session();
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
-        ctx.cookie_secure,
-        SESSION_TTL.as_secs()
-    );
+fn session_response(ctx: &Dashboard, location: &str, remember: bool) -> Response {
+    let token = ctx.new_session(remember);
+    let cookie = ctx.session_cookie(&token, remember);
     (
         StatusCode::SEE_OTHER,
         [
@@ -807,6 +812,19 @@ fn session_response(ctx: &Dashboard, location: &str) -> Response {
 #[derive(Deserialize)]
 struct LoginForm {
     pin: String,
+    /// The "keep me signed in" box: `remember=1` (or `on`, `true`, `yes`).
+    #[serde(default)]
+    remember: String,
+}
+
+/// Whether a form's `remember` field asks for a 30 day session. Only the
+/// values a checkbox or script sends for "yes" count; anything else (blank,
+/// `0`, junk) is a plain session.
+fn wants_remember(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "yes"
+    )
 }
 
 /// Serialize admission, comparison and any PIN or session mutation. No
@@ -848,16 +866,21 @@ async fn login(
     if ctx.auth.pin.read().source() == PinSource::Unset {
         return Redirect::to("/dashboard/setup").into_response();
     }
+    let remember = wants_remember(&form.remember);
     checked(
         &ctx,
         peer,
         true,
         move |ctx| ctx.auth.pin.read().matches(&form.pin),
-        |ctx, count| {
+        move |ctx, count| {
             if count == 0 {
-                session_response(ctx, DASHBOARD_PATH)
+                session_response(ctx, DASHBOARD_PATH, remember)
             } else {
-                session_response(ctx, &format!("{DASHBOARD_PATH}?failedAttempts={count}"))
+                session_response(
+                    ctx,
+                    &format!("{DASHBOARD_PATH}?failedAttempts={count}"),
+                    remember,
+                )
             }
         },
     )
@@ -872,6 +895,9 @@ struct SetupForm {
     /// The first-time setup code the daemon printed.
     #[serde(default)]
     secret: String,
+    /// See [`LoginForm::remember`].
+    #[serde(default)]
+    remember: String,
 }
 
 /// The code first-time PIN setup asks for: the configured one when it is not
@@ -911,6 +937,7 @@ async fn setup(
     if ctx.auth.pin.read().source() != PinSource::Unset {
         return Redirect::to("/dashboard/login").into_response();
     }
+    let remember = wants_remember(&form.remember);
     let set = checked(
         &ctx,
         peer,
@@ -946,7 +973,7 @@ async fn setup(
         Ok(()) => {
             *ctx.setup_secret.lock() = None;
             tracing::info!("dashboard PIN set");
-            session_response(&ctx, DASHBOARD_PATH)
+            session_response(&ctx, DASHBOARD_PATH, remember)
         }
         Err(None) => Redirect::to("/dashboard/login").into_response(),
         Err(Some(reason)) => {
@@ -957,7 +984,7 @@ async fn setup(
 
 async fn logout(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if let Some(token) = session_token(&headers) {
-        ctx.sessions().lock().remove(&token);
+        ctx.auth.sessions.lock().remove(ctx.remote, &token);
     }
     let cookie = format!(
         "{SESSION_COOKIE}=; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age=0",
@@ -1469,10 +1496,8 @@ async fn api_pin(
         move |ctx| ctx.auth.pin.read().matches(&body.current),
         move |ctx, _| {
             ctx.auth.pin.write().set(&body.new)?;
-            for sessions in &ctx.auth.sessions {
-                sessions.lock().clear();
-            }
-            Ok(ctx.new_session())
+            ctx.auth.sessions.lock().clear();
+            Ok(ctx.new_session(false))
         },
     )
     .await
@@ -1486,11 +1511,7 @@ async fn api_pin(
     match set {
         Ok(token) => {
             tracing::info!("dashboard PIN changed; other sessions ended");
-            let cookie = format!(
-                "{SESSION_COOKIE}={token}; Path=/dashboard; HttpOnly; SameSite=Strict{}; Max-Age={}",
-                ctx.cookie_secure,
-                SESSION_TTL.as_secs()
-            );
+            let cookie = ctx.session_cookie(&token, false);
             (
                 [(header::SET_COOKIE, cookie)],
                 Json(json!({ "changed": true })),

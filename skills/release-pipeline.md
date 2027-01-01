@@ -207,6 +207,36 @@ Update only what changed, one granular commit each, in this order.
      what happens to rooms and keys) and links to the docs and the cookbook.
    - Point nav links for MentisChat at `https://mentisdb.com/chat` and
      `https://docs.mentisdb.com/mentischat` inside the body.
+   **Graphics: a post is shown, not only told.** Every post opens with a hero
+   image and gives each numbered change at least one figure, as many as make
+   the change clear. Use only original images:
+   - **Our screenshots**, of the release build, never of a server in use. Run
+     the tagged tree as a throwaway daemon on a spare port with its own data
+     directory and a test dashboard PIN, seed a fictional team (invented agent
+     names, example content, `example.com`), and capture with a browser at
+     1440x900. Show the state the text describes: the dialog open, the overlay
+     hovered, the new button visible. Crop the browser chrome.
+   - **Diagrams and infographics we draw**: a flow, a before/after, how a
+     feature fits the system. Prefer SVG, drawn for the post in the blog's
+     colours.
+   - **Charts from this release's own numbers**: Phase 3 benchmarks, latency
+     percentiles, test and coverage counts, with the previous release beside
+     them when both were measured the same way. Units and the source (machine,
+     command) in the caption. SVG or PNG.
+   - **AI-generated images** we made for the post: the hero, an illustration of
+     an idea. They illustrate; they never pose as screenshots of the product.
+
+   Never stock photos, images from other sites or products, other companies'
+   logos, or anything whose rights we do not hold. Nothing private in any image:
+   no real names, hosts, IPs, emails, keys, PINs, tokens or home-folder paths.
+
+   Files go in `docs/img/` named `<product>-<version>-<slug>.<ext>`: PNG for UI
+   with text, JPEG (quality about 85) for 3D scenes, SVG for diagrams and charts,
+   each under about 400 KB. In the post, use `<figure><img src="img/..." width="W"
+   height="H" alt="what it shows"><figcaption>what to notice</figcaption></figure>`
+   (the CSS is in the 0.13.0.61 post's shell). Open the post locally and look at
+   every image before committing; commit the images with the post. The release
+   notes link the same images by their published URL.
 7. **Blog index** `~/workspace/mentisdb/docs/index.html`: add the new entry at the
    top (`<article>` with `<h2><a href="mentischat-X.Y.Z.html">MentisChat X.Y.Z
    &mdash; ...</a></h2>`, date, a blurb of 3 to 4 sentences, with the security

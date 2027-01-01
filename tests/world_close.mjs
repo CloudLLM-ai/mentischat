@@ -477,3 +477,73 @@ test('focus returns to the opener for Replies tray, floating Say box, and Conver
   assert.equal(logBtn.hidden, false);
   assert.equal(doc.activeElement, logBtn, 'closing Conversation returns focus to Open chat button');
 });
+
+test('opening an agent card keeps the focus in the card, never passing through the World root', () => {
+  const method = name => {
+    const m = viewSource.match(new RegExp(`\\n  ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}\\n`));
+    assert.ok(m, `expected method ${name}() in view.js`);
+    return m[0];
+  };
+  const doc = fakeDoc();
+  const View = new Function(
+    'document',
+    `return class { ${['returnFocus', 'pushOverlayHistory', 'popOverlayHistory', 'unwindOverlayHistory', 'openCard', 'closeCard', 'openSay', 'closeSay'].map(method).join('\n')} };`
+  )(doc);
+
+  const root = doc.createElement('div');
+  let rootFocused = 0;
+  root.focus = function () { rootFocused++; doc.activeElement = this; };
+  const agentBtn = doc.createElement('button');
+  const speakBtn = doc.createElement('button');
+  const cardEl = doc.createElement('section'); cardEl.hidden = true;
+  const cardClose = doc.createElement('button'); cardClose.setAttribute('aria-label', 'Close');
+  const cardBody = doc.createElement('div');
+  cardEl.append(cardClose, cardBody);
+  const say = doc.createElement('form'); say.hidden = true;
+  const sayInput = doc.createElement('input');
+  const tip = doc.createElement('div');
+  root.append(agentBtn, speakBtn, cardEl, say, sayInput, tip);
+  doc.body.append(root);
+
+  for (const mode of ['island', 'hall']) {
+    const view = Object.assign(new View(), {
+      mode,
+      hall: mode === 'hall' ? 'lobby' : null,
+      world: { agents: new Map([['vega', { key: 'vega', name: 'Vega' }]]), rooms: new Map([['lobby', { key: 'lobby', name: 'lobby', title: 'lobby' }]]) },
+      card: null,
+      overlayStack: [],
+      topicPanel: { isOpen: false, close() {} },
+      palette: { close() {} },
+      dom: { root, card: cardEl, cardClose, cardBody, say, sayInput, tip, dialog: doc.createElement('section') },
+      drawCard() {},
+      dropAsk() {},
+      labelSay() {},
+      agentInfo: async () => null,
+    });
+    rootFocused = 0;
+    agentBtn.focus();
+    view.openCard('vega');
+    assert.equal(rootFocused, 0, `${mode}: the World root never takes the focus on the way`);
+    assert.ok(cardEl.contains(doc.activeElement), `${mode}: the focus is in the card`);
+    view.closeCard();
+    assert.equal(doc.activeElement, agentBtn, `${mode}: closing gives the focus back to the opener`);
+  }
+
+  // With the floating text box open on the island, the card still takes the focus.
+  const view = Object.assign(new View(), {
+    mode: 'island', hall: null,
+    world: { agents: new Map([['vega', { key: 'vega', name: 'Vega' }]]), rooms: new Map() },
+    card: null, overlayStack: [],
+    topicPanel: { isOpen: false, close() {} }, palette: { close() {} },
+    dom: { root, card: cardEl, cardClose, cardBody, say, sayInput, tip, dialog: doc.createElement('section') },
+    drawCard() {}, dropAsk() {}, labelSay() {}, agentInfo: async () => null,
+  });
+  speakBtn.focus();
+  view.openSay();
+  assert.equal(say.hidden, false);
+  rootFocused = 0;
+  view.openCard('vega');
+  assert.equal(say.hidden, true, 'the text box closes');
+  assert.equal(rootFocused, 0);
+  assert.ok(cardEl.contains(doc.activeElement), 'the focus is in the card');
+});

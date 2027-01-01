@@ -2492,12 +2492,16 @@ class WorldView {
     if (!a) return;
     const wasOpen = Boolean(this.card);
     if (!wasOpen) this.cardOpener = typeof document !== 'undefined' ? document.activeElement : null;
-    this.closeSay();
+    // The card takes the focus: the text box closing must not hand it back to the World first.
+    this.closeSay(true);
     this.dom.tip.hidden = true;
     this.card = { key, name: a.name, view: 'menu', pending: null, info: null };
     this.dom.card.hidden = false;
     if (!wasOpen) this.pushOverlayHistory?.('card');
     this.drawCard();
+    if (typeof document !== 'undefined' && !this.dom.card.contains?.(document.activeElement)) {
+      (this.dom.cardClose ?? this.dom.card).focus?.({ preventScroll: true });
+    }
     this.agentInfo(a.name).then(info => {
       if (this.card?.key !== key || !info) return;
       this.card.info = info;
@@ -2809,8 +2813,9 @@ class WorldView {
     d.sayInput.focus();
   }
 
-  /** Leave the text box; beside a hall it stays in the conversation. */
-  closeSay() {
+  /** Leave the text box; beside a hall it stays in the conversation. `keepFocus` leaves the focus
+   * alone, for a caller that moves it somewhere else (an agent's card opening). */
+  closeSay(keepFocus = false) {
     this.palette?.close();
     this.dropAsk();
     const wasFloatingOpen = this.mode !== 'hall' && !this.dom.say.hidden;
@@ -2818,6 +2823,7 @@ class WorldView {
     const back = this.sayOpener;
     this.sayOpener = null;
     if (wasFloatingOpen) this.popOverlayHistory?.('say', Boolean(this._fromHistory));
+    if (keepFocus) return;
     if (this.returnFocus) this.returnFocus(back);
     else this.dom.root.focus({ preventScroll: true });
   }

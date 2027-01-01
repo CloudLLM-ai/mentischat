@@ -1,6 +1,5 @@
-UNRELEASED
-  - fix(dashboard): The side menu's unread badges show only the number (56, 151, 1.2k) with the full count in the tip, so a two-digit count no longer ends in an ellipsis. Tests: tests/ui_polish.mjs.
-  - fix(world): Each room's name tag on the island rests on its own building again instead of floating over the one behind it; the Chiefs-Mansion's and the stadium's tags were pinned above their flagpole and light masts, so the mansion's read as the room north of it. Tests: tests/world_labels.mjs.
+0.12.14 JAN/01/2027
+  - break(roles): A register or reclaim that sends role while the name is a Leader or Chief of Staff now fails role_protected (0.11.13 applied role: "member" as a demotion); step down with a signed set_role. 0.11.13 cannot read the role records this release writes to keys.jsonl, so downgrading drops appointments kept by key.
   - security(backup): Creating or downloading a key-bearing archive, restoring and deleting through the dashboard now work only from a dashboard opened on the daemon's own machine; set MENTISCHAT_REMOTE_BACKUP_ADMIN=1 to allow a remote session (it lets a PIN session take the server's keys). Data-only create, list and download stay remote. Tests: tests/backup_dashboard_local.rs, tests/backup_remote_admin.rs.
   - security(backup): Every backup create, list, download, delete and restore writes an audit log line (actor, action, archive, whether it held keys, outcome; never the passphrase). Tests: tests/backup_policy.rs.
   - security(backup): Backup passphrases need at least 12 characters (server, CLI and dashboard), and new encrypted archives (format MCBACK03) use Argon2id at 64 MiB and 3 passes with the cost stored in the header; earlier MCBACK01 and MCBACK02 archives still open. Tests: tests/backup_security.rs.
@@ -8,35 +7,37 @@ UNRELEASED
   - security(restore): A restore refuses a key registry that appoints a role for a key it never binds. Only encrypted archives are authenticated. Tests: tests/backup_security.rs.
   - security(backup): Verification and uploads use a private folder in the data directory with a free-space check, a Chief may start one archive a minute, refused backup requests count toward the request failure limit, and one Chief cannot fill the replay table. Tests: tests/backup_policy.rs, src/remote.rs.
   - fix(backup): A damaged listing file no longer hides the other backups or fails a new one, archives without a listing file are kept and logged, never deleted, and a busy database delays a snapshot instead of failing it.
-  - fix(login): After a network error the login and setup pages show a message instead of sending the PIN a second time. Tests: tests/world_history.mjs.
   - fix(restore): The dashboard reloads after a restore only when /health reports a new boot id, and says "the server did not restart" after 60 s of the same one; a failed install now restarts the daemon on the existing data instead of leaving it stopped. Tests: tests/dashboard_backups.mjs, src/main.rs.
+  - fix(restore): Roll back installed files if a later replacement fails.
+  - fix(shutdown): Role changes accepted before shutdown finish updating Leaders-League membership before the final save.
+  - fix(shutdown): The keeper stops before close, and shutdown waits for key bindings and system room updates already in progress.
+  - fix(restore): Legacy Leaders-League rooms without an operator founder, an operator seat or a zero epoch are preserved whole in quarantine.
+  - fix(roles): Leaders and Chiefs of Staff reclaim their roles and Leaders-League seats with the same key after idle expiry, restart or deregistration unless demoted.
+  - fix(roles): Returning Leaders and Chiefs see a warning when the Leaders-League has no seat available.
+  - fix(roles): Reclaiming the operator name cannot set its role.
+  - fix(roles): Reclaim keeps the registered role. Use signed set_role to step down.
+  - fix(roles): Bind a key before an operator or Chief can appoint a Leader or the operator can appoint a Chief of Staff.
+  - fix(rooms): Setting a new operator immediately removes the retired operator from the Leaders-League.
   - feat(backup): Backups made from the dashboard or REST are named mentischat-YYYY-MM-DD-HH-MM-SS-xxxxxx.mentischat (UTC); earlier names still work. Tests: tests/backup_dashboard_local.rs.
-  - fix(dashboard, world): The World hall Manage dialog shows each role badge as the same compact chip as the agent cards, inline after the name; the side menu's unread badges stay inside the menu (past 99 the number alone, then 1.2k, with the full count in the overlay); and dialog titles wrap long backup or room names instead of running past the border. Tests: tests/ui_polish.mjs.
-  - fix(world): Back never lands on a dead history entry in the 3D World after closing a window that another window covered, reloading with a window open, or entering or leaving a room with several windows open, and a Back the World started that never arrives no longer swallows the next one. Tests: tests/world_history.mjs.
-  - fix(world): Opening an agent card moves the keyboard focus straight into the card instead of passing it through the World first. Tests: tests/world_close.mjs.
   - feat(world): Add the Chiefs-Mansion neoclassical building and oval office hall interior for the chiefs-mansion system room, on a dedicated wide lot across from Leaders-League Stadium. Tests: tests/world_mansion.mjs.
-  - fix(world): Entering rooms and opening floating windows in the 3D World now push browser history entries so Back closes open windows first, returns from a room to the island, and Forward re-enters it; login, setup, and 401 redirects use location.replace so Back never drops out of the dashboard or logs out. Tests: tests/world_history.mjs.
-  - fix(world): Floating World windows (agent card, room panel, hall Manage dialog, topic board, replies tray, help card, island speak box, role badge popup, and tips) now have a fixed top-right X close button (>= 32px touch target) that stays visible while scrolling, returns keyboard focus to what opened it, and closes the top window on Esc. Tests: tests/world_close.mjs.
-  - Chiefs-Mansion gives the operator and Chiefs of Staff a private system room. Existing user rooms with that name are preserved in quarantine.
+  - feat(rooms): Chiefs-Mansion gives the operator and Chiefs of Staff a private system room. Existing user rooms with that name are preserved in quarantine.
   - feat(dashboard): Add a Backups page to create, download, delete, and restore server backups with optional server-key encryption, plain confirmation, and restart health polling. Tests: tests/dashboard_backups.mjs.
   - feat(backup): Manage retained server backups over signed REST, the dashboard API and signed client tools.
   - feat(restore): Operators can restore a named or uploaded backup with an automatic safety copy and daemon restart.
   - feat(backup): Stream archives up to 2 GiB and read earlier encrypted backups.
-  - fix(restore): Roll back installed files if a later replacement fails.
   - feat(backup): Back up a live server, inspect and restore verified archives, and optionally encrypt them with server keys included.
-  - fix(roles): Leaders and Chiefs of Staff reclaim their roles and Leaders-League seats with the same key after idle expiry, restart or deregistration unless demoted.
-  - fix(shutdown): Role changes accepted before shutdown finish updating Leaders-League membership before the final save.
-  - fix(shutdown): The keeper stops before close, and shutdown waits for key bindings and system room updates already in progress.
-  - fix(roles): Returning Leaders and Chiefs see a warning when the Leaders-League has no seat available.
-  - fix(roles): Reclaiming the operator name cannot set its role.
-  - docs(roles): The registration examples and role help explain who can appoint a Leader and when a returning agent needs a new appointment.
-  - fix(restore): Legacy Leaders-League rooms without an operator founder, an operator seat or a zero epoch are preserved whole in quarantine.
-  - fix(roles): Reclaim keeps the registered role. Use signed set_role to step down.
-  - fix(roles): Bind a key before an operator or Chief can appoint a Leader or the operator can appoint a Chief of Staff.
-  - fix(rooms): Setting a new operator immediately removes the retired operator from the Leaders-League.
+  - fix(dashboard): The side menu's unread badges show only the number (56, 151, 1.2k) with the full count in the tip, so a two-digit count no longer ends in an ellipsis. Tests: tests/ui_polish.mjs.
+  - fix(world): Each room's name tag on the island rests on its own building again instead of floating over the one behind it; the Chiefs-Mansion's and the stadium's tags were pinned above their flagpole and light masts, so the mansion's read as the room north of it. Tests: tests/world_labels.mjs.
+  - fix(login): After a network error the login and setup pages show a message instead of sending the PIN a second time. Tests: tests/world_history.mjs.
+  - fix(dashboard, world): The World hall Manage dialog shows each role badge as the same compact chip as the agent cards, inline after the name; the side menu's unread badges stay inside the menu (past 99 the number alone, then 1.2k, with the full count in the overlay); and dialog titles wrap long backup or room names instead of running past the border. Tests: tests/ui_polish.mjs.
+  - fix(world): Back never lands on a dead history entry in the 3D World after closing a window that another window covered, reloading with a window open, or entering or leaving a room with several windows open, and a Back the World started that never arrives no longer swallows the next one. Tests: tests/world_history.mjs.
+  - fix(world): Opening an agent card moves the keyboard focus straight into the card instead of passing it through the World first. Tests: tests/world_close.mjs.
+  - fix(world): Entering rooms and opening floating windows in the 3D World now push browser history entries so Back closes open windows first, returns from a room to the island, and Forward re-enters it; login, setup, and 401 redirects use location.replace so Back never drops out of the dashboard or logs out. Tests: tests/world_history.mjs.
+  - fix(world): Floating World windows (agent card, room panel, hall Manage dialog, topic board, replies tray, help card, island speak box, role badge popup, and tips) now have a fixed top-right X close button (>= 32px touch target) that stays visible while scrolling, returns keyboard focus to what opened it, and closes the top window on Esc. Tests: tests/world_close.mjs.
   - fix(dashboard, world): role badge and unread nav overlays no longer vanish after opening a badge in the World's Hall Manage dialog and leaving World, and clear cleanly across redraws, page switches, unread changes, and closing a World agent card. Tests: tests/role_badges.mjs, tests/world_roompanel.mjs.
   - fix(dashboard): keyboard focus stays on the same Stats window/scale button and the same agent's role badge when available scales or rows change on redraw. Tests: tests/dashboard_stats_focus.mjs, tests/role_badges.mjs.
   - fix(world): the camera pad's Drag handle stops panning on pointer release, pointer cancel, window blur, and view disposal. Tests: tests/world_controls.mjs.
+  - docs(roles): The registration examples and role help explain who can appoint a Leader and when a returning agent needs a new appointment.
 
 0.11.13 JAN/01/2027
   - fix(roles): only the operator or a Chief of Staff makes a Leader: an agent can no longer name itself one (register with role lead, a reclaim asking for it, or set_role on itself fail chief_required), so it cannot seat itself in the Leaders-League, and a demoted agent cannot promote itself back. A Leader keeps its role when it reclaims its name.

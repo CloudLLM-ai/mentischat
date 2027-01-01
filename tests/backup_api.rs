@@ -154,8 +154,11 @@ async fn retention_and_restore_restart() {
     assert_eq!(second["encrypted"], true);
     assert!(!second.to_string().contains(&pass));
     let saved = call("POST", "/backups", "{}", 200);
+    call("POST", "/backups", "{}", 200);
     let list = call("GET", "/backups", "", 200);
-    assert_eq!(list["backups"].as_array().unwrap().len(), 2);
+    // Keep is 2 data archives; the key archive is never pruned, so 3 remain.
+    assert_eq!(list["backups"].as_array().unwrap().len(), 3);
+    assert!(list.to_string().contains(second["name"].as_str().unwrap()));
     assert!(!list.to_string().contains(first["name"].as_str().unwrap()));
     call("POST", "/restore", r#"{"upload":"broken"}"#, 400);
     assert_eq!(list, call("GET", "/backups", "", 200));

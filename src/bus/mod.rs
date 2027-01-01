@@ -85,6 +85,7 @@ pub use health::{PersistenceHealth, PersistenceStatus, StoreFault};
 pub use journal::{
     JournalConfig, JournalHealth, JournalMode, JournalStats, JournalSync, ParseJournalSyncError,
 };
+pub(crate) use keyring::roles_are_bound as registry_roles_are_bound;
 pub use keyring::{KeyRegistryLoad, KEY_REGISTRY_FILE};
 pub use lease::{LeaseTiming, SessionId, LEASE_GRACE_MS, TAKEOVER_COOLDOWN_MS};
 pub use live::{LiveAgent, LiveGuard, LiveMessage, LiveRoom, LiveView, LIVE_TAP_CAPACITY};

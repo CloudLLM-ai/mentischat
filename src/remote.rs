@@ -519,13 +519,50 @@ enum Access {
     Mcp,
 }
 
+/// The caller a backup request was signed by.
+pub(crate) struct BackupSigner {
+    /// The registered name.
+    pub(crate) name: String,
+    /// True for the operator, false for a Chief of Staff.
+    pub(crate) operator: bool,
+}
+
+/// Most replay-protection nonces one Chief may hold inside the window, so a
+/// Chief cannot fill the shared table and lock the operator out.
+const MAX_NONCES_PER_CHIEF: usize = 20_000;
+
+/// Remember `nonce` for `name`; false on a replay, a full table, or a Chief over
+/// its share. Expired entries are dropped only when the table is half full, so a
+/// call does not walk 200k entries under the lock in the common case.
+pub(crate) fn admit_backup_nonce(
+    seen: &mut HashMap<[u8; 16], (u64, String)>,
+    name: &str,
+    operator: bool,
+    nonce: [u8; 16],
+    now: u64,
+) -> bool {
+    if seen.len() >= MAX_NONCES / 2 {
+        seen.retain(|_, (ts, _)| now.saturating_sub(*ts) <= 2 * WINDOW_MS);
+    }
+    if seen.len() >= MAX_NONCES {
+        return false;
+    }
+    if !operator
+        && seen.len() >= MAX_NONCES_PER_CHIEF
+        && seen.values().filter(|(_, who)| who == name).count() >= MAX_NONCES_PER_CHIEF
+    {
+        return false;
+    }
+    seen.insert(nonce, (now, name.to_owned())).is_none()
+}
+
 // Both listeners use the same signature and replay checks for backups.
 // An upload can be authorized before accepting its signed body digest.
 pub(crate) fn backup_operator(
     bus: &Bus,
     parts: &axum::http::request::Parts,
     digest: &[u8; 32],
-) -> Option<bool> {
+) -> Option<BackupSigner> {
     let host = parts.headers.get(header::HOST)?.to_str().ok()?;
     let target = parts.uri.path_and_query()?.as_str();
     let creds = parse_header(parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?)?;
@@ -554,8 +591,10 @@ pub(crate) fn backup_operator(
     )
     .ok()?;
     let mut seen = bus.backups.nonces.lock();
-    seen.retain(|_, ts| now.saturating_sub(*ts) <= 2 * WINDOW_MS);
-    (seen.len() < MAX_NONCES && seen.insert(creds.nonce, now).is_none()).then_some(operator)
+    admit_backup_nonce(&mut seen, name.as_str(), operator, creds.nonce, now).then(|| BackupSigner {
+        name: name.as_str().to_owned(),
+        operator,
+    })
 }
 
 fn classify(method: &Method, path: &str) -> Access {
@@ -878,7 +917,16 @@ async fn guard_scoped(
     // The backup routes check the HTTP signature on both listeners and
     // stream uploads beyond this middleware's buffered body limit.
     if matches!(path, "/backups" | "/restore") || path.starts_with("/backups/") {
-        return next.run(request).await;
+        // Refusals count against the caller like any other failed signature,
+        // and a caller already over the limit is turned away first.
+        if guard.failures.over(ip, now) {
+            return limited(60);
+        }
+        let response = next.run(request).await;
+        if response.status() == StatusCode::FORBIDDEN {
+            let _ = guard.failures.hit(ip, now);
+        }
+        return response;
     }
     let access = classify(request.method(), request.uri().path());
     match access {
@@ -1295,6 +1343,50 @@ mod tests {
             let _ = limiter.hit(ip, now);
         }
         assert_eq!(limiter.hit(target, now), Err(50));
+    }
+
+    /// A Chief cannot fill the shared replay table: past its share its
+    /// requests are refused while the operator and another Chief still pass.
+    #[test]
+    fn backup_nonces_cap_a_chief_but_not_the_operator_or_another_chief() {
+        let mut seen = HashMap::new();
+        let id = |i: u64| {
+            let mut n = [0u8; 16];
+            n[..8].copy_from_slice(&i.to_le_bytes());
+            n
+        };
+        for i in 0..MAX_NONCES_PER_CHIEF as u64 {
+            assert!(admit_backup_nonce(&mut seen, "Chief", false, id(i), 1_000));
+        }
+        assert!(!admit_backup_nonce(
+            &mut seen,
+            "Chief",
+            false,
+            id(u64::MAX),
+            1_000
+        ));
+        assert!(admit_backup_nonce(
+            &mut seen,
+            "Other",
+            false,
+            id(u64::MAX - 1),
+            1_000
+        ));
+        assert!(admit_backup_nonce(
+            &mut seen,
+            "Owner",
+            true,
+            id(u64::MAX - 2),
+            1_000
+        ));
+        // A replay is never fresh.
+        assert!(!admit_backup_nonce(
+            &mut seen,
+            "Owner",
+            true,
+            id(u64::MAX - 2),
+            1_000
+        ));
     }
 
     #[test]

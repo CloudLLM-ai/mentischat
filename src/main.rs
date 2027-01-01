@@ -177,11 +177,11 @@ fn main() -> ExitCode {
                 let status = run(run_daemon(dir, loaded, &mut pending));
                 if let Some((mut command, verified)) = pending {
                     // Tokio has joined all workers and released the SQLite handles.
-                    if let Err(e) = verified.install(true) {
-                        eprintln!("mentischat: restore failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                    return replace_process(&mut command);
+                    return finish_restore(
+                        &mut command,
+                        || verified.install(true),
+                        replace_process,
+                    );
                 }
                 return status;
             }
@@ -287,10 +287,13 @@ fn archive_command(
                 (None, None) => {}
                 _ => return Err("configure both TLS files".into()),
             }
-            Some(
-                pass.filter(|p| !p.is_empty())
-                    .ok_or("--include-keys requires a backup passphrase")?,
-            )
+            let secret = pass
+                .filter(|p| !p.is_empty())
+                .ok_or("--include-keys requires a backup passphrase")?;
+            if secret.len() < backup::MIN_PASSPHRASE {
+                return Err("the backup passphrase needs at least 12 characters".into());
+            }
+            Some(secret)
         } else {
             None
         };
@@ -1112,6 +1115,20 @@ fn exec_restart(config: &RuntimeConfig, pending: &mut PendingRestore) -> ExitCod
     replace_process(&mut cmd)
 }
 
+/// Install a staged restore, then start the daemon again. A failed install
+/// rolls itself back and leaves the data as it was, so the daemon is started
+/// on that untouched data instead of exiting and leaving the service down.
+fn finish_restore<E: std::fmt::Display>(
+    command: &mut std::process::Command,
+    install: impl FnOnce() -> Result<usize, E>,
+    start: impl FnOnce(&mut std::process::Command) -> ExitCode,
+) -> ExitCode {
+    if let Err(e) = install() {
+        eprintln!("mentischat: restore failed, restarting on the existing data: {e}");
+    }
+    start(command)
+}
+
 fn replace_process(cmd: &mut std::process::Command) -> ExitCode {
     use std::os::unix::process::CommandExt;
     let err = cmd.exec();
@@ -1681,5 +1698,47 @@ mod tests {
         let wipe = ShutdownStatus::default();
         wipe.record_wipe_failed();
         assert!(matches!(wipe.decide(true), ShutdownExit::Fail(_)));
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    /// A failed install must not leave the daemon down: the command still
+    /// starts, on the untouched data.
+    #[test]
+    fn a_failed_restore_install_still_restarts_the_daemon() {
+        let started = std::cell::Cell::new(false);
+        let mut command = std::process::Command::new("true");
+        let code = finish_restore(
+            &mut command,
+            || Err::<usize, _>("injected install failure"),
+            |_| {
+                started.set(true);
+                ExitCode::SUCCESS
+            },
+        );
+        assert!(
+            started.get(),
+            "the daemon is restarted after a failed install"
+        );
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+    }
+
+    /// A good install also restarts, after installing exactly once.
+    #[test]
+    fn a_good_restore_install_runs_once_then_restarts() {
+        let installs = std::cell::Cell::new(0);
+        let mut command = std::process::Command::new("true");
+        let _ = finish_restore(
+            &mut command,
+            || {
+                installs.set(installs.get() + 1);
+                Ok::<_, String>(3)
+            },
+            |_| ExitCode::SUCCESS,
+        );
+        assert_eq!(installs.get(), 1);
     }
 }

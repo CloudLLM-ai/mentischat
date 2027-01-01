@@ -212,10 +212,10 @@ fn streamed_records_authenticate_order_and_end() {
     assert_eq!(fs::read(dest.join("server-cert.pem")).unwrap(), payload);
     let mut bytes = fs::read(&archive).unwrap();
     let record = 1024 * 1024 + 16;
-    let boundary = 40 + record;
+    let boundary = 52 + record;
     fs::write(&archive, &bytes[..boundary]).unwrap();
     assert!(mentischat::backup::verify(&archive, secret).is_err());
-    bytes[40..boundary + record].rotate_left(record);
+    bytes[52..boundary + record].rotate_left(record);
     fs::write(&archive, &bytes).unwrap();
     assert!(mentischat::backup::verify(&archive, secret).is_err());
 }

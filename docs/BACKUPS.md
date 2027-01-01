@@ -10,9 +10,36 @@ archives. A Chief can read persisted messages from every room, **including
 private rooms**, even without a seat. End-to-end encrypted text remains
 ciphertext. Only the operator can include keys, see or download encrypted
 archives, delete any backup or restore. `MENTISCHAT_BACKUP_KEEP` sets how
-many newest backups to retain after creation (positive integer, default 7).
-A Chief's creation prunes only data archives. Operator creation counts all
-managed backups, including automatic safety copies.
+many newest data archives to retain per creator class after creation
+(positive integer, default 7): the operator's (with its automatic safety
+copies) and each Chief's are counted separately, so a Chief cannot push out
+the operator's archives. Key-bearing archives and the newest pre-restore
+safety copy are never pruned; delete them yourself. Archives left without a
+listing file by a crash are removed at the next creation. A Chief may start
+one archive per minute. New archives are named
+`mentischat-YYYY-MM-DD-HH-MM-SS-xxxxxx.mentischat` (UTC).
+
+**Passphrases** need at least 12 characters wherever an archive is created.
+New encrypted archives (`MCBACK03`) use Argon2id with 64 MiB and 3 passes,
+stored in the header; `MCBACK01` and `MCBACK02` archives still open.
+
+**Only encrypted archives are authenticated.** A plaintext archive's checksums
+catch damage, not forgery. Restore refuses a `keys.jsonl` that appoints a
+role for a key it never binds, but restore only archives you trust.
+
+**Remote dashboards.** A dashboard session that is not on the daemon's own
+machine (the remote listener, or any non-loopback peer) cannot create or
+download key-bearing archives, restore or delete; data-only create, list and
+download work. Setting `MENTISCHAT_REMOTE_BACKUP_ADMIN=1` lifts this. That
+lets anyone holding the dashboard PIN take the server's identity keys and
+replace its data, so leave it off unless the remote dashboard is as trusted as
+the machine itself. Signed REST and MCP calls by the operator are unaffected.
+
+**Audit.** Each create, list, download, delete and restore logs one line on
+the `mentischat::backup::audit` target: actor (`dashboard` or the signer's
+name), action, archive, whether it held keys and the outcome. Never the
+passphrase. Verification and uploads use a private `backup-tmp/` folder in the
+data directory and check free space first.
 
 ## REST
 

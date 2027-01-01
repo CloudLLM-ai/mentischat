@@ -607,7 +607,10 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
     dashboard.remote = remote;
     let ctx: Ctx = Arc::new(dashboard);
     let api = Router::new()
-        .merge(crate::backup::api::routes(ctx.bus.clone(), true))
+        .merge(
+            crate::backup::api::routes(ctx.bus.clone(), true)
+                .route_layer(middleware::from_fn_with_state(ctx.clone(), mark_local)),
+        )
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))
@@ -1205,6 +1208,22 @@ fn redact_preview(line: &mut String) {
             line.truncate(start + end + 1);
         }
     }
+}
+
+/// Tag a request that came from this machine through the local listener, so
+/// the backup routes can keep key archives, restore and delete off a remote
+/// session (`MENTISCHAT_REMOTE_BACKUP_ADMIN=1` lifts that).
+async fn mark_local(
+    State(ctx): State<Ctx>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if !ctx.remote && client_key(peer.ip()).is_loopback() {
+        req.extensions_mut()
+            .insert(crate::backup::api::LocalDashboard);
+    }
+    next.run(req).await
 }
 
 /// Refuse a request that did not come from this machine: the environment,

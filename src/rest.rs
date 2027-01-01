@@ -503,6 +503,14 @@ async fn signed_room(
 /// [`GatewayState::to_json`](crate::gateway_link::GatewayState::to_json)). The
 /// remote listener and a router built without a runtime configuration carry
 /// no `gateway` field.
+/// A random id fixed for this process's lifetime and reported in `/health` as
+/// `boot_id`. A restart gives the new process a different one, so a page can
+/// tell "the daemon restarted" from "the old daemon is still answering".
+pub fn boot_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
 async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLink>>>) -> Reply {
     let stats = bus.stats().await?;
     let persistence = bus.persistence_health();
@@ -520,6 +528,7 @@ async fn health(State(bus): State<Ctx>, gateway: Option<Extension<Arc<GatewayLin
         "journal": bus.journal_health(),
         "welcome": bus.welcome_stats().snapshot(),
         "version": env!("CARGO_PKG_VERSION"),
+        "boot_id": boot_id(),
         "features": features,
     });
     if let Some(home) = bus.home() {
@@ -585,4 +594,17 @@ async fn not_found() -> MailboxError {
 /// Known REST path, method it does not serve.
 async fn method_not_allowed() -> MailboxError {
     MailboxError::MethodNotAllowed
+}
+
+#[cfg(test)]
+mod boot_tests {
+    /// The boot id is stable inside a process and a 32-hex random value, so a
+    /// restarted daemon reports a different one.
+    #[test]
+    fn boot_id_is_stable_and_random_looking() {
+        let id = super::boot_id();
+        assert_eq!(id, super::boot_id());
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 }

@@ -576,6 +576,47 @@ fn release_binding(inner: &mut Inner, key: &str, counter: u64) -> bool {
     true
 }
 
+/// Whether every `role` record in a registry file names a key that an earlier
+/// `bind` or `rotate` record of the same agent installed. A restore refuses
+/// a file that appoints a role for a key it never binds, since the archive's
+/// manifest digest does not authenticate a plaintext archive.
+///
+/// # Errors
+/// Fails on a read error or a record line over 64 KiB.
+pub(crate) fn roles_are_bound(reader: impl std::io::Read) -> std::io::Result<bool> {
+    use std::io::{BufRead, Read};
+    const MAX_LINE: u64 = 64 * 1024;
+    let mut reader = std::io::BufReader::new(reader);
+    let mut known = std::collections::HashSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        if line.len() as u64 > MAX_LINE {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        match serde_json::from_slice::<Record>(&line) {
+            Ok(Record::Bind { agent, key, .. }) => {
+                known.insert((fold(&agent), key));
+            }
+            Ok(Record::Rotate { agent, new_key, .. }) => {
+                known.insert((fold(&agent), new_key));
+            }
+            Ok(Record::Role { agent, key, .. })
+                if !known.contains(&(fold(&agent), key.clone())) =>
+            {
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Apply one log line to `inner`; `false` when it is dropped.
 fn apply(inner: &mut Inner, line: &str) -> bool {
     let Ok(record) = serde_json::from_str::<Record>(line) else {

@@ -26,7 +26,8 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MANIFEST: &str = "mentischat.manifest.json";
-const DATA: [&str; 3] = [STORE_FILE, "keys.jsonl", HOMES_LOG_FILE];
+const KEYS_FILE: &str = "keys.jsonl";
+const DATA: [&str; 3] = [STORE_FILE, KEYS_FILE, HOMES_LOG_FILE];
 const PRIVATE: [&str; 5] = [
     HOME_KEY_FILE,
     "operator.key",
@@ -35,7 +36,64 @@ const PRIVATE: [&str; 5] = [
     "server-key.pem",
 ];
 const MAGIC: &[u8] = b"MCBACK01";
-const STREAM: &[u8] = b"MCBACK02";
+const STREAM_V2: &[u8] = b"MCBACK02";
+const STREAM_V3: &[u8] = b"MCBACK03";
+/// Shortest passphrase accepted when creating an encrypted archive. Reading an
+/// older archive never applies it, so an existing short passphrase still opens.
+pub const MIN_PASSPHRASE: usize = 12;
+
+/// Argon2id cost stored in the header of every new (`MCBACK03`) archive so the
+/// cost can be raised later without breaking old archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kdf {
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+}
+
+impl Kdf {
+    /// The cost new archives are written with: 64 MiB, three passes.
+    const CURRENT: Self = Self {
+        memory_kib: 64 * 1024,
+        passes: 3,
+        lanes: 1,
+    };
+    /// What `MCBACK01` and `MCBACK02` archives were written with (the Argon2 defaults).
+    const LEGACY: Self = Self {
+        memory_kib: 19 * 1024,
+        passes: 2,
+        lanes: 1,
+    };
+    /// Ceiling accepted from a header, so a hostile archive cannot demand
+    /// gigabytes of memory before authentication.
+    const MAX_MEMORY_KIB: u32 = 256 * 1024;
+
+    fn to_bytes(self) -> [u8; 12] {
+        let mut out = [0; 12];
+        out[..4].copy_from_slice(&self.memory_kib.to_le_bytes());
+        out[4..8].copy_from_slice(&self.passes.to_le_bytes());
+        out[8..].copy_from_slice(&self.lanes.to_le_bytes());
+        out
+    }
+
+    fn from_bytes(bytes: &[u8; 12]) -> Result<Self> {
+        let word =
+            |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let kdf = Self {
+            memory_kib: word(0),
+            passes: word(4),
+            lanes: word(8),
+        };
+        if kdf.memory_kib < 8 * kdf.lanes.max(1)
+            || kdf.memory_kib > Self::MAX_MEMORY_KIB
+            || !(1..=10).contains(&kdf.passes)
+            || !(1..=4).contains(&kdf.lanes)
+        {
+            return Err("unsupported key derivation cost".into());
+        }
+        Ok(kdf)
+    }
+}
 const CHUNK: usize = 1024 * 1024;
 const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const LEGACY_LIMIT: u64 = 256 * 1024 * 1024;
@@ -147,17 +205,33 @@ fn copy_entry(mut source: impl Read, mut out: impl Write, limit: u64, name: &str
 
 // Fixed-size authenticated records. The final flag in the associated data
 // binds EOF, and the record index in the nonce binds order. The salt and
-// nonce prefix are freshly sampled for each archive.
-fn records(mut input: File, mut output: File, pass: &[u8], encrypt: bool) -> Result<File> {
+// nonce prefix are freshly sampled for each archive. `MCBACK03` also carries
+// the Argon2 cost after the nonce prefix; `MCBACK02` used the legacy cost.
+fn records(mut input: File, mut output: File, pass: &[u8], stream: Option<&[u8]>) -> Result<File> {
+    let encrypt = stream.is_none();
+    let magic = stream.unwrap_or(STREAM_V3);
     let mut header = [0; 32];
-    if encrypt {
+    let kdf = if encrypt {
+        if pass.len() < MIN_PASSPHRASE {
+            return Err("backup passphrase must be at least 12 characters".into());
+        }
         File::open("/dev/urandom")?.read_exact(&mut header)?;
-        output.write_all(STREAM)?;
+        output.write_all(magic)?;
         output.write_all(&header)?;
+        output.write_all(&Kdf::CURRENT.to_bytes())?;
+        Kdf::CURRENT
     } else {
         input.read_exact(&mut header)?;
-    }
-    let key = cipher(pass, &header[..16])?;
+        if magic == STREAM_V3 {
+            let mut params = [0; 12];
+            input.read_exact(&mut params)?;
+            Kdf::from_bytes(&params)?
+        } else {
+            Kdf::LEGACY
+        }
+    };
+    let key = cipher(pass, &header[..16], kdf)?;
+    let last_aad = [magic, b"-final"].concat();
     let mut nonce = [0; 24];
     nonce[..16].copy_from_slice(&header[16..]);
     let mut left = input
@@ -173,11 +247,7 @@ fn records(mut input: File, mut output: File, pass: &[u8], encrypt: bool) -> Res
         buf.resize(n as usize, 0);
         input.read_exact(&mut buf)?;
         nonce[16..].copy_from_slice(&index.to_le_bytes());
-        let aad = if left == 0 {
-            b"MCBACK02-final".as_slice()
-        } else {
-            STREAM
-        };
+        let aad = if left == 0 { &last_aad[..] } else { magic };
         let nonce = XNonce::from_slice(&nonce);
         if encrypt {
             key.encrypt_in_place(nonce, aad, &mut *buf)
@@ -192,12 +262,14 @@ fn records(mut input: File, mut output: File, pass: &[u8], encrypt: bool) -> Res
     Ok(output)
 }
 
-fn cipher(pass: &[u8], salt: &[u8]) -> Result<XChaCha20Poly1305> {
+fn cipher(pass: &[u8], salt: &[u8], kdf: Kdf) -> Result<XChaCha20Poly1305> {
     if pass.is_empty() {
         return Err("empty backup passphrase".into());
     }
+    let params = argon2::Params::new(kdf.memory_kib, kdf.passes, kdf.lanes, Some(32))
+        .map_err(|_| "unsupported key derivation cost")?;
     let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::default()
+    Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
         .hash_password_into(pass, salt, key.as_mut())
         .map_err(|_| "passphrase derivation failed")?;
     Ok(XChaCha20Poly1305::new((&*key).into()))
@@ -245,6 +317,9 @@ fn write_archive(
             }
         }
     }
+    if pass.is_some_and(|p| p.len() < MIN_PASSPHRASE) {
+        return Err("backup passphrase must be at least 12 characters".into());
+    }
     let _lock = daemon_lock(dir)?;
     let out = match output {
         Some(p) => p.to_owned(),
@@ -260,6 +335,8 @@ fn write_archive(
     }
     let snapshot = NamedTempFile::new_in(dir)?;
     let source = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // A busy writer must delay the snapshot, not fail it.
+    source.busy_timeout(std::time::Duration::from_secs(5))?;
     source.execute(
         "VACUUM INTO ?1",
         [snapshot.path().to_str().ok_or("invalid snapshot path")?],
@@ -331,7 +408,7 @@ fn write_archive(
     let mut file = zip.finish()?;
     if let Some(pass) = pass {
         file.rewind()?;
-        records(file, tmp.reopen()?, pass, true)?;
+        records(file, tmp.reopen()?, pass, None)?;
     }
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(&out)?;
@@ -360,6 +437,57 @@ pub struct Verified {
 /// Rejects bad authentication, unsupported versions, malformed paths,
 /// duplicate or unlisted entries, oversized input and checksum mismatches.
 pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
+    verify_in(path, pass, None)
+}
+
+/// Bytes of free space on the volume holding `dir`, or `None` when the system
+/// cannot say. Uses POSIX `df` because the standard library has no such call.
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .args(["-Pk"])
+        .arg(dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let kib: u64 = text
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(3)?
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Refuse early when `dir` cannot hold `needed` bytes. An unknown answer passes.
+pub(crate) fn ensure_space(dir: &Path, needed: u64) -> Result<()> {
+    match free_space(dir) {
+        Some(free) if free < needed => Err("not enough free disk space for this backup".into()),
+        _ => Ok(()),
+    }
+}
+
+fn scratch_file(scratch: Option<&Path>) -> Result<File> {
+    Ok(match scratch {
+        Some(dir) => tempfile::tempfile_in(dir)?,
+        None => tempfile::tempfile()?,
+    })
+}
+
+/// [`verify`] with every temporary file (decrypted archive, extracted
+/// entries) created in `scratch`, a private folder on the data volume, so
+/// decrypted keys never land in a shared or memory-backed temp folder. Checks
+/// free space first: the decrypted copy and the extracted files need about
+/// twice the archive size.
+pub(crate) fn verify_in(
+    path: &Path,
+    pass: Option<&[u8]>,
+    scratch: Option<&Path>,
+) -> Result<Verified> {
+    if let Some(dir) = scratch {
+        let len = path.metadata()?.len();
+        ensure_space(dir, len.saturating_mul(2).saturating_add(META_LIMIT))?;
+    }
     if !regular(path)? {
         return Err("archive not found".into());
     }
@@ -369,13 +497,13 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
     }
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    let encrypted = magic == STREAM || magic == MAGIC;
-    if magic == STREAM {
+    let encrypted = magic == STREAM_V2 || magic == STREAM_V3 || magic == MAGIC;
+    if magic == STREAM_V2 || magic == STREAM_V3 {
         file = records(
             file,
-            tempfile::tempfile()?,
+            scratch_file(scratch)?,
             pass.ok_or("passphrase required")?,
-            false,
+            Some(&magic),
         )?;
     } else if magic == MAGIC {
         file.rewind()?;
@@ -386,13 +514,14 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
         let cipher = cipher(
             pass.ok_or("a backup passphrase is required")?,
             &bytes[8..24],
+            Kdf::LEGACY,
         )?;
         let nonce = XNonce::clone_from_slice(&bytes[24..48]);
         bytes.drain(..48);
         cipher
             .decrypt_in_place(&nonce, MAGIC, &mut *bytes)
             .map_err(|_| "incorrect passphrase or damaged archive")?;
-        file = tempfile::tempfile()?;
+        file = scratch_file(scratch)?;
         file.write_all(&bytes)?;
     }
     // The writer emits a single-disk ZIP without a comment or ZIP64.
@@ -434,7 +563,7 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
             return Err("backup size limit exceeded".into());
         }
         remaining -= size;
-        let mut content = tempfile::tempfile()?;
+        let mut content = scratch_file(scratch)?;
         let check = copy_entry(entry, &mut content, size, &name)?;
         content.rewind()?;
         checks.insert(name.clone(), check);
@@ -463,6 +592,14 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
         if !seen.insert(&entry.path) || entry.size != content.size || entry.sha256 != content.sha256
         {
             return Err("backup checksum or file list mismatch".into());
+        }
+    }
+    if let Some(registry) = files.get_mut(KEYS_FILE) {
+        let bound = crate::bus::registry_roles_are_bound(&mut *registry)
+            .map_err(|_| "invalid key registry")?;
+        registry.rewind()?;
+        if !bound {
+            return Err("key registry appoints a role for a key it never binds".into());
         }
     }
     if read_schema(files.get_mut(STORE_FILE).ok_or("missing database")?)?
@@ -656,4 +793,59 @@ fn late_collision_rolls_back_new_and_overwritten_destinations() {
         std::fs::read(path("collision")).expect("unchanged"),
         b"other"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header's key-derivation cost is bounded, so a hostile archive cannot
+    /// demand gigabytes of memory or hours of work before authentication.
+    #[test]
+    fn kdf_header_costs_are_bounded_and_roundtrip() {
+        assert_eq!(
+            Kdf::from_bytes(&Kdf::CURRENT.to_bytes()).unwrap(),
+            Kdf::CURRENT
+        );
+        let with = |m: u32, t: u32, p: u32| {
+            Kdf {
+                memory_kib: m,
+                passes: t,
+                lanes: p,
+            }
+            .to_bytes()
+        };
+        assert!(Kdf::from_bytes(&with(Kdf::MAX_MEMORY_KIB + 1, 3, 1)).is_err());
+        assert!(Kdf::from_bytes(&with(65536, 0, 1)).is_err());
+        assert!(Kdf::from_bytes(&with(65536, 11, 1)).is_err());
+        assert!(Kdf::from_bytes(&with(65536, 3, 0)).is_err());
+        assert!(Kdf::from_bytes(&with(65536, 3, 5)).is_err());
+        assert!(Kdf::from_bytes(&with(1, 3, 1)).is_err());
+    }
+
+    /// The free-space precheck refuses an impossible request and lets a
+    /// trivial one through.
+    #[test]
+    fn ensure_space_refuses_more_than_the_volume_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_space(dir.path(), 1).is_ok());
+        if free_space(dir.path()).is_some() {
+            assert!(ensure_space(dir.path(), u64::MAX).is_err());
+        }
+    }
+
+    /// Verification writes its temporary files only in the scratch folder it is
+    /// given: a scratch folder that does not exist makes it fail, where a
+    /// fallback to the system temp folder would have succeeded.
+    #[test]
+    fn verify_in_uses_only_the_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mentischat");
+        std::fs::write(&file, b"PK\x05\x06").unwrap();
+        let missing = dir.path().join("absent");
+        let err = verify_in(&file, None, Some(&missing))
+            .err()
+            .expect("no scratch folder");
+        assert!(!err.to_string().is_empty());
+    }
 }

@@ -202,14 +202,17 @@ async function roleAction(id, name) {
 
 // Every request goes through here: one fetch, the CSRF header, and a 401
 // sends the browser to the login form (or the PIN setup on a first run).
+// With `raw` it answers {status, body} for any status instead, and never
+// redirects (the update notice tells a 404 apart and rides out a restart).
 async function api(path, opts = {}) {
-  const { rawUrl = false, ...fetchOpts } = opts;
+  const { rawUrl = false, raw = false, ...fetchOpts } = opts;
   const headers = { ...(fetchOpts.headers || {}), 'X-MentisChat-Dashboard': '1' };
   if (fetchOpts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
   const r = await fetch(rawUrl ? path : '/dashboard/api' + path, { credentials: 'same-origin', ...fetchOpts, headers });
   const text = await r.text();
   let body = null;
   try { body = JSON.parse(text); } catch (_) {}
+  if (raw) return { status: r.status, body };
   if (r.status === 401) {
     if (!state.backups.waiting && !updateAway()) location.replace(body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login');
     throw Object.assign(new Error('login required'), { code: 'login_required' });
@@ -3170,22 +3173,15 @@ async function pollRestoreHealth() {
 
 // ── Updates ───────────────────────────────────────────────────────────────
 // A newer MentisChat: the pill beside the version, the Settings row, and the
-// operator's Update and restart (ui/update.js). Its requests do not go through
-// api(): a 404 (an older server) must be told apart, and while the daemon
-// restarts a 401 must not send the browser to the sign-in page. Without the
-// script (not served) there is no pill and nothing is asked.
+// operator's Update and restart (ui/update.js). Its requests use api() raw: a
+// 404 (an older server) must be told apart, and while the daemon restarts a 401
+// must not send the browser to the sign-in page. Without the script (not
+// served) there is no pill and nothing is asked.
 const UPDATE = typeof MentisUpdate === 'undefined' ? null : MentisUpdate.create({
-  async request(method, path) {
-    const headers = { 'X-MentisChat-Dashboard': '1' };
-    if (method === 'POST') headers['Content-Type'] = 'application/json';
-    const r = await fetch(path, { method, credentials: 'same-origin', cache: 'no-store', headers, ...(method === 'POST' ? { body: '{}' } : {}) });
-    let body = null;
-    try { body = JSON.parse(await r.text()); } catch (_) {}
-    return { status: r.status, body };
-  },
+  request: (method, path) => api(path, { rawUrl: true, raw: true, method, cache: 'no-store', ...(method === 'POST' ? { body: '{}' } : {}) }),
   async health() {
-    const r = await fetch('/health', { credentials: 'same-origin', cache: 'no-store' });
-    return r.ok ? JSON.parse(await r.text()) : null;
+    const r = await api('/health', { rawUrl: true, raw: true, cache: 'no-store' });
+    return r.status === 200 ? r.body : null;
   },
   pill(h) { const p = $('update-pill'); if (p) p.innerHTML = h; },
   settings(h) { const p = $('update-settings'); if (p) p.innerHTML = h; },

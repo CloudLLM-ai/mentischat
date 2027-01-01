@@ -379,6 +379,12 @@ test('the page loads ui/update.js, puts the pill beside the version, styles it, 
   assert.match(theme, /\.pill-failed \{/);
 });
 
+test('the update calls go through the one api() helper of the page (one fetch, with the CSRF header)', () => {
+  assert.equal(html.split('fetch(').length - 1, 1, 'index.html has exactly one fetch(');
+  assert.match(script, /const \{ rawUrl = false, raw = false, \.\.\.fetchOpts \} = opts;/);
+  assert.match(script, /if \(raw\) return \{ status: r\.status, body \};/);
+});
+
 function makeEl(id = '') {
   const listeners = new Map();
   const attrs = new Map();

@@ -927,16 +927,40 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
         counter: reclaim_counter,
         signature: old_ada.keys.sign(&reclaim_payload("Ada", reclaim_counter)),
     };
-    bus.register_with(
-        &name("Ada"),
-        Registration {
-            reclaim: true,
-            proof: Some(reclaim_proof),
-            ..Registration::default()
-        },
-    )
-    .await
-    .unwrap();
+    // Pause the replacement after roster publication, before a Member sync
+    // could remove the old seat. Promote it while the old signal is still there.
+    let (ready, published) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let replacement = bus.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let reclaim = std::thread::spawn(move || {
+        Bus::before_next_seat_sync(Box::new(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        runtime
+            .block_on(replacement.register_with(
+                &name("Ada"),
+                Registration {
+                    reclaim: true,
+                    proof: Some(reclaim_proof),
+                    ..Registration::default()
+                },
+            ))
+            .unwrap();
+    });
+    published.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(league_members(&bus).await, vec!["Ada", "Boss"]);
+    let (replaced, replacement_seen) = mpsc::channel();
+    Bus::set_system_seat_publish_hook(Some(Box::new(move || replaced.send(()).unwrap())));
+    bus.operator_set_role(&name("Ada"), AgentRole::Lead)
+        .await
+        .unwrap();
+    replacement_seen
+        .try_recv()
+        .expect("promotion must publish a new seat for the new signal");
+    resume.send(()).unwrap();
+    reclaim.join().unwrap();
 
     // Release the paused old promotion; it must exit promptly without spinning.
     release_tx.send(()).unwrap();
@@ -946,10 +970,6 @@ async fn test_reclaim_at_seat_publication_gap_replaces_stale_signal_identity() {
     promote_thread.join().unwrap();
     assert!(result.is_ok());
     Bus::set_system_seat_publish_hook(None);
-    bus.operator_set_role(&name("Ada"), AgentRole::Lead)
-        .await
-        .unwrap();
-
     // The reclaimed registration must have its own Member signal and room link.
     op.act(
         &bus,

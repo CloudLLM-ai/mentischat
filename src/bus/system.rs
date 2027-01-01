@@ -48,6 +48,11 @@ use crate::signed::PublicKey;
 type SystemHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(feature = "test-faults")]
+thread_local! {
+    static BEFORE_SEAT_SYNC: std::cell::RefCell<Option<SystemHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-faults")]
 static SEAT_PUBLISH_HOOK: Mutex<Option<SystemHook>> = Mutex::new(None);
 
 #[cfg(feature = "test-faults")]
@@ -644,11 +649,22 @@ impl Bus {
         let Ok(agent) = state.agent(name.as_str(), &name.folded()) else {
             return Vec::new();
         };
+        #[cfg(feature = "test-faults")]
+        if let Some(hook) = BEFORE_SEAT_SYNC.take() {
+            hook();
+        }
         let (changed, warnings) = state.sync_system_agent(&agent);
         for room in changed {
             self.persist_room_by_key(&room);
         }
         warnings
+    }
+
+    /// Run once on this thread before the next single-agent seat reconciliation.
+    #[cfg(feature = "test-faults")]
+    #[doc(hidden)]
+    pub fn before_next_seat_sync(hook: Box<dyn FnOnce() + Send>) {
+        BEFORE_SEAT_SYNC.set(Some(hook));
     }
 
     /// Install a one-shot hook run after seating a member in a system room

@@ -86,8 +86,16 @@ const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
 
 Usage: mentischat
+       mentischat backup [--dir PATH] [--output PATH] [--include-keys] [--passphrase-file PATH]
+       mentischat backup inspect ARCHIVE [--passphrase-file PATH]
+       mentischat restore ARCHIVE [--dir PATH] [--overwrite] [--yes] [--passphrase-file PATH]
        mentischat check-config         (validate the environment the daemon would start with; exit 0, or 2 with the reason)
        mentischat client run|key ...   (the key-holding client for signed, encrypted rooms; see `mentischat client --help`)
+
+Backup writes a dated archive in the current directory. --include-keys requires
+a passphrase file or MENTISCHAT_BACKUP_PASSPHRASE and encrypts the entire ZIP.
+Inspect verifies checksums. Stop the daemon before restore. Existing files are
+kept unless --overwrite saves copies and replaces them. --yes skips confirmation.
 
 Serves MCP at /mcp and REST on 127.0.0.1:9480. Started from a terminal it paints
 a live view; set MENTISCHAT_PLAIN=1, or run it without a terminal, for plain logs.
@@ -172,7 +180,14 @@ fn main() -> ExitCode {
             }
             check_config()
         }
-        (Some("--help" | "-h"), _) => {
+        (Some(verb @ ("backup" | "restore")), _) => match archive_command(verb, args.peekable()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mentischat: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        (Some("--help" | "-h" | "help"), _) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
@@ -186,6 +201,116 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn archive_command(
+    verb: &str,
+    mut args: std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use mentischat::backup;
+    use zeroize::Zeroizing;
+    let restore = verb == "restore";
+    let inspect = !restore && args.next_if_eq("inspect").is_some();
+    let create = !restore && !inspect;
+    let mut dir = None;
+    let mut archive = None;
+    let mut pass_file = None;
+    let (mut keys, mut overwrite, mut yes) = (false, false, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--dir" if !inspect && dir.is_none() => {
+                dir = Some(PathBuf::from(args.next().ok_or("missing directory")?))
+            }
+            "--output" if create && archive.is_none() => {
+                archive = Some(PathBuf::from(args.next().ok_or("missing output")?))
+            }
+            "--include-keys" if create => keys = true,
+            "--passphrase-file" if pass_file.is_none() => {
+                pass_file = Some(args.next().ok_or("missing passphrase file")?)
+            }
+            "--overwrite" if restore => overwrite = true,
+            "--yes" if restore => yes = true,
+            _ if !create && !arg.starts_with('-') && archive.is_none() => {
+                archive = Some(PathBuf::from(arg))
+            }
+            _ => return Err("invalid backup or restore arguments, see mentischat help".into()),
+        }
+    }
+    if create && !keys && pass_file.is_some() {
+        return Err("use --include-keys with --passphrase-file".into());
+    }
+    let pass = match pass_file {
+        Some(path) => Some(Zeroizing::new(
+            std::fs::read_to_string(path).map_err(|_| "cannot read passphrase file")?,
+        )),
+        None => std::env::var("MENTISCHAT_BACKUP_PASSPHRASE")
+            .ok()
+            .map(Zeroizing::new),
+    };
+    let pass = pass
+        .as_ref()
+        .map(|s| s.trim_end_matches(['\r', '\n']).as_bytes());
+    let directory = || {
+        dir.or_else(|| mentischat::local::data_dir(|k| std::env::var(k).ok()))
+            .ok_or("specify --dir")
+    };
+    if create {
+        let dir = directory()?;
+        let output = archive.unwrap_or_else(|| backup::filename().into());
+        let mut tls = None;
+        let secret = if keys {
+            settings::load(&dir)?;
+            match (
+                std::env::var_os("MENTISCHAT_TLS_CERT"),
+                std::env::var_os("MENTISCHAT_TLS_KEY"),
+            ) {
+                (Some(cert), Some(key)) => {
+                    tls = Some(mentischat::remote::TlsFiles {
+                        cert: cert.into(),
+                        key: key.into(),
+                    })
+                }
+                (None, None) => {}
+                _ => return Err("configure both TLS files".into()),
+            }
+            Some(
+                pass.filter(|p| !p.is_empty())
+                    .ok_or("--include-keys requires a backup passphrase")?,
+            )
+        } else {
+            None
+        };
+        let saved = backup::create(&dir, Some(&output), secret, tls.as_ref())?;
+        println!("Created {}", saved.display());
+    } else {
+        let checked = backup::verify(&archive.ok_or("missing archive")?, pass)?;
+        if inspect {
+            println!("{}", checked.inspect()?);
+            return Ok(());
+        }
+        let dir = directory()?;
+        if !yes {
+            eprintln!(
+                "Restore into {} (overwrite existing files = {overwrite})? [y/N]",
+                dir.display()
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                return Err("restore cancelled".into());
+            }
+        }
+        let needs_operator = !checked.includes_keys() && !dir.join("operator.key").exists();
+        println!("Restored {} files", checked.restore(&dir, overwrite)?);
+        if needs_operator {
+            eprintln!("Before starting, supply the original operator.key or set MENTISCHAT_OPERATOR to an unused name.");
+        }
+    }
+    Ok(())
 }
 
 /// Start Tokio only after the single-threaded settings load is complete.
@@ -447,10 +572,15 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
     // The data folder is private and ours before anything in it is read (the
     // snapshot, the key registry, the operator's seed): a folder another account
     // could traverse, or a link, is no place for the daemon's identity.
-    if let Err(e) = mentischat::private::ensure_private_dir(&data_dir) {
-        eprintln!("mentischat: {e}");
-        return ExitCode::from(2);
-    }
+    // Keep restore out until shutdown. Invalid configuration must still
+    // leave an empty directory untouched, so lock only after validation.
+    let _lock = match mentischat::backup::daemon_lock(&data_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("mentischat: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     // The daemon's own identity, before the bus reads what it stored: stored
     // signatures that name an earlier home verify through `homes.log`.

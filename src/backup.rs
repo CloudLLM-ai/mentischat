@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Cursor, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -35,7 +35,12 @@ const PRIVATE: [&str; 5] = [
     "server-key.pem",
 ];
 const MAGIC: &[u8] = b"MCBACK01";
-const LIMIT: u64 = 256 * 1024 * 1024;
+const STREAM: &[u8] = b"MCBACK02";
+const CHUNK: usize = 1024 * 1024;
+const LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const LEGACY_LIMIT: u64 = 256 * 1024 * 1024;
+
+pub(crate) mod api;
 const META_LIMIT: u64 = 64 * 1024;
 // Keep in step with the store's private SCHEMA_VERSION in bus/db.rs.
 const SCHEMA: u32 = 4;
@@ -117,8 +122,74 @@ fn schema(bytes: &[u8]) -> Result<u32> {
     Ok(version)
 }
 
-fn checksum(bytes: &[u8]) -> String {
-    crate::signed::hex_encode(&Sha256::digest(bytes))
+fn copy_entry(mut source: impl Read, mut out: impl Write, limit: u64, name: &str) -> Result<Entry> {
+    let mut buf = Zeroizing::new(vec![0; 65536]);
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > limit {
+            return Err("backup size limit exceeded".into());
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    Ok(Entry {
+        path: name.into(),
+        size,
+        sha256: crate::signed::hex_encode(&hash.finalize()),
+    })
+}
+
+// Fixed-size authenticated records. The final flag in the associated data
+// binds EOF, and the record index in the nonce binds order. The salt and
+// nonce prefix are freshly sampled for each archive.
+fn records(mut input: File, mut output: File, pass: &[u8], encrypt: bool) -> Result<File> {
+    let mut header = [0; 32];
+    if encrypt {
+        File::open("/dev/urandom")?.read_exact(&mut header)?;
+        output.write_all(STREAM)?;
+        output.write_all(&header)?;
+    } else {
+        input.read_exact(&mut header)?;
+    }
+    let key = cipher(pass, &header[..16])?;
+    let mut nonce = [0; 24];
+    nonce[..16].copy_from_slice(&header[16..]);
+    let mut left = input
+        .metadata()?
+        .len()
+        .checked_sub(input.stream_position()?)
+        .ok_or("truncated archive")?;
+    let mut index = 0u64;
+    let mut buf = Zeroizing::new(Vec::with_capacity(CHUNK + 16));
+    while left > 0 {
+        let n = left.min(if encrypt { CHUNK } else { CHUNK + 16 } as u64);
+        left -= n;
+        buf.resize(n as usize, 0);
+        input.read_exact(&mut buf)?;
+        nonce[16..].copy_from_slice(&index.to_le_bytes());
+        let aad = if left == 0 {
+            b"MCBACK02-final".as_slice()
+        } else {
+            STREAM
+        };
+        let nonce = XNonce::from_slice(&nonce);
+        if encrypt {
+            key.encrypt_in_place(nonce, aad, &mut *buf)
+        } else {
+            key.decrypt_in_place(nonce, aad, &mut *buf)
+        }
+        .map_err(|_| "backup authentication failed")?;
+        output.write_all(&buf)?;
+        index += 1;
+    }
+    output.rewind()?;
+    Ok(output)
 }
 
 fn cipher(pass: &[u8], salt: &[u8]) -> Result<XChaCha20Poly1305> {
@@ -157,6 +228,15 @@ pub fn create(
     pass: Option<&[u8]>,
     tls: Option<&TlsFiles>,
 ) -> Result<PathBuf> {
+    Ok(write_archive(dir, output, pass, tls)?.0)
+}
+
+fn write_archive(
+    dir: &Path,
+    output: Option<&Path>,
+    pass: Option<&[u8]>,
+    tls: Option<&TlsFiles>,
+) -> Result<(PathBuf, Manifest)> {
     if let (Some(_), Some(pair)) = (pass, tls) {
         let client = dir.canonicalize()?.join("client");
         for path in [&pair.key, &pair.cert] {
@@ -186,11 +266,17 @@ pub fn create(
     )?;
     drop(source);
     let mut files = Vec::new();
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let tmp = NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))?;
+    let mut zip = ZipWriter::new(if pass.is_some() {
+        tempfile::tempfile_in(dir)?
+    } else {
+        tmp.reopen()?
+    });
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut home_id = None;
     let mut version = 0;
-    let mut remaining = LIMIT - META_LIMIT;
+    // Reserve space for the directory, manifest and encrypted record tags.
+    let mut remaining = LIMIT - META_LIMIT * 2;
     for name in DATA.into_iter().chain(PRIVATE) {
         if PRIVATE.contains(&name) && pass.is_none() && name != HOME_KEY_FILE {
             continue;
@@ -207,13 +293,14 @@ pub fn create(
             }
             continue;
         }
-        let file = if name == HOME_KEY_FILE {
+        let mut file = if name == HOME_KEY_FILE {
             private::open_secret(&path)?.ok_or("missing home key")?
         } else {
             File::open(path)?
         };
-        let bytes = Zeroizing::new(bounded(file, remaining)?);
         if name == HOME_KEY_FILE {
+            let bytes = Zeroizing::new(bounded(&mut file, 1024)?);
+            file.rewind()?;
             let seed = hex_decode::<32>(std::str::from_utf8(&bytes)?.trim())
                 .map_err(|_| "invalid home key")?;
             home_id = Some(HomeId::from(Keypair::from_seed(seed).public()).to_string());
@@ -222,16 +309,12 @@ pub fn create(
             }
         }
         if name == STORE_FILE {
-            version = schema(&bytes)?
+            version = read_schema(&mut file)?;
         }
-        remaining -= bytes.len() as u64;
-        files.push(Entry {
-            path: name.into(),
-            size: bytes.len() as u64,
-            sha256: checksum(&bytes),
-        });
         zip.start_file(name, options)?;
-        zip.write_all(&bytes)?;
+        let entry = copy_entry(file, &mut zip, remaining, name)?;
+        remaining -= entry.size;
+        files.push(entry);
     }
     let manifest = Manifest {
         format_version: 1,
@@ -245,32 +328,32 @@ pub fn create(
     };
     zip.start_file(MANIFEST, options)?;
     serde_json::to_writer_pretty(&mut zip, &manifest)?;
-    let mut bytes = Zeroizing::new(zip.finish()?.into_inner());
-    let mut tmp = NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))?;
+    let mut file = zip.finish()?;
     if let Some(pass) = pass {
-        let mut random = [0u8; 40];
-        File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let (salt, nonce) = random.split_at(16);
-        cipher(pass, salt)?
-            .encrypt_in_place(XNonce::from_slice(nonce), MAGIC, &mut *bytes)
-            .map_err(|_| "encryption failed")?;
-        tmp.write_all(MAGIC)?;
-        tmp.write_all(&random)?;
+        file.rewind()?;
+        records(file, tmp.reopen()?, pass, true)?;
     }
-    tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(&out)?;
-    Ok(out)
+    Ok((out, manifest))
+}
+
+fn read_schema(file: &mut File) -> Result<u32> {
+    let mut header = [0; 100];
+    file.rewind()?;
+    file.read_exact(&mut header)?;
+    file.rewind()?;
+    schema(&header)
 }
 
 /// A checked archive. Restore consumes these verified bytes, so replacing
 /// the source file during the confirmation prompt cannot change the result.
 pub struct Verified {
     manifest: Manifest,
-    files: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    files: BTreeMap<String, File>,
 }
 
-/// Read and verify an archive in memory without touching the restore folder.
+/// Stream and verify an archive using private temporary files without touching the restore folder.
 /// Only the version-one stored ZIP entries and canonical names are accepted.
 ///
 /// # Errors
@@ -280,9 +363,23 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
     if !regular(path)? {
         return Err("archive not found".into());
     }
-    let mut bytes = Zeroizing::new(bounded(File::open(path)?, LIMIT)?);
-    let encrypted = bytes.starts_with(MAGIC);
-    if encrypted {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        return Err("backup size limit exceeded".into());
+    }
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    let encrypted = magic == STREAM || magic == MAGIC;
+    if magic == STREAM {
+        file = records(
+            file,
+            tempfile::tempfile()?,
+            pass.ok_or("passphrase required")?,
+            false,
+        )?;
+    } else if magic == MAGIC {
+        file.rewind()?;
+        let mut bytes = Zeroizing::new(bounded(file, LEGACY_LIMIT)?);
         if bytes.len() < 48 {
             return Err("truncated encrypted archive".into());
         }
@@ -295,10 +392,15 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
         cipher
             .decrypt_in_place(&nonce, MAGIC, &mut *bytes)
             .map_err(|_| "incorrect passphrase or damaged archive")?;
+        file = tempfile::tempfile()?;
+        file.write_all(&bytes)?;
     }
     // The writer emits a single-disk ZIP without a comment or ZIP64.
     // Bound directory allocation before asking the ZIP reader to index it.
-    let end = bytes.last_chunk::<22>().ok_or("truncated ZIP")?;
+    let mut end = [0; 22];
+    file.seek(SeekFrom::End(-22))?;
+    file.read_exact(&mut end)?;
+    file.rewind()?;
     if &end[..4] != b"PK\x05\x06"
         || end[20..] != [0, 0]
         || u16::from_le_bytes([end[10], end[11]]) as usize > DATA.len() + PRIVATE.len() + 1
@@ -306,12 +408,13 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
     {
         return Err("invalid or oversized ZIP directory".into());
     }
-    let mut zip = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+    let mut zip = ZipArchive::new(file)?;
     if zip.len() > DATA.len() + PRIVATE.len() + 1 {
         return Err("too many files".into());
     }
     zip.validate_header_consistency()?;
     let mut files = BTreeMap::new();
+    let mut checks = BTreeMap::new();
     let mut remaining = LIMIT;
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
@@ -331,14 +434,17 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
             return Err("backup size limit exceeded".into());
         }
         remaining -= size;
-        let content = Zeroizing::new(bounded(entry, size)?);
-        if content.len() as u64 != size {
+        let mut content = tempfile::tempfile()?;
+        let check = copy_entry(entry, &mut content, size, &name)?;
+        content.rewind()?;
+        checks.insert(name.clone(), check);
+        if content.metadata()?.len() != size {
             return Err("entry size mismatch".into());
         }
         files.insert(name, content);
     }
     let manifest: Manifest =
-        serde_json::from_slice(&files.remove(MANIFEST).ok_or("missing manifest")?)
+        serde_json::from_reader(files.remove(MANIFEST).ok_or("missing manifest")?)
             .map_err(|_| "invalid backup manifest")?;
     if manifest.store_schema_version > SCHEMA {
         return Err("newer store schema, upgrade MentisChat first".into());
@@ -353,15 +459,15 @@ pub fn verify(path: &Path, pass: Option<&[u8]>) -> Result<Verified> {
     }
     let mut seen = std::collections::BTreeSet::new();
     for entry in &manifest.files {
-        let content = files.get(&entry.path).ok_or("missing backup entry")?;
-        if !seen.insert(&entry.path)
-            || entry.size != content.len() as u64
-            || entry.sha256 != checksum(content)
+        let content = checks.get(&entry.path).ok_or("missing backup entry")?;
+        if !seen.insert(&entry.path) || entry.size != content.size || entry.sha256 != content.sha256
         {
             return Err("backup checksum or file list mismatch".into());
         }
     }
-    if schema(files.get(STORE_FILE).ok_or("missing database")?)? != manifest.store_schema_version {
+    if read_schema(files.get_mut(STORE_FILE).ok_or("missing database")?)?
+        != manifest.store_schema_version
+    {
         return Err("store schema mismatch".into());
     }
     Ok(Verified { manifest, files })
@@ -416,40 +522,138 @@ impl Verified {
     ///
     /// # Errors
     /// Refuses a busy store, unsafe paths and failed pre-restore copies.
-    /// Installation uses atomic per-file renames, not a multi-file transaction.
+    /// A failed install rolls the replacements back in reverse order.
     pub fn restore(self, dir: &Path, overwrite: bool) -> Result<usize> {
+        self.stage(dir)?.install(overwrite)
+    }
+
+    // Prepare on the destination filesystem while the daemon can still
+    // answer a failure. None of these temporary names are live store paths.
+    pub(crate) fn stage(self, dir: &Path) -> Result<StagedRestore> {
+        private::ensure_private_dir(dir)?;
+        let mut files = Vec::new();
+        for (name, mut content) in self.files {
+            let path = dir.join(name);
+            regular(&path)?;
+            let mut tmp = NamedTempFile::new_in(dir)?;
+            io::copy(&mut content, &mut tmp)?;
+            tmp.as_file().sync_all()?;
+            files.push((tmp, path));
+        }
+        Ok(StagedRestore {
+            dir: dir.to_owned(),
+            files,
+        })
+    }
+}
+
+/// Checked replacements staged on the data volume. Dropping this value
+/// without installing leaves the active store untouched.
+pub struct StagedRestore {
+    dir: PathBuf,
+    files: Vec<(NamedTempFile, PathBuf)>,
+}
+
+impl StagedRestore {
+    /// Install after shutdown. With overwrite, retain a recovery copy of
+    /// each existing destination. Otherwise skip existing destinations.
+    ///
+    /// # Errors
+    /// Fails on a busy database, unsafe path or failed disk operation.
+    /// A failed replacement triggers rollback of earlier replacements.
+    pub fn install(self, overwrite: bool) -> Result<usize> {
+        let dir = &self.dir;
         let lock = lock_file(dir)?;
         lock.try_lock()
             .map_err(|_| format!("a daemon is running on {}", dir.display()))?;
         check_stopped(dir)?;
-        let stamp = timestamp();
+        let stamp = format!(
+            "{}-{}",
+            timestamp(),
+            jiff::Timestamp::now().subsec_nanosecond()
+        );
         let mut staged = Vec::new();
-        for (name, content) in self.files {
-            let path = dir.join(&name);
+        for (tmp, path) in self.files {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid staged name")?;
             let exists = regular(&path)?;
             if exists && !overwrite {
                 continue;
             }
-            let mut tmp = NamedTempFile::new_in(dir)?;
-            tmp.write_all(&content)?;
-            tmp.as_file().sync_all()?;
-            if exists {
+            let original = if exists {
                 let mut copy = NamedTempFile::new_in(dir)?;
                 io::copy(&mut File::open(&path)?, &mut copy)?;
                 copy.as_file().sync_all()?;
-                copy.persist_noclobber(dir.join(format!("{name}.pre-restore-{stamp}")))?;
-            }
-            staged.push((tmp, path, exists));
-        }
-        let count = staged.len();
-        for (tmp, path, exists) in staged {
-            if exists {
-                tmp.persist(path)?;
+                let saved = dir.join(format!("{name}.pre-restore-{stamp}"));
+                copy.persist_noclobber(&saved)?;
+                Some(saved)
             } else {
-                tmp.persist_noclobber(path)?;
+                None
+            };
+            staged.push((tmp, path, original));
+        }
+        install_files(dir, staged)
+    }
+}
+
+type Replacement = (NamedTempFile, PathBuf, Option<PathBuf>);
+
+fn install_files(dir: &Path, staged: Vec<Replacement>) -> Result<usize> {
+    let count = staged.len();
+    let mut installed = Vec::new();
+    let install = || -> Result<()> {
+        for (tmp, path, original) in staged {
+            if original.is_some() {
+                tmp.persist(&path)?;
+            } else {
+                tmp.persist_noclobber(&path)?;
             }
+            installed.push((path, original));
         }
         File::open(dir)?.sync_all()?;
-        Ok(count)
+        Ok(())
+    };
+    if let Err(error) = install() {
+        let mut failed = false;
+        for (path, original) in installed.into_iter().rev() {
+            let result = match original {
+                Some(saved) => std::fs::rename(saved, path),
+                None => std::fs::remove_file(path),
+            };
+            failed |= result.is_err();
+        }
+        File::open(dir)?.sync_all()?;
+        if failed {
+            return Err("restore rollback incomplete, inspect pre-restore copies".into());
+        }
+        return Err(error);
     }
+    Ok(count)
+}
+
+// Deliberately collide at the final rename. The public restore operation
+// preflights all destinations, so this late failure needs a private test.
+#[cfg(test)]
+#[test]
+fn late_collision_rolls_back_new_and_overwritten_destinations() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = |name: &str| dir.path().join(name);
+    let temp = || NamedTempFile::new_in(dir.path()).expect("stage");
+    std::fs::write(path("original"), b"old").expect("old");
+    std::fs::copy(path("original"), path("copy")).expect("copy");
+    std::fs::write(path("collision"), b"other").expect("collision");
+    let changes = vec![
+        (temp(), path("original"), Some(path("copy"))),
+        (temp(), path("new"), None),
+        (temp(), path("collision"), None),
+    ];
+    assert!(install_files(dir.path(), changes).is_err());
+    assert_eq!(std::fs::read(path("original")).expect("rollback"), b"old");
+    assert!(!path("new").exists());
+    assert_eq!(
+        std::fs::read(path("collision")).expect("unchanged"),
+        b"other"
+    );
 }

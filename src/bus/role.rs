@@ -28,6 +28,19 @@ pub struct RoleOutcome {
 }
 
 impl Bus {
+    // Resolve the signing key and its authority under one roster lock.
+    pub(crate) fn backup_signer(
+        &self,
+        name: &AgentName,
+    ) -> Option<(crate::signed::PublicKey, bool)> {
+        let state = self.open().ok()?;
+        let caller = state.agent(name.as_str(), &name.folded()).ok()?;
+        let st = caller.inner.lock();
+        let key = st.key?;
+        let operator = state.is_operator(&caller, key);
+        (operator || st.role == AgentRole::ChiefOfStaff).then_some((key, operator))
+    }
+
     /// Try both rows of a signed assignment even if the first fails. Report
     /// the failed write even if another thread immediately clears the debt.
     pub(super) fn save_role(&self, key: &str, warnings: &mut Vec<String>) {

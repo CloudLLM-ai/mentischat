@@ -195,3 +195,27 @@ fn verify_all_entries_before_touching_destination() {
         }
     }
 }
+
+#[test]
+fn streamed_records_authenticate_order_and_end() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("live");
+    assert!(Running::start(command(&dir)).terminate().success());
+    let pass = uuid::Uuid::new_v4().to_string();
+    let secret = Some(pass.as_bytes());
+    let payload = vec![b'x'; 3 * 1024 * 1024];
+    fs::write(dir.join("server-cert.pem"), &payload).unwrap();
+    let archive = mentischat::backup::create(&dir, None, secret, None).unwrap();
+    let verified = mentischat::backup::verify(&archive, secret).unwrap();
+    let dest = root.path().join("restored");
+    verified.restore(&dest, false).unwrap();
+    assert_eq!(fs::read(dest.join("server-cert.pem")).unwrap(), payload);
+    let mut bytes = fs::read(&archive).unwrap();
+    let record = 1024 * 1024 + 16;
+    let boundary = 40 + record;
+    fs::write(&archive, &bytes[..boundary]).unwrap();
+    assert!(mentischat::backup::verify(&archive, secret).is_err());
+    bytes[40..boundary + record].rotate_left(record);
+    fs::write(&archive, &bytes).unwrap();
+    assert!(mentischat::backup::verify(&archive, secret).is_err());
+}

@@ -153,6 +153,26 @@ pub fn payload_for(
     nonce: &[u8; 16],
     body: &[u8],
 ) -> Vec<u8> {
+    payload_digest(
+        binding,
+        host,
+        method,
+        target,
+        ts_ms,
+        nonce,
+        &Sha256::digest(body),
+    )
+}
+
+fn payload_digest(
+    binding: Binding,
+    host: &str,
+    method: &str,
+    target: &str,
+    ts_ms: u64,
+    nonce: &[u8; 16],
+    digest: &[u8],
+) -> Vec<u8> {
     let mut out = match binding {
         Binding::V1 => DOMAIN.to_vec(),
         Binding::V2(home) => {
@@ -166,7 +186,7 @@ pub fn payload_for(
     put(&mut out, target.as_bytes());
     out.extend_from_slice(&ts_ms.to_be_bytes());
     out.extend_from_slice(nonce);
-    out.extend_from_slice(&Sha256::digest(body));
+    out.extend_from_slice(digest);
     out
 }
 
@@ -499,6 +519,45 @@ enum Access {
     Mcp,
 }
 
+// Both listeners use the same signature and replay checks for backups.
+// An upload can be authorized before accepting its signed body digest.
+pub(crate) fn backup_operator(
+    bus: &Bus,
+    parts: &axum::http::request::Parts,
+    digest: &[u8; 32],
+) -> Option<bool> {
+    let host = parts.headers.get(header::HOST)?.to_str().ok()?;
+    let target = parts.uri.path_and_query()?.as_str();
+    let creds = parse_header(parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?)?;
+    let now = now_ms();
+    if creds.ts_ms.abs_diff(now) > WINDOW_MS {
+        return None;
+    }
+    let name = AgentName::parse(&creds.agent).ok()?;
+    let (key, operator) = bus.backup_signer(&name)?;
+    verify_bound(
+        &key,
+        &creds.sig,
+        bus.home(),
+        bus.accept_v1_remote(),
+        |binding| {
+            payload_digest(
+                binding,
+                host,
+                parts.method.as_str(),
+                target,
+                creds.ts_ms,
+                &creds.nonce,
+                digest,
+            )
+        },
+    )
+    .ok()?;
+    let mut seen = bus.backups.nonces.lock();
+    seen.retain(|_, ts| now.saturating_sub(*ts) <= 2 * WINDOW_MS);
+    (seen.len() < MAX_NONCES && seen.insert(creds.nonce, now).is_none()).then_some(operator)
+}
+
 fn classify(method: &Method, path: &str) -> Access {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method.as_str(), segments.as_slice()) {
@@ -815,6 +874,11 @@ async fn guard_scoped(
     }
     if request.headers().contains_key(header::ORIGIN) {
         return deny(StatusCode::FORBIDDEN, "forbidden", "not for browsers");
+    }
+    // The backup routes check the HTTP signature on both listeners and
+    // stream uploads beyond this middleware's buffered body limit.
+    if matches!(path, "/backups" | "/restore") || path.starts_with("/backups/") {
+        return next.run(request).await;
     }
     let access = classify(request.method(), request.uri().path());
     match access {

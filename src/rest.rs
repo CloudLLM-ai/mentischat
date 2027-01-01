@@ -32,6 +32,7 @@ pub const MAX_BATCH_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Build the REST router (merged into the app next to `/mcp`).
 pub fn router(bus: Ctx) -> Router {
     Router::new()
+        .merge(crate::backup::api::routes(bus.clone(), false))
         .route("/agents", post(register).get(list))
         .route("/agents/{agent}", delete(deregister_one))
         .route("/agents/{agent}/key", put(put_key).get(get_key))

@@ -1465,6 +1465,7 @@ impl Bus {
             state,
             retention: parking_lot::RwLock::new(Retention::default()),
             retention_changed: tokio::sync::Notify::new(),
+            backups: crate::backup::api::Manager::new(std::path::Path::new("")),
             data_dir: PathBuf::new(),
             clock: Clock::System,
             traffic: super::traffic::Traffic::default(),

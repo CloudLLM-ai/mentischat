@@ -218,6 +218,14 @@ async fn the_pin_guards_the_page_and_the_api() {
     let r = send(&app, get("/dashboard", Some(&cookie))).await;
     assert_eq!(r.status, 200);
     assert!(r.body.contains("MentisChat"));
+    let backups = "/dashboard/api/backups";
+    assert_eq!(send(&app, get(backups, None)).await.status, 401);
+    let list = send(&app, get(backups, Some(&cookie))).await;
+    assert_eq!(list.status, 200);
+    assert_eq!(list.json()["backups"], json!([]));
+    let mut delete = get("/dashboard/api/backups/missing.mentischat", Some(&cookie));
+    *delete.method_mut() = http::Method::DELETE;
+    assert_eq!(send(&app, delete).await.status, 403);
     let r = send(&app, get("/dashboard/api/overview", Some(&cookie))).await;
     assert_eq!(r.status, 200);
     let r = send(

@@ -607,6 +607,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
     dashboard.remote = remote;
     let ctx: Ctx = Arc::new(dashboard);
     let api = Router::new()
+        .merge(crate::backup::api::routes(ctx.bus.clone(), true))
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))
@@ -702,12 +703,12 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Every `POST` must come from the dashboard's own origin: `Origin` naming
+/// Every `POST` and `DELETE` must come from the dashboard's own origin: `Origin` naming
 /// the `Host`, or `Sec-Fetch-Site: same-origin`; API posts must also carry
 /// [`CSRF_HEADER`]. A loopback page on another port passes the daemon's
 /// loopback checks, so this is what keeps it out.
 async fn same_origin_posts(headers: HeaderMap, request: Request, next: Next) -> Response {
-    if request.method() != Method::POST {
+    if request.method() != Method::POST && request.method() != Method::DELETE {
         return next.run(request).await;
     }
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());

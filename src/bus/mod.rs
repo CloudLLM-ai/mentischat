@@ -264,6 +264,7 @@ impl Delivery {
 
 /// Shared mailbox handle; wrap in [`std::sync::Arc`] to share across HTTP/MCP layers.
 pub struct Bus {
+    pub(crate) backups: crate::backup::api::Manager,
     state: State,
     retention: RwLock<Retention>,
     retention_changed: Notify,
@@ -379,6 +380,7 @@ impl Bus {
             legacy_snapshot,
             retention: RwLock::new(retention),
             retention_changed: Notify::new(),
+            backups: crate::backup::api::Manager::new(data_dir),
             data_dir: data_dir.to_path_buf(),
             clock: Clock::System,
             traffic: traffic::Traffic::default(),

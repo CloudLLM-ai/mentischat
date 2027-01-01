@@ -173,7 +173,17 @@ fn main() -> ExitCode {
             };
             let _ = INHERITED_CLEARED.set(forget_cleared_keys(cleared.as_deref()));
             if command.is_none() {
-                return run(run_daemon(dir, loaded));
+                let mut pending = None;
+                let status = run(run_daemon(dir, loaded, &mut pending));
+                if let Some((mut command, verified)) = pending {
+                    // Tokio has joined all workers and released the SQLite handles.
+                    if let Err(e) = verified.install(true) {
+                        eprintln!("mentischat: restore failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    return replace_process(&mut command);
+                }
+                return status;
             }
             if let Some(path) = loaded {
                 println!("settings loaded from {}", path.display());
@@ -390,7 +400,13 @@ fn wants_terminal_view() -> bool {
         && std::io::stdout().is_terminal()
 }
 
-async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
+type PendingRestore = Option<(std::process::Command, mentischat::backup::StagedRestore)>;
+
+async fn run_daemon(
+    data_dir: PathBuf,
+    loaded: Option<PathBuf>,
+    pending: &mut PendingRestore,
+) -> ExitCode {
     let use_view = wants_terminal_view();
     let logs = LogBuffer::new();
     if use_view {
@@ -777,7 +793,8 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
     }
     let dashboard_config = dashboard.clone();
-    let app = mentischat::build_router_with(bus.clone(), dashboard);
+    let app = mentischat::build_router_with(bus.clone(), dashboard)
+        .layer(axum::Extension(runtime_config.clone()));
     // Before anything says the daemon is serving: an unregistered SIGTERM
     // would kill it outright, with no save and the socket left behind.
     let stop_signals = StopSignals::install();
@@ -1055,7 +1072,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
     }
     match shutdown_status.decide(runtime_config.restart_requested()) {
         ShutdownExit::Clean => ExitCode::SUCCESS,
-        ShutdownExit::Restart => exec_restart(&runtime_config),
+        ShutdownExit::Restart => exec_restart(&runtime_config, pending),
         ShutdownExit::Fail(msg) => {
             eprintln!("{msg}");
             ExitCode::FAILURE
@@ -1065,9 +1082,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
 
 /// Replace the current daemon process in place with the staged environment
 /// overrides from `config`.
-fn exec_restart(config: &RuntimeConfig) -> ExitCode {
-    use std::os::unix::process::CommandExt;
-
+fn exec_restart(config: &RuntimeConfig, pending: &mut PendingRestore) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -1090,6 +1105,15 @@ fn exec_restart(config: &RuntimeConfig) -> ExitCode {
     if let Some(cleared) = cleared_keys_marker(&config.restart_cleared_keys()) {
         cmd.env(CLEARED_KEYS, cleared);
     }
+    if let Some(verified) = config.take_restore() {
+        *pending = Some((cmd, verified));
+        return ExitCode::SUCCESS;
+    }
+    replace_process(&mut cmd)
+}
+
+fn replace_process(cmd: &mut std::process::Command) -> ExitCode {
+    use std::os::unix::process::CommandExt;
     let err = cmd.exec();
     eprintln!("mentischat: restart failed (exec): {err}");
     ExitCode::FAILURE
@@ -1220,6 +1244,9 @@ async fn serve_remote(
                 ..dashboard.clone()
             }),
     );
+    let app = app.layer(axum::Extension(
+        dashboard.config.clone().expect("daemon runtime"),
+    ));
     tracing::info!(
         addr = %addr,
         tls = tls.is_some(),
@@ -1538,7 +1565,7 @@ pub async fn journey_daemon() -> ExitCode {
     let Some(dir) = mentischat::local::data_dir(|k| std::env::var(k).ok()) else {
         return ExitCode::FAILURE;
     };
-    run_daemon(dir, None).await
+    run_daemon(dir, None, &mut None).await
 }
 
 #[cfg(test)]

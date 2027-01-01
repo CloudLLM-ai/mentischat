@@ -919,6 +919,7 @@ struct ConfigInner {
 /// assert!(cfg.needs_restart());
 /// ```
 pub struct RuntimeConfig {
+    pub(crate) restore: parking_lot::Mutex<Option<crate::backup::StagedRestore>>,
     pub(crate) dashboard_auth: std::sync::OnceLock<Arc<crate::dashboard::Auth>>,
     /// The World's lots, shared by both dashboard listeners.
     pub(crate) world_lots: Arc<parking_lot::Mutex<crate::dashboard::lots::Lots>>,
@@ -944,6 +945,12 @@ impl fmt::Debug for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Take the verified files once, after a successful graceful shutdown.
+    /// Install them only after the runtime and all store handles have closed.
+    pub fn take_restore(&self) -> Option<crate::backup::StagedRestore> {
+        self.restore.lock().take()
+    }
+
     /// Capture the boot environment via `var` (usually `|k| std::env::var(k).ok()`).
     pub fn from_env(var: impl Fn(&str) -> Option<String>, use_view: bool) -> Self {
         let mut boot = BTreeMap::new();
@@ -981,6 +988,7 @@ impl RuntimeConfig {
             }),
             use_view,
             persist: Arc::new(AtomicBool::new(persist)),
+            restore: parking_lot::Mutex::new(None),
             restart_requested: Arc::new(AtomicBool::new(false)),
             gateway: GatewayLink::new(),
         }

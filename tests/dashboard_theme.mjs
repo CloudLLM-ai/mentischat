@@ -75,7 +75,7 @@ test('the menu shows unread direct mail as an unread badge beside Mail with an o
   vm.runInContext(script, context);
   context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 2}});
   assert.equal(els.get('mail-count').hidden, false);
-  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2 unread<\/span><span class="visually-hidden">, 2 unread direct messages</);
+  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">2<\/span><span class="visually-hidden">, 2 unread direct messages</);
   assert.equal(els.get('mail-count').dataset.roleTip, '2 unread direct messages');
   context.showTotals({agentsTotal: 1, rooms: [], unread: 0, you: {name: 'Boss', direct: 0}});
   assert.equal(els.get('mail-count').hidden, true);
@@ -144,7 +144,7 @@ test('unread room posts are counted for the operator as an unread badge, and not
   const {context, state, daemon, overview, shown} = roomsPage({lobby: [1, 2, 3], ops: [4], quiet: []});
   context.showTotals(state.overview);
   assert.equal(shown().count.hidden, false);
-  assert.match(shown().count.innerHTML, /aria-hidden="true">4 unread<\/span><span class="visually-hidden">, 4 unread room posts</);
+  assert.match(shown().count.innerHTML, /aria-hidden="true">4<\/span><span class="visually-hidden">, 4 unread room posts</);
   assert.equal(shown().count.dataset.roleTip, '4 unread room posts');
   context.renderRooms();
   assert.match(shown().page, />lobby<\/span> <span class="badge badge-yellow">3 unread<\/span>/);

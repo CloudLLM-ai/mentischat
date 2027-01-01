@@ -238,10 +238,10 @@ test('dashboard index.html renders role badges on agent cards, hides badges for 
 
   // Nav badges: singular and plural labels + overlays.
   context.showTotals({ ...state.overview, unread: 0, you: { name: 'Operator', direct: 1 } });
-  assert.match(els.get('rooms-count').innerHTML, />1 unread</);
+  assert.match(els.get('rooms-count').innerHTML, /aria-hidden="true">1</);
   assert.equal(els.get('rooms-count').dataset.roleTip, '1 unread room post');
   assert.equal(els.get('rooms-count').parentElement.attrs['aria-describedby'], 'role-tip');
-  assert.match(els.get('mail-count').innerHTML, />1 unread</);
+  assert.match(els.get('mail-count').innerHTML, /aria-hidden="true">1</);
   assert.equal(els.get('mail-count').dataset.roleTip, '1 unread direct message');
 
   // Keyboard focus on the Rooms nav link opens the unread overlay; Escape closes it.

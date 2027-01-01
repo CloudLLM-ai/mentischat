@@ -3533,7 +3533,7 @@ document.addEventListener('keydown', ev => {
 // fits the side menu. The badge's overlay and its hidden label keep the full number.
 function navUnreadText(count) {
   const c = Math.max(0, Math.floor(Number(count) || 0));
-  if (c < 100) return `${c} unread`;
+  if (c < 1000) return String(c);
   for (const [size, unit] of [[1e9, 'B'], [1e6, 'M'], [1e3, 'k']]) {
     if (c < size) continue;
     const v = c / size;

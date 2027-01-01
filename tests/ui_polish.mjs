@@ -211,11 +211,11 @@ test('the nav unread badge abbreviates past two digits, with the full number in 
   vm.runInContext(script, context);
   const text = context.navUnreadText;
   assert.equal(typeof text, 'function');
-  const cases = [[1, '1 unread'], [99, '99 unread'], [100, '100'], [151, '151'], [999, '999'], [1000, '1k'], [1234, '1.2k'],
+  const cases = [[1, '1'], [99, '99'], [100, '100'], [151, '151'], [999, '999'], [1000, '1k'], [1234, '1.2k'],
     [9999, '9.9k'], [12345, '12k'], [999999, '999k'], [1_000_000, '1M'], [1_500_000, '1.5M'], [2_500_000_000, '2.5B']];
   for (const [n, want] of cases) {
     assert.equal(text(n), want, `${n}`);
-    assert.ok(want.length <= 9, `${want} is no wider than "99 unread"`);
+    assert.ok(want.length <= 4, `${want} fits the menu badge in four characters`);
   }
 
   // A room's unread count is the operator's own seat's.
@@ -228,7 +228,7 @@ test('the nav unread badge abbreviates past two digits, with the full number in 
   assert.match(mail.innerHTML, /^<span aria-hidden="true">1\.2k<\/span><span class="visually-hidden">, 1,234 unread direct messages<\/span>$/);
   assert.equal(mail.dataset.roleTip, '1,234 unread direct messages');
   context.showTotals({ agentsTotal: 1, rooms: rooms(7), unread: 0, you: { name: 'Boss', direct: 0 } });
-  assert.match(roomsBadge.innerHTML, /aria-hidden="true">7 unread</);
+  assert.match(roomsBadge.innerHTML, /aria-hidden="true">7</);
 });
 
 test('the nav unread badge can shrink inside the side menu instead of running past its edge', () => {

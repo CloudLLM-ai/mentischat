@@ -56,12 +56,12 @@ impl Actor {
             ..Registration::default()
         };
         bus.register_with(&name(name_), opts).await.unwrap();
+        let keys = bind_key(bus, name_, seed).await;
         if role == Some(AgentRole::Lead) {
             bus.operator_set_role(&name(name_), AgentRole::Lead)
                 .await
                 .unwrap();
         }
-        let keys = bind_key(bus, name_, seed).await;
         Self {
             name: name_,
             keys,
@@ -321,17 +321,21 @@ async fn test_promotion_seats_and_demotion_unseats_on_every_path() {
     let _ = (ada, dax, eli);
 }
 
-/// A Leader that has no key yet cannot sign, so it is seated the moment its
-/// key is bound, and not before.
+/// Binding a first key alone never confers a seat.
 #[tokio::test]
-async fn test_a_leader_is_seated_once_its_key_is_bound() {
+async fn test_a_leader_needs_a_key_before_appointment() {
     let (_d, bus, _kd, _op) = bus_with_league().await;
     bus.register(&name("Fay")).await.unwrap();
+    let err = bus
+        .operator_set_role(&name("Fay"), AgentRole::Lead)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "key_required");
+    bind_key(&bus, "Fay", 6).await;
+    assert_eq!(league_members(&bus).await, vec!["Boss"]);
     bus.operator_set_role(&name("Fay"), AgentRole::Lead)
         .await
         .unwrap();
-    assert_eq!(league_members(&bus).await, vec!["Boss"]);
-    let _keys = bind_key(&bus, "Fay", 6).await;
     assert_eq!(league_members(&bus).await, vec!["Boss", "Fay"]);
 }
 

@@ -41,6 +41,8 @@ async fn signed_role_requires_current_chief_and_protects_peers() {
         bind_key(&bus, "Conductor", 2).await.public(),
     )
     .unwrap();
+    bind_key(&bus, "Orion", 3).await;
+    bind_key(&bus, "Rigel", 4).await;
     let chief = AgentRole::ChiefOfStaff;
     bus.operator_set_role(&name("Orion"), chief).await.unwrap();
     let request = |target: &str, role: &str, counter: u64| {
@@ -148,4 +150,34 @@ async fn chief_reclaim_cannot_step_down() {
         bus.whois(&agent).await.unwrap().role,
         Some(AgentRole::ChiefOfStaff)
     );
+}
+
+#[tokio::test]
+async fn keyless_appointments_are_refused() {
+    let (_d, bus) = common::fresh_bus("keyless_role");
+    common::register(&bus, &["Chief", "Vega"]).await;
+    let keys = bind_key(&bus, "Chief", 1).await;
+    bus.operator_set_role(&name("Chief"), AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    let payload = set_target_role_payload_for(Binding::V1, "Chief", 1, "lead", "Vega");
+    let proof = mentischat::bus::KeyProof {
+        counter: 1,
+        signature: keys.sign(&payload),
+    };
+    let (chief, vega) = (name("Chief"), name("Vega"));
+    let assign = || bus.set_role_for(&chief, Some(&vega), AgentRole::Lead, Some(proof));
+    assert_eq!(assign().await.unwrap_err().code(), "key_required");
+    for role in [AgentRole::Lead, AgentRole::ChiefOfStaff] {
+        assert_eq!(
+            bus.operator_set_role(&name("Vega"), role)
+                .await
+                .unwrap_err()
+                .code(),
+            "key_required"
+        );
+    }
+    bind_key(&bus, "Vega", 2).await;
+    assert_eq!(bus.whois(&name("Vega")).await.unwrap().role, None);
+    assign().await.unwrap();
 }

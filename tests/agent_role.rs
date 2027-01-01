@@ -53,6 +53,7 @@ async fn test_register_cannot_declare_a_lead() {
 async fn test_a_lead_is_reported_everywhere() {
     let (_d, bus) = common::fresh_bus("role");
     bus.register(&name("Vega")).await.unwrap();
+    bind_key(&bus, "Vega", 1).await;
     let out = bus
         .operator_set_role(&name("Vega"), AgentRole::Lead)
         .await
@@ -160,8 +161,8 @@ async fn test_reregistering_preserves_the_role() {
 }
 
 /// No agent makes itself a Leader, keyless or not. A Leader keeps or gives up
-/// its own role: a keyless name unproven, a key-bound one with a proof made
-/// for that very role, so another agent's signature, a signature for the
+/// its own role with a proof made for that role. Another agent's signature,
+/// a signature for the
 /// other role and a replayed counter are all refused. Once it has stepped
 /// down it cannot take the role back.
 #[tokio::test]
@@ -173,14 +174,13 @@ async fn test_an_agent_changes_its_own_role_and_nobody_else_can() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "chief_required");
-    bus.operator_set_role(&name("Free"), AgentRole::Lead)
-        .await
-        .unwrap();
-    let out = bus
-        .set_role(&name("Free"), AgentRole::Member, None)
-        .await
-        .unwrap();
-    assert_eq!(out.role, None, "a keyless Leader steps down unproven");
+    assert_eq!(
+        bus.operator_set_role(&name("Free"), AgentRole::Lead)
+            .await
+            .unwrap_err()
+            .code(),
+        "key_required"
+    );
 
     bus.register(&name("Vega")).await.unwrap();
     bus.register(&name("Orion")).await.unwrap();
@@ -263,15 +263,18 @@ async fn test_the_role_survives_a_restart() {
     {
         let bus = Bus::new(&data).unwrap().with_store(&db).unwrap();
         bus.register(&name("Vega")).await.unwrap();
+        bind_key(&bus, "Vega", 1).await;
         bus.operator_set_role(&name("Vega"), AgentRole::Lead)
             .await
             .unwrap();
         bus.register(&name("Rigel")).await.unwrap();
+        bind_key(&bus, "Rigel", 2).await;
         bus.operator_set_role(&name("Rigel"), AgentRole::Lead)
             .await
             .unwrap();
         bus.register(&name("Deneb")).await.unwrap();
         bus.register(&name("Altair")).await.unwrap();
+        bind_key(&bus, "Altair", 3).await;
         bus.operator_set_role(&name("Altair"), "chief_of_staff".parse().unwrap())
             .await
             .unwrap();
@@ -349,6 +352,7 @@ async fn post_role(app: &Router, cookie: Option<&str>, agent: &str, body: Value)
 async fn test_the_operator_makes_and_unmakes_a_lead_from_the_dashboard() {
     let (_d, bus, app, cookie) = dashboard().await;
     common::register(&bus, &["Vega"]).await;
+    bind_key(&bus, "Vega", 1).await;
     let (status, body) = post_role(&app, Some(&cookie), "Vega", json!({ "role": "lead" })).await;
     assert_eq!((status, &body["role"]), (200, &json!("lead")), "{body}");
     assert!(bus
@@ -457,6 +461,7 @@ fn test_the_client_role_command_parses() {
 async fn only_operator_appoints_chiefs() {
     let (_d, bus, app, cookie) = dashboard().await;
     bus.register(&name("Vega")).await.unwrap();
+    let keys = bind_key(&bus, "Vega", 1).await;
     for word in ["chief_of_staff", "Chief-Of-Staff", "CHIEF OF STAFF"] {
         let params = json!({"agent":"Vega","role":word});
         assert_eq!(registration(&params).unwrap_err().code(), "operator_only");
@@ -492,7 +497,7 @@ async fn only_operator_appoints_chiefs() {
         .code(),
         "operator_only"
     );
-    let keys = bind_key(&bus, "Vega", 1).await;
+
     let proof = role_proof(&keys, "Vega", 7, "member");
     assert_eq!(
         bus.set_role(&name("Vega"), AgentRole::Member, Some(proof))
@@ -507,6 +512,7 @@ async fn only_operator_appoints_chiefs() {
 async fn dashboard_reports_every_role() {
     let (_d, bus, app, cookie) = dashboard().await;
     bus.register(&name("Vega")).await.unwrap();
+    bind_key(&bus, "Vega", 1).await;
     for word in ["member", "chief_of_staff", "lead", "member"] {
         let (status, _) = post_role(&app, Some(&cookie), "Vega", json!({"role":word})).await;
         assert_eq!(status, 200);
@@ -537,6 +543,7 @@ async fn role_save_warnings() {
 
     let (dir, bus, app, cookie) = dashboard().await;
     common::register(&bus, &["Vega", "Rigel", "Orion"]).await;
+    bind_key(&bus, "Orion", 2).await;
     let keys = bind_key(&bus, "Vega", 1).await;
     for agent in ["Vega", "Orion"] {
         bus.operator_set_role(&name(agent), AgentRole::ChiefOfStaff)

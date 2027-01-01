@@ -49,7 +49,7 @@ impl Bus {
     /// `stale_counter`; `operator_only`; `chief_required` when an agent that
     /// is not already a Leader or a Chief of Staff names itself a Leader (only
     /// the operator or a Chief of Staff makes one); `role_protected`;
-    /// `shutting_down`.
+    /// `key_required` for a Leader without a bound key; `shutting_down`.
     pub async fn set_role(
         &self,
         name: &AgentName,
@@ -122,6 +122,7 @@ impl Bus {
             }
             other
         };
+        require_appointment_key(&agent, role)?;
         if let Ownership::Proven(counter) = owned {
             let mut st = caller.inner.lock();
             if st.key != bound.map(|(k, _)| k) {
@@ -155,7 +156,8 @@ impl Bus {
     ///
     /// # Errors
     ///
-    /// `unregistered`; `role_protected` for the operator; `shutting_down`.
+    /// `unregistered`; `role_protected` for the operator; `key_required` when
+    /// appointing a Leader or Chief without a bound key; `shutting_down`.
     pub async fn operator_set_role(
         &self,
         name: &AgentName,
@@ -171,6 +173,7 @@ impl Bus {
             return Err(MailErr::RoleProtected);
         }
         let agent = state.agent(name.as_str(), &key)?;
+        require_appointment_key(&agent, role)?;
         let mut outcome = store_role(&agent, role);
         drop(holds);
         self.save_role(&key, &mut outcome.warnings);
@@ -184,6 +187,17 @@ impl Bus {
 /// the operator or a Chief of Staff to make it one.
 pub(super) fn may_keep_lead(current: AgentRole) -> bool {
     matches!(current, AgentRole::Lead | AgentRole::ChiefOfStaff)
+}
+
+/// Check the recipient under the holds lock before consuming a proof.
+/// A future first key binding must never inherit an appointment.
+fn require_appointment_key(agent: &Agent, role: AgentRole) -> Result<(), MailErr> {
+    if role != AgentRole::Member && agent.inner.lock().key.is_none() {
+        return Err(MailErr::KeyRequired {
+            agent: agent.name.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Called under the roster's holds lock.

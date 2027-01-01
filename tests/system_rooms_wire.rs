@@ -26,10 +26,10 @@ async fn wire() -> (tempfile::TempDir, Router) {
     let op = Operator::open(name("Boss"), Some(dir.path())).unwrap();
     op.present(&bus).await.unwrap();
     bus.register(&name("Ada")).await.unwrap();
+    bind_key(&bus, "Ada", 1).await;
     bus.operator_set_role(&name("Ada"), AgentRole::Lead)
         .await
         .unwrap();
-    bind_key(&bus, "Ada", 1).await;
     bus.register(&name("Max")).await.unwrap();
     let router = mentischat::build_router(bus).layer(axum::extract::connect_info::MockConnectInfo(
         std::net::SocketAddr::from(([127, 0, 0, 1], 51_234)),

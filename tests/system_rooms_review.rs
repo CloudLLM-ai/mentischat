@@ -55,12 +55,12 @@ impl Actor {
             ..Registration::default()
         };
         bus.register_with(&name(name_), opts).await.unwrap();
+        let keys = bind_key(bus, name_, seed).await;
         if role == Some(AgentRole::Lead) {
             bus.operator_set_role(&name(name_), AgentRole::Lead)
                 .await
                 .unwrap();
         }
-        let keys = bind_key(bus, name_, seed).await;
         Self {
             name: name_.to_string(),
             keys,
@@ -1072,13 +1072,13 @@ async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
         let mut seed = [0u8; 32];
         seed[..4].copy_from_slice(&(i as u32 + 100).to_le_bytes());
         bus.register(&name(&label)).await.unwrap();
-        bus.operator_set_role(&name(&label), AgentRole::Lead)
-            .await
-            .unwrap();
         let keys = Keypair::from_seed(seed);
         let pub_key = keys.public();
         let sig = keys.sign(&mentischat::signed::register_key_payload(&label, &pub_key));
         bus.register_key(&name(&label), pub_key, &sig)
+            .await
+            .unwrap();
+        bus.operator_set_role(&name(&label), AgentRole::Lead)
             .await
             .unwrap();
     }

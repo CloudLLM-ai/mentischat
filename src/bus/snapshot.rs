@@ -1014,14 +1014,47 @@ fn restore_room(state: &State, ids: &mut HashSet<u64>, rec: RoomRec) -> usize {
                         if replayed.public || replayed.state.public {
                             return set_aside(state, rec, "a system room must be private");
                         }
+                        // Replay verified the first record as a signed create.
+                        // Later adoption cannot make a legacy room a system room.
+                        let founder = saved
+                            .journal
+                            .first()
+                            .and_then(|r| r.key.parse::<PublicKey>().ok());
+                        if !founder.is_some_and(|key| operators.contains(&key)) {
+                            return set_aside(
+                                state,
+                                rec,
+                                "a system room must be founded by an operator",
+                            );
+                        }
+                        if replayed.state.epoch != 0 {
+                            return set_aside(state, rec, "a system room cannot have MLS commits");
+                        }
+                        let saved: Vec<String> =
+                            rec.members.iter().map(|m| m.name.clone()).collect();
+                        state.reseat_restored_system(&mut replayed.state, which, &saved);
+                        // Only a saved member still on the roster will survive
+                        // restore_members. Check before filtering any history.
+                        let seated = saved.iter().any(|name| {
+                            let folded = name.to_ascii_lowercase();
+                            state
+                                .roster
+                                .get(&folded)
+                                .and_then(|agent| agent.inner.lock().key)
+                                .is_some_and(|key| replayed.state.is_adopted(&folded, key))
+                        });
+                        if !seated {
+                            return set_aside(
+                                state,
+                                rec,
+                                "a system room must retain an operator seat",
+                            );
+                        }
                         if let Some((verdicts, _)) = &vouched {
                             let mut kept = verdicts.iter();
                             rec.messages
                                 .retain(|_| kept.next().is_some_and(Option::is_some));
                         }
-                        let saved: Vec<String> =
-                            rec.members.iter().map(|m| m.name.clone()).collect();
-                        state.reseat_restored_system(&mut replayed.state, which, &saved);
                     }
                     Some(replayed)
                 }

@@ -1195,3 +1195,115 @@ async fn test_watermark_cap_reports_warning_naming_unseated_leader() {
     assert_eq!(league_members(&bus).await, vec!["Boss"]);
     let _ = deregister_proof;
 }
+
+/// A legacy founder's room stays whole in quarantine even if the old
+/// operator adopted it. A fresh league must have none of its history.
+async fn check_legacy_founder(adopted: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("mail");
+    let (_kd, op) = operator_with("Boss", 9);
+    let bus = open(&data);
+    op.present(&bus).await.unwrap();
+    let founder = Actor::enroll(&bus, "Founder", 21, None).await;
+    drop(bus);
+    let mut journal = vec![op_record_json(
+        "Founder",
+        &founder.keys,
+        LEAGUE,
+        1,
+        &SignedOp::Create {
+            description: "legacy".into(),
+            public: false,
+        },
+    )];
+    let mut members = vec![json!({"name":"Founder","cursor":0,"skipped":0})];
+    if adopted {
+        journal.push(op_record_json(
+            "Boss",
+            &Keypair::from_seed([9; 32]),
+            LEAGUE,
+            1,
+            &SignedOp::Adopt,
+        ));
+        members.push(json!({"name":"Boss","cursor":0,"skipped":0}));
+    }
+    // Even a message that would be filtered from the live log must survive.
+    let rec = json!({"name":LEAGUE,"private":true,"description":"legacy",
+        "members":members,"invited":[],"messages":[{"id":1,"from":"Founder","to":"","body":"legacy","created_ms":1000,"read_ms":0}],
+        "signed":{"journal":journal,"watermarks":[[founder.keys.public().to_hex(),1]]}});
+    insert_legacy_room(&data.join(STORE_FILE), true, true, false, &rec);
+    let bus = open(&data);
+    assert_eq!(bus.quarantined_rooms(), 1);
+    assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+    let raw: String = rusqlite::Connection::open(data.join(STORE_FILE))
+        .unwrap()
+        .query_row("SELECT record_json FROM quarantined_rooms", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut kept: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    // The store spells some absent optional record fields as null.
+    for record in kept["signed"]["journal"].as_array_mut().unwrap() {
+        record.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    }
+    assert_eq!(kept["messages"][0]["body"], "legacy");
+    assert_eq!(kept["signed"]["journal"], rec["signed"]["journal"]);
+    op.present(&bus).await.unwrap();
+    assert_eq!(league_members(&bus).await, vec!["Boss"]);
+}
+
+#[tokio::test]
+async fn adopted_private_legacy_room_is_preserved() {
+    check_legacy_founder(true).await;
+}
+
+#[tokio::test]
+async fn unadopted_private_legacy_room_is_preserved() {
+    check_legacy_founder(false).await;
+}
+
+/// Founding alone is insufficient. A system room must also retain the
+/// operator seat and never have advanced the MLS epoch.
+#[tokio::test]
+async fn private_legacy_room_requires_epoch_zero_and_operator_seat() {
+    for commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("mail");
+        let (_kd, op) = operator_with("Boss", 9);
+        let bus = open(&data);
+        op.present(&bus).await.unwrap();
+        Actor::enroll(&bus, "Ada", 1, Some(AgentRole::Lead)).await;
+        drop(bus);
+        let keys = Keypair::from_seed([9; 32]);
+        let mut journal = vec![op_record_json(
+            "Boss",
+            &keys,
+            LEAGUE,
+            1,
+            &SignedOp::Create {
+                description: "legacy".into(),
+                public: false,
+            },
+        )];
+        let mut members = vec![json!({"name":"Ada","cursor":0,"skipped":0})];
+        if commit {
+            journal.push(op_record_json(
+                "Boss",
+                &keys,
+                LEAGUE,
+                2,
+                &SignedOp::Send {
+                    body: "mls/1 commit 0 deadbeef".into(),
+                },
+            ));
+            members.push(json!({"name":"Boss","cursor":0,"skipped":0}));
+        }
+        let rec = json!({"name":LEAGUE,"private":true,"description":"legacy",
+            "members":members,"invited":[],"messages":[],
+            "signed":{"journal":journal,"watermarks":[[keys.public().to_hex(),2]]}});
+        insert_legacy_room(&data.join(STORE_FILE), true, true, false, &rec);
+        let bus = open(&data);
+        assert_eq!(bus.quarantined_rooms(), 1, "commit={commit}");
+        assert_eq!(bus.missing_system_rooms(), vec![SystemRoom::LeadersLeague]);
+    }
+}

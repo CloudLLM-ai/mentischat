@@ -100,11 +100,17 @@ async fn test_a_legacy_import_quarantines_a_room_that_fails_verification() {
     )
     .unwrap();
     let bus = open(dir.path()).unwrap();
-    assert_eq!(bus.quarantined_rooms(), 1);
+    // Without operator keys neither the lobby adoption nor the system
+    // room's founder can be confirmed.
+    assert_eq!(bus.quarantined_rooms(), 2);
     bus.close().await;
     let kept = quarantined(dir.path());
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert!(kept[0].1.contains("lobby"));
+    assert_eq!(kept.len(), 2);
+    for room in ["lobby", "leaders-league"] {
+        assert!(kept
+            .iter()
+            .any(|(name, raw)| name == room && raw.contains(room)));
+    }
     assert!(!dir.path().join("snapshot.json").exists());
 }
 
@@ -139,7 +145,12 @@ async fn test_quarantine_is_idempotent_across_repeated_starts() {
     // The crash left the file and the row; the same import runs again.
     std::fs::write(dir.path().join("snapshot.json"), &bytes).unwrap();
     open(dir.path()).unwrap();
-    assert_eq!(quarantined(dir.path()).len(), 1);
+    let mut names: Vec<_> = quarantined(dir.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["leaders-league", "lobby"]);
 }
 
 /// Push an unsigned `operator` grant record into the journal of the room

@@ -175,17 +175,21 @@ async fn test_a_room_that_fails_verification_is_quarantined_not_lost() {
     conn.execute("DELETE FROM state_snapshot", []).unwrap();
     drop(conn);
     let bus = open(dir.path()).unwrap();
-    assert_eq!(bus.quarantined_rooms(), 1);
+    assert_eq!(bus.quarantined_rooms(), 2);
     assert!(bus
         .signed_room_info(&name("alice"), &room("lobby"))
         .await
         .is_err());
     bus.close().await;
     let conn = rusqlite::Connection::open(dir.path().join(STORE_FILE)).unwrap();
-    let kept: String = conn
-        .query_row("SELECT record_json FROM quarantined_rooms", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert!(kept.contains("lobby"));
+    for room in ["lobby", "leaders-league"] {
+        let kept: String = conn
+            .query_row(
+                "SELECT record_json FROM quarantined_rooms WHERE name = ?1",
+                [room],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(kept.contains(room));
+    }
 }

@@ -793,3 +793,42 @@ async fn topics_through_the_proxy_are_signed() {
     assert_eq!(closed["closed"]["id"], id, "{closed}");
     assert_eq!(closed["topics"], json!([]));
 }
+
+#[tokio::test]
+async fn signed_backup_tools_follow_live_appointments() {
+    let w = world().await;
+    let mut agent = w.harness("Rowan");
+    let listed = agent.rpc("tools/list", json!({})).await;
+    for tool in [
+        "backup_create",
+        "backup_list",
+        "backup_download",
+        "backup_restore",
+    ] {
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == tool));
+    }
+    agent.ok("register", json!({"agent":"Rowan"})).await;
+    assert_eq!(
+        agent.tool("backup_list", json!({})).await.1["error"],
+        "backup_forbidden"
+    );
+    w.bus
+        .operator_set_role(&common::name("Rowan"), AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.ok("backup_list", json!({})).await["backups"],
+        json!([])
+    );
+    assert_eq!(
+        agent
+            .tool("backup_restore", json!({"name":"missing.mentischat"}))
+            .await
+            .1["error"],
+        "backup_forbidden"
+    );
+}

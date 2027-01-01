@@ -1399,6 +1399,12 @@ impl Client {
         .await
     }
 
+    pub(super) fn backup_daemon(&self) -> Daemon {
+        self.daemon
+            .clone()
+            .backup_signer(self.agent(), self.identity.keypair().clone())
+    }
+
     /// The daemon this client talks to.
     pub fn daemon(&self) -> Daemon {
         self.daemon.clone()

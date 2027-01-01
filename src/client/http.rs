@@ -325,6 +325,15 @@ impl Daemon {
         self
     }
 
+    // Backup calls also require a transport signature over local sockets.
+    pub(super) fn backup_signer(mut self, agent: &str, keys: Keypair) -> Self {
+        self.signer = Some(Arc::new(Signer {
+            agent: agent.into(),
+            keys,
+        }));
+        self
+    }
+
     /// The loopback address, `None` for a remote server.
     pub fn addr(&self) -> Option<SocketAddr> {
         match &self.kind {
@@ -713,7 +722,21 @@ impl Daemon {
         let payload = body.map(Value::to_string).unwrap_or_default();
         match &self.kind {
             Kind::Local(addr) => {
-                let request = local_request(*addr, method, path, &payload);
+                let mut auth = String::new();
+                if let (Some(signer), true) = (&self.signer, sign) {
+                    let nonce = crate::invite::random_id()
+                        .map_err(|_| ClientError::Transport("no random bytes".into()))?;
+                    let proof = crate::remote::authorization_for(
+                        self.signing_binding(),
+                        &signer.agent,
+                        &signer.keys,
+                        (&addr.to_string(), method, path),
+                        payload.as_bytes(),
+                        (now_ms(), nonce),
+                    );
+                    auth = format!("Authorization: {proof}\r\n");
+                }
+                let request = local_request(*addr, method, path, &payload, &auth);
                 match self.local_socket().await {
                     Some(stream) => exchange_on(stream, &request).await,
                     None => {
@@ -799,9 +822,9 @@ fn now_ms() -> u64 {
 
 /// One HTTP/1.1 request to the local daemon. The `Host` is the loopback
 /// address on either transport, which is what the daemon checks.
-fn local_request(addr: SocketAddr, method: &str, path: &str, payload: &str) -> String {
+fn local_request(addr: SocketAddr, method: &str, path: &str, payload: &str, auth: &str) -> String {
     format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
     )
 }

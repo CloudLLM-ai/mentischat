@@ -175,8 +175,10 @@ archives. Anyone able to replace a plain ZIP can also rewrite its manifest.
 Archives can be up to 2 GiB including metadata. Creation and verification
 stream through private temporary files. Allow space for the snapshot, archive,
 verified contents and copies of the originals. Encrypted writes use the
-`MCBACK02` envelope with independently authenticated 1 MiB records. Reading
-an older `MCBACK01` envelope still needs up to 256 MiB of memory. A newer store schema requires a newer binary.
+`MCBACK03` envelope (Argon2id at 64 MiB and 3 passes, its cost stored in the
+header) with independently authenticated 1 MiB records, and need a passphrase
+of at least 12 characters. `MCBACK02` archives still open; reading an older
+`MCBACK01` envelope still needs up to 256 MiB of memory. A newer store schema requires a newer binary.
 Older stores follow the normal upgrade at next start.
 
 Restore prompts unless given `--yes`. It skips existing files unless given

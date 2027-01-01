@@ -208,9 +208,11 @@ impl Manager {
         items.retain(|item| operator || !item.includes_keys);
         Ok(items)
     }
-    /// Archives whose sidecar is missing (a crash between the two writes) are
-    /// never offered or restored, so remove them on the next creation.
-    fn prune_orphans(&self) {
+    /// Archives whose sidecar is missing (a crash between the two writes, or a
+    /// file copied in by hand) are never offered or restored from here. They
+    /// are kept, never deleted: the daemon cannot tell a leftover from a copy
+    /// someone meant to keep, so each creation logs them for the operator.
+    fn warn_orphans(&self) {
         let Ok(entries) = fs::read_dir(self.folder()) else {
             return;
         };
@@ -224,15 +226,14 @@ impl Manager {
             };
             let sidecar = entry.path().with_extension("json");
             if sidecar.symlink_metadata().is_err() {
-                tracing::warn!(target: "mentischat::backup", archive = name, "removing orphan archive without a sidecar");
-                let _ = fs::remove_file(entry.path());
+                tracing::warn!(target: "mentischat::backup", archive = name, "archive without a sidecar is kept but not listed; restore it with `mentischat restore` or remove it by hand");
             }
         }
     }
     /// Keep the newest `keep` data archives per creator class. Key-bearing
     /// archives and the newest pre-restore safety copy are never removed.
     fn prune(&self) {
-        self.prune_orphans();
+        self.warn_orphans();
         let Ok(all) = self.list_all() else { return };
         let newest_safety = all.iter().find(|i| i.safety).map(|i| i.name.clone());
         for class in [Creator::Operator, Creator::Chief] {

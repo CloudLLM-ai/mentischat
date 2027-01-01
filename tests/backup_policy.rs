@@ -179,12 +179,15 @@ async fn retention_rate_limit_audit_and_damaged_files() {
     assert_eq!(s, 200, "a damaged sidecar must not fail the list");
     assert!(!list.to_string().contains(&victim));
     assert!(list["backups"].as_array().unwrap().len() >= 2);
-    // An archive without a sidecar is pruned at the next creation.
+    // An archive without a sidecar is kept (never deleted) at the next creation.
     let orphan = dir.join("backups").join("mentischat-1-orphan.mentischat");
     fs::write(&orphan, b"leftover").unwrap();
     let (s, _) = call(&app, "Owner", &owner, "POST", "/backups", json!({})).await;
     assert_eq!(s, 200, "a damaged sidecar must not fail a create");
-    assert!(!orphan.exists(), "orphan archives are removed");
+    assert!(
+        orphan.exists(),
+        "an archive without a sidecar is never deleted"
+    );
 
     // A weak passphrase is refused on the signed route too.
     let (s, body) = call(

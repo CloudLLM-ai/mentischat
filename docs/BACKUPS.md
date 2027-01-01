@@ -14,8 +14,10 @@ many newest data archives to retain per creator class after creation
 (positive integer, default 7): the operator's (with its automatic safety
 copies) and each Chief's are counted separately, so a Chief cannot push out
 the operator's archives. Key-bearing archives and the newest pre-restore
-safety copy are never pruned; delete them yourself. Archives left without a
-listing file by a crash are removed at the next creation. A Chief may start
+safety copy are never pruned; delete them yourself. An archive without a
+listing file (a crash between the two writes, or a file copied in by hand) is
+not listed and never deleted: each creation logs it, so restore it with
+`mentischat restore` or remove it yourself. A Chief may start
 one archive per minute. New archives are named
 `mentischat-YYYY-MM-DD-HH-MM-SS-xxxxxx.mentischat` (UTC).
 

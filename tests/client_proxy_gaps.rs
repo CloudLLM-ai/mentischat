@@ -800,6 +800,8 @@ async fn signed_backup_tools_follow_live_appointments() {
     let mut agent = w.harness("Rowan");
     let listed = agent.rpc("tools/list", json!({})).await;
     for tool in [
+        "update_status",
+        "update_apply",
         "backup_create",
         "backup_list",
         "backup_download",
@@ -820,6 +822,12 @@ async fn signed_backup_tools_follow_live_appointments() {
         .operator_set_role(&common::name("Rowan"), AgentRole::ChiefOfStaff)
         .await
         .unwrap();
+    for tool in ["update_status", "update_apply"] {
+        assert_eq!(
+            agent.tool(tool, json!({})).await.1["error"],
+            "operator_only"
+        );
+    }
     assert_eq!(
         agent.ok("backup_list", json!({})).await["backups"],
         json!([])

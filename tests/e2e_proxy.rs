@@ -12,6 +12,9 @@ use mentischat::client::{proxy, Client, Daemon, Identity};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+// Daemon tools, four signed backup tools and two signed update tools.
+const PROXY_TOOL_COUNT: usize = 21;
+
 /// One MCP stdio session against a proxy running on a duplex pipe.
 struct Harness {
     writer: tokio::io::DuplexStream,
@@ -211,7 +214,8 @@ async fn the_proxy_lists_the_daemons_tools_plus_secure() {
     let list = h.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tool_names.len(), 19);
+    assert_eq!(tool_names.len(), PROXY_TOOL_COUNT);
+    assert!(tool_names.contains(&"update_status") && tool_names.contains(&"update_apply"));
     assert!(tool_names.contains(&"set_topic") && tool_names.contains(&"list_topics"));
     assert!(tool_names.contains(&"send_message") && tool_names.contains(&"create_room"));
     let create = tools.iter().find(|t| t["name"] == "create_room").unwrap();
@@ -1393,11 +1397,7 @@ async fn an_invite_token_lets_an_agent_into_a_private_room() {
     }
     let list = alice.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(
-        tools.len(),
-        19,
-        "daemon tools plus four signed backup tools"
-    );
+    assert_eq!(tools.len(), PROXY_TOOL_COUNT);
     let join = tools.iter().find(|t| t["name"] == "join_room").unwrap();
     assert_eq!(
         join["inputSchema"]["properties"]["invite"]["type"],

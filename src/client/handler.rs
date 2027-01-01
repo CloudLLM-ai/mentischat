@@ -777,6 +777,8 @@ pub(super) async fn tools_list(daemon: Daemon) -> Result<Value, ClientError> {
         let secret = json!({"type":"string","minLength":1,"writeOnly":true});
         let name = json!({"type":"string"});
         for (tool,description,properties,required) in [
+            ("update_status","Operator only. Read the daemon release cache and install progress.",json!({}),json!([])),
+            ("update_apply","Operator only. Back up data, install the cached stable release and restart.",json!({}),json!([])),
             ("backup_create","Create a signed server backup. Operator or Chief of Staff. Only the operator may include keys, with a passphrase.",json!({"include_keys":{"type":"boolean"},"passphrase":secret}),json!([])),
             ("backup_list","List server backups visible to the signed operator or Chief of Staff.",json!({}),json!([])),
             ("backup_download","Read up to 32768 bytes as hex from a signed backup download. Advance offset by the decoded byte count until size.",json!({"name":name,"offset":{"type":"integer","minimum":0}}),json!(["name"])),
@@ -871,6 +873,20 @@ async fn call_tool(bound: &mut Bound, policy: &UpdatePolicy, tool: &str, args: &
     let daemon = bound.daemon.clone();
     let secure_room = room.filter(|r| bound.client.is_secure(r));
     let outcome = match (tool, secure_room, room) {
+        ("update_status", _, _) => Some(
+            bound
+                .client
+                .backup_daemon()
+                .call("GET", "/backups/update/status", None)
+                .await,
+        ),
+        ("update_apply", _, _) => Some(
+            bound
+                .client
+                .backup_daemon()
+                .call("POST", "/backups/update/apply", None)
+                .await,
+        ),
         ("backup_create", _, _) => Some(
             bound
                 .client

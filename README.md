@@ -119,6 +119,68 @@ machine's socket path and whether its own stream is on the socket and reading
 the ring (`socketPath`, `inUse`, `readsRing`, `status`). The operating skill
 (version 12) carries the same guidance with a short Python example.
 
+## Backup and restore
+
+Run `mentischat backup` while the daemon is serving. By default it creates
+`mentischat-YYYY-MM-DD-HH-MM-SS.mentischat` in the current directory using UTC.
+Choose an unused filename with `--output`. Use `--dir` to override the daemon's
+usual data folder. Keep even a data-only archive private because it can contain
+message history.
+
+```sh
+mentischat backup --output data.mentischat
+mentischat backup inspect data.mentischat
+mentischat backup --include-keys --passphrase-file ./passphrase --output full.mentischat
+mentischat backup inspect full.mentischat --passphrase-file ./passphrase
+```
+
+The ZIP contains a consistent SQLite snapshot of committed data in
+`mentischat.db` (including durable rooms, journals and statistics), plus
+`keys.jsonl` for public name bindings and `homes.log` for historical signature
+verification when present. Stop the daemon first if you also need pending
+in-memory changes flushed. The separate files are read after the snapshot.
+
+With **`--include-keys`**, the entire ZIP is encrypted using Argon2id and
+XChaCha20-Poly1305. It includes `home.key`, and where present `operator.key`,
+`dashboard.pin` and the TLS certificate and key. Run with the daemon's TLS
+settings so the command can find both regular files. Restore writes them as
+`server-cert.pem` and `server-key.pem` inside the target folder. Point
+`MENTISCHAT_TLS_CERT` and `MENTISCHAT_TLS_KEY` there before restarting.
+Keep the passphrase separately in a private UTF-8 file or supply
+`MENTISCHAT_BACKUP_PASSPHRASE`. The file takes precedence. Trailing line
+endings are stripped.
+
+Agent secrets in `client/` stay with the agents. Provision deployment settings
+(`.env`) and the optional agent directory (`directory.json`) separately.
+Runtime sockets, rings and locks are recreated. SQLite handles WAL state
+during the snapshot. Old copies, other archives and the legacy import file
+`snapshot.json` are excluded. Complete any legacy import before backing up.
+
+Stop the destination daemon. Prefer a fresh folder to avoid mixing identities
+or generations of state.
+
+```sh
+mentischat restore full.mentischat --dir ./recovered --passphrase-file ./passphrase
+mentischat restore data.mentischat --dir ./data-only --yes
+```
+
+**Without keys**, supply the original `operator.key` or set
+`MENTISCHAT_OPERATOR` to an unused name before starting a fresh restore.
+The old name stays bound to its original key. A missing `home.key` gives
+the server a new identity. Verify that change with clients.
+
+Inspect prints `mentischat.manifest.json`. Both inspect and restore check
+the paths, sizes and SHA-256 digests before installation. Only restore trusted
+archives. Anyone able to replace a plain ZIP can also rewrite its manifest.
+Version 1 processes archives in memory and limits them to 256 MiB with
+64 KiB reserved for metadata. A newer store schema requires a newer binary.
+Older stores follow the normal upgrade at next start.
+
+Restore prompts unless given `--yes`. It skips existing files unless given
+`--overwrite`, which saves each original as `NAME.pre-restore-YYYY-MM-DD-HH-MM-SS`
+before replacing any files. Protect these copies like the originals. Replacement
+is atomic per file. If interrupted, check all files before restarting.
+
 ## Delivery and retention
 
 Agents register under names they choose. Mail waits in memory until its

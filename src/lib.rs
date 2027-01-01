@@ -47,6 +47,7 @@ pub const FEATURES: &[&str] = &[FEATURE_IDEMPOTENCY];
 pub const FEATURE_SIGNED_V2: &str = "signed_v2";
 
 pub mod avatar;
+pub mod backup;
 pub mod broadcast;
 pub mod bus;
 #[cfg(feature = "e2e")]

@@ -146,7 +146,7 @@ test('the side totals link to their pages and keep their live ids', () => {
 
 test('the side menu lists Overview, World, then the rest', () => {
   const order = [...html.matchAll(/<a class="link" href="#[a-z]+" data-view="([a-z]+)"/g)].map(m => m[1]);
-  assert.deepEqual(order, ['overview', 'world', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'settings']);
+  assert.deepEqual(order, ['overview', 'world', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'backups', 'settings']);
 });
 
 test('the confirm window keeps Tab inside its two buttons and the table has a card layout', () => {

@@ -45,6 +45,7 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
     <a class="link" href="#activity" data-view="activity" title="Messages sent and read as they happen">Activity</a>
     <a class="link" href="#logs" data-view="logs" title="The daemon's log, newest first">Logs</a>
     <a class="link" href="#stats" data-view="stats" title="Traffic, delivery latency and the busiest rooms and agents">Stats</a>
+    <a class="link" href="#backups" data-view="backups" title="Create, download, delete and restore server backups">Backups</a>
     <a class="link" href="#settings" data-view="settings" title="The operator agent, the PIN, previews, the expiry sweep and the environment">Settings</a>
   </div>
   <dl class="hud" aria-label="Totals">
@@ -199,14 +200,15 @@ async function roleAction(id, name) {
 // Every request goes through here: one fetch, the CSRF header, and a 401
 // sends the browser to the login form (or the PIN setup on a first run).
 async function api(path, opts = {}) {
-  const headers = { ...(opts.headers || {}), 'X-MentisChat-Dashboard': '1' };
-  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
-  const r = await fetch('/dashboard/api' + path, { credentials: 'same-origin', ...opts, headers });
+  const { rawUrl = false, ...fetchOpts } = opts;
+  const headers = { ...(fetchOpts.headers || {}), 'X-MentisChat-Dashboard': '1' };
+  if (fetchOpts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const r = await fetch(rawUrl ? path : '/dashboard/api' + path, { credentials: 'same-origin', ...fetchOpts, headers });
   const text = await r.text();
   let body = null;
   try { body = JSON.parse(text); } catch (_) {}
   if (r.status === 401) {
-    location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
+    if (!state.backups.waiting) location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
     throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {
@@ -248,6 +250,23 @@ const state = {
   mail: { messages: [], error: null },
   logs: { lines: [], filter: '', level: 'all', paused: false, error: null },
   stats: { window: '24h', data: null, error: null },
+  backups: {
+    items: null,
+    loading: false,
+    error: null,
+    creating: false,
+    createError: null,
+    createSuccess: null,
+    includeKeys: false,
+    restoreMode: 'list',
+    restoreName: '',
+    uploadFile: null,
+    uploadEncrypted: false,
+    restoring: false,
+    restoreError: null,
+    waiting: null,
+    deleteBusy: null,
+  },
   env: null,
   envOpen: false,
   envDrafts: {},
@@ -391,7 +410,7 @@ function setNav() {
   closeNav();
 }
 
-const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'settings', 'unread'];
+const VIEWS = ['overview', 'agents', 'rooms', 'mail', 'activity', 'logs', 'stats', 'world', 'backups', 'settings', 'unread'];
 
 // Where the dashboard was last, kept in this browser: a view and the room, agent or hall it
 // showed (never a highlighted message). It opens there again when it is opened with no page in
@@ -442,6 +461,7 @@ function route() {
   if (state.view === 'unread') loadUnread();
   if (state.view === 'logs') loadLogs();
   if (state.view === 'stats') loadStats();
+  if (state.view === 'backups') loadBackups();
   if (state.view === 'settings' && state.envOpen) loadEnv();
   showHelp(null);
 }
@@ -452,6 +472,7 @@ function render() {
   if (state.view === 'activity') return renderActivity();
   if (state.view === 'logs') return renderLogs();
   if (state.view === 'stats') return renderStats();
+  if (state.view === 'backups') return renderBackups();
   if (!state.overview) { app.innerHTML = '<p class="muted">Loading…</p>'; return; }
   if (state.view === 'agents') return renderAgents();
   if (state.view === 'rooms') return state.room ? renderRoom() : renderRooms();
@@ -2474,6 +2495,626 @@ function renderSettings() {
   });
 }
 
+// ── Backups ───────────────────────────────────────────────────────────────
+const RESTORE_POLL_MS = 1000;
+const RESTORE_POLL_MAX = 90;
+let restorePollTimer = null;
+
+function backupSize(n) {
+  const v = Number(n || 0);
+  if (v >= 1073741824) return (v / 1073741824).toFixed(2) + ' GB';
+  return bytes(v);
+}
+
+function backupTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso || '—');
+  return d.toLocaleString('en-GB', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function sortBackups(list) {
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) => {
+    const ta = Date.parse(a?.time || '');
+    const tb = Date.parse(b?.time || '');
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+    return String(b?.name || '').localeCompare(String(a?.name || ''));
+  });
+}
+
+// Plain-sentence error copy for backup and restore operations. Never shows raw
+// snake_case error codes to the operator.
+function backupErrorText(err, ctx = {}) {
+  const code = lower(err?.code || '');
+  const raw = String(err?.message || '');
+  const msg = lower(raw);
+  const has = re => re.test(code) || re.test(msg);
+
+  if (code === 'wrong_passphrase' || code === 'bad_passphrase' || code === 'invalid_passphrase'
+    || code === 'passphrase_required' || code === 'backup_wrong_passphrase'
+    || has(/wrong.?passphrase|bad.?passphrase|incorrect passphrase|passphrase required|empty backup passphrase|passphrase derivation failed|authentication failed/)) {
+    return 'The passphrase is wrong for this encrypted backup. Check the passphrase and try again.';
+  }
+  if (code === 'newer_schema' || code === 'unsupported_schema' || code === 'schema_too_new'
+    || code === 'backup_newer_schema'
+    || has(/newer.*schema|schema.*newer|upgrade mentischat|unsupported.*schema/)) {
+    return 'This backup was made with a newer store schema. Upgrade MentisChat before restoring it.';
+  }
+  if (code === 'restart_pending' || code === 'already_restarting' || code === 'backup_restart_pending'
+    || has(/restart.*pending|already.*restart/)) {
+    return 'A restart is already pending. Finish or clear the pending restart before restoring a backup.';
+  }
+  if (code === 'tampered_archive' || code === 'corrupt_archive' || code === 'checksum_mismatch'
+    || code === 'invalid_archive' || code === 'backup_tampered'
+    || has(/tamper|checksum|corrupt|truncated|invalid.*zip|invalid backup entry|inconsistent backup manifest|invalid backup manifest|entry size mismatch|missing manifest|missing database|store schema mismatch/)) {
+    return 'This backup archive is damaged or has been tampered with and cannot be restored.';
+  }
+  if (code === 'backup_not_found') {
+    return 'That backup could not be found. It may have been deleted or removed by retention.';
+  }
+  if (code === 'backup_forbidden') {
+    return 'You do not have permission to perform this backup action.';
+  }
+  if (code === 'backup_unavailable') {
+    if (ctx.needsRestart) {
+      return 'A restart is already pending. Finish or clear the pending restart in Settings before restoring a backup.';
+    }
+    if (ctx.action === 'restore') {
+      return 'Restore is unavailable right now. The daemon may be running without persistence, unable to restart in place, or already waiting for a restart.';
+    }
+    return 'Backups are unavailable right now. Make sure the daemon is running with persistence enabled and can write to its data directory.';
+  }
+  if (code === 'backup_invalid') {
+    if (ctx.action === 'restore') {
+      return ctx.encrypted
+        ? 'Could not verify the encrypted backup. The passphrase may be wrong, the archive may be damaged or tampered with, or it may use a newer store schema.'
+        : 'Could not verify the backup archive. It may be damaged or tampered with, or it may use a newer store schema that requires upgrading MentisChat.';
+    }
+    if (ctx.action === 'create') {
+      return 'Could not create the backup. Check that the passphrase is not empty when including server keys.';
+    }
+    return 'The backup request could not be accepted.';
+  }
+  if (!raw || /failed to fetch|networkerror|load failed/i.test(raw)) {
+    return 'Could not reach the MentisChat daemon. Check that it is running and try again.';
+  }
+  return /[.!?]$/.test(raw.trim()) ? raw.trim() : `${raw.trim()}.`;
+}
+
+function deleteBackupCopy(item) {
+  const name = item.name;
+  return {
+    title: `Delete backup ${name}?`,
+    paragraphs: [
+      `Delete ${name} permanently from the server's backups folder?`,
+      item.includes_keys
+        ? 'This archive includes server keys. Deleting it cannot be undone; keep any needed copy offline first.'
+        : 'This cannot be undone.',
+    ],
+    button: 'Delete backup',
+  };
+}
+
+function restoreConfirmCopy(target) {
+  return {
+    title: `Restore ${target}?`,
+    paragraphs: [
+      'Before anything changes, the server backs up its current data automatically as a safety copy.',
+      'The daemon then stops, replaces its data with the restored archive, and restarts onto the restored data.',
+      'Everyone connected is disconnected during the restart and reconnects once the server is back. This page will wait and reload automatically.',
+    ],
+    button: 'Restore and restart',
+  };
+}
+
+// Inspect the first 8 bytes of a chosen local archive to detect MCBACK01 / MCBACK02
+// encrypted envelopes without loading large archives into memory.
+async function sniffEncryptedArchive(file) {
+  if (!file || typeof file.slice !== 'function') return null;
+  try {
+    const slice = file.slice(0, 8);
+    const buf = typeof slice.arrayBuffer === 'function' ? await slice.arrayBuffer() : null;
+    if (!buf || buf.byteLength < 4) return null;
+    const headBytes = new Uint8Array(buf);
+    const head = String.fromCharCode(...headBytes);
+    if (head === 'MCBACK02' || head === 'MCBACK01') return true;
+    if (headBytes[0] === 0x50 && headBytes[1] === 0x4b && headBytes[2] === 0x03 && headBytes[3] === 0x04) return false;
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function selectedBackupItem() {
+  const items = state.backups.items || [];
+  return items.find(x => x.name === state.backups.restoreName) || null;
+}
+
+function isRestoreEncrypted() {
+  const b = state.backups;
+  if (b.restoreMode === 'upload') return Boolean(b.uploadEncrypted);
+  return Boolean(selectedBackupItem()?.encrypted);
+}
+
+function clearCreatePassphrases() {
+  const p = $('backup-passphrase');
+  const c = $('backup-passphrase-confirm');
+  if (p) p.value = '';
+  if (c) c.value = '';
+}
+
+function clearRestorePassphrase() {
+  const p = $('restore-passphrase');
+  if (p) p.value = '';
+}
+
+function setBackupStatus(id, err, ok) {
+  const el = $(id);
+  if (!el) return;
+  if (err) {
+    el.innerHTML = `<div class="notice notice-err" role="alert">${esc(err)}</div>`;
+  } else if (ok) {
+    el.innerHTML = `<div class="notice" role="status">${esc(ok)}</div>`;
+  } else {
+    el.innerHTML = '';
+  }
+}
+
+function syncCreateKeysUi() {
+  const b = state.backups;
+  const cb = $('backup-include-keys');
+  const wrap = $('backup-keys-fields');
+  const p = $('backup-passphrase');
+  const c = $('backup-passphrase-confirm');
+  if (cb) {
+    cb.checked = b.includeKeys;
+    cb.setAttribute?.('aria-expanded', b.includeKeys ? 'true' : 'false');
+  }
+  if (wrap) wrap.hidden = !b.includeKeys;
+  if (p) p.required = b.includeKeys;
+  if (c) c.required = b.includeKeys;
+  if (!b.includeKeys) clearCreatePassphrases();
+}
+
+function syncRestoreUi() {
+  const b = state.backups;
+  const encNeeded = isRestoreEncrypted();
+  const wrap = $('restore-pass-wrap');
+  const p = $('restore-passphrase');
+  const sel = $('restore-select');
+  const upCb = $('restore-upload-encrypted');
+  if (sel && b.restoreMode === 'list') sel.value = b.restoreName || '';
+  if (upCb && b.restoreMode === 'upload') upCb.checked = b.uploadEncrypted;
+  if (wrap) wrap.hidden = !encNeeded;
+  if (p) {
+    p.required = encNeeded;
+    if (!encNeeded) p.value = '';
+  }
+  setBackupStatus('backup-restore-status', b.restoreError, null);
+}
+
+function renderBackupsWaiting() {
+  const w = state.backups.waiting;
+  const safety = w.before
+    ? `<p>A data-only safety copy of your previous server state was saved as <code>${esc(w.before)}</code>.</p>`
+    : '';
+  const body = w.timedOut
+    ? `<div class="notice notice-warn" role="alert">The daemon has not answered <code>/health</code> yet after ${num(w.attempts)} checks. Check the daemon log and any saved <code>.pre-restore-*</code> copies on the server before trying again.</div>
+       <div class="form-row"><button class="btn btn-primary" type="button" data-act="backupkeepwaiting">Keep waiting</button><button class="btn" type="button" data-act="backupreload">Reload now</button></div>`
+    : `<p id="backup-waiting-detail">Waiting for the daemon to finish restarting onto <code>${esc(w.target)}</code>. Polling <code>/health</code> and reloading automatically as soon as the server is ready…</p>
+       <p class="muted" id="backup-waiting-count">${w.attempts ? `Checked /health ${num(w.attempts)} time${w.attempts === 1 ? '' : 's'}${w.sawDown ? ' (daemon restarting)' : ''}.` : 'Waiting for shutdown to begin…'}</p>
+       <div class="form-row"><button class="btn btn-sm" type="button" data-act="backupreload">Reload now</button></div>`;
+  app.innerHTML = `${pageHead('Backups', 'Restoring archive and restarting the MentisChat daemon.')}
+    <section class="card backup-waiting" role="status" aria-live="polite" aria-labelledby="backup-waiting-title">
+      <h2 class="card-title" id="backup-waiting-title">Restoring backup and restarting…</h2>
+      ${safety}
+      ${body}
+    </section>`;
+}
+
+function updateWaitingProgress() {
+  const w = state.backups.waiting;
+  const count = $('backup-waiting-count');
+  if (!w || !count) return;
+  count.textContent = `Checked /health ${num(w.attempts)} time${w.attempts === 1 ? '' : 's'}${w.sawDown ? ' (daemon restarting)' : ''}.`;
+}
+
+function renderBackups() {
+  const b = state.backups;
+  if (b.waiting) return renderBackupsWaiting();
+  const items = b.items;
+  if (b.restoreName && Array.isArray(items) && !items.some(x => x.name === b.restoreName)) {
+    b.restoreName = '';
+  }
+  const needsRestart = Boolean(state.overview?.dashboard?.needsRestart);
+  const encRestore = isRestoreEncrypted();
+
+  const listSection = b.error
+    ? `<div class="notice notice-err" role="alert">${esc(b.error)}</div>`
+    : items === null
+      ? '<div class="card empty" role="status">Loading backups…</div>'
+      : items.length === 0
+        ? '<div class="card empty" role="status">No backups stored yet. Create a backup to save a snapshot on this server.</div>'
+        : `<div class="table-wrap" tabindex="0" role="region" aria-label="Stored backups"><table class="backups-table">
+            <thead><tr><th scope="col">Backup</th><th scope="col">Created</th><th scope="col" class="n">Size</th><th scope="col">Schema &amp; version</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+            <tbody>${items.map(item => {
+              const badges = [
+                item.includes_keys ? '<span class="badge badge-gold" title="Includes server identity and private keys">Keys</span>' : '<span class="badge badge-blue" title="Database and public bindings only; no server keys">Data only</span>',
+                item.encrypted ? '<span class="badge badge-purple" title="Encrypted archive; requires its passphrase to restore">Encrypted</span>' : '',
+              ].filter(Boolean).join(' ');
+              const n = esc(item.name);
+              const href = `/dashboard/api/backups/${enc(item.name)}`;
+              const busy = b.deleteBusy === item.name;
+              return `<tr>
+                <td class="backup-name-cell"><code class="backup-name">${n}</code><div class="badges backup-badges">${badges}</div></td>
+                <td data-label="Created"><time datetime="${esc(item.time)}" title="${esc(item.time)}">${esc(backupTime(item.time))}</time></td>
+                <td data-label="Size" class="n mono">${esc(backupSize(item.size))}</td>
+                <td data-label="Schema &amp; version" class="mono">Schema ${esc(item.schema)} · v${esc(item.version)}</td>
+                <td class="actions"><div class="row-actions backup-actions">
+                  <a class="btn btn-sm" href="${href}" download="${n}" aria-label="Download backup ${n}" title="Download ${n}">Download</a>
+                  <button class="btn btn-sm" type="button" data-act="backupselect" data-name="${n}" aria-label="Restore backup ${n}" title="Select ${n} to restore">Restore</button>
+                  <button class="btn btn-sm btn-danger" type="button" data-act="backupdelete" data-name="${n}" aria-label="Delete backup ${n}" title="Delete ${n}"${busy ? ' disabled' : ''}>Delete</button>
+                </div></td>
+              </tr>`;
+            }).join('')}</tbody>
+          </table></div>`;
+
+  const listOptions = (items || []).map(item => {
+    const tags = [item.includes_keys ? 'keys' : 'data only', item.encrypted ? 'encrypted' : null].filter(Boolean).join(', ');
+    const label = `${item.name} (${backupSize(item.size)}, ${tags})`;
+    return `<option value="${esc(item.name)}"${b.restoreName === item.name ? ' selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+
+  const restoreSourceFields = b.restoreMode === 'list'
+    ? `<label for="restore-select">Backup to restore<select id="restore-select" name="name" ${items && items.length ? '' : 'disabled'}>
+         <option value="">${items && items.length ? 'Choose a backup…' : 'No stored backups available'}</option>
+         ${listOptions}
+       </select></label>`
+    : `<label for="restore-file">Backup archive <span class="muted">(.mentischat)</span><input type="file" id="restore-file" name="archive" accept=".mentischat,application/octet-stream"></label>
+       ${b.uploadFile ? `<p class="muted">Selected: <code>${esc(b.uploadFile.name)}</code> (${esc(backupSize(b.uploadFile.size))})</p>` : ''}
+       <label class="switch" for="restore-upload-encrypted"><input type="checkbox" id="restore-upload-encrypted" name="upload_encrypted" ${b.uploadEncrypted ? 'checked' : ''}>This archive is encrypted (requires a passphrase)</label>`;
+
+  app.innerHTML = `
+    ${pageHead('Backups', 'Create, download, delete and restore server snapshots kept on this daemon.', {
+      actions: `<button class="btn" type="button" data-act="backupsrefresh" ${b.loading ? 'disabled' : ''}>Refresh</button>`,
+    })}
+    <section class="card" aria-labelledby="backups-list-title">
+      <h2 class="card-title" id="backups-list-title">Stored backups ${Array.isArray(items) ? `<span class="count">${num(items.length)}</span>` : ''}</h2>
+      ${listSection}
+    </section>
+    <div class="two-col even">
+      <section class="card" aria-labelledby="backup-create-title">
+        <h2 class="card-title" id="backup-create-title">Create backup</h2>
+        <p class="muted">Saves a consistent snapshot of the SQLite store, public key bindings and home history. Without server keys, restoring on another machine gives the server a new identity and makes pinned clients refuse the server.</p>
+        <form id="backup-create-form" class="form-stack backup-form" novalidate>
+          <label class="switch" for="backup-include-keys">
+            <input type="checkbox" id="backup-include-keys" name="include_keys" ${b.includeKeys ? 'checked' : ''} aria-controls="backup-keys-fields" aria-expanded="${b.includeKeys ? 'true' : 'false'}">
+            Include server keys (encrypts the archive)
+          </label>
+          <div id="backup-keys-fields" class="form-stack backup-keys-fields"${b.includeKeys ? '' : ' hidden'}>
+            <p class="muted">Encrypts <code>home.key</code>, <code>operator.key</code>, <code>dashboard.pin</code> and configured TLS files with your passphrase. The passphrase is never saved on the server or in this browser.</p>
+            <label for="backup-passphrase">Passphrase<input type="password" id="backup-passphrase" name="passphrase" autocomplete="new-password"${b.includeKeys ? ' required' : ''}></label>
+            <label for="backup-passphrase-confirm">Confirm passphrase<input type="password" id="backup-passphrase-confirm" name="passphrase_confirm" autocomplete="new-password"${b.includeKeys ? ' required' : ''}></label>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-primary" type="submit" id="backup-create-btn"${b.creating ? ' disabled' : ''}>${b.creating ? 'Creating backup…' : 'Create backup'}</button>
+          </div>
+        </form>
+        <div id="backup-create-status" class="backup-status"></div>
+      </section>
+      <section class="card" aria-labelledby="backup-restore-title">
+        <h2 class="card-title" id="backup-restore-title">Restore backup</h2>
+        ${needsRestart ? '<div class="notice notice-warn" role="status">A restart is already pending from Settings. Finish or clear the pending restart before restoring a backup.</div>' : ''}
+        <p class="muted">Restore from a backup listed above or upload a <code>.mentischat</code> archive from this computer.</p>
+        <div class="layout-switch backup-mode-switch" role="group" aria-label="Restore source">
+          <button type="button" data-act="restoremode" data-mode="list" aria-pressed="${b.restoreMode === 'list' ? 'true' : 'false'}">Stored backup</button>
+          <button type="button" data-act="restoremode" data-mode="upload" aria-pressed="${b.restoreMode === 'upload' ? 'true' : 'false'}">Upload archive</button>
+        </div>
+        <form id="backup-restore-form" class="form-stack backup-form" novalidate>
+          ${restoreSourceFields}
+          <div id="restore-pass-wrap" class="form-stack"${encRestore ? '' : ' hidden'}>
+            <label for="restore-passphrase">Passphrase<input type="password" id="restore-passphrase" name="passphrase" autocomplete="current-password"${encRestore ? ' required' : ''}></label>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-danger" type="submit" id="restore-submit"${b.restoring ? ' disabled' : ''}>${b.restoring ? 'Restoring…' : 'Restore backup'}</button>
+          </div>
+        </form>
+        <div id="backup-restore-status" class="backup-status"></div>
+      </section>
+    </div>`;
+
+  syncCreateKeysUi();
+  syncRestoreUi();
+  setBackupStatus('backup-create-status', b.createError, b.createSuccess);
+  wireBackupsForms();
+}
+
+function wireBackupsForms() {
+  const cb = $('backup-include-keys');
+  if (cb && !cb._backupWired) {
+    cb._backupWired = true;
+    cb.addEventListener('change', () => {
+      state.backups.includeKeys = Boolean(cb.checked);
+      state.backups.createError = null;
+      syncCreateKeysUi();
+      setBackupStatus('backup-create-status', null, null);
+      if (state.backups.includeKeys) $('backup-passphrase')?.focus();
+    });
+  }
+  const createForm = $('backup-create-form');
+  if (createForm && !createForm._backupWired) {
+    createForm._backupWired = true;
+    createForm.addEventListener('submit', ev => {
+      ev.preventDefault();
+      createBackup();
+    });
+  }
+  const sel = $('restore-select');
+  if (sel && !sel._backupWired) {
+    sel._backupWired = true;
+    sel.addEventListener('change', () => {
+      state.backups.restoreName = sel.value || '';
+      state.backups.restoreError = null;
+      syncRestoreUi();
+    });
+  }
+  const fileEl = $('restore-file');
+  if (fileEl && !fileEl._backupWired) {
+    fileEl._backupWired = true;
+    fileEl.addEventListener('change', async () => {
+      const file = fileEl.files && fileEl.files[0] ? fileEl.files[0] : null;
+      state.backups.uploadFile = file;
+      state.backups.restoreError = null;
+      const detected = await sniffEncryptedArchive(file);
+      if (detected !== null) state.backups.uploadEncrypted = detected;
+      else if (!file) state.backups.uploadEncrypted = false;
+      syncRestoreUi();
+    });
+  }
+  const upCb = $('restore-upload-encrypted');
+  if (upCb && !upCb._backupWired) {
+    upCb._backupWired = true;
+    upCb.addEventListener('change', () => {
+      state.backups.uploadEncrypted = Boolean(upCb.checked);
+      state.backups.restoreError = null;
+      syncRestoreUi();
+    });
+  }
+  const restoreForm = $('backup-restore-form');
+  if (restoreForm && !restoreForm._backupWired) {
+    restoreForm._backupWired = true;
+    restoreForm.addEventListener('submit', ev => {
+      ev.preventDefault();
+      submitRestore();
+    });
+  }
+}
+
+async function loadBackups() {
+  const b = state.backups;
+  if (b.waiting) {
+    if (state.view === 'backups') renderBackups();
+    return;
+  }
+  b.loading = true;
+  if (state.view === 'backups' && b.items === null) renderBackups();
+  try {
+    const r = await api('/backups');
+    b.items = sortBackups(r?.backups || []);
+    b.error = null;
+  } catch (e) {
+    b.error = backupErrorText(e, { action: 'list', needsRestart: Boolean(state.overview?.dashboard?.needsRestart) });
+  } finally {
+    b.loading = false;
+  }
+  if (state.view === 'backups') renderBackups();
+}
+
+async function createBackup() {
+  const b = state.backups;
+  if (b.creating) return;
+  const includeKeys = Boolean($('backup-include-keys')?.checked);
+  b.includeKeys = includeKeys;
+  b.createError = null;
+  b.createSuccess = null;
+
+  let payload = {};
+  if (includeKeys) {
+    const pass = $('backup-passphrase')?.value || '';
+    const confirm = $('backup-passphrase-confirm')?.value || '';
+    if (!pass) {
+      b.createError = 'Enter a passphrase to encrypt the backup with server keys.';
+      setBackupStatus('backup-create-status', b.createError, null);
+      $('backup-passphrase')?.focus();
+      return;
+    }
+    if (pass !== confirm) {
+      b.createError = 'The passphrases do not match. Re-enter both fields to continue.';
+      setBackupStatus('backup-create-status', b.createError, null);
+      $('backup-passphrase-confirm')?.focus();
+      return;
+    }
+    payload = { include_keys: true, passphrase: pass };
+  }
+
+  // Clear password inputs immediately after capturing the payload for this request.
+  clearCreatePassphrases();
+  b.creating = true;
+  const btn = $('backup-create-btn');
+  if (btn) btn.disabled = true;
+  setBackupStatus('backup-create-status', null, null);
+  try {
+    const created = await post('/backups', payload);
+    b.includeKeys = false;
+    b.createSuccess = created?.name ? `Created backup ${created.name}.` : 'Backup created.';
+    toast(b.createSuccess);
+    await loadBackups();
+  } catch (e) {
+    b.createError = backupErrorText(e, {
+      action: 'create',
+      includeKeys,
+      needsRestart: Boolean(state.overview?.dashboard?.needsRestart),
+    });
+    setBackupStatus('backup-create-status', b.createError, null);
+    toast(b.createError, false);
+  } finally {
+    payload = null;
+    clearCreatePassphrases();
+    b.creating = false;
+    if (state.view === 'backups') renderBackups();
+  }
+}
+
+async function deleteBackup(name) {
+  const b = state.backups;
+  b.deleteBusy = name;
+  if (state.view === 'backups') renderBackups();
+  try {
+    await api('/backups/' + enc(name), { method: 'DELETE' });
+    if (b.restoreName === name) b.restoreName = '';
+    toast(`Deleted backup ${name}`);
+    await loadBackups();
+  } catch (e) {
+    const msg = backupErrorText(e, { action: 'delete' });
+    toast(msg, false);
+  } finally {
+    b.deleteBusy = null;
+    if (state.view === 'backups') renderBackups();
+  }
+}
+
+function submitRestore() {
+  const b = state.backups;
+  if (b.restoring || b.waiting) return;
+  b.restoreError = null;
+  const mode = b.restoreMode;
+  const encrypted = isRestoreEncrypted();
+  let target = '';
+  let name = '';
+  let file = null;
+
+  if (mode === 'list') {
+    name = ($('restore-select')?.value || b.restoreName || '').trim();
+    b.restoreName = name;
+    if (!name) {
+      b.restoreError = 'Choose a backup from the list to restore.';
+      setBackupStatus('backup-restore-status', b.restoreError, null);
+      $('restore-select')?.focus();
+      return;
+    }
+    target = name;
+  } else {
+    const fileInput = $('restore-file');
+    file = (fileInput?.files && fileInput.files[0]) || b.uploadFile || null;
+    b.uploadFile = file;
+    if (!file) {
+      b.restoreError = 'Choose a backup archive file to upload and restore.';
+      setBackupStatus('backup-restore-status', b.restoreError, null);
+      fileInput?.focus();
+      return;
+    }
+    target = file.name || 'uploaded archive';
+  }
+
+  if (encrypted && !($('restore-passphrase')?.value || '')) {
+    b.restoreError = 'Enter the passphrase for this encrypted backup.';
+    setBackupStatus('backup-restore-status', b.restoreError, null);
+    $('restore-passphrase')?.focus();
+    return;
+  }
+
+  askFirst(restoreConfirmCopy(target), () => {
+    const pass = encrypted ? ($('restore-passphrase')?.value || '') : '';
+    clearRestorePassphrase();
+    executeRestore(target, mode, name, file, encrypted, pass);
+  });
+}
+
+async function executeRestore(target, mode, name, file, encrypted, pass) {
+  const b = state.backups;
+  if (b.restoring || b.waiting) return;
+  b.restoring = true;
+  b.restoreError = null;
+  const btn = $('restore-submit');
+  if (btn) btn.disabled = true;
+  setBackupStatus('backup-restore-status', null, null);
+  try {
+    let reply;
+    if (mode === 'list') {
+      const payload = encrypted ? { name, passphrase: pass } : { name };
+      reply = await post('/backups/restore', payload);
+    } else {
+      const header = JSON.stringify(encrypted && pass ? { passphrase: pass } : {}) + '\n';
+      const body = new Blob([header, file], { type: 'application/octet-stream' });
+      reply = await api('/backups/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body,
+      });
+    }
+    b.uploadFile = null;
+    b.uploadEncrypted = false;
+    b.waiting = {
+      target,
+      before: reply?.before?.name || null,
+      startedAt: Date.now(),
+      sawDown: false,
+      attempts: 0,
+      timedOut: false,
+    };
+    if (state.view === 'backups') renderBackups();
+    startRestoreHealthPoll();
+  } catch (e) {
+    b.restoreError = backupErrorText(e, {
+      action: 'restore',
+      encrypted,
+      needsRestart: Boolean(state.overview?.dashboard?.needsRestart),
+    });
+    setBackupStatus('backup-restore-status', b.restoreError, null);
+    toast(b.restoreError, false);
+  } finally {
+    pass = '';
+    clearRestorePassphrase();
+    b.restoring = false;
+    if (!b.waiting && state.view === 'backups') {
+      const submitBtn = $('restore-submit');
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+}
+
+function scheduleRestoreHealthPoll() {
+  clearTimeout(restorePollTimer);
+  restorePollTimer = setTimeout(() => pollRestoreHealth(), RESTORE_POLL_MS);
+}
+
+function startRestoreHealthPoll() {
+  scheduleRestoreHealthPoll();
+}
+
+async function pollRestoreHealth() {
+  const w = state.backups.waiting;
+  if (!w) return;
+  w.attempts++;
+  try {
+    const body = await api('/health', { rawUrl: true, cache: 'no-store' });
+    if (body && body.ok !== false && body.ready !== false) {
+      location.reload();
+      return;
+    }
+    w.sawDown = true;
+  } catch (_) {
+    w.sawDown = true;
+  }
+  if (!state.backups.waiting) return;
+  if (w.attempts >= RESTORE_POLL_MAX) {
+    w.timedOut = true;
+    if (state.view === 'backups') renderBackups();
+    return;
+  }
+  if (state.view === 'backups') updateWaitingProgress();
+  scheduleRestoreHealthPoll();
+}
+
 const ACTIONS = {
   readrooms() { return markRoomsRead(); },
   newroom() { state.newRoom = !state.newRoom; renderRooms(); if (state.newRoom) $('room-name').focus(); },
@@ -2587,6 +3228,37 @@ const ACTIONS = {
     renderStats();
   },
   statsrefresh() { loadStats(true); },
+  backupsrefresh() { loadBackups(); },
+  backupdelete(el) {
+    const name = el.dataset.name;
+    const item = (state.backups.items || []).find(x => x.name === name) || { name, includes_keys: false };
+    askFirst(deleteBackupCopy(item), () => deleteBackup(name));
+  },
+  backupselect(el) {
+    const name = el.dataset.name;
+    state.backups.restoreMode = 'list';
+    state.backups.restoreName = name;
+    state.backups.restoreError = null;
+    renderBackups();
+    if (isRestoreEncrypted()) $('restore-passphrase')?.focus();
+    else $('restore-submit')?.focus();
+  },
+  restoremode(el) {
+    const mode = el.dataset.mode === 'upload' ? 'upload' : 'list';
+    if (state.backups.restoreMode === mode) return;
+    state.backups.restoreMode = mode;
+    state.backups.restoreError = null;
+    clearRestorePassphrase();
+    renderBackups();
+  },
+  backupreload() { location.reload(); },
+  backupkeepwaiting() {
+    if (!state.backups.waiting) return;
+    state.backups.waiting.timedOut = false;
+    state.backups.waiting.attempts = 0;
+    renderBackups();
+    startRestoreHealthPoll();
+  },
   dismissalert() { $('alerts').hidden = true; },
   layout(el) { setPartyLayout(el.dataset.layout); if (state.view === 'overview') renderOverview(); },
   async restart() {
@@ -2633,7 +3305,7 @@ function typing() {
 
 // Views that draw and refresh themselves: the overview poll never redraws
 // them (a redraw would lose a feed's scroll, or restart the 3D world).
-const SELF_DRAWN = ['activity', 'mail', 'logs', 'stats', 'world'];
+const SELF_DRAWN = ['activity', 'mail', 'logs', 'stats', 'world', 'backups'];
 
 // The 3D world (src/dashboard_static/world/) mounts itself into #world-slot;
 // its module is loaded on the first visit only, and it follows `#world/...`
@@ -2705,6 +3377,7 @@ function showRefreshNote(message) {
 // dropped before it touches the state or the page.
 let overviewAsked = 0, overviewShown = 0;
 async function refreshOverview(force) {
+  if (state.backups.waiting) return;
   const seq = renderSeq, asked = ++overviewAsked;
   try {
     const o = await api('/overview');
@@ -2727,7 +3400,7 @@ async function refreshOverview(force) {
   } catch (e) {
     if (asked < overviewShown) return;
     overviewShown = asked;
-    if (['activity', 'logs', 'stats', 'world'].includes(state.view)) return;
+    if (['activity', 'logs', 'stats', 'world', 'backups'].includes(state.view)) return;
     // A page already drawn stays, with its buttons (such as Mark all read to
     // try again), and a note says it may be out of date; the error takes the
     // page's place only when there is nothing to show.
@@ -2737,7 +3410,7 @@ async function refreshOverview(force) {
 }
 
 async function pollActivity() {
-  if (!state.paused) {
+  if (!state.paused && !state.backups.waiting) {
     try {
       let first = Infinity;
       let added = 0;

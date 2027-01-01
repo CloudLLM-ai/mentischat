@@ -625,7 +625,10 @@ impl Bus {
     /// agent at a time; this is the whole-roster pass (startup, and the
     /// operator's keeper as a backstop).
     pub fn sync_system_rooms(&self) {
+        let _gate = self.send_gate.enter();
         let Ok(state) = self.open() else { return };
+        #[cfg(test)]
+        super::read_gate::checkpoint();
         for room in state.sync_system_rooms() {
             self.persist_room_by_key(&room);
         }
@@ -635,9 +638,9 @@ impl Bus {
     /// after anything that changes its role or key. Returns warnings for any
     /// system room that could not seat the agent due to capacity limits.
     pub(super) fn sync_system_agent(&self, name: &AgentName) -> Vec<String> {
-        let Ok(state) = self.open() else {
-            return Vec::new();
-        };
+        // The caller passed open under send_gate. Finish even if close is
+        // waiting for this writer before taking its final snapshot.
+        let state = &self.state;
         let Ok(agent) = state.agent(name.as_str(), &name.folded()) else {
             return Vec::new();
         };

@@ -718,9 +718,9 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
     let _ = ready_tx.send(true);
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
     let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
-    if let Some(op) = &operator_handle {
-        op.spawn_keeper(bus.clone());
-    }
+    let keeper = operator_handle
+        .as_ref()
+        .map(|op| op.spawn_keeper(bus.clone()));
     // MENTISCHAT_WELCOME=0 turns the operator's message to new names off.
     let welcomer = match &operator_handle {
         Some(op) if std::env::var("MENTISCHAT_WELCOME").as_deref() != Ok("0") => bus
@@ -892,6 +892,7 @@ async fn run_daemon(data_dir: PathBuf, loaded: Option<PathBuf>) -> ExitCode {
         quit,
         runtime_config.persist_flag(),
         gateway_server,
+        keeper,
         Arc::clone(&shutdown_status),
     ))
     .await;
@@ -1376,6 +1377,7 @@ async fn shutdown_signal(
     quit: Arc<Notify>,
     persist: Arc<AtomicBool>,
     gateway: GatewayServer,
+    keeper: Option<tokio::task::JoinHandle<()>>,
     status: Arc<ShutdownStatus>,
 ) {
     tokio::select! {
@@ -1383,6 +1385,10 @@ async fn shutdown_signal(
         () = quit.notified() => {}
     }
     tracing::info!("shutting down");
+    if let Some(keeper) = keeper {
+        keeper.abort();
+        let _ = keeper.await;
+    }
     stop_gateway(gateway).await;
     let retry_for = Duration::from_millis(SHUTDOWN_SAVE_RETRY_MS.load(Ordering::Relaxed));
     if persist.load(Ordering::Relaxed) {

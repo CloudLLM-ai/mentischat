@@ -1198,7 +1198,10 @@ impl Bus {
         key: PublicKey,
         signature: &Signature,
     ) -> Result<KeyBinding, MailErr> {
+        let _gate = self.send_gate.enter();
         let (state, found) = self.active(agent)?;
+        #[cfg(test)]
+        super::read_gate::checkpoint();
         self.verify_request(agent.as_str(), &key, signature, |b| {
             register_key_payload_for(b, agent.as_str(), &key)
         })?;

@@ -1361,7 +1361,7 @@ impl Bus {
         };
         let role_given = opts.role;
         // Keep an accepted appointment or reclaim in the final snapshot.
-        let _gate = role_given.map(|_| self.send_gate.enter());
+        let _gate = self.send_gate.enter();
         let state = self.open()?;
         #[cfg(test)]
         if role_given.is_some() {

@@ -187,80 +187,131 @@ async fn reading_direct_mail_stops_at_a_close_between_pages() {
 /// Role writers that pass the open check must finish before either final snapshot.
 #[tokio::test]
 async fn role_writers_drain_before_close() {
+    for route in ["self", "operator", "register"] {
+        check_draining_writer(route).await;
+    }
+}
+
+#[tokio::test]
+async fn role_writers_drain_keeper() {
+    check_draining_writer("keeper").await;
+}
+
+#[tokio::test]
+async fn role_writers_drain_key_binding() {
+    check_draining_writer("bind").await;
+}
+
+async fn check_draining_writer(route: &'static str) {
     use super::{AgentRole, Registration, STORE_FILE};
+    use crate::signed::{register_key_payload, set_role_payload, Keypair};
 
     for sqlite in [false, true] {
-        for route in ["self", "operator", "register"] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let open = || {
-                let bus = Bus::new(dir.path()).expect("bus");
-                if sqlite {
-                    bus.with_store(&dir.path().join(STORE_FILE)).expect("store")
-                } else {
-                    bus
-                }
-            };
-            let bus = Arc::new(open());
-            let agent = who("Vega");
-            if route != "register" {
-                bus.register(&agent).await.expect("register");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = || {
+            let bus = Bus::new(dir.path()).expect("bus");
+            if sqlite {
+                bus.with_store(&dir.path().join(STORE_FILE)).expect("store")
+            } else {
+                bus
             }
-            // An agent cannot make itself a Leader, so the self route is a
-            // Leader stepping down and the register route asks for Member.
-            if route == "self" {
-                bus.operator_set_role(&agent, AgentRole::Lead)
+        };
+        let bus = Arc::new(open());
+        let agent = who("Vega");
+        if route != "register" {
+            bus.register(&agent).await.expect("register");
+        }
+        let keys = Keypair::from_seed([1; 32]);
+        let key = keys.public();
+        let signature = keys.sign(&register_key_payload("Vega", &key));
+        if matches!(route, "self" | "operator") {
+            crate::dashboard::operator::Operator::open(who("Boss"), Some(dir.path()))
+                .unwrap()
+                .present(&bus)
+                .await
+                .unwrap();
+            bus.register_key(&agent, key, &signature).await.unwrap();
+        }
+        // An agent cannot make itself a Leader, so the self route is a
+        // Leader stepping down and the register route asks for Member.
+        if route == "self" {
+            bus.operator_set_role(&agent, AgentRole::Lead)
+                .await
+                .expect("promote");
+        }
+        let expected = match route {
+            "operator" => Some(AgentRole::Lead),
+            _ => None,
+        };
+        let write = || async {
+            match route {
+                "bind" => bus.register_key(&agent, key, &signature).await.map(drop),
+                "keeper" => {
+                    bus.sync_system_rooms();
+                    Ok(())
+                }
+                "self" => bus
+                    .set_role(
+                        &agent,
+                        AgentRole::Member,
+                        Some(super::KeyProof {
+                            counter: 1,
+                            signature: keys.sign(&set_role_payload("Vega", 1, "member")),
+                        }),
+                    )
                     .await
-                    .expect("promote");
+                    .map(drop),
+                "operator" => bus
+                    .operator_set_role(&agent, AgentRole::Lead)
+                    .await
+                    .map(drop),
+                _ => bus
+                    .register_with(
+                        &agent,
+                        Registration {
+                            role: Some(AgentRole::Member),
+                            ..Registration::default()
+                        },
+                    )
+                    .await
+                    .map(drop),
             }
-            let expected = match route {
-                "operator" => Some(AgentRole::Lead),
-                _ => None,
-            };
-            let write = || async {
-                match route {
-                    "self" => bus
-                        .set_role(&agent, AgentRole::Member, None)
-                        .await
-                        .map(drop),
-                    "operator" => bus
-                        .operator_set_role(&agent, AgentRole::Lead)
-                        .await
-                        .map(drop),
-                    _ => bus
-                        .register_with(
-                            &agent,
-                            Registration {
-                                role: Some(AgentRole::Member),
-                                ..Registration::default()
-                            },
-                        )
-                        .await
-                        .map(drop),
-                }
-            };
-            let closer = Arc::new(std::sync::Mutex::new(None));
-            let (hooked, slot) = (bus.clone(), closer.clone());
-            set_hook(move || {
-                assert!(hooked.send_gate.is_entered_here(), "{route} outside gate");
-                *slot.lock().expect("slot") = Some(close_in_background(&hooked));
-            });
-            write().await.expect("accepted");
-            closer
-                .lock()
-                .expect("slot")
-                .take()
-                .expect("hook ran")
-                .join()
-                .expect("close");
-            assert_eq!(write().await.unwrap_err().code(), "shutting_down");
-            set_hook(|| {});
-            drop(bus);
+        };
+        let closer = Arc::new(std::sync::Mutex::new(None));
+        let (hooked, slot) = (bus.clone(), closer.clone());
+        set_hook(move || {
+            assert!(hooked.send_gate.is_entered_here(), "{route} outside gate");
+            *slot.lock().expect("slot") = Some(close_in_background(&hooked));
+        });
+        write().await.expect("accepted");
+        closer
+            .lock()
+            .expect("slot")
+            .take()
+            .expect("hook ran")
+            .join()
+            .expect("close");
+        if matches!(route, "self" | "operator") {
+            let league = bus
+                .state
+                .system_room(super::SystemRoom::LeadersLeague)
+                .unwrap();
             assert_eq!(
-                open().whois(&agent).await.expect("restored").role,
-                expected,
+                league.inner.lock().members.contains_key("vega"),
+                expected.is_some(),
                 "{route}"
             );
         }
+        if route != "keeper" {
+            assert_eq!(write().await.unwrap_err().code(), "shutting_down");
+        }
+        set_hook(|| {});
+        drop(bus);
+        assert_eq!(
+            open().whois(&agent).await.expect("restored").role,
+            expected,
+            "{route}"
+        );
     }
 }
 

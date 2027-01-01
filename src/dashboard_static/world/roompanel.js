@@ -106,22 +106,28 @@ function memberSpan(agent, spec) {
 
 /** A native modal keeps Tab and Escape local to the hall controls. */
 export class RoomPanel {
-  constructor(root, api, systemRooms = {}) {
+  constructor(root, api, systemRooms = {}, { onToggle = null, home = root } = {}) {
     this.api = api;
+    this.root = root;
+    this.home = home;
+    this.onToggle = onToggle;
+    this.opener = null;
     // The dashboard's table of system rooms: what each is called, and why it has no room controls.
     this.systemRooms = systemRooms;
     this.title = el('h2', { id: 'w3d-room-title' });
     this.status = el('div', { role: 'status' });
     this.body = el('fieldset');
+    this.closer = el('button', { type: 'button', class: 'w3d-btn w3d-close', text: '✕', title: 'Close room controls (Esc)', 'aria-label': 'Close', onclick: () => this.close() });
     this.dialog = el('dialog', { class: 'w3d-room', 'aria-labelledby': this.title.id,
       onkeydown: e => e.stopPropagation(), oncancel: e => { e.preventDefault(); this.close(); } },
-      el('header', {}, this.title, button('Close', () => this.close(), 'Close room controls (Esc)')),
+      el('header', {}, this.title, this.closer),
       this.status, this.body);
     root.append(this.dialog);
   }
 
   open(hall, title = hall) {
     if (!hall || this.dialog.open) return;
+    this.opener = typeof document !== 'undefined' ? document.activeElement : null;
     this.session = { hall };
     this.reason = this.picker = null;
     this.body.replaceChildren();
@@ -130,10 +136,14 @@ export class RoomPanel {
     this.status.className = '';
     this.title.textContent = title;
     this.dialog.showModal();
+    this.onToggle?.(true);
     this.refresh();
   }
 
-  close() {
+  close(opts = {}) {
+    const wasOpen = Boolean(this.session || this.dialog.open);
+    const back = this.opener;
+    this.opener = null;
     this.session = null;
     if (typeof document !== 'undefined') {
       document.__hideRoleTip?.();
@@ -141,6 +151,12 @@ export class RoomPanel {
       if (tip && document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
     }
     this.dialog.close();
+    if (wasOpen) {
+      this.onToggle?.(false, opts);
+      const seen = back && back.isConnected !== false && !back.hidden && (!back.getClientRects || back.getClientRects().length > 0);
+      if (seen && typeof back.focus === 'function') back.focus({ preventScroll: true });
+      else this.home?.focus?.({ preventScroll: true });
+    }
   }
 
   onEvent(event) {

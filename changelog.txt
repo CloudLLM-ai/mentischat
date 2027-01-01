@@ -1,4 +1,6 @@
 UNRELEASED
+  - fix(world): Entering rooms and opening floating windows in the 3D World now push browser history entries so Back closes open windows first, returns from a room to the island, and Forward re-enters it; login, setup, and 401 redirects use location.replace so Back never drops out of the dashboard or logs out. Tests: tests/world_history.mjs.
+  - fix(world): Floating World windows (agent card, room panel, hall Manage dialog, topic board, replies tray, help card, island speak box, role badge popup, and tips) now have a fixed top-right X close button (>= 32px touch target) that stays visible while scrolling, returns keyboard focus to what opened it, and closes the top window on Esc. Tests: tests/world_close.mjs.
   - feat(dashboard): Add a Backups page to create, download, delete, and restore server backups with optional server-key encryption, plain confirmation, and restart health polling. Tests: tests/dashboard_backups.mjs.
   - feat(backup): Manage retained server backups over signed REST, the dashboard API and signed client tools.
   - feat(restore): Operators can restore a named or uploaded backup with an automatic safety copy and daemon restart.

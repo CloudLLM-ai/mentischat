@@ -341,13 +341,41 @@ export function bindRoleTips(root, tipEl) {
     const nested = target.matches?.('.nav-links a') && target.querySelector?.('.nav-count[data-role-tip]:not([hidden])');
     return nested && nested.dataset?.roleTip ? nested : null;
   };
-  const hide = () => {
+  const ensureTipParts = t => {
+    if (!t || typeof t.appendChild !== 'function' || typeof root.createElement !== 'function') return null;
+    if (t.__tipText && t.__tipClose && t.__tipText.parentNode === t && t.__tipClose.parentNode === t) {
+      return { textEl: t.__tipText, closeBtn: t.__tipClose };
+    }
+    const textEl = root.createElement('span');
+    textEl.className = 'w3d-role-tip-text';
+    const closeBtn = root.createElement('button');
+    closeBtn.setAttribute?.('type', 'button');
+    closeBtn.className = 'w3d-btn w3d-close w3d-role-tip-close';
+    closeBtn.setAttribute?.('aria-label', 'Close');
+    closeBtn.setAttribute?.('title', 'Close (Esc)');
+    // Keep closeBtn.textContent empty so #role-tip's textContent stays exact; CSS renders the X.
+    closeBtn.addEventListener?.('pointerdown', e => { e.stopPropagation?.(); });
+    closeBtn.addEventListener?.('click', e => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      hide(true);
+    });
+    if (typeof t.replaceChildren === 'function') t.replaceChildren(textEl, closeBtn);
+    else { t.appendChild(textEl); t.appendChild(closeBtn); }
+    t.__tipText = textEl;
+    t.__tipClose = closeBtn;
+    return { textEl, closeBtn };
+  };
+  const hide = (restoreFocus = false) => {
+    const prev = active;
     const t = getTip();
+    const hadFocus = Boolean(restoreFocus || (t && typeof t.contains === 'function' && root.activeElement && t.contains(root.activeElement)));
     if (t) {
       if (active || !t.hidden) t.hidden = true;
       if (root.body && t.parentNode !== root.body) root.body.appendChild?.(t);
     }
     active = null;
+    if (hadFocus && isLive(prev) && typeof prev.focus === 'function') prev.focus({ preventScroll: true });
   };
   root.__hideRoleTip = hide;
   const show = el => {
@@ -356,9 +384,12 @@ export function bindRoleTips(root, tipEl) {
     if (!t) return;
     const host = el.closest?.('dialog[open]') || root.body;
     if (host && t.parentNode !== host) host.appendChild?.(t);
-    if (active !== el || t.hidden || t.textContent !== el.dataset.roleTip) {
+    const parts = ensureTipParts(t);
+    const currentText = parts ? parts.textEl.textContent : t.textContent;
+    if (active !== el || t.hidden || currentText !== el.dataset.roleTip) {
       active = el;
-      t.textContent = el.dataset.roleTip;
+      if (parts) parts.textEl.textContent = el.dataset.roleTip;
+      else t.textContent = el.dataset.roleTip;
       t.hidden = false;
     }
     const box = el.getBoundingClientRect();
@@ -369,31 +400,37 @@ export function bindRoleTips(root, tipEl) {
     t.style.left = pos.left + 'px';
     t.style.top = pos.top + 'px';
   };
+  const inTip = node => {
+    const t = getTip();
+    return Boolean(t && node && typeof t.contains === 'function' && t.contains(node));
+  };
   root.addEventListener('pointerover', e => {
-    if (e.pointerType !== 'touch' && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target));
+    if (e.pointerType !== 'touch' && !inTip(e.target) && mark(e.target) !== mark(e.relatedTarget)) show(mark(e.target));
   });
   root.addEventListener('pointerout', e => {
-    if (e.pointerType !== 'touch' && active && mark(e.relatedTarget) !== active) hide();
+    if (e.pointerType !== 'touch' && active && !inTip(e.relatedTarget) && mark(e.relatedTarget) !== active) hide();
   });
   root.addEventListener('pointerdown', e => {
+    if (inTip(e.target)) return;
     const m = mark(e.target);
     if (!m) { hide(); return; }
     if (e.pointerType === 'touch' && active === m) { hide(); return; }
     show(m);
   });
   root.addEventListener('focusin', e => {
+    if (inTip(e.target)) return;
     const m = mark(e.target);
     if (m) show(m);
     else hide();
   });
   root.addEventListener('focusout', e => {
-    if (active && !mark(e.relatedTarget)) hide();
+    if (active && !inTip(e.relatedTarget) && !mark(e.relatedTarget)) hide();
   });
   root.addEventListener('keydown', e => {
     if (e.key === 'Escape' && active) {
       const t = getTip();
       const wasOpen = isLive(active) && Boolean(t && !t.hidden);
-      hide();
+      hide(wasOpen);
       if (wasOpen) {
         e.preventDefault();
         e.stopPropagation();

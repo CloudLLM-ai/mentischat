@@ -276,9 +276,10 @@ export class TopicPanel {
     this.node.setAttribute('aria-label', 'Active topics');
     this.node.setAttribute('tabindex', '-1');
     this.node.hidden = true;
-    this.closer = this.make('button', 'w3d-btn', 'Close');
+    this.closer = this.make('button', 'w3d-btn w3d-close', '✕');
     this.closer.setAttribute('type', 'button');
-    this.closer.setAttribute('aria-label', 'Close the list of topics (Esc)');
+    this.closer.setAttribute('aria-label', 'Close');
+    this.closer.setAttribute('title', 'Close the list of topics (Esc)');
     this.closer.addEventListener('click', () => this.close());
     const head = this.make('div', 'w3d-topics-head');
     head.append(this.make('h2', 'w3d-topics-heading', 'Active topics'), this.closer);
@@ -312,11 +313,11 @@ export class TopicPanel {
 
   /** Hide the window. The focus goes back to what had it, or to `home` when that is out of sight;
    * a focus that is already elsewhere stays where it is. */
-  close() {
+  close(opts = {}) {
     if (!this.isOpen) return;
     const held = this.node.contains(this.doc.activeElement);
     this.node.hidden = true;
-    this.onToggle(false);
+    this.onToggle(false, opts);
     if (!held) return;
     const back = this.opener, seen = back && this.home.contains(back) && back.getClientRects().length;
     (seen ? back : this.home).focus({ preventScroll: true });

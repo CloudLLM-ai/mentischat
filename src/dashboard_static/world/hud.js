@@ -45,11 +45,14 @@ export function paintAvatar(canvas, name, operator, size = 48, mark = null) {
 export function buildHud(root, handlers) {
   const d = {};
   const button = (text, title, onclick, extra = {}) => el('button', { type: 'button', class: 'w3d-btn', title, 'aria-label': title, text, onclick, ...extra });
+  const closeBtn = (title, onclick, extra = {}) => el('button', { type: 'button', class: 'w3d-btn w3d-close', title, 'aria-label': 'Close', text: '✕', onclick, ...extra });
   d.stage = el('div', { class: 'w3d-stage' });
   d.canvas = el('canvas', { class: 'w3d-canvas w3d-pixels', 'aria-hidden': 'true' });
   d.labels = el('div', { class: 'w3d-labels', 'aria-hidden': 'true' });
   d.bubbles = el('div', { class: 'w3d-bubbles', 'aria-hidden': 'true' });
-  d.tip = el('div', { class: 'w3d-tip', hidden: true });
+  d.tipBody = el('div', { class: 'w3d-tip-body' });
+  d.tipClose = closeBtn('Close tip (Esc)', () => handlers.closeTip?.(), { class: 'w3d-btn w3d-close w3d-tip-close' });
+  d.tip = el('div', { class: 'w3d-tip', hidden: true }, d.tipBody, d.tipClose);
   d.place = el('span', { class: 'w3d-place', text: 'The island' });
   d.mode = el('span', { class: 'w3d-mode', title: 'Where the World gets its events' });
   d.counts = el('span', { class: 'w3d-counts' });
@@ -109,21 +112,24 @@ export function buildHud(root, handlers) {
   d.dLog = el('ol', { class: 'w3d-chat-log', tabindex: '0', 'aria-label': 'Messages', 'aria-live': 'polite' });
   d.chatFoot = el('div', { class: 'w3d-chat-foot' });
   d.dialog = el('section', { id: 'w3d-dialog', class: 'w3d-dialog', hidden: true, role: 'dialog', 'aria-label': 'Conversation', tabindex: '-1' },
-    el('div', { class: 'w3d-chat-head' }, d.chatTitle, button('✕', 'Close the conversation (Esc)', () => handlers.dialog())),
+    el('div', { class: 'w3d-chat-head' }, d.chatTitle, closeBtn('Close the conversation (Esc)', () => handlers.dialog())),
     d.chatState, d.dLog, d.scrub, d.chatFoot,
     el('div', { class: 'w3d-d-keys', text: '↑ ↓ scroll · Home End · Enter speak · Esc close' }));
 
   // The text box: the Operator speaks.
   d.sayLabel = el('label', { class: 'w3d-say-label', for: 'w3d-say-input' });
+  d.sayClose = closeBtn('Close (Esc)', () => handlers.closeSay?.(), { class: 'w3d-btn w3d-close w3d-say-close' });
   d.sayInput = el('input', { id: 'w3d-say-input', class: 'w3d-say-input', type: 'text', maxlength: '65536', autocomplete: 'off', spellcheck: 'true' });
   d.sayHint = el('div', { class: 'w3d-say-hint', text: 'Enter sends · Esc cancels · / or /help for commands' });
-  d.say = el('form', { class: 'w3d-say', hidden: true }, d.sayLabel,
+  d.say = el('form', { class: 'w3d-say', hidden: true },
+    el('div', { class: 'w3d-say-head' }, d.sayLabel, d.sayClose),
     el('div', { class: 'w3d-say-row' }, d.sayInput, el('button', { type: 'submit', class: 'w3d-btn', title: 'Send (Enter)', text: 'Send' })),
     d.sayHint);
   d.say.addEventListener('submit', ev => { ev.preventDefault(); handlers.send(d.sayInput.value); });
 
+  d.helpCloseTop = closeBtn('Close the help card (Esc)', () => handlers.help(false));
   d.help = el('section', { class: 'w3d-help', hidden: true, role: 'dialog', 'aria-label': 'World controls' },
-    el('h2', { text: 'World controls' }),
+    el('div', { class: 'w3d-help-head' }, el('h2', { text: 'World controls' }), d.helpCloseTop),
     el('dl', { class: 'w3d-help-keys' },
       ...[
         ['Drag', 'turn the view; right-drag or Shift+drag moves it'], ['Wheel, + −', 'zoom'], ['C', 'focus camera controls; Tab between buttons, Escape to return'],
@@ -156,11 +162,12 @@ export function buildHud(root, handlers) {
   d.cardPortrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
   d.cardName = el('h2', { class: 'w3d-card-name' });
   d.cardStatus = el('div', { class: 'w3d-card-line' });
+  d.cardClose = closeBtn('Close agent card (Esc)', () => handlers.closeCard?.(), { class: 'w3d-btn w3d-close w3d-card-close' });
   // What it holds: its chain-of-command role and the rooms it administers, with the marks it wears.
   d.cardFacts = el('dl', { class: 'w3d-card-facts' });
   d.cardBody = el('div', { class: 'w3d-card-body' });
   d.card = el('section', { class: 'w3d-card', hidden: true, role: 'dialog', 'aria-label': 'Agent', 'aria-modal': 'false' },
-    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardStatus)),
+    el('div', { class: 'w3d-card-head' }, d.cardPortrait, el('div', { class: 'w3d-card-who' }, d.cardName, d.cardStatus), d.cardClose),
     d.cardFacts, d.cardBody);
 
   d.toast = el('div', { class: 'w3d-toast', role: 'status', 'aria-live': 'polite' });
@@ -175,12 +182,12 @@ export function buildHud(root, handlers) {
   d.trayList = el('ol', { class: 'w3d-tray-list', 'aria-label': 'Replies, newest first' });
   d.trayRead = el('div', { class: 'w3d-tray-read', hidden: true });
   d.tray = el('section', { id: 'w3d-tray', class: 'w3d-tray', hidden: true, role: 'dialog', 'aria-label': 'Replies to the Conductor', 'aria-modal': 'false' },
-    el('div', { class: 'w3d-chat-head' }, el('h2', { class: 'w3d-chat-title', text: 'Replies' }), button('✕', 'Close the replies (Esc)', () => handlers.replies(false))),
+    el('div', { class: 'w3d-chat-head' }, el('h2', { class: 'w3d-chat-title', text: 'Replies' }), closeBtn('Close the replies (Esc)', () => handlers.replies(false))),
     d.trayEmpty, d.trayList, d.trayRead);
   d.envelopes = el('div', { class: 'w3d-envelopes', 'aria-hidden': 'true' });
 
-  // One tip at a time, along the bottom (tips.js). × hides them; the help card shows them again.
-  d.rotipHide = button('×', 'Hide tips', () => handlers.tips(false), { class: 'w3d-btn w3d-rotip-hide' });
+  // One tip at a time, along the bottom (tips.js). ✕ hides them; the help card shows them again.
+  d.rotipHide = closeBtn('Hide tips', () => handlers.tips(false), { class: 'w3d-btn w3d-close w3d-rotip-hide' });
   d.rotip = el('div', { class: 'w3d-rotip', hidden: true }, el('p'), d.rotipHide);
 
   d.stage.append(d.canvas, d.labels, d.bubbles, d.tip, d.hint, d.map, d.log, d.dialog, d.say, d.card, d.help, d.status, d.toast, d.envelopes, d.repliesBtn, d.tray, d.rotip);

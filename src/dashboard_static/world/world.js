@@ -17,7 +17,7 @@ export async function api(path, opts = {}) {
   let body = null;
   try { body = JSON.parse(text); } catch { /* not JSON */ }
   if (r.status === 401) {
-    location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
+    location.replace(body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login');
     throw new Error('login required');
   }
   if (!r.ok) {
@@ -44,6 +44,12 @@ function roomFromHash() {
   try { return decodeURIComponent(m[1]); } catch { return null; }
 }
 
+function rememberWorld(room) {
+  try {
+    localStorage.setItem('mentis-last-page', room ? `world/${encodeURIComponent(room)}` : 'world');
+  } catch { /* storage unavailable */ }
+}
+
 function sync() {
   const slot = document.getElementById('world-slot');
   const wanted = location.hash === '#world' || location.hash.startsWith('#world/');
@@ -55,16 +61,23 @@ function sync() {
     styles();
     slot.replaceChildren();
     shown = roomFromHash();
-    current = mount(slot, { api, room: shown, systemRooms: window.MentisAgents?.SYSTEM_ROOMS });
+    current = mount(slot, {
+      api,
+      room: shown,
+      systemRooms: window.MentisAgents?.SYSTEM_ROOMS,
+      onPlaceChange: room => { shown = room; rememberWorld(room); },
+    });
   } else if (current && wanted) {
     // Already open: a new `#world/ROOM` (the Rooms page's View in World) walks into that room.
     const room = roomFromHash();
     if (room && room !== shown) current.visit(room);
+    else if (!room && shown && current.mode === 'hall') current.leaveRoom({ fromHistory: true });
     shown = room;
   }
 }
 
 window.addEventListener('hashchange', () => setTimeout(sync, 0));
+window.addEventListener('popstate', () => setTimeout(sync, 0));
 // The page redraws its main area (#app) on its own schedule: notice a new slot, or the old one going.
 new MutationObserver(() => sync()).observe(document.getElementById('app') || document.body, { childList: true });
 sync();

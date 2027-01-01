@@ -102,8 +102,8 @@ function freeSpot(placed, x, w, h, want, top, bottom) {
 }
 
 /** `systemRooms` is the dashboard's table of the daemon's own rooms (ui/agents.js). */
-export function mount(root, { api, room = null, systemRooms = {} }) {
-  const view = new WorldView(root, api, systemRooms);
+export function mount(root, { api, room = null, systemRooms = {}, onPlaceChange = null }) {
+  const view = new WorldView(root, api, systemRooms, onPlaceChange);
   view.start(room);
   return view;
 }
@@ -118,16 +118,29 @@ function clock(ts) {
 const logState = log => log.map(m => `${m.id}:${m.body?.length ?? -1}:${+m.verified}`).join();
 
 class WorldView {
-  constructor(root, api, systemRooms = {}) {
+  constructor(root, api, systemRooms = {}, onPlaceChange = null) {
     this.root = root;
     this.api = api;
     this.systemRooms = systemRooms;
+    this.onPlaceChange = onPlaceChange;
     this.stop = new AbortController();
     this.world = createWorld(systemRooms);
     this.orbit = new OrbitCamera();
     this.mode = 'island';
     this.tips = [];
     this.hall = null;
+    this.overlayStack = [];
+    this.historySeq = 0;
+    this.ignoringPops = 0;
+    this._suppressOverlayBack = false;
+    this._fromHistory = false;
+    this._pendingFromHistory = false;
+    this.cardOpener = null;
+    this.helpOpener = null;
+    this.trayOpener = null;
+    this.sayOpener = null;
+    this.dialogOpener = null;
+    this.dialogUserOpened = false;
     // The island's view to come back to from a hall; null when the island has not been shown.
     this.islandView = null;
     this.layoutKey = null;
@@ -214,8 +227,17 @@ class WorldView {
       speed: () => this.cycleSpeed(),
       replies: on => this.toggleTray(on),
       tips: on => { if (on) this.toggleHelp(false); this.setTips(on); if (on) this.announce('Tips are on.'); },
+      closeCard: () => this.closeCard(),
+      closeSay: () => this.closeSay(),
+      closeTip: () => this.closeTip(),
     });
-    this.roomPanel = new RoomPanel(d.root, this.api, this.systemRooms);
+    this.roomPanel = new RoomPanel(d.root, this.api, this.systemRooms, {
+      home: d.root,
+      onToggle: (open, opts) => {
+        if (open) this.pushOverlayHistory('roomPanel');
+        else this.popOverlayHistory('roomPanel', Boolean(opts?.fromHistory));
+      },
+    });
     // Compact role badges sit beside the agent's name in the card head (created here so hud.js stays untouched).
     d.cardBadges = el('span', { class: 'role-badges w3d-card-badges', hidden: true });
     if (d.cardName?.parentElement) {
@@ -228,10 +250,19 @@ class WorldView {
       const tip = document.getElementById('role-tip') || el('div', { id: 'role-tip', class: 'role-tip w3d-role-tip', role: 'tooltip', hidden: true });
       if (!tip.parentNode) document.body.append(tip);
       document.__hideRoleTip = bindRoleTips(document, tip);
+    } else {
+      this.bindHostedRoleTip();
     }
     // The room's active topics, over the big screen of its hall, under the bubbles.
     this.board = new TopicBoard(d.bubbles);
-    this.topicPanel = new TopicPanel(d.toast, { home: d.root, onToggle: open => d.topics.setAttribute('aria-expanded', String(open)) });
+    this.topicPanel = new TopicPanel(d.toast, {
+      home: d.root,
+      onToggle: (open, opts) => {
+        d.topics.setAttribute('aria-expanded', String(open));
+        if (open) this.pushOverlayHistory('topics');
+        else this.popOverlayHistory('topics', Boolean(opts?.fromHistory));
+      },
+    });
     this.palette = attachPalette(d.sayInput, {
       anchor: d.say,
       context: () => this.paletteContext(this.hall ? this.world.rooms.get(this.hall) : null),
@@ -256,7 +287,10 @@ class WorldView {
     observer.observe(d.stage);
     this.stop.signal.addEventListener('abort', () => observer.disconnect());
     this.resize();
+    this.initHistory(room);
+    this.bindHistory();
     this.pendingRoom = room;
+    this._pendingFromHistory = Boolean(room);
     this.feed = new Feed({
       api: (path, opts) => this.api(path, opts),
       onEvent: (event, replay) => this.onEvent(event, replay),
@@ -275,11 +309,16 @@ class WorldView {
   }
 
   dispose() {
+    this._suppressOverlayBack = true;
+    this.overlayStack.length = 0;
     this.palette?.dispose();
     this.roomPanel?.close();
     document.__hideRoleTip?.();
     const tip = document.getElementById?.('role-tip');
-    if (tip && document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
+    if (tip) {
+      tip.classList?.remove?.('w3d-role-tip');
+      if (document.body && tip.parentNode !== document.body) document.body.appendChild?.(tip);
+    }
     this.stopPlay();
     clearTimeout(this.tipTimer);
     this.stop.abort();
@@ -292,6 +331,182 @@ class WorldView {
     this.footsteps.dispose();
     this.dom?.root.remove();
     if (window.__mentisWorld === this) delete window.__mentisWorld;
+  }
+
+  /** When hosted inside index.html (which owns #role-tip), attach a top-right X close button
+   * whenever a World role badge opens #role-tip, keeping tip.textContent clean and returning
+   * focus to the badge on close. */
+  bindHostedRoleTip() {
+    const { signal } = this.stop;
+    let badgeOpener = null;
+    const decorate = e => {
+      const badge = e.target?.closest?.('.w3d-role-badge[data-role-tip]');
+      if (!badge || !this.dom?.root?.contains(badge)) return;
+      const tip = document.getElementById('role-tip');
+      if (!tip || tip.hidden) return;
+      badgeOpener = badge;
+      tip.classList.add('w3d-role-tip');
+      if (!tip.querySelector('.w3d-role-tip-close')) {
+        const text = tip.textContent;
+        const span = el('span', { class: 'w3d-role-tip-text', text });
+        const closeBtn = el('button', {
+          type: 'button',
+          class: 'w3d-btn w3d-close w3d-role-tip-close',
+          'aria-label': 'Close',
+          title: 'Close (Esc)',
+        });
+        closeBtn.addEventListener('pointerdown', ev => { ev.preventDefault(); ev.stopPropagation(); });
+        closeBtn.addEventListener('click', ev => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const back = badgeOpener;
+          badgeOpener = null;
+          document.__hideRoleTip?.();
+          this.returnFocus(back);
+        });
+        tip.replaceChildren(span, closeBtn);
+      }
+    };
+    for (const type of ['pointerover', 'pointerdown', 'focusin']) {
+      document.addEventListener(type, decorate, { signal });
+    }
+  }
+
+  /** Return keyboard focus to `opener` if it is still connected and visible, else to the World root. */
+  returnFocus(opener) {
+    const seen = opener && opener.isConnected !== false && !opener.hidden && (!opener.getClientRects || opener.getClientRects().length > 0);
+    if (seen && typeof opener.focus === 'function') opener.focus({ preventScroll: true });
+    else this.dom?.root?.focus?.({ preventScroll: true });
+  }
+
+  // ── Browser history ──────────────────────────────────────────────────────
+
+  roomFromLocation() {
+    const m = /^#world\/(.+)$/.exec(typeof location !== 'undefined' ? (location.hash || '') : '');
+    if (!m) return null;
+    try { return decodeURIComponent(m[1]); } catch { return null; }
+  }
+
+  /** Seed browser history when the World mounts: a deep link or restored `#world/ROOM` gets an
+   * island `#world` entry underneath so Back returns to the island instead of leaving the
+   * dashboard; a reload whose `history.state` already marks this hall does not duplicate it. */
+  initHistory(room) {
+    if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
+    try {
+      const existing = history.state?.mentisWorld;
+      if (room) {
+        if (existing?.mode === 'hall' && lower(existing.room ?? '') === lower(room)) {
+          this.historySeq = Math.max(this.historySeq, Number(existing.id) || 0);
+          return;
+        }
+        history.replaceState({ mentisWorld: { mode: 'island', room: null, id: ++this.historySeq } }, '', '#world');
+        if (typeof history.pushState === 'function') {
+          history.pushState({ mentisWorld: { mode: 'hall', room, id: ++this.historySeq } }, '', `#world/${encodeURIComponent(room)}`);
+        }
+      } else {
+        history.replaceState({ mentisWorld: { mode: 'island', room: null, id: ++this.historySeq } }, '', '#world');
+      }
+    } catch { /* sandboxed */ }
+  }
+
+  bindHistory() {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('popstate', e => this.onPopState(e), { signal: this.stop.signal });
+  }
+
+  pushPlaceHistory(mode, room = null, replace = false) {
+    const url = mode === 'hall' && room ? `#world/${encodeURIComponent(room)}` : '#world';
+    const state = { mentisWorld: { mode, room: mode === 'hall' ? room : null, id: ++this.historySeq } };
+    try {
+      if (replace || typeof history.pushState !== 'function') history.replaceState(state, '', url);
+      else history.pushState(state, '', url);
+    } catch { /* sandboxed */ }
+    this.onPlaceChange?.(mode === 'hall' ? room : null);
+  }
+
+  pushOverlayHistory(kind) {
+    this.overlayStack ??= [];
+    const at = this.overlayStack.indexOf(kind);
+    if (at >= 0) this.overlayStack.splice(at, 1);
+    this.overlayStack.push(kind);
+    if (typeof history === 'undefined' || typeof history.pushState !== 'function') return;
+    const room = this.mode === 'hall' ? (this.world.rooms.get(this.hall)?.name ?? this.hall) : null;
+    const url = (typeof location !== 'undefined' && location.hash) || (room ? `#world/${encodeURIComponent(room)}` : '#world');
+    try {
+      history.pushState({ mentisWorld: { mode: this.mode, room, overlay: kind, id: ++this.historySeq } }, '', url);
+    } catch { /* sandboxed */ }
+  }
+
+  popOverlayHistory(kind, fromHistory = false) {
+    if (!this.overlayStack) return;
+    const at = this.overlayStack.lastIndexOf(kind);
+    if (at < 0) return;
+    this.overlayStack.splice(at, 1);
+    if (fromHistory || this._suppressOverlayBack) return;
+    if (typeof history !== 'undefined' && typeof history.back === 'function' && history.state?.mentisWorld?.overlay === kind) {
+      this.ignoringPops = (this.ignoringPops || 0) + 1;
+      try { history.back(); } catch { this.ignoringPops = Math.max(0, this.ignoringPops - 1); }
+    }
+  }
+
+  hasOpenOverlay() {
+    if (this.overlayStack?.length) return true;
+    return Boolean(
+      this.roomPanel?.dialog?.open
+      || this.topicPanel?.isOpen
+      || this.card
+      || (this.dom?.help && !this.dom.help.hidden)
+      || this.trayOpen
+      || (this.dom?.say && !this.dom.say.hidden && this.mode !== 'hall')
+      || (this.dialogUserOpened && this.dom?.dialog && !this.dom.dialog.hidden)
+    );
+  }
+
+  closeTopOverlay(fromHistory = false) {
+    const prev = this._fromHistory;
+    this._fromHistory = fromHistory;
+    try {
+      while (this.overlayStack?.length) {
+        const top = this.overlayStack.at(-1);
+        if (top === 'roomPanel' && this.roomPanel?.dialog?.open) { this.roomPanel.close({ fromHistory }); return true; }
+        if (top === 'topics' && this.topicPanel?.isOpen) { this.topicPanel.close({ fromHistory }); return true; }
+        if (top === 'help' && this.dom?.help && !this.dom.help.hidden) { this.toggleHelp(false); return true; }
+        if (top === 'card' && this.card) { this.closeCard(); return true; }
+        if (top === 'tray' && this.trayOpen) { this.toggleTray(false); return true; }
+        if (top === 'say' && this.dom?.say && !this.dom.say.hidden && this.mode !== 'hall') { this.closeSay(); return true; }
+        if (top === 'dialog' && this.dom?.dialog && !this.dom.dialog.hidden) { this.closeDialog(); return true; }
+        this.overlayStack.pop();
+      }
+      if (this.roomPanel?.dialog?.open) { this.roomPanel.close({ fromHistory }); return true; }
+      if (this.topicPanel?.isOpen) { this.topicPanel.close({ fromHistory }); return true; }
+      if (this.dom?.help && !this.dom.help.hidden) { this.toggleHelp(false); return true; }
+      if (this.card) { this.closeCard(); return true; }
+      if (this.trayOpen) { this.toggleTray(false); return true; }
+      if (this.dom?.say && !this.dom.say.hidden && this.mode !== 'hall') { this.closeSay(); return true; }
+      if (this.dialogUserOpened && this.dom?.dialog && !this.dom.dialog.hidden) { this.closeDialog(); return true; }
+      return false;
+    } finally {
+      this._fromHistory = prev;
+    }
+  }
+
+  onPopState() {
+    const hash = typeof location !== 'undefined' ? (location.hash || '') : '';
+    if (hash !== '#world' && !hash.startsWith('#world/')) return;
+    if (this.ignoringPops > 0) { this.ignoringPops--; return; }
+    if (this.hasOpenOverlay()) {
+      this.closeTopOverlay(true);
+      return;
+    }
+    const room = this.roomFromLocation();
+    if (room) {
+      if (this.mode !== 'hall' || lower(room) !== this.hall) {
+        this._fromHistory = true;
+        try { this.visit(room); } finally { this._fromHistory = false; }
+      }
+    } else if (this.mode === 'hall') {
+      this.leaveRoom({ fromHistory: true });
+    }
   }
 
   status(text, fatal = false) {
@@ -454,14 +669,25 @@ class WorldView {
   /** Open or close the tray (`on`), or toggle it. */
   toggleTray(on = !this.trayOpen) {
     const d = this.dom;
+    const was = this.trayOpen;
+    const fromHistory = Boolean(this._fromHistory);
+    if (on && !was) this.trayOpener = typeof document !== 'undefined' ? document.activeElement : null;
     this.trayOpen = on;
     this.trayReading = null;
     d.tray.hidden = !on;
     d.trayRead.hidden = true;
     d.repliesBtn.setAttribute('aria-expanded', String(on));
     this.drawTray();
-    if (on) (d.trayList.querySelector('button') ?? d.tray.querySelector('button'))?.focus({ preventScroll: true });
-    else d.root.focus({ preventScroll: true });
+    if (on) {
+      if (!was) this.pushOverlayHistory?.('tray');
+      (d.trayList.querySelector('button') ?? d.tray.querySelector('button'))?.focus({ preventScroll: true });
+    } else if (was) {
+      this.popOverlayHistory?.('tray', fromHistory);
+      const back = this.trayOpener;
+      this.trayOpener = null;
+      if (this.returnFocus) this.returnFocus(back);
+      else d.root.focus({ preventScroll: true });
+    }
   }
 
   /** One reply whole, in the tray: the text fetched from the dashboard, put in as text. */
@@ -475,7 +701,7 @@ class WorldView {
     const note = el('p', { class: 'w3d-tray-note', text: 'Loading the whole message…' });
     const back = el('button', { type: 'button', class: 'w3d-btn', text: '◀ Replies', title: 'Back to the list (Esc)', onclick: () => this.trayBack() });
     const room = item.room != null ? this.world.rooms.get(lower(item.room)) : null;
-    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.title}`, title: 'Walk into the room in the World', onclick: () => { this.toggleTray(false); this.enterRoom(room.key); } }) : null;
+    const enter = room ? el('button', { type: 'button', class: 'w3d-btn', text: `Enter ${room.title}`, title: 'Walk into the room in the World', onclick: () => { this.enterRoom(room.key); } }) : null;
     // The dashboard's page for it, with the message marked (index.html reads `#rooms/ROOM/ID`, `#mail/AGENT/ID`).
     const href = item.id == null ? null : item.room != null ? `#rooms/${encodeURIComponent(item.room)}/${item.id}`
       : item.reason === 'direct' ? `#mail/${encodeURIComponent(item.from)}/${item.id}` : null;
@@ -617,8 +843,10 @@ class WorldView {
     this.placeAgents();
     if (this.pendingRoom && w.rooms.size) {
       const wanted = this.pendingRoom;
+      const fromHistory = Boolean(this._pendingFromHistory);
       this.pendingRoom = null;
-      this.enterRoom(lower(wanted));
+      this._pendingFromHistory = false;
+      this.enterRoom(lower(wanted), { fromHistory });
       // Opened straight into a hall: there is no island view to keep.
       if (unseen) this.islandView = null;
     }
@@ -628,8 +856,9 @@ class WorldView {
    * soon as it is (`#world/ROOM` while the World is open). */
   visit(room) {
     const key = lower(room);
-    if (this.world.rooms.has(key) && this.plots.length) this.enterRoom(key);
-    else this.pendingRoom = room;
+    const fromHistory = Boolean(this._fromHistory);
+    if (this.world.rooms.has(key) && this.plots.length) this.enterRoom(key, { fromHistory });
+    else { this.pendingRoom = room; this._pendingFromHistory = fromHistory; }
   }
 
   /** The island's plan, worked out again only when the rooms or their lots change. */
@@ -835,9 +1064,7 @@ class WorldView {
 
   // ── Rooms: entering and leaving ──────────────────────────────────────────
 
-  enterRoom(key) {
-    this.topicPanel?.close();
-    this.closeCard();
+  enterRoom(key, opts = {}) {
     const room = this.world.rooms.get(key);
     if (!room) { this.toast(`The room ${key} is gone.`, false); return; }
     if (room.secure) {
@@ -846,10 +1073,21 @@ class WorldView {
       if (i !== undefined) { this.focus = i; this.orbit.flyTo({ x: this.plots[i].x, z: this.plots[i].z, zoom: 22 }); }
       return;
     }
+    const hadOverlay = (Array.isArray(this.overlayStack) && this.overlayStack.length > 0) || Boolean(typeof history !== 'undefined' && history.state?.mentisWorld?.overlay);
+    this._suppressOverlayBack = true;
+    try {
+      this.topicPanel?.close();
+      this.closeCard();
+      if (this.trayOpen) this.toggleTray(false);
+      if (this.dom?.help && !this.dom.help.hidden) this.toggleHelp(false);
+      this.roomPanel?.close();
+      if (Array.isArray(this.overlayStack)) this.overlayStack.length = 0;
+    } finally {
+      this._suppressOverlayBack = false;
+    }
     // Kept as it is, or as a flight under way will leave it. A hall opens level.
     if (this.mode === 'island') this.islandView = { ...this.orbit.goal };
     this.orbit.level();
-    this.roomPanel?.close();
     this.music.setPlace(room.name);
     this.footsteps.reset();
     this.mode = 'hall';
@@ -875,7 +1113,8 @@ class WorldView {
     this.palette?.close();
     this.dropAsk();
     this.labelSay(room);
-    if (this.dom.stage.clientWidth > PHONE_WIDTH) this.openDialog(null, false);
+    this.dialogUserOpened = false;
+    if (this.dom.stage.clientWidth > PHONE_WIDTH) this.openDialog(null, false, { auto: true });
     this.frameHall();
     this.scene.clearFx();
     this.feed?.focusRoom(room.name);
@@ -888,7 +1127,16 @@ class WorldView {
     for (const n of this.labelNodes) n.hidden = true;
     this.announce(`Entered the room ${room.title}: ${room.members.length} members. G opens room controls, Tab opens the conversation, Enter speaks, Escape goes back.`);
     this.noteTipMode();
-    try { history.replaceState(null, '', `#world/${encodeURIComponent(room.name)}`); } catch { /* sandboxed */ }
+    if (opts?.fromHistory) {
+      try {
+        if (history.state?.mentisWorld?.room !== room.name) {
+          history.replaceState({ mentisWorld: { mode: 'hall', room: room.name, id: ++this.historySeq } }, '', `#world/${encodeURIComponent(room.name)}`);
+        }
+      } catch { /* sandboxed */ }
+      this.onPlaceChange?.(room.name);
+    } else {
+      this.pushPlaceHistory('hall', room.name, hadOverlay);
+    }
   }
 
   buildHall(room) {
@@ -983,17 +1231,28 @@ class WorldView {
     return beside ? { right: panel.offsetWidth, bottom: 0 } : { right: 0, bottom: panel.offsetHeight };
   }
 
-  leaveRoom() {
+  leaveRoom(opts = {}) {
     if (this.mode !== 'hall') return;
-    this.topicPanel?.close();
+    const hadOverlay = (Array.isArray(this.overlayStack) && this.overlayStack.length > 0) || Boolean(typeof history !== 'undefined' && history.state?.mentisWorld?.overlay);
+    this._suppressOverlayBack = true;
+    try {
+      this.topicPanel?.close();
+      this.closeCard();
+      if (this.trayOpen) this.toggleTray(false);
+      if (this.dom?.help && !this.dom.help.hidden) this.toggleHelp(false);
+      this.roomPanel?.close();
+      if (Array.isArray(this.overlayStack)) this.overlayStack.length = 0;
+    } finally {
+      this._suppressOverlayBack = false;
+    }
     this.music.setPlace(null);
     this.footsteps.reset();
     const key = this.hall;
     this.mode = 'island';
     this.hall = null;
     this.stopPlay();
-    this.closeCard();
     this.spots.clear();
+    this.dialogUserOpened = false;
     this.closeDialog();
     this.dom.stage.append(this.dom.say);
     this.dom.say.hidden = true;
@@ -1024,14 +1283,17 @@ class WorldView {
     this.islandView = null;
     this.dom.place.textContent = 'The island';
     this.dom.back.hidden = true;
-    this.roomPanel?.close();
     this.dom.controls.hidden = true;
     this.dom.topics.hidden = true;
     this.dom.scrub.hidden = true;
     this.dom.hint.hidden = true;
     this.noteTipMode();
     this.announce('Back on the island.');
-    try { history.replaceState(null, '', '#world'); } catch { /* sandboxed */ }
+    if (opts?.fromHistory) {
+      this.onPlaceChange?.(null);
+    } else {
+      this.pushPlaceHistory('island', null, hadOverlay);
+    }
   }
 
   /** How far out the camera may stand on the island. */
@@ -1575,32 +1837,45 @@ class WorldView {
 
   showTip(hit, p) {
     const tip = this.dom.tip;
+    const body = this.dom.tipBody || tip;
     // A robot in front of the screen wins the click, so it wins the pointer too.
     const onScreen = hit?.agent == null && !this.card && this.board.covers(p) && !this.agentNear(p);
     this.board.point(onScreen);
     if (!onScreen && (!hit || this.card)) { tip.hidden = true; this.dom.canvas.style.cursor = hit ? 'pointer' : ''; return; }
     this.dom.canvas.style.cursor = 'pointer';
-    tip.replaceChildren();
-    if (onScreen) tip.append(el('div', { text: 'Click to open the topics' }));
+    body.replaceChildren();
+    if (onScreen) body.append(el('div', { text: 'Click to open the topics' }));
     else if (hit.building != null && this.mode === 'island') {
       const plot = this.plots[hit.building];
       const room = plot && this.world.rooms.get(plot.key);
       if (!room) { tip.hidden = true; return; }
       const flags = [room.secure ? 'sealed vault (end-to-end encrypted)' : null, room.private ? 'private' : 'public', room.paused ? 'paused' : null].filter(Boolean).join(' · ');
-      tip.append(el('strong', { text: room.title }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
+      body.append(el('strong', { text: room.title }), el('div', { text: `${room.members.length} members · ${perMinute(room, performance.now())} msg/min` }), el('div', { class: 'w3d-tip-muted', text: flags }),
         el('div', { class: 'w3d-tip-muted', text: room.secure ? 'Its words stay inside.' : 'Click to walk in' }));
     } else if (hit.agent != null) {
       const sp = this.spriteAt[hit.agent];
       const a = sp && this.world.agents.get(sp.key);
       if (!a) { tip.hidden = true; return; }
       const rooms = [...a.rooms].map(r => this.world.rooms.get(r)?.title ?? r).slice(0, 6).join(', ');
-      tip.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
+      body.append(el('strong', { text: a.operator ? `${CONDUCTOR} (you)` : worldName(a.name, this.world.operator) }),
         el('div', { text: [presenceText({ listening: a.listening, awake: a.awake, ago: a.activeAt == null ? null : (performance.timeOrigin + performance.now() - a.activeAt) / 1000 }, a.operator), a.shared ? 'name shared by two sessions' : null, a.provider].filter(Boolean).join(' · ') }),
         el('div', { class: 'w3d-tip-muted', text: rooms || 'in no room' }));
     } else { tip.hidden = true; return; }
     tip.hidden = false;
     const { width } = this.scene.size;
     tip.style.transform = `translate(${Math.round(Math.min(p.x + 14, width - 240))}px, ${Math.round(p.y + 14)}px)`;
+  }
+
+  closeTip() {
+    const tip = this.dom?.tip;
+    if (!tip || tip.hidden) return;
+    const held = typeof document !== 'undefined' && tip.contains?.(document.activeElement);
+    tip.hidden = true;
+    this.board?.point?.(false);
+    if (held) {
+      if (this.returnFocus) this.returnFocus(null);
+      else this.dom.root.focus({ preventScroll: true });
+    }
   }
 
   // ── Input ────────────────────────────────────────────────────────────────
@@ -1774,11 +2049,11 @@ class WorldView {
     }
     // One press, one action: a held Enter or Space does not reach the World again.
     if (e.repeat && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); return; }
-    if (this.trayOpen && this.dom.tray.contains(t)) {
+    if (this.trayOpen && this.dom.tray.contains(t) && (this.overlayStack?.at(-1) ?? 'tray') === 'tray') {
       if (e.key === 'Escape') { e.preventDefault(); if (this.trayReading) this.trayBack(); else this.toggleTray(false); return; }
       if (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab') return;
     }
-    if (this.card) { this.cardKey(e); return; }
+    if (this.card && this.dom.help.hidden && !this.topicPanel?.isOpen && (!this.overlayStack?.length || this.overlayStack.at(-1) === 'card')) { this.cardKey(e); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     const dialogOpen = !this.dom.dialog.hidden;
@@ -1796,11 +2071,26 @@ class WorldView {
       case 'Escape':
         e.preventDefault();
         if (this.toastHeld) this.dismissToast();
+        else if (this.overlayStack?.length) {
+          const top = this.overlayStack.at(-1);
+          if (top === 'card' && this.card && this.card.view !== 'menu') this.cardBack();
+          else if (top === 'tray' && this.trayReading) this.trayBack();
+          else if (top === 'help' && !this.dom.help.hidden) this.toggleHelp(false);
+          else if (top === 'card' && this.card) this.closeCard();
+          else if (top === 'tray' && this.trayOpen) this.toggleTray(false);
+          else if (top === 'say' && !this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
+          else if (top === 'topics' && this.topicPanel?.isOpen) this.topicPanel.close();
+          else if (top === 'roomPanel' && this.roomPanel?.dialog?.open) this.roomPanel.close();
+          else if (top === 'dialog' && dialogOpen) this.closeDialog();
+          else { this.overlayStack.pop(); this.key(e); }
+        }
         else if (!this.dom.help.hidden) this.toggleHelp(false);
-        else if (this.trayOpen) this.toggleTray(false);
+        else if (this.card) this.cardBack();
+        else if (this.trayOpen) { if (this.trayReading) this.trayBack(); else this.toggleTray(false); }
         else if (!this.dom.say.hidden && this.mode !== 'hall') this.closeSay();
         else if (this.topicPanel?.isOpen) this.topicPanel.close();
         else if (dialogOpen) this.closeDialog();
+        else if (this.dom.tip && !this.dom.tip.hidden) this.closeTip?.();
         else if (this.followed) this.setFollow(null);
         else this.leaveRoom();
         return;
@@ -1882,7 +2172,7 @@ class WorldView {
   }
 
   /** Open the conversation at the message `id`, or at the last one; `focus` takes the keys. */
-  openDialog(id = null, focus = true) {
+  openDialog(id = null, focus = true, opts = {}) {
     if (this.mode !== 'hall') return;
     const log = this.log();
     let at = id == null ? log.length - 1 : log.findIndex(m => String(m.id) === String(id));
@@ -1890,6 +2180,11 @@ class WorldView {
     this.dIndex = at;
     this.lastLogLength = log.length;
     const opened = this.dom.dialog.hidden;
+    if (opened && !opts?.auto) {
+      this.dialogOpener = typeof document !== 'undefined' ? document.activeElement : null;
+      this.dialogUserOpened = true;
+      this.pushOverlayHistory?.('dialog');
+    }
     this.dom.dialog.hidden = false;
     this.dom.log.hidden = true;
     this.drawDialog();
@@ -1899,9 +2194,15 @@ class WorldView {
 
   closeDialog() {
     const opened = !this.dom.dialog.hidden;
+    const wasUser = Boolean(this.dialogUserOpened);
+    const back = this.dialogOpener;
+    this.dialogUserOpened = false;
+    this.dialogOpener = null;
     this.dom.dialog.hidden = true;
     this.dom.log.hidden = this.mode !== 'hall';
-    this.dom.root.focus({ preventScroll: true });
+    if (opened && wasUser) this.popOverlayHistory?.('dialog', Boolean(this._fromHistory));
+    if (this.returnFocus) this.returnFocus(back);
+    else this.dom.root.focus({ preventScroll: true });
     if (opened && this.mode === 'hall') this.frameHall();
     this.markFree();
   }
@@ -2098,10 +2399,13 @@ class WorldView {
   openCard(key) {
     const a = this.world.agents.get(key);
     if (!a) return;
+    const wasOpen = Boolean(this.card);
+    if (!wasOpen) this.cardOpener = typeof document !== 'undefined' ? document.activeElement : null;
     this.closeSay();
     this.dom.tip.hidden = true;
     this.card = { key, name: a.name, view: 'menu', pending: null, info: null };
     this.dom.card.hidden = false;
+    if (!wasOpen) this.pushOverlayHistory?.('card');
     this.drawCard();
     this.agentInfo(a.name).then(info => {
       if (this.card?.key !== key || !info) return;
@@ -2112,14 +2416,18 @@ class WorldView {
 
   closeCard() {
     if (!this.card) return;
+    const back = this.cardOpener;
+    this.cardOpener = null;
     this.card = null;
     this.dom.card.hidden = true;
-    if (document.__hideRoleTip) document.__hideRoleTip();
-    else {
+    if (typeof document !== 'undefined' && document.__hideRoleTip) document.__hideRoleTip();
+    else if (typeof document !== 'undefined') {
       const tip = document.getElementById?.('role-tip');
       if (tip) tip.hidden = true;
     }
-    this.dom.root.focus({ preventScroll: true });
+    this.popOverlayHistory?.('card', Boolean(this._fromHistory));
+    if (this.returnFocus) this.returnFocus(back);
+    else this.dom.root.focus({ preventScroll: true });
   }
 
   /** Esc in the card: from a confirmation or a whisper back to the menu, from the menu out. */
@@ -2400,6 +2708,11 @@ class WorldView {
     this.labelSay(room);
     // In a hall with the conversation closed, the box is the conversation's: open it.
     if (room && d.dialog.hidden) this.openDialog(null, false);
+    const wasFloatingClosed = !room && d.say.hidden;
+    if (wasFloatingClosed) {
+      this.sayOpener = typeof document !== 'undefined' ? document.activeElement : null;
+      this.pushOverlayHistory?.('say');
+    }
     d.say.hidden = false;
     if (!room && !d.sayInput.value) d.sayInput.value = '/broadcast ';
     d.sayInput.focus();
@@ -2409,8 +2722,13 @@ class WorldView {
   closeSay() {
     this.palette?.close();
     this.dropAsk();
+    const wasFloatingOpen = this.mode !== 'hall' && !this.dom.say.hidden;
     if (this.mode !== 'hall') this.dom.say.hidden = true;
-    this.dom.root.focus({ preventScroll: true });
+    const back = this.sayOpener;
+    this.sayOpener = null;
+    if (wasFloatingOpen) this.popOverlayHistory?.('say', Boolean(this._fromHistory));
+    if (this.returnFocus) this.returnFocus(back);
+    else this.dom.root.focus({ preventScroll: true });
   }
 
   send(input) {
@@ -2511,10 +2829,22 @@ class WorldView {
   }
 
   toggleHelp(on = this.dom.help.hidden) {
-    if (on) this.topicPanel?.close();
+    const wasOpen = !this.dom.help.hidden;
+    if (on) {
+      if (!wasOpen) this.helpOpener = typeof document !== 'undefined' ? document.activeElement : null;
+      this.topicPanel?.close();
+    }
     this.dom.help.hidden = !on;
-    if (on) (this.dom.helpClose ?? this.dom.help.querySelector('button'))?.focus();
-    else this.dom.root.focus({ preventScroll: true });
+    if (on) {
+      if (!wasOpen) this.pushOverlayHistory?.('help');
+      (this.dom.helpCloseTop ?? this.dom.helpClose ?? this.dom.help.querySelector('button'))?.focus();
+    } else if (wasOpen) {
+      this.popOverlayHistory?.('help', Boolean(this._fromHistory));
+      const back = this.helpOpener;
+      this.helpOpener = null;
+      if (this.returnFocus) this.returnFocus(back);
+      else this.dom.root.focus({ preventScroll: true });
+    }
   }
 
   /**

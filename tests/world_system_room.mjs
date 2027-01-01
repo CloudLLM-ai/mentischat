@@ -246,7 +246,7 @@ test('the hall, the room list and the box call it by its title, and other rooms 
   v.drawDialog();
   assert.equal(v.dom.chatTitle.textContent, TITLE);
   assert.match(viewSource, /this\.dom\.place\.textContent = room\.title;/);
-  assert.match(viewSource, /history\.replaceState\(null, '', `#world\/\$\{encodeURIComponent\(room\.name\)\}`\)/);
+  assert.match(viewSource, /#world\/\$\{encodeURIComponent\(room\.name\)\}/);
 });
 
 test('the World card tells the Kick all result with the title', async () => {

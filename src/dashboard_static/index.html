@@ -208,7 +208,7 @@ async function api(path, opts = {}) {
   let body = null;
   try { body = JSON.parse(text); } catch (_) {}
   if (r.status === 401) {
-    if (!state.backups.waiting) location.href = body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login';
+    if (!state.backups.waiting) location.replace(body && body.error === 'setup_required' ? '/dashboard/setup' : '/dashboard/login');
     throw Object.assign(new Error('login required'), { code: 'login_required' });
   }
   if (!r.ok) {

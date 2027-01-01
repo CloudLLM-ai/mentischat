@@ -72,6 +72,27 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
       box.textContent = errors[code] || 'Try again';
       box.hidden = false;
     }
+    const form = document.querySelector('form');
+    if (form && typeof fetch === 'function') {
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const btn = form.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = true;
+        try {
+          const r = await fetch(form.action, {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: new URLSearchParams(new FormData(form)),
+          });
+          if (r.redirected && new URL(r.url, location.href).origin === location.origin) {
+            location.replace(r.url);
+            return;
+          }
+        } catch (_) { /* fall through to native submit */ }
+        if (btn) btn.disabled = false;
+        form.submit();
+      });
+    }
   </script>
 </body>
 </html>

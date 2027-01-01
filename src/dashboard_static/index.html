@@ -3479,6 +3479,20 @@ document.addEventListener('keydown', ev => {
   }
 });
 
+// The text of a side-menu unread badge for `count` waiting messages: "N unread" up to two digits,
+// then the number alone, abbreviated from a thousand on (1.2k, 12k, 1.5M), never rounded up, so it
+// fits the side menu. The badge's overlay and its hidden label keep the full number.
+function navUnreadText(count) {
+  const c = Math.max(0, Math.floor(Number(count) || 0));
+  if (c < 100) return `${c} unread`;
+  for (const [size, unit] of [[1e9, 'B'], [1e6, 'M'], [1e3, 'k']]) {
+    if (c < size) continue;
+    const v = c / size;
+    return `${v < 10 ? Math.floor(v * 10) / 10 : Math.floor(v)}${unit}`;
+  }
+  return String(c);
+}
+
 // The status window of the side menu: the party's size, the rooms, the
 // unread mail and the time.
 function showTotals(o) {
@@ -3496,7 +3510,7 @@ function showTotals(o) {
     if (waiting) {
       if (el.setAttribute) el.setAttribute('data-role-tip', tip);
       else (el.dataset ??= {}).roleTip = tip;
-      el.innerHTML = `<span aria-hidden="true">${n(waiting)} unread</span><span class="visually-hidden">, ${tip}</span>`;
+      el.innerHTML = `<span aria-hidden="true">${navUnreadText(waiting)}</span><span class="visually-hidden">, ${tip}</span>`;
     } else {
       if (el.removeAttribute) el.removeAttribute('data-role-tip');
       else if (el.dataset) delete el.dataset.roleTip;

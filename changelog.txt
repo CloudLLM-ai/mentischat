@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(dashboard, world): The World hall Manage dialog shows each role badge as the same compact chip as the agent cards, inline after the name; the side menu's unread badges stay inside the menu (past 99 the number alone, then 1.2k, with the full count in the overlay); and dialog titles wrap long backup or room names instead of running past the border. Tests: tests/ui_polish.mjs.
   - fix(world): Back never lands on a dead history entry in the 3D World after closing a window that another window covered, reloading with a window open, or entering or leaving a room with several windows open, and a Back the World started that never arrives no longer swallows the next one. Tests: tests/world_history.mjs.
   - fix(world): Opening an agent card moves the keyboard focus straight into the card instead of passing it through the World first. Tests: tests/world_close.mjs.
   - feat(world): Add the Chiefs-Mansion neoclassical building and oval office hall interior for the chiefs-mansion system room, on a dedicated wide lot across from Leaders-League Stadium. Tests: tests/world_mansion.mjs.

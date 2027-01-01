@@ -202,7 +202,7 @@ tr.clickable:hover > td:first-child::before, tr.clickable:focus-visible > td:fir
   body:not(.title-screen) { padding-left: 244px; }
   body:not(.title-screen) nav { position: fixed; left: 0; top: 0; bottom: 0; width: 244px; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 16px; padding: 22px 6px 18px 20px; overflow-y: auto; background: none; border: 0; box-shadow: none; }
   body:not(.title-screen) .brand { padding-left: 4px; font-size: 1.3rem; }
-  body:not(.title-screen) .nav-links { flex-direction: column; padding: 12px 10px; margin-right: 8px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
+  body:not(.title-screen) .nav-links { flex-direction: column; flex-wrap: nowrap; padding: 12px 10px; margin-right: 8px; background: var(--window); border: 2px solid var(--silver); border-radius: 7px; box-shadow: var(--rim), var(--drop); }
   body:not(.title-screen) .nav-links a { padding: 9px 4px 9px 36px; }
   body:not(.title-screen) .nav-links a::before { left: 13px; }
   body:not(.title-screen) .hud { display: grid; gap: 9px; margin: 0 8px 0 0; padding: 14px 15px; }
@@ -650,7 +650,8 @@ select option { background: var(--panel); }
 .modal { display: flex; flex-direction: column; width: 100%; max-width: 860px; max-height: 80vh; }
 .modal, dialog[open] { animation: unfold 0.18s steps(6) both; }
 .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 2px dashed var(--edge-mid); }
-.modal-head strong { font-family: var(--px-sm); color: var(--text); }
+/* A title names a backup archive or an agent: a long unbroken name wraps inside the border. */
+.modal-head strong { min-width: 0; overflow-wrap: anywhere; font-family: var(--px-sm); color: var(--text); }
 .modal-head span { display: flex; gap: 8px; }
 .modal-body { margin: 0; padding: 16px; overflow: auto; font-family: var(--mono); font-size: 0.87rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 dialog { width: min(90vw, 720px); margin: auto; padding: 0; color: var(--text); }
@@ -659,7 +660,10 @@ dialog textarea { display: block; width: calc(100% - 32px); margin: 16px; font-f
 
 /* ── Agents page, the totals' links and the confirm window ────────────── */
 .hud-row { position: relative; }
-.nav-links .nav-count { margin: 0 0 0 4px; padding: 0 5px 1px; font-size: 0.72rem; line-height: 1.45; flex: none; }
+/* The link may be narrower than its text, and the badge shrinks with an ellipsis rather than run past the
+   side menu's edge; the count is abbreviated past two digits anyway, with the full number in its overlay. */
+.nav-links a { min-width: 0; }
+.nav-links .nav-count { margin: 0 0 0 4px; padding: 0 5px 1px; font-size: 0.72rem; line-height: 1.45; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .hud-link { color: inherit; text-decoration: none; }
 .hud-link::after { content: ""; position: absolute; inset: -4px -6px; }
 .hud-row:hover, .hud-row:focus-within { background: rgba(143, 176, 255, 0.16); }

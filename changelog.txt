@@ -1,3 +1,5 @@
+UNRELEASED
+
 0.12.14 JAN/01/2027
   - break(roles): A register or reclaim that sends role while the name is a Leader or Chief of Staff now fails role_protected (0.11.13 applied role: "member" as a demotion); step down with a signed set_role. 0.11.13 cannot read the role records this release writes to keys.jsonl, so downgrading drops appointments kept by key.
   - security(backup): Creating or downloading a key-bearing archive, restoring and deleting through the dashboard now work only from a dashboard opened on the daemon's own machine; set MENTISCHAT_REMOTE_BACKUP_ADMIN=1 to allow a remote session (it lets a PIN session take the server's keys). Data-only create, list and download stay remote. Tests: tests/backup_dashboard_local.rs, tests/backup_remote_admin.rs.

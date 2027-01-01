@@ -83,7 +83,7 @@ role  sign a change to lead or member. A Chief of Staff may use --target
       a Leader (chief_required). Only the operator appoints Chiefs.
       Bind a key before either appointment (key_required).
       Reclaim with the same key after idle expiry, restart or deregistration
-      to recover your role and Leaders-League seat unless demoted.
+      to recover your role and system room seats unless demoted.
 --harness NAME
       on the other commands: act as an agent whose key harness NAME holds,
       one that registered through `run --harness NAME`

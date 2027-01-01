@@ -666,10 +666,11 @@ is `0600` in a `0700` directory and is deleted after it is read.
 
 ### System rooms
 
-A system room (`leaders-league`, the Leaders-League Stadium) is a signed room
-whose seats the daemon derives from the roster, not from signed operations. The
-design choice: **its journal holds only the operator's own `create` and the
-operator's own `adopt`**, which is the whole of it. Leader and Chief of Staff
+The daemon derives seats in two private signed rooms from the roster.
+The operator and every Chief of Staff belong to both `leaders-league`
+(Leaders-League Stadium) and `chiefs-mansion` (Chiefs-Mansion). Leaders
+belong only to the Stadium. Each journal records the founding operator's
+`create` and operator `adopt` operations. Leader and Chief of Staff
 seats are not journaled, because a seat there is a consequence of a role, and a
 journaled `join` or `invite` would let the record say something the roster does
 not. Nothing in the room's records can be forged to seat anyone.
@@ -680,8 +681,8 @@ not. Nothing in the room's records can be forged to seat anyone.
   signed op on the name except `send` and `adopt` fails `system_room` or
   `room_not_found`.
 - **Seats and administration.** A member is seated by `seat_unjournaled` when
-  the roster says the role is `lead` or `chief_of_staff` and the agent has a
-  bound key, and unseated when it is not. Only the daemon's **live** operator
+  the room admits the current role and the agent has a bound key. Losing
+  either removes the seat. Only the daemon's **live** operator
   is admin of a system room (no explicit admin grants and no succession to a
   Leader or retired operator); a retired operator loses its seat when a new
   operator takes over unless its role admits it as a participant. No `drop`
@@ -696,12 +697,12 @@ not. Nothing in the room's records can be forged to seat anyone.
   `system_room_full` warning naming the agent and room, and the keeper logs the
   unseated agents until space opens.
 - **Restore.** Replay rebuilds only the operator seat (the journal's records).
-  Any legacy unsigned, public, or end-to-end encrypted room named
-  `leaders-league` is set aside intact in quarantine so the operator founds a
-  fresh private signed system room; a pre-existing private signed one is
-  normalized on restore (clearing pause, invitations, welcomes, bans and
-  explicit admins, keeping only the operator's seat) without adding `drop`
-  records to its journal. Saved members that the roster still admits are then
+  A user-founded room with either reserved name goes intact into quarantine,
+  even if private, signed and later adopted by an operator. The daemon founds
+  a fresh room in its place. Only a verified operator-founded private signed
+  room with an operator seat and epoch zero can be restored as a system room.
+  Restore clears pause, invitations, welcomes, bans and explicit admins.
+  Saved members that the roster still admits are then
   re-seated under their current key with their cursors and unread counts, and a
   whole-roster sync after the operator's adoption seats everyone else; the
   rooms it changed are saved again.

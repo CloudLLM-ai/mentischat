@@ -77,6 +77,7 @@ pub mod timing;
 pub mod tools;
 pub mod topics;
 pub mod tui;
+pub mod update;
 pub mod welcome;
 pub mod ws;
 

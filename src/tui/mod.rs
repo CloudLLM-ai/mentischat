@@ -50,6 +50,7 @@ pub use mail::{execute_mail_action, MailAction, MailOutcome, MailPane};
 mod log_buffer;
 mod painter;
 mod quit;
+use quit::Question;
 pub mod rooms;
 mod terminal;
 
@@ -506,8 +507,8 @@ pub struct Dashboard {
     removal: Option<agents::Removal>,
     /// The open question about a kick or a ban.
     expulsion: Option<expel::Expulsion>,
-    /// The quit question is open and takes every key.
-    confirm_quit: bool,
+    question: Option<Question>,
+    updates: Option<Arc<crate::update::Updates>>,
     agent_status: Option<(bool, String)>,
     room_handler: Option<RoomActionHandler>,
     read_handler: Option<RoomReadHandler>,
@@ -663,6 +664,22 @@ fn agent_header_hits(
 }
 
 impl Dashboard {
+    /// Enable update controls on the local operator console. A detached
+    /// dashboard has no coordinator and cannot initiate an installation.
+    pub fn with_updates(mut self, updates: Arc<crate::update::Updates>) -> Self {
+        self.updates = Some(updates);
+        self
+    }
+
+    fn update_ready(&self) -> bool {
+        self.updates.as_ref().is_some_and(|u| {
+            let status = u.status();
+            status["available"] == true
+                && status["canUpdate"] == true
+                && matches!(status["state"].as_str(), Some("idle" | "failed"))
+        })
+    }
+
     /// A view with no logs or agents yet, focused on the log pane, using a
     /// default [`RuntimeConfig`].
     pub fn new(info: Info) -> Self {
@@ -736,7 +753,8 @@ impl Dashboard {
             agent_remover: None,
             removal: None,
             expulsion: None,
-            confirm_quit: false,
+            question: None,
+            updates: None,
             agent_status: None,
             room_handler: None,
             read_handler: None,
@@ -1051,13 +1069,33 @@ impl Dashboard {
                 Span::styled(spaced(chat), bold(Color::Cyan)),
             ])]
         };
-        let block = panel(false).title_top(
+        let mut block = panel(false).title_top(
             Line::from(Span::styled(
                 format!(" v{} ", self.info.version),
                 Style::new().add_modifier(Modifier::BOLD),
             ))
             .right_aligned(),
         );
+        if let Some(updates) = &self.updates {
+            let status = updates.status();
+            let text = match status["state"].as_str() {
+                Some("installing") => "Installing update…".into(),
+                Some("restarting") => "Restarting…".into(),
+                Some("failed") => status["error"].as_str().unwrap_or_default().to_owned(),
+                _ if status["available"] == true => format!(
+                    "update {} available",
+                    status["latest"].as_str().unwrap_or_default()
+                ),
+                _ => String::new(),
+            };
+            if !text.is_empty() {
+                block = block.title_top(Line::styled(text, bold(Color::Yellow)))
+            }
+            if self.update_ready() {
+                block =
+                    block.title_bottom(Line::styled(" U Update and restart ", bold(Color::Yellow)))
+            }
+        }
         f.render_widget(
             Paragraph::new(lines)
                 .alignment(Alignment::Center)
@@ -2671,8 +2709,18 @@ impl Dashboard {
             ]
         };
         let needs_restart = self.config.needs_restart();
-        let pane_hints: Vec<[Span; 2]> = if self.confirm_quit {
-            vec![hint("y", "quit"), hint("n/Esc", "cancel")]
+        let pane_hints: Vec<[Span; 2]> = if self.question.is_some() {
+            vec![
+                hint(
+                    "y",
+                    if self.question == Some(Question::Update) {
+                        "update"
+                    } else {
+                        "quit"
+                    },
+                ),
+                hint("n/Esc", "cancel"),
+            ]
         } else if self.removal.is_some() {
             vec![hint("y", "remove"), hint("n/Esc", "cancel")]
         } else if let Some(verb) = self.expulsion_verb() {
@@ -2759,7 +2807,7 @@ impl Dashboard {
             && self.room_prompt.is_none()
             && self.removal.is_none()
             && self.expulsion.is_none()
-            && !self.confirm_quit
+            && self.question.is_none()
         {
             common.push(hint("Tab", "next pane"));
             common.push(hint("e", if self.show_env { "hide env" } else { "env" }));
@@ -3774,7 +3822,7 @@ impl Dashboard {
     /// the popup or pane. Nothing is clicked or scrolled while the quit
     /// question is open.
     pub fn on_mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
-        if self.confirm_quit {
+        if self.question.is_some() {
             return;
         }
         if self.removal.is_some() {
@@ -4017,7 +4065,7 @@ impl Dashboard {
     /// the quit question (which `q`, or `Esc` with nothing left to close,
     /// asks), `Ctrl-C` at once, or a confirmed restart `R`.
     pub fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        if self.confirm_quit {
+        if self.question.is_some() {
             return self.answer_quit(code, mods);
         }
         if self.removal.is_some() {
@@ -4096,7 +4144,8 @@ impl Dashboard {
                 };
                 self.refilter_logs();
             }
-            KeyCode::Char('q') => self.confirm_quit = true,
+            KeyCode::Char('U') if self.update_ready() => self.question = Some(Question::Update),
+            KeyCode::Char('q') => self.question = Some(Question::Quit),
             KeyCode::Esc => {
                 if self.show_env {
                     self.show_env = false;
@@ -4105,7 +4154,7 @@ impl Dashboard {
                     }
                     return false;
                 }
-                self.confirm_quit = true;
+                self.question = Some(Question::Quit);
             }
             KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Char('1') => {

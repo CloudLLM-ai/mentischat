@@ -112,7 +112,7 @@ impl Dashboard {
             self.activity.paste(text);
             return;
         }
-        if self.confirm_quit
+        if self.question.is_some()
             || self.overlay.is_some()
             || self.log_popup.is_some()
             || self.removal.is_some()

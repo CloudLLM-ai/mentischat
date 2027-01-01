@@ -611,6 +611,7 @@ pub(crate) fn listener_router(bus: Arc<Bus>, config: DashboardConfig, remote: bo
             crate::backup::api::routes(ctx.bus.clone(), true)
                 .route_layer(middleware::from_fn_with_state(ctx.clone(), mark_local)),
         )
+        .merge(crate::update::routes(ctx.bus.clone(), true))
         .route("/overview", get(api_overview))
         .route("/activity", get(api_activity))
         .route("/logs", get(api_logs))

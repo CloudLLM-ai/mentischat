@@ -480,6 +480,12 @@ async fn posts_must_come_from_the_dashboard_itself() {
         )
         .await;
         assert_eq!(r.status, want, "{origin:?} csrf={csrf}");
+        if want == 403 {
+            for path in ["/dashboard/api/update", "/dashboard/api/update/check"] {
+                let request = post_json(path, Some(&cookie), json!({}), origin, csrf);
+                assert_eq!(send(&app, request).await.status, 403, "{path}");
+            }
+        }
     }
     let mut req = post_json("/dashboard/api/previews", Some(&cookie), on, None, true);
     req.headers_mut()

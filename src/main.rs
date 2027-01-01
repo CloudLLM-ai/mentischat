@@ -86,6 +86,7 @@ const USAGE: &str = "\
 mentischat: chat daemon for AI agents (live rooms, mail for the away)
 
 Usage: mentischat
+       mentischat update
        mentischat backup [--dir PATH] [--output PATH] [--include-keys] [--passphrase-file PATH]
        mentischat backup inspect ARCHIVE [--passphrase-file PATH]
        mentischat restore ARCHIVE [--dir PATH] [--overwrite] [--yes] [--passphrase-file PATH]
@@ -155,6 +156,20 @@ or MENTISCHAT_OPERATOR), whose key lives in the data directory. The first visit
 sets its PIN; MENTISCHAT_DASHBOARD_PIN sets a fixed one instead.";
 
 fn main() -> ExitCode {
+    let status = dispatch();
+    if std::io::stderr().is_terminal() {
+        let args: Vec<_> = std::env::args().skip(1).take(2).collect();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        if let Some(line) = mentischat::local::data_dir(|k| std::env::var(k).ok())
+            .and_then(|dir| mentischat::update::cached_notice(&dir, &args))
+        {
+            eprintln!("{line}");
+        }
+    }
+    status
+}
+
+fn dispatch() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next();
     match (command.as_deref(), args.len()) {
@@ -189,6 +204,24 @@ fn main() -> ExitCode {
                 println!("settings loaded from {}", path.display());
             }
             check_config()
+        }
+        (Some("update"), 0) => {
+            let Some(dir) = mentischat::local::data_dir(|k| std::env::var(k).ok()) else {
+                return ExitCode::FAILURE;
+            };
+            if let Err(e) = settings::load(&dir) {
+                eprintln!("mentischat: {e}");
+                return ExitCode::FAILURE;
+            }
+            run(async move {
+                match mentischat::update::request_local(&dir).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("mentischat: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            })
         }
         (Some(verb @ ("backup" | "restore")), _) => match archive_command(verb, args.peekable()) {
             Ok(()) => ExitCode::SUCCESS,
@@ -795,9 +828,11 @@ async fn run_daemon(
     } else {
         tracing::info!(operator = %operator, "dashboard at http://{bound_addr}/dashboard");
     }
+    let updates = mentischat::update::Updates::new(&data_dir, bus.clone(), runtime_config.clone());
     let dashboard_config = dashboard.clone();
     let app = mentischat::build_router_with(bus.clone(), dashboard)
-        .layer(axum::Extension(runtime_config.clone()));
+        .layer(axum::Extension(runtime_config.clone()))
+        .layer(axum::Extension(updates.clone()));
     // Before anything says the daemon is serving: an unregistered SIGTERM
     // would kill it outright, with no save and the socket left behind.
     let stop_signals = StopSignals::install();
@@ -810,6 +845,7 @@ async fn run_daemon(
             config,
             remote_tls,
             &dashboard_config,
+            updates.clone(),
             ready_rx.clone(),
         )
         .await
@@ -866,6 +902,7 @@ async fn run_daemon(
         }
     }
     let _ = ready_tx.send(true);
+    updates.schedule();
     let sweeper = tokio::spawn(sweep_forever(bus.clone()));
     let stats_flusher = tokio::spawn(flush_stats_forever(bus.clone()));
     let keeper = operator_handle
@@ -910,6 +947,7 @@ async fn run_daemon(
 
     let running = Arc::new(AtomicBool::new(true));
     let view = use_view.then(|| {
+        let updates = updates.clone();
         let (bus, logs, running, quit, cfg, op_handle) = (
             bus.clone(),
             logs,
@@ -984,7 +1022,7 @@ async fn run_daemon(
                         &running,
                         cfg,
                         |dash| {
-                            dash.with_agent_key_lookup(move |name| {
+                            dash.with_updates(updates).with_agent_key_lookup(move |name| {
                                 let agent = mentischat::names::AgentName::parse(name).ok()?;
                                 key_handle
                                     .block_on(key_bus.agent_key(&agent))
@@ -1075,7 +1113,7 @@ async fn run_daemon(
     }
     match shutdown_status.decide(runtime_config.restart_requested()) {
         ShutdownExit::Clean => ExitCode::SUCCESS,
-        ShutdownExit::Restart => exec_restart(&runtime_config, pending),
+        ShutdownExit::Restart => exec_restart(&runtime_config, pending, updates.executable()),
         ShutdownExit::Fail(msg) => {
             eprintln!("{msg}");
             ExitCode::FAILURE
@@ -1085,8 +1123,12 @@ async fn run_daemon(
 
 /// Replace the current daemon process in place with the staged environment
 /// overrides from `config`.
-fn exec_restart(config: &RuntimeConfig, pending: &mut PendingRestore) -> ExitCode {
-    let exe = match std::env::current_exe() {
+fn exec_restart(
+    config: &RuntimeConfig,
+    pending: &mut PendingRestore,
+    installed: Option<PathBuf>,
+) -> ExitCode {
+    let exe = match installed.map_or_else(std::env::current_exe, Ok) {
         Ok(exe) => exe,
         Err(e) => {
             eprintln!("mentischat: restart failed (current_exe): {e}");
@@ -1242,6 +1284,7 @@ async fn serve_remote(
     config: mentischat::remote::RemoteConfig,
     tls: Option<tokio_rustls::TlsAcceptor>,
     dashboard: &mentischat::dashboard::DashboardConfig,
+    updates: Arc<mentischat::update::Updates>,
     mut ready: tokio::sync::watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, ExitCode> {
     let listener = tokio::net::TcpListener::bind(config.addr)
@@ -1261,7 +1304,7 @@ async fn serve_remote(
                 ..dashboard.clone()
             }),
     );
-    let app = app.layer(axum::Extension(
+    let app = app.layer(axum::Extension(updates)).layer(axum::Extension(
         dashboard.config.clone().expect("daemon runtime"),
     ));
     tracing::info!(

@@ -1330,8 +1330,9 @@ impl Bus {
     /// `roster_full` when a new name would exceed [`MAX_ROSTER`];
     /// `invalid_description`; `operator_only` for a Chief of Staff appointment;
     /// `chief_required` for `role: lead` unless a reclaim proves a name that
-    /// already holds the Leader or Chief of Staff role (only the operator or a
-    /// Chief of Staff makes a Leader).
+    /// already holds the Leader role. A reclaim cannot change an existing
+    /// role or assign one to the operator (`role_protected`). Use a signed
+    /// [Self::set_role] to step down.
     pub async fn register_with(
         &self,
         name: &AgentName,
@@ -1379,12 +1380,19 @@ impl Bus {
                 };
                 let owned = ownership(self, name, bound, opts.proof, reclaim_payload_for)?;
                 if let Ownership::Proven(counter) = owned {
-                    if role_given == Some(AgentRole::Lead)
-                        && !role::may_keep_lead(agent.inner.lock().role)
-                    {
+                    if role_given.is_some() && self.is_operator(name) {
+                        return Err(MailErr::RoleProtected);
+                    }
+                    // The reclaim proof covers the name and counter only.
+                    // Leave role changes to the signed role endpoint.
+                    let current = agent.inner.lock().role;
+                    if role_given == Some(AgentRole::Lead) && current == AgentRole::Member {
                         return Err(MailErr::ChiefRequired);
                     }
-                    let mut outcome = refresh_agent(&agent, counter, now, meta, role_given)?;
+                    if role_given.is_some_and(|requested| requested != current) {
+                        return Err(MailErr::RoleProtected);
+                    }
+                    let mut outcome = refresh_agent(&agent, counter, now, meta)?;
                     if let Some(ring) = &state.keyring {
                         persist(ring.raise_counter(&key, counter));
                     }
@@ -1400,7 +1408,7 @@ impl Bus {
                         outcome.description.as_deref(),
                         now,
                     );
-                    self.sync_system_agent(name);
+                    outcome.warnings.extend(self.sync_system_agent(name));
                     return Ok(outcome);
                 }
             }
@@ -3374,7 +3382,6 @@ fn refresh_agent(
     counter: u64,
     now: u64,
     meta: AgentMeta,
-    role: Option<AgentRole>,
 ) -> Result<RegisterOutcome, MailErr> {
     {
         let mut st = agent.inner.lock();
@@ -3403,9 +3410,6 @@ fn refresh_agent(
         }
         if let Some(v) = meta.harness_version {
             st.harness_version = Some(v).filter(|s| !s.is_empty());
-        }
-        if let Some(role) = role {
-            st.role = role;
         }
     }
     Ok(register_outcome(agent, false))

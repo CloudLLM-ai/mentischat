@@ -111,3 +111,41 @@ async fn signed_role_requires_current_chief_and_protects_peers() {
         .unwrap();
     assert_eq!(apply(pending).await, Err("chief_required"));
 }
+
+#[tokio::test]
+async fn operator_role_is_protected_on_reclaim() {
+    let (_d, bus) = common::fresh_bus("protected");
+    let agent = name("Boss");
+    bus.register(&agent).await.unwrap();
+    let keys = bind_key(&bus, "Boss", 1).await;
+    bus.set_operator(&agent, keys.public()).unwrap();
+    let mut opts = proven_reclaim(&keys, "Boss", 1);
+    opts.role = Some(AgentRole::Lead);
+    assert_eq!(
+        bus.register_with(&agent, opts).await.unwrap_err().code(),
+        "role_protected"
+    );
+}
+
+#[tokio::test]
+async fn chief_reclaim_cannot_step_down() {
+    let (_d, bus) = common::fresh_bus("chief_reclaim");
+    let agent = name("Vega");
+    bus.register(&agent).await.unwrap();
+    let keys = bind_key(&bus, "Vega", 1).await;
+    bus.operator_set_role(&agent, AgentRole::ChiefOfStaff)
+        .await
+        .unwrap();
+    for role in [AgentRole::Member, AgentRole::Lead] {
+        let mut opts = proven_reclaim(&keys, "Vega", 1);
+        opts.role = Some(role);
+        assert_eq!(
+            bus.register_with(&agent, opts).await.unwrap_err().code(),
+            "role_protected"
+        );
+    }
+    assert_eq!(
+        bus.whois(&agent).await.unwrap().role,
+        Some(AgentRole::ChiefOfStaff)
+    );
+}

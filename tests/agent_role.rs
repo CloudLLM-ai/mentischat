@@ -106,10 +106,10 @@ fn test_role_words_and_the_invalid_role_code() {
 }
 
 /// A proven reclaim cannot make a Leader, but a Leader the operator made
-/// keeps the role by asking for it or leaving it out; `member` clears it, and
-/// the agent cannot then take it back.
+/// keeps the role by asking for it or leaving it out. Only a signed role
+/// change can step down.
 #[tokio::test]
-async fn test_reregistering_changes_the_role() {
+async fn test_reregistering_preserves_the_role() {
     let (_d, bus) = common::fresh_bus("rereg");
     bus.register(&name("Vega")).await.unwrap();
     let keys = bind_key(&bus, "Vega", 1).await;
@@ -139,8 +139,19 @@ async fn test_reregistering_changes_the_role() {
     let out = bus
         .register_with(&name("Vega"), with(7, Some(AgentRole::Member)))
         .await
-        .unwrap();
-    assert_eq!(out.role, None, "member clears it");
+        .unwrap_err();
+    assert_eq!(out.code(), "role_protected");
+    assert_eq!(
+        bus.whois(&name("Vega")).await.unwrap().role,
+        Some(AgentRole::Lead)
+    );
+    bus.set_role(
+        &name("Vega"),
+        AgentRole::Member,
+        Some(role_proof(&keys, "Vega", 7, "member")),
+    )
+    .await
+    .unwrap();
     let err = bus
         .register_with(&name("Vega"), with(8, Some(AgentRole::Lead)))
         .await
@@ -555,6 +566,9 @@ async fn role_save_warnings() {
     };
     let registered =
         serde_json::to_value(bus.register_with(&name("Deneb"), member).await.unwrap()).unwrap();
+    bus.operator_set_role(&name("Vega"), AgentRole::Lead)
+        .await
+        .unwrap();
     let reclaimed = serde_json::to_value(
         bus.register_with(
             &name("Vega"),

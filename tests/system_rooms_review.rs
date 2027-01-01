@@ -1106,6 +1106,15 @@ async fn test_live_seat_cap_reports_warning_and_seats_when_space_opens() {
         "cannot exceed MAX_ROOM_MEMBERS"
     );
 
+    let reclaimed = bus
+        .register_with(
+            &name("OverflowLead"),
+            common::proven_reclaim(&extra.keys, "OverflowLead", extra.next()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.warnings, outcome.warnings);
+
     // Free one seat by demoting the first Leader; keeper sync now seats OverflowLead.
     bus.operator_set_role(&name(&label_of(0)), AgentRole::Member)
         .await

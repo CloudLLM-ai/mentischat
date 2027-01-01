@@ -200,9 +200,9 @@ pub struct Registration {
     /// Harness/client version, e.g. `2.1.0` (`None` keeps stored, `Some("")`
     /// clears).
     pub harness_version: Option<String>,
-    /// The agent's [`AgentRole`]: `None` keeps the stored one,
-    /// `Some(AgentRole::Member)` clears it, `Some(AgentRole::Lead)` announces
-    /// the agent as a lead.
+    /// Omit the role to keep the registered role. A new agent starts as a
+    /// Member. A reclaim may repeat Member or Leader but cannot change roles.
+    /// Chief of Staff appointments are reserved for the operator.
     pub role: Option<AgentRole>,
     /// Take back a name that is registered or held: the caller says it is the
     /// agent that held it. Without this a taken name fails `name_taken`. A
@@ -369,8 +369,8 @@ pub struct RegisterOutcome {
     pub harness_version: Option<String>,
     /// The role now stored for this name, or `None` for a plain member.
     pub role: Option<AgentRole>,
-    /// A role change took effect in memory but a required roster write failed.
-    /// A crash before reconciliation can undo the change.
+    /// A failed roster write (`role_not_committed`) or a full system room
+    /// that could not seat the returning agent (`system_room_full`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

@@ -80,7 +80,7 @@ pub enum MailboxError {
     /// Assigning another agent, or naming oneself a Leader, requires a Chief
     /// of Staff (or the operator, through the dashboard).
     ChiefRequired,
-    /// The operator and other Chiefs of Staff are protected.
+    /// The operator, other Chiefs of Staff and existing roles on reclaim are protected.
     RoleProtected,
     /// Unknown or non-string roster role.
     InvalidRole,

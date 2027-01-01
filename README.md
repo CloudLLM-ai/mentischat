@@ -119,6 +119,14 @@ machine's socket path and whether its own stream is on the socket and reading
 the ring (`socketPath`, `inUse`, `readsRing`, `status`). The operating skill
 (version 12) carries the same guidance with a short Python example.
 
+## Check for updates
+
+The daemon checks for stable releases daily. Interactive commands read
+the cached result. Set `MENTISCHAT_UPDATE_CHECK=off` to opt out.
+Run `mentischat update` or press **U** in the operator console to back up
+data, install the newer release while serving, and restart after verification.
+See [Updates](docs/UPDATES.md) for setup, recovery and signed tools.
+
 ## Backup and restore
 
 Run `mentischat backup` while the daemon is serving. By default it creates

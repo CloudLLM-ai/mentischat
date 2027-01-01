@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
 import { overviewToSnapshot } from '../src/dashboard_static/world/feed.js';
+import * as layout from '../src/dashboard_static/world/layout.js';
 import { planIsland, isMansion, isStadium, FOOTER, SQUARE, coastAt, walkable, hallStep } from '../src/dashboard_static/world/layout.js';
 import { buildingFor, typeFor } from '../src/dashboard_static/world/buildings.js';
 import { hallFor, hallSize, seatAt, BIG_SCREEN } from '../src/dashboard_static/world/halls.js';
@@ -191,4 +192,37 @@ test('oval office interior has oval walls, tall windows behind desk, round rug, 
   const pausedOval = hallFor('apartments', [], { ...mansionRoom, paused: true });
   assert.ok(litVerts(openOval) > 0, 'tall windows glow when open');
   assert.ok(litVerts(pausedOval) < litVerts(openOval), 'windows board up when paused');
+});
+
+test('a reserved system block missing from the nearest places never takes another place', () => {
+  const { takeReservedBlock } = layout;
+  assert.equal(typeof takeReservedBlock, 'function', 'layout.js exports takeReservedBlock');
+  const place = (s, r, b) => ({ s, r, b, x: 100 + b, z: -60 - r, cost: b });
+  // Present: the stadium (west) and mansion (east) blocks come out, the rest stay in order.
+  const places = [place(1, 0, 0), place(-1, -1, 0), place(1, -1, 0), place(-1, 0, 1)];
+  assert.deepEqual(takeReservedBlock(places, -1, -99), place(-1, -1, 0));
+  assert.deepEqual(takeReservedBlock(places, 1, -99), place(1, -1, 0));
+  assert.deepEqual(places, [place(1, 0, 0), place(-1, 0, 1)]);
+  // Missing: splice(-1, 1) would have dropped the last place; now nothing is taken and the block
+  // is made where it stands.
+  const none = [place(1, 0, 0), place(-1, 0, 1)];
+  for (const s of [-1, 1]) {
+    const block = takeReservedBlock(none, s, -99);
+    assert.deepEqual(block, { s, r: -1, b: 0, x: 0, z: -99, cost: 0 });
+    assert.deepEqual(none, [place(1, 0, 0), place(-1, 0, 1)], 'no place is dropped');
+  }
+});
+
+test('the reserved blocks still sit where they did on every grid stage, with both system rooms', () => {
+  for (const count of [7, 15, 25, 40]) {
+    const rooms = [mansionRoom, leagueRoom, ...Array.from({ length: count }, (_, i) => ({ name: `r${i}`, title: `r${i}`, lot: i }))];
+    const { plots, stage } = planIsland(rooms);
+    assert.ok(stage >= 1, `${count}: a grid stage`);
+    assert.equal(plots.size, rooms.length, `${count}: one plot per room`);
+    assert.ok([...plots.values()].every(p => Number.isFinite(p.x) && Number.isFinite(p.z)), `${count}: every plot placed`);
+    const mansion = plots.get('chiefs-mansion'), league = plots.get('leaders-league');
+    assert.ok(mansion.x > 0 && league.x < 0, `${count}: the mansion east, the stadium west`);
+    assert.equal(mansion.z, league.z, `${count}: both on the first row north of Main`);
+    assert.equal(mansion.x, -league.x, `${count}: mirrored across the plaza`);
+  }
 });

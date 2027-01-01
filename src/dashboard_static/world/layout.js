@@ -287,21 +287,24 @@ function nearestPlaces(stage, count) {
   }
 }
 
+/** Take the first block north of Main on side `s` (-1 west, 1 east) out of `places`, for a wide
+ * system building. When it is not among them, no other place is taken (splicing at index -1
+ * would drop the last one): the block is made where it stands, its front at `z`. */
+export function takeReservedBlock(places, s, z) {
+  const index = places.findIndex(p => p.s === s && p.r === -1 && p.b === 0);
+  if (index >= 0) return places.splice(index, 1)[0];
+  return { s, r: -1, b: 0, x: 0, z, cost: 0 };
+}
+
 /** A later stage, for rooms holding `lots`, which are in ascending order. */
 function grid(stage, lots, stadium, mansion) {
   const { small, main, back } = ROADS[stage];
   const { places, line, left } = nearestPlaces(stage, (lots.at(-1) ?? -1) + 1 + Number(stadium) + Number(mansion));
+  // Where the front of a block in the first row north of Main stands (nearestPlaces' front(-1)).
+  const northFront = line(0) - main / 2 - KERB - FOOTER - back;
   const reserved = [];
-  if (stadium) {
-    const index = places.findIndex(p => p.s === -1 && p.r === -1 && p.b === 0);
-    const [block] = places.splice(index, 1);
-    reserved.push({ ...block, x: 144, wide: true });
-  }
-  if (mansion) {
-    const index = places.findIndex(p => p.s === 1 && p.r === -1 && p.b === 0);
-    const [block] = places.splice(index, 1);
-    reserved.push({ ...block, x: 144, wide: true });
-  }
+  if (stadium) reserved.push({ ...takeReservedBlock(places, -1, northFront), x: 144, wide: true });
+  if (mansion) reserved.push({ ...takeReservedBlock(places, 1, northFront), x: 144, wide: true });
   if (reserved.length) {
     lots = [...lots];
     for (const block of reserved) {

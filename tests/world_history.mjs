@@ -53,7 +53,7 @@ function runAuthPage(html, pagePath, fetchImpl) {
     FormData: FakeFormData,
   });
   vm.runInContext(script, ctx);
-  return { form, listeners, replaced, submitBtn, location };
+  return { form, listeners, replaced, submitBtn, location, errEl };
 }
 
 test('login.html and setup.html replace their history entry via location.replace on sign-in', async () => {
@@ -76,21 +76,24 @@ test('login.html and setup.html replace their history entry via location.replace
   }
 });
 
-test('login.html refuses cross-origin redirect targets and falls back cleanly on network error', async () => {
-  const { form, listeners, replaced, submitBtn } = runAuthPage(loginHtml, '/dashboard/login', async () => ({
+test('login.html refuses cross-origin redirect targets and reports a network error without re-submitting the PIN', async () => {
+  const { form, listeners, replaced, errEl } = runAuthPage(loginHtml, '/dashboard/login', async () => ({
     redirected: true,
     url: 'https://other.example.com/phish',
     ok: true,
   }));
   await listeners.submit[0]({ preventDefault() {} });
   assert.deepEqual(replaced, [], 'never redirects cross-origin');
-  assert.equal(form.submitted, 1, 'falls back to native form submit');
+  assert.equal(form.submitted, 0, 'never re-submits the PIN natively');
+  assert.equal(errEl.hidden, false);
 
   const failing = runAuthPage(loginHtml, '/dashboard/login', async () => { throw new Error('offline'); });
   await failing.listeners.submit[0]({ preventDefault() {} });
   assert.deepEqual(failing.replaced, []);
   assert.equal(failing.submitBtn.disabled, false);
-  assert.equal(failing.form.submitted, 1);
+  assert.equal(failing.form.submitted, 0, 'a network error must not re-send the PIN');
+  assert.match(failing.errEl.textContent, /Could not reach the server/);
+  assert.equal(failing.errEl.hidden, false);
 });
 
 test('401 auth redirects in index.html and world/world.js use location.replace (never location.href)', async () => {

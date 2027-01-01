@@ -88,9 +88,14 @@ c-95 89 -198 184 -228 212 -30 28 -59 51 -65 51 -5 0 -22 -7 -37 -15z"/>
             location.replace(r.url);
             return;
           }
-        } catch (_) { /* fall through to native submit */ }
+        } catch (_) { /* reported below */ }
+        // Never re-submit natively: the server may already have counted this attempt.
+        const box = document.getElementById('error');
+        if (box) {
+          box.textContent = 'Could not reach the server. Check your connection and try again.';
+          box.hidden = false;
+        }
         if (btn) btn.disabled = false;
-        form.submit();
       });
     }
   </script>

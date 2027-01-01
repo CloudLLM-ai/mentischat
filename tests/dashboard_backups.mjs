@@ -647,3 +647,77 @@ test('list load error and waiting-state background refresh isolation behave clea
   assert.match(h.getEl('app').innerHTML, /Restoring backup and restarting/);
 });
 
+
+test('restore reload waits for a different boot id: a healthy first poll from the old process does not reload', async () => {
+  const h = harness();
+  h.state.view = 'backups';
+  const p = h.context.loadBackups();
+  h.replyJson(await h.nextReq('/dashboard/api/backups'), 200, { backups: sampleBackups });
+  await p;
+  h.actions.backupselect({ dataset: { name: 'mentischat-1000-aaaa.mentischat' } });
+  h.getEl('backup-restore-form').dispatch('submit');
+  h.actions.agentconfirm();
+  const restoreReq = await h.nextReq('/dashboard/api/backups/restore');
+  h.replyJson(restoreReq, 200, { restarting: true, before: { name: 'safety.mentischat' }, boot_id: 'boot-old' });
+  await new Promise(r => setImmediate(r));
+  // The old process still answers healthy with its own boot id: keep waiting.
+  const poll1 = h.runNextTimer();
+  h.replyJson(await h.nextReq('/health'), 200, { ok: true, ready: true, boot_id: 'boot-old' });
+  await poll1;
+  assert.equal(h.reloaded(), 0, 'the old process must not trigger the reload');
+  // The new process reports a different boot id: reload.
+  const poll2 = h.runNextTimer();
+  h.replyJson(await h.nextReq('/health'), 200, { ok: true, ready: true, boot_id: 'boot-new' });
+  await poll2;
+  assert.equal(h.reloaded(), 1);
+});
+
+test('restartVerdict reports a server that never restarted after 60 s of the same boot id', () => {
+  const h = harness();
+  const w = { bootBefore: 'a', sameSince: null, sawDown: false };
+  const healthy = id => ({ ok: true, ready: true, boot_id: id });
+  assert.equal(h.context.restartVerdict(healthy('a'), w, 1000), 'wait');
+  assert.equal(h.context.restartVerdict(healthy('a'), w, 60999), 'wait');
+  assert.equal(h.context.restartVerdict(healthy('a'), w, 61000), 'stale');
+  assert.equal(h.context.restartVerdict(healthy('b'), w, 61001), 'reload');
+  assert.equal(h.context.restartVerdict({ ok: false }, w, 5), 'wait');
+  assert.equal(w.sawDown, true);
+  // A server without boot ids keeps the old rule: reload on the first healthy answer.
+  assert.equal(h.context.restartVerdict({ ok: true, ready: true }, { bootBefore: null }, 1), 'reload');
+});
+
+test('stale restart shows "the server did not restart" instead of reloading', async () => {
+  const h = harness();
+  h.state.view = 'backups';
+  h.state.backups.waiting = { target: 'x', before: null, bootBefore: 'a', sameSince: null, stale: true, attempts: 3, sawDown: false, timedOut: false };
+  h.context.renderBackups();
+  assert.match(h.getEl('app').innerHTML, /did not restart/i);
+});
+
+test('backup passphrases under 12 characters are refused before any request, and the rule is shown', async () => {
+  const h = harness();
+  h.state.view = 'backups';
+  const p = h.context.loadBackups();
+  h.replyJson(await h.nextReq('/dashboard/api/backups'), 200, { backups: [] });
+  await p;
+  h.actions.backupincludekeys?.({ checked: true });
+  h.getEl('backup-include-keys').checked = true;
+  h.state.backups.includeKeys = true;
+  h.context.renderBackups();
+  assert.match(h.getEl('app').innerHTML, /at least 12 characters/);
+  h.getEl('backup-include-keys').checked = true;
+  h.getEl('backup-passphrase').value = 'elevenchars';
+  h.getEl('backup-passphrase-confirm').value = 'elevenchars';
+  h.getEl('backup-create-form').dispatch('submit');
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.requests.length, 0, 'no request for a short passphrase');
+  assert.match(h.state.backups.createError, /at least 12 characters/);
+});
+
+test('local-only and rate-limit refusals read as plain sentences', () => {
+  const h = harness();
+  const text = (code) => h.context.backupErrorText({ code }, {});
+  assert.match(text('local_only'), /machine that runs the daemon/);
+  assert.match(text('passphrase_too_short'), /at least 12 characters/);
+  assert.match(text('backup_rate_limited'), /wait a minute/i);
+});

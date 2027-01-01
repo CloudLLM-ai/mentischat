@@ -2496,7 +2496,9 @@ function renderSettings() {
 }
 
 // ── Backups ───────────────────────────────────────────────────────────────
+const MIN_BACKUP_PASSPHRASE = 12;
 const RESTORE_POLL_MS = 1000;
+const RESTORE_SAME_BOOT_MS = 60000;
 const RESTORE_POLL_MAX = 90;
 let restorePollTimer = null;
 
@@ -2550,6 +2552,15 @@ function backupErrorText(err, ctx = {}) {
   }
   if (code === 'backup_not_found') {
     return 'That backup could not be found. It may have been deleted or removed by retention.';
+  }
+  if (code === 'local_only') {
+    return 'Key archives, restore and delete are only available in a dashboard opened on the machine that runs the daemon.';
+  }
+  if (code === 'passphrase_too_short') {
+    return `The passphrase needs at least ${MIN_BACKUP_PASSPHRASE} characters.`;
+  }
+  if (code === 'backup_rate_limited') {
+    return 'Too many backups in a short time. Wait a minute and try again.';
   }
   if (code === 'backup_forbidden') {
     return 'You do not have permission to perform this backup action.';
@@ -2697,7 +2708,10 @@ function renderBackupsWaiting() {
   const safety = w.before
     ? `<p>A data-only safety copy of your previous server state was saved as <code>${esc(w.before)}</code>.</p>`
     : '';
-  const body = w.timedOut
+  const body = w.stale
+    ? `<div class="notice notice-warn" role="alert">The server did not restart. It is still running the same process, so the restore has not been applied. Check the daemon log and any saved <code>.pre-restore-*</code> copies on the server.</div>
+       <div class="form-row"><button class="btn" type="button" data-act="backupreload">Reload now</button></div>`
+    : w.timedOut
     ? `<div class="notice notice-warn" role="alert">The daemon has not answered <code>/health</code> yet after ${num(w.attempts)} checks. Check the daemon log and any saved <code>.pre-restore-*</code> copies on the server before trying again.</div>
        <div class="form-row"><button class="btn btn-primary" type="button" data-act="backupkeepwaiting">Keep waiting</button><button class="btn" type="button" data-act="backupreload">Reload now</button></div>`
     : `<p id="backup-waiting-detail">Waiting for the daemon to finish restarting onto <code>${esc(w.target)}</code>. Polling <code>/health</code> and reloading automatically as soon as the server is ready…</p>
@@ -2791,7 +2805,7 @@ function renderBackups() {
             Include server keys (encrypts the archive)
           </label>
           <div id="backup-keys-fields" class="form-stack backup-keys-fields"${b.includeKeys ? '' : ' hidden'}>
-            <p class="muted">Encrypts <code>home.key</code>, <code>operator.key</code>, <code>dashboard.pin</code> and configured TLS files with your passphrase. The passphrase is never saved on the server or in this browser.</p>
+            <p class="muted">Encrypts <code>home.key</code>, <code>operator.key</code>, <code>dashboard.pin</code> and configured TLS files with your passphrase. Use at least 12 characters. The passphrase is never saved on the server or in this browser. Key archives can only be made and downloaded from a dashboard opened on the daemon's own machine.</p>
             <label for="backup-passphrase">Passphrase<input type="password" id="backup-passphrase" name="passphrase" autocomplete="new-password"${b.includeKeys ? ' required' : ''}></label>
             <label for="backup-passphrase-confirm">Confirm passphrase<input type="password" id="backup-passphrase-confirm" name="passphrase_confirm" autocomplete="new-password"${b.includeKeys ? ' required' : ''}></label>
           </div>
@@ -2927,6 +2941,12 @@ async function createBackup() {
       $('backup-passphrase')?.focus();
       return;
     }
+    if (pass.length < MIN_BACKUP_PASSPHRASE) {
+      b.createError = `The passphrase needs at least ${MIN_BACKUP_PASSPHRASE} characters.`;
+      setBackupStatus('backup-create-status', b.createError, null);
+      $('backup-passphrase')?.focus();
+      return;
+    }
     if (pass !== confirm) {
       b.createError = 'The passphrases do not match. Re-enter both fields to continue.';
       setBackupStatus('backup-create-status', b.createError, null);
@@ -3056,6 +3076,11 @@ async function executeRestore(target, mode, name, file, encrypted, pass) {
     b.waiting = {
       target,
       before: reply?.before?.name || null,
+      // The boot id of the daemon that accepted the restore; the new daemon
+      // reports a different one, so a healthy answer with the same id is the old process.
+      bootBefore: reply?.boot_id || null,
+      sameSince: null,
+      stale: false,
       startedAt: Date.now(),
       sawDown: false,
       attempts: 0,
@@ -3091,17 +3116,41 @@ function startRestoreHealthPoll() {
   scheduleRestoreHealthPoll();
 }
 
+// Decide what one /health answer means while the daemon restarts. `w` carries
+// `bootBefore` (the boot id of the daemon that was running when the restart was
+// requested), `sawDown` and `sameSince`. Returns 'reload' once a different boot
+// is healthy, 'stale' after RESTORE_SAME_BOOT_MS of the same healthy boot (it did
+// not restart), otherwise 'wait'. Reused by any page that restarts the daemon,
+// such as the update flow. A server without boot ids keeps the old rule: reload
+// on the first healthy answer.
+function restartVerdict(body, w, now) {
+  const healthy = Boolean(body) && body.ok !== false && body.ready !== false;
+  if (!healthy) {
+    w.sawDown = true;
+    return 'wait';
+  }
+  if (!w.bootBefore || !body.boot_id) return 'reload';
+  if (body.boot_id !== w.bootBefore) return 'reload';
+  if (w.sameSince === null || w.sameSince === undefined) w.sameSince = now;
+  return now - w.sameSince >= RESTORE_SAME_BOOT_MS ? 'stale' : 'wait';
+}
+
 async function pollRestoreHealth() {
   const w = state.backups.waiting;
   if (!w) return;
   w.attempts++;
   try {
     const body = await api('/health', { rawUrl: true, cache: 'no-store' });
-    if (body && body.ok !== false && body.ready !== false) {
+    const verdict = restartVerdict(body, w, Date.now());
+    if (verdict === 'reload') {
       location.reload();
       return;
     }
-    w.sawDown = true;
+    if (verdict === 'stale') {
+      w.stale = true;
+      if (state.view === 'backups') renderBackups();
+      return;
+    }
   } catch (_) {
     w.sawDown = true;
   }

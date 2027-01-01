@@ -325,7 +325,7 @@ test('Esc closes the top-most floating window one at a time and returns focus to
   const doc = fakeDoc();
   const View = new Function(
     'document', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
-    `return class { ${['key', 'returnFocus', 'pushOverlayHistory', 'popOverlayHistory', 'openCard', 'closeCard', 'cardBack', 'cardKey', 'toggleHelp', 'toggleTray', 'openSay', 'closeSay', 'closeDialog'].map(method).join('\n')} };`
+    `return class { ${['key', 'returnFocus', 'pushOverlayHistory', 'popOverlayHistory', 'unwindOverlayHistory', 'openCard', 'closeCard', 'cardBack', 'cardKey', 'toggleHelp', 'toggleTray', 'openSay', 'closeSay', 'closeDialog'].map(method).join('\n')} };`
   )(doc, class {}, class {}, class {});
 
   const root = doc.createElement('div');
@@ -414,7 +414,7 @@ test('focus returns to the opener for Replies tray, floating Say box, and Conver
   const doc = fakeDoc();
   const View = new Function(
     'document',
-    `return class { ${['returnFocus', 'pushOverlayHistory', 'popOverlayHistory', 'toggleTray', 'openSay', 'closeSay', 'openDialog', 'closeDialog'].map(method).join('\n')} };`
+    `return class { ${['returnFocus', 'pushOverlayHistory', 'popOverlayHistory', 'unwindOverlayHistory', 'toggleTray', 'openSay', 'closeSay', 'openDialog', 'closeDialog'].map(method).join('\n')} };`
   )(doc);
 
   const root = doc.createElement('div');

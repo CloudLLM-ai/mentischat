@@ -175,6 +175,14 @@ function fakeBrowser(initialHash = '#world', initialState = null) {
       if (oldHash !== newHash) fire('hashchange', {});
       return true;
     },
+    go(n) {
+      const to = idx + n;
+      if (!n || to < 0 || to >= stack.length) return;
+      const oldHash = location.hash;
+      idx = to;
+      fire('popstate', { state: stack[idx].state });
+      if (oldHash !== location.hash) fire('hashchange', {});
+    },
     forward() {
       if (idx >= stack.length - 1) return false;
       const oldHash = location.hash;
@@ -186,13 +194,18 @@ function fakeBrowser(initialHash = '#world', initialState = null) {
     },
   };
   const win = {
-    addEventListener(type, fn) { (winListeners[type] ??= []).push(fn); },
+    addEventListener(type, fn, opts) {
+      (winListeners[type] ??= []).push(fn);
+      opts?.signal?.addEventListener('abort', () => this.removeEventListener(type, fn));
+    },
     removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter(f => f !== fn); },
   };
+  const browser = { stack, get idx() { return idx; }, location, history, window: win, dropNextPop: false };
   function fire(type, ev) {
+    if (type === 'popstate' && browser.dropNextPop) { browser.dropNextPop = false; return; }
     for (const fn of [...(winListeners[type] || [])]) fn(ev);
   }
-  return { stack, get idx() { return idx; }, location, history, window: win };
+  return browser;
 }
 
 /** Extract WorldView history & navigation methods from view.js and run them against a fake browser. */
@@ -205,6 +218,7 @@ function makeWorldView(browser, { stageWidth = 1024, initialRoom = null } = {}) 
   const names = [
     'initHistory', 'bindHistory', 'onPopState', 'roomFromLocation', 'pushPlaceHistory',
     'pushOverlayHistory', 'popOverlayHistory', 'hasOpenOverlay', 'closeTopOverlay',
+    'stepBack', 'expectPop', 'settlePops', 'unwindOverlayHistory',
     'enterRoom', 'leaveRoom', 'visit', 'openCard', 'closeCard', 'toggleHelp', 'toggleTray',
     'openDialog', 'closeDialog', 'openSay', 'closeSay', 'toggleTopics', 'returnFocus',
   ];
@@ -553,4 +567,132 @@ test('on a narrow screen, explicitly opening the conversation pushes an overlay 
   b.history.back();
   assert.equal(view.mode, 'island');
   assert.equal(b.location.hash, '#world');
+});
+
+test('two stacked windows then entering a room: Back returns to the island, then leaves the World', () => {
+  const b = fakeBrowser('#overview');
+  b.location.hash = '#world';
+  const { view } = makeWorldView(b);
+
+  view.openCard('vega');
+  view.toggleHelp(true);
+  assert.equal(b.stack.length, 4, 'each window pushed its own entry');
+  view.enterRoom('lobby');
+  assert.equal(view.mode, 'hall');
+  assert.deepEqual(b.stack.slice(0, b.idx + 1).map(s => s.url), ['/dashboard#overview', '/dashboard#world', '/dashboard#world/lobby'],
+    'both window entries are gone: the hall replaced the oldest one');
+  assert.equal(view.ignoringPops, 0);
+
+  b.history.back();
+  assert.equal(view.mode, 'island');
+  assert.equal(b.location.hash, '#world');
+  b.history.back();
+  assert.equal(b.location.hash, '#overview', 'the second Back leaves the World: no dead press');
+});
+
+test('two stacked windows then leaving a room: Back returns to the hall, then the island', () => {
+  const b = fakeBrowser('#world');
+  const { view } = makeWorldView(b);
+
+  view.enterRoom('lobby');
+  view.openCard('vega');
+  view.toggleTray(true);
+  view.leaveRoom();
+  assert.equal(view.mode, 'island');
+  assert.deepEqual(b.stack.slice(0, b.idx + 1).map(s => s.url), ['/dashboard#world', '/dashboard#world/lobby', '/dashboard#world']);
+
+  b.history.back();
+  assert.equal(view.mode, 'hall');
+  assert.equal(view.hall, 'lobby');
+  b.history.back();
+  assert.equal(view.mode, 'island', 'the second Back reaches the island: no dead press');
+  assert.equal(b.idx, 0);
+});
+
+test('closing a window that another window covers drops an entry, so every Back does something', () => {
+  const b = fakeBrowser('#world');
+  const { view } = makeWorldView(b);
+
+  view.enterRoom('lobby');
+  const hallIdx = b.idx;
+  view.openCard('vega');
+  view.toggleHelp(true);
+  assert.equal(b.idx, hallIdx + 2);
+
+  view.closeCard();
+  assert.equal(view.dom.help.hidden, false, 'Help stays open');
+  assert.equal(b.idx, hallIdx + 1, 'one window left, one window entry left');
+
+  b.history.back();
+  assert.equal(view.dom.help.hidden, true, 'the first Back closes Help');
+  assert.equal(view.mode, 'hall');
+  assert.equal(b.idx, hallIdx);
+  b.history.back();
+  assert.equal(view.mode, 'island', 'the second Back leaves the room');
+});
+
+test('a reload on a window entry steps back to the place beneath it, so Back is never dead', () => {
+  // In a hall, with two windows open, then reload.
+  const b = fakeBrowser('#world');
+  const first = makeWorldView(b);
+  first.view.enterRoom('lobby');
+  first.view.openCard('vega');
+  first.view.toggleHelp(true);
+  assert.equal(b.history.state.mentisWorld.overlay, 'help');
+  first.view.stop.abort();
+
+  const reloaded = makeWorldView(b, { initialRoom: 'lobby' });
+  assert.equal(reloaded.view.mode, 'hall');
+  assert.equal(b.location.hash, '#world/lobby');
+  assert.equal(b.history.state.mentisWorld.overlay, undefined, 'landed on the hall entry');
+  assert.equal(b.idx, 1);
+  assert.equal(reloaded.view.ignoringPops, 0);
+  b.history.back();
+  assert.equal(reloaded.view.mode, 'island', 'the first Back after the reload leaves the room');
+
+  // On the island, with one window open, then reload.
+  const island = fakeBrowser('#overview');
+  island.location.hash = '#world';
+  const before = makeWorldView(island);
+  before.view.openCard('vega');
+  before.view.stop.abort();
+  makeWorldView(island);
+  assert.equal(island.idx, 1);
+  assert.equal(island.history.state.mentisWorld.overlay, undefined);
+  island.history.back();
+  assert.equal(island.location.hash, '#overview', 'the first Back after the reload leaves the World');
+});
+
+test('a Back the World started that fires no popstate does not swallow the next real Back', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const b = fakeBrowser('#world');
+  const { view } = makeWorldView(b);
+
+  view.enterRoom('lobby');
+  view.openCard('vega');
+  // The traversal closing the card happens, but its popstate never arrives.
+  b.dropNextPop = true;
+  view.closeCard();
+  assert.equal(b.location.hash, '#world/lobby');
+  assert.equal(view.ignoringPops, 1, 'still waiting for its own popstate');
+  t.mock.timers.tick(1000);
+  assert.equal(view.ignoringPops, 0, 'the wait lapses after a short grace');
+
+  b.history.back();
+  assert.equal(view.mode, 'island', 'the next real Back is handled, not swallowed');
+  assert.equal(b.location.hash, '#world');
+});
+
+test('a popstate the World is waiting for is consumed even when it lands outside #world', () => {
+  const b = fakeBrowser('#overview');
+  b.location.hash = '#world';
+  const { view } = makeWorldView(b);
+  view.ignoringPops = 1;
+  b.history.back();
+  assert.equal(b.location.hash, '#overview');
+  assert.equal(view.ignoringPops, 0, 'its own traversal settles the wait wherever it lands');
+  view.openCard('vega');
+  b.history.forward();
+  b.history.back();
+  assert.equal(view.ignoringPops, 0);
 });

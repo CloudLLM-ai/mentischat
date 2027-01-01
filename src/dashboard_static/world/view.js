@@ -132,6 +132,10 @@ class WorldView {
     this.overlayStack = [];
     this.historySeq = 0;
     this.ignoringPops = 0;
+    this.overlayEntries = [];
+    this.afterPops = [];
+    this.popTimer = null;
+    this.reloadDepth = 0;
     this._suppressOverlayBack = false;
     this._fromHistory = false;
     this._pendingFromHistory = false;
@@ -311,6 +315,8 @@ class WorldView {
   dispose() {
     this._suppressOverlayBack = true;
     this.overlayStack.length = 0;
+    if (this.popTimer) clearTimeout(this.popTimer);
+    this.popTimer = null;
     this.palette?.dispose();
     this.roomPanel?.close();
     document.__hideRoleTip?.();
@@ -389,11 +395,18 @@ class WorldView {
 
   /** Seed browser history when the World mounts: a deep link or restored `#world/ROOM` gets an
    * island `#world` entry underneath so Back returns to the island instead of leaving the
-   * dashboard; a reload whose `history.state` already marks this hall does not duplicate it. */
+   * dashboard; a reload whose `history.state` already marks this hall does not duplicate it. A
+   * reload on a floating window's entry finds no window open: `bindHistory` then steps back to
+   * the place beneath that window's entries, so Back never lands on a dead one. */
   initHistory(room) {
     if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
     try {
       const existing = history.state?.mentisWorld;
+      if (existing) this.historySeq = Math.max(this.historySeq, Number(existing.id) || 0);
+      if (existing?.overlay) {
+        this.reloadDepth = Math.max(1, Math.floor(Number(existing.depth)) || 1);
+        return;
+      }
       if (room) {
         if (existing?.mode === 'hall' && lower(existing.room ?? '') === lower(room)) {
           this.historySeq = Math.max(this.historySeq, Number(existing.id) || 0);
@@ -412,41 +425,115 @@ class WorldView {
   bindHistory() {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
     window.addEventListener('popstate', e => this.onPopState(e), { signal: this.stop.signal });
+    const depth = this.reloadDepth;
+    this.reloadDepth = 0;
+    if (depth > 0 && typeof history !== 'undefined') this.stepBack(depth);
   }
 
+  /** Go `n` entries back in browser history as one traversal, and ignore the popstate it fires;
+   * `then` runs once it lands. */
+  stepBack(n, then = null) {
+    this.expectPop(then);
+    try {
+      if (n > 1 && typeof history.go === 'function') history.go(-n);
+      else history.back();
+    } catch {
+      this.settlePops(false);
+    }
+  }
+
+  /** Count on the next popstate being one this view caused, and run `then` when it arrives. A
+   * traversal that fires nothing (Back at the start of history, a sandboxed frame) must not
+   * swallow the person's next Back: after a short grace the expectation lapses and `then` runs. */
+  expectPop(then = null) {
+    this.ignoringPops = (this.ignoringPops || 0) + 1;
+    if (then) (this.afterPops ??= []).push(then);
+    if (typeof setTimeout !== 'function') return;
+    if (this.popTimer) clearTimeout(this.popTimer);
+    this.popTimer = setTimeout(() => { this.popTimer = null; this.settlePops(true); }, 800);
+  }
+
+  /** One expected popstate arrived (`lapsed` false), or the grace ran out (`lapsed` true): once
+   * none is awaited, the callbacks waiting for them run. */
+  settlePops(lapsed) {
+    this.ignoringPops = lapsed ? 0 : Math.max(0, (this.ignoringPops || 0) - 1);
+    if (this.ignoringPops > 0) return;
+    if (this.popTimer) clearTimeout(this.popTimer);
+    this.popTimer = null;
+    const waiting = this.afterPops ?? [];
+    this.afterPops = [];
+    for (const fn of waiting) fn();
+  }
+
+  /** Record entering `mode` (and `room`) in browser history. `replace` puts it in place of the
+   * current entry, which a floating window open at the time had pushed: when several windows
+   * had entries, history first steps back to the oldest of them, so none is left behind for
+   * Back to land on. */
   pushPlaceHistory(mode, room = null, replace = false) {
     const url = mode === 'hall' && room ? `#world/${encodeURIComponent(room)}` : '#world';
-    const state = { mentisWorld: { mode, room: mode === 'hall' ? room : null, id: ++this.historySeq } };
-    try {
-      if (replace || typeof history.pushState !== 'function') history.replaceState(state, '', url);
-      else history.pushState(state, '', url);
-    } catch { /* sandboxed */ }
+    const write = swap => {
+      const state = { mentisWorld: { mode, room: mode === 'hall' ? room : null, id: ++this.historySeq } };
+      try {
+        if (swap || typeof history.pushState !== 'function') history.replaceState(state, '', url);
+        else history.pushState(state, '', url);
+      } catch { /* sandboxed */ }
+    };
+    if (replace && (this.overlayEntries?.length ?? 0) > 1) this.unwindOverlayHistory(1, () => write(true));
+    else write(replace);
+    this.overlayEntries = [];
     this.onPlaceChange?.(mode === 'hall' ? room : null);
   }
 
+  /** A floating window opened: it goes on top of the stack, and its browser history entry lets
+   * Back close it. A window already on the stack moves to the top and keeps its one entry. */
   pushOverlayHistory(kind) {
     this.overlayStack ??= [];
     const at = this.overlayStack.indexOf(kind);
-    if (at >= 0) this.overlayStack.splice(at, 1);
+    if (at >= 0) {
+      this.overlayStack.splice(at, 1);
+      this.overlayStack.push(kind);
+      return;
+    }
     this.overlayStack.push(kind);
     if (typeof history === 'undefined' || typeof history.pushState !== 'function') return;
     const room = this.mode === 'hall' ? (this.world.rooms.get(this.hall)?.name ?? this.hall) : null;
     const url = (typeof location !== 'undefined' && location.hash) || (room ? `#world/${encodeURIComponent(room)}` : '#world');
+    const entries = (this.overlayEntries ??= []);
+    const id = ++this.historySeq;
     try {
-      history.pushState({ mentisWorld: { mode: this.mode, room, overlay: kind, id: ++this.historySeq } }, '', url);
+      history.pushState({ mentisWorld: { mode: this.mode, room, overlay: kind, depth: entries.length + 1, id } }, '', url);
+      entries.push(id);
     } catch { /* sandboxed */ }
   }
 
+  /** A floating window closed. Unless Back closed it, history steps back until there are as many
+   * window entries as windows still open, so closing a window under another one leaves no entry
+   * for a dead Back press. */
   popOverlayHistory(kind, fromHistory = false) {
     if (!this.overlayStack) return;
     const at = this.overlayStack.lastIndexOf(kind);
     if (at < 0) return;
     this.overlayStack.splice(at, 1);
     if (fromHistory || this._suppressOverlayBack) return;
-    if (typeof history !== 'undefined' && typeof history.back === 'function' && history.state?.mentisWorld?.overlay === kind) {
-      this.ignoringPops = (this.ignoringPops || 0) + 1;
-      try { history.back(); } catch { this.ignoringPops = Math.max(0, this.ignoringPops - 1); }
+    this.unwindOverlayHistory(this.overlayStack.length);
+  }
+
+  /** Step browser history back, in one traversal, past this view's floating window entries
+   * until `keep` remain; `then` runs once it lands, or at once when there is nothing to undo.
+   * Only when the newest of those entries is the current one: anything else means history moved
+   * on without this view, and stepping back would undo what the person did. */
+  unwindOverlayHistory(keep = 0, then = null) {
+    const entries = (this.overlayEntries ??= []);
+    const extra = entries.length - keep;
+    const current = typeof history === 'undefined' ? undefined : history.state?.mentisWorld?.id;
+    if (extra <= 0 || current === undefined || current !== entries.at(-1) || typeof history.back !== 'function') {
+      if (extra > 0) entries.length = keep;
+      then?.();
+      return false;
     }
+    entries.length = keep;
+    this.stepBack(extra, then);
+    return true;
   }
 
   hasOpenOverlay() {
@@ -491,9 +578,13 @@ class WorldView {
   }
 
   onPopState() {
+    // A traversal this view started is its own, wherever it lands.
+    if (this.ignoringPops > 0) { this.settlePops(false); return; }
     const hash = typeof location !== 'undefined' ? (location.hash || '') : '';
     if (hash !== '#world' && !hash.startsWith('#world/')) return;
-    if (this.ignoringPops > 0) { this.ignoringPops--; return; }
+    // Window entries above the one Back (or Forward) landed on are behind the person now.
+    const landed = Number(history.state?.mentisWorld?.id);
+    if (Number.isFinite(landed) && this.overlayEntries?.length) this.overlayEntries = this.overlayEntries.filter(id => id <= landed);
     if (this.hasOpenOverlay()) {
       this.closeTopOverlay(true);
       return;

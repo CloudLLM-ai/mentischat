@@ -529,9 +529,14 @@ async fn shutdown_closes_every_stream_and_a_stream_keeps_its_agent_alive() {
         .unwrap();
     next(&mut ws).await.unwrap();
     s.bus.shutdown().await.unwrap();
+    let mut notified = false;
     let mut closed = false;
     let ended = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(frame) = ws.next().await {
+            if let Ok(Message::Text(ref text)) = frame {
+                let message: serde_json::Value = serde_json::from_str(text).unwrap();
+                notified |= message["error"] == "shutting_down";
+            }
             if let Ok(Message::Close(Some(f))) = frame {
                 closed = f.reason.contains("shutting down");
             }
@@ -539,6 +544,7 @@ async fn shutdown_closes_every_stream_and_a_stream_keeps_its_agent_alive() {
     })
     .await;
     assert!(ended.is_ok(), "the connection ends");
+    assert!(notified, "shutting_down before close");
     assert!(closed, "with a close frame that says why");
 }
 

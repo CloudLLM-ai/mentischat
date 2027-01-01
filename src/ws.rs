@@ -338,6 +338,11 @@ async fn run(
     let ending = serve(&bus, &session, &ring, &mut socket).await;
     // Leases return when the session drops, before the close handshake.
     drop(session);
+    // Only /ws accepts error frames. The shared close helper also serves
+    // /notify, whose text frames are exclusively mail wakeups.
+    if matches!(ending, Ending::Close(1001, _)) {
+        let _ = send_json(&mut socket, error_frame(&MailboxError::ShuttingDown, None)).await;
+    }
     close(socket, ending).await;
 }
 

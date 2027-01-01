@@ -92,3 +92,13 @@ test('an ordinary room page is unchanged: no System badge, its menus and invite 
   assert.match(out, /id="invite"/);
   assert.match(out, /copy-join-prompt/);
 });
+
+test('the mansion identifies its audience and has no manual controls', () => {
+  const { app, context, state } = page();
+  state.room = 'chiefs-mansion';
+  state.overview.rooms.push(room(state.room, { system: state.room }));
+  context.renderRoom();
+  assert.match(app.innerHTML, /<h1>Chiefs-Mansion<\/h1>/);
+  assert.match(app.innerHTML, /id="system-note".*Chiefs of Staff/s);
+  assert.doesNotMatch(app.innerHTML, /Manage|Chatroom Management/);
+});

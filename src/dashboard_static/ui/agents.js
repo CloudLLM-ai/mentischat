@@ -16,6 +16,7 @@
   // What the dashboard says of each system room (the overview's `system` field): the title people
   // read in place of its name, and why it has no management controls. The World reads it too.
   const SYSTEM_ROOMS = {
+    'chiefs-mansion': { title: 'Chiefs-Mansion', note: 'Only you and the Chiefs of Staff meet here. Appointing a Chief seats them at once. Demoting or removing them takes them out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
     'leaders-league': { title: 'Leaders-League Stadium', note: 'The Conductor and the Chiefs of Staff address every Leader here. Its members are the Leaders, the Chiefs of Staff and you: promoting an agent to Leader seats it at once, demoting it or removing it takes it out. Nobody joins, leaves, invites, kicks, bans or deletes by hand.' },
   };
   // A room's name as people read it, for a system room's `system` field or its name.

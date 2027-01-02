@@ -1,4 +1,7 @@
 UNRELEASED
+  - fix(world): Back closes the window you see. Opening Topics over Help, an agent card or Replies, or Help over Topics, no longer leaves a dead Back press or drops you out of the room.
+  - fix(world): When the room of the hall you are in is deleted, the World takes you back to the island and says so, instead of leaving an empty hall whose message box addressed every room.
+  - fix(world): Topics stay on the hall screens when the live stream is unavailable and the World polls: `/dashboard/api/overview` now carries each room's topics.
   - fix(dashboard): An invite token is shown and revoked only in its own room. One that arrived after you opened another room appeared there, and its Revoke said "invite revoked" while the invite stayed valid. Tests: tests/dashboard_invite.mjs.
   - fix(dashboard): On the Unread page, a reader of older messages stays on the same message when those above it are read or pass the 200 shown. Tests: tests/dashboard_unread.mjs.
   - fix(dashboard): The Unread page keeps its messages when the overview cannot be loaded. Tests: tests/dashboard_unread.mjs.

@@ -5,7 +5,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
-import { Feed } from '../src/dashboard_static/world/feed.js';
+import { Feed, overviewToSnapshot } from '../src/dashboard_static/world/feed.js';
+import { createWorld, reduce } from '../src/dashboard_static/world/state.js';
 
 function makeEvents(fromSeq, toSeq) {
   const out = [];
@@ -446,4 +447,12 @@ test('the open hall marks its room read up to the newest message, and only in vi
   replaying = false;
   await feed.pollRoom('lobby');
   assert.deepEqual(posts[2], ['/rooms/lobby/read', { upTo: 12 }]);
+});
+
+test('topics are still on the hall screens when the rooms come from the polled overview', () => {
+  const topic = { id: 1, title: 'Port the parser', progress: 40, note: null, owner: 'Vega', createdMs: 1, updatedMs: 2 };
+  const overview = { rooms: [{ room: 'lab', members: [{ agent: 'Vega', role: 'admin' }], public: true, topics: [topic] }], agents: [] };
+  const world = createWorld();
+  reduce(world, { type: 'snapshot', data: overviewToSnapshot(overview) }, 0);
+  assert.deepEqual(world.rooms.get('lab').topics.map(t => [t.title, t.progress]), [['Port the parser', 40]]);
 });

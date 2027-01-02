@@ -30,6 +30,7 @@ export function overviewToSnapshot(o) {
     lastId: 0,
     perMinute: 0,
     lot: r.lot ?? null,
+    topics: r.topics ?? [],
   }));
   const agents = (o?.agents || []).map(a => {
     const role = typeof a.role === 'string' && a.role ? a.role.toLowerCase() : 'member';

@@ -44,7 +44,7 @@ function hall() {
   const attrs = {}, view = Object.assign(new View(), {
     mode: 'hall', hall: 'lobby', world: { rooms: new Map([['lobby', { topics: [topic(1)] }]]) }, held: new Set(['w']),
     topicPanel: panel, trayOpen: false, closed: 0,
-    closeCard() { log.push('card'); }, closeDialog() { this.closed++; },
+    closeCard() { log.push('card'); }, closeDialog() { this.closed++; }, toggleHelp(on) { this.dom.help.hidden = !on; },
     board: { covers: ({ x }) => x < 100, point() {} }, openCard(agent) { this.opened = agent; }, agentNear: () => null, spriteAt: [{ key: 'vega' }],
     dom: {
       dialog: { hidden: false, contains: () => false }, help: { hidden: false }, say: { hidden: false }, tray: { contains: () => false }, tip: { hidden: false },

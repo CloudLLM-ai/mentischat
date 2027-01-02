@@ -1153,19 +1153,21 @@ async fn api_overview(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     match ctx.bus.operator_view().await {
         Ok(view) => {
             let mut body = serde_json::to_value(&view).unwrap_or(Value::Null);
-            // The World's polling fallback draws the same island as its stream.
+            // The World's polling fallback draws the same island as its stream:
+            // each room's plot, and the topics on its hall's screen.
             if let (Ok((live, lots)), Some(rooms)) =
                 (ctx.live_with_lots(), body["rooms"].as_array_mut())
             {
-                let held: HashMap<&str, u32> = live
+                let held: HashMap<&str, _> = live
                     .rooms
                     .iter()
                     .zip(lots)
-                    .map(|(r, lot)| (r.name.as_str(), lot))
+                    .map(|(r, lot)| (r.name.as_str(), (lot, &r.topics)))
                     .collect();
                 for room in rooms {
-                    if let Some(&lot) = room["room"].as_str().and_then(|n| held.get(n)) {
+                    if let Some(&(lot, topics)) = room["room"].as_str().and_then(|n| held.get(n)) {
                         room["lot"] = json!(lot);
+                        room["topics"] = json!(topics);
                     }
                 }
             }

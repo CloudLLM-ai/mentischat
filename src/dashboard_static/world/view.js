@@ -496,14 +496,20 @@ class WorldView {
     }
     this.overlayStack.push(kind);
     if (typeof history === 'undefined' || typeof history.pushState !== 'function') return;
-    const room = this.mode === 'hall' ? (this.world.rooms.get(this.hall)?.name ?? this.hall) : null;
-    const url = (typeof location !== 'undefined' && location.hash) || (room ? `#world/${encodeURIComponent(room)}` : '#world');
-    const entries = (this.overlayEntries ??= []);
-    const id = ++this.historySeq;
-    try {
-      history.pushState({ mentisWorld: { mode: this.mode, room, overlay: kind, depth: entries.length + 1, id } }, '', url);
-      entries.push(id);
-    } catch { /* sandboxed */ }
+    const push = () => {
+      const room = this.mode === 'hall' ? (this.world.rooms.get(this.hall)?.name ?? this.hall) : null;
+      const url = (typeof location !== 'undefined' && location.hash) || (room ? `#world/${encodeURIComponent(room)}` : '#world');
+      const entries = (this.overlayEntries ??= []);
+      const id = ++this.historySeq;
+      try {
+        history.pushState({ mentisWorld: { mode: this.mode, room, overlay: kind, depth: entries.length + 1, id } }, '', url);
+        entries.push(id);
+      } catch { /* sandboxed */ }
+    };
+    // A window that has just closed may still be stepping back, and that step would land past an
+    // entry pushed now. The push waits for it, and is dropped if the window has closed by then.
+    if (this.ignoringPops > 0) (this.afterPops ??= []).push(() => { if ((this.overlayEntries?.length ?? 0) < this.overlayStack.length) push(); });
+    else push();
   }
 
   /** A floating window closed. Unless Back closed it, history steps back until there are as many
@@ -931,6 +937,13 @@ class WorldView {
       else if (w.rooms.has(this.hall)) this.buildHall(w.rooms.get(this.hall));
       this.fillRoomList();
     }
+    // The hall's room is gone: back to the island. A list that is only late, or empty after a
+    // reconnect, says nothing about the room.
+    if (this.mode === 'hall' && !w.stale && w.rooms.size && !w.rooms.has(this.hall)) {
+      const title = this.dom.place.textContent;
+      this.leaveRoom();
+      this.toast(`The room ${title} is gone.`, false);
+    }
     this.placeAgents();
     if (this.pendingRoom && w.rooms.size) {
       const wanted = this.pendingRoom;
@@ -1268,7 +1281,8 @@ class WorldView {
     if (this.mode !== 'hall') return;
     this.closeCard();
     if (this.trayOpen) this.toggleTray(false);
-    this.dom.help.hidden = true;
+    // Closed through its own path, so that its Back entry goes with it.
+    if (!this.dom.help.hidden) this.toggleHelp(false);
     this.dom.tip.hidden = true;
     this.board.point(false);
     this.held.clear();

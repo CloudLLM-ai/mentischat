@@ -3,10 +3,12 @@
 //! more clients, adding and removing members, and what the daemon can see.
 #![cfg(feature = "e2e")]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -14,8 +16,9 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 
 use mentischat::bus::Bus;
-use mentischat::client::{Client, Daemon, Identity, UpdatePolicy};
+use mentischat::client::{Client, ClientError, Daemon, Identity, UpdatePolicy};
 use mentischat::names::{AgentName, RoomName};
+use mentischat::signed::Envelope;
 
 /// A daemon on an ephemeral loopback port; the bus is kept for inspection.
 struct Harness {
@@ -815,33 +818,92 @@ async fn a_repeated_invite_is_not_taken_for_a_rollback() {
 /// What the network does to the next Commit a client posts.
 const LOSE_REPLY: u8 = 1;
 const LOSE_REQUEST: u8 = 2;
+/// What the daemon does to the next lookup of `dave`'s or `erin`'s key: fail
+/// for now, or answer that there is none.
+const LOOKUP_DOWN: u8 = 3;
+const LOOKUP_GONE: u8 = 4;
+/// Keep the next encrypted message's body and never pass it on.
+const KEEP_MESSAGE: u8 = 5;
+/// Keep the next Welcome fetched instead of handing it over, and hand it over
+/// at a later fetch.
+const KEEP_WELCOME: u8 = 6;
+const OLD_WELCOME: u8 = 7;
 
 /// A harness behind a link that can lose one Commit's reply (the daemon has
 /// taken it) or its request (the daemon never sees it). The client gets a 502
 /// either way, as it would from a proxy in front of a server.
 async fn lossy_harness() -> (Harness, Arc<AtomicU8>) {
+    lossy_harness_with(mentischat::bus::DEFAULT_ROOM_CAPACITY).await
+}
+
+/// A [`lossy_harness`] whose rooms keep only their last `capacity` messages.
+async fn lossy_harness_with(capacity: usize) -> (Harness, Arc<AtomicU8>) {
+    let (h, fault, _) = faulty_harness(capacity).await;
+    (h, fault)
+}
+
+/// A [`lossy_harness`] that also hands out the body [`KEEP_MESSAGE`] kept.
+async fn faulty_harness(capacity: usize) -> (Harness, Arc<AtomicU8>, Arc<Mutex<String>>) {
     let dir = tempfile::tempdir().unwrap();
-    let bus = Arc::new(Bus::new(&dir.path().join("daemon")).unwrap());
+    let bus = Arc::new(
+        Bus::new(&dir.path().join("daemon"))
+            .unwrap()
+            .with_room_capacity(capacity),
+    );
     let fault = Arc::new(AtomicU8::new(0));
     let armed = fault.clone();
+    let kept = Arc::new(Mutex::new(String::new()));
+    let keeping = kept.clone();
+    let welcome = Arc::new(Mutex::new(Vec::new()));
     let app = mentischat::build_router(bus.clone()).layer(axum::middleware::from_fn(
         move |request: Request, next: Next| {
             let armed = armed.clone();
+            let keeping = keeping.clone();
+            let welcome = welcome.clone();
             async move {
                 let (parts, body) = request.into_parts();
                 let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 let commit = body.windows(12).any(|w| w == b"mls/1 commit");
+                let message = body.windows(9).any(|w| w == b"mls/1 app");
+                let lookup = ["/agents/dave/key", "/agents/erin/key"]
+                    .iter()
+                    .any(|p| parts.uri.path().eq_ignore_ascii_case(p));
+                let wanted = armed.load(Ordering::SeqCst);
+                let due = match wanted {
+                    LOSE_REPLY | LOSE_REQUEST => commit,
+                    LOOKUP_DOWN | LOOKUP_GONE => lookup && parts.method == "GET",
+                    KEEP_MESSAGE => message,
+                    KEEP_WELCOME | OLD_WELCOME => parts.uri.path().ends_with("/welcome"),
+                    _ => false,
+                };
+                if due {
+                    armed.store(0, Ordering::SeqCst);
+                }
+                if due && wanted == KEEP_MESSAGE {
+                    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    *keeping.lock().unwrap() = sent["body"].as_str().unwrap().to_string();
+                }
                 let request = Request::from_parts(parts, body.into());
-                match if commit {
-                    armed.swap(0, Ordering::SeqCst)
-                } else {
-                    0
-                } {
+                match if due { wanted } else { 0 } {
                     LOSE_REPLY => {
                         next.run(request).await;
                         StatusCode::BAD_GATEWAY.into_response()
                     }
-                    LOSE_REQUEST => StatusCode::BAD_GATEWAY.into_response(),
+                    LOSE_REQUEST | KEEP_MESSAGE => StatusCode::BAD_GATEWAY.into_response(),
+                    LOOKUP_DOWN => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    LOOKUP_GONE => StatusCode::NOT_FOUND.into_response(),
+                    KEEP_WELCOME => {
+                        let response = next.run(request).await;
+                        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        *welcome.lock().unwrap() = body.to_vec();
+                        StatusCode::BAD_GATEWAY.into_response()
+                    }
+                    OLD_WELCOME => {
+                        let body = welcome.lock().unwrap().clone();
+                        ([("content-type", "application/json")], body).into_response()
+                    }
                     _ => next.run(request).await,
                 }
             }
@@ -863,7 +925,7 @@ async fn lossy_harness() -> (Harness, Arc<AtomicU8>) {
         bus,
         _dir: dir,
     };
-    (h, fault)
+    (h, fault, kept)
 }
 
 /// Everyone still reads everyone, and the committer can still commit.
@@ -939,4 +1001,470 @@ async fn an_add_whose_commit_reply_is_lost_works_when_tried_again() {
     assert_eq!(inbox(&mut dave, "den").await, ["Alice: welcome"]);
     assert_eq!(inbox(&mut bob, "den").await, ["Alice: welcome"]);
     assert_eq!(inbox(&mut carol, "den").await, ["Alice: welcome"]);
+}
+
+/// The epoch the daemon wants the next Commit in `den` to name.
+async fn wire_epoch(h: &Harness) -> u64 {
+    let (alice, den) = (
+        AgentName::parse("alice").unwrap(),
+        RoomName::parse("den").unwrap(),
+    );
+    h.bus.signed_room_info(&alice, &den).await.unwrap().epoch
+}
+
+/// The text of the first Commit `from` posted to `den`.
+async fn first_commit_of(h: &Harness, from: &str) -> String {
+    h.stored_bodies("den", "alice")
+        .await
+        .into_iter()
+        .filter(|(who, _)| who.eq_ignore_ascii_case(from))
+        .map(|(_, stored)| Envelope::parse(&stored).unwrap().body.to_string())
+        .find(|body| body.starts_with("mls/1 commit "))
+        .unwrap()
+}
+
+/// `commit` posted again as the Commit for epoch `wire`.
+fn relabel(commit: &str, wire: u64) -> String {
+    let hex = commit.rsplit(' ').next().unwrap();
+    format!("mls/1 commit {wire} {hex}")
+}
+
+/// `commit` relabelled for `wire`, claiming to be from the MLS epoch `epoch`:
+/// the eight bytes after the version, wire format and group id `den`.
+fn from_the_future(commit: &str, wire: u64, epoch: u64) -> String {
+    let hex = commit.rsplit(' ').next().unwrap();
+    let (head, tail) = (&hex[..16], &hex[32..]);
+    format!("mls/1 commit {wire} {head}{epoch:016x}{tail}")
+}
+
+/// Any member can post anything the daemon takes for a Commit. The room goes
+/// on, an admin can remove the sender, and later joiners and Commits work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn junk_from_a_member_does_not_freeze_the_room() {
+    for junk in ["not MLS", "a replayed Commit", "a future epoch"] {
+        let (h, fault) = lossy_harness().await;
+        let (mut alice, mut bob, mut carol) = trio(&h).await;
+        let wire = wire_epoch(&h).await;
+        let body = match junk {
+            "not MLS" => format!("mls/1 commit {wire} deadbeef"),
+            "a replayed Commit" => relabel(&first_commit_of(&h, "alice").await, wire),
+            _ => from_the_future(&first_commit_of(&h, "alice").await, wire, wire + 5),
+        };
+        carol.send_signed("den", &body).await.unwrap();
+
+        alice.send("den", "still talking").await.unwrap();
+        bob.sync("den")
+            .await
+            .unwrap_or_else(|e| panic!("{junk}: {e}"));
+        assert_eq!(
+            bob.take_unread("den").unwrap()[0].body,
+            "still talking",
+            "{junk}"
+        );
+        alice
+            .remove_member("den", "carol")
+            .await
+            .unwrap_or_else(|e| panic!("{junk}: {e}"));
+
+        // A Commit whose reply is lost still settles after the junk.
+        fault.store(LOSE_REPLY, Ordering::SeqCst);
+        bob.self_update("den").await.unwrap_err();
+        bob.send("den", "after my new key").await.unwrap();
+        assert_eq!(
+            inbox(&mut alice, "den").await,
+            ["Bob: after my new key"],
+            "{junk}"
+        );
+
+        let mut dave = h.client("dave").await;
+        alice.add_member("den", "dave").await.unwrap();
+        dave.join_room("den").await.unwrap();
+        dave.self_update("den")
+            .await
+            .unwrap_or_else(|e| panic!("{junk}: {e}"));
+        dave.send("den", "hi").await.unwrap();
+        assert_eq!(inbox(&mut alice, "den").await, ["Dave: hi"], "{junk}");
+        assert_eq!(inbox(&mut bob, "den").await, ["Dave: hi"], "{junk}");
+    }
+}
+
+/// A member that cannot check who a Commit adds for now tries again; one told
+/// there is no such key skips it, and asks to be added again once an admin is
+/// seen to have gone on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_lookup_that_fails_is_retried_and_a_refused_one_ends_in_a_re_add() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, _carol) = trio(&h).await;
+    let mut dave = h.client("dave").await;
+    alice.add_member("den", "dave").await.unwrap();
+    dave.join_room("den").await.unwrap();
+    alice.send("den", "welcome dave").await.unwrap();
+    fault.store(LOOKUP_DOWN, Ordering::SeqCst);
+    bob.sync("den").await.unwrap_err();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: welcome dave"]);
+
+    let _erin = h.client("erin").await;
+    alice.add_member("den", "erin").await.unwrap();
+    fault.store(LOOKUP_GONE, Ordering::SeqCst);
+    bob.sync("den").await.unwrap();
+    alice.send("den", "on we go").await.unwrap();
+    let err = bob.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    alice.readd_member("den", "bob").await.unwrap();
+    bob.join_room("den").await.unwrap();
+    alice.send("den", "back again").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: back again"]);
+}
+
+/// A member cannot stop the room by posting another member's message as its
+/// own: the message is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_posted_under_another_name_is_skipped() {
+    let (h, fault, kept) = faulty_harness(mentischat::bus::DEFAULT_ROOM_CAPACITY).await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    fault.store(KEEP_MESSAGE, Ordering::SeqCst);
+    alice.send("den", "mine").await.unwrap_err();
+    let body = kept.lock().unwrap().clone();
+    carol.send_signed("den", &body).await.unwrap();
+    alice.send("den", "real").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: real"]);
+}
+
+/// A daemon put back to before a Commit nobody could use shows no older MLS
+/// epoch, and is still caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rolled_back_daemon_is_caught_after_a_skipped_commit() {
+    let h = harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    bob.sync("den").await.unwrap();
+    let old = h.bus.snapshot_bytes();
+    let wire = wire_epoch(&h).await;
+    carol
+        .send_signed("den", &format!("mls/1 commit {wire} deadbeef"))
+        .await
+        .unwrap();
+    alice.send("den", "x").await.unwrap();
+    bob.sync("den").await.unwrap();
+    drop(bob);
+    let older = restored_daemon(&old).await;
+    let mut bob = Client::open(Identity::open(&h.clients, "bob").unwrap(), older).unwrap();
+    let err = bob.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::RolledBack { .. }), "{err}");
+    bob.accept_rollback("den").await.unwrap();
+    assert!(!matches!(
+        bob.sync("den").await,
+        Err(ClientError::RolledBack { .. })
+    ));
+}
+
+/// The daemon removes the member before the Commit that takes its leaf out, so
+/// a Commit that never lands is finished by the next prune.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_whose_commit_is_lost_is_finished_by_prune() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, _carol) = trio(&h).await;
+    fault.store(LOSE_REQUEST, Ordering::SeqCst);
+    let err = alice.remove_member("den", "carol").await.unwrap_err();
+    assert!(matches!(err, ClientError::LeafKept { .. }), "{err}");
+    let said = err.to_string();
+    assert!(said.contains("carol is out of den"), "{said}");
+    assert!(said.contains("may still be in the group"), "{said}");
+    assert!(said.contains("an admin's client takes it out"), "{said}");
+    assert_eq!(alice.prune("den").await.unwrap(), ["carol"]);
+    alice.send("den", "just us").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: just us"]);
+}
+
+/// With no other admin to ask, every member is asked to add the admin back:
+/// it is added once, however many answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_admin_that_fell_behind_is_added_back_once() {
+    let h = harness_with_capacity(3).await;
+    let mut alice = h.client("alice").await;
+    let mut bob = h.client("bob").await;
+    let mut carol = h.client("carol").await;
+    alice.create_room("den", "secret den").await.unwrap();
+    alice.add_member("den", "bob").await.unwrap();
+    bob.join_room("den").await.unwrap();
+    alice.add_member("den", "carol").await.unwrap();
+    carol.join_room("den").await.unwrap();
+    alice.sync("den").await.unwrap();
+    for _ in 0..3 {
+        bob.self_update("den").await.unwrap();
+        carol.self_update("den").await.unwrap();
+    }
+    let err = alice.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    let asked = alice
+        .send_direct("bob", "mentischat/readd den")
+        .await
+        .unwrap();
+    let asked: u64 = asked["id"].as_str().unwrap().parse().unwrap();
+    let before = wire_epoch(&h).await;
+    let (b, c) = tokio::join!(
+        bob.answer_readd("den", "alice", asked),
+        carol.answer_readd("den", "alice", asked)
+    );
+    b.unwrap();
+    c.unwrap();
+    // One Commit takes the old leaf out and one adds the admin back.
+    assert_eq!(wire_epoch(&h).await, before + 2);
+    // An old request is not answered again.
+    bob.answer_readd("den", "alice", asked).await.unwrap();
+    assert_eq!(wire_epoch(&h).await, before + 2);
+    alice.join_room("den").await.unwrap();
+    alice.send("den", "I am back").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: I am back"]);
+}
+
+/// A Commit with no answer that has since left the room's history can never be
+/// settled from it: the client is behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_that_left_the_history_unsettled_leaves_its_author_behind() {
+    let (h, fault) = lossy_harness_with(3).await;
+    let (mut alice, _bob, mut carol) = trio(&h).await;
+    fault.store(LOSE_REPLY, Ordering::SeqCst);
+    alice.self_update("den").await.unwrap_err();
+    // One member's messages, no admin's, prove nothing by themselves.
+    for i in 0..4 {
+        carol.sync("den").await.unwrap();
+        carol.send("den", &format!("message {i}")).await.unwrap();
+    }
+    let err = alice.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    carol.readd_member("den", "alice").await.unwrap();
+    alice.join_room("den").await.unwrap();
+    alice.send("den", "back").await.unwrap();
+    assert_eq!(
+        inbox(&mut carol, "den").await.last().unwrap(),
+        "Alice: back"
+    );
+}
+
+/// An agent added again before it joined may still hold the first Welcome.
+/// Joining with it ends in a group it was since removed from, and it is added
+/// once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outdated_welcome_leaves_the_joiner_behind_and_not_shut_out() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, _carol) = trio(&h).await;
+    let mut dave = h.client("dave").await;
+    alice.add_member("den", "dave").await.unwrap();
+    fault.store(KEEP_WELCOME, Ordering::SeqCst);
+    dave.join_room("den").await.unwrap_err();
+    alice.add_member("den", "dave").await.unwrap();
+    fault.store(OLD_WELCOME, Ordering::SeqCst);
+    dave.join_room("den").await.unwrap();
+    // The first sync reads its own leaf going; from then on it is behind.
+    dave.sync("den").await.unwrap();
+    let err = dave.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    alice.readd_member("den", "dave").await.unwrap();
+    dave.join_room("den").await.unwrap();
+    alice.send("den", "there you are").await.unwrap();
+    assert_eq!(inbox(&mut dave, "den").await, ["Alice: there you are"]);
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: there you are"]);
+}
+
+/// A skipped Commit is named in the client's log, with why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_commit_is_logged_with_its_sender() {
+    let (logs, _guard) = common::capture_logs();
+    let h = harness().await;
+    let (_alice, mut bob, mut carol) = trio(&h).await;
+    bob.sync("den").await.unwrap();
+    let wire = wire_epoch(&h).await;
+    carol
+        .send_signed("den", &format!("mls/1 commit {wire} deadbeef"))
+        .await
+        .unwrap();
+    bob.sync("den").await.unwrap();
+    let seen = logs.lines().join("\n");
+    assert!(
+        seen.contains("skipped a Commit") && seen.to_lowercase().contains("carol"),
+        "{seen}"
+    );
+    assert!(!seen.contains("deadbeef"), "{seen}");
+}
+
+/// Removing a member that already left is refused by the daemon, and still
+/// takes its leaf out of the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_member_that_left_takes_its_leaf_out() {
+    let h = harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    carol.leave_room("den").await.unwrap();
+    let err = alice.remove_member("den", "carol").await.unwrap_err();
+    assert_eq!(err.daemon_code(), Some("not_a_member"), "{err}");
+    bob.sync("den").await.unwrap();
+    let (_, members) = bob.group_members("den").unwrap();
+    assert_eq!(members, ["alice", "bob"]);
+}
+
+/// A ban whose Commit fails has still banned, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ban_whose_commit_is_lost_says_the_member_is_out() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    fault.store(LOSE_REQUEST, Ordering::SeqCst);
+    let err = alice.ban("den", "carol").await.unwrap_err();
+    assert!(matches!(err, ClientError::LeafKept { .. }), "{err}");
+    assert!(err.to_string().contains("carol is out of den"), "{err}");
+    let shut_out = carol.sync("den").await.unwrap_err();
+    assert_eq!(shut_out.daemon_code(), Some("room_not_found"), "{shut_out}");
+    assert_eq!(alice.prune("den").await.unwrap(), ["carol"]);
+    alice.send("den", "just us").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: just us"]);
+}
+
+/// A Commit from before a client joined is passed in silence, also after a
+/// re-add; one posted again afterwards is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_commits_posted_since_the_join_are_reported_as_skipped() {
+    let (logs, _guard) = common::capture_logs();
+    let h = harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    for _ in 0..3 {
+        bob.self_update("den").await.unwrap();
+    }
+    let mut dave = h.client("dave").await;
+    alice.add_member("den", "dave").await.unwrap();
+    dave.join_room("den").await.unwrap();
+    dave.sync("den").await.unwrap();
+    carol.sync("den").await.unwrap();
+    alice.readd_member("den", "carol").await.unwrap();
+    carol.join_room("den").await.unwrap_err();
+    carol.sync("den").await.ok();
+    carol.join_room("den").await.unwrap();
+    carol.sync("den").await.unwrap();
+    let said = |logs: &mentischat::tui::LogBuffer| logs.lines().join("\n");
+    assert!(!said(&logs).contains("skipped a Commit"), "{}", said(&logs));
+
+    let old = first_commit_of(&h, "alice").await;
+    let wire = wire_epoch(&h).await;
+    bob.send_signed("den", &relabel(&old, wire)).await.unwrap();
+    dave.sync("den").await.unwrap();
+    assert_eq!(
+        said(&logs).matches("skipped a Commit").count(),
+        1,
+        "{}",
+        said(&logs)
+    );
+}
+
+/// `alice`'s secure room `den` with `others` in it, all ordinary members.
+async fn den_of(h: &Harness, others: &[&str]) -> (Client, Vec<Client>) {
+    let mut alice = h.client("alice").await;
+    alice.create_room("den", "secret den").await.unwrap();
+    let mut members = Vec::new();
+    for name in others {
+        let mut member = h.client(name).await;
+        alice.add_member("den", name).await.unwrap();
+        member.join_room("den").await.unwrap();
+        members.push(member);
+    }
+    alice.sync("den").await.unwrap();
+    for member in &mut members {
+        member.sync("den").await.unwrap();
+    }
+    (alice, members)
+}
+
+/// Have `member` post a Commit claiming an epoch well ahead of the room's.
+async fn claim_a_later_epoch(h: &Harness, member: &mut Client) {
+    let wire = wire_epoch(h).await;
+    let forged = from_the_future(&first_commit_of(h, "alice").await, wire, wire + 5);
+    member.send_signed("den", &forged).await.unwrap();
+}
+
+/// A claim from a member that then leaves the daemon moves nobody, whether or
+/// not they read it before it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_from_a_member_that_deregisters_moves_nobody() {
+    let h = harness().await;
+    let (mut alice, mut others) = den_of(&h, &["bob", "carol"]).await;
+    let mut carol = others.pop().unwrap();
+    let mut bob = others.pop().unwrap();
+    claim_a_later_epoch(&h, &mut carol).await;
+    carol.deregister().await.unwrap();
+    bob.sync("den").await.unwrap();
+    alice.sync("den").await.unwrap();
+    alice.send("den", "all here").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: all here"]);
+}
+
+/// Two members together are believed by an ordinary member and never by an
+/// admin, which puts them out and adds the others back. One member's word is
+/// not enough however often it is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_members_together_never_move_an_admin() {
+    let (logs, _guard) = common::capture_logs();
+    let h = harness().await;
+    let (mut alice, mut others) = den_of(&h, &["bob", "carol", "dave"]).await;
+    let mut dave = others.pop().unwrap();
+    let mut carol = others.pop().unwrap();
+    let mut bob = others.pop().unwrap();
+    for _ in 0..2 {
+        claim_a_later_epoch(&h, &mut carol).await;
+        bob.sync("den").await.unwrap();
+    }
+    claim_a_later_epoch(&h, &mut dave).await;
+    let err = bob.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    alice.sync("den").await.unwrap();
+    alice.sync("den").await.unwrap();
+    let said = logs.lines().join("\n");
+    assert_eq!(said.matches("two members claim").count(), 1, "{said}");
+    alice.remove_member("den", "carol").await.unwrap();
+    alice.remove_member("den", "dave").await.unwrap();
+    alice.readd_member("den", "bob").await.unwrap();
+    bob.join_room("den").await.unwrap();
+    alice.send("den", "just us").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: just us"]);
+}
+
+/// A claim that was believed is read: after the re-add it does not count
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_was_believed_is_not_read_again() {
+    let h = harness().await;
+    let (mut alice, mut others) = den_of(&h, &["bob", "dave"]).await;
+    let mut dave = others.pop().unwrap();
+    let mut bob = others.pop().unwrap();
+    alice.promote("den", "bob").await.unwrap();
+    // Sent as a message, which its author's own client never reads.
+    let wire = wire_epoch(&h).await;
+    let forged = from_the_future(&first_commit_of(&h, "alice").await, wire, wire + 5).replacen(
+        "mls/1 commit",
+        "mls/1 app",
+        1,
+    );
+    bob.send_signed("den", &forged).await.unwrap();
+    let err = dave.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
+    bob.readd_member("den", "dave").await.unwrap();
+    dave.join_room("den").await.unwrap();
+    bob.send("den", "welcome back").await.unwrap();
+    assert_eq!(inbox(&mut dave, "den").await, ["Bob: welcome back"]);
+}
+
+/// Commits that leave the history between the add and the join leave no gap
+/// the joiner can count; an admin's next one shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_gone_before_the_join_show_only_by_a_claim() {
+    let h = harness_with_capacity(3).await;
+    let (mut alice, mut others) = den_of(&h, &["bob"]).await;
+    let mut bob = others.pop().unwrap();
+    let mut dave = h.client("dave").await;
+    alice.add_member("den", "dave").await.unwrap();
+    for _ in 0..4 {
+        bob.self_update("den").await.unwrap();
+        alice.sync("den").await.unwrap();
+    }
+    // One ordinary member's word is all that shows it.
+    dave.join_room("den").await.unwrap();
+    dave.sync("den").await.unwrap();
+    alice.self_update("den").await.unwrap();
+    let err = dave.sync("den").await.unwrap_err();
+    assert!(matches!(err, ClientError::Behind { .. }), "{err}");
 }

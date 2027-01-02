@@ -123,6 +123,18 @@ struct RoomLog {
     /// The Commit this client has posted and not yet had an answer for. The
     /// group holds it as pending until the room's history settles it.
     unanswered: Option<Unanswered>,
+    /// The epoch the daemon wants the next Commit to name, counted along the
+    /// history; unknown until a Commit has been read. A Commit nobody can use
+    /// advances it and not the group's MLS epoch.
+    next_wire: Option<u64>,
+    /// The daemon's count at the first sync since joining. A Commit below it
+    /// was posted before then, and skipping it is not reported.
+    joined_at: Option<u64>,
+    /// Members, none of them believed alone, seen ahead of the group since it
+    /// last moved, each with the key it signed with.
+    ahead: BTreeMap<String, String>,
+    /// For each member a Commit added, that Commit's message id.
+    added: BTreeMap<String, u64>,
     /// The daemon showed an older room than this client had seen; the room is
     /// not used until the user accepts it.
     rolled_back: bool,
@@ -149,8 +161,8 @@ struct RoomLog {
     entries: Vec<Entry>,
 }
 
-/// A Commit posted with its outcome unknown: the epoch it was made in and the
-/// digest of its wire body, which finds it in the history.
+/// A Commit posted with its outcome unknown: the epoch it named and the digest
+/// of its wire body, which finds it in the history.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Unanswered {
     epoch: u64,
@@ -192,6 +204,8 @@ pub struct Client {
     credential: CredentialWithKey,
     rooms: BTreeMap<String, RoomLog>,
     last_counter: u64,
+    /// The epoch each room's daemon last reported.
+    daemon_epochs: BTreeMap<String, u64>,
 }
 
 impl std::fmt::Debug for Client {
@@ -202,6 +216,16 @@ impl std::fmt::Debug for Client {
 
 fn mls<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> ClientError {
     move |e| ClientError::Mls(format!("{what}: {e}"))
+}
+
+type StorageValues = HashMap<Vec<u8>, Vec<u8>>;
+
+/// The id of the message a receipt is for; 0 when it names none.
+fn message_id(receipt: &Value) -> u64 {
+    receipt["id"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 fn body_digest(body: &str) -> [u8; 32] {
@@ -280,6 +304,7 @@ impl Client {
             retries: saved.retries,
             rooms: saved.rooms,
             last_counter: micros_now(),
+            daemon_epochs: BTreeMap::new(),
         })
     }
 
@@ -717,6 +742,25 @@ impl Client {
         Err(ClientError::Usage("counter retry exhausted".into()))
     }
 
+    /// The members of `room` and whether `name` is its only admin.
+    pub(super) async fn members_and_lone_admin(
+        &self,
+        room: &str,
+        name: &str,
+    ) -> Result<(Vec<String>, bool), ClientError> {
+        let info = self.room_info(room).await?;
+        let members = info["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["agent"].as_str().map(str::to_string))
+            .collect();
+        let lone = info["admins"].as_array().is_some_and(|a| {
+            a.len() == 1 && a[0].as_str().is_some_and(|a| a.eq_ignore_ascii_case(name))
+        });
+        Ok((members, lone))
+    }
+
     async fn room_info(&self, room: &str) -> Result<Value, ClientError> {
         let path = format!(
             "/signed/rooms/{}?agent={}",
@@ -779,6 +823,8 @@ impl Client {
             folded(room),
             RoomLog {
                 owner: true,
+                next_wire: Some(0),
+                joined_at: Some(0),
                 ..RoomLog::default()
             },
         );
@@ -808,7 +854,7 @@ impl Client {
         if !self.lists_member(room, target).await? {
             self.commit_removal(room, target).await?;
         }
-        self.commit_add(room, target, &target_key).await
+        self.commit_add(room, target, &target_key, None).await
     }
 
     /// Whether the daemon lists `target` as having joined `room`.
@@ -828,16 +874,23 @@ impl Client {
         room: &str,
         target: &str,
         target_key: &PublicKey,
+        answering: Option<u64>,
     ) -> Result<(), ClientError> {
         let package = self.take_key_package(target, target_key).await?;
         let mut welcome = None;
         for _ in 0..COMMIT_RETRIES {
             self.sync(room).await?;
+            if self.added_since(room, target, answering) {
+                return Ok(());
+            }
             let mut group = self.live_group(room)?;
             let (commit, w, _) = group
                 .add_members(&self.provider, &self.signer, std::slice::from_ref(&package))
                 .map_err(mls("add member"))?;
-            if self.send_commit(room, &mut group, commit).await? {
+            if let Some(id) = self.send_commit(room, &mut group, commit).await? {
+                if let Some(log) = self.rooms.get_mut(&folded(room)) {
+                    log.added.insert(folded(target), id);
+                }
                 welcome = Some(w.to_bytes().map_err(mls("serialize welcome"))?);
                 break;
             }
@@ -875,7 +928,41 @@ impl Client {
         }
         let target_key = self.registered_key(target).await?;
         self.commit_removal(room, target).await?;
-        self.commit_add(room, target, &target_key).await
+        self.commit_add(room, target, &target_key, None).await
+    }
+
+    /// [`readd_member`](Self::readd_member) for a member that asked in the
+    /// message `asked`, unless it has been added since. Several members may
+    /// be asked at once, so each looks again before every Commit.
+    ///
+    /// # Errors
+    ///
+    /// As [`readd_member`](Self::readd_member).
+    pub async fn answer_readd(
+        &mut self,
+        room: &str,
+        target: &str,
+        asked: u64,
+    ) -> Result<(), ClientError> {
+        self.sync(room).await?;
+        if self.added_since(room, target, Some(asked)) || !self.lists_member(room, target).await? {
+            return Ok(());
+        }
+        let target_key = self.registered_key(target).await?;
+        self.remove_leaf(room, target, Some(asked)).await?;
+        self.commit_add(room, target, &target_key, Some(asked))
+            .await
+    }
+
+    /// Whether a Commit read or made here added `target` after the message
+    /// `asked`; never when nothing was asked.
+    fn added_since(&self, room: &str, target: &str, asked: Option<u64>) -> bool {
+        asked.is_some_and(|asked| {
+            self.rooms
+                .get(&folded(room))
+                .and_then(|l| l.added.get(&folded(target)))
+                .is_some_and(|added| *added > asked)
+        })
     }
 
     /// Refresh this client's own key in the group with an MLS self-update, an
@@ -893,7 +980,7 @@ impl Client {
                 .self_update(&self.provider, &self.signer, LeafNodeParameters::default())
                 .map_err(mls("self update"))?;
             let (commit, _, _) = bundle.into_contents();
-            if self.send_commit(room, &mut group, commit).await? {
+            if self.send_commit(room, &mut group, commit).await?.is_some() {
                 if let Some(log) = self.rooms.get_mut(&folded(room)) {
                     log.sent_since_update = 0;
                     log.update_due = false;
@@ -949,36 +1036,56 @@ impl Client {
         room: &str,
         group: &mut MlsGroup,
         commit: MlsMessageOut,
-    ) -> Result<bool, ClientError> {
-        let epoch = group.epoch().as_u64();
+    ) -> Result<Option<u64>, ClientError> {
+        // The daemon's count, which runs ahead of the group's after a Commit
+        // nobody could use. Before any was read, its last answer stands in.
+        let name = folded(room);
+        let wire = self
+            .rooms
+            .get(&name)
+            .and_then(|l| l.next_wire)
+            .or_else(|| self.daemon_epochs.get(&name).copied())
+            .unwrap_or_else(|| group.epoch().as_u64());
         let bytes = commit.to_bytes().map_err(mls("serialize commit"))?;
-        let body = format!("mls/1 commit {epoch} {}", hex_encode(&bytes));
+        let body = format!("mls/1 commit {wire} {}", hex_encode(&bytes));
         // Saved before it is sent, so a lost reply can be settled even after
         // a restart.
         let digest = body_digest(&body);
-        self.set_unanswered(room, Some(Unanswered { epoch, digest }))?;
+        self.set_unanswered(
+            room,
+            Some(Unanswered {
+                epoch: wire,
+                digest,
+            }),
+        )?;
         match self.post_op(room, SignedOp::Send { body }).await {
-            Ok(_) => {
+            Ok(receipt) => {
                 group
                     .merge_pending_commit(&self.provider)
                     .map_err(mls("merge own commit"))?;
+                self.moved_on(room, wire);
                 self.set_unanswered(room, None)?;
-                Ok(true)
+                Ok(Some(message_id(&receipt)))
             }
             // No answer, or the server failed with the request in hand: the
             // daemon may have taken the Commit.
             Err(e @ ClientError::Transport(_)) => Err(e),
             Err(e @ ClientError::Daemon { status, .. }) if status >= 500 => Err(e),
             Err(e) => {
-                group
-                    .clear_pending_commit(self.provider.storage())
-                    .map_err(mls("discard commit"))?;
-                self.set_unanswered(room, None)?;
+                self.drop_unanswered(room, group)?;
                 match e {
-                    ClientError::Daemon { code, .. } if code == "stale_epoch" => Ok(false),
+                    ClientError::Daemon { code, .. } if code == "stale_epoch" => Ok(None),
                     e => Err(e),
                 }
             }
+        }
+    }
+
+    /// The group moved to a new epoch with the Commit that named `wire`.
+    fn moved_on(&mut self, room: &str, wire: u64) {
+        if let Some(log) = self.rooms.get_mut(&folded(room)) {
+            log.next_wire = Some(wire + 1);
+            log.ahead.clear();
         }
     }
 
@@ -997,41 +1104,30 @@ impl Client {
         self.rooms.get(&folded(room))?.unanswered
     }
 
-    /// One of this client's own messages in the history. Only the Commit it
-    /// had no answer for is news: the daemon took it, so merge it.
-    fn apply_own(&mut self, room: &str, body: &str) -> Result<(), ClientError> {
-        let mut parts = body.splitn(4, ' ');
-        let (Some("mls/1"), Some("commit"), Some(epoch)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            return Ok(());
-        };
-        let Ok(epoch) = epoch.parse::<u64>() else {
-            return Ok(());
-        };
-        let mut group = self.live_group(room)?;
-        if epoch < group.epoch().as_u64() {
-            return Ok(());
+    /// What the history read so far leaves open. Commits the daemon had
+    /// counted before it was fetched and that it no longer holds leave this
+    /// client behind. An unanswered Commit is dropped if the daemon is still at
+    /// the epoch it named: it never arrived.
+    async fn settle(&mut self, room: &str) -> Result<(), ClientError> {
+        let name = folded(room);
+        let seen = self.daemon_epochs.get(&name).copied().unwrap_or(0);
+        // With no Commit read, the count stands at the join.
+        let read_short = self
+            .rooms
+            .get(&name)
+            .and_then(|l| l.next_wire.or(l.joined_at))
+            .is_some_and(|next| next < seen);
+        let unanswered = self.unanswered(room);
+        if read_short || unanswered.is_some_and(|u| u.epoch < seen) {
+            if let Some(log) = self.rooms.get_mut(&name) {
+                log.behind = true;
+            }
+            self.persist()?;
+            return Err(ClientError::Behind {
+                room: room.to_string(),
+            });
         }
-        if self
-            .unanswered(room)
-            .is_some_and(|u| u.digest == body_digest(body))
-        {
-            group
-                .merge_pending_commit(&self.provider)
-                .map_err(mls("merge own commit"))?;
-            return self.set_unanswered(room, None);
-        }
-        // A Commit of this client's that the group has no trace of.
-        Err(ClientError::Behind {
-            room: room.to_string(),
-        })
-    }
-
-    /// Drop the unanswered Commit if the daemon is still at the epoch it was
-    /// made in: it never arrived.
-    async fn settle_unanswered(&mut self, room: &str) -> Result<(), ClientError> {
-        let Some(unanswered) = self.unanswered(room) else {
+        let Some(unanswered) = unanswered else {
             return Ok(());
         };
         let info = self.room_info(room).await?;
@@ -1183,32 +1279,51 @@ impl Client {
         log.max_epoch = joined_epoch;
         log.ended = false;
         log.behind = false;
+        log.next_wire = None;
+        log.joined_at = None;
+        log.unanswered = None;
+        log.ahead.clear();
         log.update_due = true;
         self.persist()?;
         self.post_op(room, SignedOp::Join).await?;
-        Ok(())
+        // Read now, so that a Commit posted from here on is reported if it is
+        // skipped; failing that, the first sync reads it.
+        let epoch = self.room_info(room).await.ok();
+        if let Some(log) = self.rooms.get_mut(&folded(room)) {
+            log.joined_at = epoch.and_then(|i| i["epoch"].as_u64());
+        }
+        self.persist()
     }
 
-    /// Remove `target` from the room (admins only): commit its removal from the
-    /// MLS group first, so it cannot read what follows, then remove it from the
-    /// daemon's membership.
+    /// Remove `target` from the room (admins only): take it out of the
+    /// daemon's membership, then Commit its removal from the MLS group, so it
+    /// cannot read what follows.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Usage`] when this client is not an admin; the daemon and
-    /// MLS errors of [`add_member`](Self::add_member).
+    /// [`ClientError::Usage`] when this client is not an admin;
+    /// [`ClientError::LeafKept`] when `target` is out and the Commit failed;
+    /// the daemon and MLS errors of [`add_member`](Self::add_member).
     pub async fn remove_member(&mut self, room: &str, target: &str) -> Result<(), ClientError> {
         if !self.is_admin(room).await? {
             return Err(ClientError::Usage(
                 "only the room's admins remove members".into(),
             ));
         }
-        self.commit_removal(room, target).await?;
+        // The daemon first: an admin whose group is stuck can still put a
+        // member out, and `prune` takes the leaf out later.
         let op = SignedOp::Remove {
             target: target.to_string(),
         };
-        self.post_op(room, op).await?;
-        Ok(())
+        match self.post_op(room, op).await {
+            Ok(_) => self.take_leaf_out(room, target).await,
+            // Already gone from the daemon, as after leaving: the leaf goes.
+            Err(e) if e.daemon_code() == Some("not_a_member") => {
+                self.commit_removal(room, target).await?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Commit `target`'s removal from the MLS group only, leaving the daemon's
@@ -1219,8 +1334,20 @@ impl Client {
     ///
     /// The MLS and daemon errors of [`add_member`](Self::add_member).
     pub async fn commit_removal(&mut self, room: &str, target: &str) -> Result<(), ClientError> {
+        self.remove_leaf(room, target, None).await
+    }
+
+    async fn remove_leaf(
+        &mut self,
+        room: &str,
+        target: &str,
+        answering: Option<u64>,
+    ) -> Result<(), ClientError> {
         for _ in 0..COMMIT_RETRIES {
             self.sync(room).await?;
+            if self.added_since(room, target, answering) {
+                return Ok(());
+            }
             let mut group = self.live_group(room)?;
             let Some(index) = group
                 .members()
@@ -1236,7 +1363,7 @@ impl Client {
             let (commit, _, _) = group
                 .remove_members(&self.provider, &self.signer, &[index])
                 .map_err(mls("remove member"))?;
-            if self.send_commit(room, &mut group, commit).await? {
+            if self.send_commit(room, &mut group, commit).await?.is_some() {
                 return self.persist();
             }
         }
@@ -1780,12 +1907,13 @@ impl Client {
     /// Ban `target` from the room (admins only): it is removed if it is a
     /// member or invitee, and neither its name nor the key bound to it may
     /// join again until [`unban`](Self::unban). In a secure room its leaf is
-    /// committed out of the MLS group first, so it cannot read what follows.
+    /// then committed out of the MLS group, so it cannot read what follows.
     ///
     /// # Errors
     ///
     /// [`ClientError::Daemon`] (`not_an_admin`, `key_conflict`, `room_full`),
-    /// and in a secure room the MLS errors of [`add_member`](Self::add_member).
+    /// and in a secure room [`ClientError::LeafKept`] when the ban took effect
+    /// and the Commit failed.
     pub async fn ban(&mut self, room: &str, target: &str) -> Result<Value, ClientError> {
         let target_key = match self.registered_key(target).await {
             Ok(key) => Some(key),
@@ -1793,17 +1921,30 @@ impl Client {
             Err(ClientError::Daemon { code, .. }) if code == "unregistered" => None,
             Err(e) => return Err(e),
         };
-        if self.is_secure(room) {
-            if !self.is_admin(room).await? {
-                return Err(ClientError::Usage("only the room's admins ban".into()));
-            }
-            self.commit_removal(room, target).await?;
+        let secure = self.is_secure(room);
+        if secure && !self.is_admin(room).await? {
+            return Err(ClientError::Usage("only the room's admins ban".into()));
         }
         let op = SignedOp::Ban {
             target: target.to_string(),
             target_key,
         };
-        self.post_op(room, op).await
+        let banned = self.post_op(room, op).await?;
+        if secure {
+            self.take_leaf_out(room, target).await?;
+        }
+        Ok(banned)
+    }
+
+    /// Commit the leaf of a `target` the daemon has just put out of `room`.
+    async fn take_leaf_out(&mut self, room: &str, target: &str) -> Result<(), ClientError> {
+        self.commit_removal(room, target)
+            .await
+            .map_err(|cause| ClientError::LeafKept {
+                room: room.to_string(),
+                target: target.to_string(),
+                cause: Box::new(cause),
+            })
     }
 
     /// Lift the ban on `target` (admins only).
@@ -2003,6 +2144,8 @@ impl Client {
                 Ok(read) => decrypted += usize::from(read),
                 Err(e @ ClientError::Behind { .. }) => {
                     if let Some(log) = self.rooms.get_mut(&folded(room)) {
+                        // Read: after the re-add it must not count again.
+                        log.last_id = message.id;
                         log.behind = true;
                     }
                     self.persist()?;
@@ -2012,9 +2155,16 @@ impl Client {
             }
             if let Some(log) = self.rooms.get_mut(&folded(room)) {
                 log.last_id = message.id;
+                // Taken out to be added again: nothing after this is for the
+                // old leaf, and the next sync says the client is behind.
+                if log.behind {
+                    break;
+                }
             }
         }
-        self.settle_unanswered(room).await?;
+        if !self.rooms.get(&folded(room)).is_some_and(|l| l.behind) {
+            self.settle(room).await?;
+        }
         self.persist()?;
         Ok(decrypted)
     }
@@ -2045,7 +2195,14 @@ impl Client {
             .get_mut(&key)
             .ok_or_else(|| ClientError::Usage(format!("no secure room {room} on this client")))?;
         log.max_epoch = log.max_epoch.max(group_epoch);
-        let detail = if daemon_epoch < log.max_epoch {
+        log.joined_at.get_or_insert(daemon_epoch);
+        self.daemon_epochs.insert(key, daemon_epoch);
+        let detail = if log.next_wire.is_some_and(|n| daemon_epoch < n) {
+            Some(format!(
+                "daemon is at epoch {daemon_epoch}, this client has read a Commit of epoch {}",
+                log.next_wire.unwrap_or_default().saturating_sub(1)
+            ))
+        } else if daemon_epoch < log.max_epoch {
             Some(format!(
                 "daemon is at epoch {daemon_epoch}, this client has held epoch {}",
                 log.max_epoch
@@ -2092,10 +2249,13 @@ impl Client {
             .get_mut(&folded(room))
             .ok_or_else(|| ClientError::Usage(format!("no secure room {room} on this client")))?;
         log.rolled_back = false;
-        log.max_epoch = info["epoch"].as_u64().unwrap_or(0);
-        // A group ahead of the daemon's room cannot commit or follow it any
+        let daemon_epoch = info["epoch"].as_u64().unwrap_or(0);
+        // A client ahead of the daemon's room cannot commit or follow it any
         // more: it needs a re-add, like a client that fell behind.
-        log.behind = group_epoch > log.max_epoch;
+        log.behind = group_epoch > daemon_epoch || log.next_wire.is_some_and(|n| n > daemon_epoch);
+        log.next_wire = None;
+        log.joined_at = None;
+        log.max_epoch = log.max_epoch.min(daemon_epoch);
         log.counter_floor = info["yourCounter"].as_u64().unwrap_or(0);
         self.persist()
     }
@@ -2137,112 +2297,293 @@ impl Client {
         let Ok(env) = crate::signed::Envelope::parse(&message.body) else {
             return Ok(false);
         };
-        if message.from.eq_ignore_ascii_case(self.agent()) {
-            self.apply_own(room, &env.body)?;
-            return Ok(false);
-        }
         let mut parts = env.body.splitn(4, ' ');
-        let (Some("mls/1"), Some(kind), Some(epoch), Some(hex)) =
+        let (Some("mls/1"), Some(kind), Some(_), Some(hex)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Ok(false);
         };
-        let (Ok(epoch), Ok(bytes)) = (epoch.parse::<u64>(), hex_decode_vec(hex)) else {
-            return Ok(false);
-        };
-        let mut group = self.live_group(room)?;
-        let protocol = match MlsMessageIn::tls_deserialize_exact(bytes)
+        let protocol = hex_decode_vec(hex)
             .ok()
-            .and_then(|m| m.try_into_protocol_message().ok())
-        {
-            Some(p) => p,
-            None => return Ok(false),
-        };
-        match kind {
-            "commit" => {
-                self.apply_commit(room, &mut group, protocol, epoch, &message.from)
-                    .await
+            .and_then(|bytes| MlsMessageIn::tls_deserialize_exact(bytes).ok())
+            .and_then(|m| m.try_into_protocol_message().ok());
+        // A Commit is what the daemon counts as one, whatever its bytes hold.
+        if let Some(wire) = crate::signed::mls_commit_epoch(env.body) {
+            self.apply_commit(room, message, &env, wire, protocol)
+                .await?;
+            return Ok(false);
+        }
+        match protocol {
+            Some(protocol) if kind == "app" && !message.from.eq_ignore_ascii_case(self.agent()) => {
+                self.apply_app(room, protocol, message, env.key).await
             }
-            "app" => self.apply_app(room, &mut group, protocol, message),
             _ => Ok(false),
         }
     }
 
+    /// One Commit of the history, `wire` being the epoch it names. Every
+    /// client reads them in that order, and one that cannot be used is
+    /// skipped: it moves the daemon's count and nothing else.
     async fn apply_commit(
         &mut self,
         room: &str,
+        message: &Raw,
+        env: &crate::signed::Envelope<'_>,
+        wire: u64,
+        protocol: Option<ProtocolMessage>,
+    ) -> Result<(), ClientError> {
+        let behind = || ClientError::Behind {
+            room: room.to_string(),
+        };
+        let log = self.rooms.get(&folded(room));
+        let next = log.and_then(|l| l.next_wire);
+        let joined = log.and_then(|l| l.joined_at);
+        // The first one read was posted after the join: those from the join up
+        // to it are gone.
+        if next.is_none() && joined.is_some_and(|j| wire > j) {
+            return Err(behind());
+        }
+        if next.is_some_and(|n| wire < n) {
+            return Ok(());
+        }
+        if next.is_some_and(|n| wire > n) {
+            return Err(behind());
+        }
+        let mut group = self.live_group(room)?;
+        let current = group.epoch().as_u64();
+        let made_in = protocol.as_ref().map(|p| p.epoch().as_u64());
+        // Nothing to count from yet, and nothing that says where this one is.
+        if next.is_none() && made_in.is_none() {
+            return Ok(());
+        }
+        let pending = self.unanswered(room).filter(|u| u.epoch == wire);
+        if message.from.eq_ignore_ascii_case(self.agent()) {
+            if pending.is_some_and(|u| u.digest == body_digest(env.body)) {
+                group
+                    .merge_pending_commit(&self.provider)
+                    .map_err(mls("merge own commit"))?;
+                self.moved_on(room, wire);
+                return self.set_unanswered(room, None);
+            }
+            // One from before this group is old news; any other the group
+            // has no trace of.
+            if next.is_some() || made_in.is_none_or(|m| m >= current) {
+                return Err(behind());
+            }
+        } else {
+            // Another Commit took this epoch: an unanswered one was refused.
+            if pending.is_some() {
+                self.drop_unanswered(room, &mut group)?;
+            }
+            let unused = match protocol {
+                Some(protocol) if protocol.epoch().as_u64() == current => {
+                    self.merge_commit(room, message, &mut group, protocol)
+                        .await?
+                }
+                Some(protocol) if protocol.epoch().as_u64() > current => {
+                    if self.gone_on(room, &message.from, env.key).await? {
+                        return Err(behind());
+                    }
+                    Some("it names a later epoch and nothing bears it out".to_string())
+                }
+                Some(_) => Some("it was made in an earlier epoch".to_string()),
+                None => Some("it cannot be read".to_string()),
+            };
+            if let Some(reason) = unused.filter(|_| joined.is_some_and(|j| wire >= j)) {
+                skipped(room, message, &reason);
+            }
+        }
+        if let Some(log) = self.rooms.get_mut(&folded(room)) {
+            log.next_wire = Some(wire + 1);
+        }
+        Ok(())
+    }
+
+    /// Merge another member's Commit made in the group's epoch, or say why it
+    /// cannot be used. An error means it could not be judged yet: the
+    /// storage is put back, keys spent on reading it included, so that it can
+    /// be read again.
+    async fn merge_commit(
+        &mut self,
+        room: &str,
+        message: &Raw,
         group: &mut MlsGroup,
         protocol: ProtocolMessage,
-        epoch: u64,
-        from: &str,
-    ) -> Result<bool, ClientError> {
-        let current = group.epoch().as_u64();
-        if epoch < current {
-            return Ok(false);
+    ) -> Result<Option<String>, ClientError> {
+        let before = self.storage_values()?;
+        match self.try_merge(room, message, group, protocol).await {
+            Ok(None) => Ok(None),
+            Ok(unused) => {
+                self.restore_storage(before)?;
+                Ok(unused)
+            }
+            Err(e) => {
+                self.restore_storage(before)?;
+                Err(e)
+            }
         }
-        if epoch > current {
-            return Err(ClientError::Behind {
-                room: room.to_string(),
-            });
-        }
-        // Another member's Commit took this epoch, so an unanswered one of
-        // this client's was never accepted.
-        if self.unanswered(room).is_some() {
-            self.drop_unanswered(room, group)?;
-        }
-        let processed = group
-            .process_message(&self.provider, protocol)
-            .map_err(mls("process commit"))?;
-        check_sender(&processed, from)?;
-        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
-            return Ok(false);
+    }
+
+    async fn try_merge(
+        &mut self,
+        room: &str,
+        message: &Raw,
+        group: &mut MlsGroup,
+        protocol: ProtocolMessage,
+    ) -> Result<Option<String>, ClientError> {
+        let processed = match group.process_message(&self.provider, protocol) {
+            Ok(processed) => processed,
+            Err(ProcessMessageError::StorageError(e)) => {
+                return Err(ClientError::Storage(e.to_string()))
+            }
+            Err(e) => return Ok(Some(format!("the group refuses it: {e}"))),
         };
+        if check_sender(&processed, &message.from).is_err() {
+            return Ok(Some("another member made it".to_string()));
+        }
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Ok(Some("it holds no Commit".to_string()));
+        };
+        let mut added = Vec::new();
         for add in staged.add_proposals() {
             let leaf = add.add_proposal().key_package().leaf_node();
             let name = String::from_utf8_lossy(leaf.credential().serialized_content()).to_string();
-            self.check_added_member(&name, leaf.signature_key().as_slice())
-                .await?;
+            if !self
+                .is_registered_key(&name, leaf.signature_key().as_slice())
+                .await?
+            {
+                return Ok(Some(
+                    "it adds a member under a key that is not the registered one".to_string(),
+                ));
+            }
+            added.push(name);
         }
         let removed_self = staged.self_removed();
+        // Still a member to the daemon: the leaf goes only to be added again.
+        let re_added = removed_self && self.still_listed(room).await?;
         group
             .merge_staged_commit(&self.provider, *staged)
             .map_err(mls("merge commit"))?;
-        if removed_self {
-            if let Some(log) = self.rooms.get_mut(&folded(room)) {
-                log.ended = true;
+        if let Some(log) = self.rooms.get_mut(&folded(room)) {
+            log.ended |= removed_self && !re_added;
+            log.behind |= re_added;
+            log.ahead.clear();
+            for name in added {
+                log.added.insert(folded(&name), message.id);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Refuse to merge a Commit that adds someone whose key is not the one the
-    /// daemon has bound to that name: the adder vouches for identities, but
-    /// every member checks.
-    async fn check_added_member(&self, name: &str, key: &[u8]) -> Result<(), ClientError> {
-        let path = format!("/agents/{}/key", query_escape(name));
-        let found = self.daemon.call("GET", &path, None).await?;
-        let bound = found.get("publicKey").and_then(Value::as_str);
-        if bound == Some(hex_encode(key).as_str()) {
-            Ok(())
-        } else {
-            Err(ClientError::Mls(
-                "a commit adds a member whose key is not its registered identity".into(),
-            ))
+    /// Whether the daemon still has this client as a member of `room`. A
+    /// refusal to show it the room says no; any other failure is an error.
+    async fn still_listed(&self, room: &str) -> Result<bool, ClientError> {
+        match self.lists_member(room, self.agent()).await {
+            Err(ClientError::Daemon {
+                status: 403 | 404, ..
+            }) => Ok(false),
+            listed => listed,
         }
     }
 
-    fn apply_app(
+    fn storage_values(&self) -> Result<StorageValues, ClientError> {
+        Ok(self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| ClientError::Storage("storage lock poisoned".into()))?
+            .clone())
+    }
+
+    fn restore_storage(&self, values: StorageValues) -> Result<(), ClientError> {
+        *self
+            .provider
+            .storage()
+            .values
+            .write()
+            .map_err(|_| ClientError::Storage("storage lock poisoned".into()))? = values;
+        Ok(())
+    }
+
+    /// Whether a message from an epoch ahead of the group shows that the room
+    /// has gone on without this client. Any member can claim a later epoch, so
+    /// an admin is believed, and so are two members under two keys, except by
+    /// an admin: members must not be able to leave a room with no admin in it
+    /// to add the others back.
+    async fn gone_on(
         &mut self,
         room: &str,
-        group: &mut MlsGroup,
+        from: &str,
+        key: PublicKey,
+    ) -> Result<bool, ClientError> {
+        let info = self.room_info(room).await?;
+        let admin = |name: &str| {
+            info["admins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a.as_str().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+        };
+        if admin(from) {
+            return Ok(true);
+        }
+        let stays = admin(self.agent());
+        let Some(log) = self.rooms.get_mut(&folded(room)) else {
+            return Ok(false);
+        };
+        let two_before = two_keys(&log.ahead);
+        log.ahead.insert(folded(from), key.to_hex());
+        let two = two_keys(&log.ahead);
+        if two && stays && !two_before {
+            tracing::warn!(room = %room, "two members claim a later epoch; as an admin this client goes on until another admin does");
+        }
+        Ok(two && !stays)
+    }
+
+    /// Whether `key` is the one the daemon has bound to `name`: the member
+    /// who adds another vouches for its identity, and every member checks.
+    /// Only a definite answer says no; anything else is an error, to be tried
+    /// again.
+    async fn is_registered_key(&self, name: &str, key: &[u8]) -> Result<bool, ClientError> {
+        if crate::names::AgentName::parse(name).is_err() {
+            return Ok(false);
+        }
+        let path = format!("/agents/{}/key", query_escape(name));
+        match self.daemon.call("GET", &path, None).await {
+            Ok(found) => Ok(
+                found.get("publicKey").and_then(Value::as_str) == Some(hex_encode(key).as_str())
+            ),
+            Err(ClientError::Daemon {
+                status: 400 | 404 | 410,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn apply_app(
+        &mut self,
+        room: &str,
         protocol: ProtocolMessage,
         raw: &Raw,
+        key: PublicKey,
     ) -> Result<bool, ClientError> {
+        let mut group = self.live_group(room)?;
+        let ahead = protocol.epoch().as_u64() > group.epoch().as_u64();
         let Ok(processed) = group.process_message(&self.provider, protocol) else {
+            if ahead && self.gone_on(room, &raw.from, key).await? {
+                return Err(ClientError::Behind {
+                    room: room.to_string(),
+                });
+            }
             // Older than this client's epochs, or not for it: unreadable.
             return Ok(false);
         };
-        check_sender(&processed, &raw.from)?;
+        // Another member's message posted as the sender's own.
+        if check_sender(&processed, &raw.from).is_err() {
+            return Ok(false);
+        }
         let ProcessedMessageContent::ApplicationMessage(app) = processed.into_content() else {
             return Ok(false);
         };
@@ -2342,6 +2683,19 @@ impl Raw {
             created_at: text("createdAt"),
         }
     }
+}
+
+/// Whether `ahead` holds two names under two different keys.
+fn two_keys(ahead: &BTreeMap<String, String>) -> bool {
+    let mut keys = ahead.values();
+    let first = keys.next();
+    keys.any(|k| Some(k) != first)
+}
+
+/// Say in the log which Commit was passed over and why, so that a fault of
+/// this client's own can be found.
+fn skipped(room: &str, message: &Raw, reason: &str) {
+    tracing::warn!(room = %room, from = %message.from, id = message.id, reason = %reason, "skipped a Commit");
 }
 
 /// The MLS credential that authenticated `processed` must be the name the

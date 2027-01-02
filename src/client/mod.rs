@@ -75,6 +75,18 @@ pub enum ClientError {
         /// What was wrong.
         detail: String,
     },
+    /// The daemon removed or banned `target`, so it is out of the room, but the
+    /// Commit that takes its leaf out of the group was not accepted: keys it
+    /// holds may still open what is sent. An admin's client finishes this by
+    /// itself when it next refreshes the room (see [`Client::prune`]).
+    LeafKept {
+        /// The room.
+        room: String,
+        /// The member that is out.
+        target: String,
+        /// Why the Commit failed.
+        cause: Box<ClientError>,
+    },
     /// An MLS operation failed (bad message, wrong epoch, invalid KeyPackage).
     Mls(String),
     /// Key or state files could not be read, written or parsed.
@@ -151,6 +163,16 @@ impl fmt::Display for ClientError {
                     "secure room {room} was rolled back by the daemon: {detail}"
                 )
             }
+            Self::LeafKept {
+                room,
+                target,
+                cause,
+            } => write!(
+                f,
+                "{target} is out of {room}, but its key may still be in the group: \
+                 an admin's client takes it out by itself when it next checks the room \
+                 (the Commit failed: {cause})"
+            ),
             Self::Mls(m) => write!(f, "mls: {m}"),
             Self::Storage(m) => write!(f, "storage: {m}"),
             Self::InUse { agent } => write!(f, "another session is using {agent}"),

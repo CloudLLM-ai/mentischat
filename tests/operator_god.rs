@@ -1518,3 +1518,48 @@ async fn test_a_returning_operator_with_a_demoted_history_is_reactivated_by_a_ne
     let third = restart(&again).await;
     assert_eq!(third.quarantined_rooms(), 0, "and a second restore");
 }
+
+/// A client takes the daemon for rolled back when it has recorded a lower
+/// counter than one the client got an `ok` for, so every accepted operation
+/// counts, whether or not it changed anything.
+#[tokio::test]
+async fn test_an_operation_that_changes_nothing_still_records_its_counter() {
+    let (_d, bus) = common::fresh_bus("god-noop");
+    let (alice, bob) = (Actor::new("alice", 1), Actor::new("bob", 2));
+    alice.enroll(&bus).await;
+    bob.enroll(&bus).await;
+    alice.op(&bus, "safe", 1, secure()).await.unwrap();
+    let invite = SignedOp::Invite {
+        invitee: "bob".into(),
+        invitee_key: bob.keys.public(),
+    };
+    // Pending, then pending again, then a member already.
+    alice.op(&bus, "safe", 2, invite.clone()).await.unwrap();
+    alice.op(&bus, "safe", 3, invite.clone()).await.unwrap();
+    let recorded = |bus: Bus| async move {
+        bus.signed_room_info(&name("alice"), &room("safe"))
+            .await
+            .unwrap()
+            .your_counter
+    };
+    assert_eq!(recorded(restart(&bus).await).await, Some(3));
+    bob.op(&bus, "safe", 1, SignedOp::Join).await.unwrap();
+    alice.op(&bus, "safe", 4, invite).await.unwrap();
+    assert_eq!(recorded(restart(&bus).await).await, Some(4));
+
+    // The operator's adopt of a room it is already seated in.
+    let (_k, op) = operator("Boss", 9);
+    op.present(&bus).await.unwrap();
+    alice.op(&bus, "open", 5, create(true)).await.unwrap();
+    op.adopt_pending(&bus).await.unwrap();
+    let seat = || async {
+        bus.signed_room_info(&name("Boss"), &room("open"))
+            .await
+            .unwrap()
+            .your_counter
+            .unwrap()
+    };
+    let before = seat().await;
+    op.act(&bus, &room("open"), SignedOp::Adopt).await.unwrap();
+    assert!(seat().await > before);
+}

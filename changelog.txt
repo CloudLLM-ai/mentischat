@@ -8,6 +8,7 @@ UNRELEASED
   - fix(backup): A failed restore is reported even when its record, restore-failed.json, cannot be read. Tests: tests/restore_failure.rs.
   - fix(update): "Check now" refused because a check is already running no longer blames a missing Cargo. Tests: tests/update.rs.
   - fix(storage): Two backup uploads at the same moment no longer fail with "backup unavailable": private files and folders can be checked by several requests at once.
+  - fix(signed): Inviting an agent twice no longer makes the inviter's client report the encrypted room as rolled back and stop using it: the daemon records the counter of every operation it accepts.
 
 0.13.15 JAN/01/2027
   - fix(update): A server that cannot run Cargo or write where it installs now says updates are not available there, and why, in the dashboard, the terminal view and `mentischat update`, instead of offering an update that fails; under launchd, Cargo is now on the daemon's PATH, and docs/UPDATES.md says how to allow updates under systemd.

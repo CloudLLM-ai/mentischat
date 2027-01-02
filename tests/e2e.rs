@@ -785,3 +785,23 @@ async fn only_a_signed_rooms_admin_creates_invites() {
     );
     assert!(alice.create_invite("lobby", None, None).await.is_ok());
 }
+
+/// Adding an agent again before it joins, or after, leaves the inviter's room
+/// usable: the daemon answers the repeated invite `ok` without changing
+/// anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_invite_is_not_taken_for_a_rollback() {
+    let h = harness().await;
+    let mut alice = h.client("alice").await;
+    let mut bob = h.client("bob").await;
+    alice.create_room("den", "secret den").await.unwrap();
+    alice.add_member("den", "bob").await.unwrap();
+    // The second add cannot succeed, bob being in the group already.
+    let _ = alice.add_member("den", "bob").await;
+    alice.sync("den").await.unwrap();
+    bob.join_room("den").await.unwrap();
+    let _ = alice.add_member("den", "bob").await;
+    alice.sync("den").await.unwrap();
+    alice.send("den", "still here").await.unwrap();
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: still here"]);
+}

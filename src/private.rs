@@ -14,7 +14,7 @@
 //! The daemon's own user id is learnt without `unsafe` or a platform call, by
 //! asking the kernel who owns a file it just created: that is the effective
 //! user id, which is the one that matters for what the process can read and
-//! write.
+//! write. It does not change while the process runs, so it is learnt once.
 //!
 //! # Limits
 //!
@@ -29,15 +29,38 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
-/// The user id of this process: the owner of a file it just created.
+/// The user id of this process, once a probe has learnt it.
+static OWN_UID: OnceLock<u32> = OnceLock::new();
+
+/// The user id of this process, probing in `dir` only if none has yet.
+///
+/// # Errors
+///
+/// As [`probe_uid`].
+fn own_uid(dir: &Path) -> io::Result<u32> {
+    match OWN_UID.get() {
+        Some(&uid) => Ok(uid),
+        None => probe_uid(dir),
+    }
+}
+
+/// The owner of a file this process has just created in `dir`. Every probe has
+/// its own name, so threads probing one folder leave each other's alone.
 ///
 /// # Errors
 ///
 /// The error from creating the probe file in `dir`, which is also the answer
 /// to "may this user write here at all".
-fn own_uid_in(dir: &Path) -> io::Result<u32> {
-    let probe = dir.join(format!(".mentischat-owner-probe-{}", std::process::id()));
+fn probe_uid(dir: &Path) -> io::Result<u32> {
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".mentischat-owner-probe-{}-{}",
+        std::process::id(),
+        PROBES.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = fs::remove_file(&probe);
     let file = fs::OpenOptions::new()
         .write(true)
@@ -47,6 +70,9 @@ fn own_uid_in(dir: &Path) -> io::Result<u32> {
     let uid = file.metadata()?.uid();
     drop(file);
     let _ = fs::remove_file(&probe);
+    // Only the first is kept, for `own_uid`: a volume may map owners its own
+    // way, so the caller gets what this folder showed.
+    let _ = OWN_UID.set(uid);
     Ok(uid)
 }
 
@@ -125,7 +151,8 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let meta = fs::symlink_metadata(dir)?;
-    if meta.uid() != own_uid_in(dir)? {
+    // Probed every time: a folder that cannot be written is refused.
+    if meta.uid() != probe_uid(dir)? {
         return Err(unsafe_path(
             dir,
             "the data folder belongs to another user",
@@ -181,8 +208,8 @@ fn check_secret_meta(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
         ));
     }
     let own = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => own_uid_in(parent)?,
-        None => own_uid_in(Path::new("."))?,
+        Some(parent) => own_uid(parent)?,
+        None => own_uid(Path::new("."))?,
     };
     if meta.uid() != own {
         return Err(unsafe_path(

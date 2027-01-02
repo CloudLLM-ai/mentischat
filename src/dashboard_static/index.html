@@ -1257,11 +1257,15 @@ function showToken(t) {
     try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
   });
   $('token-prompt').addEventListener('click', () => copyPrompt(t.room, t.token));
-  $('token-revoke').addEventListener('click', async () => {
-    state.token = null;
-    await roomOp('revoke_invite', null, { id: t.id });
-    out.innerHTML = '';
-  });
+  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }));
+}
+
+// A revoked invite leaves the page; one the daemon did not revoke stays, to try again.
+function dropToken(id) {
+  if (state.token?.id !== id) return;
+  state.token = null;
+  const out = $('token-out');
+  if (out) out.innerHTML = '';
 }
 
 const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent', pause: 'paused', resume: 'resumed', delete: 'deleted' };
@@ -1269,6 +1273,7 @@ async function roomOp(op, agent, extra, inRoom) {
   const room = inRoom || state.room;
   try {
     const done = await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
+    if (op === 'revoke_invite') dropToken(extra.id);
     if (op === 'send') { if (done && done.summary) toast(done.summary); }
     else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} the room ${room}`));
     await refreshOverview(true);

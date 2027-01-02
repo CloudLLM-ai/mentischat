@@ -530,8 +530,9 @@ holds no group state. For secure rooms it adds, all REST, all additive:
   made in another epoch, one sent under another member's name, or one adding a
   member under a key that is not the registered one. A skipped Commit advances
   the count only, and a later Commit names the daemon's count. A key lookup that
-  fails for now is tried again. A client logs a warning with the room, the
-  sender and the reason for a Commit it skips.
+  fails for now is tried again. `client run` writes a warning to stderr with
+  the room, the sender and the reason for each Commit it skips that was posted
+  since it joined.
 - **After a skipped Commit every member needs a client that counts this way.**
   One that takes the header for its group's epoch reads every later Commit as a
   gap and reports `Behind`, and its own Commits are refused as stale.

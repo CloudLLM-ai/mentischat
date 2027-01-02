@@ -13,10 +13,15 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::process::{http, Running, BIN};
 use futures_util::StreamExt;
+use mentischat::bus::Bus;
+use mentischat::client::{Client as Member, Daemon, Identity};
+use mentischat::names::{AgentName, RoomName};
+use mentischat::signed::Envelope;
 use serde_json::{json, Value};
 
 /// The takeover cooldown the test daemons run with, in place of the
@@ -52,12 +57,12 @@ impl Client {
             .args(["--addr", &addr.to_string()])
             .env("MENTISCHAT_CLIENT_DIR", keys)
             .env("MENTISCHAT_DIR", data)
-            .env_remove("MENTISCHAT_SOCKET");
+            .env_remove("MENTISCHAT_SOCKET")
+            .stderr(Stdio::null());
         configure(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()
             .expect("spawn the client");
         let stdin = child.stdin.take().expect("piped stdin");
@@ -247,4 +252,118 @@ fn a_stream_prefers_the_local_socket_and_can_be_told_to_use_tcp() {
     assert_eq!(ready["transport"], "tcp", "{ready}");
     vega_sends(daemon.addr, "over tcp");
     tcp.expect("message", |l| l["body"] == "over tcp");
+}
+
+/// `client run` writes its warnings to stderr, where a harness keeps a
+/// server's log, and nothing but the protocol to stdout. Joining a room with
+/// a history warns of nothing; a Commit posted again afterwards is reported,
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_says_on_stderr_which_commit_it_skipped() {
+    let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // In this process, so that the test can read what the room holds.
+    let bus = Arc::new(Bus::new(&dir.path().join("daemon")).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = mentischat::build_router(bus.clone());
+    tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, app).await.ok();
+    });
+    let log = dir.path().join("proxy.stderr");
+    let errors = std::fs::File::create(&log).unwrap();
+    let read = || std::fs::read_to_string(&log).unwrap();
+
+    let others = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        let identity = Identity::open(others.path(), name).unwrap();
+        Member::open(identity, Daemon::new(addr)).unwrap()
+    };
+    let (mut alice, mut carol) = (open("alice"), open("carol"));
+    for member in [&mut alice, &mut carol] {
+        member.register(false).await.unwrap();
+        member.enroll().await.unwrap();
+    }
+    alice.create_room("den", "secret den").await.unwrap();
+    alice.add_member("den", "carol").await.unwrap();
+    carol.join_room("den").await.unwrap();
+    for _ in 0..3 {
+        carol.self_update("den").await.unwrap();
+        alice.self_update("den").await.unwrap();
+    }
+
+    // The reader fails on any stdout line that is not JSON.
+    let mut proxy = Client::start_with("run", keys.path(), addr, dir.path(), |cmd| {
+        cmd.stderr(errors);
+    });
+    let call = |id: u64, tool: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": tool, "arguments": args}})
+    };
+    let ok = |proxy: &Client, id: u64| {
+        let reply = proxy.expect("tool reply", |l| l["id"] == id);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    };
+    let pull = |proxy: &mut Client, id: u64| {
+        proxy.write(&call(
+            id,
+            "check_inbox",
+            json!({"agent": "Orion", "wait_ms": 2000}),
+        ));
+        ok(proxy, id);
+    };
+    proxy.write(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"}}}),
+    );
+    proxy.expect("initialize reply", |l| l["id"] == 1);
+    proxy.write(&call(2, "register", json!({"agent": "Orion"})));
+    ok(&proxy, 2);
+    alice.add_member("den", "Orion").await.unwrap();
+    proxy.write(&call(
+        3,
+        "join_room",
+        json!({"agent": "Orion", "room": "den"}),
+    ));
+    ok(&proxy, 3);
+
+    let (me, room) = (
+        AgentName::parse("alice").unwrap(),
+        RoomName::parse("den").unwrap(),
+    );
+    let history = bus.room_history(&me, &room, None).await.unwrap();
+    let old = history
+        .messages
+        .iter()
+        .map(|m| Envelope::parse(&m.body).unwrap().body.to_string())
+        .find(|b| b.starts_with("mls/1 commit "))
+        .unwrap();
+    let hex = old.rsplit(' ').next().unwrap();
+    pull(&mut proxy, 10);
+    pull(&mut proxy, 11);
+    assert_eq!(read(), "", "joining warned");
+
+    let wire = bus.signed_room_info(&me, &room).await.unwrap().epoch;
+    carol
+        .send_signed("den", &format!("mls/1 commit {wire} {hex}"))
+        .await
+        .unwrap();
+    for id in 20..23 {
+        pull(&mut proxy, id);
+    }
+    let said = read();
+    assert_eq!(
+        said.matches("skipped a Commit").count(),
+        1,
+        "stderr: {said}"
+    );
+    assert!(said.to_lowercase().contains("carol"), "stderr: {said}");
+    assert!(!said.contains(hex), "stderr: {said}");
+    // Warnings and worse only: quiet in normal use.
+    assert!(
+        said.lines()
+            .all(|l| l.contains(" WARN ") || l.contains(" ERROR ")),
+        "stderr: {said}"
+    );
 }

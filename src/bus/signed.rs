@@ -1715,6 +1715,7 @@ impl Bus {
         };
         if let Ok(ref out) = outcome {
             if !matches!(req.op, SignedOp::Send { .. }) {
+                state.note_accepted(room, key, counter);
                 self.persist_room_by_key(&room.folded());
                 // A member leaving or removed may have opened space in a room
                 // the operator could not enter.
@@ -2652,6 +2653,20 @@ impl State {
             self.evict_member(room, name);
         }
         changed
+    }
+
+    /// Record `counter` as accepted from `key` in `room`, whatever the
+    /// operation changed. An operation answered `ok` counts even when there
+    /// was nothing to do, or the client that sent it, which remembers it,
+    /// would take the daemon for an older copy of itself.
+    fn note_accepted(&self, room: &RoomName, key: PublicKey, counter: u64) {
+        let Ok(found) = self.signed_room(room) else {
+            return;
+        };
+        let mut st = found.inner.lock();
+        if let Some(mark) = st.signed.as_mut().and_then(|s| s.watermarks.get_mut(&key)) {
+            *mark = (*mark).max(counter);
+        }
     }
 
     fn signed_create(

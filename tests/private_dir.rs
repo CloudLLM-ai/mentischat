@@ -225,3 +225,33 @@ fn test_write_private_file_ignores_a_planted_fixed_name() {
     assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
     assert_eq!(mode(&target), 0o600);
 }
+
+#[test]
+fn test_secrets_in_one_folder_are_read_by_many_threads_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    chmod(dir.path(), 0o700);
+    let path = dir.path().join("seed");
+    mentischat::private::write_private_file(&path, SEED.as_bytes()).unwrap();
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    (0..200)
+                        .filter_map(|_| mentischat::private::open_secret(&path).err())
+                        .map(|e| e.to_string())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect()
+    });
+    assert!(
+        failed.is_empty(),
+        "{} of 1600 reads failed: {:?}",
+        failed.len(),
+        failed.first()
+    );
+}

@@ -87,9 +87,9 @@ fn a_restore_that_cannot_install_is_reported_by_the_restarted_daemon() {
     drop(held);
     daemon.drain_log();
     call("POST", "/restore", &restore);
-    // The install is on record before the new daemon starts.
-    let audit = daemon.wait_for_log("outcome=\"ok\"");
-    assert!(audit.contains("action=\"restore\""), "{audit}");
+    // The install is on record before the new daemon starts. The line of the
+    // request itself, or of the listing before it, has more between the two.
+    daemon.wait_for_log("action=\"restore\" outcome=\"ok\"");
     daemon.wait_for_log("serving MCP");
     assert!(!http(daemon.addr, "GET", "/agents", None)
         .1

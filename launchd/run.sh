@@ -11,6 +11,8 @@ log_dir="$HOME/Library/Logs"
 mkdir -p "$log_dir"
 
 cd "$repo"
+# launchd's PATH has no Cargo, and an update from the dashboard runs it.
+export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 exec >>"$log_dir/mentischat.stdout.log" 2>>"$log_dir/mentischat.stderr.log"
 
 # Fail loudly rather than letting launchd retry a missing file.

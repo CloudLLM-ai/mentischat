@@ -337,3 +337,25 @@ fn a_plist_launchd_will_not_load_is_replaced_by_the_previous_one() {
         "the first install, the refused one and the retry"
     );
 }
+
+/// launchd gives a service no Cargo on its PATH, and an update runs `cargo`.
+#[test]
+fn the_service_starts_the_daemon_with_cargo_on_its_path() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = home.path().join("daemon");
+    std::fs::write(&daemon, "#!/bin/sh\necho \"$PATH\"\n").unwrap();
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("/bin/bash")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/launchd/run.sh"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("MENTISCHAT_BIN", &daemon)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let log = home.path().join("Library/Logs/mentischat.stdout.log");
+    let said = std::fs::read_to_string(log).unwrap();
+    let cargo = format!("/usr/bin:/bin:{}/.cargo/bin", home.path().display());
+    assert!(said.lines().any(|line| line == cargo), "{said}");
+}

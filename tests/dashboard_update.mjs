@@ -21,6 +21,7 @@ const STATUS = {
   available: true,
   checkedAt: '2027-01-01T17:00:00Z',
   canUpdate: true,
+  unavailable: null,
   state: 'idle',
   error: null,
 };
@@ -55,6 +56,23 @@ test('the operator gets a pill button that opens the update; anyone else a plain
   assert.doesNotMatch(plain, /<button|data-act/);
   assert.match(plain, /class="badge badge-yellow pill-update"[^>]*>0\.13\.15 available<\/span>/);
   assert.match(plain, /mentischat update/, 'says how to update by hand');
+});
+
+test('a server that cannot update itself says so and why, with no button', () => {
+  const why = 'cargo is not on the daemon\'s PATH';
+  const s = MentisUpdate.normalize(status({ canUpdate: false, unavailable: why }));
+  assert.equal(s.unavailable, why);
+  const pill = MentisUpdate.pillHtml(s);
+  assert.doesNotMatch(pill, /<button|data-act/);
+  assert.match(pill, /cannot update itself: cargo is not on the daemon&#39;s PATH/);
+  assert.doesNotMatch(pill, /mentischat update/, 'that command would fail too');
+  const row = MentisUpdate.settingsHtml(s, Date.parse(STATUS.checkedAt));
+  assert.match(row, /Updates are not available here: cargo is not on the daemon&#39;s PATH/);
+  assert.doesNotMatch(row, /Update and restart/);
+  assert.match(row, /Check now/);
+  // Said when there is nothing newer too.
+  const current = MentisUpdate.normalize(status({ available: false, canUpdate: false, unavailable: '<b>' }));
+  assert.match(MentisUpdate.settingsHtml(current, Date.parse(STATUS.checkedAt)), /not available here: &lt;b&gt;/);
 });
 
 test('the pill escapes what the server says', () => {

@@ -44,6 +44,7 @@
       available: body.available === true && latest !== null,
       checkedAt: text(body.checkedAt),
       canUpdate: body.canUpdate === true,
+      unavailable: text(body.unavailable),
       state: STATES.includes(body.state) ? body.state : 'idle',
       error: text(body.error),
     };
@@ -82,7 +83,7 @@
     if (!s.available) return '';
     return s.canUpdate
       ? `<button class="pill-btn pill-update" type="button" data-act="updateopen" title="MentisChat ${esc(s.latest)} is available (you run ${esc(s.current)}). Update and restart the server">${esc(s.latest)} available</button>`
-      : `<span class="badge badge-yellow pill-update" title="MentisChat ${esc(s.latest)} is available (the server runs ${esc(s.current)}). Update it on the server with: mentischat update">${esc(s.latest)} available</span>`;
+      : `<span class="badge badge-yellow pill-update" title="MentisChat ${esc(s.latest)} is available (the server runs ${esc(s.current)}). ${s.unavailable ? `This server cannot update itself: ${esc(s.unavailable)}` : 'Update it on the server with: mentischat update'}">${esc(s.latest)} available</span>`;
   }
 
   // What the confirmation says before an update starts (plain text; the page escapes it).
@@ -124,6 +125,7 @@
     else parts.push('<span class="muted">Up to date</span>');
     const when = ago(s.checkedAt, now);
     parts.push(`<span class="muted">${when ? 'checked ' + when : 'not checked yet'}</span>`);
+    if (s.unavailable) parts.push(`<span class="muted">Updates are not available here: ${esc(s.unavailable)}</span>`);
     const running = s.state === 'installing' || s.state === 'restarting' || (wait && !wait.stalled);
     if (!running) {
       parts.push(s.state === 'checking'

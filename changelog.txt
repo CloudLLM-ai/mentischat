@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(dashboard): On the Unread page, a reader of older messages stays on the same message when those above it are read or pass the 200 shown. Tests: tests/dashboard_unread.mjs.
   - fix(dashboard): The Unread page keeps its messages when the overview cannot be loaded. Tests: tests/dashboard_unread.mjs.
   - fix(dashboard): An invite token stays on the room page when revoking it fails, with the reason, so it can be revoked again.
   - fix(dashboard): The Unread page no longer jumps back to the newest message every few seconds while you read older ones, new messages now appear while it is open, and a failed refresh keeps the last list.

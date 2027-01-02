@@ -133,6 +133,21 @@ test('a refresh that fails keeps the last messages and says why, until one works
   assert.doesNotMatch(page.app.innerHTML, /Could not refresh/);
 });
 
+test('a reader of older messages stays on the same one when those above it leave the list', async () => {
+  const all = waiting('one', 'two', 'three', 'four', 'five', 'six');
+  const left = n => ({ body: { ...all.body, messages: all.body.messages.slice(n) } });
+  const page = reading([all, left(2), left(5)]);
+  await page.open();
+
+  page.log.scrollTop = 330; // 30 into "four"
+  await page.tick();
+  assert.doesNotMatch(page.app.innerHTML, />two</);
+  assert.equal(page.log.scrollTop, 130, 'still 30 into "four", now second');
+
+  await page.tick();
+  assert.equal(page.log.scrollTop, 0, '"four" and "five" are gone too: "six" comes where it was read from');
+});
+
 test('an overview that cannot be loaded does not take the place of the messages', async () => {
   // The script's own start opens the page too, now that the overview answers.
   const page = reading([waiting('first'), waiting('first')], async () => ({ status: 503, ok: false, statusText: '', text: async () => JSON.stringify({ error: 'unavailable', message: 'try later' }) }));

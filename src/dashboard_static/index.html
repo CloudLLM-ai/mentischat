@@ -1370,6 +1370,22 @@ function heldScroll(id, of) {
   return log && log.dataset?.of === of && log.scrollHeight - log.scrollTop - log.clientHeight >= 40 ? log.scrollTop : null;
 }
 
+// The messages of a log from the first in view down, each with how far it is below the log's top.
+// `keepMessage` scrolls the log drawn after it so the first of them still there is where it was:
+// messages above it may have left the list.
+function messagesInView(log) {
+  const top = log.getBoundingClientRect().top;
+  return [...log.querySelectorAll('.msg[data-id]')].map(el => ({ id: el.dataset.id, box: el.getBoundingClientRect() }))
+    .filter(m => m.box.bottom > top).map(m => ({ id: m.id, at: m.box.top - top }));
+}
+function keepMessage(log, seen) {
+  const now = new Map([...log.querySelectorAll('.msg[data-id]')].map(el => [el.dataset.id, el]));
+  const same = seen.find(m => now.has(m.id));
+  if (!same) return;
+  const at = now.get(same.id).getBoundingClientRect().top - log.getBoundingClientRect().top;
+  log.scrollTop = Math.max(0, log.scrollTop + at - same.at);
+}
+
 // Tell the daemon how far the open room has been shown: only with the page in
 // view and the log at its end, and only when there is something newer. While a
 // linked message is being looked for, the log has yet to move to it.
@@ -1488,10 +1504,13 @@ function renderUnread() {
   // Drawn again only when something changed, and never moving a reader of older messages.
   if (u.drawn === html && $('unread-log')) return;
   const held = heldScroll('unread-log', key);
+  const seen = held === null ? [] : messagesInView($('unread-log'));
   keepingFocus(() => { app.innerHTML = html; });
   u.drawn = html;
   const log = $('unread-log');
-  if (log) log.scrollTop = held ?? log.scrollHeight;
+  if (!log) return;
+  log.scrollTop = held ?? log.scrollHeight;
+  keepMessage(log, seen);
 }
 
 async function loadUnread() {

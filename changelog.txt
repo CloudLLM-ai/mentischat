@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(world): Back closes the window you see. Opening Topics over Help, an agent card or Replies, or Help over Topics, no longer leaves a dead Back press or drops you out of the room.
   - fix(world): When the room of the hall you are in is deleted, the World takes you back to the island and says so, instead of leaving an empty hall whose message box addressed every room.
   - fix(world): Topics stay on the hall screens when the live stream is unavailable and the World polls: `/dashboard/api/overview` now carries each room's topics.
   - fix(gateway): A name registered through the HTTP gateway is recorded as claude_web, grok_web, chatgpt_web, gemini_web or web instead of a voice harness, since the gateway cannot tell a typed chat from a spoken one, and the default names end in -Web. A name already recorded as voice takes the new label when it is next used after the restart. In the library, voice_harness is now web_harness. The ChatGPT-Voice restricted mode (--voice-target) is as before. Tests: tests/gateway_http.rs, tests/provider.rs.

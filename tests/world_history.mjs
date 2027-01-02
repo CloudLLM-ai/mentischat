@@ -730,3 +730,49 @@ test('a hall whose room is deleted goes back to the island and says so, once', (
   assert.equal(b.location.hash, '#world');
   assert.deepEqual(view.said, [`The room ${lobby.title} is gone.`]);
 });
+
+/** A real browser's Back: where it goes is fixed when it is asked for, and it arrives later. */
+function lateBack(b) {
+  const go = b.history.go.bind(b.history), asked = [];
+  b.history.back = () => { asked.push(b.idx - 1); };
+  b.history.go = n => { asked.push(b.idx + n); };
+  const arrive = () => { while (asked.length) go(asked.shift() - b.idx); };
+  return { arrive, press() { go(-1); arrive(); } };
+}
+
+for (const [name, first, second, shown] of [
+  ['Topics over Help', v => v.toggleHelp(true), v => v.toggleTopics(), v => v.topicPanel.isOpen],
+  ['Help over Topics', v => v.toggleTopics(), v => v.toggleHelp(true), v => !v.dom.help.hidden],
+  ['Topics over an agent card', v => v.openCard('vega'), v => v.toggleTopics(), v => v.topicPanel.isOpen],
+  ['Topics over Replies', v => v.toggleTray(true), v => v.toggleTopics(), v => v.topicPanel.isOpen],
+]) {
+  test(`${name}: the first Back closes the window now open, the second leaves the room`, () => {
+    const b = fakeBrowser('#world');
+    const { view } = makeWorldView(b);
+    const { arrive, press } = lateBack(b);
+    view.enterRoom('lobby');
+    arrive();
+    first(view);
+    arrive();
+    second(view);
+    arrive();
+    assert.equal(shown(view), true);
+    press();
+    assert.deepEqual([shown(view), view.mode], [false, 'hall']);
+    press();
+    assert.equal(view.mode, 'island');
+  });
+}
+
+test('a window closed again before the last step back arrives leaves no entry behind', () => {
+  const b = fakeBrowser('#world');
+  const { view } = makeWorldView(b);
+  const { arrive, press } = lateBack(b);
+  view.enterRoom('lobby');
+  view.toggleHelp(true);
+  view.toggleTopics();
+  view.topicPanel.close();
+  arrive();
+  press();
+  assert.equal(view.mode, 'island', 'no dead press');
+});

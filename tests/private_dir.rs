@@ -255,3 +255,28 @@ fn test_secrets_in_one_folder_are_read_by_many_threads_at_once() {
         failed.first()
     );
 }
+
+/// A volume may show this process's files under another user id (a network
+/// share that maps every user to one), so what one folder answers says nothing
+/// about another: a secret is checked against its own folder, asked each time.
+#[test]
+fn test_a_secrets_owner_is_asked_of_its_own_folder() {
+    let first = tempfile::tempdir().unwrap();
+    mentischat::private::ensure_private_dir(first.path()).unwrap();
+    let second = tempfile::tempdir().unwrap();
+    chmod(second.path(), 0o700);
+    let path = second.path().join("seed");
+    mentischat::private::write_private_file(&path, SEED.as_bytes()).unwrap();
+    // Asking a folder makes and removes a file there, which touches it.
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    std::fs::File::open(second.path())
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    assert!(mentischat::private::open_secret(&path).unwrap().is_some());
+    let touched = std::fs::metadata(second.path())
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(touched > long_ago, "another folder's answer was used");
+}

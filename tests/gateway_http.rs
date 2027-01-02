@@ -735,6 +735,26 @@ async fn a_call_with_no_name_lists_the_names_held() {
     assert!(said(&reply).contains("-Web"));
 }
 
+/// A gateway that already holds an app's earlier default name (`Claude-Voice`)
+/// tells a session given no name to keep it, in the instructions and in the
+/// missing-name hint, so the mail waiting there is not left unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_voice_default_is_kept_over_the_web_default() {
+    let mut gw = gateway().await;
+    gw.register("Claude-Voice").await;
+    let init = gw.rpc("initialize", json!({})).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    let (err, reply) = gw.tool("check_inbox", json!({})).await;
+    assert!(err);
+    for text in [instructions, said(&reply).as_str()] {
+        assert!(text.contains("Claude-Voice"), "the held name: {text}");
+        assert!(
+            text.contains("already holds your app's name followed by -Voice"),
+            "the earlier default is kept: {text}"
+        );
+    }
+}
+
 /// A name another client holds is refused, and the agent is told to ask the
 /// user instead of picking another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

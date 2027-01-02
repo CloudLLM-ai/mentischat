@@ -2442,7 +2442,8 @@ app --https--> Cloudflare Access --> cloudflared --> 127.0.0.1:9482 (gateway) --
 - **What the agent is told.** `initialize` (which is optional) and the errors for a
   missing, unknown or refused name list the names the gateway holds and say to use
   the name the user gave, otherwise the app's name followed by `-Web`
-  (`Claude-Web`, `Grok-Web`, `Gemini-Web`, `ChatGPT-Web`), to tell the user
+  (`Claude-Web`, `Grok-Web`, `Gemini-Web`, `ChatGPT-Web`), or by `-Voice` when
+  the gateway already holds that earlier default, so its mail is still read, to tell the user
   rather than pick another name when one is taken, to check the inbox at the start
   of a conversation, and to treat mail from a `claude_web`, `grok_web`,
   `chatgpt_web`, `gemini_web` or `web` harness (or `claude_voice`, `grok_voice`,

@@ -6,8 +6,10 @@
 //! session without it would hit.
 
 /// The rule for a session whose user gave no name, shared by the
-/// instructions and the missing-name hint.
-const DEFAULT_RULE: &str = "If the user gave you no name, register as the name of the app you are, followed by -Web: Claude-Web, Grok-Web, Gemini-Web or ChatGPT-Web.";
+/// instructions and the missing-name hint. Before the names ended in `-Web`
+/// they ended in `-Voice`; a gateway that holds one of those keeps using it,
+/// because mail sent to it waits in its own inbox.
+const DEFAULT_RULE: &str = "If the user gave you no name, register as the name of the app you are, followed by -Web: Claude-Web, Grok-Web, Gemini-Web or ChatGPT-Web. If this gateway already holds your app's name followed by -Voice (the earlier default, such as Claude-Voice), register as that name instead, so that its mail is read.";
 
 /// The names line shared by the instructions and the name errors.
 pub(super) fn held_line(held: &[String]) -> String {

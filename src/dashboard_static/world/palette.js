@@ -117,13 +117,30 @@ function roleLabel(name, ctx) {
 }
 
 /**
+ * Where replacing an `@` mention starting at `start` with `name` ends when the caret is at `pos`:
+ * (a) extend from `pos` while `value[start + 1 .. end]` (case-insensitive) stays a prefix of `name`;
+ * (b) then, if the next character is a word character `[A-Za-z0-9_-]` (not `.`), extend over the
+ * following run of `[A-Za-z0-9_-]`.
+ */
+function mentionEnd(value, start, pos, name) {
+  const k = lower(name);
+  let end = pos;
+  while (end < value.length && k.startsWith(lower(value.slice(start + 1, end + 1)))) {
+    end++;
+  }
+  while (end < value.length && /[A-Za-z0-9_-]/.test(value[end])) {
+    end++;
+  }
+  return end;
+}
+
+/**
  * Match an `@` mention being typed in `value` just before `caret` (the end of `value` when
  * omitted) against the members of the room the box is in (`ctx.inRoom`, `ctx.members`), the
  * operator excluded: names that start with what follows the `@` come first, then names that
  * contain it. Returns `null` when no mention is being typed or no member matches, or
- * `{ mode: 'mention', query, start, end, items }`, where `start` is the index of the `@` and `end`
- * extends past the caret only across the longest matching member name the text at `@` starts with
- * (preserving any following punctuation or words), the span a chosen name replaces.
+ * `{ mode: 'mention', query, start, end, items }`, where `start` is the index of the `@`, `end`
+ * is the caret, and each item carries its own `end` from `mentionEnd`.
  */
 export function matchMention(value, ctx = {}, caret) {
   if (typeof value !== 'string' || !ctx.inRoom || ctx.direct || ctx.first) return null;
@@ -133,15 +150,6 @@ export function matchMention(value, ctx = {}, caret) {
   const start = pos - m[2].length - 1;
   const query = m[2].toLowerCase();
   const candidates = suggestAgents('members', ctx);
-  const restAt = value.slice(start + 1).toLowerCase();
-  let end = pos;
-  for (const name of candidates) {
-    const k = lower(name);
-    if (start + 1 + k.length > end && restAt.startsWith(k)) {
-      const next = value[start + 1 + k.length];
-      if (!next || !/[A-Za-z0-9_-]/.test(next)) end = start + 1 + k.length;
-    }
-  }
   const prefix = [], contains = [];
   for (const name of candidates) {
     const k = lower(name);
@@ -154,7 +162,7 @@ export function matchMention(value, ctx = {}, caret) {
     mode: 'mention',
     query,
     start,
-    end,
+    end: pos,
     items: matched.map(name => ({
       kind: 'mention',
       name,
@@ -162,7 +170,7 @@ export function matchMention(value, ctx = {}, caret) {
       desc: roleLabel(name, ctx),
       source: value,
       start,
-      end,
+      end: mentionEnd(value, start, pos, name),
     })),
   };
 }
@@ -250,7 +258,8 @@ export function fillPaletteItem(item) {
     const source = String(item.source ?? '');
     const after = source.slice(item.end);
     const hasSpace = /^[ \t]/.test(after);
-    const mention = `@${item.name}${hasSpace ? '' : ' '}`;
+    const hasPunct = /^[.,;:!?)\]}]/.test(after);
+    const mention = `@${item.name}${hasSpace || hasPunct ? '' : ' '}`;
     const value = source.slice(0, item.start) + mention + after;
     const caret = item.start + mention.length + (hasSpace ? 1 : 0);
     return { value, caret, reopen: false };
@@ -409,7 +418,7 @@ export function attachPalette(input, options = {}) {
     if (!a || !b || a.mode !== b.mode || a.query !== b.query || a.start !== b.start || a.end !== b.end) return false;
     if (a.items.length !== b.items.length) return false;
     for (let i = 0; i < a.items.length; i++) {
-      if (a.items[i].label !== b.items[i].label || a.items[i].desc !== b.items[i].desc) return false;
+      if (a.items[i].label !== b.items[i].label || a.items[i].desc !== b.items[i].desc || a.items[i].end !== b.items[i].end) return false;
     }
     return true;
   }

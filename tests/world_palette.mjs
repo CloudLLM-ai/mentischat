@@ -615,15 +615,24 @@ test('matchMention opens at line start, space or opening bracket, filters prefix
 test('fillPaletteItem inserts @Name with one space and keeps the rest of the line', () => {
   const pick = (text, caret, ctx = WORLD_HALL) => fillPaletteItem(matchMention(text, ctx, caret).items[0]);
   assert.deepEqual(pick('hi @V', 5), { value: 'hi @Vega ', caret: 9, reopen: false });
-  assert.deepEqual(pick('(@V)', 3), { value: '(@Vega )', caret: 7, reopen: false });
+  assert.deepEqual(pick('@Ve', 3), { value: '@Vega ', caret: 6, reopen: false });
+  assert.deepEqual(pick('(@V)', 3), { value: '(@Vega)', caret: 6, reopen: false });
   assert.deepEqual(pick('hi @V please', 5), { value: 'hi @Vega please', caret: 9, reopen: false });
   assert.deepEqual(pick('hi @V\nnext', 5), { value: 'hi @Vega \nnext', caret: 9, reopen: false });
-  // Caret inside an existing name replaces the whole name token without duplicating its tail.
+  // Caret inside a full or partial name replaces the token per chosen member without swallowing punctuation.
+  assert.deepEqual(pick('@Vega please', 2), { value: '@Vega please', caret: 6, reopen: false });
+  assert.deepEqual(pick('@Veg please', 2), { value: '@Vega please', caret: 6, reopen: false });
+  assert.deepEqual(pick('@Ve please', 2), { value: '@Vega please', caret: 6, reopen: false });
+  assert.deepEqual(pick('@Vega...please', 2), { value: '@Vega...please', caret: 5, reopen: false });
+  assert.deepEqual(pick('@Vega. please', 2), { value: '@Vega. please', caret: 5, reopen: false });
+  assert.deepEqual(pick('@Vega, hi', 2), { value: '@Vega, hi', caret: 5, reopen: false });
+  assert.deepEqual(pick('@Vxyz hi', 2), { value: '@Vega hi', caret: 6, reopen: false });
   assert.deepEqual(pick('hi @Vega please', 5), { value: 'hi @Vega please', caret: 9, reopen: false });
-  assert.deepEqual(pick('(@Vega)', 3), { value: '(@Vega )', caret: 7, reopen: false });
-  assert.deepEqual(pick('hi @Vega, please', 5), { value: 'hi @Vega , please', caret: 9, reopen: false });
-  assert.deepEqual(pick('hi @Vega. Next', 5), { value: 'hi @Vega . Next', caret: 9, reopen: false });
-  assert.deepEqual(pick('hi @Vega...please', 5), { value: 'hi @Vega ...please', caret: 9, reopen: false });
+  assert.deepEqual(pick('(@Vega)', 3), { value: '(@Vega)', caret: 6, reopen: false });
+  assert.deepEqual(
+    pick('@Vega.Ops hi', 2, { ...WORLD_HALL, members: ['Operator', 'Vega.Ops'] }),
+    { value: '@Vega.Ops hi', caret: 10, reopen: false },
+  );
   assert.deepEqual(
     pick('hi @Vega. please', 5, { ...WORLD_HALL, members: ['Operator', 'Vega.'] }),
     { value: 'hi @Vega. please', caret: 10, reopen: false },

@@ -199,3 +199,22 @@ async fn new_archives_get_dated_names_and_old_names_still_work() {
     .await;
     assert_eq!(status, 200);
 }
+
+/// The notice of a restore that did not install is dismissed like any other
+/// change to the backups: from a dashboard on the daemon's own machine.
+#[tokio::test]
+async fn a_failed_restore_notice_is_dismissed_only_from_this_machine() {
+    let d = dash().await;
+    let recorded = json!({"time":"2027-01-01T00:00:00Z","cause":"no space left"});
+    let file = d._root.path().join("data/restore-failed.json");
+    mentischat::private::write_private_file(&file, recorded.to_string().as_bytes()).unwrap();
+    let list = || call(&d.remote, &d.remote_cookie, "GET", "/backups", json!(null));
+    assert_eq!(list().await.1["failed_restore"], recorded);
+    let dismiss = "/backups/failed-restore";
+    let (status, body) = call(&d.remote, &d.remote_cookie, "DELETE", dismiss, json!(null)).await;
+    assert_eq!((status, body["error"].as_str()), (403, Some("local_only")));
+    assert_eq!(list().await.1["failed_restore"], recorded);
+    let (status, _) = call(&d.local, &d.local_cookie, "DELETE", dismiss, json!(null)).await;
+    assert_eq!(status, 200);
+    assert_eq!(list().await.1["failed_restore"], json!(null));
+}

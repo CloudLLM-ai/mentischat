@@ -194,7 +194,7 @@ fn dispatch() -> ExitCode {
                     // Tokio has joined all workers and released the SQLite handles.
                     return finish_restore(
                         &mut command,
-                        || verified.install(true),
+                        || verified.install_for_restart(),
                         replace_process,
                     );
                 }

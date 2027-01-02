@@ -114,13 +114,33 @@ function clock(ts) {
   return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
 }
 
-/** Proportional prefix of a formatted `/me` action while a bubble types out, avoiding a raw `/me` flash. */
-function sliceTyped(action, shown, full) {
-  const total = Array.from(full).length;
-  if (!total) return action;
-  const chars = Array.from(action);
-  const n = Math.max(1, Math.min(chars.length, Math.round((Array.from(shown).length / total) * chars.length)));
-  return chars.slice(0, n).join('');
+/** BubbleQueue that detects `/me TEXT` on the raw message body before `tidy` normalizes whitespace. */
+class ActionBubbleQueue extends BubbleQueue {
+  push(message, now) {
+    const action = !message.secure && message.verified !== false
+      ? formatAction(message.body, message.from, Boolean(message.operator))
+      : null;
+    const bubble = super.push(action ? { ...message, body: action } : message, now);
+    if (action) bubble.action = true;
+    return bubble;
+  }
+
+  complete(message) {
+    if (message.id == null) return false;
+    const from = lower(message.from);
+    const existing = this.items.find(x => x.id != null && String(x.id) === String(message.id) && lower(x.from) === from);
+    if (!existing || existing.kind === 'sealed') return false;
+    if (message.verified === false) {
+      existing.action = false;
+      return super.complete(message);
+    }
+    if (typeof message.body === 'string' && existing.kind !== 'unverified') {
+      const action = formatAction(message.body, message.from, existing.kind === 'operator');
+      existing.action = Boolean(action);
+      return super.complete(action ? { ...message, body: action } : message);
+    }
+    return super.complete(message);
+  }
 }
 
 /** What a drawing of the log depends on. */
@@ -179,7 +199,7 @@ class WorldView {
     this.held = new Set();
     this.op = { ...OPERATOR_START };
     this.opHeading = 0;
-    this.bubbles = new BubbleQueue();
+    this.bubbles = new ActionBubbleQueue();
     this.bubbleNodes = new Map();
     this.labelNodes = [];
     this.echoes = [];
@@ -1848,10 +1868,8 @@ class WorldView {
       if (text.style.maxHeight !== `${maxText}px`) text.style.maxHeight = `${maxText}px`;
       // A long text types on past the visible lines and stays at its first line, to be read from
       // the start; the ▾ by the name says there is more.
-      const action = (b.kind === 'say' || b.kind === 'operator') ? formatAction(b.text, b.from, b.kind === 'operator') : null;
-      const shownText = action ? (b.typing ? sliceTyped(action, b.shown, b.text) : action) : b.shown;
-      if (text.textContent !== shownText) text.textContent = shownText;
-      node.classList.toggle('w3d-me', Boolean(action));
+      if (text.textContent !== b.shown) text.textContent = b.shown;
+      node.classList.toggle('w3d-me', Boolean(b.action));
       node.classList.toggle('w3d-typing', b.typing);
       node.classList.toggle('w3d-scrolls', text.scrollHeight > text.clientHeight + 1);
       node.style.opacity = String(b.alpha);

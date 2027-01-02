@@ -104,8 +104,10 @@ export function suggestAgents(suggest, ctx = {}) {
 }
 
 // An `@` mention being typed: an `@` at the start of the line or after a space or an opening
-// bracket, then the name so far (the characters an agent name may have), up to the caret.
+// bracket, then the name so far (the characters an agent name may have), up to the caret; and the
+// remaining name characters after the caret so replacing a mid-name mention does not leave a tail.
 const MENTION_AT_CARET = /(^|[\s([{])@([A-Za-z0-9._-]*)$/;
+const MENTION_TAIL = /^[A-Za-z0-9._-]*/;
 
 /** The chain-of-command role an agent `name` has in `ctx`, as the dashboard labels it. */
 function roleLabel(name, ctx) {
@@ -122,14 +124,17 @@ function roleLabel(name, ctx) {
  * operator excluded: names that start with what follows the `@` come first, then names that
  * contain it. Returns `null` when no mention is being typed or no member matches, or
  * `{ mode: 'mention', query, start, end, items }`, where `start` is the index of the `@` and `end`
- * the caret, the span a chosen name replaces.
+ * the end of the mention token (including any name characters after the caret, preserving trailing
+ * sentence punctuation), the span a chosen name replaces.
  */
 export function matchMention(value, ctx = {}, caret) {
   if (typeof value !== 'string' || !ctx.inRoom || ctx.direct || ctx.first) return null;
-  const end = Number.isInteger(caret) && caret >= 0 && caret <= value.length ? caret : value.length;
-  const m = MENTION_AT_CARET.exec(value.slice(0, end));
+  const pos = Number.isInteger(caret) && caret >= 0 && caret <= value.length ? caret : value.length;
+  const m = MENTION_AT_CARET.exec(value.slice(0, pos));
   if (!m) return null;
-  const start = end - m[2].length - 1;
+  const start = pos - m[2].length - 1;
+  const tail = MENTION_TAIL.exec(value.slice(pos))[0].replace(/\.+$/, '');
+  const end = pos + tail.length;
   const query = m[2].toLowerCase();
   const candidates = suggestAgents('members', ctx);
   const prefix = [], contains = [];
@@ -295,7 +300,7 @@ export function attachPalette(input, options = {}) {
   let state = null;
   let active = -1;
   let optionEls = [];
-  let dismissedFor = null;
+  let dismissed = null;
 
   const readContext = () => (typeof options.context === 'function' ? options.context() : (options.context || {}));
   const readCaret = () => {
@@ -303,7 +308,7 @@ export function attachPalette(input, options = {}) {
     const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : input.selectionStart;
     return { caret: input.selectionStart, range: input.selectionStart !== end };
   };
-  const dismissKey = (val, caret) => `${caret ?? ''}\0${val}`;
+  const makeDismiss = (mode, value, caret) => (mode === 'mention' ? { kind: 'mention', value, caret } : { kind: 'slash', value });
 
   function setActive(next) {
     if (!optionEls.length) {
@@ -333,13 +338,18 @@ export function attachPalette(input, options = {}) {
 
   function choose(index) {
     if (!state || index < 0 || index >= state.items.length) return;
+    if (readCaret().range) {
+      close();
+      return;
+    }
+    const mode = state.mode;
     const item = state.items[index];
     const { value, reopen, caret = value.length } = fillPaletteItem(item);
     input.value = value;
     if (typeof input.setSelectionRange === 'function') {
       input.setSelectionRange(caret, caret);
     }
-    dismissedFor = reopen ? null : dismissKey(value, readCaret().caret);
+    dismissed = reopen ? null : makeDismiss(mode, value, readCaret().caret);
     if (typeof options.onFill === 'function') options.onFill(value, item);
     if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') {
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -393,13 +403,15 @@ export function attachPalette(input, options = {}) {
   function refresh() {
     const val = String(input.value ?? '');
     const { caret, range } = readCaret();
-    const key = dismissKey(val, caret);
-    if (dismissedFor !== null) {
-      if (key === dismissedFor) {
+    if (dismissed) {
+      const same = dismissed.kind === 'slash'
+        ? val === dismissed.value
+        : val === dismissed.value && caret === dismissed.caret;
+      if (same) {
         close();
         return;
       }
-      dismissedFor = null;
+      dismissed = null;
     }
     if (range) {
       close();
@@ -430,6 +442,16 @@ export function attachPalette(input, options = {}) {
       return;
     }
     if ((ev.key === 'Tab' || ev.key === 'Enter') && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      const { caret, range } = readCaret();
+      if (range) {
+        close();
+        return;
+      }
+      const cur = matchPalette(String(input.value ?? ''), readContext(), caret);
+      if (!cur || cur.mode !== state.mode || cur.query !== state.query || (cur.mode === 'mention' && (cur.start !== state.start || cur.end !== state.end))) {
+        if (cur) render(cur); else close();
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       choose(active < 0 ? 0 : active);
@@ -438,14 +460,14 @@ export function attachPalette(input, options = {}) {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
-      dismissedFor = dismissKey(String(input.value ?? ''), readCaret().caret);
+      dismissed = makeDismiss(state.mode, String(input.value ?? ''), readCaret().caret);
       close();
     }
   };
 
   const onBlur = () => close();
   const onListMouseDown = ev => ev.preventDefault();
-  // Moving the caret into or out of an `@` mention opens or closes its list.
+  // Moving the caret or changing the selection opens or closes an `@` mention list.
   const CARET_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
   const onKeyUp = ev => {
     if (CARET_KEYS.has(ev.key) || ((!state || list.hidden) && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown'))) {
@@ -453,11 +475,17 @@ export function attachPalette(input, options = {}) {
     }
   };
   const onClick = () => refresh();
+  const onSelect = () => refresh();
+  const onSelectionChange = () => {
+    if (!('activeElement' in doc) || doc.activeElement === input) refresh();
+  };
 
   input.addEventListener('input', onInput);
   input.addEventListener('keydown', onKeyDown);
   input.addEventListener('keyup', onKeyUp);
   input.addEventListener('click', onClick);
+  input.addEventListener('select', onSelect);
+  if (typeof doc.addEventListener === 'function') doc.addEventListener('selectionchange', onSelectionChange);
   input.addEventListener('blur', onBlur);
   list.addEventListener('mousedown', onListMouseDown);
 
@@ -471,6 +499,8 @@ export function attachPalette(input, options = {}) {
       input.removeEventListener('keydown', onKeyDown);
       input.removeEventListener('keyup', onKeyUp);
       input.removeEventListener('click', onClick);
+      input.removeEventListener('select', onSelect);
+      if (typeof doc.removeEventListener === 'function') doc.removeEventListener('selectionchange', onSelectionChange);
       input.removeEventListener('blur', onBlur);
       list.removeEventListener('mousedown', onListMouseDown);
       list.remove();

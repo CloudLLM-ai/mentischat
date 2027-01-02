@@ -265,6 +265,21 @@ function fakeDom() {
     return node;
   };
   const doc = {
+    activeElement: null,
+    _listeners: new Map(),
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = this._listeners.get(type);
+      if (!arr) return;
+      const i = arr.indexOf(fn);
+      if (i >= 0) arr.splice(i, 1);
+    },
+    dispatch(type, ev = {}) {
+      for (const fn of [...(this._listeners.get(type) || [])]) fn({ type, ...ev });
+    },
     createElement(tag) {
       const n = makeNode(tag);
       n.ownerDocument = doc;
@@ -598,11 +613,20 @@ test('matchMention opens at line start, space or opening bracket, filters prefix
 });
 
 test('fillPaletteItem inserts @Name with one space and keeps the rest of the line', () => {
-  const pick = (text, caret) => fillPaletteItem(matchMention(text, WORLD_HALL, caret).items[0]);
+  const pick = (text, caret, ctx = WORLD_HALL) => fillPaletteItem(matchMention(text, ctx, caret).items[0]);
   assert.deepEqual(pick('hi @V', 5), { value: 'hi @Vega ', caret: 9, reopen: false });
   assert.deepEqual(pick('(@V)', 3), { value: '(@Vega )', caret: 7, reopen: false });
   assert.deepEqual(pick('hi @V please', 5), { value: 'hi @Vega please', caret: 9, reopen: false });
   assert.deepEqual(pick('hi @V\nnext', 5), { value: 'hi @Vega \nnext', caret: 9, reopen: false });
+  // Caret inside an existing name replaces the whole name token without duplicating its tail.
+  assert.deepEqual(pick('hi @Vega please', 5), { value: 'hi @Vega please', caret: 9, reopen: false });
+  assert.deepEqual(pick('(@Vega)', 3), { value: '(@Vega )', caret: 7, reopen: false });
+  assert.deepEqual(pick('hi @Vega, please', 5), { value: 'hi @Vega , please', caret: 9, reopen: false });
+  assert.deepEqual(pick('hi @Vega. Next', 5), { value: 'hi @Vega . Next', caret: 9, reopen: false });
+  assert.deepEqual(
+    pick('hi @op.lead next', 6, { ...WORLD_HALL, members: ['Operator', 'op.lead'] }),
+    { value: 'hi @op.lead next', caret: 12, reopen: false },
+  );
 });
 
 test('mention DOM flow follows caret keys and clicks, escapes names, and ignores range selections', () => {
@@ -679,6 +703,71 @@ test('mention DOM flow follows caret keys and clicks, escapes names, and ignores
   input.setSelectionRange(1, 5);
   input.dispatch('keyup', { key: 'ArrowLeft' });
   assert.equal(pal.isOpen(), false);
+
+  // Clicking inside an existing name and accepting replaces the whole token cleanly.
+  input.value = 'hi @Vega please';
+  input.setSelectionRange(5, 5);
+  input.dispatch('click');
+  assert.equal(pal.isOpen(), true);
+  input.dispatch('keydown', { key: 'Enter' });
+  assert.equal(input.value, 'hi @Vega please');
+  assert.deepEqual(input.caret, [9, 9]);
+  assert.equal(pal.isOpen(), false);
+
+  // Cmd+A / Ctrl+A selects all without firing Arrow keyup: Enter must NOT accept stale mention.
+  input.value = 'hi @V';
+  input.setSelectionRange(5, 5);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
+  input.setSelectionRange(0, 5);
+  const enterOnRange = input.dispatch('keydown', { key: 'Enter' });
+  assert.equal(enterOnRange.defaultPrevented, false);
+  assert.equal(input.value, 'hi @V');
+  assert.equal(pal.isOpen(), false);
+
+  // `select` and document `selectionchange` refresh when the input is focused.
+  doc.activeElement = input;
+  input.value = 'hi @V';
+  input.setSelectionRange(5, 5);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
+  input.setSelectionRange(0, 5);
+  input.dispatch('select');
+  assert.equal(pal.isOpen(), false);
+
+  input.setSelectionRange(5, 5);
+  doc.dispatch('selectionchange');
+  assert.equal(pal.isOpen(), true);
+  input.setSelectionRange(0, 5);
+  doc.dispatch('selectionchange');
+  assert.equal(pal.isOpen(), false);
+
+  // selectionchange for another focused element must not reopen this box's palette.
+  doc.activeElement = doc.createElement('input');
+  input.setSelectionRange(5, 5);
+  doc.dispatch('selectionchange');
+  assert.equal(pal.isOpen(), false);
+  doc.activeElement = input;
+
+  // Slash command dismissal stays keyed by value: Home / ArrowLeft after fill does not reopen.
+  for (const [typed, expected] of [['/hel', '/help'], ['/kick v', '/kick Vega']]) {
+    input.value = typed;
+    input.setSelectionRange(typed.length, typed.length);
+    input.dispatch('input');
+    assert.equal(pal.isOpen(), true, typed);
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(input.value, expected);
+    assert.equal(pal.isOpen(), false);
+    input.setSelectionRange(0, 0);
+    input.dispatch('keyup', { key: 'Home' });
+    assert.equal(pal.isOpen(), false, `${expected} stays closed after Home`);
+    assert.equal(input.dispatch('keydown', { key: 'Enter' }).defaultPrevented, false, `${expected} Enter submits`);
+  }
+  // Editing the dismissed slash command reopens it.
+  input.value = '/hel';
+  input.setSelectionRange(4, 4);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
 
   // Escaped textContent for hostile names.
   ctx = { ...WORLD_HALL, members: ['Operator', evilName] };

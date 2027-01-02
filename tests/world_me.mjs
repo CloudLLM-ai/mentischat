@@ -64,29 +64,30 @@ function makeDom() {
 }
 
 const method = (source, name) => source.match(new RegExp(`\\n  ${name}\\(.*\\) \\{[\\s\\S]*?\\n  \\}\\n`))[0];
-const helperMatch = viewSource.match(/function sliceTyped\([\s\S]*?\n\}\n/);
+const queueMatch = viewSource.match(/class ActionBubbleQueue extends BubbleQueue \{[\s\S]*?\n\}\n/);
 
 function makeView() {
   const { el, doc } = makeDom();
   const View = new Function(
-    'el', 'document', 'lower', 'CONDUCTOR', 'worldName', 'formatAction',
+    'el', 'document', 'lower', 'CONDUCTOR', 'worldName', 'formatAction', 'BubbleQueue',
     'paintAvatar', 'providerOf', 'clock', 'LINE_PX', 'maxBubbleLines', 'freeSpot', 'LEADER',
-    `${helperMatch ? helperMatch[0] : ''}
-    return class {
+    `${queueMatch ? queueMatch[0] : ''}
+    const Queue = ${queueMatch ? 'ActionBubbleQueue' : 'BubbleQueue'};
+    return { Queue, Cls: class {
       ${method(viewSource, 'logLine')}
       ${method(viewSource, 'makeBubble')}
       ${method(viewSource, 'placeBubbles')}
-    };`,
+    } };`,
   )(
-    el, doc, s => String(s ?? '').toLowerCase(), CONDUCTOR, worldName, formatAction,
+    el, doc, s => String(s ?? '').toLowerCase(), CONDUCTOR, worldName, formatAction, BubbleQueue,
     () => {}, () => null, () => '12:00', LINE_PX, maxBubbleLines, (_p, _x, _w, _h, want) => want, 1,
   );
-  const view = Object.assign(new View(), {
+  const view = Object.assign(new View.Cls(), {
     world: { operator: 'Operator', agents: new Map() },
     dIndex: 0,
     scrubAt: null,
     reduced: true,
-    bubbles: new BubbleQueue(),
+    bubbles: new View.Queue(),
     bubbleNodes: new Map(),
     dom: { bubbles: el('div'), canvas: { getBoundingClientRect: () => ({ left: 0, top: 0 }) } },
     scene: {
@@ -173,6 +174,33 @@ test('World speech bubbles draw /me bodies italic as The Conductor or agent name
   assert.equal(typingNode.classList.contains('w3d-me'), true);
   assert.ok(!typingNode.lastChild.textContent.startsWith('/'), `typed text should not show /me: ${typingNode.lastChild.textContent}`);
   assert.ok('Vega feels happy'.startsWith(typingNode.lastChild.textContent));
+
+  // Action detection runs on the raw body before BubbleQueue tidies whitespace, matching logLine.
+  view.reduced = true;
+  view.bubbles.clear();
+  view.bubbleNodes.clear();
+  const spacedB = view.bubbles.push({ from: 'Vega', body: '  /me waves', verified: true, operator: false }, 200);
+  const newlineB = view.bubbles.push({ from: 'Vega', id: '42', body: '/me \nwaves', verified: true, operator: false }, 200);
+  view.placeBubbles(1200);
+
+  const spacedNode = view.bubbleNodes.get(spacedB.serial);
+  assert.equal(spacedNode.classList.contains('w3d-me'), false, 'leading spaces before /me is not an action');
+  assert.equal(spacedNode.lastChild.textContent, '/me waves');
+
+  const newlineNode = view.bubbleNodes.get(newlineB.serial);
+  assert.equal(newlineNode.classList.contains('w3d-me'), true, '/me followed by space and newline is an action');
+  assert.equal(newlineNode.lastChild.textContent, 'Vega waves');
+
+  // Completing the bubble with full raw text updates action state cleanly (and clears on bad sig).
+  view.bubbles.complete({ from: 'Vega', id: '42', body: '/me \nwaves happily', verified: true });
+  view.placeBubbles(1250);
+  assert.equal(newlineNode.classList.contains('w3d-me'), true);
+  assert.equal(newlineNode.lastChild.textContent, 'Vega waves happily');
+
+  view.bubbles.complete({ from: 'Vega', id: '42', body: '/me \nwaves happily', verified: false });
+  view.placeBubbles(1300);
+  assert.equal(newlineNode.classList.contains('w3d-me'), false);
+  assert.equal(newlineNode.lastChild.textContent, '?');
 
   assert.match(worldCss, /\.w3d-me\b[\s\S]*font-style:\s*italic/);
 });

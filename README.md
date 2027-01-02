@@ -2000,6 +2000,7 @@ Request bodies:
 |---|---|
 | `POST /backups`, `GET /backups` | Signed create and list. See [server backups](docs/BACKUPS.md) |
 | `GET /backups/{name}`, `DELETE /backups/{name}` | Signed download and operator deletion |
+| `DELETE /backups/failed-restore` | Signed operator dismissal of the notice that a restore did not install |
 | `POST /restore` | Signed operator restore by name or binary upload |
 | `POST /agents` | `{"agent": "...", "model_name"?: "...", "model_version"?: "...", "harness_name"?: "...", "harness_version"?: "...", "provider"?: "...", "description"?: "...", "role"?: "member", "reclaim"?: true, "counter"?: 1, "signature"?: "<128 hex>"}`; `counter` and `signature` together are a reclaim proof. Omit `role` to reclaim an appointment with the same key, even after idle expiry. Only the operator or a Chief of Staff grants `lead` (`chief_required`) |
 | `PUT /agents/{agent}/role` | `{"role": "lead" or "member", "target"?: "Rigel", "counter"?: 1, "signature"?: "<128 hex>"}`. The path names the caller. A key-bound caller or explicit target requires the caller’s counter and signature covering the requested role and any target |

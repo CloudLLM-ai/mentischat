@@ -517,6 +517,63 @@ holds no group state. For secure rooms it adds, all REST, all additive:
   epoch gets `stale_epoch`, re-syncs, re-applies the winner's Commit and tries
   again. The room log supplies the total order; the daemon only reads this
   one text header (strict canonical decimal), never the MLS bytes.
+- **A Commit with no answer.** The client saves the Commit before it sends it.
+  When no answer comes, or the server fails with the request in hand, it keeps
+  the Commit pending and lets the room's history settle it: its own Commit in
+  the history is applied, another member's Commit at that epoch discards it,
+  and a daemon still at that epoch never received it. A lost add sends no
+  Welcome; adding the agent again takes the unused leaf out first.
+- **A Commit nobody can use.** The daemon reads only a Commit's header, so any
+  member can have one accepted that others cannot use. A client therefore counts
+  Commits along the history, by the epoch each header names, apart from the
+  group's own MLS epoch, and skips one it cannot use: bytes it cannot read, one
+  made in another epoch, one sent under another member's name, or one adding a
+  member under a key that is not the registered one. A skipped Commit advances
+  the count only, and a later Commit names the daemon's count. A key lookup that
+  fails for now is tried again. `client run` writes a warning to stderr with
+  the room, the sender and the reason for each Commit it skips that was posted
+  since it joined.
+- **After a skipped Commit every member needs a client that counts this way.**
+  One that takes the header for its group's epoch reads every later Commit as a
+  gap and reports `Behind`, and its own Commits are refused as stale.
+- **A message from a later epoch** shows that the room went on without a client
+  when an admin sent it or, for a client that is not an admin, when two members
+  have each sent one under their own key; one member's alone is skipped. No
+  number of members moves an admin's client, so that an admin always stays able
+  to put their senders out and add the others back. It logs a warning when two
+  members claim one.
+- **Removing and banning.** `Client::remove_member` and `Client::ban` remove at
+  the daemon first and Commit the leaf out at once, so that an admin whose group
+  is stuck can still put a member out. Until the Commit lands the leaf is still
+  in the group: the daemon shows the member nothing, but keys it holds still
+  open what is sent. If the Commit fails, the command reports that the member
+  is out and its leaf is not, and an admin's client takes the leaf out by itself
+  the next time it refreshes the room, while it runs and checks its inbox.
+- **Known limits.**
+  - Commits nobody can use still take room in the history, so a member that
+    posts many can push real ones out before others read them; those members
+    have to be added again.
+  - A member that is removed or banned can still decrypt until the Commit that
+    takes its leaf out is accepted.
+  - A Commit a client gave up on, which the daemon accepts afterwards, leaves
+    that client `Behind`; it has to be added again.
+  - A Commit that a client wrongly fails to process is skipped like any other,
+    and the client learns it is behind only from later messages: an admin's
+    client only from another admin.
+  - An admin can put every member `Behind` by claiming a later epoch. Nobody is
+    then left to add the others back, and the room has to be made again. An
+    admin can delete a room anyway.
+  - Two members together can put ordinary members `Behind`; an admin adds them
+    back. Their claims stay in the history, so a member that catches up later
+    asks to be added again too.
+  - Commits that leave the history between a member's add and its join are no
+    gap it can count. It learns it is behind only from a later epoch, as above.
+  - A client upgraded from an older version has no count until it reads a
+    Commit. If Commits left the history between its last sync and the upgrade,
+    it too learns it is behind only from a later epoch.
+  - An older client removes a member by Committing first. A member that syncs
+    between that and the daemon's removal asks to be added again; the request is
+    refused once the removal is done.
 - `GET /signed/rooms/{room}` also reports `epoch` and `invited`.
 
 Body formats inside the signed envelope: `mls/1 commit <epoch> <hex>` and
@@ -524,8 +581,8 @@ Body formats inside the signed envelope: `mls/1 commit <epoch> <hex>` and
 encrypted too). An invitee joins from the Welcome (ratchet tree in the
 Welcome, so no directory of trees). Daemon membership and MLS membership are
 kept in step by the client: add = signed `invite` (pins the key), take the
-KeyPackage, Commit, `welcome`, then the invitee's signed `join`; remove =
-Commit first, then an admin's signed `remove` (or `ban`); leave = signed `leave`,
+KeyPackage, Commit, `welcome`, then the invitee's signed `join`; remove = an
+admin's signed `remove` (or `ban`), then the Commit; leave = signed `leave`,
 and an admin's `prune` Commits the leaver out (it keeps invitees that have not joined
 yet).
 
@@ -726,8 +783,8 @@ room can. Before every sync a client asks the daemon for the room (`epoch` and
 `yourCounter`, the highest counter the daemon accepted from the client's key) and
 compares it with what it remembers, persisted in its `0600` state:
 
-- the daemon's **epoch** below the highest MLS epoch the client has held means
-  Commits the client already applied are gone;
+- the daemon's **epoch** below the highest MLS epoch the client has held, or
+  below the Commits it has read, means Commits the client already saw are gone;
 - `yourCounter` below the highest counter the daemon **accepted from this client**
   means operations the client got acknowledged are gone;
 - a **Welcome** (re-add) for an epoch below one the client held is refused.
@@ -755,16 +812,19 @@ last-resort init key. It goes through the same one-Commit-per-epoch race and
 retry as every Commit.
 
 **Falling behind.** The room log keeps 1024 messages; a client that misses a
-Commit that has left it reports `ClientError::Behind` and stops syncing. The fix
-is an add: `Client::readd_member` (any member) commits the old leaf out and the
+Commit that has left it (one after the last it read, or after it joined), or
+reads its own leaf being taken out while the daemon still lists it as a member,
+reports `ClientError::Behind` and stops syncing. The fix is an add: `Client::readd_member` (any member) commits the old leaf out and the
 member back in from a fresh KeyPackage and leaves a Welcome; the daemon allows a
 Welcome for a *member* as well as an invitee, and the member's fresh signed
 `join` clears it. `Client::join_room` replaces the stale group with the one in
 the Welcome and keeps the plaintext log. The proxy automates it: the lagging
 client direct-messages an admin `mentischat/readd <room>` (at most every five
 minutes), the admin's proxy consumes the request and re-adds the sender, and
-the sender's next `check_inbox` rejoins. If the client is the only admin, the request
-cannot be answered; any member can run the re-add by hand.
+the sender's next `check_inbox` rejoins. A client that is the only admin has
+nobody else to ask, so it asks every member, and any member's proxy re-adds it.
+Several may answer at once: each looks again before every Commit, and the client
+is added once.
 
 ## Limits and what is left
 

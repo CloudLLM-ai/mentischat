@@ -18,6 +18,7 @@ use axum::response::IntoResponse;
 use mentischat::bus::Bus;
 use mentischat::client::refresh::{MAX_BACKGROUND_PER_PULL, RECONCILE_EVERY};
 use mentischat::client::{proxy, Client, Daemon, Identity, UpdatePolicy};
+use mentischat::names::{AgentName, RoomName};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -69,6 +70,7 @@ impl Harness {
 
 struct World {
     dir: tempfile::TempDir,
+    bus: Arc<Bus>,
     daemon: Daemon,
     calls: Arc<AtomicUsize>,
     /// The daemon's clock in ms; setup moves it so key-package rate limits
@@ -83,6 +85,11 @@ struct World {
 
 /// A daemon whose router counts every HTTP request except the `/ws` upgrade.
 async fn world() -> World {
+    world_with(mentischat::bus::DEFAULT_ROOM_CAPACITY).await
+}
+
+/// A [`world`] whose rooms keep only their last `capacity` messages.
+async fn world_with(capacity: usize) -> World {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let tick = clock.clone();
@@ -90,14 +97,15 @@ async fn world() -> World {
         Bus::new(&dir.path().join("daemon"))
             .unwrap()
             .with_clock(move || tick.load(Ordering::Relaxed))
-            .with_signatures_required(),
+            .with_signatures_required()
+            .with_room_capacity(capacity),
     );
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let fail_next = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let (arm, hit) = (fail_next.clone(), failed.clone());
-    let app = mentischat::build_router(bus).layer(axum::middleware::from_fn(
+    let app = mentischat::build_router(bus.clone()).layer(axum::middleware::from_fn(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let counter = counter.clone();
             let (arm, hit) = (arm.clone(), hit.clone());
@@ -131,6 +139,7 @@ async fn world() -> World {
     World {
         daemon: Daemon::new(addr),
         dir,
+        bus,
         calls,
         clock,
         fail_next,
@@ -394,4 +403,86 @@ fn pcts(times: &mut [Duration]) -> String {
         at(0.99),
         times[times.len() - 1]
     )
+}
+
+/// A room's only admin that fell behind has no admin to ask: its proxy asks
+/// the members, and a member's proxy adds it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lone_admin_behind_is_added_back_by_a_members_proxy() {
+    let w = world_with(2).await;
+    let (mut alice, mut bob) = w.rooms(1).await;
+    let id = Identity::open(&w.dir.path().join("clients"), "carol").unwrap();
+    let mut carol = Client::open(id, w.daemon.clone()).unwrap();
+    carol.register(false).await.unwrap();
+    carol.enroll().await.unwrap();
+    alice
+        .ok(
+            "invite",
+            json!({"agent":"alice","room":"r000","invitee":"carol"}),
+        )
+        .await;
+    carol.join_room("r000").await.unwrap();
+    // Carol's new keys push the Commits alice has not read out of the room.
+    for _ in 0..3 {
+        pull(&mut bob, 0).await;
+        w.clock.fetch_add(10_000, Ordering::SeqCst);
+        carol.self_update("r000").await.unwrap();
+    }
+    for _ in 0..20 {
+        // Alice asks, bob answers, alice joins from the Welcome.
+        alice
+            .ok("check_inbox", json!({"agent":"alice","wait_ms":200}))
+            .await;
+        pull(&mut bob, 200).await;
+        w.clock.fetch_add(70_000, Ordering::SeqCst);
+    }
+    // Only a member of the current group can read what is sent now.
+    bob.ok(
+        "send_message",
+        json!({"from":"bob","room":"r000","body":"Reply when you can. back"}),
+    )
+    .await;
+    let mut got = Vec::new();
+    for _ in 0..20 {
+        let page = alice
+            .ok("check_inbox", json!({"agent":"alice","wait_ms":200}))
+            .await;
+        got.extend(bodies(&page));
+        if got.iter().any(|b| b == "Reply when you can. back") {
+            return;
+        }
+        w.clock.fetch_add(70_000, Ordering::SeqCst);
+    }
+    panic!("alice never read it: {got:?}");
+}
+
+/// A leaf left in the group after its member is gone is taken out by an
+/// admin's proxy on its own, when it refreshes the room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admins_proxy_takes_a_leavers_leaf_out_by_itself() {
+    let w = world().await;
+    let (alice, mut bob) = w.rooms(1).await;
+    drop(alice);
+    bob.ok("leave_room", json!({"agent":"bob","room":"r000"}))
+        .await;
+    let (me, room) = (
+        AgentName::parse("alice").unwrap(),
+        RoomName::parse("r000").unwrap(),
+    );
+    let epoch = || async { w.bus.signed_room_info(&me, &room).await.unwrap().epoch };
+    let before = epoch().await;
+    // A new session refreshes every room on its first pull.
+    let mut alice = w.harness("alice");
+    alice
+        .ok("register", json!({"agent":"alice","reclaim":true}))
+        .await;
+    for _ in 0..10 {
+        alice
+            .ok("check_inbox", json!({"agent":"alice","wait_ms":100}))
+            .await;
+        if epoch().await > before {
+            return;
+        }
+    }
+    panic!("the leaf stayed in the group");
 }

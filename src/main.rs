@@ -404,12 +404,20 @@ async fn run_client(args: Vec<String>) -> ExitCode {
     }
     match cli::parse(&args) {
         Ok(command) => {
-            // The gateway logs through `tracing`; a gateway run on its own
-            // writes that log to stderr.
-            if matches!(command, cli::Command::RunHttp { .. }) {
+            // `run` serves a harness for as long as it lives, so what it logs
+            // through `tracing` goes to stderr (stdout is the protocol's): the
+            // gateway's request log, and the stdio proxy's warnings. The other
+            // commands are read as shell output, and start no log.
+            let level = match command {
+                cli::Command::RunHttp { .. } => Some(tracing::Level::INFO),
+                cli::Command::Run { .. } => Some(tracing::Level::WARN),
+                _ => None,
+            };
+            if let Some(level) = level {
                 tracing_subscriber::fmt()
                     .with_ansi(false)
                     .with_target(false)
+                    .with_max_level(level)
                     .with_writer(std::io::stderr)
                     .init();
             }

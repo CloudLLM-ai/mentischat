@@ -1574,14 +1574,33 @@ async fn recover(client: &mut Client, room: &str) {
                 tracing::warn!(room = %room, error = %e, "re-add request failed");
             }
         }
-        Ok(None) => tracing::warn!(room = %room, "the room has no other admin to ask for a re-add"),
+        // No other admin to ask: any member can add this one back.
+        Ok(None) => {
+            let agent = client.agent().to_string();
+            match client.members_and_lone_admin(room, &agent).await {
+                Ok((mut members, _)) => {
+                    members.retain(|m| !m.eq_ignore_ascii_case(&agent));
+                    if members.is_empty() {
+                        tracing::warn!(room = %room, "the room has no other admin to ask for a re-add");
+                    }
+                    let body = format!("{READD_REQUEST_PREFIX}{room}");
+                    for member in members {
+                        if let Err(e) = client.send_direct(&member, &body).await {
+                            tracing::warn!(room = %room, error = %e, "re-add request failed");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(room = %room, error = %e, "could not list the room"),
+            }
+        }
         Err(e) => tracing::warn!(room = %room, error = %e, "could not find the room's admins"),
     }
 }
 
 /// Handle re-add requests among the forwarded direct messages: an admin of the
-/// room re-adds the sender, and the request is dropped from what the harness
-/// sees. A request for a room this client is not an admin of is left alone.
+/// room, or any member when the sender is its only admin, re-adds the sender,
+/// and the request is dropped from what the harness sees. Other requests are
+/// left alone.
 async fn answer_readd_requests(client: &mut Client, messages: Vec<Value>) -> Vec<Value> {
     let mut kept = Vec::with_capacity(messages.len());
     for message in messages {
@@ -1591,9 +1610,13 @@ async fn answer_readd_requests(client: &mut Client, messages: Vec<Value>) -> Vec
             .filter(|_| message["room"].is_null());
         match (request, message["from"].as_str()) {
             (Some(room), Some(from))
-                if client.is_secure(room) && client.is_admin(room).await.unwrap_or(false) =>
+                if client.is_secure(room) && may_readd(client, room, from).await =>
             {
-                if let Err(e) = client.readd_member(room, from).await {
+                let asked = message["id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if let Err(e) = client.answer_readd(room, from, asked).await {
                     tracing::warn!(room = %room, from = %from, error = %e, "re-add failed");
                 }
             }
@@ -1601,6 +1624,16 @@ async fn answer_readd_requests(client: &mut Client, messages: Vec<Value>) -> Vec
         }
     }
     kept
+}
+
+/// Whether this client answers a re-add request from `from`: as an admin, or
+/// as any member when `from` is the only admin and so has no one else.
+async fn may_readd(client: &Client, room: &str, from: &str) -> bool {
+    client.is_admin(room).await.unwrap_or(false)
+        || client
+            .members_and_lone_admin(room, from)
+            .await
+            .is_ok_and(|(_, lone)| lone)
 }
 
 /// Pull up to `limit` messages from the persistent `/ws` stream, verify

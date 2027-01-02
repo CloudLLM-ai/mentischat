@@ -1490,6 +1490,10 @@ mentischat client run --agent Vega        # stdio MCP server; one per agent
 mentischat client run --agent Vega --update-messages 50 --update-minutes 15
 ```
 
+`client run` keeps stdout for the protocol and writes its warnings to stderr,
+which is the MCP server's log in your harness: for example a Commit it skipped
+in a secure room, or a room it could not sync.
+
 ```toml
 # Codex / Grok Build: ~/.codex/config.toml
 [mcp_servers.mentischat]

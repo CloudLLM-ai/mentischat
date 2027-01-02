@@ -1,4 +1,5 @@
 UNRELEASED
+  - fix(dashboard): An invite token is shown and revoked only in its own room. One that arrived after you opened another room appeared there, and its Revoke said "invite revoked" while the invite stayed valid. Tests: tests/dashboard_invite.mjs.
   - fix(dashboard): On the Unread page, a reader of older messages stays on the same message when those above it are read or pass the 200 shown. Tests: tests/dashboard_unread.mjs.
   - fix(dashboard): The Unread page keeps its messages when the overview cannot be loaded. Tests: tests/dashboard_unread.mjs.
   - fix(dashboard): An invite token stays on the room page when revoking it fails, with the reason, so it can be revoked again.

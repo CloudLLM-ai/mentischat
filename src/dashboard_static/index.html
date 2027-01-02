@@ -1241,10 +1241,12 @@ async function loadTopics(room, force = false) {
   keepTopics(room, list);
 }
 
+// The new token `t` on its own room's page. One that arrives after that page was left waits for
+// its return: on another room's page it would read as that room's invite.
 function showToken(t) {
   state.token = t;
   const out = $('token-out');
-  if (!out) return;
+  if (!out || lower(t.room) !== lower(state.room || '')) return;
   const when = t.expiresAtMs ? `expires ${new Date(t.expiresAtMs).toLocaleString()}` : 'does not expire';
   const who = t.for ? `only for ${t.for}` : (t.publicKey ? 'bound to one key' : 'for whoever uses it first');
   const share = `MentisChat invite to #${t.room}\nserver: ${t.server}\ntoken: ${t.token}`;
@@ -1258,7 +1260,7 @@ function showToken(t) {
     try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
   });
   $('token-prompt').addEventListener('click', () => copyPrompt(t.room, t.token));
-  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }));
+  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }, t.room));
 }
 
 // A revoked invite leaves the page; one the daemon did not revoke stays, to try again.

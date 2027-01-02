@@ -314,3 +314,46 @@ fn the_update_command_says_when_the_install_folder_cannot_be_written() {
     assert!(daemon.terminate().success());
     assert!(!dir.join("backups").exists(), "no install was started");
 }
+
+/// A refused check is refused because one is running; why this server cannot
+/// install a release is the answer to an install, not to that.
+#[test]
+fn only_a_refused_install_gives_the_reason_updates_cannot_run() {
+    use common::process::{http_with, Running};
+    use std::net::TcpListener;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    seed_cache(&dir);
+    // A proxy that never answers holds the first check open, off the network.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (daemon, _) = Running::start_on_free_port(&dir, |cmd| {
+        cmd.env("PATH", root.path())
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("MENTISCHAT_DASHBOARD_PIN", "424242")
+            .env("MENTISCHAT_UPDATE_CHECK", "on");
+    });
+    let origin = format!("http://{}", daemon.addr);
+    let post = |path: &str, cookie: &str| {
+        let headers = [
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie),
+            ("X-MentisChat-Dashboard", "1"),
+        ];
+        let (status, body) = http_with(daemon.addr, "POST", path, &headers, None);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        (status, body["message"].as_str().map(str::to_owned))
+    };
+    let cookie = common::process::dashboard_login(daemon.addr, "424242");
+    let check = "/dashboard/api/update/check";
+    assert_eq!(post(check, &cookie), (200, None));
+    assert_eq!(post(check, &cookie), (409, None), "a check is running");
+    let (status, why) = post("/dashboard/api/update", &cookie);
+    assert_eq!(status, 409);
+    assert!(why.unwrap().contains("PATH"));
+    assert!(daemon.terminate().success());
+}

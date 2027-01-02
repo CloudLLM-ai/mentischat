@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::instructions::{missing_name_hint, refused_name_hint};
 use super::names::{Entry, Slot};
 use super::request::acting_name;
-use super::{voice_harness, Gateway, MAX_WAIT_MS};
+use super::{web_harness, Gateway, MAX_WAIT_MS};
 use crate::client::handler::{bind, call_bound, forward, tool_result, Session};
 use crate::client::has_identity;
 
@@ -406,7 +406,7 @@ fn add_hint(mut result: Value, hint: &str) -> Value {
 /// empty string, which clears one an earlier registration stored. Whatever
 /// the caller sent for either is replaced.
 fn set_harness(args: &mut Value, user_agent: Option<&str>) {
-    args["harness_name"] = json!(voice_harness(user_agent));
+    args["harness_name"] = json!(web_harness(user_agent));
     args["harness_version"] = json!("");
 }
 

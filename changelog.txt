@@ -1,4 +1,5 @@
 UNRELEASED
+  - feat(dashboard, world): Typing `@` in a room's message box (Rooms page or a World hall) opens a member autocomplete dropdown (operator excluded) with each member's chain-of-command role, inserting `@Name ` at the caret as plain room text. Tests: tests/world_palette.mjs.
   - fix(signed): Inviting an agent twice no longer makes the inviter's client report the encrypted room as rolled back and stop using it: the daemon records the counter of every operation it accepts. Tests: tests/e2e.rs, tests/operator_god.rs.
   - fix(storage): Two backup uploads at the same moment no longer fail with "backup unavailable": private files and folders can be checked by several requests at once. Tests: tests/private_dir.rs.
   - fix(world): Back closes the window you see. Opening Topics over Help, an agent card or Replies, or Help over Topics, no longer leaves a dead Back press or drops you out of the room.

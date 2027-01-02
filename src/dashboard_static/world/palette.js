@@ -1,7 +1,8 @@
 // Slash-command palette shared by the World's say box (view.js) and the dashboard Rooms page
 // chat form (#chat-form in index.html). Pure matching/filtering logic on top of the single
 // COMMANDS table in commands.js, plus a small accessible listbox widget built with DOM text nodes
-// only (never HTML strings).
+// only (never HTML strings). In a room the same palette completes `@` mentions of the room's
+// members anywhere in the line; a mention is ordinary room text that every member reads.
 
 import { COMMANDS, commandWorks } from './commands.js';
 
@@ -101,11 +102,72 @@ export function suggestAgents(suggest, ctx = {}) {
   }
 }
 
+// An `@` mention being typed: an `@` at the start of the line or after a space or an opening
+// bracket, then the name so far (the characters an agent name may have), up to the caret.
+const MENTION_AT_CARET = /(^|[\s([{])@([A-Za-z0-9._-]*)$/;
+
+/** The chain-of-command role an agent `name` has in `ctx`, as the dashboard labels it. */
+function roleLabel(name, ctx) {
+  const { chiefs, leads } = roleSets(ctx);
+  const key = lower(name);
+  if (chiefs.has(key)) return 'Chief of Staff';
+  if (leads.has(key)) return 'Leader';
+  return 'Member';
+}
+
 /**
- * Match `value` typed in a chat box against the commands and agent names allowed in `ctx`.
- * Returns `null` when the palette should be hidden, or `{ mode: 'command' | 'agent', query, items, command? }`.
+ * Match an `@` mention being typed in `value` just before `caret` (the end of `value` when
+ * omitted) against the members of the room the box is in (`ctx.inRoom`, `ctx.members`), the
+ * operator excluded: names that start with what follows the `@` come first, then names that
+ * contain it. Returns `null` when no mention is being typed or no member matches, or
+ * `{ mode: 'mention', query, start, end, items }`, where `start` is the index of the `@` and `end`
+ * the caret, the span a chosen name replaces.
  */
-export function matchPalette(value, ctx = {}) {
+export function matchMention(value, ctx = {}, caret) {
+  if (typeof value !== 'string' || !ctx.inRoom || ctx.direct || ctx.first) return null;
+  const end = Number.isInteger(caret) && caret >= 0 && caret <= value.length ? caret : value.length;
+  const m = MENTION_AT_CARET.exec(value.slice(0, end));
+  if (!m) return null;
+  const start = end - m[2].length - 1;
+  const query = m[2].toLowerCase();
+  const candidates = suggestAgents('members', ctx);
+  const prefix = [], contains = [];
+  for (const name of candidates) {
+    const k = lower(name);
+    if (k.startsWith(query)) prefix.push(name);
+    else if (query && k.includes(query)) contains.push(name);
+  }
+  const matched = [...prefix, ...contains];
+  if (!matched.length) return null;
+  return {
+    mode: 'mention',
+    query,
+    start,
+    end,
+    items: matched.map(name => ({
+      kind: 'mention',
+      name,
+      label: `@${name}`,
+      desc: roleLabel(name, ctx),
+      source: value,
+      start,
+      end,
+    })),
+  };
+}
+
+/**
+ * Match `value` typed in a chat box against the commands and agent names allowed in `ctx`, and,
+ * when no command is being typed, an `@` mention before `caret` (see `matchMention`).
+ * Returns `null` when the palette should be hidden, or
+ * `{ mode: 'command' | 'agent' | 'mention', query, items, command? }`.
+ */
+export function matchPalette(value, ctx = {}, caret) {
+  return matchCommand(value, ctx) || matchMention(value, ctx, caret);
+}
+
+/** The slash-command half of `matchPalette`: a command, or a `NAME` after one. */
+function matchCommand(value, ctx) {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return null;
   const allowed = commandsFor(ctx);
   if (!allowed.length) return null;
@@ -165,11 +227,23 @@ export function matchPalette(value, ctx = {}) {
 }
 
 /**
- * The text to fill into the chat box when `item` is chosen with Tab, Enter or click, and whether
- * the palette should stay open to suggest an agent name next (`reopen`). Never sends.
+ * The text to fill into the chat box when `item` is chosen with Tab, Enter or click, where to put
+ * the caret (`caret`, the end of the text unless a mention was filled mid-line), and whether the
+ * palette should stay open to suggest an agent name next (`reopen`). Never sends. A mention
+ * replaces the `@` and the letters typed after it with `@Name` and one space, keeping the rest of
+ * the line.
  */
 export function fillPaletteItem(item) {
   if (!item) return { value: '', reopen: false };
+  if (item.kind === 'mention') {
+    const source = String(item.source ?? '');
+    const after = source.slice(item.end);
+    const hasSpace = /^[ \t]/.test(after);
+    const mention = `@${item.name}${hasSpace ? '' : ' '}`;
+    const value = source.slice(0, item.start) + mention + after;
+    const caret = item.start + mention.length + (hasSpace ? 1 : 0);
+    return { value, caret, reopen: false };
+  }
   if (item.kind === 'command') {
     const hasArg = Boolean(item.command.arg);
     return {
@@ -223,6 +297,12 @@ export function attachPalette(input, options = {}) {
   let dismissedFor = null;
 
   const readContext = () => (typeof options.context === 'function' ? options.context() : (options.context || {}));
+  const readCaret = () => {
+    if (!Number.isInteger(input.selectionStart)) return { caret: undefined, range: false };
+    const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : input.selectionStart;
+    return { caret: input.selectionStart, range: input.selectionStart !== end };
+  };
+  const dismissKey = (val, caret) => `${caret ?? ''}\0${val}`;
 
   function setActive(next) {
     if (!optionEls.length) {
@@ -253,12 +333,12 @@ export function attachPalette(input, options = {}) {
   function choose(index) {
     if (!state || index < 0 || index >= state.items.length) return;
     const item = state.items[index];
-    const { value, reopen } = fillPaletteItem(item);
-    dismissedFor = reopen ? null : value;
+    const { value, reopen, caret = value.length } = fillPaletteItem(item);
     input.value = value;
     if (typeof input.setSelectionRange === 'function') {
-      input.setSelectionRange(value.length, value.length);
+      input.setSelectionRange(caret, caret);
     }
+    dismissedFor = reopen ? null : dismissKey(value, readCaret().caret);
     if (typeof options.onFill === 'function') options.onFill(value, item);
     if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') {
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -273,7 +353,8 @@ export function attachPalette(input, options = {}) {
     state = match;
     optionEls = [];
     list.replaceChildren();
-    list.setAttribute('aria-label', match.mode === 'agent' ? `Agents for /${match.verb || match.command.name}` : 'Slash commands');
+    list.setAttribute('aria-label', match.mode === 'agent' ? `Agents for /${match.verb || match.command.name}`
+      : match.mode === 'mention' ? 'Room members to mention' : 'Slash commands');
     for (let i = 0; i < match.items.length; i++) {
       const item = match.items[i];
       const li = doc.createElement('li');
@@ -310,11 +391,20 @@ export function attachPalette(input, options = {}) {
 
   function refresh() {
     const val = String(input.value ?? '');
-    if (dismissedFor !== null && val === dismissedFor) {
+    const { caret, range } = readCaret();
+    const key = dismissKey(val, caret);
+    if (dismissedFor !== null) {
+      if (key === dismissedFor) {
+        close();
+        return;
+      }
+      dismissedFor = null;
+    }
+    if (range) {
       close();
       return;
     }
-    const match = matchPalette(val, readContext());
+    const match = matchPalette(val, readContext(), caret);
     if (!match) {
       close();
       return;
@@ -322,10 +412,7 @@ export function attachPalette(input, options = {}) {
     render(match);
   }
 
-  const onInput = () => {
-    if (dismissedFor !== null && input.value !== dismissedFor) dismissedFor = null;
-    refresh();
-  };
+  const onInput = () => refresh();
 
   const onKeyDown = ev => {
     if (!state || list.hidden) return;
@@ -350,16 +437,26 @@ export function attachPalette(input, options = {}) {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
-      dismissedFor = String(input.value ?? '');
+      dismissedFor = dismissKey(String(input.value ?? ''), readCaret().caret);
       close();
     }
   };
 
   const onBlur = () => close();
   const onListMouseDown = ev => ev.preventDefault();
+  // Moving the caret into or out of an `@` mention opens or closes its list.
+  const CARET_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
+  const onKeyUp = ev => {
+    if (CARET_KEYS.has(ev.key) || ((!state || list.hidden) && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown'))) {
+      refresh();
+    }
+  };
+  const onClick = () => refresh();
 
   input.addEventListener('input', onInput);
   input.addEventListener('keydown', onKeyDown);
+  input.addEventListener('keyup', onKeyUp);
+  input.addEventListener('click', onClick);
   input.addEventListener('blur', onBlur);
   list.addEventListener('mousedown', onListMouseDown);
 
@@ -371,6 +468,8 @@ export function attachPalette(input, options = {}) {
       close();
       input.removeEventListener('input', onInput);
       input.removeEventListener('keydown', onKeyDown);
+      input.removeEventListener('keyup', onKeyUp);
+      input.removeEventListener('click', onClick);
       input.removeEventListener('blur', onBlur);
       list.removeEventListener('mousedown', onListMouseDown);
       list.remove();

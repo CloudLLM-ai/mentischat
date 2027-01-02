@@ -11,6 +11,7 @@ import {
   attachPalette,
   commandsFor,
   fillPaletteItem,
+  matchMention,
   matchPalette,
   moveIndex,
   suggestAgents,
@@ -243,7 +244,11 @@ function fakeDom() {
         this.dispatch(ev.type, ev);
         return !ev.defaultPrevented;
       },
-      setSelectionRange(a, b) { this.caret = [a, b]; },
+      setSelectionRange(a, b) {
+        this.caret = [a, b];
+        this.selectionStart = a;
+        this.selectionEnd = b;
+      },
       focus() { this.focused = true; },
     };
     return node;
@@ -467,7 +472,15 @@ test('Rooms page #chat-form offers the whole list, built without innerHTML', () 
   context.MentisAgents = MentisAgents;
   vm.runInContext('PALETTE = __pal;', context);
   // First drawChat creates the form before or after PALETTE; verify both listeners cooperate.
-  const room = { room: 'lobby', signed: true, encrypted: false, invited: [], banned: [], members: [{ agent: 'Operator', role: 'operator' }] };
+  const room = {
+    room: 'lobby', signed: true, encrypted: false, invited: [], banned: [],
+    members: [{ agent: 'Operator', role: 'operator' }, { agent: 'Vega', role: 'participant' }, { agent: 'Alpha', role: 'admin' }],
+  };
+  state.overview.agents = [
+    { name: 'Operator' },
+    { name: 'Alpha', role: 'chief_of_staff' },
+    { name: 'Vega', role: 'member' },
+  ];
   state.overview.rooms = [room];
   // Need chat-log element only after innerHTML is set; temporarily return a stub for logEl.scrollTop.
   context.document.getElementById = id => {
@@ -499,6 +512,171 @@ test('Rooms page #chat-form offers the whole list, built without innerHTML', () 
   text.dispatch('input');
   text.dispatch('keydown', { key: 'Enter', shiftKey: false });
   assert.equal(form.submits, 1, 'Enter submits once palette is closed');
+
+  // Typing "hi @V" then Enter fills "hi @Vega " without submitting, then Enter submits.
+  text.value = 'hi @V';
+  text.setSelectionRange(5, 5);
+  text.dispatch('input');
+  assert.equal(listbox.hidden, false);
+  assert.equal(listbox.children.length, 1);
+  assert.equal(listbox.children[0].children[0].textContent, '@Vega');
+  assert.equal(listbox.children[0].children[1].textContent, 'Member');
+  text.dispatch('keydown', { key: 'Enter', shiftKey: false });
+  assert.equal(text.value, 'hi @Vega ');
+  assert.deepEqual(text.caret, [9, 9]);
+  assert.equal(form.submits, 1, 'Enter fills mention without submitting');
+  assert.equal(listbox.hidden, true);
+
+  text.dispatch('keydown', { key: 'Enter', shiftKey: false });
+  assert.equal(form.submits, 2, 'Enter submits once mention palette is closed');
+});
+
+test('matchMention opens at line start, space or opening bracket, filters prefix first, and shows roles', () => {
+  // Opens at start, after space/newline, and after ( [ {.
+  for (const text of ['@', 'hi @', 'line1\n@', '(@', '[@', '{@']) {
+    const m = matchMention(text, WORLD_HALL);
+    assert.equal(m.mode, 'mention', text);
+    assert.deepEqual(m.items.map(i => [i.label, i.desc]), [
+      ['@Alpha', 'Chief of Staff'],
+      ['@Heron', 'Leader'],
+      ['@Vega', 'Member'],
+    ], text);
+  }
+  // Roles also read from ctx.roles map/object.
+  const viaMap = matchMention('@', {
+    ...WORLD_HALL,
+    chiefs: undefined,
+    leads: undefined,
+    roles: new Map([['Alpha', 'chief_of_staff'], ['Heron', 'lead']]),
+  });
+  assert.deepEqual(viaMap.items.map(i => [i.label, i.desc]), [
+    ['@Alpha', 'Chief of Staff'],
+    ['@Heron', 'Leader'],
+    ['@Vega', 'Member'],
+  ]);
+
+  // Does not open outside a room, in direct/whisper boxes, mid-word, on @@, or for Operator.
+  assert.equal(matchMention('@', WORLD_ISLAND), null);
+  assert.equal(matchMention('@', { ...WORLD_HALL, direct: true }), null);
+  assert.equal(matchMention('@', { ...WORLD_HALL, first: 'Vega' }), null);
+  assert.equal(matchMention('mail@example.com', WORLD_HALL), null);
+  assert.equal(matchMention('@@', WORLD_HALL), null);
+  assert.equal(matchMention('@Op', WORLD_HALL), null);
+  assert.equal(matchMention('@zzz', WORLD_HALL), null);
+  assert.equal(matchMention('@', { ...WORLD_HALL, members: ['Operator'] }), null);
+
+  // Prefix matches come before substring matches, case-insensitively.
+  const order = matchMention('ping @A', {
+    ...WORLD_HALL,
+    members: ['Operator', 'Alpha', 'Vega', 'Balpha'],
+  });
+  assert.deepEqual(order.items.map(i => i.name), ['Alpha', 'Balpha', 'Vega']);
+  assert.deepEqual(matchMention('(@ga', WORLD_HALL).items.map(i => i.name), ['Vega']);
+
+  // Mid-line caret matching.
+  const mid = matchMention('hi @V please look', WORLD_HALL, 5);
+  assert.equal(mid.start, 3);
+  assert.equal(mid.end, 5);
+  assert.deepEqual(mid.items.map(i => i.name), ['Vega']);
+  assert.equal(matchMention('hi @V please look', WORLD_HALL, 17), null);
+  assert.equal(matchMention('hi @V please look', WORLD_HALL, 2), null);
+
+  // matchPalette falls through to mention when no slash command matches.
+  assert.equal(matchPalette('/broadcast hi @V', WORLD_HALL).mode, 'mention');
+});
+
+test('fillPaletteItem inserts @Name with one space and keeps the rest of the line', () => {
+  const pick = (text, caret) => fillPaletteItem(matchMention(text, WORLD_HALL, caret).items[0]);
+  assert.deepEqual(pick('hi @V', 5), { value: 'hi @Vega ', caret: 9, reopen: false });
+  assert.deepEqual(pick('(@V)', 3), { value: '(@Vega )', caret: 7, reopen: false });
+  assert.deepEqual(pick('hi @V please', 5), { value: 'hi @Vega please', caret: 9, reopen: false });
+  assert.deepEqual(pick('hi @V\nnext', 5), { value: 'hi @Vega \nnext', caret: 9, reopen: false });
+});
+
+test('mention DOM flow follows caret keys and clicks, escapes names, and ignores range selections', () => {
+  const doc = fakeDom();
+  const form = doc.createElement('form');
+  const input = doc.createElement('textarea');
+  input.form = form;
+  form.append(input);
+
+  const evilName = '<img src=x onerror=alert(1)>';
+  let ctx = { ...WORLD_HALL, members: ['Operator', 'Alpha', 'Heron', 'Vega'] };
+  const pal = attachPalette(input, { anchor: form, context: () => ctx });
+  const listbox = form.children.find(c => c.getAttribute('role') === 'listbox');
+
+  // Typing "hi @" opens the room member list with roles and aria-label.
+  input.value = 'hi @';
+  input.setSelectionRange(4, 4);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.getAttribute('aria-label'), 'Room members to mention');
+  assert.deepEqual(listbox.children.map(li => [li.children[0].textContent, li.children[1].textContent]), [
+    ['@Alpha', 'Chief of Staff'],
+    ['@Heron', 'Leader'],
+    ['@Vega', 'Member'],
+  ]);
+
+  // ArrowDown -> Heron, Tab fills "@Heron " and closes.
+  input.dispatch('keydown', { key: 'ArrowDown' });
+  const tab = input.dispatch('keydown', { key: 'Tab' });
+  assert.equal(tab.defaultPrevented, true);
+  assert.equal(input.value, 'hi @Heron ');
+  assert.deepEqual(input.caret, [10, 10]);
+  assert.equal(pal.isOpen(), false);
+
+  // Moving caret back into "@Heron" via ArrowLeft reopens the palette!
+  input.setSelectionRange(9, 9);
+  input.dispatch('keyup', { key: 'ArrowLeft' });
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.children[0].children[0].textContent, '@Heron');
+
+  // Moving caret before "@" via Home closes the palette.
+  input.setSelectionRange(0, 0);
+  input.dispatch('keyup', { key: 'Home' });
+  assert.equal(pal.isOpen(), false);
+
+  // Mid-line mention: fill first mention, then click into second mention to open it.
+  input.value = '@V @A';
+  input.setSelectionRange(2, 2);
+  input.dispatch('click');
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.children[0].children[0].textContent, '@Vega');
+  input.dispatch('keydown', { key: 'Enter' });
+  assert.equal(input.value, '@Vega @A');
+  assert.deepEqual(input.caret, [6, 6]);
+  assert.equal(pal.isOpen(), false);
+
+  // Click at end of "@A" opens palette for Alpha even though value didn't change since fill.
+  input.setSelectionRange(8, 8);
+  input.dispatch('click');
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.children[0].children[0].textContent, '@Alpha');
+
+  // Escape closes at caret 8, stays closed on redundant ArrowRight at caret 8, reopens on click at caret 5.
+  input.dispatch('keydown', { key: 'Escape' });
+  assert.equal(pal.isOpen(), false);
+  input.dispatch('keyup', { key: 'ArrowRight' });
+  assert.equal(pal.isOpen(), false);
+  input.setSelectionRange(5, 5);
+  input.dispatch('click');
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.children[0].children[0].textContent, '@Vega');
+
+  // Non-collapsed range selection does not open mentions.
+  input.setSelectionRange(1, 5);
+  input.dispatch('keyup', { key: 'ArrowLeft' });
+  assert.equal(pal.isOpen(), false);
+
+  // Escaped textContent for hostile names.
+  ctx = { ...WORLD_HALL, members: ['Operator', evilName] };
+  input.value = '@';
+  input.setSelectionRange(1, 1);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
+  assert.equal(listbox.children[0].children[0].textContent, `@${evilName}`);
+
+  pal.dispose();
 });
 
 test('World view.js and dashboard/world.rs wire and embed palette.js', () => {

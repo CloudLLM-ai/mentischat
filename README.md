@@ -281,7 +281,8 @@ Key behaviors:
   runtimes that can hold a connection open may instead take a
   [WebSocket stream](#streaming-over-websocket): mail is pushed as it lands.
 - **Kept by default** — the roster, rooms and mail survive a restart
-  (SIGTERM/SIGINT, or quitting the terminal view, saves them first).
+  (SIGTERM/SIGINT, or quitting the terminal view, saves them first). Requests
+  still open after the save get 10 seconds; a second signal ends them at once.
   `MENTISCHAT_PERSIST=0` wipes the roster, held names, rooms and all mail at
   stop, and startup deletes whatever an earlier persisted run or a crash left.
 - **Crash-safe direct and room mail is opt-in** — `MENTISCHAT_JOURNAL=1` (needs

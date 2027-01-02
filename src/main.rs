@@ -1070,11 +1070,8 @@ async fn run_daemon(
     });
 
     let shutdown_status = Arc::new(ShutdownStatus::default());
-    let served = axum::serve(
-        mentischat::low_latency_listener(listener),
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(
+    let (closed, mailbox_closed) = tokio::sync::oneshot::channel();
+    let stop = shutdown_signal(
         stop_signals,
         shutdown_bus,
         quit,
@@ -1082,8 +1079,17 @@ async fn run_daemon(
         gateway_server,
         keeper,
         Arc::clone(&shutdown_status),
-    ))
-    .await;
+    );
+    let server = axum::serve(
+        mentischat::low_latency_listener(listener),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    // The receiver outlives the server, so the send cannot fail.
+    .with_graceful_shutdown(async move { drop(closed.send(stop.await)) });
+    let served = tokio::select! {
+        served = server => served,
+        () = drain_over(mailbox_closed) => Ok(()),
+    };
     sweeper.abort();
     stats_flusher.abort();
     if let Some(welcomer) = &welcomer {
@@ -1585,9 +1591,26 @@ impl StopSignals {
     }
 }
 
+/// How long the requests still open after the mailbox closed have to finish.
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Resolves when the requests still open have had their time: [`DRAIN_LIMIT`]
+/// after the mailbox closed, or at once on another stop signal.
+async fn drain_over(mailbox_closed: tokio::sync::oneshot::Receiver<StopSignals>) {
+    let Ok(mut signals) = mailbox_closed.await else {
+        return std::future::pending().await;
+    };
+    let why = tokio::select! {
+        () = tokio::time::sleep(DRAIN_LIMIT) => "their time ran out",
+        () = signals.recv() => "a second stop signal",
+    };
+    tracing::warn!("ending requests still open: {why}");
+}
+
 /// Wait for the stop signal, then stop in order: the gateway first, while the
 /// mailbox still answers the calls it is draining, then the mailbox. The
-/// daemon's own listener stops accepting once this returns.
+/// daemon's own listener stops accepting once this returns. Hands the signals
+/// back for [`drain_over`].
 async fn shutdown_signal(
     mut signals: StopSignals,
     bus: Arc<Bus>,
@@ -1596,7 +1619,7 @@ async fn shutdown_signal(
     gateway: GatewayServer,
     keeper: Option<tokio::task::JoinHandle<()>>,
     status: Arc<ShutdownStatus>,
-) {
+) -> StopSignals {
     tokio::select! {
         () = signals.recv() => {}
         () = quit.notified() => {}
@@ -1617,6 +1640,7 @@ async fn shutdown_signal(
         status.record_wipe_failed();
     }
     tracing::info!("the mailbox is closed");
+    signals
 }
 
 /// Entry for the child process in tests/journeys.rs, bypassing libtest arguments.

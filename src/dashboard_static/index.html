@@ -1258,11 +1258,15 @@ function showToken(t) {
     try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
   });
   $('token-prompt').addEventListener('click', () => copyPrompt(t.room, t.token));
-  $('token-revoke').addEventListener('click', async () => {
-    state.token = null;
-    await roomOp('revoke_invite', null, { id: t.id });
-    out.innerHTML = '';
-  });
+  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }));
+}
+
+// A revoked invite leaves the page; one the daemon did not revoke stays, to try again.
+function dropToken(id) {
+  if (state.token?.id !== id) return;
+  state.token = null;
+  const out = $('token-out');
+  if (out) out.innerHTML = '';
 }
 
 const OP_DONE = { 'revoke_invite': 'invite revoked', join: 'joined', leave: 'left', invite: 'invited', kick: 'kicked', ban: 'banned', unban: 'unbanned', promote: 'promoted', demote: 'demoted', send: 'sent', pause: 'paused', resume: 'resumed', delete: 'deleted' };
@@ -1270,6 +1274,7 @@ async function roomOp(op, agent, extra, inRoom) {
   const room = inRoom || state.room;
   try {
     const done = await post(`/rooms/${enc(room)}/${op}`, agent ? { agent } : (extra || {}));
+    if (op === 'revoke_invite') dropToken(extra.id);
     if (op === 'send') { if (done && done.summary) toast(done.summary); }
     else toast(agent ? `${agent} ${OP_DONE[op]}` : (op === 'revoke_invite' ? OP_DONE[op] : `${OP_DONE[op]} the room ${room}`));
     await refreshOverview(true);
@@ -1472,14 +1477,21 @@ function renderUnread() {
   const sub = u.page ? `${num(total)} message${total === 1 ? '' : 's'} waiting${shown < total ? `; the newest ${num(shown)} are shown` : ''}. Looking does not mark them read.` : '';
   const hidden = u.page?.messages?.some(m => m.hidden) ? '<p class="muted">Message text is hidden while message previews are off (Activity).</p>' : '';
   const where = m => `<div class="unread-where muted">${m.room ? `in <a href="#rooms/${enc(m.room)}">${esc(m.room)}</a>` : 'direct message'}</div>`;
-  const list = u.error ? `<div class="muted">${esc(u.error)}</div>`
-    : !u.page ? '<div class="muted">Loading…</div>'
+  // A refresh that fails leaves what was read last, and says so.
+  const stale = u.error && u.page ? `<p class="muted">Could not refresh: ${esc(u.error)}</p>` : '';
+  const list = !u.page ? `<div class="muted">${esc(u.error || 'Loading…')}</div>`
     : shown ? u.page.messages.map(m => where(m) + chatMessage(m.hidden ? { ...m, text: '(hidden)' } : m)).join('')
     : '<div class="muted">Nothing is waiting.</div>';
-  app.innerHTML = `${pageHead(`Unread for ${esc(u.agent)}`, sub, { back, actions: `<a class="btn btn-sm" href="#mail/${enc(u.agent)}">Message ${esc(u.agent)}</a>` })}
-    ${hidden}<section class="card chat-card" aria-label="Messages waiting for ${esc(u.agent)}"><div class="chat"><div class="log" id="unread-log" tabindex="0">${list}</div></div></section>`;
+  const key = lower(u.agent);
+  const html = `${pageHead(`Unread for ${esc(u.agent)}`, sub, { back, actions: `<a class="btn btn-sm" href="#mail/${enc(u.agent)}">Message ${esc(u.agent)}</a>` })}
+    ${hidden}${stale}<section class="card chat-card" aria-label="Messages waiting for ${esc(u.agent)}"><div class="chat"><div class="log" id="unread-log" data-of="${esc(key)}" tabindex="0">${list}</div></div></section>`;
+  // Drawn again only when something changed, and never moving a reader of older messages.
+  if (u.drawn === html && $('unread-log')) return;
+  const held = heldScroll('unread-log', key);
+  keepingFocus(() => { app.innerHTML = html; });
+  u.drawn = html;
   const log = $('unread-log');
-  if (log) log.scrollTop = log.scrollHeight;
+  if (log) log.scrollTop = held ?? log.scrollHeight;
 }
 
 async function loadUnread() {
@@ -1490,6 +1502,7 @@ async function loadUnread() {
     if (state.unread !== u) return;
     u.page = page;
     u.agent = page.agent || u.agent;
+    u.error = null;
   } catch (e) {
     if (state.unread !== u) return;
     u.error = e.message;
@@ -3408,7 +3421,7 @@ function typing() {
 
 // Views that draw and refresh themselves: the overview poll never redraws
 // them (a redraw would lose a feed's scroll, or restart the 3D world).
-const SELF_DRAWN = ['activity', 'mail', 'logs', 'stats', 'world', 'backups'];
+const SELF_DRAWN = ['activity', 'mail', 'unread', 'logs', 'stats', 'world', 'backups'];
 
 // The 3D world (src/dashboard_static/world/) mounts itself into #world-slot;
 // its module is loaded on the first visit only, and it follows `#world/...`
@@ -3555,11 +3568,12 @@ async function pollActivity() {
   setTimeout(pollActivity, 1500);
 }
 
-// The open room's chat, mail and logs refresh faster than the overview.
+// The open room's chat, mail, unread and logs refresh faster than the overview.
 setInterval(() => {
   if (document.hidden) return;
   if (state.view === 'rooms' && state.room) loadChat(false);
   if (state.view === 'mail') loadMail(false);
+  if (state.view === 'unread') loadUnread();
   if (state.view === 'logs') loadLogs();
   if (state.view === 'stats') loadStats();
 }, 2000);

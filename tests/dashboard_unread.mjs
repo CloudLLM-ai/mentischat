@@ -71,3 +71,59 @@ test('hidden text says so, nothing waiting says so, and an error is shown', asyn
   none.location.hash = '#unread/Vega'; none.run('route()'); await settle(); await settle();
   assert.match(none.app.innerHTML, /Nothing is waiting\./);
 });
+
+// The Unread page with a log that can be scrolled, and the page's timers to fire by hand.
+function reading(replies) {
+  const app = { style: {}, hidden: false, innerHTML: '', dataset: {}, addEventListener() {}, querySelectorAll() { return []; }, contains() { return false; } };
+  const log = { dataset: { of: 'vega' }, scrollTop: 0, scrollHeight: 1000, clientHeight: 200 };
+  const location = { hash: '#unread/Vega' };
+  const timers = [];
+  const context = vm.createContext({
+    document: { getElementById: id => (id === 'unread-log' ? (app.innerHTML.includes('id="unread-log"') ? log : null) : app), addEventListener() {}, querySelectorAll: () => [], querySelector: () => null, activeElement: null, hidden: false },
+    window: { addEventListener() {} }, location, setTimeout() {}, clearTimeout() {},
+    setInterval: (fn, ms) => timers.push({ fn, ms }),
+    CSS: { escape: s => String(s) }, history: { replaceState() {} },
+    fetch: async url => {
+      if (!String(url).includes('/unread')) return new Promise(() => {});
+      const { status = 200, body } = replies.shift();
+      return { status, ok: status === 200, statusText: '', text: async () => JSON.stringify(body) };
+    },
+  });
+  vm.runInContext(script, context);
+  const run = code => vm.runInContext(code, context);
+  const open = async () => { run('route()'); await settle(); await settle(); };
+  // The fast refresh that rooms and mail use.
+  const tick = async () => { for (const t of timers.filter(t => t.ms === 2000)) t.fn(); await settle(); await settle(); };
+  return { app, log, run, open, tick };
+}
+
+const waiting = (...texts) => ({ body: { agent: 'Vega', total: texts.length, previews: true, messages: texts.map((text, i) => ({ id: String(i + 1), from: 'Rigel', room: null, createdAt: '2027-01-01T10:00:00Z', text, signed: true, verified: true, encrypted: false, hidden: false })) } });
+
+test('new messages arrive while the Unread page is open, and a reader of older ones is not moved', async () => {
+  const page = reading([waiting('first', 'second'), waiting('first', 'second', 'third'), waiting('first', 'second', 'third', 'fourth')]);
+  await page.open();
+  assert.match(page.app.innerHTML, /data-of="vega"/);
+  assert.equal(page.log.scrollTop, 1000, 'opens at the newest');
+
+  page.log.scrollTop = 100;
+  await page.tick();
+  assert.match(page.app.innerHTML, /third/);
+  assert.equal(page.log.scrollTop, 100, 'stays where the reader was');
+
+  page.log.scrollTop = 800;
+  await page.tick();
+  assert.match(page.app.innerHTML, /fourth/);
+  assert.equal(page.log.scrollTop, 1000, 'a reader at the end follows it');
+  assert.ok(page.run("SELF_DRAWN.includes('unread')"), 'the overview poll does not draw it again');
+});
+
+test('a refresh that fails keeps the last messages and says why, until one works', async () => {
+  const page = reading([waiting('first'), { status: 503, body: { error: 'unavailable', message: 'try later' } }, waiting('first', 'second')]);
+  await page.open();
+  await page.tick();
+  assert.match(page.app.innerHTML, /first/);
+  assert.match(page.app.innerHTML, /Could not refresh: try later/);
+  await page.tick();
+  assert.match(page.app.innerHTML, /second/);
+  assert.doesNotMatch(page.app.innerHTML, /Could not refresh/);
+});

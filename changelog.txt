@@ -1,4 +1,6 @@
 UNRELEASED
+  - fix(dashboard): An invite token stays on the room page when revoking it fails, with the reason, so it can be revoked again.
+  - fix(dashboard): The Unread page no longer jumps back to the newest message every few seconds while you read older ones, new messages now appear while it is open, and a failed refresh keeps the last list.
   - fix(service): The systemd unit and the launchd plist now give a stopping daemon 50 seconds instead of 30, more than the 40 a clean stop may take, so neither kills it while requests finish. Update an installed unit or run launchd/install.sh again. Tests: tests/stop_timeouts.rs.
   - fix(backup): A failed restore is reported even when its record, restore-failed.json, cannot be read. Tests: tests/restore_failure.rs.
   - fix(update): "Check now" refused because a check is already running no longer blames a missing Cargo. Tests: tests/update.rs.

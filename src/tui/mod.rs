@@ -1094,6 +1094,13 @@ impl Dashboard {
             if self.update_ready() {
                 block =
                     block.title_bottom(Line::styled(" U Update and restart ", bold(Color::Yellow)))
+            } else if let (true, Some(why)) =
+                (status["available"] == true, status["unavailable"].as_str())
+            {
+                block = block.title_bottom(Line::styled(
+                    format!(" Cannot update here: {why} "),
+                    bold(Color::Yellow),
+                ))
             }
         }
         f.render_widget(

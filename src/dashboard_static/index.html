@@ -272,6 +272,7 @@ const state = {
     restoreError: null,
     waiting: null,
     deleteBusy: null,
+    failedRestore: null,
   },
   env: null,
   envOpen: false,
@@ -2739,6 +2740,23 @@ function updateWaitingProgress() {
   count.textContent = `Checked /health ${num(w.attempts)} time${w.attempts === 1 ? '' : 's'}${w.sawDown ? ' (daemon restarting)' : ''}.`;
 }
 
+function failedRestoreNotice(failed) {
+  if (!failed) return '';
+  return `<div class="notice notice-err" role="alert">
+    <p><strong>The last restore did not complete</strong> (<time datetime="${esc(failed.time)}">${esc(backupTime(failed.time))}</time>): ${esc(failed.cause)}</p>
+    <div class="form-row"><button class="btn btn-sm" type="button" data-act="restoredismiss">Dismiss</button></div>
+  </div>`;
+}
+
+async function dismissFailedRestore() {
+  try {
+    await api('/backups/failed-restore', { method: 'DELETE' });
+    await loadBackups();
+  } catch (e) {
+    toast(backupErrorText(e, { action: 'dismiss' }), false);
+  }
+}
+
 function renderBackups() {
   const b = state.backups;
   if (b.waiting) return renderBackupsWaiting();
@@ -2798,6 +2816,7 @@ function renderBackups() {
     ${pageHead('Backups', 'Create, download, delete and restore server snapshots kept on this daemon.', {
       actions: `<button class="btn" type="button" data-act="backupsrefresh" ${b.loading ? 'disabled' : ''}>Refresh</button>`,
     })}
+    ${failedRestoreNotice(b.failedRestore)}
     <section class="card" aria-labelledby="backups-list-title">
       <h2 class="card-title" id="backups-list-title">Stored backups ${Array.isArray(items) ? `<span class="count">${num(items.length)}</span>` : ''}</h2>
       ${listSection}
@@ -2921,6 +2940,7 @@ async function loadBackups() {
   try {
     const r = await api('/backups');
     b.items = sortBackups(r?.backups || []);
+    b.failedRestore = r?.failed_restore || null;
     b.error = null;
   } catch (e) {
     b.error = backupErrorText(e, { action: 'list', needsRestart: Boolean(state.overview?.dashboard?.needsRestart) });
@@ -3334,6 +3354,7 @@ const ACTIONS = {
     renderBackups();
   },
   backupreload() { location.reload(); },
+  restoredismiss() { dismissFailedRestore(); },
   backupkeepwaiting() {
     if (!state.backups.waiting) return;
     state.backups.waiting.timedOut = false;

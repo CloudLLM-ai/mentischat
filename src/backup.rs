@@ -684,6 +684,31 @@ impl Verified {
     }
 }
 
+/// Why a restore did not install, kept in the data folder until it is
+/// dismissed or a later restore installs.
+const FAILED_RESTORE_FILE: &str = "restore-failed.json";
+
+/// The restore that a daemon restart could not install.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FailedRestore {
+    pub(crate) time: String,
+    pub(crate) cause: String,
+}
+
+/// The failed restore recorded in `dir` and not yet dismissed.
+pub(crate) fn failed_restore(dir: &Path) -> Option<FailedRestore> {
+    let file = private::open_secret(&dir.join(FAILED_RESTORE_FILE)).ok()??;
+    serde_json::from_reader(file.take(4096)).ok()
+}
+
+/// Forget the recorded failed restore. Succeeds when there is none.
+pub(crate) fn dismiss_failed_restore(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(FAILED_RESTORE_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Checked replacements staged on the data volume. Dropping this value
 /// without installing leaves the active store untouched.
 pub struct StagedRestore {
@@ -731,7 +756,56 @@ impl StagedRestore {
             };
             staged.push((tmp, path, original));
         }
-        install_files(dir, staged)
+        let count = install_files(dir, staged)?;
+        if let Err(e) = dismiss_failed_restore(dir) {
+            tracing::warn!(target: "mentischat::backup", "the notice of an earlier failed restore stays: {e}");
+        }
+        Ok(count)
+    }
+
+    /// [`install`](Self::install) over the existing files, for a daemon that
+    /// restarts to apply a restore. The restore is recorded in the data folder
+    /// before anything is replaced, so the daemon that starts next can log it
+    /// and list it with the backups if it failed or never finished. A good
+    /// install removes the record.
+    ///
+    /// # Errors
+    /// As [`install`](Self::install), and when the restore cannot be recorded,
+    /// in which case nothing is replaced.
+    pub fn install_for_restart(self) -> Result<usize> {
+        self.install_recorded(private::write_private_file)
+    }
+
+    fn install_recorded(
+        self,
+        mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+    ) -> Result<usize> {
+        let path = self.dir.join(FAILED_RESTORE_FILE);
+        let mut record = |cause: String| -> io::Result<()> {
+            let failed = FailedRestore {
+                time: jiff::Timestamp::now().to_string(),
+                cause,
+            };
+            write(&path, &serde_json::to_vec(&failed)?)
+        };
+        // A full disk or a process that dies in the middle of the install
+        // still leaves this first record.
+        if let Err(e) = record("the restore did not finish".into()) {
+            tracing::error!(target: "mentischat::backup::audit", action = "restore", outcome = "restore_failed", cause = %e, "nothing was installed: the restore could not be recorded");
+            return Err(e.into());
+        }
+        let installed = self.install(true);
+        match &installed {
+            Ok(_) => {
+                tracing::info!(target: "mentischat::backup::audit", action = "restore", outcome = "ok", "backup");
+            }
+            Err(error) => {
+                if let Err(e) = record(error.to_string()) {
+                    tracing::error!(target: "mentischat::backup", "the cause of the failed restore could not be recorded: {e}");
+                }
+            }
+        }
+        installed
     }
 }
 
@@ -798,6 +872,52 @@ fn late_collision_rolls_back_new_and_overwritten_destinations() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_is_on_record_before_it_replaces_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        private::ensure_private_dir(dir.path()).unwrap();
+        let live = dir.path().join(KEYS_FILE);
+        std::fs::write(&live, "old").unwrap();
+        let staged = || {
+            let mut file = NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(b"new").unwrap();
+            StagedRestore {
+                dir: dir.path().to_owned(),
+                files: vec![(file, live.clone())],
+            }
+        };
+        let full = || io::Error::other("disk full");
+
+        // The restore cannot be recorded: nothing is installed.
+        let refused = staged().install_recorded(|_, _| Err(full()));
+        assert!(refused.unwrap_err().to_string().contains("disk full"));
+        assert_eq!(std::fs::read(&live).unwrap(), b"old");
+
+        // The cause cannot be recorded: the first record stands.
+        let held = daemon_lock(dir.path()).unwrap();
+        let mut writes = 0;
+        let failed = staged().install_recorded(|path, bytes| {
+            writes += 1;
+            if writes > 1 {
+                return Err(full());
+            }
+            assert_eq!(std::fs::read(&live)?, b"old", "nothing is replaced yet");
+            private::write_private_file(path, bytes)
+        });
+        assert!(failed.is_err());
+        assert_eq!(writes, 2);
+        assert_eq!(
+            failed_restore(dir.path()).unwrap().cause,
+            "the restore did not finish"
+        );
+
+        // A good install removes the record.
+        drop(held);
+        staged().install_for_restart().unwrap();
+        assert!(failed_restore(dir.path()).is_none());
+        assert_eq!(std::fs::read(&live).unwrap(), b"new");
+    }
 
     /// A header's key-derivation cost is bounded, so a hostile archive cannot
     /// demand gigabytes of memory or hours of work before authentication.

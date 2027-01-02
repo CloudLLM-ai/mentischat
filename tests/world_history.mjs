@@ -224,6 +224,7 @@ function makeWorldView(browser, { stageWidth = 1024, initialRoom = null } = {}) 
     'stepBack', 'expectPop', 'settlePops', 'unwindOverlayHistory',
     'enterRoom', 'leaveRoom', 'visit', 'openCard', 'closeCard', 'toggleHelp', 'toggleTray',
     'openDialog', 'closeDialog', 'openSay', 'closeSay', 'toggleTopics', 'returnFocus',
+    'rebuild',
   ];
   const doc = {
     activeElement: null,
@@ -231,9 +232,9 @@ function makeWorldView(browser, { stageWidth = 1024, initialRoom = null } = {}) 
     __hideRoleTip() {},
   };
   const View = new Function(
-    'window', 'history', 'location', 'document', 'PHONE_WIDTH', 'OPERATOR_START', 'lower', 'el',
+    'window', 'history', 'location', 'document', 'PHONE_WIDTH', 'OPERATOR_START', 'lower', 'el', 'MIN_ISLAND', 'sizeFor', 'buildingFor',
     `return class { ${names.map(method).join('\n')} };`
-  )(browser.window, browser.history, browser.location, doc, 640, { x: 0, z: 8 }, s => String(s ?? '').toLowerCase(), () => ({}));
+  )(browser.window, browser.history, browser.location, doc, 640, { x: 0, z: 8 }, s => String(s ?? '').toLowerCase(), () => ({}), 30, () => 1, () => ({ size: 1, height: 1 }));
 
   const stubNode = (extra = {}) => ({
     hidden: true,
@@ -281,6 +282,7 @@ function makeWorldView(browser, { stageWidth = 1024, initialRoom = null } = {}) 
     scrub: stubNode({ hidden: true }),
     hint: stubNode({ hidden: true }),
     follow: stubNode({ hidden: false }),
+    toast: stubNode(),
     menu: stubNode({ hidden: false, ownerDocument: doc }),
   };
   const roomPanel = {
@@ -346,7 +348,10 @@ function makeWorldView(browser, { stageWidth = 1024, initialRoom = null } = {}) 
     noteTopics() {},
     announce() {},
     noteTipMode() {},
-    toast() {},
+    said: [],
+    toast(text) { this.said.push(text); },
+    fillRoomList() {},
+    planFor: rooms => ({ plots: new Map(rooms.map((r, i) => [r.key, { x: i * 10, z: 0, side: 4 }])), radius: 20 }),
     drawDialog() {},
     drawCard() {},
     drawTray() {},
@@ -698,4 +703,30 @@ test('a popstate the World is waiting for is consumed even when it lands outside
   b.history.forward();
   b.history.back();
   assert.equal(view.ignoringPops, 0);
+});
+
+test('a hall whose room is deleted goes back to the island and says so, once', () => {
+  const b = fakeBrowser('#world');
+  const { view } = makeWorldView(b);
+  view.enterRoom('lobby');
+  const rooms = view.world.rooms, lobby = rooms.get('lobby');
+
+  // A list that is only late, or empty after a reconnect, says nothing about the room.
+  view.world.stale = true;
+  rooms.delete('lobby');
+  view.rebuild(true);
+  assert.equal(view.mode, 'hall');
+  view.world.stale = false;
+  const kept = new Map(rooms);
+  rooms.clear();
+  view.rebuild(true);
+  assert.equal(view.mode, 'hall');
+  assert.deepEqual(view.said, []);
+
+  for (const [key, room] of kept) rooms.set(key, room);
+  view.rebuild(true);
+  view.rebuild(true);
+  assert.equal(view.mode, 'island');
+  assert.equal(b.location.hash, '#world');
+  assert.deepEqual(view.said, [`The room ${lobby.title} is gone.`]);
 });

@@ -931,6 +931,13 @@ class WorldView {
       else if (w.rooms.has(this.hall)) this.buildHall(w.rooms.get(this.hall));
       this.fillRoomList();
     }
+    // The hall's room is gone: back to the island. A list that is only late, or empty after a
+    // reconnect, says nothing about the room.
+    if (this.mode === 'hall' && !w.stale && w.rooms.size && !w.rooms.has(this.hall)) {
+      const title = this.dom.place.textContent;
+      this.leaveRoom();
+      this.toast(`The room ${title} is gone.`, false);
+    }
     this.placeAgents();
     if (this.pendingRoom && w.rooms.size) {
       const wanted = this.pendingRoom;

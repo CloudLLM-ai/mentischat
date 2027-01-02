@@ -264,7 +264,9 @@ Rules, enforced by the daemon:
   joins by invitation and private rooms are not limited.
 - `send`: signer is a member; the stored body is the envelope.
 - Counters: strictly greater than the highest counter that key has used in
-  this room, across all ops and across leave/rejoin. The room keeps one
+  this room, across all ops and across leave/rejoin. Every op answered `ok`
+  records its counter, even one that changed nothing (an invite already pending
+  or for a member, a repeated `adopt`). The room keeps one
   watermark per key, capped at four times `MAX_ROOM_MEMBERS`; past the cap new
   keys get `room_full`. The client uses microseconds since the epoch, forced
   strictly increasing, so it needs no state file.

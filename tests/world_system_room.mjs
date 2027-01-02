@@ -98,9 +98,9 @@ test('Kick all says why it left a system room, in words', () => {
   }
 });
 
-test('no room command works in a system room, and those for anywhere still do', () => {
+test('no room management command works in a system room, and posting or anywhere commands still do', () => {
   const works = commands.COMMANDS.filter(c => commands.commandWorks(c, { admin: true, secure: false, system: true }));
-  assert.deepEqual(works, commands.COMMANDS.filter(c => c.scope === 'any'));
+  assert.deepEqual(works, commands.COMMANDS.filter(c => c.scope === 'any' || c.post));
 });
 
 // view.js imports three.js, so the method is lifted out of its source.

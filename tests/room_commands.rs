@@ -64,6 +64,14 @@ fn text_and_escapes_are_messages() {
         Ok(Parsed::Escaped("/etc/hosts".into()))
     );
     assert_eq!(RoomCommand::parse("//"), Ok(Parsed::Escaped("/".into())));
+    assert_eq!(
+        RoomCommand::parse("/me feels happy"),
+        Ok(Parsed::Escaped("/me feels happy".into()))
+    );
+    assert_eq!(
+        RoomCommand::parse("  /ME   waves  "),
+        Ok(Parsed::Escaped("/me waves".into()))
+    );
 }
 
 /// Each malformed command says what is wrong, and the error lists the
@@ -78,6 +86,9 @@ fn malformed_commands_say_why() {
     assert!(refused("/ban a b").contains("at most one name"));
     assert!(refused("/ban bad!name").contains("not a valid agent name"));
     assert!(refused("/broadcast").contains("needs a message"));
+    assert!(refused("/me").contains("needs a message"));
+    assert!(refused("/me   ").contains("needs a message"));
+    assert!(RoomCommand::from_words("me", None).is_err());
     assert!(refused("/frob").contains("not a command"));
     assert!(refused("/").contains("not a command"));
     let shown = RoomCommand::parse("/frob").unwrap_err().to_string();
@@ -117,6 +128,7 @@ fn help_lists_every_command() {
         "/promote",
         "/demote",
         "/broadcast",
+        "/me TEXT",
         "/leave",
         "//",
     ] {

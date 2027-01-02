@@ -544,6 +544,7 @@ select option { background: var(--panel); }
 .chat .msg.op .head strong { color: var(--gold); }
 .chat .msg.mine .portrait { border-color: var(--gold); }
 .chat .msg .body { grid-column: 2; font-size: 1.02rem; line-height: 1.55; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat .msg .body.action { font-style: italic; }
 .chat .msg .badge { margin: 0; }
 .chat form { margin-top: 10px; position: relative; }
 /* The send button stays level with the foot of the field. */

@@ -146,6 +146,7 @@
 .w3d-d-name { font-family: var(--w-px); font-size: 12px; color: var(--w-gold); }
 .w3d-d-when { font-family: var(--w-px-sm); font-size: 11px; color: var(--w-text-2); }
 .w3d-d-text { font-size: 14px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.w3d-me .w3d-bubble-text, .w3d-d-text.w3d-me { font-style: italic; }
 .w3d-unverified { color: #fff; background: #c02838; padding: 0 4px; font-weight: bold; }
 .w3d-say { gap: 6px; }
 .w3d-say-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

@@ -14,12 +14,15 @@ import { ROLE_ACTIONS, ROOM_ROLE_LABELS, roleRequest } from './roleaction.js';
  * and the slash-command palette (`palette.js`) so they cannot drift.
  *
  * `scope` is `'any'` (works in a room or on the island) or `'room'` (inside a room only).
+ * `post` marks a room command that anyone who can post (in a room or to one agent) can run, not
+ * only room admins.
  * `sealed` marks a room command that also works in an end-to-end encrypted room.
  * `suggest` names which agent list to offer after `/verb `, or null when none applies.
  * `aliases` lists accepted synonym verbs for the same command (e.g. `/unlead` for `/member`).
  */
 export const COMMANDS = Object.freeze([
   { name: 'broadcast', arg: 'TEXT',  desc: 'Post to every non-encrypted room',     scope: 'any',   suggest: null },
+  { name: 'me',        arg: 'TEXT',  desc: 'Say what you are doing, in the third person', scope: 'room', suggest: null, post: true },
   { name: 'invite',    arg: 'NAME',  desc: 'Invite a registered agent to this room', scope: 'room', suggest: 'invitees' },
   { name: 'kick',      arg: 'NAME',  desc: 'Remove a member from this room',        scope: 'room', suggest: 'members' },
   { name: 'ban',       arg: 'NAME',  desc: 'Remove and block an agent in this room', scope: 'room', suggest: 'members' },
@@ -37,7 +40,7 @@ export const COMMANDS = Object.freeze([
 /** Commands that name one agent, and the room action they call. */
 const NAMED = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg === 'NAME').map(c => [c.name, c.name]));
 /** Room commands without a required agent name. */
-const BARE = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg !== 'NAME').map(c => [c.name, c.name]));
+const BARE = Object.fromEntries(COMMANDS.filter(c => c.scope === 'room' && c.arg !== 'NAME' && !c.post).map(c => [c.name, c.name]));
 /** Chain-of-command verbs (including synonyms such as `unlead`) mapped to their canonical action id. */
 const ROLE_VERBS = Object.fromEntries(
   COMMANDS.filter(c => c.scope === 'any' && c.arg === 'NAME')
@@ -54,7 +57,18 @@ export const SYSTEM_ROOM_REFUSAL = 'This is a system room: its members follow th
  */
 export function commandWorks(command, room) {
   if (command.scope === 'any') return true;
+  if (command.post) return !room.secure;
   return !room.system && room.admin !== false && (!room.secure || !!command.sealed);
+}
+
+/**
+ * Format a `/me TEXT` action body for display: `"The Conductor TEXT"` for the operator,
+ * `"NAME TEXT"` for any other agent, or `null` when `body` is not a `/me ` action with text.
+ */
+export function formatAction(body, from, isOperator) {
+  if (typeof body !== 'string' || !body.startsWith('/me ')) return null;
+  const text = body.slice(4).trim();
+  return text ? `${isOperator ? 'The Conductor' : from} ${text}` : null;
 }
 
 const formatCommand = c => `/${c.name}${c.arg ? ' ' + c.arg : ''}`;
@@ -92,6 +106,12 @@ export function parseInput(input, room, to = null) {
   if (verb === 'help' || verb === '?') return { kind: 'help' };
   if (verb === 'broadcast') {
     return arg ? { kind: 'broadcast', text: arg } : { kind: 'error', message: 'Usage: /broadcast TEXT' };
+  }
+  if (verb === 'me') {
+    if (!arg) return { kind: 'error', message: 'Usage: /me TEXT' };
+    const text = `/me ${arg}`;
+    if (to) return { kind: 'direct', to, text };
+    return room ? { kind: 'send', text } : { kind: 'error', message: 'Walk into a room to talk, or use /broadcast TEXT.' };
   }
   if (NAMED[verb]) {
     if (!room) return { kind: 'error', message: `/${verb} works inside a room.` };

@@ -40,7 +40,7 @@ const WORLD_ISLAND = {
 test('COMMANDS is the single source for HELP and every entry has name, desc and valid parse', () => {
   const names = COMMANDS.map(c => c.name);
   assert.deepEqual(names, [
-    'broadcast', 'invite', 'kick', 'ban', 'unban',
+    'broadcast', 'me', 'invite', 'kick', 'ban', 'unban',
     'promote', 'demote', 'chief', 'lead', 'member', 'pause', 'resume', 'help',
   ]);
   for (const c of COMMANDS) {
@@ -62,8 +62,14 @@ test('a box offers the commands that can work where it is', () => {
   assert.deepEqual(names(WORLD_ISLAND), noRoom);
   // Encrypted: its members' clients run the group, so only what changes no group.
   assert.deepEqual(names({ ...WORLD_HALL, secure: true }), ['broadcast', 'promote', 'demote', 'chief', 'lead', 'member', 'pause', 'resume', 'help']);
-  // Unsigned, or otherwise no admin seat: nothing that moderates the room.
-  assert.deepEqual(names({ ...WORLD_HALL, admin: false }), noRoom);
+  // Unsigned, or otherwise no admin seat: nothing that moderates the room, but /me still works.
+  assert.deepEqual(names({ ...WORLD_HALL, admin: false }), ['broadcast', 'me', 'chief', 'lead', 'member', 'help']);
+  // System room: no moderation commands, but /me still works.
+  assert.deepEqual(names({ ...WORLD_HALL, system: true }), ['broadcast', 'me', 'chief', 'lead', 'member', 'help']);
+  // Direct / whisper box: /me works even outside a room or in an encrypted hall.
+  assert.deepEqual(names({ ...WORLD_ISLAND, direct: true }), ['broadcast', 'me', 'chief', 'lead', 'member', 'help']);
+  assert.deepEqual(names({ ...WORLD_ISLAND, first: 'Vega' }), ['broadcast', 'me', 'chief', 'lead', 'member', 'help']);
+  assert.ok(names({ ...WORLD_HALL, secure: true, first: 'Vega' }).includes('me'));
 });
 
 test('a box that writes to one agent suggests that agent first where a name is wanted', () => {
@@ -81,7 +87,7 @@ test('typing / at the start opens commands and filters as you type; // or plain 
 
   const all = matchPalette('/', WORLD_HALL);
   assert.equal(all.mode, 'command');
-  assert.equal(all.items.length, 13);
+  assert.equal(all.items.length, 14);
 
   const b = matchPalette('/b', WORLD_HALL);
   assert.deepEqual(b.items.map(i => i.label), ['/broadcast', '/ban']);
@@ -93,7 +99,10 @@ test('typing / at the start opens commands and filters as you type; // or plain 
   assert.deepEqual(c.items.map(i => [i.label, i.desc]), [['/chief', 'Make Chief of Staff']]);
 
   const m = matchPalette('/m', WORLD_HALL);
-  assert.deepEqual(m.items.map(i => [i.label, i.desc]), [['/member', 'Demote to Member']]);
+  assert.deepEqual(m.items.map(i => [i.label, i.desc]), [
+    ['/me', 'Say what you are doing, in the third person'],
+    ['/member', 'Demote to Member'],
+  ]);
 
   assert.equal(matchPalette('/zzz', WORLD_HALL), null);
 
@@ -150,6 +159,7 @@ test('after a NAME command, suggests the right agents and filters prefix before 
 
   // Commands without NAME arguments close once a space is typed.
   assert.equal(matchPalette('/broadcast ', WORLD_HALL), null);
+  assert.equal(matchPalette('/me ', WORLD_HALL), null);
   assert.equal(matchPalette('/pause ', WORLD_HALL), null);
   assert.equal(matchPalette('/resume ', WORLD_HALL), null);
   assert.equal(matchPalette('/help ', WORLD_HALL), null);
@@ -160,6 +170,7 @@ test('after a NAME command, suggests the right agents and filters prefix before 
 test('fillPaletteItem formats commands and agent picks without sending', () => {
   const cmd = name => matchPalette(`/${name}`, WORLD_HALL).items.find(i => i.command.name === name);
   assert.deepEqual(fillPaletteItem(cmd('broadcast')), { value: '/broadcast ', reopen: false });
+  assert.deepEqual(fillPaletteItem(cmd('me')), { value: '/me ', reopen: false });
   assert.deepEqual(fillPaletteItem(cmd('kick')), { value: '/kick ', reopen: true });
   assert.deepEqual(fillPaletteItem(cmd('chief')), { value: '/chief ', reopen: true });
   assert.deepEqual(fillPaletteItem(cmd('lead')), { value: '/lead ', reopen: true });
@@ -583,6 +594,7 @@ test('matchMention opens at line start, space or opening bracket, filters prefix
 
   // matchPalette falls through to mention when no slash command matches.
   assert.equal(matchPalette('/broadcast hi @V', WORLD_HALL).mode, 'mention');
+  assert.equal(matchPalette('/me waves at @V', WORLD_HALL).mode, 'mention');
 });
 
 test('fillPaletteItem inserts @Name with one space and keeps the rest of the line', () => {

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { COMMANDS, HELP, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
+import { COMMANDS, HELP, commandWorks, formatAction, parseInput, requestFor } from '../src/dashboard_static/world/commands.js';
 
 test('plain text in a room is a send through the room send endpoint', () => {
   const cmd = parseInput('hello #lobby', 'lobby');
@@ -86,4 +86,36 @@ test('in a box that writes to one agent, plain text is for that agent and comman
   }
   assert.deepEqual(parseInput('/kick Vega', 'lobby', 'Vega'), { kind: 'op', op: 'kick', agent: 'Vega' });
   assert.match(parseInput('/kick Vega', null, 'Vega').message, /works inside a room/);
+});
+
+test('/me sends an action in any room or direct box, requires text, and works without admin', () => {
+  const me = COMMANDS.find(c => c.name === 'me');
+  assert.ok(me, 'COMMANDS includes me');
+  assert.equal(me.arg, 'TEXT');
+  assert.equal(me.desc, 'Say what you are doing, in the third person');
+  assert.match(HELP, /\/me TEXT/);
+
+  assert.equal(commandWorks(me, { admin: false, secure: false, system: false }), true, 'works without admin');
+  assert.equal(commandWorks(me, { admin: true, secure: false, system: true }), true, 'works in system rooms');
+  assert.equal(commandWorks(me, { admin: true, secure: true, system: false }), false, 'not in encrypted rooms');
+
+  assert.deepEqual(parseInput('/me feels happy', 'lobby'), { kind: 'send', text: '/me feels happy' });
+  assert.deepEqual(parseInput('/ME   waves ', 'lobby'), { kind: 'send', text: '/me waves' });
+  assert.deepEqual(requestFor(parseInput('/me feels happy', 'lobby'), 'lobby'), { path: '/rooms/lobby/send', body: { text: '/me feels happy' } });
+  assert.deepEqual(parseInput('/me', 'lobby'), { kind: 'error', message: 'Usage: /me TEXT' });
+  assert.deepEqual(parseInput('/me   ', 'lobby'), { kind: 'error', message: 'Usage: /me TEXT' });
+  assert.equal(parseInput('/me feels happy', null).kind, 'error', 'needs a room on the island');
+
+  assert.deepEqual(parseInput('/me feels happy', null, 'Vega'), { kind: 'direct', to: 'Vega', text: '/me feels happy' });
+  assert.deepEqual(parseInput('/me feels happy', 'lobby', 'Vega'), { kind: 'direct', to: 'Vega', text: '/me feels happy' });
+  assert.deepEqual(parseInput('/me', null, 'Vega'), { kind: 'error', message: 'Usage: /me TEXT' });
+
+  assert.equal(formatAction('/me feels happy', 'Operator', true), 'The Conductor feels happy');
+  assert.equal(formatAction('/me feels happy', 'Vega', false), 'Vega feels happy');
+  assert.equal(formatAction('/me   waves ', 'Vega', false), 'Vega waves');
+  assert.equal(formatAction('/me', 'Vega', false), null);
+  assert.equal(formatAction('/me   ', 'Vega', false), null);
+  assert.equal(formatAction('/meeting at 3', 'Vega', false), null);
+  assert.equal(formatAction('say /me hi', 'Vega', false), null);
+  assert.equal(formatAction(null, 'Vega', false), null);
 });

@@ -16,7 +16,8 @@ let nextPaletteId = 0;
  * (`ctx.admin`, `ctx.secure`; see `commandWorks`), elsewhere those that need no room.
  */
 export function commandsFor(ctx = {}) {
-  return COMMANDS.filter(c => (ctx.inRoom ? commandWorks(c, ctx) : c.scope === 'any'));
+  const direct = Boolean(ctx.direct || ctx.first);
+  return COMMANDS.filter(c => (c.post && direct) || (ctx.inRoom ? commandWorks(c, ctx) : c.scope === 'any'));
 }
 
 /** Deduplicate `names` (case-insensitive), drop blanks and any in `exclude`, and sort by name. */

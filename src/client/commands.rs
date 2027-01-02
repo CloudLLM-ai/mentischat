@@ -28,6 +28,7 @@
 //! | `/resume` | admins | lift a pause |
 //! | `/delete` | admins | delete the room for everyone |
 //! | `/broadcast TEXT` | the operator | post TEXT to every room the operator is in |
+//! | `/me TEXT` | members | say what you are doing, in the third person (sent as `/me TEXT`) |
 //! | `/leave` | members | leave the room |
 //!
 //! `/broadcast` is the daemon operator's command (see
@@ -97,6 +98,7 @@ pub const HELP: &str = "\
 /resume          admins: lift a pause
 /delete          admins: delete the room for everyone in it
 /broadcast TEXT  the operator: post TEXT to every room it is in (end-to-end encrypted rooms are skipped)
+/me TEXT         say what you are doing, in the third person
 /leave           leave the room
 //text           send \"/text\" as a message";
 
@@ -105,7 +107,8 @@ pub const HELP: &str = "\
 pub enum Parsed {
     /// A message to send as it is.
     Text,
-    /// A message to send without its first `/` (it started with `//`).
+    /// A message to send as literal text (either `//text` without its first `/`,
+    /// or a normalized `/me TEXT` action).
     Escaped(String),
     /// A command.
     Command(RoomCommand),
@@ -162,6 +165,18 @@ impl RoomCommand {
         }
         let mut words = rest.split_whitespace();
         let verb = words.next().unwrap_or_default().to_ascii_lowercase();
+        if verb == "me" {
+            // The rest of the line is the action text, sent literally as `/me TEXT`.
+            let action = rest
+                .trim_start()
+                .get(verb.len()..)
+                .unwrap_or_default()
+                .trim();
+            if action.is_empty() {
+                return Err(CommandError("/me needs a message".into()));
+            }
+            return Ok(Parsed::Escaped(format!("/me {action}")));
+        }
         if verb == "pause" {
             // The rest of the line is the reason members are told.
             let why = rest.trim_start()[verb.len()..].trim();
@@ -203,6 +218,7 @@ impl RoomCommand {
             "broadcast" => Err(CommandError(
                 "/broadcast takes a message: /broadcast TEXT".into(),
             )),
+            "me" => Err(CommandError("/me takes a message: /me TEXT".into())),
             "whois" => named(Self::Whois),
             "invite" => named(Self::Invite),
             "token" => match name {

@@ -139,10 +139,10 @@ function wirePalette(id) {
 function paletteContext(id) {
   const agents = state.overview.agents;
   const named = role => agents.filter(a => MentisAgents.role(a) === role).map(a => a.name);
-  const everywhere = { inRoom: false, operator: me(), agents: agents.map(a => a.name), chiefs: named('chief_of_staff'), leads: named('lead') };
+  const everywhere = { inRoom: false, direct: id !== 'chat', operator: me(), agents: agents.map(a => a.name), chiefs: named('chief_of_staff'), leads: named('lead') };
   const r = id === 'chat' && state.overview.rooms.find(x => lower(x.room) === lower(state.room));
   if (!r) return everywhere;
-  return { ...everywhere, inRoom: true, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted, system: !!r.system,
+  return { ...everywhere, inRoom: true, direct: false, admin: standing(r) === 'admin' && r.signed, secure: r.encrypted, system: !!r.system,
     members: r.members.map(m => m.agent), invited: r.invited, banned: r.banned.map(b => b.agent) };
 }
 // What a line typed in a box in `room` (null for none) is; `to` is who a direct message box
@@ -1359,10 +1359,13 @@ function chatMessage(m) {
   const mine = isMe(m.from);
   const op = isOperatorName(m.from);
   const who = avatarFor(m.from, op).rgb.toString(16).padStart(6, '0');
-  const body = m.encrypted ? '<span class="muted">ciphertext</span>' : esc(m.text);
+  const action = !m.encrypted && typeof m.text === 'string' && m.text.startsWith('/me ') ? m.text.slice(4).trim() : '';
+  const body = m.encrypted ? '<span class="muted">ciphertext</span>'
+    : action ? `<em>${esc(op ? 'The Conductor' : m.from)} ${esc(action)}</em>`
+    : esc(m.text);
   const flag = m.signed ? (m.verified ? '' : ' <span class="badge badge-red">bad signature</span>') : ' <span class="badge badge-red">unsigned</span>';
   const hl = !!state.highlight && String(m.id) === state.highlight.id;
-  return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}${hl ? ' hl' : ''}" style="--who:#${who}"${m.id != null ? ` data-id="${esc(m.id)}"` : ''}${hl ? ' aria-current="true"' : ''}><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body">${body}</div></div>`;
+  return `<div class="msg${mine ? ' mine' : ''}${op ? ' op' : ''}${hl ? ' hl' : ''}" style="--who:#${who}"${m.id != null ? ` data-id="${esc(m.id)}"` : ''}${hl ? ' aria-current="true"' : ''}><span class="portrait" aria-hidden="true">${avatarSvg(m.from, op)}</span><div class="head"><strong>${esc(m.from)}</strong>${m.to && !m.room ? ` → ${esc(m.to)}` : ''}<span>${clock(m.createdAt)}</span>${flag}</div><div class="body${action ? ' action' : ''}">${body}</div></div>`;
 }
 
 // Where a message log was scrolled to, when its reader had left its end: a

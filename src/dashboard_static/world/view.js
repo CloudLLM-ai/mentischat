@@ -20,7 +20,7 @@ import { hallFor, hallSize, seatAt, seatHall, tableAway } from './halls.js';
 import { robotFor } from './robots.js';
 import { buildingFor, sizeFor, typeFor, entersDoor, solidHalf } from './buildings.js';
 import { BubbleQueue, LINE_PX, maxBubbleLines, armUp, replayPause, replayStart, replayNext, replayPlace, nextReplaySpeed } from './bubbles.js';
-import { parseInput, requestFor, HELP, SYSTEM_ROOM_REFUSAL } from './commands.js';
+import { parseInput, requestFor, formatAction, HELP, SYSTEM_ROOM_REFUSAL } from './commands.js';
 import { attachPalette } from './palette.js';
 import { Feed } from './feed.js';
 import { avatarFor } from './avatar.js';
@@ -112,6 +112,15 @@ const two = n => String(n).padStart(2, '0');
 function clock(ts) {
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+/** Proportional prefix of a formatted `/me` action while a bubble types out, avoiding a raw `/me` flash. */
+function sliceTyped(action, shown, full) {
+  const total = Array.from(full).length;
+  if (!total) return action;
+  const chars = Array.from(action);
+  const n = Math.max(1, Math.min(chars.length, Math.round((Array.from(shown).length / total) * chars.length)));
+  return chars.slice(0, n).join('');
 }
 
 /** What a drawing of the log depends on. */
@@ -1839,7 +1848,10 @@ class WorldView {
       if (text.style.maxHeight !== `${maxText}px`) text.style.maxHeight = `${maxText}px`;
       // A long text types on past the visible lines and stays at its first line, to be read from
       // the start; the ▾ by the name says there is more.
-      if (text.textContent !== b.shown) text.textContent = b.shown;
+      const action = (b.kind === 'say' || b.kind === 'operator') ? formatAction(b.text, b.from, b.kind === 'operator') : null;
+      const shownText = action ? (b.typing ? sliceTyped(action, b.shown, b.text) : action) : b.shown;
+      if (text.textContent !== shownText) text.textContent = shownText;
+      node.classList.toggle('w3d-me', Boolean(action));
       node.classList.toggle('w3d-typing', b.typing);
       node.classList.toggle('w3d-scrolls', text.scrollHeight > text.clientHeight + 1);
       node.style.opacity = String(b.alpha);
@@ -2342,9 +2354,10 @@ class WorldView {
     const operator = lower(m.from) === lower(this.world.operator);
     const portrait = el('canvas', { class: 'w3d-portrait', 'aria-hidden': 'true' });
     paintAvatar(portrait, m.from, operator, 28, providerOf(this.world.agents.get(lower(m.from))));
-    const text = el('div', { class: 'w3d-d-text' });
+    const action = formatAction(m.body, m.from, operator);
+    const text = el('div', { class: action ? 'w3d-d-text w3d-me' : 'w3d-d-text' });
     if (!m.verified) text.append(el('span', { class: 'w3d-unverified', text: '? signature did not check out — ' }));
-    text.append(document.createTextNode(m.body ?? '(no text)'));
+    text.append(action ? el('em', { text: action }) : document.createTextNode(m.body ?? '(no text)'));
     const line = el('li', { class: 'w3d-chat-line' }, portrait, el('div', { class: 'w3d-d-body' },
       el('div', { class: 'w3d-d-head' }, el('span', { class: 'w3d-d-name', text: operator ? CONDUCTOR : m.from }),
         el('span', { class: 'w3d-d-when', text: clock(m.ts ?? '') })), text));

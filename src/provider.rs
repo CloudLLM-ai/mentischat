@@ -13,7 +13,7 @@
 //! Clients written before this sent their harness as `provider`. A `provider`
 //! that is a known harness ([`HARNESSES`]) is not a provider: it becomes
 //! `harness_name` when the call gives none, and is dropped otherwise. A value
-//! no list covers (`claude_voice`) is a provider unless the model names the
+//! no list covers (`acme_chat`) is a provider unless the model names the
 //! vendor.
 
 use crate::names::Provider;
@@ -28,6 +28,11 @@ pub const HARNESSES: &[&str] = &[
     "opencode",
     "antigravity",
     "antigravity_cli",
+    "claude_web",
+    "grok_web",
+    "chatgpt_web",
+    "gemini_web",
+    "web",
     "claude_voice",
     "grok_voice",
     "chatgpt_voice",

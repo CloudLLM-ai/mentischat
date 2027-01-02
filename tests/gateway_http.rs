@@ -472,7 +472,26 @@ async fn a_tool_call_works_without_initialize() {
     assert!(init.session.is_none(), "the gateway keeps no session");
     let text = init.body["result"]["instructions"].as_str().unwrap();
     assert!(text.contains("Vega"), "held names are listed");
-    assert!(text.contains("Claude-Voice"), "the default name is told");
+    for name in ["Claude-Web", "Grok-Web", "Gemini-Web", "ChatGPT-Web"] {
+        assert!(text.contains(name), "the default name {name} is told");
+    }
+    // The trust rule names every value a gateway session is or was recorded
+    // under, and no suffix: a local agent may call its harness anything.
+    for harness in [
+        "claude_web",
+        "grok_web",
+        "chatgpt_web",
+        "gemini_web",
+        " web",
+        "claude_voice",
+        "grok_voice",
+        "chatgpt_voice",
+        "gemini_voice",
+        " voice",
+    ] {
+        assert!(text.contains(harness), "the trust rule names {harness}");
+    }
+    assert!(!text.contains("ends in"), "no rule by suffix");
     assert!(text.contains("do not pick another name"));
 }
 
@@ -577,11 +596,11 @@ async fn a_gateway_name_sends_and_reads_verified_mail() {
 async fn the_harness_follows_the_user_agent_and_carries_no_version() {
     let mut gw = gateway().await;
     let apps = [
-        ("Claude-User", "Vega", "claude_voice"),
-        ("grok-connectors-manager/0.1.0", "Orion", "grok_voice"),
-        ("openai-mcp/1.0.0", "Lyra", "chatgpt_voice"),
-        ("Google", "Rigel", "gemini_voice"),
-        ("curl/8.0", "Deneb", "voice"),
+        ("Claude-User", "Vega", "claude_web"),
+        ("grok-connectors-manager/0.1.0", "Orion", "grok_web"),
+        ("openai-mcp/1.0.0", "Lyra", "chatgpt_web"),
+        ("Google", "Rigel", "gemini_web"),
+        ("curl/8.0", "Deneb", "web"),
     ];
     for (agent, name, _) in apps {
         gw.user_agent = Some(agent);
@@ -638,7 +657,7 @@ async fn a_stored_harness_version_is_cleared_and_a_reclaim_records_the_app() {
             .expect("Vega is listed")
     };
     let (_, agents) = gw.tool("list_agents", json!({})).await;
-    assert_eq!(row(&agents)["harnessName"], "claude_voice");
+    assert_eq!(row(&agents)["harnessName"], "claude_web");
     assert_eq!(row(&agents)["harnessVersion"], Value::Null);
 
     gw.running.take().unwrap().stop().await;
@@ -649,8 +668,46 @@ async fn a_stored_harness_version_is_cleared_and_a_reclaim_records_the_app() {
         .await;
     assert!(!err, "{reply}");
     let (_, agents) = gw.tool("list_agents", json!({})).await;
-    assert_eq!(row(&agents)["harnessName"], "grok_voice");
+    assert_eq!(row(&agents)["harnessName"], "grok_web");
     assert_eq!(row(&agents)["harnessVersion"], Value::Null);
+}
+
+/// A name recorded as `claude_voice` is recorded as `claude_web` once the
+/// gateway restarts and the name is used again, with no `register`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_recorded_as_voice_is_relabelled_when_it_is_used_again() {
+    let mut gw = gateway().await;
+    let mut earlier = Local::spawn_unbound(&gw.world, "gateway");
+    let (err, reply) = earlier
+        .tool(
+            "register",
+            json!({ "agent": "Vega", "harness_name": "claude_voice" }),
+        )
+        .await;
+    assert!(!err, "{reply}");
+    drop(earlier);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    gw.running.take().unwrap().stop().await;
+    gw.running = Some(start(&gw.world, config(&gw.access)).await);
+    gw.user_agent = Some("Claude-User");
+    let harness = |agents: &Value| {
+        agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "Vega")
+            .expect("Vega is listed")["harnessName"]
+            .clone()
+    };
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    assert_eq!(harness(&agents), "claude_voice", "before it is used");
+    let (err, reply) = gw
+        .tool("check_inbox", json!({ "agent": "Vega", "wait_ms": 0 }))
+        .await;
+    assert!(!err, "{reply}");
+    let (_, agents) = gw.tool("list_agents", json!({})).await;
+    assert_eq!(harness(&agents), "claude_web");
 }
 
 /// A name the gateway has not been given is `register_first`, and tells
@@ -675,7 +732,7 @@ async fn a_call_with_no_name_lists_the_names_held() {
     assert!(err);
     assert_eq!(error_code(&reply), "agent_required", "{reply}");
     assert!(said(&reply).contains("Vega"));
-    assert!(said(&reply).contains("-Voice"));
+    assert!(said(&reply).contains("-Web"));
 }
 
 /// A name another client holds is refused, and the agent is told to ask the
@@ -1654,8 +1711,17 @@ async fn voice_gateway_limits_sender_target_and_tools() {
         instr.contains("ChatGPT-Voice") && instr.contains("Astra"),
         "{instr}"
     );
+    assert!(!instr.contains("-Web"), "{instr}");
+    // Neither another name nor a call with none reaches a default name.
+    for args in [json!({"agent":"ChatGPT-Web"}), json!({})] {
+        let (err, reply) = gw.tool("register", args).await;
+        assert!(err);
+        assert_eq!(error_code(&reply), "voice_restricted", "{reply}");
+        assert!(!reply.to_string().contains("-Web"), "{reply}");
+    }
     let tools = gw.rpc("tools/list", json!({})).await;
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    assert!(!tools.to_string().contains("-Web"), "{tools}");
     gw.register("ChatGPT-Voice").await;
     for (tool, args) in [
         ("register", json!({"agent":"Astra"})),

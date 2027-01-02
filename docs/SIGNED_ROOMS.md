@@ -61,7 +61,7 @@ Does **not** protect against:
   of who may use those keys; the keys themselves never leave the machine. The
   gateway refuses end-to-end encrypted rooms (their plaintext would cross the
   tunnel and the app's servers), and a name it holds is recorded under a
-  `voice` or `*_voice` harness (`claude_voice`, `grok_voice`, ...) so a
+  `web` or `*_web` harness (`claude_web`, `grok_web`, ...) so a
   recipient can tell.
 - **The LLM itself.** The model never sees a private key, but it sees the
   plaintext the harness shows it, and a prompt-injected agent can send

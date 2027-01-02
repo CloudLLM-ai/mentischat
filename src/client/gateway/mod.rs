@@ -14,9 +14,9 @@
 //! rate limit (valid callers share one bucket, requests with no valid token
 //! another of the same size, so they cannot starve valid callers), then the JSON-RPC decode. Secure rooms are refused,
 //! `wait_ms` is capped at [`MAX_WAIT_MS`], and everything registered through
-//! the gateway is recorded under the app's voice harness (`claude_voice`,
-//! `grok_voice`, `chatgpt_voice`, `gemini_voice` or `voice`, see
-//! [`voice_harness`]) with no harness version, so a recipient can tell.
+//! the gateway is recorded under the app's web harness (`claude_web`,
+//! `grok_web`, `chatgpt_web`, `gemini_web` or `web`, see
+//! [`web_harness`]) with no harness version, so a recipient can tell.
 //!
 //! Trust: the gateway is one shared door. Anyone who passes the Access
 //! check can act as any name the gateway holds, and send, read and register
@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
 pub use access::{Access, AccessConfig, Denied};
-pub use harness::voice_harness;
+pub use harness::web_harness;
 pub use request::{acting_name, decode, Malformed, Request, ToolCall, MAX_BODY};
 
 use self::log::{Callers, Line};

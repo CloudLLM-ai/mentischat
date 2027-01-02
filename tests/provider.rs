@@ -64,6 +64,11 @@ fn every_known_harness_is_listed_and_infers_no_vendor() {
         "chatgpt_voice",
         "gemini_voice",
         "voice",
+        "claude_web",
+        "grok_web",
+        "chatgpt_web",
+        "gemini_web",
+        "web",
         "mentischat-dashboard",
     ];
     assert_eq!(harnesses.len(), HARNESSES.len(), "every harness is tested");
@@ -244,8 +249,8 @@ async fn an_old_skills_provider_claude_code_registers_as_a_harness_with_and_with
 /// the provider, and the model still names the vendor.
 #[cfg(feature = "e2e")]
 #[test]
-fn the_gateways_voice_harnesses_stay_harnesses() {
-    use mentischat::client::gateway::voice_harness;
+fn the_gateways_web_harnesses_stay_harnesses() {
+    use mentischat::client::gateway::web_harness;
     for agent in [
         Some("Claude-User"),
         Some("grok-connectors-manager/0.1.0"),
@@ -254,7 +259,7 @@ fn the_gateways_voice_harnesses_stay_harnesses() {
         Some("curl/8.0"),
         None,
     ] {
-        let harness = voice_harness(agent);
+        let harness = web_harness(agent);
         assert!(is_harness(harness), "{harness}");
         let r = resolve(None, None, Some(harness.to_string()));
         assert_eq!(r.provider, None, "{harness}");

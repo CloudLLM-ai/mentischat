@@ -266,3 +266,41 @@ fn the_world_fetches_nothing_from_another_host_and_writes_only_through_existing_
     let feed = std::str::from_utf8(asset("feed.js").unwrap().body).unwrap();
     assert!(feed.contains("'/dashboard/api/events'"));
 }
+
+/// The World's polling fallback takes its rooms from the overview, so the
+/// topics on each hall's screen are there too.
+#[tokio::test]
+async fn the_overview_carries_each_rooms_topics() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(&dir.path().join("bus")).unwrap());
+    let vega = mentischat::names::AgentName::parse("Vega").unwrap();
+    let lab = mentischat::names::RoomName::parse("lab").unwrap();
+    bus.register(&vega).await.unwrap();
+    bus.create_room(&vega, &lab, false, None).await.unwrap();
+    let edit = mentischat::topics::TopicEdit {
+        title: Some("Port the parser".into()),
+        progress: Some(40),
+        ..Default::default()
+    };
+    bus.set_topic(&vega, &lab, edit, None).await.unwrap();
+    let config = DashboardConfig {
+        pin: Some("424242".into()),
+        dir: Some(dir.path().join("dash")),
+        setup_secret: Some("test-setup-code".into()),
+        ..Default::default()
+    };
+    let app = mentischat::build_router_with(bus, config)
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let cookie = login(&app).await;
+    let reply = get(&app, "/dashboard/api/overview", &[("cookie", &cookie)]).await;
+    assert_eq!(reply.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    let room = body["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["room"] == "lab")
+        .unwrap();
+    assert_eq!(room["topics"][0]["title"], "Port the parser", "{room}");
+    assert_eq!(room["topics"][0]["progress"], 40);
+}

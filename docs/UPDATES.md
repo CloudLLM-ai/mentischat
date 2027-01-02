@@ -39,10 +39,32 @@ and no pending restart changes are required.
    and briefly disconnect. The daemon saves state and runs the installed
    binary in place. Configure any service manager to use that path too.
 
+When the daemon cannot find Cargo on its PATH, or cannot write to Cargo's
+home or the installation root, the dashboard, the terminal view and
+`mentischat update` say that updates are not available there, and why. It looks
+at startup and at every release check, so **Check now** picks up a fixed folder.
+
 Only one update can run at a time. If backup, installation or verification
 fails, the daemon keeps serving. Check disk space, Cargo availability and
 permissions. After ensuring you have a backup, you can install manually with
 `cargo install mentischat --locked` and restart the service.
+
+## Under a service manager
+
+**launchd.** `launchd/run.sh` adds Cargo's `bin` folder to the daemon's PATH.
+Nothing else is needed.
+
+**systemd.** The shipped unit has no Cargo on its PATH and may write only to
+`~/.cloudllm`, so the daemon cannot update itself until you allow it. Doing so
+also lets the daemon replace its own program. Run `sudo systemctl edit
+mentischat`, add the lines below with your user's home, and restart the
+service:
+
+```ini
+[Service]
+Environment=PATH=/home/ubuntu/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ReadWritePaths=/home/ubuntu/.cargo
+```
 
 ## Operator interfaces
 
@@ -59,9 +81,10 @@ Only the operator may use either operation, including reads.
 | Start installation | `POST /backups/update/apply` | `update_apply` |
 
 Successful calls return the current snapshot. A rejected start returns 409.
+`unavailable` is why this server cannot install a release, or `null`.
 Poll status while the state is `checking`, `installing` or `restarting`.
 A failure sets `state` to `failed` with an `error` message.
 
 ```json
-{"current":"0.12.14","latest":null,"available":false,"checkedAt":null,"canUpdate":true,"state":"idle","error":null}
+{"current":"0.12.14","latest":null,"available":false,"checkedAt":null,"canUpdate":true,"unavailable":null,"state":"idle","error":null}
 ```

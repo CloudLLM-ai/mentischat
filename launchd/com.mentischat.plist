@@ -12,9 +12,11 @@
   port is free.
 
   ExitTimeOut is how long launchd waits after SIGTERM before it kills the
-  daemon. The daemon waits up to SHUTDOWN_TIMEOUT (22 s, in
-  src/client/gateway/supervisor.rs) for the HTTP gateway to drain, so
-  ExitTimeOut must stay above it; launchd's default is 20 s.
+  daemon. A clean stop takes up to 40 s: SHUTDOWN_TIMEOUT for the HTTP gateway
+  to drain (22 s, src/client/gateway/supervisor.rs),
+  DEFAULT_SHUTDOWN_SAVE_RETRY_MS for a save the database refuses (8 s) and
+  REQUEST_DRAIN for requests still open (10 s, both src/timing.rs). ExitTimeOut
+  must stay above it (tests/stop_timeouts.rs checks); launchd's default is 20 s.
 -->
 <plist version="1.0">
 <dict>
@@ -32,7 +34,7 @@
     <key>ThrottleInterval</key>
     <integer>30</integer>
     <key>ExitTimeOut</key>
-    <integer>30</integer>
+    <integer>50</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>ProgramArguments</key>

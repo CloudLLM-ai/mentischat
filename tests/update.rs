@@ -243,3 +243,117 @@ exec "$TEST_DAEMON"
     assert_eq!(http(daemon.addr, "GET", "/health", None).0, 200);
     assert!(daemon.terminate().success());
 }
+
+#[tokio::test]
+async fn an_update_that_cannot_run_is_refused_with_the_reason() {
+    use mentischat::tui::{Dashboard, Info};
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    Home::open(&dir).unwrap();
+    let bus = Arc::new(Bus::new(&dir).unwrap());
+    let cfg = Arc::new(RuntimeConfig::from_env(|_| None, false));
+    cfg.attach_daemon(Default::default(), mentischat::BIND_ADDR);
+    seed_cache(&dir);
+    let updates = Updates::with_installer(&dir, bus, cfg, |_| {
+        std::process::Command::new("mentischat-test-no-such-cargo")
+    });
+
+    let status = updates.status();
+    assert_eq!(status["available"], true);
+    assert_eq!(status["canUpdate"], false);
+    let why = status["unavailable"].as_str().unwrap();
+    assert!(why.contains("PATH"), "{why}");
+    assert!(!updates.apply());
+
+    let mut dash = Dashboard::new(Info {
+        version: "1.0.0".into(),
+        url: String::new(),
+    })
+    .with_updates(updates.clone());
+    let screen = |dash: &mut Dashboard| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        term.draw(|f| dash.render(f)).unwrap();
+        let buf = term.backend().buffer();
+        buf.content.iter().map(|c| c.symbol()).collect::<String>()
+    };
+    let shown = screen(&mut dash);
+    assert!(shown.contains("update 999.0.0 available"), "{shown}");
+    assert!(shown.contains(why), "{shown}");
+    assert!(!shown.contains("U Update and restart"), "{shown}");
+    assert!(!dash.on_key(KeyCode::Char('U'), KeyModifiers::NONE));
+    assert!(!screen(&mut dash).contains("Update and restart?"));
+}
+
+/// A service whose sandbox leaves Cargo's folders read-only, as the shipped
+/// systemd unit does: the command says why, and nothing is attempted.
+#[test]
+fn the_update_command_says_when_the_install_folder_cannot_be_written() {
+    use common::process::{command, Running};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    seed_cache(&dir);
+    let closed = root.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+    let (daemon, port) = Running::start_on_free_port(&dir, |cmd| {
+        cmd.env("CARGO_INSTALL_ROOT", &closed)
+            .env("MENTISCHAT_UPDATE_CHECK", "on");
+    });
+    let output = command(&dir)
+        .env("MENTISCHAT_LISTEN_PORT", port.to_string())
+        .arg("update")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("cannot write to"), "{said}");
+    assert!(said.contains(closed.to_str().unwrap()), "{said}");
+    assert!(daemon.terminate().success());
+    assert!(!dir.join("backups").exists(), "no install was started");
+}
+
+/// A refused check is refused because one is running; why this server cannot
+/// install a release is the answer to an install, not to that.
+#[test]
+fn only_a_refused_install_gives_the_reason_updates_cannot_run() {
+    use common::process::{http_with, Running};
+    use std::net::TcpListener;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    mentischat::private::ensure_private_dir(&dir).unwrap();
+    seed_cache(&dir);
+    // A proxy that never answers holds the first check open, off the network.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (daemon, _) = Running::start_on_free_port(&dir, |cmd| {
+        cmd.env("PATH", root.path())
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("MENTISCHAT_DASHBOARD_PIN", "424242")
+            .env("MENTISCHAT_UPDATE_CHECK", "on");
+    });
+    let origin = format!("http://{}", daemon.addr);
+    let post = |path: &str, cookie: &str| {
+        let headers = [
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie),
+            ("X-MentisChat-Dashboard", "1"),
+        ];
+        let (status, body) = http_with(daemon.addr, "POST", path, &headers, None);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        (status, body["message"].as_str().map(str::to_owned))
+    };
+    let cookie = common::process::dashboard_login(daemon.addr, "424242");
+    let check = "/dashboard/api/update/check";
+    assert_eq!(post(check, &cookie), (200, None));
+    assert_eq!(post(check, &cookie), (409, None), "a check is running");
+    let (status, why) = post("/dashboard/api/update", &cookie);
+    assert_eq!(status, 409);
+    assert!(why.unwrap().contains("PATH"));
+    assert!(daemon.terminate().success());
+}

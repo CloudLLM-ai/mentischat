@@ -310,6 +310,32 @@ pub fn http_with(
     try_http_with(addr, method, path, headers, body).expect("the daemon answers")
 }
 
+/// Sign in to the dashboard with `pin`; returns the session's `Cookie` value.
+///
+/// # Panics
+///
+/// On any I/O failure, and when the PIN is refused.
+pub fn dashboard_login(addr: SocketAddr, pin: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream.set_read_timeout(Some(STARTUP)).expect("timeout");
+    let form = format!("pin={pin}");
+    write!(
+        stream,
+        "POST /dashboard/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    )
+    .expect("send the PIN");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("the reply");
+    reply
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .and_then(|(_, value)| value.trim().split(';').next())
+        .unwrap_or_else(|| panic!("no session: {reply}"))
+        .to_owned()
+}
+
 fn try_http_with(
     addr: SocketAddr,
     method: &str,

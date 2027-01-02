@@ -473,17 +473,23 @@ async fn handle(State((bus, dashboard)): State<(Arc<Bus>, bool)>, req: Request) 
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if parts.method == Method::POST {
-        let accepted = if parts.uri.path().ends_with("/check") {
+        let check = parts.uri.path().ends_with("/check");
+        let accepted = if check {
             updates.check(true)
         } else {
             updates.apply()
         };
         if !accepted {
+            // A check needs no Cargo, so what an install lacks is not why it
+            // was refused.
+            let why = if check {
+                Value::Null
+            } else {
+                updates.status()["unavailable"].take()
+            };
             return (
                 StatusCode::CONFLICT,
-                Json(
-                    json!({"error":"update_unavailable","message":updates.status()["unavailable"]}),
-                ),
+                Json(json!({"error":"update_unavailable","message":why})),
             )
                 .into_response();
         }

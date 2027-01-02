@@ -54,6 +54,12 @@ pub const DEFAULT_TAKEOVER_COOLDOWN_MS: u64 = crate::bus::TAKEOVER_COOLDOWN_MS;
 /// the daemon to stop.
 pub const DEFAULT_SHUTDOWN_SAVE_RETRY_MS: u64 = 8_000;
 
+/// How long the requests still open once the mailbox is closed and saved have
+/// to finish before a stopping daemon ends them. Another stop signal ends them
+/// at once. It is fixed: the service files' stop timeouts must outlast it
+/// together with the gateway's shutdown and [`DEFAULT_SHUTDOWN_SAVE_RETRY_MS`].
+pub const REQUEST_DRAIN: Duration = Duration::from_secs(10);
+
 /// Accepted values of [`TAKEOVER_COOLDOWN_VAR`], in milliseconds.
 pub const TAKEOVER_COOLDOWN_RANGE: RangeInclusive<u64> = 1..=600_000;
 

@@ -687,6 +687,8 @@ impl Verified {
 /// Why a restore did not install, kept in the data folder until it is
 /// dismissed or a later restore installs.
 const FAILED_RESTORE_FILE: &str = "restore-failed.json";
+/// The most of the record that is read: a cause may name long paths.
+const RECORD_LIMIT: u64 = 64 * 1024;
 
 /// The restore that a daemon restart could not install.
 #[derive(Deserialize, Serialize)]
@@ -695,10 +697,29 @@ pub(crate) struct FailedRestore {
     pub(crate) cause: String,
 }
 
-/// The failed restore recorded in `dir` and not yet dismissed.
+/// The failed restore recorded in `dir` and not yet dismissed. A record that
+/// cannot be read still means that a restore failed, so it is reported as one,
+/// at the time the record was last written.
 pub(crate) fn failed_restore(dir: &Path) -> Option<FailedRestore> {
-    let file = private::open_secret(&dir.join(FAILED_RESTORE_FILE)).ok()??;
-    serde_json::from_reader(file.take(4096)).ok()
+    let path = dir.join(FAILED_RESTORE_FILE);
+    let read = || -> Result<Option<FailedRestore>> {
+        let Some(file) = private::open_secret(&path)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_reader(file.take(RECORD_LIMIT))?))
+    };
+    read().unwrap_or_else(|error| {
+        let written = path
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| jiff::Timestamp::try_from(at).ok())
+            .unwrap_or_else(jiff::Timestamp::now);
+        Some(FailedRestore {
+            time: written.to_string(),
+            cause: format!("{FAILED_RESTORE_FILE} could not be read: {error}"),
+        })
+    })
 }
 
 /// Forget the recorded failed restore. Succeeds when there is none.

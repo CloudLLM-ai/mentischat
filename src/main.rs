@@ -15,6 +15,7 @@ use std::time::Duration;
 use mentischat::bus::{Bus, CloseError, Retention};
 use mentischat::config::{plain_mode_enabled, traffic_log, EnvKey, RuntimeConfig};
 use mentischat::listen_addr;
+use mentischat::timing::REQUEST_DRAIN;
 use mentischat::tui::{self, LogBuffer};
 use tokio::sync::Notify;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
@@ -1591,17 +1592,14 @@ impl StopSignals {
     }
 }
 
-/// How long the requests still open after the mailbox closed have to finish.
-const DRAIN_LIMIT: Duration = Duration::from_secs(10);
-
-/// Resolves when the requests still open have had their time: [`DRAIN_LIMIT`]
+/// Resolves when the requests still open have had their time: [`REQUEST_DRAIN`]
 /// after the mailbox closed, or at once on another stop signal.
 async fn drain_over(mailbox_closed: tokio::sync::oneshot::Receiver<StopSignals>) {
     let Ok(mut signals) = mailbox_closed.await else {
         return std::future::pending().await;
     };
     let why = tokio::select! {
-        () = tokio::time::sleep(DRAIN_LIMIT) => "their time ran out",
+        () = tokio::time::sleep(REQUEST_DRAIN) => "their time ran out",
         () = signals.recv() => "a second stop signal",
     };
     tracing::warn!("ending requests still open: {why}");

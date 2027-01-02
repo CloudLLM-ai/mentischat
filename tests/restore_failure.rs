@@ -87,15 +87,32 @@ fn a_restore_that_cannot_install_is_reported_by_the_restarted_daemon() {
     drop(held);
     daemon.drain_log();
     call("POST", "/restore", &restore);
-    // The install is on record before the new daemon starts.
-    let audit = daemon.wait_for_log("outcome=\"ok\"");
-    assert!(audit.contains("action=\"restore\""), "{audit}");
+    // The install is on record before the new daemon starts. The line of the
+    // request itself, or of the listing before it, has more between the two.
+    daemon.wait_for_log("action=\"restore\" outcome=\"ok\"");
     daemon.wait_for_log("serving MCP");
     assert!(!http(daemon.addr, "GET", "/agents", None)
         .1
         .contains("AfterSnapshot"));
     assert_eq!(call("GET", "/backups", "")["failed_restore"], Value::Null);
     assert!(daemon.terminate().success());
+}
+
+/// The record says that a restore failed even when what it says cannot be read,
+/// as after it was cut short or its mode was changed by hand.
+#[test]
+fn a_record_that_cannot_be_read_is_still_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    for (case, text, mode) in [("cut", "{\"time\":", 0o600), ("open", "{}", 0o644)] {
+        let dir = root.path().join(case);
+        Home::open(&dir).unwrap();
+        let record = dir.join("restore-failed.json");
+        fs::write(&record, text).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(mode)).unwrap();
+        let line = Running::start(command(&dir)).wait_for_log("outcome=\"restore_failed\"");
+        assert!(line.contains("could not be read"), "{case}: {line}");
+    }
 }
 
 /// A daemon that died in the middle of an install left only the record made

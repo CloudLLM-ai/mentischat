@@ -1241,10 +1241,12 @@ async function loadTopics(room, force = false) {
   keepTopics(room, list);
 }
 
+// The new token `t` on its own room's page. One that arrives after that page was left waits for
+// its return: on another room's page it would read as that room's invite.
 function showToken(t) {
   state.token = t;
   const out = $('token-out');
-  if (!out) return;
+  if (!out || lower(t.room) !== lower(state.room || '')) return;
   const when = t.expiresAtMs ? `expires ${new Date(t.expiresAtMs).toLocaleString()}` : 'does not expire';
   const who = t.for ? `only for ${t.for}` : (t.publicKey ? 'bound to one key' : 'for whoever uses it first');
   const share = `MentisChat invite to #${t.room}\nserver: ${t.server}\ntoken: ${t.token}`;
@@ -1258,7 +1260,7 @@ function showToken(t) {
     try { await navigator.clipboard.writeText(box.value); toast('invite copied'); } catch { box.select(); toast('press Ctrl/Cmd+C to copy'); }
   });
   $('token-prompt').addEventListener('click', () => copyPrompt(t.room, t.token));
-  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }));
+  $('token-revoke').addEventListener('click', () => roomOp('revoke_invite', null, { id: t.id }, t.room));
 }
 
 // A revoked invite leaves the page; one the daemon did not revoke stays, to try again.
@@ -1368,6 +1370,22 @@ function chatMessage(m) {
 function heldScroll(id, of) {
   const log = $(id);
   return log && log.dataset?.of === of && log.scrollHeight - log.scrollTop - log.clientHeight >= 40 ? log.scrollTop : null;
+}
+
+// The messages of a log from the first in view down, each with how far it is below the log's top.
+// `keepMessage` scrolls the log drawn after it so the first of them still there is where it was:
+// messages above it may have left the list.
+function messagesInView(log) {
+  const top = log.getBoundingClientRect().top;
+  return [...log.querySelectorAll('.msg[data-id]')].map(el => ({ id: el.dataset.id, box: el.getBoundingClientRect() }))
+    .filter(m => m.box.bottom > top).map(m => ({ id: m.id, at: m.box.top - top }));
+}
+function keepMessage(log, seen) {
+  const now = new Map([...log.querySelectorAll('.msg[data-id]')].map(el => [el.dataset.id, el]));
+  const same = seen.find(m => now.has(m.id));
+  if (!same) return;
+  const at = now.get(same.id).getBoundingClientRect().top - log.getBoundingClientRect().top;
+  log.scrollTop = Math.max(0, log.scrollTop + at - same.at);
 }
 
 // Tell the daemon how far the open room has been shown: only with the page in
@@ -1488,10 +1506,13 @@ function renderUnread() {
   // Drawn again only when something changed, and never moving a reader of older messages.
   if (u.drawn === html && $('unread-log')) return;
   const held = heldScroll('unread-log', key);
+  const seen = held === null ? [] : messagesInView($('unread-log'));
   keepingFocus(() => { app.innerHTML = html; });
   u.drawn = html;
   const log = $('unread-log');
-  if (log) log.scrollTop = held ?? log.scrollHeight;
+  if (!log) return;
+  log.scrollTop = held ?? log.scrollHeight;
+  keepMessage(log, seen);
 }
 
 async function loadUnread() {
@@ -3516,7 +3537,7 @@ async function refreshOverview(force) {
   } catch (e) {
     if (asked < overviewShown) return;
     overviewShown = asked;
-    if (['activity', 'logs', 'stats', 'world', 'backups'].includes(state.view)) return;
+    if (['activity', 'unread', 'logs', 'stats', 'world', 'backups'].includes(state.view)) return;
     // A page already drawn stays, with its buttons (such as Mark all read to
     // try again), and a note says it may be out of date; the error takes the
     // page's place only when there is nothing to show.

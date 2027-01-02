@@ -73,9 +73,14 @@ test('hidden text says so, nothing waiting says so, and an error is shown', asyn
 });
 
 // The Unread page with a log that can be scrolled, and the page's timers to fire by hand.
-function reading(replies) {
+function reading(replies, overview = () => new Promise(() => {})) {
   const app = { style: {}, hidden: false, innerHTML: '', dataset: {}, addEventListener() {}, querySelectorAll() { return []; }, contains() { return false; } };
-  const log = { dataset: { of: 'vega' }, scrollTop: 0, scrollHeight: 1000, clientHeight: 200 };
+  const log = { dataset: { of: 'vega' }, scrollTop: 0, scrollHeight: 1000, clientHeight: 200, getBoundingClientRect: () => ({ top: 50 }) };
+  // Each message is 100 high, in the order drawn.
+  log.querySelectorAll = () => [...app.innerHTML.matchAll(/data-id="(\d+)"/g)].map(([, id], i) => {
+    const top = 50 + i * 100 - log.scrollTop;
+    return { dataset: { id }, getBoundingClientRect: () => ({ top, bottom: top + 100 }) };
+  });
   const location = { hash: '#unread/Vega' };
   const timers = [];
   const context = vm.createContext({
@@ -84,7 +89,7 @@ function reading(replies) {
     setInterval: (fn, ms) => timers.push({ fn, ms }),
     CSS: { escape: s => String(s) }, history: { replaceState() {} },
     fetch: async url => {
-      if (!String(url).includes('/unread')) return new Promise(() => {});
+      if (!String(url).includes('/unread')) return overview();
       const { status = 200, body } = replies.shift();
       return { status, ok: status === 200, statusText: '', text: async () => JSON.stringify(body) };
     },
@@ -126,4 +131,27 @@ test('a refresh that fails keeps the last messages and says why, until one works
   await page.tick();
   assert.match(page.app.innerHTML, /second/);
   assert.doesNotMatch(page.app.innerHTML, /Could not refresh/);
+});
+
+test('a reader of older messages stays on the same one when those above it leave the list', async () => {
+  const all = waiting('one', 'two', 'three', 'four', 'five', 'six');
+  const left = n => ({ body: { ...all.body, messages: all.body.messages.slice(n) } });
+  const page = reading([all, left(2), left(5)]);
+  await page.open();
+
+  page.log.scrollTop = 330; // 30 into "four"
+  await page.tick();
+  assert.doesNotMatch(page.app.innerHTML, />two</);
+  assert.equal(page.log.scrollTop, 130, 'still 30 into "four", now second');
+
+  await page.tick();
+  assert.equal(page.log.scrollTop, 0, '"four" and "five" are gone too: "six" comes where it was read from');
+});
+
+test('an overview that cannot be loaded does not take the place of the messages', async () => {
+  // The script's own start opens the page too, now that the overview answers.
+  const page = reading([waiting('first'), waiting('first')], async () => ({ status: 503, ok: false, statusText: '', text: async () => JSON.stringify({ error: 'unavailable', message: 'try later' }) }));
+  await page.open();
+  await page.run('refreshOverview()');
+  assert.match(page.app.innerHTML, /first/);
 });

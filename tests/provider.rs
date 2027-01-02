@@ -269,3 +269,24 @@ fn the_gateways_web_harnesses_stay_harnesses() {
         assert_eq!(r.harness_name.as_deref(), Some(harness));
     }
 }
+
+/// The documents that say how a gateway session is recognised name every
+/// harness the gateway records, not a suffix that any local agent could use.
+#[cfg(feature = "e2e")]
+#[test]
+fn the_docs_name_every_gateway_harness() {
+    use mentischat::client::gateway::web_harness;
+    for (file, text) in [
+        ("README.md", include_str!("../README.md")),
+        (
+            "docs/SIGNED_ROOMS.md",
+            include_str!("../docs/SIGNED_ROOMS.md"),
+        ),
+    ] {
+        for agent in ["Claude-User", "grok", "openai-mcp/1.0.0", "Google", "curl"] {
+            let harness = format!("`{}`", web_harness(Some(agent)));
+            assert!(text.contains(&harness), "{file} names {harness}");
+        }
+        assert!(!text.contains("`*_web`"), "{file} gives no suffix rule");
+    }
+}

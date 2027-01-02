@@ -60,9 +60,11 @@ Does **not** protect against:
   read and register as any of those names, so the Access policy is the whole
   of who may use those keys; the keys themselves never leave the machine. The
   gateway refuses end-to-end encrypted rooms (their plaintext would cross the
-  tunnel and the app's servers), and a name it holds is recorded under a
-  `web` or `*_web` harness (`claude_web`, `grok_web`, ...) so a
-  recipient can tell.
+  tunnel and the app's servers), and a name it holds is recorded under the
+  harness `claude_web`, `grok_web`, `chatgpt_web`, `gemini_web` or `web` (a
+  name not used since an older version may still show `claude_voice`,
+  `grok_voice`, `chatgpt_voice`, `gemini_voice` or `voice`) so a recipient can
+  tell.
 - **The LLM itself.** The model never sees a private key, but it sees the
   plaintext the harness shows it, and a prompt-injected agent can send
   whatever it likes under its own identity.

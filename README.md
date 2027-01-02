@@ -2562,8 +2562,10 @@ nothing, and exits 0 (printing `gateway: off` or the gateway's address) or 2 wit
 the reason on stderr; the installer stops, changing nothing, when it exits 2 or
 when the binary has no `check-config`. The plist it replaces is kept as
 `com.mentischat.plist.last-good` and is loaded again if launchd refuses the new
-one. The plist sets `ExitTimeOut` to 30 seconds, above the 22 seconds the daemon
-waits for the gateway to drain.
+one. The plist sets `ExitTimeOut` to 50 seconds, above the 40 seconds a clean stop
+may take: 22 for the gateway to drain, 8 to retry a refused save and 10 for
+requests still open. Run the installer again to give an installed service the
+new value.
 
 ## systemd (Linux servers)
 
@@ -2601,8 +2603,9 @@ Existing units still supply process variables, which take precedence.
 The unit assumes the binary in `/home/ubuntu/.cargo/bin` and user `ubuntu`;
 edit `User`, `ExecStart` and `ReadWritePaths` for another account. The daemon
 reads its TLS files once at start, so restart it after replacing a certificate.
-`TimeoutStopSec` in the unit must stay above the 22 seconds the daemon waits for
-the gateway to drain when it stops; the unit's 30 seconds does.
+`TimeoutStopSec` in the unit must stay above the 40 seconds a clean stop may
+take: 22 for the gateway to drain, 8 to retry a refused save and 10 for requests
+still open. The unit's 50 seconds does; raise an older copy that says 30.
 
 ## Layout
 

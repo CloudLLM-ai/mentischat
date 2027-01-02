@@ -147,7 +147,7 @@ fn a_plain_install_has_no_gateway_and_the_exit_timeout() {
     let plist = s.installed();
     assert!(!plist.contains("EnvironmentVariables"), "{plist}");
     assert!(plist.contains("<key>ExitTimeOut</key>"), "{plist}");
-    assert!(plist.contains("<integer>30</integer>"), "{plist}");
+    assert!(plist.contains("<integer>50</integer>"), "{plist}");
     assert!(plist.contains("/launchd/run.sh</string>"), "{plist}");
     assert_eq!(s.launchctl().lines().count(), 2, "{}", s.launchctl());
     assert!(s.launchctl().contains("bootstrap"), "{}", s.launchctl());

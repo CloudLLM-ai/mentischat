@@ -623,6 +623,11 @@ test('fillPaletteItem inserts @Name with one space and keeps the rest of the lin
   assert.deepEqual(pick('(@Vega)', 3), { value: '(@Vega )', caret: 7, reopen: false });
   assert.deepEqual(pick('hi @Vega, please', 5), { value: 'hi @Vega , please', caret: 9, reopen: false });
   assert.deepEqual(pick('hi @Vega. Next', 5), { value: 'hi @Vega . Next', caret: 9, reopen: false });
+  assert.deepEqual(pick('hi @Vega...please', 5), { value: 'hi @Vega ...please', caret: 9, reopen: false });
+  assert.deepEqual(
+    pick('hi @Vega. please', 5, { ...WORLD_HALL, members: ['Operator', 'Vega.'] }),
+    { value: 'hi @Vega. please', caret: 10, reopen: false },
+  );
   assert.deepEqual(
     pick('hi @op.lead next', 6, { ...WORLD_HALL, members: ['Operator', 'op.lead'] }),
     { value: 'hi @op.lead next', caret: 12, reopen: false },
@@ -742,12 +747,28 @@ test('mention DOM flow follows caret keys and clicks, escapes names, and ignores
   doc.dispatch('selectionchange');
   assert.equal(pal.isOpen(), false);
 
-  // selectionchange for another focused element must not reopen this box's palette.
+  // selectionchange or select for an unfocused input must not reopen this box's palette.
   doc.activeElement = doc.createElement('input');
   input.setSelectionRange(5, 5);
   doc.dispatch('selectionchange');
   assert.equal(pal.isOpen(), false);
+  input.dispatch('select');
+  assert.equal(pal.isOpen(), false, 'queued select while unfocused does not reopen palette');
   doc.activeElement = input;
+
+  // Redundant select/selectionchange with unchanged value & caret preserves the active option.
+  input.value = '@';
+  input.setSelectionRange(1, 1);
+  input.dispatch('input');
+  assert.equal(pal.isOpen(), true);
+  input.dispatch('keydown', { key: 'ArrowDown' });
+  assert.equal(listbox.children[1].getAttribute('aria-selected'), 'true');
+  doc.dispatch('selectionchange');
+  input.dispatch('select');
+  assert.equal(listbox.children[1].getAttribute('aria-selected'), 'true', 'active item stays Heron');
+  input.dispatch('keydown', { key: 'Enter' });
+  assert.equal(input.value, '@Heron ');
+  assert.equal(pal.isOpen(), false);
 
   // Slash command dismissal stays keyed by value: Home / ArrowLeft after fill does not reopen.
   for (const [typed, expected] of [['/hel', '/help'], ['/kick v', '/kick Vega']]) {

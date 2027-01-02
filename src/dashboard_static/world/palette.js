@@ -104,10 +104,8 @@ export function suggestAgents(suggest, ctx = {}) {
 }
 
 // An `@` mention being typed: an `@` at the start of the line or after a space or an opening
-// bracket, then the name so far (the characters an agent name may have), up to the caret; and the
-// remaining name characters after the caret so replacing a mid-name mention does not leave a tail.
+// bracket, then the name so far (the characters an agent name may have), up to the caret.
 const MENTION_AT_CARET = /(^|[\s([{])@([A-Za-z0-9._-]*)$/;
-const MENTION_TAIL = /^[A-Za-z0-9._-]*/;
 
 /** The chain-of-command role an agent `name` has in `ctx`, as the dashboard labels it. */
 function roleLabel(name, ctx) {
@@ -124,8 +122,8 @@ function roleLabel(name, ctx) {
  * operator excluded: names that start with what follows the `@` come first, then names that
  * contain it. Returns `null` when no mention is being typed or no member matches, or
  * `{ mode: 'mention', query, start, end, items }`, where `start` is the index of the `@` and `end`
- * the end of the mention token (including any name characters after the caret, preserving trailing
- * sentence punctuation), the span a chosen name replaces.
+ * extends past the caret only across the longest matching member name the text at `@` starts with
+ * (preserving any following punctuation or words), the span a chosen name replaces.
  */
 export function matchMention(value, ctx = {}, caret) {
   if (typeof value !== 'string' || !ctx.inRoom || ctx.direct || ctx.first) return null;
@@ -133,10 +131,17 @@ export function matchMention(value, ctx = {}, caret) {
   const m = MENTION_AT_CARET.exec(value.slice(0, pos));
   if (!m) return null;
   const start = pos - m[2].length - 1;
-  const tail = MENTION_TAIL.exec(value.slice(pos))[0].replace(/\.+$/, '');
-  const end = pos + tail.length;
   const query = m[2].toLowerCase();
   const candidates = suggestAgents('members', ctx);
+  const restAt = value.slice(start + 1).toLowerCase();
+  let end = pos;
+  for (const name of candidates) {
+    const k = lower(name);
+    if (start + 1 + k.length > end && restAt.startsWith(k)) {
+      const next = value[start + 1 + k.length];
+      if (!next || !/[A-Za-z0-9_-]/.test(next)) end = start + 1 + k.length;
+    }
+  }
   const prefix = [], contains = [];
   for (const name of candidates) {
     const k = lower(name);
@@ -400,6 +405,15 @@ export function attachPalette(input, options = {}) {
     setActive(0);
   }
 
+  function sameMatch(a, b) {
+    if (!a || !b || a.mode !== b.mode || a.query !== b.query || a.start !== b.start || a.end !== b.end) return false;
+    if (a.items.length !== b.items.length) return false;
+    for (let i = 0; i < a.items.length; i++) {
+      if (a.items[i].label !== b.items[i].label || a.items[i].desc !== b.items[i].desc) return false;
+    }
+    return true;
+  }
+
   function refresh() {
     const val = String(input.value ?? '');
     const { caret, range } = readCaret();
@@ -420,6 +434,10 @@ export function attachPalette(input, options = {}) {
     const match = matchPalette(val, readContext(), caret);
     if (!match) {
       close();
+      return;
+    }
+    if (state && !list.hidden && sameMatch(state, match)) {
+      state = match;
       return;
     }
     render(match);
@@ -475,10 +493,9 @@ export function attachPalette(input, options = {}) {
     }
   };
   const onClick = () => refresh();
-  const onSelect = () => refresh();
-  const onSelectionChange = () => {
-    if (!('activeElement' in doc) || doc.activeElement === input) refresh();
-  };
+  const isFocused = () => !('activeElement' in doc) || doc.activeElement === input;
+  const onSelect = () => { if (isFocused()) refresh(); };
+  const onSelectionChange = () => { if (isFocused()) refresh(); };
 
   input.addEventListener('input', onInput);
   input.addEventListener('keydown', onKeyDown);

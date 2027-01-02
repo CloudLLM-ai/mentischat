@@ -3516,7 +3516,7 @@ async function refreshOverview(force) {
   } catch (e) {
     if (asked < overviewShown) return;
     overviewShown = asked;
-    if (['activity', 'logs', 'stats', 'world', 'backups'].includes(state.view)) return;
+    if (['activity', 'unread', 'logs', 'stats', 'world', 'backups'].includes(state.view)) return;
     // A page already drawn stays, with its buttons (such as Mark all read to
     // try again), and a note says it may be out of date; the error takes the
     // page's place only when there is nothing to show.

@@ -120,6 +120,9 @@ pub struct Received {
 struct RoomLog {
     /// A Commit this client needs fell out of retention: it must be re-added.
     behind: bool,
+    /// The Commit this client has posted and not yet had an answer for. The
+    /// group holds it as pending until the room's history settles it.
+    unanswered: Option<Unanswered>,
     /// The daemon showed an older room than this client had seen; the room is
     /// not used until the user accepts it.
     rolled_back: bool,
@@ -144,6 +147,14 @@ struct RoomLog {
     ended: bool,
     /// Decrypted messages, oldest first, with whether the harness has them.
     entries: Vec<Entry>,
+}
+
+/// A Commit posted with its outcome unknown: the epoch it was made in and the
+/// digest of its wire body, which finds it in the history.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Unanswered {
+    epoch: u64,
+    digest: [u8; 32],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -191,6 +202,11 @@ impl std::fmt::Debug for Client {
 
 fn mls<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> ClientError {
     move |e| ClientError::Mls(format!("{what}: {e}"))
+}
+
+fn body_digest(body: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body.as_bytes()).into()
 }
 
 fn folded(room: &str) -> String {
@@ -787,7 +803,22 @@ impl Client {
             invitee_key: target_key,
         };
         self.post_op(room, invite).await?;
+        // A leaf held by a target that has not joined is from an add whose
+        // Welcome it never got: take it out first. A member keeps its leaf.
+        if !self.lists_member(room, target).await? {
+            self.commit_removal(room, target).await?;
+        }
         self.commit_add(room, target, &target_key).await
+    }
+
+    /// Whether the daemon lists `target` as having joined `room`.
+    async fn lists_member(&self, room: &str, target: &str) -> Result<bool, ClientError> {
+        let info = self.room_info(room).await?;
+        Ok(info["members"].as_array().into_iter().flatten().any(|m| {
+            m["agent"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        }))
     }
 
     /// Take a KeyPackage for `target`, Commit its addition and leave it the
@@ -837,13 +868,7 @@ impl Client {
     /// otherwise the errors of [`add_member`](Self::add_member).
     pub async fn readd_member(&mut self, room: &str, target: &str) -> Result<(), ClientError> {
         self.live_group(room)?;
-        let info = self.room_info(room).await?;
-        let listed = info["members"].as_array().into_iter().flatten().any(|m| {
-            m["agent"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(target))
-        });
-        if !listed {
+        if !self.lists_member(room, target).await? {
             return Err(ClientError::Usage(format!(
                 "{target} is not a member of {room}"
             )));
@@ -928,26 +953,99 @@ impl Client {
         let epoch = group.epoch().as_u64();
         let bytes = commit.to_bytes().map_err(mls("serialize commit"))?;
         let body = format!("mls/1 commit {epoch} {}", hex_encode(&bytes));
+        // Saved before it is sent, so a lost reply can be settled even after
+        // a restart.
+        let digest = body_digest(&body);
+        self.set_unanswered(room, Some(Unanswered { epoch, digest }))?;
         match self.post_op(room, SignedOp::Send { body }).await {
             Ok(_) => {
                 group
                     .merge_pending_commit(&self.provider)
                     .map_err(mls("merge own commit"))?;
+                self.set_unanswered(room, None)?;
                 Ok(true)
             }
-            Err(ClientError::Daemon { code, .. }) if code == "stale_epoch" => {
-                group
-                    .clear_pending_commit(self.provider.storage())
-                    .map_err(mls("discard commit"))?;
-                Ok(false)
-            }
+            // No answer, or the server failed with the request in hand: the
+            // daemon may have taken the Commit.
+            Err(e @ ClientError::Transport(_)) => Err(e),
+            Err(e @ ClientError::Daemon { status, .. }) if status >= 500 => Err(e),
             Err(e) => {
                 group
                     .clear_pending_commit(self.provider.storage())
                     .map_err(mls("discard commit"))?;
-                Err(e)
+                self.set_unanswered(room, None)?;
+                match e {
+                    ClientError::Daemon { code, .. } if code == "stale_epoch" => Ok(false),
+                    e => Err(e),
+                }
             }
         }
+    }
+
+    fn set_unanswered(
+        &mut self,
+        room: &str,
+        unanswered: Option<Unanswered>,
+    ) -> Result<(), ClientError> {
+        if let Some(log) = self.rooms.get_mut(&folded(room)) {
+            log.unanswered = unanswered;
+        }
+        self.persist()
+    }
+
+    fn unanswered(&self, room: &str) -> Option<Unanswered> {
+        self.rooms.get(&folded(room))?.unanswered
+    }
+
+    /// One of this client's own messages in the history. Only the Commit it
+    /// had no answer for is news: the daemon took it, so merge it.
+    fn apply_own(&mut self, room: &str, body: &str) -> Result<(), ClientError> {
+        let mut parts = body.splitn(4, ' ');
+        let (Some("mls/1"), Some("commit"), Some(epoch)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(());
+        };
+        let Ok(epoch) = epoch.parse::<u64>() else {
+            return Ok(());
+        };
+        let mut group = self.live_group(room)?;
+        if epoch < group.epoch().as_u64() {
+            return Ok(());
+        }
+        if self
+            .unanswered(room)
+            .is_some_and(|u| u.digest == body_digest(body))
+        {
+            group
+                .merge_pending_commit(&self.provider)
+                .map_err(mls("merge own commit"))?;
+            return self.set_unanswered(room, None);
+        }
+        // A Commit of this client's that the group has no trace of.
+        Err(ClientError::Behind {
+            room: room.to_string(),
+        })
+    }
+
+    /// Drop the unanswered Commit if the daemon is still at the epoch it was
+    /// made in: it never arrived.
+    async fn settle_unanswered(&mut self, room: &str) -> Result<(), ClientError> {
+        let Some(unanswered) = self.unanswered(room) else {
+            return Ok(());
+        };
+        let info = self.room_info(room).await?;
+        if info["epoch"].as_u64().unwrap_or(0) <= unanswered.epoch {
+            self.drop_unanswered(room, &mut self.live_group(room)?)?;
+        }
+        Ok(())
+    }
+
+    fn drop_unanswered(&mut self, room: &str, group: &mut MlsGroup) -> Result<(), ClientError> {
+        group
+            .clear_pending_commit(self.provider.storage())
+            .map_err(mls("discard commit"))?;
+        self.set_unanswered(room, None)
     }
 
     async fn registered_key(&self, agent: &str) -> Result<PublicKey, ClientError> {
@@ -1754,6 +1852,9 @@ impl Client {
         key: Option<&str>,
     ) -> Result<(Received, bool), ClientError> {
         use sha2::{Digest, Sha256};
+        if self.unanswered(room).is_some() {
+            self.sync(room).await?;
+        }
         let now = micros_now() / 1000;
         self.retries
             .retain(|r| now.saturating_sub(r.created_ms) < 300_000);
@@ -1913,6 +2014,7 @@ impl Client {
                 log.last_id = message.id;
             }
         }
+        self.settle_unanswered(room).await?;
         self.persist()?;
         Ok(decrypted)
     }
@@ -2032,12 +2134,13 @@ impl Client {
 
     /// Apply one retained message; `true` when it decrypted into a message.
     async fn apply(&mut self, room: &str, message: &Raw) -> Result<bool, ClientError> {
-        if message.from.eq_ignore_ascii_case(self.agent()) {
-            return Ok(false);
-        }
         let Ok(env) = crate::signed::Envelope::parse(&message.body) else {
             return Ok(false);
         };
+        if message.from.eq_ignore_ascii_case(self.agent()) {
+            self.apply_own(room, &env.body)?;
+            return Ok(false);
+        }
         let mut parts = env.body.splitn(4, ' ');
         let (Some("mls/1"), Some(kind), Some(epoch), Some(hex)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -2081,6 +2184,11 @@ impl Client {
             return Err(ClientError::Behind {
                 room: room.to_string(),
             });
+        }
+        // Another member's Commit took this epoch, so an unanswered one of
+        // this client's was never accepted.
+        if self.unanswered(room).is_some() {
+            self.drop_unanswered(room, group)?;
         }
         let processed = group
             .process_message(&self.provider, protocol)

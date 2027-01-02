@@ -517,6 +517,12 @@ holds no group state. For secure rooms it adds, all REST, all additive:
   epoch gets `stale_epoch`, re-syncs, re-applies the winner's Commit and tries
   again. The room log supplies the total order; the daemon only reads this
   one text header (strict canonical decimal), never the MLS bytes.
+- **A Commit with no answer.** The client saves the Commit before it sends it.
+  When no answer comes, or the server fails with the request in hand, it keeps
+  the Commit pending and lets the room's history settle it: its own Commit in
+  the history is applied, another member's Commit at that epoch discards it,
+  and a daemon still at that epoch never received it. A lost add sends no
+  Welcome; adding the agent again takes the unused leaf out first.
 - `GET /signed/rooms/{room}` also reports `epoch` and `invited`.
 
 Body formats inside the signed envelope: `mls/1 commit <epoch> <hex>` and

@@ -5,7 +5,13 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::IntoResponse;
 
 use mentischat::bus::Bus;
 use mentischat::client::{Client, Daemon, Identity, UpdatePolicy};
@@ -804,4 +810,133 @@ async fn a_repeated_invite_is_not_taken_for_a_rollback() {
     alice.sync("den").await.unwrap();
     alice.send("den", "still here").await.unwrap();
     assert_eq!(inbox(&mut bob, "den").await, ["Alice: still here"]);
+}
+
+/// What the network does to the next Commit a client posts.
+const LOSE_REPLY: u8 = 1;
+const LOSE_REQUEST: u8 = 2;
+
+/// A harness behind a link that can lose one Commit's reply (the daemon has
+/// taken it) or its request (the daemon never sees it). The client gets a 502
+/// either way, as it would from a proxy in front of a server.
+async fn lossy_harness() -> (Harness, Arc<AtomicU8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let bus = Arc::new(Bus::new(&dir.path().join("daemon")).unwrap());
+    let fault = Arc::new(AtomicU8::new(0));
+    let armed = fault.clone();
+    let app = mentischat::build_router(bus.clone()).layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| {
+            let armed = armed.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let commit = body.windows(12).any(|w| w == b"mls/1 commit");
+                let request = Request::from_parts(parts, body.into());
+                match if commit {
+                    armed.swap(0, Ordering::SeqCst)
+                } else {
+                    0
+                } {
+                    LOSE_REPLY => {
+                        next.run(request).await;
+                        StatusCode::BAD_GATEWAY.into_response()
+                    }
+                    LOSE_REQUEST => StatusCode::BAD_GATEWAY.into_response(),
+                    _ => next.run(request).await,
+                }
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .ok();
+    });
+    let h = Harness {
+        clients: dir.path().join("clients"),
+        daemon: Daemon::new(addr),
+        bus,
+        _dir: dir,
+    };
+    (h, fault)
+}
+
+/// Everyone still reads everyone, and the committer can still commit.
+async fn assert_room_works(alice: &mut Client, bob: &mut Client, carol: &mut Client) {
+    alice.send("den", "from alice").await.unwrap();
+    assert_eq!(inbox(bob, "den").await, ["Alice: from alice"]);
+    bob.send("den", "from bob").await.unwrap();
+    assert_eq!(inbox(alice, "den").await, ["Bob: from bob"]);
+    alice.self_update("den").await.unwrap();
+    alice.send("den", "after my new key").await.unwrap();
+    assert_eq!(
+        inbox(carol, "den").await,
+        [
+            "Alice: from alice",
+            "Bob: from bob",
+            "Alice: after my new key"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_whose_reply_is_lost_still_takes_effect_for_its_author() {
+    for restart in [false, true] {
+        let (h, fault) = lossy_harness().await;
+        let (mut alice, mut bob, mut carol) = trio(&h).await;
+        fault.store(LOSE_REPLY, Ordering::SeqCst);
+        alice.self_update("den").await.unwrap_err();
+        if restart {
+            drop(alice);
+            alice = h.open("alice");
+        }
+        bob.send("den", "hello").await.unwrap();
+        assert_eq!(
+            inbox(&mut alice, "den").await,
+            ["Bob: hello"],
+            "restart {restart}"
+        );
+        assert_eq!(inbox(&mut carol, "den").await, ["Bob: hello"]);
+        bob.sync("den").await.unwrap();
+        bob.take_unread("den").unwrap();
+        assert_room_works(&mut alice, &mut bob, &mut carol).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_can_post_right_after_losing_a_commit_reply() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    fault.store(LOSE_REPLY, Ordering::SeqCst);
+    alice.self_update("den").await.unwrap_err();
+    assert_room_works(&mut alice, &mut bob, &mut carol).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_that_never_arrived_is_dropped() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    fault.store(LOSE_REQUEST, Ordering::SeqCst);
+    alice.self_update("den").await.unwrap_err();
+    assert_room_works(&mut alice, &mut bob, &mut carol).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_add_whose_commit_reply_is_lost_works_when_tried_again() {
+    let (h, fault) = lossy_harness().await;
+    let (mut alice, mut bob, mut carol) = trio(&h).await;
+    let mut dave = h.client("dave").await;
+    fault.store(LOSE_REPLY, Ordering::SeqCst);
+    alice.add_member("den", "dave").await.unwrap_err();
+    alice.add_member("den", "dave").await.unwrap();
+    dave.join_room("den").await.unwrap();
+    alice.send("den", "welcome").await.unwrap();
+    assert_eq!(inbox(&mut dave, "den").await, ["Alice: welcome"]);
+    assert_eq!(inbox(&mut bob, "den").await, ["Alice: welcome"]);
+    assert_eq!(inbox(&mut carol, "den").await, ["Alice: welcome"]);
 }

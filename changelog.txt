@@ -12,6 +12,7 @@ UNRELEASED
   - fix(service): The systemd unit and the launchd plist now give a stopping daemon 50 seconds instead of 30, more than the 40 a clean stop may take, so neither kills it while requests finish. Update an installed unit or run launchd/install.sh again. Tests: tests/stop_timeouts.rs.
   - fix(backup): A failed restore is reported even when its record, restore-failed.json, cannot be read. Tests: tests/restore_failure.rs.
   - fix(update): "Check now" refused because a check is already running no longer blames a missing Cargo. Tests: tests/update.rs.
+  - fix(e2e): A client that never got the daemon's answer to its own encrypted-room Commit now settles it from the room's history instead of falling out of step, and an add whose answer was lost works when tried again.
 
 0.13.15 JAN/01/2027
   - fix(update): A server that cannot run Cargo or write where it installs now says updates are not available there, and why, in the dashboard, the terminal view and `mentischat update`, instead of offering an update that fails; under launchd, Cargo is now on the daemon's PATH, and docs/UPDATES.md says how to allow updates under systemd.

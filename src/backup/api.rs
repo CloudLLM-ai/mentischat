@@ -25,6 +25,9 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+/// `DELETE` on this path dismisses the notice of a restore that did not install.
+const DISMISS_PATH: &str = "/backups/failed-restore";
+
 /// Who made an archive. Retention counts each class on its own, so a Chief's
 /// archives can never push out the operator's.
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
@@ -137,7 +140,7 @@ impl IntoResponse for Error {
 
 impl Manager {
     pub(crate) fn new(dir: &Path) -> Self {
-        Self {
+        let manager = Self {
             dir: dir.to_owned(),
             serial: Default::default(),
             nonces: Default::default(),
@@ -147,7 +150,24 @@ impl Manager {
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(7),
+        };
+        if let Some(failed) = manager.failed_restore() {
+            tracing::error!(
+                target: "mentischat::backup::audit",
+                action = "restore",
+                outcome = "restore_failed",
+                at = %failed.time,
+                cause = %failed.cause,
+                "the last restore did not complete"
+            );
         }
+        manager
+    }
+    /// The restore that did not install; none for a bus without a data folder.
+    fn failed_restore(&self) -> Option<super::FailedRestore> {
+        (!self.dir.as_os_str().is_empty())
+            .then(|| super::failed_restore(&self.dir))
+            .flatten()
     }
     fn folder(&self) -> PathBuf {
         self.dir.join("backups")
@@ -360,14 +380,23 @@ impl Trail {
             "backup"
         );
     }
+    /// An accepted restore is only staged: the daemon installs it after it
+    /// has stopped.
     fn finish<T>(&self, result: &Result<T>) {
-        self.log(result.as_ref().map_or_else(|e| e.code(), |_| "ok"));
+        let done = if self.action == "restore" {
+            "staged"
+        } else {
+            "ok"
+        };
+        self.log(result.as_ref().map_or_else(|e| e.code(), |_| done));
     }
 }
 
 fn action_for(parts: &axum::http::request::Parts, restore: bool) -> &'static str {
     if restore {
         "restore"
+    } else if parts.method == Method::DELETE && parts.uri.path().ends_with(DISMISS_PATH) {
+        "dismiss"
     } else if parts.method == Method::DELETE {
         "delete"
     } else if parts.method == Method::POST {
@@ -549,7 +578,15 @@ fn perform(
         return perform_create(ctx, options, pass, operator, local, trail);
     }
     if parts.uri.path() == "/backups" {
-        return Ok(Json(json!({"backups":manager.list(operator)?})).into_response());
+        let failed = manager.failed_restore().filter(|_| operator);
+        return Ok(
+            Json(json!({"backups":manager.list(operator)?,"failed_restore":failed}))
+                .into_response(),
+        );
+    }
+    if parts.method == Method::DELETE && parts.uri.path() == DISMISS_PATH {
+        super::dismiss_failed_restore(&manager.dir)?;
+        return Ok(Json(json!({"dismissed":true})).into_response());
     }
     let name = parts.uri.path().rsplit('/').next().ok_or(Error::Invalid)?;
     let item = manager.summary(name)?;

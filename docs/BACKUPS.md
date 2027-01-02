@@ -40,7 +40,8 @@ the machine itself. Signed REST and MCP calls by the operator are unaffected.
 **Audit.** Each create, list, download, delete and restore logs one line on
 the `mentischat::backup::audit` target: actor (`dashboard` or the signer's
 name), action, archive, whether it held keys and the outcome. Never the
-passphrase. Verification and uploads use a private `backup-tmp/` folder in the
+passphrase. An accepted restore is logged as `staged`; the outcome of the
+install follows as `ok` or `restore_failed`. Verification and uploads use a private `backup-tmp/` folder in the
 data directory and check free space first.
 
 ## REST
@@ -93,6 +94,10 @@ in `before`. This acknowledges staging. The daemon uses its normal graceful
 shutdown, including the `shutting_down` notification. It closes SQLite,
 installs the checked files and replaces the process. Reconnect and check
 the restored data. A changed server identity requires verifying the new home.
-If installation fails, check the daemon log and saved originals before
-starting it again. See [CLI recovery](../README.md#backup-and-restore) for
+The restore is recorded in `restore-failed.json` before anything is replaced,
+and nothing is replaced if that cannot be written. If installation fails or is
+cut short, the next start logs `restore_failed` with the cause. The Backups page and the `failed_restore` field of the backup list
+show it until it is dismissed on the daemon's machine
+(`DELETE /backups/failed-restore`) or a later restore installs. Check the
+daemon log and saved originals before relying on the data. See [CLI recovery](../README.md#backup-and-restore) for
 file coverage, external TLS settings, disk requirements and rollback limits.

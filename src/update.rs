@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     io::{self, Read},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -136,6 +138,8 @@ struct Progress {
     phase: Phase,
     error: Option<String>,
     executable: Option<PathBuf>,
+    /// Why this daemon could not install a release, when it could not.
+    unavailable: Option<String>,
 }
 
 /// One shared coordinator per running daemon. All entry points reserve the
@@ -154,6 +158,58 @@ fn cargo(version: &str) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(["install", "mentischat", "--locked", "--version", version]);
     cmd
+}
+
+/// `CARGO_HOME`, else `$HOME/.cargo`: where Cargo keeps what it downloads.
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+}
+/// Where an update is installed: `CARGO_INSTALL_ROOT`, else Cargo's home.
+/// Only an absolute path counts.
+fn install_root() -> Option<PathBuf> {
+    std::env::var_os("CARGO_INSTALL_ROOT")
+        .map(PathBuf::from)
+        .or_else(cargo_home)
+        .filter(|p| p.is_absolute())
+}
+/// Whether [`Command::new`] would find `program`.
+fn runnable(program: &OsStr) -> bool {
+    let executable = |path: PathBuf| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if Path::new(program).components().count() > 1 {
+        return executable(program.into());
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| executable(dir.join(program))))
+}
+/// Whether a file can be made in `dir`, or in the nearest folder above it that
+/// exists, as Cargo creates the rest. A read-only mount says no too.
+fn writable(dir: &Path) -> bool {
+    dir.ancestors()
+        .find(|d| d.exists())
+        .is_some_and(|d| tempfile::tempfile_in(d).is_ok())
+}
+/// Why an install by `program` could not work here: what a service's sandbox or
+/// bare environment often lacks.
+fn unavailable(program: &OsStr) -> Option<String> {
+    if !runnable(program) {
+        return Some(format!(
+            "{} is not on the daemon's PATH",
+            program.to_string_lossy()
+        ));
+    }
+    let Some(root) = install_root() else {
+        return Some("set CARGO_HOME or CARGO_INSTALL_ROOT to an absolute path".into());
+    };
+    [cargo_home(), Some(root.join("bin"))]
+        .into_iter()
+        .flatten()
+        .find(|dir| !writable(dir))
+        .map(|dir| format!("the daemon cannot write to {}", dir.display()))
 }
 
 impl Updates {
@@ -184,7 +240,7 @@ impl Updates {
         } else {
             Cache::default()
         };
-        Arc::new(Self {
+        let updates = Self {
             dir: dir.into(),
             bus,
             config,
@@ -195,7 +251,17 @@ impl Updates {
             }),
             installer,
             enabled,
-        })
+        };
+        if enabled {
+            updates.probe();
+        }
+        Arc::new(updates)
+    }
+    /// Find out whether an install could work, and keep the answer for
+    /// [`status`](Self::status), which does no disk I/O.
+    fn probe(&self) {
+        let why = unavailable((self.installer)(CURRENT).get_program());
+        self.progress.lock().unavailable = why;
     }
     /// Start background checks after readiness. A failed attempt also
     /// consumes the daily allowance, preserving the last successful result.
@@ -247,7 +313,11 @@ impl Updates {
         let this = self.clone();
         self.runtime.spawn(async move {
             let writer = this.clone();
-            let _ = tokio::task::spawn_blocking(move || writer.save(cache)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                writer.probe();
+                writer.save(cache)
+            })
+            .await;
             let latest = fetch().await;
             let writer = this.clone();
             let ok = tokio::task::spawn_blocking(move || {
@@ -284,7 +354,8 @@ impl Updates {
             "latest": latest,
             "checkedAt": p.cache.checked_at,
             "available": latest.is_some_and(|v|newer(CURRENT,v)),
-            "canUpdate": self.ready(),
+            "canUpdate": self.ready() && p.unavailable.is_none(),
+            "unavailable": p.unavailable,
             "state": p.phase,
             "error": p.error
         })
@@ -295,10 +366,14 @@ impl Updates {
     }
 
     /// Reserve the install slot for an authenticated operator. Returns false
-    /// when busy, disabled, lacking a newer release, or unable to restart.
+    /// when busy, disabled, lacking a newer release, or unable to install or
+    /// restart.
     pub fn apply(self: &Arc<Self>) -> bool {
         let mut p = self.progress.lock();
-        if !self.ready() || !matches!(p.phase, Phase::Idle | Phase::Failed) {
+        if !self.ready()
+            || p.unavailable.is_some()
+            || !matches!(p.phase, Phase::Idle | Phase::Failed)
+        {
             return false;
         }
         let Some(version) = p.cache.latest.clone().filter(|v| newer(CURRENT, v)) else {
@@ -339,12 +414,7 @@ impl Updates {
             .map_err(|_| "Journal flush failed.")?;
         crate::backup::create(&self.dir, None, None, None)
             .map_err(|_| "Automatic backup failed.")?;
-        let root = std::env::var_os("CARGO_INSTALL_ROOT")
-            .or_else(|| std::env::var_os("CARGO_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-            .filter(|p| p.is_absolute())
-            .ok_or("Cannot locate Cargo install root.")?;
+        let root = install_root().ok_or("Cannot locate Cargo install root.")?;
         let status = (self.installer)(version)
             .env("CARGO_INSTALL_ROOT", &root)
             .stdin(Stdio::null())
@@ -411,7 +481,9 @@ async fn handle(State((bus, dashboard)): State<(Arc<Bus>, bool)>, req: Request) 
         if !accepted {
             return (
                 StatusCode::CONFLICT,
-                Json(json!({"error":"update_unavailable"})),
+                Json(
+                    json!({"error":"update_unavailable","message":updates.status()["unavailable"]}),
+                ),
             )
                 .into_response();
         }
@@ -469,7 +541,11 @@ pub async fn request_local(dir: &Path) -> Result<(), Box<dyn std::error::Error>>
             "Cannot reach the local daemon. Check the listen port and start the daemon first."
         })?;
     if !response.status().is_success() {
-        return Err("Update unavailable. Check the operator, cached release and restart settings in the dashboard.".into());
+        let refused: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
+        return Err(match refused["message"].as_str() {
+            Some(why) => format!("Updates are not available here: {why}. See docs/UPDATES.md.").into(),
+            None => "Update unavailable. Check the operator, cached release and restart settings in the dashboard.".into(),
+        });
     }
     eprintln!("mentischat: backing up and installing the update");
     let mut response = response;

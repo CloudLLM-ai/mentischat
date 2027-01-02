@@ -372,6 +372,36 @@ test('delete asks for confirmation naming the backup before sending DELETE', asy
   assert.doesNotMatch(h.getEl('app').innerHTML, /mentischat-2000-bbbb\.mentischat/);
 });
 
+test('a restore that did not install is shown with its cause until it is dismissed', async () => {
+  const h = harness();
+  h.state.view = 'backups';
+  const failed = { time: '2027-01-01T12:45:00Z', cause: 'no space left <b>on device</b>' };
+  const loading = h.context.loadBackups();
+  h.replyJson(await h.nextReq('/dashboard/api/backups'), 200, { backups: sampleBackups, failed_restore: failed });
+  await loading;
+
+  let out = h.getEl('app').innerHTML;
+  assert.match(out, /role="alert"[\s\S]*The last restore did not complete/);
+  assert.match(out, /no space left &lt;b&gt;on device&lt;\/b&gt;/, 'the cause is escaped');
+  assert.match(out, /data-act="restoredismiss"[^>]*>Dismiss</);
+
+  // A refused dismissal keeps the notice and says why.
+  h.actions.restoredismiss({});
+  let del = await h.nextReq('/dashboard/api/backups/failed-restore');
+  assert.equal(del.opts.method, 'DELETE');
+  h.replyJson(del, 403, { error: 'local_only' });
+  await new Promise(r => setImmediate(r));
+  assert.match(h.getEl('app').innerHTML, /The last restore did not complete/);
+  assert.match(h.toasts.at(-1).msg, /on the machine that runs the daemon/);
+
+  h.actions.restoredismiss({});
+  del = await h.nextReq('/dashboard/api/backups/failed-restore');
+  h.replyJson(del, 200, { dismissed: true });
+  h.replyJson(await h.nextReq('/dashboard/api/backups'), 200, { backups: sampleBackups, failed_restore: null });
+  await new Promise(r => setImmediate(r));
+  assert.doesNotMatch(h.getEl('app').innerHTML, /The last restore did not complete/);
+});
+
 test('restore from list asks plain confirmation, clears passphrase, enters waiting state, polls /health, and reloads', async () => {
   const h = harness();
   h.state.view = 'backups';
